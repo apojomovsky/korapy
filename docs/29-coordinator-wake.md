@@ -1,6 +1,6 @@
 # 29: korapy wakes its own coordinator
 
-Status: design, awaiting maintainer approval (no product code ships with this doc).
+Status: design, approved 2026-12-03: option 1 (off by default, the maintainer enables it); section 11 marks it chosen (no product code ships with this doc).
 
 Update (ticket 1101): the coordinator role prompt ships with the
 code now (`korapy launch --role coordinator`, printable with
@@ -37,8 +37,8 @@ PROPOSED: one feather-light periodic check (`korapy coord wake
 the one-run-per-wake coordinator launch (section 4), the park states
 (section 5), the decide-alone list (section 6), the `korapy upgrade`
 prerequisite (section 6), the status and dashboard surface (section 7),
-the failure modes (section 8), and the implementing tickets in order
-(section 9).
+the failure modes (section 8), the fleet-fed invariants (section 9),
+and the implementing tickets in order (section 10).
 
 Non-goals: changing what the loop owns (doc 22 stands; deterministic
 review, merge, resume and ship work never wakes a model); changing what
@@ -315,7 +315,122 @@ coordinator never messages the maintainer any other way.
   without the timer is a configuration the doctor names, not a silent
   no-op.
 
-## 9. Implementation tickets, in order
+## 9. Invariants and self-healing
+
+PROPOSED: the fleet is fed by data, not by memory. One declared
+invariant table in the project config (`[[coord.invariant]]` rows in
+`korapy.toml`, one row per invariant) states what "fed" means; a pure
+evaluator beside the existing pure cores checks it on events and on
+the timer; a bounded self-heal runs first with no agent; a wake whose
+prompt is generated from the violated invariants runs second; the
+notifier design (doc 24) runs third when a violation outlives a second
+threshold.
+
+Each row names: the invariant `name` (one of the six below, fixed in
+code like the admission rules; an unknown name is a configuration
+error, exit 4); the `grace_s` it may stay violated before it counts
+(per-name default below); the `heal` action (`none`, or the one named
+action in version one; an unknown action is exit 4); and
+`escalate_after_s` (default PROPOSED `coord.notify_after_s`, 7200
+seconds). The predicate threshold and `grace_s` are always distinct:
+the threshold names when the condition holds, and `grace_s` names how
+long it must hold before it counts as a violation. Thresholds that are
+not graces come from the settings each
+invariant names; every key below is resolved only through `settings`
+like every `drive.*` and `quota.*` key, and every refusal or release
+lands one journal line naming the invariant and its evidence.
+
+The evaluator is one pure function over plain data, for example
+`invariants.evaluate(snapshot, table, now) -> [violation]`, where the
+snapshot is the already-read local facts (live units with the expected
+durations recorded at launch, held and startable tickets with labels
+and areas, linked pulls with idle ages, the disk reading, the day-cap
+spend) and each violation carries its name, its start time and its
+evidence. Tests inject fakes at the production seams; no test touches
+the network, a launch, or a model.
+
+The first set:
+
+1. `slots_held_work`: free slots exist while startable held work
+   waits, and the existing pure admission core (`admission.admit`)
+   over the same inputs plus the host budget reading would admit a
+   start: `evaluate` calls that core and never re-derives the verdict,
+   so a later admission change cannot disagree with the drive pass.
+   Evidence: the free slots and the waiting held refs. Heal:
+   `release-held-lows` (below). Default `grace_s` 600.
+2. `review_wait`: a ticket waits on a required review longer than
+   PROPOSED `coord.review_wait_after_s` (default 43200 seconds). The
+   shape of a required review is owned by the follow-up design on
+   required reviews; until it lands the default above applies to the
+   waiter age. Evidence: the ticket ref and the waiter age. Default
+   `grace_s` 0 past the threshold. Heal: `none`.
+3. `pr_idle`: a linked pull request shows no update for longer than
+   PROPOSED `coord.pr_idle_after_s` (default 7200 seconds). Evidence:
+   the pull ref and the idle age. Default `grace_s` 0 past the
+   threshold. Heal: `none`.
+4. `worker_overtime`: a live unit runs past twice its expected time.
+   Expected is the dispatch's stated duration, recorded at launch
+   through one helper on the launch path (the review-budget
+   expectation for reviewer runs, the launch plan's estimate
+   otherwise), so the snapshot only reads what launch wrote. A unit
+   with no recorded expectation never fires this invariant. Evidence:
+   the unit id with run time against expected. Default `grace_s` 900
+   past the twice line. Heal: `none`.
+5. `disk_low`: free disk under the floor, reusing the existing
+   `disk.min_free_gb` and `disk.min_free_pct` readings (whichever trips
+   first, the same reading the doctor uses). Evidence: the free
+   gigabytes and percent. Default `grace_s` 300. Heal: `none`.
+6. `day_cap`: the day spend passes PROPOSED `coord.day_cap_warn_pct`
+   (default 80 percent) of `drive.max_starts_per_day` while startable
+   work still waits. Evidence: the spent and allowed counts with the
+   waiting refs. Default `grace_s` 0; it fires once per calendar day
+   per invariant (the episode is keyed on the invariant name, not on
+   the waiting set's contents, so queue churn starts no new episode).
+   Heal: `none`.
+
+Evaluation runs on events and on the timer, never on a nightly cron: a
+pull request merged, an agent unit exited, a ticket changed state, and
+the section 1 tick each call `evaluate` over the fresh snapshot. The
+section 2 trigger kinds stay the wake vocabulary; the implementing
+ticket maps each violation past grace onto the existing verdict shape
+with its evidence, adding no second wake path.
+
+Order per violated invariant past grace: self-heal first (in-process,
+no agent, only where the row names a heal), then a wake whose verdict
+and brief carry the violated invariants with their evidence and whose
+prompt is generated from them (T4), then one notification through the
+notifier's per-key regime (doc 24 section 2) when the violation is
+still present after `escalate_after_s`. Dedup is split: the evaluator
+owns the episode (once per day per invariant for `day_cap`, one open
+violation otherwise), and repeat suppression inside an open episode is
+the notifier's own per-key regime (doc 24 section 2), which the wake
+calls instead of re-notifying. A cleared invariant sends the
+notifier's recovery line and is forgotten; a re-appearing cause starts
+a new episode.
+
+Self-heal for `slots_held_work` (`release-held-lows`): release held
+tickets of the low priority class whose area labels overlap nothing in
+flight, reusing the area overlap helper from doc 18 (no live claim and
+no open linked pull on another ticket overlaps the candidate's areas);
+when the conflict radar from doc 28 ships, also require no file overlap
+with in-flight work, else area labels alone decide. Candidates carry
+the hold label (`board.hold_label`) and `priority:low`; each release
+removes the hold through the loop's own outbox (one batched write)
+with one journal line naming the invariant, the ticket, the per-pass
+count and the per-day count, so either bound reads off the line.
+Bounded per pass (PROPOSED `coord.self_heal_max_per_pass`,
+default 3) and per day (PROPOSED `coord.self_heal_max_per_day`,
+default 10, counted beside the wake state). Never: a ticket carrying a
+protected label (PROPOSED `coord.protected_labels`, default
+`design`, `security`, `public-interface`); a pass whose default-branch
+reading is red or unreadable (unknown counts as unreadable, fail
+closed like the drive gate for fresh starts; the skip records
+`self-heal-held: red-branch` or `self-heal-held: branch-unreadable`).
+Exit codes are
+unchanged; releases count in the pass summary beside the other
+self-heal counts.
+
+## 10. Implementation tickets, in order
 
 Each is one agent of work with its own tests: fake clocks, a fake
 process table, an injected lease and injected quota readings. No
@@ -328,13 +443,42 @@ budget every later ticket must keep.
   and launch fakes. Acceptance: every trigger fires once with its
   evidence; the quiet path exits 1 with no call through either fake;
   wall time and peak RSS recorded as the per-check budget.
-- T2: the guards. `coord.wake_enabled` default false, the batch
+- T2: the invariant table plus the pure evaluator. `[[coord.invariant]]`
+  rows (`name`, `grace_s`, `heal`, `escalate_after_s`) with load
+  validation, and `evaluate` over canned snapshots for all six
+  invariants from section 9. Acceptance: each invariant fires once with
+  its evidence; a quiet snapshot violates nothing; an unknown name or
+  heal refuses at load with exit 4; the evaluator runs with refusing
+  network and launch fakes and calls through neither. The `review_wait`
+  case is provisional on the follow-up required-reviews design landing:
+  it pins only the default threshold above until that design fixes the
+  predicate shape.
+- T3: the event hooks plus the self-heal. Evaluation on a merged pull
+  request, an exited unit, a changed ticket and the timer tick; the
+  launch path records the stated duration through one helper for
+  `worker_overtime` (a unit with none recorded never fires); the
+  `release-held-lows` heal inside the pass with its per-pass and
+  per-day bounds, the protected labels, and the red-or-unreadable
+  branch refusal. Acceptance: each event re-evaluates over the fresh
+  snapshot; bounds refuse with both counters on the journal line; a
+  protected ticket, a red branch and an unreadable branch each release
+  nothing, each with its recorded reason; the order per violation is
+  self-heal, then wake, then notifier past `escalate_after_s` through
+  a fake notifier seam.
+- T4: the generated wake brief. Violated invariants past grace render
+  into `coord brief` inside the existing 24-kilobyte cap (lease,
+  handoff, events and one follow-up still never truncate, then one row
+  per violation), and the coordinator prompt template renders the
+  violation list with evidence. Acceptance: a wake verdict names each
+  violated invariant; the brief carries each with its evidence; an
+  overgrown journal still fits the cap with the truncation order kept.
+- T5: the guards. `coord.wake_enabled` default false, the batch
   window, `coord.max_per_hour` and `coord.max_per_day`, the quota
   fail-closed (low, unknown, unreadable), and the empty-run backoff.
   Acceptance: disabled wakes nothing; a burst wakes once; caps refuse
   with counters; each quota state skips with `quota-held`; an empty
   handoff stretches the quiet interval without moving the digest.
-- T3: the run path. The `coordinator` role in `ROLES` with its prompt
+- T6: the run path. The `coordinator` role in `ROLES` with its prompt
   template and override, profile pinning through the launch path,
   lease acquire plus generation fencing on every write, the handoff on
   exit (including the found-nothing handoff), and the 24-kilobyte
@@ -343,31 +487,33 @@ budget every later ticket must keep.
   fenced write with a stale generation refuses; an overgrown journal
   brief fits the cap with lease, handoff, events and one follow-up
   intact.
-- T4: park and resume. The two park states, the log-once rule, the
+- T7: park and resume. The two park states, the log-once rule, the
   notify-once rule through a fake notifier seam, and the resume log
   line on the first tick after a park exit. Acceptance: an empty fleet
   parks with one log line and silent ticks after; a human-blocked
   fleet notifies once with the blocked list and stays silent until the
   list changes; each fresh trigger resumes with `resumed: <cause>`.
-- T5: the upgrade verb. Quiesce, wait, install, verify (imports,
+- T8: the upgrade verb. Quiesce, wait, install, verify (imports,
   doctor, dry plan), resume, roll back on failed verification, and the
   journal line with both revisions. Acceptance with fakes: a green
   verify resumes on the new revision; each red verify resumes on the
   old revision; a kill mid-install still resumes; every call logs.
-- T6: status, `--now`, `--pause`, doctor and dashboard. The wake state
+- T9: status, `--now`, `--pause`, doctor and dashboard. The wake state
   file shape, the status fields (last check, last wake, why, next
   due, counters), the pause file, the `coord-wake-timer` doctor row,
   and the home-screen state strings from section 7. Acceptance: status
   after a scripted sequence prints the scripted times and counters;
   `--now` wakes under caps and refuses past them; the doctor fails
-  naming the timer when waking is enabled without it.
+  naming the timer when waking is enabled without it. The status
+  fields gain the invariant list (violated rows with ages) and the
+  self-heal counters from section 9.
 
-## 10. Options
+## 11. Options
 
-One open policy pick for the maintainer (under 60 characters per line,
-one recommended):
+One policy pick, chosen by the maintainer on 2026-12-03 (under 60
+characters per line):
 
 Options:
-1. off by default, maintainer enables it (recommended)
+1. off by default, maintainer enables it (recommended, chosen)
 2. on by default once the timer is installed
 3. digest only: wake for the 6h digest, never for triggers

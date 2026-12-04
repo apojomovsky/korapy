@@ -1060,7 +1060,7 @@ VERBS: tuple[Verb, ...] = (
     },
     {
         "name": "why",
-        "summary": "explain why one ticket is stuck, from local state only",
+        "summary": "explain why one ticket is stuck, from the plan gate and local state",
         "args": ["repo", "number"],
         "flags": ["--json", "--last"],
         "access": "read",
