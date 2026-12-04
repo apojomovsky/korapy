@@ -2651,10 +2651,20 @@ function renderLogInto(section, route) {
     const filtersActive =
       (route.logProject !== null && route.logProject !== undefined) ||
       (route.logKind !== null && route.logKind !== undefined);
-    const matchCount = filtersActive ? shown.length : logState.total;
-    foot.appendChild(
-      textEl("p", "Showing " + String(windowed.length) + " of " + String(matchCount) + "."),
-    );
+    // A filter over a partial window cannot count the whole feed:
+    // older matches past the fetched window stay reachable through
+    // the pager, so the count admits more until the limit covers all.
+    const filtersPartial = filtersActive && logState.logLimit < logState.total;
+    if (filtersPartial) {
+      foot.appendChild(
+        textEl("p", "Showing " + String(windowed.length) + " matches so far."),
+      );
+    } else {
+      const matchCount = filtersActive ? shown.length : logState.total;
+      foot.appendChild(
+        textEl("p", "Showing " + String(windowed.length) + " of " + String(matchCount) + "."),
+      );
+    }
     if (
       logState.logLimit < logState.total &&
       logState.logLimit < ACTIVITY_LIMIT_MAX &&
@@ -2711,6 +2721,10 @@ async function refreshLog() {
   }
   if (reply.status === 401) {
     markOffline(true);
+    logState.failed = true;
+    if (parseRoute(window.location.hash).view === "log") {
+      render();
+    }
     return;
   }
   if (reply.status !== 200 || !reply.data || !Array.isArray(reply.data.entries)) {
