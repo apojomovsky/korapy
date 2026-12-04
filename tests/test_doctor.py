@@ -2177,14 +2177,15 @@ class Outbox(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
             outbox_with(
                 directory,
-                (7, doctor.OUTBOX_WARN_AGE_S + 1),
-                (8, doctor.OUTBOX_WARN_AGE_S + 1, "other/repo"),
+                (7, 3601),
+                (8, 3601, "other/repo"),
             )
             checks = doctor.run_checks(outbox_env(directory), now=NOW)
         row = outbox_row(checks)
         self.assertEqual(row.status, "warn")
         self.assertIn("app", row.detail)
         self.assertIn("other/repo", row.detail)
+        self.assertIn("1h ago", row.detail)
         self.assertIn("korapy sync --push", row.fix)
         self.assertEqual(doctor.exit_code(checks), 0)
 
@@ -2192,22 +2193,65 @@ class Outbox(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
             outbox_with(
                 directory,
-                *[(number, 60) for number in range(7, 7 + doctor.OUTBOX_WARN_COUNT)],
+                *[(number, 60) for number in range(7, 17)],
             )
             checks = doctor.run_checks(outbox_env(directory), now=NOW)
         row = outbox_row(checks)
         self.assertEqual(row.status, "warn")
-        self.assertIn(str(doctor.OUTBOX_WARN_COUNT), row.detail)
+        self.assertIn("10 queued writes reach the 10-write warning mark", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_nine_fresh_writes_stay_green(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(
+                directory,
+                *[(number, 60) for number in range(7, 16)],
+            )
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("9 queued writes", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_writes_at_age_boundary_stay_green(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(directory, (7, 3600), (8, 3600))
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("2 queued writes", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_single_old_write_warns_singular(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(directory, (7, 3601))
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("1 queued write (app)", row.detail)
+        self.assertNotIn("writes", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_exactly_five_repos_name_all_with_no_tail(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(
+                directory,
+                *[(7 + index, 3601, f"repo-{index}") for index in range(5)],
+            )
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("5 queued writes", row.detail)
+        for index in range(5):
+            self.assertIn(f"repo-{index}", row.detail)
+        self.assertNotIn("more", row.detail)
         self.assertEqual(doctor.exit_code(checks), 0)
 
     def test_many_repos_count_the_rest(self):
         with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
             outbox_with(
                 directory,
-                *[
-                    (number, doctor.OUTBOX_WARN_AGE_S + 1, f"repo-{number}")
-                    for number in range(7, 13)
-                ],
+                *[(number, 3601, f"repo-{number}") for number in range(7, 13)],
             )
             checks = doctor.run_checks(outbox_env(directory), now=NOW)
         row = outbox_row(checks)
