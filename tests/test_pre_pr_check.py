@@ -262,9 +262,9 @@ class StampReuse(TicketWorktree):
 
 
 class LaneWrap(unittest.TestCase):
-    """The takeoff ritual runs the suite through the test lane."""
+    """The takeoff ritual queues on the test lane for an agent run only."""
 
-    def test_the_suite_runs_inside_a_lane_slot(self):
+    def run_argv(self, env):
         seen = {}
 
         def fake_run(argv, cwd=None):
@@ -272,10 +272,19 @@ class LaneWrap(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0)
 
         with mock.patch.object(check.subprocess, "run", fake_run):
-            self.assertEqual(check.run_suite("/tmp/work"), 0)
+            self.assertEqual(check.run_suite("/tmp/work", env=env), 0)
+        return seen["argv"]
+
+    def test_an_agent_run_runs_inside_a_lane_slot(self):
         self.assertEqual(
-            seen["argv"],
+            self.run_argv({"KORAPY_AGENT": "1"}),
             ["uv", "run", "--locked", *check.LANE_ARGV, "uv", "run", "--locked", *check.SUITE_ARGV],
+        )
+
+    def test_a_persons_run_skips_the_lane(self):
+        self.assertEqual(
+            self.run_argv({}),
+            ["uv", "run", "--locked", *check.SUITE_ARGV],
         )
 
     def test_the_lane_wrap_matches_the_makefile(self):
@@ -285,7 +294,10 @@ class LaneWrap(unittest.TestCase):
             for line in makefile.read_text(encoding="utf-8").splitlines()
             if line.startswith("LANE_TESTS = ")
         )
-        self.assertEqual(definition.removeprefix("LANE_TESTS = ").split(), list(check.LANE_ARGV))
+        self.assertIn("KORAPY_AGENT", definition)
+        tail = definition[definition.index("korapy lane run --name tests --") :]
+        self.assertEqual(tail, "korapy lane run --name tests --)")
+        self.assertEqual(tail.removesuffix(")").split(), list(check.LANE_ARGV))
 
     def test_a_matrix_stamp_covers_a_pinned_takeoff(self):
         text = checkstamp.format_stamp("9" * 40, ["3.11", "3.14"], time.time())

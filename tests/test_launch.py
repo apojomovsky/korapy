@@ -1606,6 +1606,33 @@ class PushEnvTest(OpsCase):
         self.assertEqual(env["KORAPY_AGENT_ID"], unit)
         self.assertEqual(env["KORAPY_SESSION"], self.leaf("lib", 5))
 
+    def test_the_unit_env_marks_the_run_as_an_agent(self):
+        self.start()
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_AGENT"], "1")
+        self.assertEqual(env["KORAPY_PROJECT"], "korapy-agent-")
+        self.assertEqual(env["KORAPY_TICKET"], "lib#5")
+
+    def test_the_resumed_unit_env_keeps_the_marker(self):
+        self.start()
+        with open(os.path.join(self.leaf("lib", 5), "chat.jsonl"), "w", encoding="utf-8"):
+            pass
+        self.system.finish("korapy-agent-lib-5")
+        launch.resume(
+            self.target("lib"),
+            5,
+            "keep going",
+            hold_reason_fn=_free_hold,
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+        )
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_AGENT"], "1")
+        self.assertEqual(env["KORAPY_PROJECT"], "korapy-agent-")
+        self.assertEqual(env["KORAPY_TICKET"], "lib#5")
+
     def test_the_fallback_env_reaches_the_unit(self):
         unit, _ = self.start()
         env = self.setenv(self.system.started[-1])

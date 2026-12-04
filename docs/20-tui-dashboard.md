@@ -750,6 +750,7 @@ sdist contain no `tui/` member (a test); only the latest TUI image is kept:
 `make tui` and the `make tui-check` image stage record the image ID the tag
 pointed to before the build and remove that ID after the retag, because one
 build would otherwise leave a 2 GB toolchain layer set behind on the host.
+A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), and only runs carrying the agent marker queue on the shared test lane.
 The reference-copy rule
 (section 9) stays an explicit review check; never copy any
 private project's code or text.

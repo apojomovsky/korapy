@@ -67,18 +67,23 @@ Flags:
 
 ## Build
 
-Building needs Docker only (no Rust toolchain on the host). From the
+A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), and only runs carrying the agent marker queue on the shared test lane.
+
+With cargo on PATH the build compiles natively, prints progress and
+the elapsed time, and installs `tui/target/korapy-tui` atomically.
+With no cargo on PATH, or with `DOCKER=1`, the build falls back to
+Docker (no Rust toolchain needed on the host). From the
 repository root:
 
 ```bash
 make tui
 ```
 
-This builds `korapy-tui:local` from `tui/Dockerfile` (base image
-pinned by digest, recorded after a real pull) and copies the
+The fallback builds `korapy-tui:local` from `tui/Dockerfile` (base
+image pinned by digest, recorded after a real pull) and copies the
 release binary out to `tui/target/korapy-tui` on the host. The
-Rust build runs with at most two jobs, in Docker and in
-`make tui-check` alike; the first build fetches the pinned
+Docker build runs with at most two jobs, as do the host steps of
+`make tui-check`; the first build fetches the pinned
 crates, later builds run `cargo test --offline --locked`. Only the
 crate registry is cached between builds: compiled artifacts are
 rebuilt from the image's own sources, so one worktree can never

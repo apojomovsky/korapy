@@ -127,19 +127,26 @@ def tree_hash(cwd):
 # agreement test in tests/test_checkstamp.py fails when the two drift apart.
 SUITE_ARGV = ("python", "-m", "unittest", "discover", "-t", ".", "-s", "tests")
 
-#: The test-lane wrap `make check` puts around every suite run: one of the
+#: The test-lane wrap an agent run puts around every suite run: one of the
 #: lane's slots, released on exit, so concurrent agents share the host
-#: instead of running the suite on top of each other. The agreement test
-#: in tests/test_pre_pr_check.py fails when this drifts from the Makefile.
+#: instead of running the suite on top of each other. A person's run
+#: skips it. The agreement test in tests/test_pre_pr_check.py fails when
+#: this drifts from the Makefile's conditional `LANE_TESTS`.
 LANE_ARGV = ("korapy", "lane", "run", "--name", "tests", "--")
 
 
-def run_suite(cwd):
-    """Run the suite through the test lane; tests fake this seam."""
-    proc = subprocess.run(
-        ["uv", "run", "--locked", *LANE_ARGV, "uv", "run", "--locked", *SUITE_ARGV],
-        cwd=cwd,
-    )
+def run_suite(cwd, env=None):
+    """Run the suite, through the test lane for an agent run only.
+
+    Only a run carrying the agent marker queues: a person's run builds
+    now instead of waiting behind agent suites. Tests fake the seam.
+    """
+    resolved = env if env is not None else os.environ
+    if resolved.get("KORAPY_AGENT"):
+        argv = ["uv", "run", "--locked", *LANE_ARGV, "uv", "run", "--locked", *SUITE_ARGV]
+    else:
+        argv = ["uv", "run", "--locked", *SUITE_ARGV]
+    proc = subprocess.run(argv, cwd=cwd)
     return proc.returncode
 
 

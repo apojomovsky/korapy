@@ -157,6 +157,15 @@ names litter the state dir.
 `korapy doctor` carries a `test-lane` row saying whether the host can
 carry a higher agent count.
 
+Only agent runs queue on the lane. Every agent unit's environment
+exports the marker `KORAPY_AGENT=1` with `KORAPY_PROJECT` (the
+registered project name, else the unit prefix) and `KORAPY_TICKET`
+(`repo#number`); a lane command takes a lane slot only when
+`KORAPY_AGENT` is set, so a person's run builds now, with no queue,
+no wait limit and no timeout. This covers `make test`, `make
+test-pinned`, `make test-matrix`, `make tui`, `make tui-check` and the
+suite phase of `make pre-pr-check`.
+
 ## Private terms
 
 The ops root's `korapy.toml` may list private terms that must never

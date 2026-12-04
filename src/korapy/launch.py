@@ -44,6 +44,31 @@ REGISTERED_NOTE = "(registered agent, counts until its heartbeat goes stale)"
 #: The unit's environment entry that names the agent, read by the agent's hooks.
 AGENT_ID_VAR = "KORAPY_AGENT_ID"
 
+#: The marker every agent unit carries so host commands can tell an agent
+#: run from a person's: `make tui` and the other lane commands take a test
+#: lane slot only when this is set. Documented in `docs/configuration.md`.
+AGENT_VAR = "KORAPY_AGENT"
+
+#: The registered project name (else the unit prefix) of the agent run.
+AGENT_PROJECT_VAR = "KORAPY_PROJECT"
+
+#: The ticket of the agent run, as `repo#number`.
+AGENT_TICKET_VAR = "KORAPY_TICKET"
+
+
+def agent_marker(project: str, repo: str, number: int) -> dict[str, str]:
+    """The unit entries naming this run as an agent run.
+
+    Every launch and resume merges these in, so any command the agent
+    starts carries the marker; a person's shell never sets it.
+    """
+    return {
+        AGENT_VAR: "1",
+        AGENT_PROJECT_VAR: project,
+        AGENT_TICKET_VAR: f"{repo}#{number}",
+    }
+
+
 #: The unit's environment entry naming its own session leaf, read by
 #: `korapy review record` as the default `--session`: the gate binds
 #: a record to the session that wrote it, so the reviewer passes its
@@ -642,6 +667,18 @@ def _env(adapter, session, unit, extra=None):
     return env
 
 
+def _marker_extra(tgt, number):
+    """The agent marker entries for one ticket's unit environment.
+
+    The one place the marker is resolved: the registered project name,
+    else the unit prefix, with the ticket. Both `launch` and `resume`
+    merge these in, so every agent run carries them.
+    """
+    project = projects.for_root(tgt.root)
+    name = project.name if project is not None else tgt.prefix
+    return agent_marker(name, tgt.repo, number)
+
+
 def _push_extra(tgt, *, git, ssh_probe=None, gh_login=None):
     """The unit's extra push environment for the target's clone.
 
@@ -1144,7 +1181,12 @@ def launch(
                         reviewer=reviewer,
                         session_id=session_id,
                     )
-                env = _env(adapter, session, unit, extra={**push_extra, **scratch_extra})
+                env = _env(
+                    adapter,
+                    session,
+                    unit,
+                    extra={**push_extra, **scratch_extra, **_marker_extra(tgt, number)},
+                )
             except ValueError as err:
                 raise LaunchError(str(err)) from None
             argv = units.unit_argv(
@@ -1573,6 +1615,7 @@ def resume(
                 extra={
                     **push_extra,
                     **scratch_env(ensure_scratch_dir(tgt.repo, number)),
+                    **_marker_extra(tgt, number),
                 },
             )
         except ValueError as err:

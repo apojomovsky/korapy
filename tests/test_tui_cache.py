@@ -84,19 +84,20 @@ class TuiCacheIsolation(unittest.TestCase):
 
 
 class TuiCacheArgs(unittest.TestCase):
-    """`make tui` and `make tui-check` build with the same arguments."""
+    """The module fallback and `make tui-check` build with the same arguments."""
 
     def test_both_docker_recipes_pass_the_same_build_contexts(self):
         """One shared variable, so the two recipes cannot drift."""
+        from korapy import tuibuild
+
         text = MAKEFILE.read_text(encoding="utf-8")
         match = re.search(r"^TUI_BUILD_CONTEXTS\s*=\s*(.+)$", text, re.MULTILINE)
         self.assertIsNotNone(match)
         assert match is not None
         self.assertIn("--build-context fixture=", match.group(1))
         self.assertIn("--build-context words=", match.group(1))
-        for target in ("tui", "tui-check"):
-            with self.subTest(target=target):
-                self.assertIn("$(TUI_BUILD_CONTEXTS)", contract.make_recipe(target))
+        self.assertIn("$(TUI_BUILD_CONTEXTS)", contract.make_recipe("tui-check"))
+        self.assertEqual(match.group(1).split(), list(tuibuild.TUI_BUILD_CONTEXTS))
 
 
 if __name__ == "__main__":
