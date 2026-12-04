@@ -207,7 +207,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 11,
+                "schema_version": 12,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -318,6 +318,18 @@ class FullDocument(unittest.TestCase):
                 },
                 "drive": {"error": "drive section not collected"},
                 "tickets": [],
+                "pipeline": {
+                    "total": {
+                        "queued": 0,
+                        "blocked": 0,
+                        "working": 0,
+                        "in review": 0,
+                        "fixing": 0,
+                        "shipping": 0,
+                        "merged": 0,
+                    },
+                    "by_project": {},
+                },
                 "projects": {"error": "projects section not collected"},
                 "needs_you": {
                     "items": [
@@ -446,6 +458,7 @@ class FullDocument(unittest.TestCase):
                 "disk",
                 "drive",
                 "tickets",
+                "pipeline",
                 "projects",
                 "needs_you",
                 "attention",
@@ -511,7 +524,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 11)
+        self.assertEqual(doc["schema_version"], 12)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -692,6 +705,68 @@ class ProjectsSection(unittest.TestCase):
         doc = doc_of(projects_view=ValueError("registry gone"))
         self.assertEqual(doc["projects"], {"error": "registry gone"})
         self.assertIsInstance(doc["agents"], list)
+
+
+class PipelineSection(unittest.TestCase):
+    """Ticket 1402: the snapshot carries the pipeline counts.
+
+    `pipeline` is one object computed once on the server from the
+    tickets rows; the web dashboard and the terminal read this field
+    instead of counting rows themselves.
+    """
+
+    def test_pipeline_counts_ride_the_snapshot(self):
+        doc = doc_of(
+            tickets_view=[
+                {"stage": "queued", "project": "proj-a"},
+                {"stage": "working", "project": "proj-a"},
+                {"stage": "merged", "project": "proj-b"},
+            ]
+        )
+        self.assertEqual(
+            doc["pipeline"],
+            {
+                "total": {
+                    "queued": 1,
+                    "blocked": 0,
+                    "working": 1,
+                    "in review": 0,
+                    "fixing": 0,
+                    "shipping": 0,
+                    "merged": 1,
+                },
+                "by_project": {
+                    "proj-a": {
+                        "queued": 1,
+                        "blocked": 0,
+                        "working": 1,
+                        "in review": 0,
+                        "fixing": 0,
+                        "shipping": 0,
+                        "merged": 0,
+                    },
+                    "proj-b": {
+                        "queued": 0,
+                        "blocked": 0,
+                        "working": 0,
+                        "in review": 0,
+                        "fixing": 0,
+                        "shipping": 0,
+                        "merged": 1,
+                    },
+                },
+            },
+        )
+
+    def test_pipeline_mirrors_a_broken_tickets_section(self):
+        doc = doc_of(tickets_view=ValueError("store gone"))
+        self.assertEqual(doc["tickets"], {"error": "store gone"})
+        self.assertEqual(doc["pipeline"], {"error": "store gone"})
+
+    def test_pipeline_errors_when_tickets_were_never_collected(self):
+        doc = doc_of(tickets_view=None)
+        self.assertEqual(doc["tickets"], {"error": "tickets section not collected"})
+        self.assertEqual(doc["pipeline"], {"error": "tickets section not collected"})
 
 
 class CapacityShares(unittest.TestCase):
@@ -1559,6 +1634,7 @@ class CliExits(unittest.TestCase):
                 "disk",
                 "drive",
                 "tickets",
+                "pipeline",
                 "projects",
                 "needs_you",
                 "attention",
@@ -1568,7 +1644,7 @@ class CliExits(unittest.TestCase):
                 "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 11)
+        self.assertEqual(doc["schema_version"], 12)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)

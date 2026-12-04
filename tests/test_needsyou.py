@@ -83,14 +83,19 @@ def ticket_row(
     }
 
 
+def option(number=1, text="Do it this way", recommended=False):
+    """One parsed option as `needsyou.parse_options` returns it."""
+    return {"number": number, "text": text, "recommended": recommended}
+
+
 def decision(
     repo="repo-a",
     number=1,
     title="Do the thing",
     project="proj-a",
     source="label",
-    options=0,
-    recommended=False,
+    options=(),
+    options_problems=(),
 ):
     """One gathered decision as `needsyou.gather` returns it."""
     return {
@@ -99,8 +104,8 @@ def decision(
         "title": title,
         "project": project,
         "source": source,
-        "options": options,
-        "recommended": recommended,
+        "options": list(options),
+        "options_problems": list(options_problems),
     }
 
 
@@ -135,27 +140,105 @@ def item_of(section, kind):
     return found[0]
 
 
-class OptionsBlock(unittest.TestCase):
-    def test_counts_numbered_options(self):
-        body = "Pick one.\n\nOptions:\n1. cache on disk\n2. cache in memory\n3. no cache\n"
-        self.assertEqual(needsyou.options_block(body), (3, False))
-
-    def test_flags_a_recommended_option(self):
-        body = "Options:\n1. cache on disk (recommended)\n2. no cache\n"
-        self.assertEqual(needsyou.options_block(body), (2, True))
-
-    def test_no_block_reads_none(self):
-        self.assertIsNone(needsyou.options_block("Just do it."))
-        self.assertIsNone(needsyou.options_block(""))
-        self.assertIsNone(needsyou.options_block(None))
-
-    def test_a_header_with_no_options_reads_none(self):
-        self.assertIsNone(needsyou.options_block("Options:\n"))
-        self.assertIsNone(needsyou.options_block("Options:\nnotes, not options\n"))
-
+class OptionsBlockStopsAtABlankLine(unittest.TestCase):
     def test_stops_at_the_first_blank_line(self):
-        body = "Options:\n1. first\n2. second\n\n1. not an option, a later list\n"
-        self.assertEqual(needsyou.options_block(body), (2, False))
+        options, problems = needsyou.parse_options(
+            "Options:\n1. first\n2. second\n\n1. not an option, a later list\n"
+        )
+        self.assertEqual([option["number"] for option in options], [1, 2])
+        self.assertEqual(problems, [])
+
+
+class ParseOptions(unittest.TestCase):
+    """`needsyou.parse_options`: the one Options-block parser.
+
+    Each decision item carries its result as `options`: a list of
+    `{number, text, recommended}`; the second element names the data
+    problems the block carried.
+    """
+
+    def test_a_normal_block_lists_each_option(self):
+        options, problems = needsyou.parse_options(
+            "Pick one.\n\nOptions:\n1. cache on disk\n2. cache in memory (recommended)\n3. no cache\n"
+        )
+        self.assertEqual(
+            options,
+            [
+                {"number": 1, "text": "cache on disk", "recommended": False},
+                {"number": 2, "text": "cache in memory", "recommended": True},
+                {"number": 3, "text": "no cache", "recommended": False},
+            ],
+        )
+        self.assertEqual(problems, [])
+
+    def test_no_block_reads_an_empty_list(self):
+        self.assertEqual(needsyou.parse_options("Just do it."), ([], []))
+        self.assertEqual(needsyou.parse_options(""), ([], []))
+        self.assertEqual(needsyou.parse_options(None), ([], []))
+        self.assertEqual(needsyou.parse_options("Options:\n"), ([], []))
+        self.assertEqual(needsyou.parse_options("Options:\nnotes, not options\n"), ([], []))
+
+    def test_more_than_six_lines_keeps_the_first_six(self):
+        body = "Options:\n" + "".join(f"{number}. choice {number}\n" for number in range(1, 9))
+        options, problems = needsyou.parse_options(body)
+        self.assertEqual([option["number"] for option in options], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(len(problems), 1)
+
+    def test_a_second_recommended_marker_loses_and_is_reported(self):
+        options, problems = needsyou.parse_options(
+            "Options:\n1. disk (recommended)\n2. memory (recommended)\n3. tape\n"
+        )
+        self.assertEqual([option["recommended"] for option in options], [True, False, False])
+        self.assertEqual(len(problems), 1)
+
+    def test_crlf_line_endings_parse(self):
+        options, problems = needsyou.parse_options(
+            "Pick one.\r\n\r\nOptions:\r\n1. disk\r\n2. memory (recommended)\r\n"
+        )
+        self.assertEqual(
+            options,
+            [
+                {"number": 1, "text": "disk", "recommended": False},
+                {"number": 2, "text": "memory", "recommended": True},
+            ],
+        )
+        self.assertEqual(problems, [])
+
+    def test_a_block_in_a_comment_counts_when_the_body_has_none(self):
+        options, problems = needsyou.parse_options(
+            "No block here.", "A maintainer asks:\n\nOptions:\n1. disk\n2. memory\n"
+        )
+        self.assertEqual(
+            options,
+            [
+                {"number": 1, "text": "disk", "recommended": False},
+                {"number": 2, "text": "memory", "recommended": False},
+            ],
+        )
+        self.assertEqual(problems, [])
+
+    def test_the_body_wins_over_a_later_comment(self):
+        options, _ = needsyou.parse_options(
+            "Options:\n1. body choice\n", "Options:\n1. comment choice\n"
+        )
+        self.assertEqual([option["text"] for option in options], ["body choice"])
+
+    def test_hostile_text_is_stripped_from_option_text(self):
+        options, problems = needsyou.parse_options(
+            "Options:\n1. \x00disk\x07 \u202e(right to left)\n2. memory\x1b\n"
+        )
+        self.assertEqual([option["text"] for option in options], ["disk (right to left)", "memory"])
+        self.assertEqual(problems, [])
+
+    def test_paren_markers_and_case_variants_parse(self):
+        options, _ = needsyou.parse_options("OPTIONS:\n1) disk (Recommended)\n2) memory\n")
+        self.assertEqual(
+            options,
+            [
+                {"number": 1, "text": "disk", "recommended": True},
+                {"number": 2, "text": "memory", "recommended": False},
+            ],
+        )
 
 
 class LimitCodes(unittest.TestCase):
@@ -205,13 +288,20 @@ class DecisionItems(unittest.TestCase):
                 "do": "Answer on the ticket.",
                 "since": None,
                 "link": "#/t/repo-a/1",
+                "options": [],
+                "options_problems": [],
             },
         )
 
     def test_options_decision_counts_options(self):
+        options = [
+            option(1, "disk"),
+            option(2, "memory", recommended=True),
+            option(3, "tape"),
+        ]
         section = build(
             collected={
-                "decisions": [decision(source="options", options=3, recommended=True)],
+                "decisions": [decision(source="options", options=options)],
                 "claims": set(),
                 "failed_checks": {},
             }
@@ -221,19 +311,55 @@ class DecisionItems(unittest.TestCase):
             got["why"], "An Options block asks for a decision: 3 options, one recommended."
         )
         self.assertEqual(got["do"], "Answer on the ticket.")
+        self.assertEqual(got["options"], options)
+        self.assertEqual(got["options_problems"], [])
 
     def test_options_decision_without_a_recommendation(self):
+        options = [option(1, "disk"), option(2, "memory")]
         section = build(
             collected={
-                "decisions": [decision(source="options", options=2, recommended=False)],
+                "decisions": [decision(source="options", options=options)],
                 "claims": set(),
                 "failed_checks": {},
             }
         )
-        self.assertEqual(
-            item_of(section, "decision")["why"],
-            "An Options block asks for a decision: 2 options.",
+        got = item_of(section, "decision")
+        self.assertEqual(got["why"], "An Options block asks for a decision: 2 options.")
+        self.assertEqual(got["options"], options)
+
+    def test_options_problems_ride_the_item(self):
+        options = [option(1, "disk")]
+        section = build(
+            collected={
+                "decisions": [
+                    decision(
+                        source="options",
+                        options=options,
+                        options_problems=[
+                            "option 2 is also marked recommended; the first marker wins"
+                        ],
+                    )
+                ],
+                "claims": set(),
+                "failed_checks": {},
+            }
         )
+        got = item_of(section, "decision")
+        self.assertEqual(
+            got["options_problems"],
+            ["option 2 is also marked recommended; the first marker wins"],
+        )
+        self.assertEqual(got["options"], options)
+
+    def test_options_source_without_options_stays_unlisted(self):
+        section = build(
+            collected={
+                "decisions": [decision(source="options")],
+                "claims": set(),
+                "failed_checks": {},
+            }
+        )
+        self.assertEqual(section["items"], [])
 
     def test_unknown_sources_stay_unlisted(self):
         section = build(
@@ -854,6 +980,88 @@ class GatherWiring(unittest.TestCase):
             needsyou.gather(store=BreakingStore())
 
 
+class GatherComments(unittest.TestCase):
+    """`gather` reads the Options block from the body, then comments."""
+
+    def store(self, body=""):
+        from korapy import board
+
+        class FakeStore:
+            def items(self, state=None):
+                return [
+                    board.Item(
+                        repo="owner/repo-a",
+                        number=1,
+                        kind="issue",
+                        title="Pick a cache",
+                        body=body,
+                        state="open",
+                        author="op",
+                        labels=[],
+                        priority="",
+                        assignees=[],
+                        url="",
+                        tracker_updated_at=T0,
+                        fetched_at=T0,
+                        confidence=board.CONFIRMED,
+                        external=False,
+                        extra={},
+                        agent="",
+                        status="",
+                        from_fork=False,
+                    )
+                ]
+
+            def claim_of(self, repo, number):
+                return None
+
+        return FakeStore()
+
+    def test_a_block_in_a_comment_counts_when_the_body_has_none(self):
+        from korapy import needsyou
+
+        found = needsyou.gather(
+            store=self.store(),
+            project_by_repo={"owner/repo-a": "proj-a"},
+            comments_for=lambda repo, number: (
+                "A maintainer asks:\n\nOptions:\n1. disk\n2. memory\n",
+            ),
+        )
+        self.assertEqual(len(found["decisions"]), 1)
+        row = found["decisions"][0]
+        self.assertEqual(row["source"], "options")
+        self.assertEqual(
+            row["options"],
+            [
+                {"number": 1, "text": "disk", "recommended": False},
+                {"number": 2, "text": "memory", "recommended": False},
+            ],
+        )
+        self.assertEqual(row["options_problems"], [])
+
+    def test_the_body_wins_over_a_comment(self):
+        from korapy import needsyou
+
+        found = needsyou.gather(
+            store=self.store("Options:\n1. body choice\n"),
+            project_by_repo={"owner/repo-a": "proj-a"},
+            comments_for=lambda repo, number: ("Options:\n1. comment choice\n",),
+        )
+        self.assertEqual(
+            [option["text"] for option in found["decisions"][0]["options"]],
+            ["body choice"],
+        )
+
+    def test_no_comment_reader_reads_the_body_only(self):
+        from korapy import needsyou
+
+        found = needsyou.gather(
+            store=self.store(),
+            project_by_repo={"owner/repo-a": "proj-a"},
+        )
+        self.assertEqual(found["decisions"], [])
+
+
 class NeedsYouBuild(unittest.TestCase):
     def test_build_carries_a_ready_section(self):
         rows = view((entry("a1"), "live"))
@@ -975,10 +1183,20 @@ class FixtureContract(ServeCase):
         self.assertTrue(items)
         for item in items:
             self.assertEqual(
-                set(item),
+                set(item) - {"options", "options_problems"},
                 {"kind", "project", "ref", "title", "why", "do", "since", "link"},
                 item.get("ref"),
             )
+            if item["kind"] == "decision":
+                self.assertIsInstance(item["options"], list)
+                self.assertTrue(item["options"])
+                for option in item["options"]:
+                    self.assertEqual(set(option), {"number", "text", "recommended"})
+                    self.assertIsInstance(option["number"], int)
+                    self.assertIsInstance(option["text"], str)
+                    self.assertTrue(option["text"])
+                    self.assertIsInstance(option["recommended"], bool)
+                self.assertIsInstance(item["options_problems"], list)
             self.assertIn(item["kind"], needsyou.KINDS)
             self.assertTrue(item["project"] is None or isinstance(item["project"], str))
             self.assertIsInstance(item["ref"], str)

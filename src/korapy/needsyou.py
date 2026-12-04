@@ -61,25 +61,47 @@ _DECISION_SOURCES = ("label", "options")
 #: The needs-decision label, through `tracker`, the one owner of the name.
 _NEEDS_DECISION = tracker.NEEDS_DECISION
 
+#: At most 6 numbered lines per Options block: the decision
+#: protocol in `AGENTS.md` writes at most 6, one marked recommended.
+MAX_OPTIONS = 6
+
 _OPTION_HEADER = _re.compile(r"^\s*options\s*:\s*$", _re.IGNORECASE)
-_OPTION_LINE = _re.compile(r"^\s*\d+[.)]\s+\S")
+_OPTION_LINE = _re.compile(r"^\s*(\d+)[.)]\s+(\S.*)$")
 _RECOMMENDED = _re.compile(r"\(recommended\)", _re.IGNORECASE)
 
+#: Control bytes plus the bidirectional override range: the same
+#: ranges the web `cleanText` drops, so server text and displayed
+#: text agree, and the TUI `clean` (which drops every control) agrees
+#: on every control byte too.
+_CLEAN_RE = _re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]"
+)
 
-def options_block(body):
-    """An Options block as `(count, recommended)`, else None. Pure.
 
-    The header is a line reading `Options:` (case-insensitive); the
-    options are the numbered lines (`1.` or `1)`) that follow it up to
-    the first blank or non-option line, like the decision protocol in
-    `AGENTS.md` writes them. `recommended` is whether any option line
-    carries `(recommended)`. A header with no option lines, or no
-    header at all, reads None, never a zero-option decision.
+def clean_text(text):
+    """`text` without control or bidirectional-override characters. Pure.
+
+    The one cleaner for external strings this module parses: every
+    option text goes through it, so hostile ticket text can never
+    smuggle cursor or override bytes past the snapshot.
     """
-    if not isinstance(body, str) or not body:
-        return None
+    if not isinstance(text, str) or not text:
+        return ""
+    return _CLEAN_RE.sub("", text)
+
+
+def _block_lines(text):
+    """The consecutive option lines after the first Options header.
+
+    `(lines, started)`: `started` is whether any line read `Options:`
+    (case-insensitive); `lines` are the numbered lines (`1.` or `1)`)
+    that follow it up to the first blank or non-option line, like the
+    decision protocol in `AGENTS.md` writes them. No header, or a
+    header with no option lines, reads `([], False)`, never a
+    zero-option decision.
+    """
     found = None
-    for line in body.splitlines():
+    for line in text.splitlines():
         if found is None:
             if _OPTION_HEADER.match(line):
                 found = []
@@ -88,8 +110,63 @@ def options_block(body):
             break
         found.append(line)
     if not found:
-        return None
-    return (len(found), any(_RECOMMENDED.search(line) for line in found))
+        return [], False
+    return found, True
+
+
+def parse_options(*texts):
+    """One Options block as `(options, problems)`. Pure.
+
+    The one parser for Options blocks: each decision item carries its
+    result as `options`, a list of `{number, text, recommended}`. The
+    texts scan in order (the ticket body, then its comments) and the
+    first text carrying a block wins, so a block a maintainer posted
+    as a comment counts when the body has none. `text` is the option
+    words with the `(recommended)` marker removed and control bytes
+    stripped through `clean_text`; `number` is the written number.
+    At most `MAX_OPTIONS` lines list: extras drop out and the drop is
+    reported. The first `(recommended)` marker wins; each extra marker
+    is reported. `problems` names each report; a clean block reads no
+    problems, and no block anywhere reads `([], [])`.
+    """
+    for text in texts:
+        if not isinstance(text, str) or not text:
+            continue
+        lines, started = _block_lines(text)
+        if not started:
+            continue
+        options = []
+        problems = []
+        winners = 0
+        for line in lines:
+            if len(options) >= MAX_OPTIONS:
+                continue
+            match = _OPTION_LINE.match(line)
+            if match is None:
+                continue
+            number = int(match.group(1))
+            raw = match.group(2)
+            recommended = bool(_RECOMMENDED.search(raw))
+            if recommended:
+                winners += 1
+                if winners > 1:
+                    problems.append(
+                        f"option {number} is also marked recommended; the first marker wins"
+                    )
+                    recommended = False
+            options.append(
+                {
+                    "number": number,
+                    "text": clean_text(_RECOMMENDED.sub("", raw)).strip(),
+                    "recommended": recommended,
+                }
+            )
+        dropped = len(lines) - len(options)
+        if dropped:
+            word = "option" if dropped == 1 else "options"
+            problems.append(f"{dropped} {word} past the first {MAX_OPTIONS} ignored")
+        return options, problems
+    return [], []
 
 
 def format_span(seconds):
@@ -208,13 +285,25 @@ def _decision_items(decisions):
         ref = f"{repo}#{number}"
         if source == "options":
             options = entry.get("options")
-            if isinstance(options, bool) or not isinstance(options, int) or options < 1:
+            if not isinstance(options, list) or not options:
                 continue
-            word = "option" if options == 1 else "options"
-            rec = ", one recommended" if entry.get("recommended") is True else ""
-            why = f"An Options block asks for a decision: {options} {word}{rec}."
+            count = len(options)
+            word = "option" if count == 1 else "options"
+            rec = (
+                ", one recommended"
+                if any(
+                    isinstance(option, dict) and option.get("recommended") is True
+                    for option in options
+                )
+                else ""
+            )
+            why = f"An Options block asks for a decision: {count} {word}{rec}."
         else:
             why = "The needs-decision label asks for a decision; the loop will not start it."
+            options = []
+        problems = entry.get("options_problems")
+        if not isinstance(problems, list):
+            problems = []
         items.append(
             {
                 "kind": "decision",
@@ -225,6 +314,8 @@ def _decision_items(decisions):
                 "do": "Answer on the ticket.",
                 "since": None,
                 "link": f"#/t/{repo}/{number}",
+                "options": options if source == "options" else [],
+                "options_problems": [str(problem) for problem in problems],
             }
         )
     return items
@@ -612,7 +703,7 @@ def build_section(
     return {"items": items, "verdict": _verdict(items, running, waiting, _held_count(holds))}
 
 
-def gather(*, store=None, project_by_repo=None):
+def gather(*, store=None, project_by_repo=None, comments_for=None):
     """The decision inputs from the host's board store.
 
     `store` is a board store (None opens the host's and closes it
@@ -621,7 +712,12 @@ def gather(*, store=None, project_by_repo=None):
     them. `project_by_repo` maps tracker
     repos to project names (None resolves it from the registered
     projects through `repomaps.production_repo_maps`, so the section
-    and the dispatch pass never disagree on who drives what). Only open
+    and the dispatch pass never disagree on who drives what).
+    `comments_for(repo, number)` reads one ticket's comment bodies
+    oldest first (None reads no comments: the snapshot stays offline
+    and a block a maintainer posted as a comment waits for a caller
+    that can read it). The Options block scans the body, then the
+    comments, and the first block wins. Only open
     tickets list: a closed ticket with the label is decided already. A
     tracker repo two projects drive reads as the first project by
     name, so no decision double-counts. `failed_checks` reads empty:
@@ -637,7 +733,7 @@ def gather(*, store=None, project_by_repo=None):
         if not os.path.exists(board.db_path()):
             return {"decisions": [], "claims": set(), "failed_checks": {}}
         with board.open_store() as owned:
-            return gather(store=owned, project_by_repo=project_by_repo)
+            return gather(store=owned, project_by_repo=project_by_repo, comments_for=comments_for)
     if project_by_repo is None:
         registered = projects.load_all()
         project_by_repo = {}
@@ -655,15 +751,22 @@ def gather(*, store=None, project_by_repo=None):
         if held is not None:
             claims.add((issue.repo, issue.number))
         labels = issue.labels if isinstance(issue.labels, list) else []
-        options = options_block(issue.body)
+        bodies = [issue.body]
+        if comments_for is not None:
+            try:
+                comments = comments_for(issue.repo, issue.number)
+            except Exception:
+                comments = ()
+            if isinstance(comments, (list, tuple)):
+                bodies.extend(comments)
+        options, problems = parse_options(*bodies)
         source = None
-        if options is not None:
+        if options:
             source = "options"
         elif _NEEDS_DECISION in labels:
             source = "label"
         if source is None:
             continue
-        count, recommended = options if options is not None else (0, False)
         decisions.append(
             {
                 "repo": issue.repo,
@@ -672,8 +775,8 @@ def gather(*, store=None, project_by_repo=None):
                 "title": issue.title if isinstance(issue.title, str) else "",
                 "project": project_by_repo.get(issue.repo),
                 "source": source,
-                "options": count,
-                "recommended": recommended,
+                "options": options,
+                "options_problems": problems,
             }
         )
     decisions.sort(key=lambda entry: (entry["project"] or "", entry["repo"], entry["number"]))

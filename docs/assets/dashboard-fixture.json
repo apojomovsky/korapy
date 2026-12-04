@@ -1,5 +1,5 @@
 {
- "schema_version": 11,
+ "schema_version": 12,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
@@ -388,6 +388,37 @@
    "board_matches": true
   }
  ],
+ "pipeline": {
+  "total": {
+   "queued": 2,
+   "blocked": 1,
+   "working": 2,
+   "in review": 1,
+   "fixing": 1,
+   "shipping": 1,
+   "merged": 1
+  },
+  "by_project": {
+   "proj-a": {
+    "queued": 2,
+    "blocked": 0,
+    "working": 1,
+    "in review": 1,
+    "fixing": 1,
+    "shipping": 0,
+    "merged": 1
+   },
+   "proj-b": {
+    "queued": 0,
+    "blocked": 1,
+    "working": 1,
+    "in review": 0,
+    "fixing": 0,
+    "shipping": 1,
+    "merged": 0
+   }
+  }
+ },
  "projects": [
   {
    "name": "proj-a",
@@ -408,7 +439,25 @@
     "why": "An Options block asks for a decision: 3 options, one recommended.",
     "do": "Answer on the ticket.",
     "since": null,
-    "link": "#/t/repo-a/38"
+    "link": "#/t/repo-a/38",
+    "options": [
+     {
+      "number": 1,
+      "text": "cache on disk",
+      "recommended": false
+     },
+     {
+      "number": 2,
+      "text": "cache in memory",
+      "recommended": true
+     },
+     {
+      "number": 3,
+      "text": "no cache",
+      "recommended": false
+     }
+    ],
+    "options_problems": []
   },
   {
     "kind": "agent-lost",
