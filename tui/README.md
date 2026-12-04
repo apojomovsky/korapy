@@ -34,6 +34,9 @@ Search and the command line:
 - `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
   `TERM=linux` falls back to it automatically. The fallback resolves
   once at startup, alongside the theme and the colour depth.
+  A zero-width-joiner family emoji measures 2 columns in display
+  width but some terminals draw 4, so its row can drift;
+  `--ascii` is the way out.
 - `--theme dark|light|auto` picks the theme (`auto` reads
   `COLORFGBG`, defaulting to dark). The theme really recolors the
   screen: status hues, the focused title and the needs-you rows
