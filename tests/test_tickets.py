@@ -532,6 +532,108 @@ class SectionShape(unittest.TestCase):
         )
 
 
+class PipelineCounts(unittest.TestCase):
+    """`tickets.pipeline_counts`: the one server count behind Home.
+
+    The snapshot carries the counts as one object; the web dashboard
+    and the terminal read that field instead of counting rows
+    themselves.
+    """
+
+    def test_empty_rows_read_zero_everywhere(self):
+        from korapy import tickets
+
+        self.assertEqual(
+            tickets.pipeline_counts([]),
+            {
+                "total": dict.fromkeys(tickets.STAGES, 0),
+                "by_project": {},
+            },
+        )
+
+    def test_counts_group_by_stage_and_project(self):
+        from korapy import tickets
+
+        rows = [
+            {"stage": "queued", "project": "proj-a"},
+            {"stage": "queued", "project": "proj-a"},
+            {"stage": "working", "project": "proj-a"},
+            {"stage": "blocked", "project": "proj-b"},
+            {"stage": "merged", "project": "proj-b"},
+        ]
+        self.assertEqual(
+            tickets.pipeline_counts(rows),
+            {
+                "total": {
+                    "queued": 2,
+                    "blocked": 1,
+                    "working": 1,
+                    "in review": 0,
+                    "fixing": 0,
+                    "shipping": 0,
+                    "merged": 1,
+                },
+                "by_project": {
+                    "proj-a": {
+                        "queued": 2,
+                        "blocked": 0,
+                        "working": 1,
+                        "in review": 0,
+                        "fixing": 0,
+                        "shipping": 0,
+                        "merged": 0,
+                    },
+                    "proj-b": {
+                        "queued": 0,
+                        "blocked": 1,
+                        "working": 0,
+                        "in review": 0,
+                        "fixing": 0,
+                        "shipping": 0,
+                        "merged": 1,
+                    },
+                },
+            },
+        )
+
+    def test_total_keys_follow_pipeline_order(self):
+        from korapy import tickets
+
+        self.assertEqual(list(tickets.pipeline_counts([])["total"]), list(tickets.STAGES))
+
+    def test_unknown_stages_count_nowhere(self):
+        from korapy import tickets
+
+        counts = tickets.pipeline_counts(
+            [
+                {"stage": "limbo", "project": "proj-a"},
+                {"stage": "queued", "project": "proj-a"},
+            ]
+        )
+        self.assertEqual(counts["total"]["queued"], 1)
+        self.assertEqual(sum(counts["total"].values()), 1)
+
+    def test_rows_without_a_project_count_in_the_total_only(self):
+        from korapy import tickets
+
+        counts = tickets.pipeline_counts(
+            [
+                {"stage": "queued", "project": None},
+                {"stage": "queued", "project": ""},
+                {"stage": "queued"},
+            ]
+        )
+        self.assertEqual(counts["total"]["queued"], 3)
+        self.assertEqual(counts["by_project"], {})
+
+    def test_malformed_rows_count_nowhere(self):
+        from korapy import tickets
+
+        counts = tickets.pipeline_counts([None, "queued", {"stage": None}, {"project": "p"}])
+        self.assertEqual(sum(counts["total"].values()), 0)
+        self.assertEqual(counts["by_project"], {})
+
+
 class LinkPulls(unittest.TestCase):
     def test_pr_rows_link_through_close_keywords(self):
         from korapy import tickets
@@ -721,7 +823,7 @@ class SnapshotContract(unittest.TestCase):
             resources_view={},
             tickets_view=rows,
         )
-        self.assertEqual(doc["schema_version"], 11)
+        self.assertEqual(doc["schema_version"], 12)
         self.assertEqual(doc["tickets"], rows)
 
     def test_missing_tickets_view_errors_the_section(self):
