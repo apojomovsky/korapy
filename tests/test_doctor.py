@@ -1943,6 +1943,187 @@ class BackfillDuplicates(unittest.TestCase):
         self.assertEqual(doctor.exit_code(checks), 1)
 
 
+def backfill_view(**overrides):
+    view = {
+        "enabled": True,
+        "min_free_slots": 1,
+        "max_per_pass": 3,
+        "max_per_day": 20,
+        "classes": ["low"],
+        "require_green": True,
+        "used": 0,
+        "cap": 20,
+        "day": "2026-12-03",
+    }
+    view.update(overrides)
+    return view
+
+
+def summary_event(released, held, skipped, free, top):
+    return {
+        "event": "backfill-summary",
+        "at": NOW,
+        "released": released,
+        "held": held,
+        "skipped": dict(skipped),
+        "free": dict(free),
+        "used": 0,
+        "cap": 20,
+        "top": top,
+    }
+
+
+def backfill_row(checks):
+    return next(check for check in checks if check.name == "backfill")
+
+
+class BackfillRow(unittest.TestCase):
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("backfill", names(doctor.run_checks(env())))
+
+    def test_unreadable_view_fails(self):
+        checks = doctor.run_checks(env(backfill_view={"error": "no settings"}))
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertIn("no settings", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+    def test_disabled_backfill_reads_ok(self):
+        checks = doctor.run_checks(env(backfill_view=backfill_view(enabled=False)), now=NOW)
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("disabled", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_enabled_backfill_without_a_pass_reads_ok(self):
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=[]), now=NOW)
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("no pass has reported", row.detail)
+
+    def test_recent_release_reads_ok_with_the_count(self):
+        tail = [
+            summary_event(2, 2, {}, {"acme": 6}, None),
+            {"event": "pass_end", "at": NOW},
+        ]
+        checks = doctor.run_checks(
+            env(backfill_view=backfill_view(used=2), journal_tail=tail), now=NOW
+        )
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("released 2", row.detail)
+        self.assertIn("2/20", row.detail)
+
+    def test_quiet_streak_with_slots_and_held_tickets_warns(self):
+        tail = [
+            summary_event(0, 12, {"no-free-slot": 12}, {"acme": 0}, "no-free-slot"),
+            summary_event(0, 12, {"branch-not-green": 12}, {"acme": 3}, "branch-not-green"),
+            summary_event(0, 10, {"branch-not-green": 10}, {"acme": 3}, "branch-not-green"),
+        ]
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=tail), now=NOW)
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("3 passes", row.detail)
+        self.assertIn("branch-not-green", row.detail)
+        self.assertIn("drive --plan", row.fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_short_streak_still_warns_while_tickets_wait(self):
+        tail = [
+            summary_event(0, 4, {"daily-bound": 4}, {"acme": 2}, "daily-bound"),
+        ]
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=tail), now=NOW)
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("1 pass", row.detail)
+        self.assertIn("daily-bound", row.detail)
+
+    def test_streak_broken_by_a_release_reads_ok(self):
+        tail = [
+            summary_event(1, 3, {"no-free-slot": 2}, {"acme": 0}, "no-free-slot"),
+            summary_event(0, 2, {"no-free-slot": 2}, {"acme": 0}, "no-free-slot"),
+            summary_event(0, 2, {"no-free-slot": 2}, {"acme": 0}, "no-free-slot"),
+        ]
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=tail), now=NOW)
+        self.assertEqual(backfill_row(checks).status, "ok")
+
+    def test_zero_releases_without_free_slots_reads_ok(self):
+        tail = [
+            summary_event(0, 5, {"no-free-slot": 5}, {"acme": 0}, "no-free-slot"),
+            summary_event(0, 5, {"no-free-slot": 5}, {"acme": 0}, "no-free-slot"),
+            summary_event(0, 5, {"no-free-slot": 5}, {"acme": 0}, "no-free-slot"),
+        ]
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=tail), now=NOW)
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("no-free-slot", row.detail)
+
+    def test_zero_releases_without_held_tickets_reads_ok(self):
+        tail = [
+            summary_event(0, 0, {}, {"acme": 3}, None),
+            summary_event(0, 0, {}, {"acme": 3}, None),
+            summary_event(0, 0, {}, {"acme": 3}, None),
+        ]
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=tail), now=NOW)
+        self.assertEqual(backfill_row(checks).status, "ok")
+
+
+class LoadBackfillView(unittest.TestCase):
+    def mapping(self, **overrides):
+        values = {
+            "drive.backfill.enabled": True,
+            "drive.backfill.min_free_slots": 1,
+            "drive.backfill.max_per_pass": 3,
+            "drive.backfill.max_per_day": 20,
+            "drive.backfill.classes": "low",
+            "drive.backfill.require_green_default_branch": True,
+        }
+        values.update(overrides)
+        return values
+
+    def test_no_settings_means_no_row(self):
+        self.assertIsNone(doctor.load_backfill_view(None))
+
+    def test_view_carries_the_config_and_the_day_count(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-view-") as tmp:
+            path = os.path.join(tmp, "backfill-day.json")
+            view = doctor.load_backfill_view(self.mapping(), day_path=path, today="2026-12-03")
+        self.assertEqual(
+            view,
+            {
+                "enabled": True,
+                "min_free_slots": 1,
+                "max_per_pass": 3,
+                "max_per_day": 20,
+                "classes": ["low"],
+                "require_green": True,
+                "used": 0,
+                "cap": 20,
+                "day": "2026-12-03",
+            },
+        )
+
+    def test_disabled_config_still_loads(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-view-") as tmp:
+            path = os.path.join(tmp, "backfill-day.json")
+            view = doctor.load_backfill_view(
+                self.mapping(**{"drive.backfill.enabled": False}),
+                day_path=path,
+                today="2026-12-03",
+            )
+        self.assertFalse(view["enabled"])
+
+    def test_bad_setting_loads_an_error(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-view-") as tmp:
+            path = os.path.join(tmp, "backfill-day.json")
+            view = doctor.load_backfill_view(
+                self.mapping(**{"drive.backfill.min_free_slots": 0}),
+                day_path=path,
+                today="2026-12-03",
+            )
+        self.assertIn("error", view)
+
+
 def outbox_with(directory, *specs):
     """A temp store holding queued writes: specs are (number, age_s[, repo])."""
     from korapy import board as store

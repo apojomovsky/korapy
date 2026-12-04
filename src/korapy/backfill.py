@@ -14,10 +14,14 @@ starts them.
 
 Pure cores, thin seams: `parse_classes`, `free_slots`,
 `ineligible_reason`, `duplicate_groups`, `pick` and `why_line` are
-pure over plain data; `release` takes the tracker seam, and the
-daily count reads one small JSON file through the path the caller
-passes in. Duplicate tickets (same title and body hash as another
-open ticket) never release: the pass reports each group once.
+pure over plain data; `skip_category`, `skip_counts`,
+`top_category`, `summary_line` and `summary_event` fold one
+decision into the counts, the log line and the journal row the
+pass, `--plan`, `why` and `doctor` share; `release` takes the
+tracker seam, and the daily count reads one small JSON file
+through the path the caller passes in. Duplicate tickets (same
+title and body hash as another open ticket) never release: the
+pass reports each group once.
 """
 
 import hashlib
@@ -40,6 +44,11 @@ RELEASE_COMMENT = "released by backfill: {free} free slots, no startable work"
 #: Shape of the day's release count file, resolved through
 #: `drivestate.backfill_day_path` (the one owner of drive state
 #: paths) by the pass: `{"day": "YYYY-MM-DD", "used": n}`.
+
+#: The journal event one backfill decision writes: the pass journals
+#: it, `doctor` reads the quiet streak through it, and `why` reads
+#: the last stand-down through it. Spelled once, read everywhere.
+SUMMARY_EVENT = "backfill-summary"
 
 
 def _nonnegative_int(value, name):
@@ -539,6 +548,120 @@ def why_line(
     if reason is not None:
         return f"held: backfill not eligible: {reason}"
     return "held: eligible for backfill, waiting for slot"
+
+
+def skip_category(reason) -> str:
+    """The summary bucket for one `pick` skip reason. Pure.
+
+    Every reason `pick` reports lands in exactly one bucket, so the
+    summary counts always add to the skipped total; anything new
+    reads `other` instead of vanishing. The one vocabulary for the
+    verdict: the pass summary, the plan preview and the doctor row
+    read through this, never a re-spelled substring.
+    """
+    if not isinstance(reason, str) or not reason:
+        return "other"
+    if "backfill disabled" in reason:
+        return "disabled"
+    if "startable work exists" in reason:
+        return "startable-exists"
+    if "free slots" in reason:
+        return "no-free-slot"
+    if "daily bound" in reason:
+        return "daily-bound"
+    if "duplicate of another open ticket" in reason:
+        return "duplicate"
+    if "not held by" in reason:
+        return "not-held"
+    if "not in backfill classes" in reason:
+        return "label-class"
+    if "blocked label" in reason:
+        return "blocked-label"
+    if "overlaps a claimed or running" in reason:
+        return "area-overlap"
+    if "one per distinct area" in reason:
+        return "area-per-pass"
+    if "default branch is" in reason:
+        return "branch-not-green"
+    if "per-pass bound" in reason:
+        return "per-pass-bound"
+    return "other"
+
+
+def skip_counts(found) -> dict:
+    """The skip reasons of one decision folded into buckets. Pure."""
+    counts: dict = {}
+    for _, reason in found.skipped or ():
+        bucket = skip_category(reason)
+        counts[bucket] = counts.get(bucket, 0) + 1
+    return counts
+
+
+def top_category(counts) -> str | None:
+    """The most common skip bucket, ties broken alphabetically. Pure."""
+    if not counts:
+        return None
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+
+def summary_line(found, *, free_slots, config, used_today, preview=False) -> str:
+    """The one line every pass logs for its backfill decision. Pure.
+
+    Held, released (or would-release in a preview), the skip counts
+    per bucket, the free slots per project and the daily bound with
+    its used count, so a pass that releases nothing still explains
+    itself in one line.
+    """
+    counts = skip_counts(found)
+    held = len(found.picked or ()) + len(found.skipped or ())
+    released = len(found.picked or ())
+    if counts:
+        ordered = sorted(counts, key=lambda bucket: (-counts[bucket], bucket))
+        skipped = "skipped=" + ",".join(f"{bucket}:{counts[bucket]}" for bucket in ordered)
+    else:
+        skipped = "skipped=-"
+    slots = free_slots if isinstance(free_slots, dict) else {}
+    if slots:
+        free = "free=" + ",".join(f"{project}:{slots[project]}" for project in sorted(slots))
+    else:
+        free = "free=-"
+    if config.max_per_day > 0:
+        daily = f"daily={used_today}/{config.max_per_day}"
+    else:
+        daily = f"daily={used_today}/off"
+    verb = "would-release" if preview else "released"
+    head = "backfill: preview:" if preview else "backfill: summary:"
+    return f"{head} held={held} {verb}={released} {skipped} {free} {daily}"
+
+
+def summary_event(found, *, free_slots, config, used_today, released, at) -> dict:
+    """One decision as a journal row: counts the doctor streak reads. Pure.
+
+    JSON-safe plain data: the release count, the held total, the
+    skip counts per bucket, the free slots per project, the daily
+    bound with its used count and the top bucket, stamped with the
+    pass clock `at`.
+    """
+    slots = free_slots if isinstance(free_slots, dict) else {}
+    free: dict = {}
+    for project in sorted(slots):
+        try:
+            free[str(project)] = int(slots[project])
+        except (TypeError, ValueError):
+            free[str(project)] = 0
+    counts = skip_counts(found)
+    held = len(found.picked or ()) + len(found.skipped or ())
+    return {
+        "event": SUMMARY_EVENT,
+        "at": at,
+        "released": int(released),
+        "held": held,
+        "skipped": counts,
+        "free": free,
+        "used": used_today,
+        "cap": config.max_per_day,
+        "top": top_category(counts),
+    }
 
 
 def release_comment_text(free) -> str:
