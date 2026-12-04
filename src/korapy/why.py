@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from korapy import board, drive, freeze, paths, prompts, registry, reviewrecord, settings
+from korapy import backfill, board, drive, freeze, paths, prompts, registry, reviewrecord, settings
 
 OK, NO, USAGE = 0, 1, 4
 
@@ -104,6 +104,7 @@ def explain(
     journal=(),
     now=0.0,
     fleet=None,
+    backfill=None,
 ):
     """The ticket's joined document from plain reader data. Pure.
 
@@ -114,7 +115,9 @@ def explain(
     but it is often why nothing moves. `fleet` is the starvation
     reading (the active episode, or the loader's error): it never
     marks the ticket known either, but names the fleet state when a
-    waiting ticket's reason is idle capacity.
+    waiting ticket's reason is idle capacity. `backfill` is the
+    backfill line for a held ticket (eligible-and-waiting or the
+    static reason it is not): it never marks the ticket known either.
     """
     agents = [dict(entry, age_s=_age(entry.get("last_seen"), now)) for entry in agents or ()]
     journal = list(journal or ())
@@ -143,6 +146,7 @@ def explain(
         "merge": merge,
         "journal": journal,
         "fleet": fleet,
+        "backfill": backfill,
     }
     return doc
 
@@ -189,6 +193,9 @@ def render_text(doc):
         lines.append("plan: none")
     else:
         lines.append(f"plan: {plan['project']} {plan['verdict']} ({plan['reason']})")
+    backfill = doc.get("backfill")
+    if isinstance(backfill, str) and backfill:
+        lines.append(f"backfill: {backfill}")
     claim = doc.get("claim")
     if claim is None:
         lines.append("claim: none")
@@ -316,6 +323,10 @@ class Seams:
     #: The fleet starvation reading (`doctor.load_starvation_view` in
     #: production, plain data in tests): None reads as no fleet line.
     starvation: Callable[[], object] = lambda: None
+    #: The backfill line for a held ticket
+    #: (`_production_backfill` in production, plain data in tests):
+    #: None reads as no backfill line.
+    backfill: Callable[[Setup, list, int, object], object] = lambda _s, _t, _n, _p: None
 
 
 def _production_forge():
@@ -510,6 +521,96 @@ def _production_starvation():
         return {"error": f"starvation check unavailable: {problem}"}
 
 
+def _host_backfill_config():
+    """The host backfill config, or None when unreadable. Fail-soft read.
+
+    `why` never fails on backfill settings: a broken host file reads
+    as no line, while the drive pass itself still fails closed on the
+    same values.
+    """
+    try:
+        table = settings.read_host()
+    except Exception:
+        return None, None
+    if not isinstance(table, dict):
+        return None, None
+    hold_label = table.get("board.hold_label")
+    if not isinstance(hold_label, str) or not hold_label:
+        hold_label = None
+    mapping = {}
+    for key, setting in settings.REGISTRY.items():
+        if not key.startswith("drive.backfill."):
+            continue
+        mapping[key] = table.get(key, setting.default)
+    try:
+        return backfill.config_from_mapping(mapping), hold_label
+    except backfill.BackfillError:
+        return None, None
+
+
+def _production_backfill(setup, trackers, number, plan):
+    """The backfill line for a held ticket from the store rows, else None.
+
+    Read-only: store rows only, never the tracker. Any unreadable
+    input reads as no line, so a missing store or host config never
+    fails `why`.
+    """
+    config, hold_label = _host_backfill_config()
+    if config is None or not config.enabled:
+        return None
+    try:
+        rows = setup.store.items(state="open")
+    except Exception:
+        return None
+    want = set(trackers or ())
+    mine = None
+    keys = []
+    for item in rows or ():
+        repo = getattr(item, "repo", "")
+        if repo not in want:
+            continue
+        try:
+            num = int(getattr(item, "number", 0))
+        except (TypeError, ValueError):
+            continue
+        title = getattr(item, "title", "")
+        body = getattr(item, "body", "")
+        keys.append(
+            backfill.OpenTicket(
+                repo=repo,
+                number=num,
+                title=title if isinstance(title, str) else "",
+                body_hash=backfill.body_hash(body),
+            )
+        )
+        if num == number and mine is None:
+            mine = item
+    if mine is None:
+        return None
+    labels = getattr(mine, "labels", None) or ()
+    if (hold_label or backfill.iface.HOLD_LABEL) not in list(labels):
+        return None
+    label_priority = getattr(mine, "priority", "")
+    extra = getattr(mine, "extra", None)
+    priority = board.effective_priority(
+        label_priority if isinstance(label_priority, str) else "",
+        extra if isinstance(extra, dict) else {},
+    )
+    title = getattr(mine, "title", "")
+    ticket = backfill.HeldTicket(
+        project="",
+        repo=mine.repo,
+        number=number,
+        priority=priority,
+        labels=tuple(labels),
+        areas=(),
+        title=title if isinstance(title, str) else "",
+        body_hash=backfill.body_hash(getattr(mine, "body", "")),
+    )
+    dup_keys = {group.key for group in backfill.duplicate_groups(keys)}
+    return backfill.static_why_line(ticket, config, duplicate_keys=dup_keys, hold_label=hold_label)
+
+
 def production_seams():
     """The live readers: store, local state and the default-branch gate.
 
@@ -527,6 +628,7 @@ def production_seams():
         journal=_production_journal,
         now=time.time,
         starvation=_production_starvation,
+        backfill=_production_backfill,
     )
 
 
@@ -565,11 +667,12 @@ def cmd_why(args, seams=None):
         if setup.note is not None:
             print(f"korapy why: {setup.note}", file=sys.stderr)
         moment = seams.now()
+        plan = seams.plan_row(setup, trackers, number)
         doc = explain(
             repo,
             number,
             paused=setup.paused,
-            plan=seams.plan_row(setup, trackers, number),
+            plan=plan,
             claim=seams.claim(setup, trackers, number),
             agents=seams.agents(setup, repo, number, trackers, local),
             session=seams.session(setup, local, number),
@@ -578,6 +681,7 @@ def cmd_why(args, seams=None):
             journal=seams.journal(setup, trackers, number, last),
             now=moment,
             fleet=seams.starvation(),
+            backfill=seams.backfill(setup, trackers, number, plan),
         )
     except SetupError as problem:
         print(f"korapy why: {problem}", file=sys.stderr)

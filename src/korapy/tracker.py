@@ -328,11 +328,13 @@ class Tracker(Protocol):
         """
         ...
 
-    def remove_label(self, repo: str, number: int, label: str) -> None:
-        """Remove one decision label from an item, for the decision protocol only.
+    def remove_label(self, repo: str, number: int, label: str, *, hold_label=None) -> None:
+        """Remove one loop-owned label from an item, for the protocols only.
 
         The decision verb calls this with the single needs-decision label;
-        any other name is refused with ``ValueError``. Removing a label the
+        the backfill calls it with the resolved hold label (``hold_label``,
+        None reading as the default) to release a held ticket. Any other
+        name is refused with ``ValueError``. Removing a label the
         item does not carry succeeds, so a retry converges instead of
         failing on its own earlier write. A failed call raises
         ``TrackerError``; a rate-limit answer raises ``TrackerRateLimited``
@@ -622,9 +624,12 @@ def _spec_error(text: str) -> ValueError:
     return ValueError(text)
 
 
-def _split_spec_repo(repo: str) -> tuple[str, str]:
+def _split_spec_repo(repo: object) -> tuple[str, str]:
     """``(owner, name)`` for a tracker repo, else ``ValueError``."""
-    # The one caller passes the validated `repo: str`, so no shape check here.
+    # `object` on purpose: misuse reads as `ValueError` (exit 4), never a
+    # bare `AttributeError`, and the guard below stays a live check, not a dead one.
+    if not isinstance(repo, str):
+        raise _spec_error(f"bad board repo {repo!r}: want 'owner/name'")
     parts = repo.split("/")
     if len(parts) != 2 or not all(parts):
         raise _spec_error(f"bad board repo {repo!r}: want 'owner/name'")
