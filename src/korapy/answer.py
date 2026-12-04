@@ -18,10 +18,11 @@ lock, so two concurrent answers of the same ticket can each post.
 
 Tickets go through the tracker, the seam every ticket write uses;
 only the GitHub adapter calls `gh`. The Options parse lives in
-`options`, the one owner of the block, imported here and by the
-needs-you section alike. Both the chosen option and the free text
-ride through the same cleaner, so hostile text reads the same way
-whichever flag carried it.
+`needsyou`, the one owner of the block (the snapshot's options
+field reads through it), imported here, so the verb and the
+dashboard never disagree on what counts as an option. Both the
+chosen option and the free text ride through the same cleaner, so
+hostile text reads the same way whichever flag carried it.
 
 A ticket carrying a risky label (`security`, `money`,
 `public-interface`) needs `--confirm`: the verb prints why and stops
@@ -30,7 +31,7 @@ with a usage error until the maintainer confirms.
 
 from typing import NamedTuple
 
-from korapy import options
+from korapy import needsyou
 from korapy import tracker as iface
 
 #: Labels that need an explicit `--confirm` before an answer lands.
@@ -124,9 +125,10 @@ def answer(
         raise UsageError(f"korapy answer needs an option number, got {option!r}")
     if option is not None and option < 1:
         raise UsageError(f"korapy answer needs an option number, got {option!r}")
-    note = options.clean_text(message) if message is not None else None
-    if message is not None and not note:
+    cleaned = needsyou.clean_text(message) if message is not None else None
+    if cleaned is not None and not cleaned.strip():
         raise UsageError("korapy answer needs non-empty text for -m/--message")
+    note = cleaned.strip() if cleaned is not None else None
     if option is None and note is None:
         raise UsageError("korapy answer needs an option number or -m/--message")
     item = tracker.item(tracker_repo, number)
@@ -142,19 +144,19 @@ def answer(
     if risky and not confirm:
         names = ", ".join(sorted({str(name).lower() for name in risky}))
         raise UsageError(f"{repo}#{number} carries {names}: pass --confirm to answer it")
-    found = options.find_options(getattr(item, "body", ""), bodies)
+    parsed, _problems = needsyou.parse_options(getattr(item, "body", ""), *bodies)
     chosen, total = None, None
     if option is not None:
-        if found is None:
+        if not parsed:
             raise UsageError(
                 f"{repo}#{number} carries no readable Options: block to pick option {option} from"
             )
-        _source, parsed = found
-        if option > len(parsed):
+        match = next((entry for entry in parsed if entry["number"] == option), None)
+        if match is None:
             raise UsageError(
                 f"{repo}#{number} has {len(parsed)} option(s): option {option} is outside them"
             )
-        chosen, total = parsed[option - 1], len(parsed)
+        chosen, total = match["text"], len(parsed)
     tracker.comment(
         tracker_repo,
         number,

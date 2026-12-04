@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
-from korapy import answer, answercli, options
+from korapy import answer, answercli, needsyou
 from korapy import tracker as iface
 from tests.test_tracker import FakeTracker, reading
 
@@ -33,58 +33,20 @@ def fake_tracker(body=BODY, labels=("ready", "needs-decision"), number=NUMBER):
     return FakeTracker([item], labels=[(TRACKER_REPO, labels)])
 
 
-class ParseOptionsTest(unittest.TestCase):
-    def test_counts_and_texts_in_order(self):
+class SharedParserTest(unittest.TestCase):
+    def test_answer_reads_the_snapshot_parser(self):
+        parsed, problems = needsyou.parse_options(BODY)
         self.assertEqual(
-            options.parse_options(BODY),
+            [entry["text"] for entry in parsed],
             ["cache on disk", "cache in memory", "no cache"],
         )
+        self.assertEqual(problems, [])
+        self.assertTrue(any(entry["recommended"] for entry in parsed))
 
-    def test_paren_markers_and_case_insensitive_header(self):
-        body = "options:\n1) first\n2) second\n"
-        self.assertEqual(options.parse_options(body), ["first", "second"])
-
-    def test_recommended_marker_strips_from_text(self):
-        body = "Options:\n1. cache in memory (recommended)\n2. no cache\n"
-        self.assertEqual(options.parse_options(body), ["cache in memory", "no cache"])
-
-    def test_no_block_reads_none(self):
-        self.assertIsNone(options.parse_options("Just do it."))
-        self.assertIsNone(options.parse_options(""))
-        self.assertIsNone(options.parse_options(None))
-
-    def test_header_with_no_options_reads_none(self):
-        self.assertIsNone(options.parse_options("Options:\n"))
-        self.assertIsNone(options.parse_options("Options:\nnotes, not options\n"))
-
-    def test_stops_at_the_first_blank_line(self):
-        body = "Options:\n1. first\n2. second\n\n1. not an option, a later list\n"
-        self.assertEqual(options.parse_options(body), ["first", "second"])
-
-    def test_recommended_detection(self):
-        self.assertTrue(options.recommended(BODY))
-        self.assertFalse(options.recommended("Options:\n1. first\n2. second\n"))
-        self.assertFalse(options.recommended("no block"))
-
-    def test_hostile_whitespace_cleans_the_same_way(self):
-        self.assertEqual(options.clean_text("  cache\n\t in   memory  "), "cache in memory")
-        self.assertEqual(options.clean_text(None), "")
-        self.assertEqual(options.clean_text(""), "")
-
-
-class FindOptionsTest(unittest.TestCase):
-    def test_body_wins_over_comments(self):
-        found = options.find_options(BODY, ("Options:\n1. other\n",))
-        self.assertEqual(found, ("body", ["cache on disk", "cache in memory", "no cache"]))
-
-    def test_block_in_a_comment_instead_of_the_body(self):
-        found = options.find_options("Just do it.", (BODY,))
-        self.assertEqual(found[0], "comment")
-        self.assertEqual(found[1][1], "cache in memory")
-
-    def test_no_block_anywhere_reads_none(self):
-        self.assertIsNone(options.find_options("Just do it.", ("Me too.",)))
-        self.assertIsNone(options.find_options("Just do it.", ()))
+    def test_shared_cleaner_strips_control_bytes(self):
+        self.assertEqual(needsyou.clean_text("hold\x00 one\u202e more day"), "hold one more day")
+        self.assertEqual(needsyou.clean_text(None), "")
+        self.assertEqual(needsyou.clean_text(""), "")
 
 
 class ParseRefTest(unittest.TestCase):
@@ -268,11 +230,22 @@ class AnswerFlowTest(unittest.TestCase):
         posted = self.fake.posted_comments[(TRACKER_REPO, NUMBER)][-1]
         self.assertIn("no cache", posted)
 
-    def test_hostile_text_rides_the_same_cleaner(self):
-        result = self.do_answer(message="  hold\n\t one   more  day ")
+    def test_hostile_text_rides_the_shared_cleaner(self):
+        result = self.do_answer(message="hold\x00 one\u202e more day")
         posted = self.fake.posted_comments[(TRACKER_REPO, NUMBER)][0]
         self.assertIn("hold one more day", posted)
+        self.assertNotIn("\x00", posted)
+        self.assertNotIn("\u202e", posted)
         self.assertFalse(result.already)
+
+    def test_option_matches_the_written_number(self):
+        self.fake = fake_tracker(body="Pick one.\n\nOptions:\n1. disk\n3. tape\n")
+        with self.assertRaises(answer.UsageError):
+            self.do_answer(option=2)
+        result = self.do_answer(option=3)
+        self.assertFalse(result.already)
+        posted = self.fake.posted_comments[(TRACKER_REPO, NUMBER)][-1]
+        self.assertIn("tape", posted)
 
 
 class RiskyLabelTest(unittest.TestCase):
