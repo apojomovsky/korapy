@@ -243,6 +243,42 @@ class RunWithResetWaitTest(unittest.TestCase):
         self.assertEqual(len(run.calls), 2)
         self.assertEqual(clock.sleeps, [])
 
+    def test_an_acquire_raise_on_the_first_call_names_no_reset(self):
+        # The ticket's failing shape: the first call's acquire raises
+        # before any rate_limit read, so no reset exists to name. The
+        # helper re-raises the pacer's own error unchanged.
+        clock = Clock()
+        pacing = gh.GhError(
+            "unavailable", "GraphQL pacing: 1 points unavailable for 120s; retry later"
+        )
+        run = ScriptedRun(clock, [pacing])
+        with self.assertRaises(gh.GhError) as caught:
+            self.run_retry(run, clock)
+        self.assertIs(caught.exception, pacing)
+        self.assertNotIn("rate limited until", str(caught.exception))
+        self.assertEqual(run.calls, [["api", "repos/acme/lib/pulls/7"]])
+        self.assertEqual(clock.sleeps, [])
+
+    def test_an_acquire_raise_after_a_reset_read_propagates_unchanged(self):
+        # An acquire raise is not a rate-limit answer, so even when a
+        # reset was already read for an earlier attempt the helper
+        # re-raises the pacer's own error at once: no second reset
+        # read, no sleep, no retry, and no reset named.
+        clock = Clock()
+        payload = json.dumps(
+            {"resources": {"core": {"reset": int(clock.t - 5)}, "graphql": {"reset": 0}}}
+        )
+        pacing = gh.GhError(
+            "unavailable", "GraphQL pacing: 1 points unavailable for 120s; retry later"
+        )
+        run = ScriptedRun(clock, [limited(), payload, pacing])
+        with self.assertRaises(gh.GhError) as caught:
+            self.run_retry(run, clock)
+        self.assertIs(caught.exception, pacing)
+        self.assertNotIn("rate limited until", str(caught.exception))
+        self.assertEqual(len(run.calls), 3)
+        self.assertEqual(clock.sleeps, [])
+
     def test_a_stop_request_ends_the_reset_wait_within_one_nap(self):
         clock = Clock()
         run = ScriptedRun(clock, [limited(), rate_limit_payload(clock)])
