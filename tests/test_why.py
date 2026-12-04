@@ -807,6 +807,12 @@ class ProductionSessionTest(unittest.TestCase):
         self.assertIsNone(why._production_session(setup, "", 0))
 
 
+class ProductionReviewTest(unittest.TestCase):
+    def test_nonplain_repo_reads_no_review(self):
+        setup = why.Setup(store=None, registered=[], pairs=[])
+        self.assertIsNone(why._production_review(setup, "a/b", 12))
+
+
 class ProductionSetupPauseTest(unittest.TestCase):
     def test_hard_pause_file_feeds_the_setup_reading(self):
         store = mock.Mock()
