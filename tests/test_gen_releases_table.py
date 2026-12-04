@@ -5,7 +5,9 @@ Only the pure core is tested here. Fetching milestones shells out to
 untested and the doc stays offline.
 """
 
+import contextlib
 import importlib.util
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -131,6 +133,80 @@ class CheckMode(unittest.TestCase):
                         main(["--check"])
         finally:
             Path(path).unlink()
+
+
+class WriteMode(unittest.TestCase):
+    def _doc_with(self, body):
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False, encoding="utf-8")
+        tmp.write(f"before\n{TABLE_START}\n{body}{TABLE_END}\nafter\n")
+        tmp.close()
+        return tmp.name
+
+    def test_write_rewrites_table_between_markers(self):
+        rows = [entry("v0.2.0 Safe and cheap", "2026-12-07T00:00:00Z", opened=29, closed=1)]
+        stored = render(rows, as_of="2026-01-02")
+        path = self._doc_with(stored)
+        try:
+            with mock.patch.object(_script, "DOC", Path(path)):
+                with mock.patch.object(_script, "fetch_milestones", return_value=rows):
+                    self.assertEqual(main([]), 0)
+            back = Path(path).read_text(encoding="utf-8")
+            self.assertTrue(back.startswith("before\n"))
+            self.assertTrue(back.endswith("after\n"))
+            self.assertEqual(without_date(table_in(back)), without_date(render(rows)))
+            self.assertIn(DATE_LINE, table_in(back))
+        finally:
+            Path(path).unlink()
+
+
+class MissingMarkers(unittest.TestCase):
+    def _doc_without_markers(self):
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False, encoding="utf-8")
+        tmp.write("before\nno markers here\nafter\n")
+        tmp.close()
+        return tmp.name
+
+    def _run_main(self, argv, path):
+        err = io.StringIO()
+        fetch = mock.Mock(return_value=[entry("Housekeeping")])
+        with mock.patch.object(_script, "DOC", Path(path)):
+            with mock.patch.object(_script, "fetch_milestones", fetch):
+                with contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as caught:
+                        main(argv)
+        return caught.exception.code, err.getvalue(), fetch
+
+    def test_write_without_markers_exits_4_before_fetch(self):
+        path = self._doc_without_markers()
+        try:
+            code, message, fetch = self._run_main([], path)
+        finally:
+            Path(path).unlink()
+        self.assertEqual(code, 4)
+        fetch.assert_not_called()
+        self.assertEqual(len(message.strip().splitlines()), 1)
+
+    def test_reversed_markers_exits_4_before_fetch(self):
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False, encoding="utf-8")
+        tmp.write(f"before\n{TABLE_END}\n{TABLE_START}\nafter\n")
+        tmp.close()
+        try:
+            code, message, fetch = self._run_main([], tmp.name)
+        finally:
+            Path(tmp.name).unlink()
+        self.assertEqual(code, 4)
+        fetch.assert_not_called()
+        self.assertEqual(len(message.strip().splitlines()), 1)
+
+    def test_check_without_markers_exits_4_before_fetch(self):
+        path = self._doc_without_markers()
+        try:
+            code, message, fetch = self._run_main(["--check"], path)
+        finally:
+            Path(path).unlink()
+        self.assertEqual(code, 4)
+        fetch.assert_not_called()
+        self.assertEqual(len(message.strip().splitlines()), 1)
 
 
 class RunExitCode(unittest.TestCase):
