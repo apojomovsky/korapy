@@ -789,6 +789,140 @@ class TuiSmoke(unittest.TestCase):
                     f"raw mode is off after signal {signum}: echo and canonical mode are back",
                 )
 
+    def test_second_start_reads_the_copy_the_first_start_wrote(self):
+        """A copy the TUI writes reads back on the next start.
+
+        No planted file: the first start polls live against the stub
+        and writes the copy itself; the second start renders `saved
+        copy` within one second. This is the write/read round trip
+        through the real binary: a body the writer wraps so the
+        reader rejects it (never read back) fails here.
+        """
+        from korapy import paths
+
+        port = self._stub_port()
+        addr = f"127.0.0.1:{port}"
+
+        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
+        self.addCleanup(shutil.rmtree, cache, True)
+        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
+
+        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
+        try:
+            read_until(master, ENTER_ALTERNATE)
+            read_until(master, b"data as of", timeout_s=30)
+            deadline = time.monotonic() + 10
+            while not os.path.isfile(saved) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(
+                os.path.isfile(saved),
+                "the first live start writes the saved copy",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            self.assertEqual(code, 0, "the first start quits cleanly")
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        started = time.monotonic()
+        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
+        try:
+            seen = read_until(master, ENTER_ALTERNATE, timeout_s=20)
+            if b"saved copy" not in seen:
+                seen += read_until(master, b"saved copy", timeout_s=10)
+            elapsed = time.monotonic() - started
+            self.assertLess(
+                elapsed,
+                1.0,
+                f"the second start renders the written copy in under one second, took {elapsed:.2f}s",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "the second start quits cleanly")
+
+    def test_keys_work_while_the_first_request_pends(self):
+        """Keys, not the first request, own the event loop at start.
+
+        The stub sleeps 8 s before answering a snapshot while a valid
+        saved copy is planted, so the first request outlasts the 5 s
+        read timeout. `Tab` then `?` go out at once: the help overlay
+        must paint before the slow sentence does. A loop blocked on
+        the first poll would hold both keys until the timeout, so the
+        slow sentence would land first. Input rides one channel in
+        order, so the help overlay proves the earlier `Tab` folded
+        too.
+        """
+        import json
+        import shutil
+        import tempfile
+
+        from korapy import paths
+
+        class SlowSnapshotStub(StubHandler):
+            def do_GET(self):
+                if self.path == "/v1/snapshot":
+                    time.sleep(8)
+                super().do_GET()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowSnapshotStub)
+        server.daemon_threads = True
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        addr = f"127.0.0.1:{port}"
+
+        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
+        self.addCleanup(shutil.rmtree, cache, True)
+        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
+        os.makedirs(os.path.dirname(saved))
+        os.chmod(os.path.dirname(saved), 0o700)
+        body = json.loads(FIXTURE.read_bytes())
+        api, schema = built_pair()
+        with open(saved, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "api": api,
+                    "schema_version": schema,
+                    "built_at": int(time.time()),
+                    "body": body,
+                },
+                handle,
+            )
+        os.chmod(saved, 0o600)
+
+        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
+        try:
+            seen = read_until(master, ENTER_ALTERNATE, timeout_s=20)
+            if b"saved copy" not in seen:
+                seen += read_until(master, b"saved copy", timeout_s=10)
+            os.write(master, b"\t?")
+            seen += read_until(master, b"every version 1 key", timeout_s=10)
+            self.assertNotIn(
+                b"Server slow",
+                seen,
+                "the help overlay paints before the pending request times out",
+            )
+            os.write(master, b"\x1b")
+            time.sleep(0.5)
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q still quits after the help overlay")
+
     def test_saved_copy_starts_instantly_while_the_server_builds(self):
         """The saved copy renders at once, labelled with its age.
 
