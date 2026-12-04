@@ -2972,5 +2972,78 @@ class WorkerStalled(unittest.TestCase):
         self.assertEqual(stalled_row(checks).status, "ok")
 
 
+class ServeSnapshotRowTest(unittest.TestCase):
+    """The `serve-snapshot` row: build time, served age, slow warning."""
+
+    def test_no_reading_carries_no_row(self):
+        self.assertEqual(doctor.check_serve_snapshot(None), [])
+
+    def test_healthy_build_is_ok_with_build_and_age(self):
+        view = doctor.ServeSnapshot(build_s=0.4, age_s=3.0, error=None)
+        (row,) = doctor.check_serve_snapshot(view)
+        self.assertEqual(row.name, "serve-snapshot")
+        self.assertEqual(row.status, "ok")
+        self.assertIn("0.4", row.detail)
+        self.assertIn("3", row.detail)
+
+    def test_slow_build_warns_above_two_seconds(self):
+        view = doctor.ServeSnapshot(build_s=6.0, age_s=6.0, error=None)
+        (row,) = doctor.check_serve_snapshot(view)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("6.0", row.detail)
+        self.assertTrue(row.fix)
+
+    def test_serving_stale_after_a_failed_build_warns(self):
+        view = doctor.ServeSnapshot(build_s=0.4, age_s=30.0, error="disk gone")
+        (row,) = doctor.check_serve_snapshot(view)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("disk gone", row.detail)
+
+    def test_unreadable_view_fails(self):
+        (row,) = doctor.check_serve_snapshot(ValueError("boom"))
+        self.assertEqual(row.name, "serve-snapshot")
+        self.assertEqual(row.status, "fail")
+
+    def test_non_numeric_build_reads_unknown_instead_of_a_traceback(self):
+        raw: dict = {"build_s": "slow", "age_s": "old", "error": None}
+        view = doctor.ServeSnapshot(**raw)
+        (row,) = doctor.check_serve_snapshot(view)
+        self.assertEqual(row.name, "serve-snapshot")
+        self.assertEqual(row.status, "ok")
+        self.assertIn("unknown", row.detail)
+
+    def test_loader_coerces_string_numbers_and_drops_garbage(self):
+        def fetch(addr, timeout):
+            return {"snapshot_age_s": "nope", "snapshot_build_s": "0.5", "snapshot_error": None}
+
+        view = doctor.load_serve_snapshot_view(
+            {"serve.bind": "127.0.0.1", "serve.port": 8420}, fetch=fetch
+        )
+        self.assertEqual(view, doctor.ServeSnapshot(build_s=0.5, age_s=None, error=None))
+
+    def test_loader_probes_the_local_health_route(self):
+        seen = []
+
+        def fetch(addr, timeout):
+            seen.append((addr, timeout))
+            return {"snapshot_age_s": 1.0, "snapshot_build_s": 0.5, "snapshot_error": None}
+
+        view = doctor.load_serve_snapshot_view(
+            {"serve.bind": "127.0.0.1", "serve.port": 8420}, fetch=fetch
+        )
+        self.assertEqual(view, doctor.ServeSnapshot(build_s=0.5, age_s=1.0, error=None))
+        self.assertEqual(seen, [(("127.0.0.1", 8420), mock.ANY)])
+
+    def test_loader_refused_server_reads_no_row(self):
+        def fetch(addr, timeout):
+            raise ConnectionRefusedError("down")
+
+        self.assertIsNone(
+            doctor.load_serve_snapshot_view(
+                {"serve.bind": "127.0.0.1", "serve.port": 8420}, fetch=fetch
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,8 +16,10 @@ into "work toward goal X as fast as the dependency graph allows".
 
 Conventions: module, function and file names quoted below were read from
 the tree at design time (`depends_blocked_by` in `github/gh.py`, the
-stored `blocked_by` field, `ordering.order` with `milestone_first_for`,
-`admission.admit`, `korapy decision record`, `korapy snapshot`). Behaviour
+stored `blocked_by` field, `GithubTracker._parse` in
+`github/tracker.py`, `BoardReader._concepts` in `github/board.py`,
+`ordering.order` with `milestone_first_for`, `admission.admit`,
+`korapy decision record`, `korapy snapshot`). Behaviour
 not yet implemented is marked PROPOSED; everything else describes the tree
 as it stands.
 
@@ -79,7 +81,14 @@ section 4), so a `focus set --slot primary` and a `focus set --slot
 secondary` never share a read-modify-write: each writes only its own
 file, both updates survive, and a half-written file never reads.
 Setting the same slot twice replaces: last write wins per slot, and
-the replaced record stays in the logbook.
+the replaced record stays in the logbook. Clearing one slot is a write
+like any other: removing that slot's file (a missing file clears
+nothing) is per-slot atomic, races a concurrent `set` on the same slot
+with last write wins, and lands one logbook line naming the slot.
+`clear --slot all` clears primary then secondary as two such per-slot
+clears, one logbook line per slot actually cleared, so a concurrent
+`set` races only with its own slot's clear and the other slot stays
+cleared.
 
 A goal sentence does not resolve itself. The triage agent (doc 22
 section 4) maps it to tickets and asks back on the ticket when it
@@ -178,9 +187,9 @@ non-list `blocked_by` value (a raw-text string or any other non-list,
 the same shape the gate fails closed on in `drive`) fails closed the
 same way here: the row is named `focus-unknown`, kept at normal order,
 and never counted startable-on-path, even when the marker is set. Both
-row builders write the marker on every listing: the tracker row builder
-in `src/korapy/github/tracker.py` beside `"blocked_by"`, and the board
-row-extra builder in `src/korapy/github/board.py` beside
+row builders write the marker on every listing: `GithubTracker._parse`
+in `src/korapy/github/tracker.py` beside `"blocked_by"`, and
+`BoardReader._concepts` in `src/korapy/github/board.py` beside
 `extra["blocked_by"]` (section 7, T2), including the empty list and the
 raw-text cases.
 
@@ -319,8 +328,12 @@ any new GitHub call fails its test.
   per slot against a fake state dir; setting secondary leaves primary
   untouched; concurrent setters on different slots both survive;
   sequential setters on the same slot converge with last write wins
-  (write A, then B, assert B wins with A preserved in the logbook); a
-  half-written file never reads; set with no kind stores `pending`;
+  (write A, then B, assert B wins with A preserved in the logbook);
+  set-vs-clear on the same slot converges with last write wins both
+  orders (set then clear reads null, clear then set reads the set, both
+  lines in the logbook); clear-all against a concurrent set on one slot
+  clears the other slot and converges last-write-wins on the raced slot;
+  a half-written file never reads; set with no kind stores `pending`;
   `set --kind detour` without `--expires` exits 4 and changes nothing;
   an expired slot reads as null while its file stays on disk, and the
   clearing `focus clear` writes the logbook line. GitHub calls: none.
@@ -329,9 +342,9 @@ any new GitHub call fails its test.
   startable rule from section 2 (a row counts only with truthy
   `extra["blocked_by_seen"]`), chain lengths, cross-repo edges through
   the `repomaps` resolvers, cycles reported as `focus-cycle` with no
-  promotion, unknown refs kept at normal order as `focus-unknown`; the
-  tracker row builder (`src/korapy/github/tracker.py`, beside
-  `"blocked_by"`) and the board row-extra builder
+  promotion, unknown refs kept at normal order as `focus-unknown`;
+  `GithubTracker._parse` (`src/korapy/github/tracker.py`, beside
+  `"blocked_by"`) and `BoardReader._concepts`
   (`src/korapy/github/board.py`, beside `extra["blocked_by"]`) write
   `extra["blocked_by_seen"] = True` on every listing. Tests: canned
   rows for each shape (linear chain, diamond, cycle, unknown ref,

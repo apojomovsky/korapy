@@ -514,9 +514,11 @@ class QuotaVerbs(OpsCase):
         self.assertEqual(self.run_quota("unmark", "provider-a")[0], 1)
         self.assertFalse(os.path.exists(quota_ledger.ledger_path()))
         self.assertEqual(self.run_quota("mark", "provider-a", "--until", str(T0 + 600))[0], 0)
-        before = open(quota_ledger.ledger_path(), "rb").read()
+        with open(quota_ledger.ledger_path(), "rb") as handle:
+            before = handle.read()
         self.assertEqual(self.run_quota("mark", "provider-a", "--until", str(T0 + 60))[0], 1)
-        self.assertEqual(open(quota_ledger.ledger_path(), "rb").read(), before)
+        with open(quota_ledger.ledger_path(), "rb") as handle:
+            self.assertEqual(handle.read(), before)
 
     def test_quota_help_lists_the_verbs(self):
         out = io.StringIO()

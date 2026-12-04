@@ -32,8 +32,9 @@ pub fn clean(text: &str) -> String {
 }
 
 /// The as-of line from the snapshot's own `now`, with the age the
-/// 1 Hz ticker keeps in the footer. A saved copy labels its age
-/// instead, so the line never passes for live data.
+/// 1 Hz ticker keeps in the footer, and the slow read past 2 s. A
+/// saved copy labels its age instead, so the line never passes for
+/// live data.
 fn as_of_line(app: &App) -> String {
     if app.is_saved {
         return saved_title(app);
@@ -41,8 +42,7 @@ fn as_of_line(app: &App) -> String {
     title_for(
         app.snapshot.as_ref(),
         app.footer_age().unwrap_or(0),
-        false,
-        None,
+        Outage::of(&app.footer, None),
     )
 }
 
@@ -82,11 +82,11 @@ pub(crate) fn mark_saved_frame(app: &App, frame: &mut crate::home::HomeFrame) {
     }
 }
 
-/// The down sentence for the app state, if the server is down: the
-/// one sentence every surface names, so Home, the agent view and
-/// `--plain` can never disagree. Before the first read it names the
-/// tried address and the live retry countdown; after that it names
-/// the last-good age.
+/// The down or slow sentence for the app state, if the server is
+/// out: the one sentence every surface names, so Home, the agent
+/// view and `--plain` can never disagree. Before the first read it
+/// names the tried address and the live retry countdown; after that
+/// it names the last-good age beside the elapsed read for slow.
 fn down_sentence(app: &App) -> Option<String> {
     // A failed first request keeps the saved copy on screen and adds
     // the existing down sentence with the retry countdown: the saved
@@ -104,6 +104,21 @@ fn down_sentence(app: &App) -> Option<String> {
         return None;
     }
     match &app.footer {
+        Some(Footer::Slow {
+            addr: Some(addr),
+            elapsed_s,
+            ..
+        }) if app.snapshot.is_none() => Some(words::slow_at_line(
+            &clean(addr),
+            app.retry_in_s.max(1),
+            *elapsed_s,
+        )),
+        Some(Footer::Slow { elapsed_s, .. }) if app.snapshot.is_none() => {
+            Some(words::slow_line(words::NEVER, *elapsed_s))
+        }
+        Some(Footer::Slow {
+            age_s, elapsed_s, ..
+        }) => Some(words::slow_line(&words::age_ago(*age_s), *elapsed_s)),
         Some(Footer::Down {
             addr: Some(addr), ..
         }) if app.snapshot.is_none() => Some(words::cannot_reach_at_line(
@@ -116,32 +131,94 @@ fn down_sentence(app: &App) -> Option<String> {
     }
 }
 
+/// What the frame header says about the server, so the title and
+/// the footer can never disagree: live (with the slow read past
+/// 2 s), down, or slow with the elapsed read. Cold variants name
+/// the tried address and the live retry countdown before the first
+/// read.
+#[derive(Clone, Copy, Debug)]
+pub enum Outage<'a> {
+    /// Live data; the slow read rides along past 2 s.
+    Live {
+        /// The last read time in seconds, set only past 2 s.
+        read_s: Option<u64>,
+    },
+    /// Unreachable; cold names the tried address and retry.
+    Down {
+        /// The tried address and retry countdown before the first read.
+        cold: Option<(&'a str, u64)>,
+    },
+    /// Answered TCP but never replied; cold as above.
+    Slow {
+        /// Seconds the timed-out read already spent.
+        elapsed_s: u64,
+        /// The tried address and retry countdown before the first read.
+        cold: Option<(&'a str, u64)>,
+    },
+}
+
+impl<'a> Outage<'a> {
+    /// The outage a footer reads as: slow keeps its elapsed time, ok
+    /// keeps its slow read, everything else reads live or down.
+    /// One value travels from the footer to every title instead of a
+    /// bool plus a cold tuple, so a new state can never split the
+    /// header from the footer.
+    pub fn of(footer: &Option<crate::app::Footer>, cold: Option<(&'a str, u64)>) -> Self {
+        match footer {
+            Some(crate::app::Footer::Slow { elapsed_s, .. }) => Outage::Slow {
+                elapsed_s: *elapsed_s,
+                cold,
+            },
+            Some(crate::app::Footer::Down { .. }) => Outage::Down { cold },
+            Some(crate::app::Footer::Ok { read_s, .. }) => Outage::Live { read_s: *read_s },
+            _ => Outage::Live { read_s: None },
+        }
+    }
+
+    /// Whether the title reads in the error tone.
+    pub fn is_outage(self) -> bool {
+        !matches!(self, Outage::Live { .. })
+    }
+
+    /// The cold address and retry, when a cold variant carries one.
+    pub fn cold(self) -> Option<(&'a str, u64)> {
+        match self {
+            Outage::Live { .. } => None,
+            Outage::Down { cold } | Outage::Slow { cold, .. } => cold,
+        }
+    }
+}
+
 /// The title line for a snapshot and an as-of age: the host plus
 /// the freshness the ticker keeps. T2's Home title shares this one
-/// function with the footer, so the two can never disagree. Down,
-/// the title keeps the host beside the down sentence: the last good
-/// read stays named while the sentence says how long ago it read,
-/// so a frozen dashboard reads as down, never as merely old.
-/// Before the first read the cold address rides along instead: the
-/// header names the tried address and the live retry countdown.
-pub(crate) fn title_for(
-    snapshot: Option<&Snapshot>,
-    age_s: u64,
-    down: bool,
-    cold: Option<(&str, u64)>,
-) -> String {
+/// function with the footer, so the two can never disagree. Down or
+/// slow, the title keeps the host beside the outage sentence: the
+/// last good read stays named while the sentence says how long ago
+/// it read, so a frozen dashboard reads as down or slow, never as
+/// merely old. Before the first read the cold address rides along
+/// instead: the header names the tried address and the live retry
+/// countdown.
+pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<'_>) -> String {
     match snapshot {
         Some(doc) => {
-            if down {
-                let host = match &doc.fleet_header {
-                    Some(header) => clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST)),
-                    None => words::UNKNOWN_HOST.to_string(),
-                };
-                return format!("{host}  {}", words::down_line(&words::age_ago(age_s)));
+            let host = match &doc.fleet_header {
+                Some(header) => clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST)),
+                None => words::UNKNOWN_HOST.to_string(),
+            };
+            match outage {
+                Outage::Down { .. } => {
+                    return format!("{host}  {}", words::down_line(&words::age_ago(age_s)));
+                }
+                Outage::Slow { elapsed_s, .. } => {
+                    return format!(
+                        "{host}  {}",
+                        words::slow_line(&words::age_ago(age_s), elapsed_s)
+                    );
+                }
+                Outage::Live { .. } => {}
             }
             match &doc.fleet_header {
                 Some(header) => {
-                    let host = clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST));
                     // The clock text is server text too: it runs
                     // through the same clean as the host, so an
                     // escape sequence in `now_iso` can never move the
@@ -152,8 +229,14 @@ pub(crate) fn title_for(
                         .and_then(|iso| iso.split('T').nth(1))
                         .map(|time| clean(time.split('.').next().unwrap_or("--")))
                         .unwrap_or_else(|| "--".to_string());
+                    let read = match outage {
+                        Outage::Live {
+                            read_s: Some(read_s),
+                        } => format!(" {}", words::read_word(read_s)),
+                        _ => String::new(),
+                    };
                     format!(
-                        "{host}  {}{when}, {}",
+                        "{host}  {}{when}, {}{read}",
                         words::DATA_AS_OF,
                         words::age_old(age_s)
                     )
@@ -161,14 +244,21 @@ pub(crate) fn title_for(
                 None => format!("{}  {}--", words::UNKNOWN_HOST, words::DATA_AS_OF),
             }
         }
-        None => {
-            if down {
-                if let Some((addr, retry_s)) = cold {
-                    return words::cannot_reach_at_line(&clean(addr), retry_s.max(1));
-                }
-            }
-            words::NO_SNAPSHOT_YET.to_string()
-        }
+        None => match outage {
+            Outage::Slow {
+                elapsed_s,
+                cold: Some((addr, retry_s)),
+            } => words::slow_at_line(&clean(addr), retry_s.max(1), elapsed_s),
+            Outage::Slow {
+                elapsed_s,
+                cold: None,
+            } => words::slow_line(words::NEVER, elapsed_s),
+            Outage::Down {
+                cold: Some((addr, retry_s)),
+            } => words::cannot_reach_at_line(&clean(addr), retry_s.max(1)),
+            Outage::Down { cold: None } => words::down_line(words::NEVER),
+            Outage::Live { .. } => words::NO_SNAPSHOT_YET.to_string(),
+        },
     }
 }
 
@@ -183,7 +273,7 @@ pub fn footer_line(app: &App) -> String {
         // through the same clean as every server string, so a
         // control byte there can never move the cursor either.
         Some(Footer::Waiting { addr }) => words::waiting_line(&clean(addr)),
-        Some(Footer::Down { .. }) => {
+        Some(Footer::Down { .. }) | Some(Footer::Slow { .. }) => {
             down_sentence(app).unwrap_or_else(|| words::down_line(words::NEVER))
         }
         Some(Footer::WrongToken) => words::WRONG_TOKEN.to_string(),
@@ -536,6 +626,9 @@ fn cold_info(app: &App) -> Option<(&str, u64)> {
     match &app.footer {
         Some(Footer::Down {
             addr: Some(addr), ..
+        })
+        | Some(Footer::Slow {
+            addr: Some(addr), ..
         }) if app.snapshot.is_none() => Some((addr.as_str(), app.retry_in_s.max(1))),
         _ => None,
     }
@@ -547,20 +640,22 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         return vec![footer_line(app)];
     };
     let age_s = app.footer_age().unwrap_or(0);
-    let down = matches!(app.footer, Some(crate::app::Footer::Down { .. }));
+    let outage = Outage::of(&app.footer, None);
     let mut lines = crate::home::home_plain_lines(
         &app.home,
         Some(snapshot),
         app.selected.as_deref(),
         age_s,
-        down,
-        None,
+        outage,
         ascii,
     );
     match &app.footer {
-        // Live reads name no sentence; down rides in the title
+        // Live reads name no sentence; an outage rides in the title
         // already, so the footer must not repeat it.
-        Some(crate::app::Footer::Ok { .. }) | Some(crate::app::Footer::Down { .. }) | None => {}
+        Some(crate::app::Footer::Ok { .. })
+        | Some(crate::app::Footer::Down { .. })
+        | Some(crate::app::Footer::Slow { .. })
+        | None => {}
         _ => lines.push(footer_line(app)),
     }
     lines
@@ -705,16 +800,14 @@ pub fn draw_home<B: Backend>(
         let snapshot = app.snapshot.as_ref();
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
-        let down = matches!(app.footer, Some(crate::app::Footer::Down { .. }));
-        let cold = cold_info(app);
+        let outage = Outage::of(&app.footer, cold_info(app));
         let peek = peek_lines(app, width as usize, ascii);
         let mut fr = crate::home::home_frame(
             &app.home,
             snapshot,
             selected,
             age_s,
-            down,
-            cold,
+            outage,
             width,
             height,
             ascii,
@@ -1061,14 +1154,20 @@ mod tests {
     #[test]
     fn the_footer_proves_a_real_read() {
         let mut app = app_with_read();
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         let line = footer_line(&app);
         assert!(line.contains("host-1"), "footer names the host");
         assert!(
             line.contains("data as of 19:42:16, 3 s old"),
             "footer names the as-of read and its age, got {line:?}"
         );
-        app.footer = Some(Footer::Ok { age_s: 40 });
+        app.footer = Some(Footer::Ok {
+            age_s: 40,
+            read_s: None,
+        });
         assert!(
             footer_line(&app).contains("40 s old"),
             "data 40 s old reads 40 s old"
@@ -1099,6 +1198,54 @@ mod tests {
         assert!(
             line.contains("Cannot reach the server") && line.contains("40 s ago"),
             "down names the last-good age, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn the_slow_footer_names_the_elapsed_time_beside_the_age() {
+        let mut app = app_with_read();
+        app.footer = Some(Footer::Slow {
+            age_s: 40,
+            addr: None,
+            elapsed_s: 6,
+        });
+        let line = footer_line(&app);
+        assert!(
+            line.contains("Server slow (6 s)") && line.contains("40 s ago"),
+            "slow names the elapsed read beside the age, got {line:?}"
+        );
+        assert!(
+            !line.contains("Cannot reach the server"),
+            "slow never reads as unreachable, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn the_slow_footer_before_the_first_read_names_the_address() {
+        let mut app = App::default();
+        app.footer = Some(Footer::Slow {
+            age_s: 0,
+            addr: Some("127.0.0.1:8420".to_string()),
+            elapsed_s: 6,
+        });
+        app.retry_in_s = 5;
+        assert_eq!(
+            footer_line(&app),
+            "Server slow at 127.0.0.1:8420 (6 s); retrying in 5 s."
+        );
+    }
+
+    #[test]
+    fn the_ok_footer_names_a_slow_read() {
+        let mut app = app_with_read();
+        app.footer = Some(Footer::Ok {
+            age_s: 40,
+            read_s: Some(3),
+        });
+        let line = footer_line(&app);
+        assert!(
+            line.contains("(read 3 s)"),
+            "a read over 2 s rides the header, got {line:?}"
         );
     }
 
@@ -1161,7 +1308,10 @@ mod tests {
             .as_mut()
             .unwrap()
             .now_iso = Some("2026-11-07T19:42:16\x1b[2J".to_string());
-        app.footer = Some(Footer::Ok { age_s: 0 });
+        app.footer = Some(Footer::Ok {
+            age_s: 0,
+            read_s: None,
+        });
         let line = footer_line(&app);
         assert!(
             line.contains("19:42:16"),
@@ -1190,7 +1340,10 @@ mod tests {
             .as_mut()
             .unwrap()
             .host = Some("ho\x07st-1".to_string());
-        app.footer = Some(Footer::Ok { age_s: 0 });
+        app.footer = Some(Footer::Ok {
+            age_s: 0,
+            read_s: None,
+        });
         let line = footer_line(&app);
         assert!(
             line.contains("host-1") && !line.contains('\u{7}'),
@@ -1431,7 +1584,10 @@ mod tests {
         use crate::home::HomeState;
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         // Needs-you focus keeps every advertised key live: Enter
         // jumps from Needs you and opens the agent view on Running
@@ -1452,8 +1608,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             3,
-            false,
-            None,
+            Outage::Live { read_s: None },
             width,
             height,
             ascii,
@@ -1581,7 +1736,10 @@ mod tests {
         use crate::home::NeedDetail;
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.screen = crate::app::Screen::Detail;
         app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
         app.need_detail = Some(NeedDetail {
@@ -1639,7 +1797,10 @@ mod tests {
         }
         let mut app = App::default();
         app.snapshot = Some(doc);
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.screen = crate::app::Screen::Detail;
         app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
         app.need_detail = Some(NeedDetail {
@@ -1737,8 +1898,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             40,
-            true,
-            None,
+            Outage::Down { cold: None },
             width,
             height,
             ascii,
@@ -1833,8 +1993,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
-            true,
-            cold,
+            Outage::Down { cold },
             width,
             height,
             ascii,
@@ -1987,7 +2146,10 @@ mod tests {
             "the cold agent view keeps the address, got {out:?}"
         );
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         let mut live = backend(80, 24);
         draw_home(&mut live, &app, false).unwrap();
         let live_out = rendered(&live);
@@ -2006,7 +2168,10 @@ mod tests {
         let mut terminal = backend(80, 24);
         draw_home(&mut terminal, &app, false).unwrap();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         draw_home(&mut terminal, &app, false).unwrap();
         let first = rendered(&terminal)
             .lines()
@@ -2097,7 +2262,10 @@ mod tests {
             1,
             "the agent view names the outage once, got {out:?}"
         );
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         let mut live = backend(80, 24);
         draw_home(&mut live, &app, false).unwrap();
         let live_out = rendered(&live);
@@ -2115,7 +2283,10 @@ mod tests {
         let mut app = down_app();
         let mut terminal = backend(80, 24);
         draw_home(&mut terminal, &app, false).unwrap();
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         draw_home(&mut terminal, &app, false).unwrap();
         let first = rendered(&terminal)
             .lines()
@@ -2149,7 +2320,10 @@ mod tests {
     fn home_folded_screen_pins_the_ended_line() {
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         let mut terminal = backend(80, 24);
         draw_home(&mut terminal, &app, false).unwrap();
@@ -2159,8 +2333,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             3,
-            false,
-            None,
+            Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -2190,7 +2363,10 @@ mod tests {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         app.peek.open = true;
         app.home = HomeState {
@@ -2277,7 +2453,10 @@ mod tests {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         app.peek.open = true;
         app.home = HomeState {
@@ -2353,7 +2532,10 @@ mod tests {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         app.screen = Screen::Agent;
         app.peek.open = true;
@@ -2413,8 +2595,7 @@ mod tests {
             Some(&doc),
             None,
             0,
-            false,
-            None,
+            Outage::Live { read_s: None },
             39,
             12,
             false,
@@ -2447,7 +2628,10 @@ mod tests {
         // like the waiting screen does.
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         let lines = plain_lines(&app, false);
         let text = lines.join("\n");
@@ -2492,7 +2676,10 @@ mod tests {
         // honors it without the flag being re-parsed.
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.ascii = true;
         let text = plain_lines(&app, false).join("\n");
         assert!(
@@ -2513,7 +2700,10 @@ mod tests {
         use crate::home::HomeState;
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.home = HomeState::default();
         let mut terminal = backend(80, 24);
         draw_home(&mut terminal, &app, false).unwrap();
@@ -2565,7 +2755,10 @@ mod tests {
             agents: Some(Section::Data(rows)),
             ..Default::default()
         });
-        app.footer = Some(Footer::Ok { age_s: 0 });
+        app.footer = Some(Footer::Ok {
+            age_s: 0,
+            read_s: None,
+        });
         app.selected = Some("agent-0".to_string());
         app.home.focus = Pane::Agents;
         app.home.fold_ended = false;
@@ -2586,8 +2779,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
-            false,
-            None,
+            Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -2600,8 +2792,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
-            false,
-            None,
+            Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -2613,8 +2804,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
-            false,
-            None,
+            Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -2687,7 +2877,10 @@ mod tests {
         fn running_fg(theme: Theme, depth: ColorDepth) -> (Color, String) {
             let mut app = App::default();
             app.snapshot = Some(fixture_snapshot());
-            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
             app.selected = Some("agent-b2".to_string());
             app.home = crate::home::HomeState {
                 fold_ended: false,
@@ -2741,7 +2934,10 @@ mod tests {
         for (width, height) in [(80u16, 24u16), (60, 20), (40, 12)] {
             let mut app = App::default();
             app.snapshot = Some(fixture_snapshot());
-            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
             app.home = HomeState::default();
             crate::app::update(&mut app, crate::app::Event::Key { key: "/".into() });
             crate::app::update(&mut app, crate::app::Event::Key { key: "a".into() });
@@ -2763,7 +2959,10 @@ mod tests {
         }
         let mut small = App::default();
         small.snapshot = Some(fixture_snapshot());
-        small.footer = Some(Footer::Ok { age_s: 3 });
+        small.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         crate::app::update(&mut small, crate::app::Event::Key { key: "/".into() });
         crate::app::update(&mut small, crate::app::Event::Key { key: "a".into() });
         let mut terminal = backend(39, 12);
@@ -2790,7 +2989,10 @@ mod tests {
         fn app_with_goto() -> App {
             let mut app = App::default();
             app.snapshot = Some(fixture_snapshot());
-            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
             app.home = HomeState::default();
             crate::app::update(&mut app, crate::app::Event::Key { key: ":".into() });
             crate::app::update(&mut app, crate::app::Event::Key { key: "4".into() });
@@ -2903,6 +3105,7 @@ mod tests {
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(doc),
                 etag: None,
+                read_s: 0,
             })),
             &mut terminal,
             false,
@@ -2952,7 +3155,10 @@ mod tests {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         let mut terminal = backend(80, 24);
         assert_eq!(

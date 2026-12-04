@@ -47,6 +47,9 @@ class TicketsLoopback(unittest.TestCase):
             activity_fixture=serve.fixture_activity(str(FIXTURE)),
             quiet=True,
         )
+        # The routes serve the last good build: warm it before
+        # listening, the way `cmd_serve` does.
+        server.state.rebuild()
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.daemon = True
         thread.start()
