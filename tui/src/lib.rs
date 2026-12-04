@@ -5,6 +5,7 @@
 //! the model, the loopback HTTP client, the pure app core, the key
 //! table, theme/glyphs/words, layout stubs and the terminal guard.
 
+pub mod agents_view;
 pub mod app;
 pub mod client;
 pub mod constants;

@@ -17,4 +17,4 @@ Running now (4)
   ● running repo-a#42 reviewer 30m
 Limits
 /a
-q Tab j/k Enter y za / : r ?
+q Tab a j/k Enter y za / : r ?

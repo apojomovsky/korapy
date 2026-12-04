@@ -55,7 +55,7 @@ Dropped from version 1: `GET /v1/health`, `GET /v1/board` and
 roll-ups are not shown anywhere, and the stream is not opened.
 Moved, with the text filter, sort, mouse, OSC 52 copy and the
 Tickets, Limits and Log full views, to the "Later" list in
-section 1.3.
+section 1.4.
 
 ### 1.1 Home: what it shows, top to bottom
 
@@ -194,11 +194,69 @@ ticket of its own, parks focus on the Limits pane that shows its
 sentence instead. `Esc` closes overlays, the agent view and the
 detail view and never quits. `q` backs out one level and quits on
 Home; `Ctrl-C` always quits at once. The Tickets, Limits and Log
-full views stay later work (section 1.3): version 1 has Home, the
-agent view, the detail view, peek focus, search, the `:` line and
-help, and nothing else.
+full views stay later work (section 1.4): version 1 has Home, the
+agent view, the detail view, peek focus, search, the `:` line,
+help, the Agents screen, and nothing else.
 
-### 1.3 Later, each with its own ticket when a user asks
+### 1.3 The Agents screen: one table of every agent
+
+`a` opens the Agents screen from Home (`:agents` does the same);
+`Esc` and `q` go back Home, never quitting. It is one ruled table
+of every agent, answering what every agent is doing right now and
+since when:
+
+- **Header.** The title words Home uses (same host, freshness and
+  outage wording, including the saved-copy and server-down
+  titles), then one counts line with the host cap and the per-role
+  and per-project counts (`5 agents (of 6): 4 workers, 1 reviewer`
+  `| proj-a 4, proj-b 1`); the cap reads only when the
+  snapshot carries it. Failed and lost agents count as rows;
+  ended agents fold under `za` exactly like on Home.
+- **Columns.** `TICKET` (the short ref, cut from the left so the
+  number survives), `PROJECT`, `ROLE`, `STARTED BY`, `RUNNING`
+  (right-aligned), `MODEL` (the provider prefix stripped),
+  `DOING` (the last activity note, `·` when empty, `-` under
+  `--ascii`), `TITLE`. As the screen narrows the fixed columns
+  drop in this order: `MODEL`, `DOING`, `STARTED BY`, `PROJECT`,
+  keeping `TICKET`, `ROLE`, `RUNNING` and `TITLE` down to 60
+  columns; under 60 each row becomes two lines (ticket, role and
+  running on the first, title on the second).
+- **Rows.** Sorted by running time, longest first (`s` cycles the
+  sort through running, ticket, project and role); ties keep
+  snapshot order. Live rows list first, then the lost and failed
+  rows marked with the glyph and word Home uses, then the ended
+  rows unless folded. Every field comes from the snapshot's agent
+  items; running time counts the snapshot's own `now` minus
+  `started_at`, never the machine clock; no value is invented.
+- **STARTED BY.** The starter word reads one prefix table over
+  the agent id: the longest matching prefix wins, and an id no
+  prefix opens reads `?`:
+
+  | Prefix | Starter |
+  | --- | --- |
+  | `korapy-coord-`, `coord-` | coordinator |
+  | `korapy-hand-`, `hand-` | hand |
+  | `korapy-agent-`, `agent-` | loop |
+
+  The maintainer edits this table and its copy in
+  `tui/src/agents_view.rs` when a new launcher arrives.
+- **Keys.** The selection is the full-width reverse bar; `Enter`
+  opens the existing per-agent view for that row (`Esc` there
+  returns to Agents); `p` pins the peek follow; `/` searches
+  ticket, title, role, project and started-by (highlight and
+  jump, never hiding rows, `n` and `N`); `y` yanks the ticket
+  reference the row shows; `za` folds the ended rows; `r`
+  refetches; `?` help is generated from the key table. One focus
+  only: `Tab` and the `g` jumps stay quiet on this screen. The
+  Home hint bar and `?` help name `a`.
+- **`--plain agents`.** `korapy-tui --plain agents` prints the
+  same table once with no box, uncut values and lowercase heads
+  (`ticket project role started by running model doing title`),
+  so it pastes into a chat or a terminal without the
+  full-screen UI. Glyphs mirror to ASCII as on screen
+  (section 4).
+
+### 1.4 Later, each with its own ticket when a user asks
 
 None of this is in version 1, and version 1 code must not
 half-build it: a text filter over the agent list, sort by a
@@ -501,20 +559,22 @@ from the one key table in section 6, rule 3):
 
 | Key | What it does |
 | --- | --- |
-| `q` | back out one level; quit on Home (restores the terminal first) |
+| `q` | back out one level; quit on Home (restores the terminal first); on the Agents screen, back Home |
 | `Ctrl-C` | always quit at once (restores the terminal first) |
+| `a` | open the Agents screen from Home (does nothing on Agents) |
+| `s` | on the Agents screen, cycle the table sort (running longest first, ticket, project, role) |
 | `j`, `k`, Down, Up | move the selection by one row; counts work (`5j`) |
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | move pane focus (Needs you, Running now, Peek, Limits) |
-| `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view |
-| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address) through OSC 52, flashing the URL on the prompt row for ten seconds where the terminal refuses the sequence |
+| `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view, and an Agents-screen row opens it too (`Esc` there returns to Agents) |
+| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address) through OSC 52, flashing the URL on the prompt row for ten seconds where the terminal refuses the sequence; on the Agents screen, yank the ticket reference the row shows |
 | `Esc` | close overlays, the agent view and the detail view; never quits |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`) |
 | `za` | fold or unfold the ended rows |
 | `gn`, `ga`, `gp` | jump to Needs you, Running now, Peek (`n` stays `next match` as in vim) |
 | `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match |
-| `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
+| `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:agents`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
 | `r` | refetch the snapshot and the peek now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
 | `?` | help overlay, generated from the same key table as the hint bar |
 
@@ -673,6 +733,15 @@ counts under the verdict):
 ├─ Peek  repo-a#41 worker  following ───────────────────────────┴──────────────────────────────────────────────────────┤
 └─ ○ 1 ended, za to unfold ────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+Agents screen (`a`, `:agents`): the ruled table from section
+1.3 at 120x40 and 80x24, pinned from the fixture under
+`tui/tests/screens/agents-*.txt` and read against the
+maintainer's table (ticket, project, role, started-by, running,
+title) instead of a drawn mockup. The 80x24 screen drops
+`MODEL`, `DOING` and `STARTED BY` by the section 1.3 order and
+keeps the sort, the folded ended line and the hint bar; under 60
+columns the rows go two-line.
 
 Help overlay (`?`, generated from the key table, same source as
 the hint bar):
@@ -841,7 +910,11 @@ math and the ASCII map), #1404 (the Home ledger layout on the
 helper, re-blessing the home, search and goto screens), #1405
 (the narrow widths and `--plain`: stacked tables, two-line
 rows, the Limits overlay). The Decision detail and answer
-tickets build on the detail line next.
+tickets build on the detail line next. The Agents screen
+(#1541) builds on the helper in its own module, touching the
+Home layout as little as possible: the table, its sort, the
+`a` / `:agents` entry, `--plain agents`, the screens and this
+doc.
 
 - **T0 (Python, the status word).** The server sends one status
   word per agent row: `snapshot` gains the `running` / `quiet` /

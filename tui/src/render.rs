@@ -569,6 +569,38 @@ fn cold_info(app: &App) -> Option<(&str, u64)> {
     }
 }
 
+/// The `--plain agents` print: the Agents screen once as plain
+/// lines (the title words, the counts, the lowercase heads and one
+/// uncut row per agent; the footer sentence when the read is not
+/// live, but no hint bar: a one-shot print names no keys). With no
+/// snapshot at all the footer line stands alone, like the waiting
+/// screen does.
+pub fn plain_agents_lines(app: &App, ascii: bool) -> Vec<String> {
+    let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
+    let Some(snapshot) = app.snapshot.as_ref() else {
+        return vec![footer_line(app)];
+    };
+    let age_s = app.footer_age().unwrap_or(0);
+    let outage = Outage::of(&app.footer, None);
+    let mut lines = crate::agents_view::agents_plain_lines(
+        app.agents.sort,
+        Some(snapshot),
+        age_s,
+        outage,
+        ascii,
+    );
+    match &app.footer {
+        // Live reads name no sentence; an outage rides in the title
+        // already, so the footer must not repeat it.
+        Some(crate::app::Footer::Ok { .. })
+        | Some(crate::app::Footer::Down { .. })
+        | Some(crate::app::Footer::Slow { .. })
+        | None => {}
+        _ => lines.push(footer_line(app)),
+    }
+    lines
+}
+
 pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
     let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
     let Some(snapshot) = app.snapshot.as_ref() else {
@@ -675,6 +707,104 @@ fn put_row(
     buffer.set_line(x, y, &row_line(&cut, style, query), max);
 }
 
+/// Draw the Agents screen: the screen title, the counts line and the
+/// one ruled table (two-line rows under 60 columns), with the hint
+/// bar pinned to the bottom row. Selection is a full-width reverse
+/// bar, never a `>` marker; the table title and the heavy underline
+/// carry the one focus rule, so focus is never colour alone. The `/`
+/// query highlights every matched span bold and reversed, so matches
+/// read without colour too.
+#[allow(clippy::too_many_arguments)]
+fn draw_agents(
+    frame: &mut ratatui::Frame<'_>,
+    app: &App,
+    ascii: bool,
+    width: u16,
+    height: u16,
+    prompt: &Option<String>,
+    candidates: &[String],
+    reserved: u16,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    age_s: u64,
+    outage: Outage<'_>,
+) {
+    let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
+    let enter = selected.is_some_and(|id| crate::peek::row_for_id(snapshot, id).is_some());
+    let hint = crate::keys::hint_text_agents(width, enter);
+    let fr = crate::agents_view::agents_frame(
+        app.agents.sort,
+        app.home.fold_ended,
+        snapshot,
+        selected,
+        age_s,
+        outage,
+        width,
+        height,
+        reserved,
+        ascii,
+        app.home.show_help,
+        hint,
+        &app.search.query,
+    );
+    let buffer = frame.buffer_mut();
+    let palette = app.palette;
+    let text = palette.style(Tone::Text);
+    let narrow = (width as usize) < 60;
+    let last = fr.lines.len().saturating_sub(1);
+    // The buffer row tracks the frame line one to one (every path
+    // below either draws the line or breaks out), so the frame
+    // index addresses both.
+    for (index, line) in fr.lines.iter().enumerate() {
+        // The hint bar pins to the bottom row below.
+        if index == last {
+            break;
+        }
+        if index as u16 + reserved >= height {
+            break;
+        }
+        let tone = fr.tones[index];
+        let mut style = palette.style(tone);
+        if Some(index) == fr.header_row.map(|at| at.saturating_sub(1)) {
+            style = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
+        } else if Some(index) == fr.header_row {
+            style = text.add_modifier(Modifier::BOLD);
+        } else if Some(index) == fr.header_row.map(|at| at + 1)
+            || (narrow && snapshot.is_some() && !app.home.show_help && index == 2)
+        {
+            style = palette.style(Tone::Accent);
+        }
+        if Some(index) == fr.selected {
+            style = palette.style(tone).add_modifier(Modifier::REVERSED);
+        }
+        put_row(
+            buffer,
+            0,
+            index as u16,
+            line,
+            width,
+            style,
+            &fr.highlight,
+            ascii,
+            height,
+        );
+    }
+    if height > 0 {
+        for (at, row) in candidates.iter().enumerate() {
+            let row_y = height.saturating_sub(3 + at as u16);
+            put(buffer, 0, row_y, row, width, text, ascii, height);
+        }
+        if let Some(line) = prompt {
+            if height > 1 {
+                put(buffer, 0, height - 2, line, width, text, ascii, height);
+            }
+        }
+        if let Some(line) = fr.lines.last() {
+            put(buffer, 0, height - 1, line, width, text, ascii, height);
+        }
+    }
+}
+
 /// Draw Home (and the agent view): the one real draw path. The main
 /// loop calls this after every event (snapshot answers, resizes,
 /// ticks), and the snapshot screens exercise the same function, so
@@ -736,6 +866,23 @@ pub fn draw_home<B: Backend>(
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
         let outage = Outage::of(&app.footer, cold_info(app));
+        if app.screen == crate::app::Screen::Agents {
+            draw_agents(
+                frame,
+                app,
+                ascii,
+                width,
+                height,
+                &prompt,
+                &candidates,
+                reserved,
+                snapshot,
+                selected,
+                age_s,
+                outage,
+            );
+            return;
+        }
         let peek = peek_lines(app, width as usize, ascii);
         let fr = crate::home::home_frame(
             &app.home,
@@ -1792,6 +1939,99 @@ mod tests {
                 &format!("home-{width}x{height}-nocolor.txt"),
             );
         }
+    }
+
+    /// One Agents screen through the real draw path: the fixture
+    /// app (a live read, 3 s old) with the table open, at a size and
+    /// glyph set. The buffer is the same `draw_home` the main loop
+    /// calls, so the pinned screens show what the terminal shows.
+    /// Stored under `tests/screens/` beside the Home matrix; the
+    /// author reads each stored screen against the maintainer's
+    /// table (ticket, project, role, started-by, running, title).
+    fn agents_screen(width: u16, height: u16, ascii: bool, name: &str) {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some("agent-b2".to_string());
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        // The table title, the counts and the heads reach the
+        // buffer; rows keep the snapshot's agent order within the
+        // running-longest sort (live, then the marked dead rows,
+        // the ended row folded).
+        for marker in [
+            "Agents",
+            "5 agents (of 6):",
+            "4 workers, 1 reviewer",
+            "proj-a 4, proj-b 1",
+            "TICKET",
+            "PROJECT",
+            "ROLE",
+            "RUNNING",
+            "TITLE",
+        ] {
+            assert!(
+                out.contains(marker),
+                "{name}: the buffer keeps {marker:?}, got {out:?}"
+            );
+        }
+        let live_first = out.find("repo-a#42").unwrap_or(usize::MAX);
+        let live_second = out.find("repo-b#7").unwrap_or(usize::MAX);
+        assert!(
+            live_first < live_second,
+            "{name}: the longest live run lists first, got {out:?}"
+        );
+        let failed = out.find("failed").unwrap_or(usize::MAX);
+        let lost = out.find("lost").unwrap_or(usize::MAX);
+        assert!(
+            failed < lost,
+            "{name}: dead rows list after the live ones, got {out:?}"
+        );
+        assert!(
+            out.contains("1 ended"),
+            "{name}: the ended row folds into one line, got {out:?}"
+        );
+        assert!(
+            !out.contains("misreading"),
+            "{name}: the folded row hides its title, got {out:?}"
+        );
+        for marker in ["q home", "s sort", "? help"] {
+            assert!(
+                out.contains(marker),
+                "{name}: the hint bar names {marker:?}, got {out:?}"
+            );
+        }
+        if ascii {
+            assert!(
+                out.is_ascii(),
+                "{name}: the ascii screen stays ascii, got {out:?}"
+            );
+            assert!(
+                out.contains("x failed"),
+                "{name}: the dead row keeps its ascii mark, got {out:?}"
+            );
+        } else {
+            assert!(
+                out.contains("\u{2715} failed"),
+                "{name}: the dead row keeps its mark, got {out:?}"
+            );
+        }
+        check_screen(name, &out);
+    }
+
+    /// The Agents matrix: 80x24 and 120x40, in unicode and ASCII.
+    /// The author reads each stored screen.
+    #[test]
+    fn agents_screens_pin_the_table() {
+        agents_screen(80, 24, false, "agents-80x24-unicode.txt");
+        agents_screen(80, 24, true, "agents-80x24-ascii.txt");
+        agents_screen(120, 40, false, "agents-120x40-unicode.txt");
+        agents_screen(120, 40, true, "agents-120x40-ascii.txt");
     }
 
     /// A down app: the fixture snapshot with the last-good age, so

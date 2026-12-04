@@ -9,4 +9,4 @@ Running now (4)
   ✕ lost repo-a#41
     worker 50m
 /a
-q Tab j/k Enter y za / : r ?
+q Tab a j/k Enter y za / : r ?

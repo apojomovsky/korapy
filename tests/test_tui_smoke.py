@@ -220,6 +220,46 @@ class TuiSmoke(unittest.TestCase):
             "raw mode is off after exit: echo and canonical mode are back",
         )
 
+    def test_a_opens_the_agents_table_and_q_returns_home(self):
+        """`a` opens the Agents screen; `q` goes back Home, `q` quits.
+
+        From Home, one ``a`` swaps the panes for the ruled agents
+        table (the TICKET head, the per-role counts, the sort key on
+        the hint bar); ``q`` returns Home instead of quitting, and
+        the second ``q`` quits 0 with the terminal restored.
+        """
+        port = self._stub_port()
+        proc, master = self._spawn_tui(port)
+        try:
+            read_until(master, ENTER_ALTERNATE)
+            read_until(master, b"data as of", timeout_s=30)
+            seen = self._drain(master, b"")
+            os.write(master, b"a")
+            seen = read_until(master, b"TICKET", timeout_s=10)
+            seen = self._drain(master, seen)
+            self.assertIn(
+                b"proj-a 4, proj-b 1",
+                seen,
+                "the counts line names the per-project counts",
+            )
+            self.assertIn(
+                b"s sort",
+                seen,
+                "the agents hint bar names the sort key",
+            )
+            os.write(master, b"q")
+            seen = read_until(master, b"Running now", timeout_s=10)
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            seen = self._drain(master, seen)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q quits from Home after leaving Agents")
+        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+
     def test_enter_on_a_decision_shows_the_ticket_and_y_copies_its_url(self):
         """Enter on a Decision opens its detail; y copies its URL.
 

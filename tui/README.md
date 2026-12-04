@@ -9,6 +9,19 @@ for the help overlay.
 
 ## Keys
 
+The Agents screen:
+
+- `a` opens the Agents screen from Home (`:agents` does the same):
+  one ruled table of every agent with its ticket, project, role,
+  starter, running time, model, doing and title, sorted by running
+  time longest first. `Esc` and `q` go back Home, never quitting.
+  `Enter` opens the per-agent view for the row, `p` pins the peek,
+  `s` cycles the sort, `y` yanks the ticket reference, `za` folds
+  the ended rows, and `/` searches ticket, title, role, project
+  and started-by. Under 60 columns each row becomes two lines.
+  `korapy-tui --plain agents` prints the same table once with
+  lowercase heads and uncut values, for pasting into a chat.
+
 Search and the command line:
 
 - `/` starts incremental search, `Enter` keeps the query, `n` / `N`
@@ -29,7 +42,8 @@ Search and the command line:
 
 - `--plain` (or a stdout that is not a tty) prints the Home view once
   as plain lines, with no hint bar, and exits: 0 with data, 3 when
-  the server is unreachable.
+  the server is unreachable. `--plain agents` prints the Agents
+  table instead, with lowercase heads and uncut values.
 - `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
   `TERM=linux` falls back to it automatically. The fallback resolves
   once at startup, alongside the theme and the colour depth.
@@ -51,7 +65,7 @@ Every flag, as `korapy-tui --help` prints:
 ```text
 korapy-tui: the read-only terminal dashboard for `korapy serve`
 
-Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]
+Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain [agents]] [--ascii]
                    [--theme dark|light|auto] [--version] [--help]
 
 Flags:
@@ -59,7 +73,8 @@ Flags:
   --poll-s SECS     snapshot poll interval in seconds (default 5)
   --connect-timeout-s SECS  connect timeout in seconds (default 3)
   --read-timeout-s SECS    read timeout in seconds (default 5)
-  --plain           print Home once as plain lines and exit
+  --plain [agents]  print once as plain lines and exit (Home, or the
+                    agents table with `agents`)
   --ascii           use the ASCII glyph set
   --theme dark|light|auto
                     pick the theme (default auto)

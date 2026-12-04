@@ -22,6 +22,17 @@ use korapy_tui::terminal::{self, TerminalGuard};
 use korapy_tui::theme::{self, Theme};
 use korapy_tui::words;
 
+/// What `--plain` prints: the Home view, or the Agents table with
+/// `korapy-tui --plain agents`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PlainView {
+    /// The Home view once as plain lines.
+    #[default]
+    Home,
+    /// The Agents table once as plain lines.
+    Agents,
+}
+
 /// Startup configuration from the version 1 flags.
 #[derive(Debug, Clone)]
 struct Config {
@@ -30,6 +41,7 @@ struct Config {
     connect_timeout_s: u64,
     read_timeout_s: u64,
     plain: bool,
+    plain_view: PlainView,
     ascii: bool,
     theme: String,
     version: bool,
@@ -41,7 +53,8 @@ fn help_text() -> String {
     [
         "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
         String::new(),
-        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]".to_string(),
+        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain [agents]] [--ascii]"
+            .to_string(),
         "                   [--theme dark|light|auto] [--version] [--help]".to_string(),
         String::new(),
         "Flags:".to_string(),
@@ -61,7 +74,8 @@ fn help_text() -> String {
             "  --read-timeout-s SECS    read timeout in seconds (default {})",
             korapy_tui::client::READ_TIMEOUT_S
         ),
-        "  --plain           print Home once as plain lines and exit".to_string(),
+        "  --plain [agents]  print once as plain lines and exit (Home, or the".to_string(),
+        "                    agents table with `agents`)".to_string(),
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
         "                    pick the theme (default auto)".to_string(),
@@ -91,6 +105,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         connect_timeout_s: korapy_tui::client::CONNECT_TIMEOUT_S,
         read_timeout_s: korapy_tui::client::READ_TIMEOUT_S,
         plain: false,
+        plain_view: PlainView::Home,
         ascii: false,
         theme: "auto".to_string(),
         version: false,
@@ -124,6 +139,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
             }
             "--version" => config.version = true,
             "--help" => config.help = true,
+            "agents" => config.plain_view = PlainView::Agents,
             other => return Err(format!("unknown flag {other:?}")),
         }
         i += 1;
@@ -583,17 +599,21 @@ fn run_plain_poll(client: &Client, app: &mut App) {
 
 /// The `--plain` print and exit code for a finished app state:
 /// the refusal line on an API mismatch (exit 0, like the startup
-/// refusal), the Home view once as plain lines with data (exit 0),
-/// the wrong-token sentence when the snapshot poll said 401
-/// (exit 3), else the down/never line (exit 3). The wrong-token
-/// check sits before the empty-screen fallthrough so a 401 never
-/// prints as down.
-fn plain_result(app: &App, ascii: bool) -> (String, i32) {
+/// refusal), the Home view (or the Agents table with `agents`) once
+/// as plain lines with data (exit 0), the wrong-token sentence when
+/// the snapshot poll said 401 (exit 3), else the down/never line
+/// (exit 3). The wrong-token check sits before the empty-screen
+/// fallthrough so a 401 never prints as down.
+fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
     if matches!(app.footer, Some(Footer::ApiMismatch { .. })) {
         return (footer_line(app), 0);
     }
     if app.snapshot.is_some() {
-        return (render::plain_lines(app, ascii).join("\n"), 0);
+        let lines = match view {
+            PlainView::Home => render::plain_lines(app, ascii),
+            PlainView::Agents => render::plain_agents_lines(app, ascii),
+        };
+        return (lines.join("\n"), 0);
     }
     if matches!(app.footer, Some(Footer::WrongToken)) {
         return (words::WRONG_TOKEN.to_string(), 3);
@@ -610,7 +630,14 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     (words::down_line(words::NEVER), 3)
 }
 
-fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll_s: u64) -> i32 {
+fn run_plain(
+    client: &Client,
+    ascii: bool,
+    theme: Theme,
+    auto_theme: Theme,
+    poll_s: u64,
+    view: PlainView,
+) -> i32 {
     // The startup triple resolves once here: the flag, the theme
     // and the colour depth all land in `App`, and the draw paths
     // read the stored facts instead of the environment. The poll
@@ -654,7 +681,7 @@ fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll
     // (`note_fetch` keeps it); a schema that moved between the two
     // reads re-checks the version route now, like the loop does.
     run_plain_poll(client, &mut app);
-    let (line, code) = plain_result(&app, ascii);
+    let (line, code) = plain_result(&app, ascii, view);
     println!("{line}");
     code
 }
@@ -703,6 +730,7 @@ fn main() {
             theme,
             auto_theme,
             config.poll_s,
+            config.plain_view,
         ));
     }
 
@@ -741,6 +769,11 @@ fn main() {
         palette: theme::Palette::resolve(theme, depth),
         ..Default::default()
     };
+    // A bare `agents` positional opens the table instead of Home; the
+    // first snapshot poll reclamps the selection to its sort order.
+    if config.plain_view == PlainView::Agents {
+        app.screen = korapy_tui::app::Screen::Agents;
+    }
     // Seed the half-screen height from the real terminal size: the
     // renderer learns the same size each frame, and the state
     // mirrors it here so motions match the screen from the start.
@@ -1178,6 +1211,100 @@ mod tests {
     }
 
     #[test]
+    fn plain_agents_selects_the_agents_table() {
+        // `korapy-tui --plain agents` prints the Agents table once;
+        // a bare `agents` positional opens the table instead of Home.
+        // `PlainView` defaults to Home, so plain keeps printing Home
+        // unless the word rides along.
+        let argv = vec!["korapy-tui".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert!(!config.plain);
+        assert_eq!(config.plain_view, PlainView::Home);
+        let argv = vec!["korapy-tui".to_string(), "--plain".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert!(config.plain);
+        assert_eq!(config.plain_view, PlainView::Home);
+        let argv = vec![
+            "korapy-tui".to_string(),
+            "--plain".to_string(),
+            "agents".to_string(),
+        ];
+        let config = parse_args(&argv).unwrap();
+        assert!(config.plain);
+        assert_eq!(config.plain_view, PlainView::Agents);
+        let argv = vec!["korapy-tui".to_string(), "agents".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert!(!config.plain);
+        assert_eq!(config.plain_view, PlainView::Agents);
+    }
+
+    #[test]
+    fn plain_agents_prints_the_lowercase_table() {
+        // The Agents print over a synthetic snapshot (built inline
+        // so the test reads no repo file): the lowercase heads, the
+        // starter words, uncut titles and the live-then-dead row
+        // order, exit 0 with data.
+        use korapy_tui::model::{AgentRow, FleetHeader, Section, Snapshot};
+        let row = |id: &str, status: &str| AgentRow {
+            id: Some(id.to_string()),
+            project: Some("proj-a".to_string()),
+            repo: Some("repo-a".to_string()),
+            number: Some(41),
+            role: Some("worker".to_string()),
+            model: Some("m1".to_string()),
+            status: Some(status.to_string()),
+            started_at: Some(100.0),
+            doing: Some("working".to_string()),
+            title: Some("a very long title that no ruled table would ever fit whole".to_string()),
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(10_000.0),
+                ..Default::default()
+            }),
+            agents: Some(Section::Data(vec![
+                row("hand-1", "running"),
+                row("coord-2", "failed"),
+            ])),
+            ..Default::default()
+        };
+        let app = App {
+            snapshot: Some(snapshot),
+            footer: Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            }),
+            ..Default::default()
+        };
+        let (text, code) = plain_result(&app, false, PlainView::Agents);
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("ticket project role started by running model doing title"),
+            "the lowercase heads print, got {text:?}"
+        );
+        assert!(
+            text.contains("2 agents:"),
+            "the same header counts line prints, got {text:?}"
+        );
+        assert!(
+            text.contains("a very long title that no ruled table would ever fit whole"),
+            "titles never cut, got {text:?}"
+        );
+        assert!(
+            text.contains("hand") && text.contains("coordinator"),
+            "starter words print, got {text:?}"
+        );
+        let live = text.find(" hand ").unwrap_or(usize::MAX);
+        let dead = text.find("coordinator").unwrap_or(usize::MAX);
+        assert!(
+            live < dead,
+            "live rows lead, dead rows follow, got {text:?}"
+        );
+    }
+
+    #[test]
     fn version_flag_parses_and_unknown_flags_fail() {
         // T6: the release export. `--version` parses so `main`
         // prints the crate-plus-pair line and exits 0; an unknown
@@ -1288,7 +1415,8 @@ mod tests {
                 false,
                 Theme::Dark,
                 Theme::Dark,
-                constants::POLL_S_DEFAULT
+                constants::POLL_S_DEFAULT,
+                PlainView::Home
             ),
             3
         );
@@ -1425,7 +1553,7 @@ mod tests {
             startup_version(&client, &mut app),
             Startup::WrongToken
         ));
-        let (line, code) = plain_result(&app, false);
+        let (line, code) = plain_result(&app, false, PlainView::Home);
         assert_eq!(line, words::WRONG_TOKEN);
         assert_eq!(code, 3);
         handle.join().unwrap();
@@ -1448,7 +1576,7 @@ mod tests {
         run_plain_poll(&client, &mut app);
         assert_eq!(app.footer, Some(Footer::WrongToken));
         assert!(app.snapshot.is_none());
-        let (line, code) = plain_result(&app, false);
+        let (line, code) = plain_result(&app, false, PlainView::Home);
         assert_eq!(line, words::WRONG_TOKEN);
         assert_eq!(code, 3);
         handle.join().unwrap();
@@ -1467,19 +1595,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            plain_result(&waiting, false),
+            plain_result(&waiting, false, PlainView::Home),
             (words::down_line(words::NEVER), 3)
         );
         waiting.footer = Some(Footer::WrongToken);
         assert_eq!(
-            plain_result(&waiting, false),
+            plain_result(&waiting, false, PlainView::Home),
             (words::WRONG_TOKEN.to_string(), 3)
         );
         let refusal = words::api_mismatch_line(1, 2);
         waiting.footer = Some(Footer::ApiMismatch {
             line: refusal.clone(),
         });
-        assert_eq!(plain_result(&waiting, false), (refusal, 0));
+        assert_eq!(plain_result(&waiting, false, PlainView::Home), (refusal, 0));
     }
 
     #[test]
@@ -1492,7 +1620,7 @@ mod tests {
         let (addr, handle) = fake_version_then_snapshot(built, built, built, 2);
         let client = Client::loopback(&addr).unwrap();
         let app = plain_app(&client);
-        let (text, code) = plain_result(&app, false);
+        let (text, code) = plain_result(&app, false, PlainView::Home);
         assert_eq!(code, 0);
         for marker in [
             "unknown host",
@@ -1515,7 +1643,7 @@ mod tests {
             age_s: 40,
             addr: None,
         });
-        let (text, code) = plain_result(&stale, false);
+        let (text, code) = plain_result(&stale, false, PlainView::Home);
         assert_eq!(code, 0);
         assert!(
             text.contains("Cannot reach the server") && text.contains("Running now"),

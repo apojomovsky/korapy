@@ -3628,7 +3628,7 @@ mod tests {
                 "width {width}: snapshot order, got {running:?}"
             );
             assert!(
-                text.contains(&hint_bar(state.focus, Some(words::OPEN_WORD))),
+                text.contains(&hint_text(state.focus, width, Some(words::OPEN_WORD))),
                 "width {width}: hint bar, got {text:?}"
             );
             assert!(

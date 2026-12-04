@@ -11,6 +11,8 @@
 pub enum Mode {
     /// The Home screen.
     Home,
+    /// The Agents screen: the ruled table of every agent.
+    Agents,
     /// The full-screen agent view.
     Agent,
     /// The one-screen needs-you detail view.
@@ -68,6 +70,10 @@ pub enum Action {
     JumpPeek,
     /// Incremental search.
     Search,
+    /// Open the Agents screen from Home.
+    OpenAgents,
+    /// Cycle the Agents sort (`RUNNING`, `TICKET`, `PROJECT`, `ROLE`).
+    CycleSort,
     /// Next match.
     NextMatch,
     /// Previous match.
@@ -277,6 +283,18 @@ pub const KEY_TABLE: &[KeyBinding] = &[
         help: "help",
         action: Action::Help,
     },
+    KeyBinding {
+        mode: Mode::Home,
+        key: "a",
+        help: "agents table",
+        action: Action::OpenAgents,
+    },
+    KeyBinding {
+        mode: Mode::Agents,
+        key: "s",
+        help: "cycle sort",
+        action: Action::CycleSort,
+    },
 ];
 
 /// The help words for one Home key, straight from the table.
@@ -423,9 +441,12 @@ pub fn hint_bar(focus: crate::layout::Pane, enter_word: Option<&str>) -> String 
 pub fn hint_bar_compact(focus: crate::layout::Pane, enter: bool) -> String {
     use Action::*;
     let moves = format!("{}/{}", first_key_for(MoveDown), first_key_for(MoveUp));
+    // The Agents key rides every compact bar: `a` opens the table
+    // from anywhere on Home.
     let mut keys = vec![
         first_key_for(BackOrQuit).to_string(),
         first_key_for(FocusNext).to_string(),
+        first_key_for(OpenAgents).to_string(),
     ];
     match focus {
         crate::layout::Pane::NeedsYou => {
@@ -464,8 +485,116 @@ pub fn hint_bar_compact(focus: crate::layout::Pane, enter: bool) -> String {
 pub fn hint_text(focus: crate::layout::Pane, width: u16, enter_word: Option<&str>) -> String {
     if (width as usize) < 80 {
         hint_bar_compact(focus, enter_word.is_some())
+    } else if (width as usize) >= 100 {
+        with_agents_pair(hint_bar(focus, enter_word))
     } else {
         hint_bar(focus, enter_word)
+    }
+}
+
+/// The Home hint bar names the Agents key where the bar has room
+/// (100 columns and up, where the ledger tables sit side by side),
+/// so the floor-size bar never cuts `? help`. The pair reads from
+/// the same key table as every other pair.
+fn with_agents_pair(bar: String) -> String {
+    let panes = format!(
+        "{} {}",
+        first_key_for(Action::FocusNext),
+        crate::words::PANES_WORD
+    );
+    let pair = format!(
+        "{} {}",
+        first_key_for(Action::OpenAgents),
+        crate::words::AGENTS_WORD
+    );
+    match bar.find(&panes) {
+        Some(at) => {
+            let mut out = bar;
+            out.insert_str(at + panes.len(), &format!(" {pair}"));
+            out
+        }
+        None => bar,
+    }
+}
+
+/// The hint bar for the Agents screen: home, move, open, sort, fold,
+/// yank, search, command and help, all from the key table like the
+/// Home bars. `Enter` names `open` only while a row is selected;
+/// `p` pins the peek but draws nothing here (it opens no pane on
+/// this screen), so the bar stays under 80 columns.
+pub fn hint_bar_agents(enter: bool) -> String {
+    let back = format!(
+        "{} {}",
+        first_key_for(Action::BackOrQuit),
+        crate::words::HOME_WORD
+    );
+    let moves = format!(
+        "{}/{} {}",
+        first_key_for(Action::MoveDown),
+        first_key_for(Action::MoveUp),
+        crate::words::MOVE_WORD
+    );
+    let open = format!(
+        "{} {}",
+        first_key_for(Action::Open),
+        crate::words::OPEN_WORD
+    );
+    let sort = format!(
+        "{} {}",
+        first_key_for(Action::CycleSort),
+        crate::words::SORT_WORD
+    );
+    let fold = format!(
+        "{} {}",
+        first_key_for(Action::FoldEnded),
+        crate::words::FOLD_WORD
+    );
+    let search = format!("{} {}", first_key_for(Action::Search), help_for("/"));
+    let command = format!("{} {}", first_key_for(Action::CommandLine), help_for(":"));
+    let yank = format!(
+        "{} {}",
+        first_key_for(Action::Yank),
+        crate::words::YANK_WORD
+    );
+    let help = format!("{} {}", first_key_for(Action::Help), help_for("?"));
+    let mut parts = vec![back, moves];
+    if enter {
+        parts.push(open);
+    }
+    parts.push(sort);
+    parts.push(fold);
+    parts.push(yank);
+    parts.push(search);
+    parts.push(command);
+    parts.push(help);
+    parts.join(" ")
+}
+
+/// The Agents hint bar text for a size: the full pairs where they
+/// fit, the keys alone below that.
+pub fn hint_text_agents(width: u16, enter: bool) -> String {
+    if (width as usize) < 80 {
+        let mut keys = vec![
+            first_key_for(Action::BackOrQuit).to_string(),
+            format!(
+                "{}/{}",
+                first_key_for(Action::MoveDown),
+                first_key_for(Action::MoveUp)
+            ),
+        ];
+        if enter {
+            keys.push(first_key_for(Action::Open).to_string());
+        }
+        keys.push(first_key_for(Action::CycleSort).to_string());
+        keys.push(first_key_for(Action::FoldEnded).to_string());
+        keys.push(first_key_for(Action::Yank).to_string());
+        keys.push(first_key_for(Action::Search).to_string());
+        keys.push(first_key_for(Action::CommandLine).to_string());
+        keys.push(first_key_for(Action::Refetch).to_string());
+        keys.push(first_key_for(Action::Help).to_string());
+        keys.join(" ")
+    } else {
+        hint_bar_agents(enter)
     }
 }
 
@@ -580,12 +709,18 @@ mod tests {
             ":",
             "r",
             "?",
+            "a",
         ] {
             assert!(
                 lookup(Mode::Home, key).is_some(),
                 "version 1 key {key} has no mapping"
             );
         }
+        assert_eq!(
+            lookup(Mode::Agents, "s"),
+            Some(Action::CycleSort),
+            "the agents sort cycles on s"
+        );
     }
 
     #[test]
@@ -787,6 +922,59 @@ mod tests {
             hint_text(Pane::NeedsYou, 80, Some(words::DETAILS_WORD)),
             hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD))
         );
+    }
+
+    #[test]
+    fn the_home_bar_names_the_agents_key_where_it_fits() {
+        use crate::layout::Pane;
+        use crate::words;
+        for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
+            let bar = hint_text(focus, 120, Some(words::OPEN_WORD));
+            assert!(
+                bar.contains("a agents"),
+                "{focus:?}: the wide home bar names a, got {bar:?}"
+            );
+            assert!(
+                hint_text(focus, 80, Some(words::OPEN_WORD)).len() <= 80,
+                "{focus:?}: the floor-size bar stays uncut"
+            );
+            assert!(
+                hint_bar_compact(focus, true)
+                    .split_whitespace()
+                    .any(|token| token == "a"),
+                "{focus:?}: the compact bar keeps the a key"
+            );
+        }
+        assert!(
+            !hint_text(Pane::NeedsYou, 80, Some(words::DETAILS_WORD)).contains("a agents"),
+            "the floor-size bar leaves a out for room, got {:?}",
+            hint_text(Pane::NeedsYou, 80, Some(words::DETAILS_WORD))
+        );
+    }
+
+    #[test]
+    fn the_agents_bar_fits_eighty_columns_and_names_its_keys() {
+        let bar = hint_bar_agents(true);
+        for pair in [
+            "q home",
+            "j/k move",
+            "Enter open",
+            "s sort",
+            "za fold",
+            "y yank",
+            "/ search",
+            ": command",
+            "? help",
+        ] {
+            assert!(
+                bar.contains(pair),
+                "the agents bar names {pair}, got {bar:?}"
+            );
+        }
+        assert!(bar.len() <= 80, "the agents bar fits 80, got {bar:?}");
+        assert_eq!(hint_text_agents(80, true), bar);
+        assert!(!hint_bar_agents(false).contains("Enter"));
+        assert!(hint_text_agents(79, true).contains('s'));
     }
 
     #[test]

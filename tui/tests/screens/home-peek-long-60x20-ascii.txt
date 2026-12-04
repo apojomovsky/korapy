@@ -17,4 +17,4 @@ Running now (4)
 Peek: repo-b#7 worker running m1 (following)
 ============================================================
 19:40:00 tail line 0
-q Tab p Esc / : r ?
+q Tab a p Esc / : r ?

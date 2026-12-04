@@ -6,6 +6,7 @@
 //! the pure transition. Selection is by agent id, never by row
 //! index, and a worker and a reviewer on one ticket stay two rows.
 
+use crate::agents_view::{self, AgentsState};
 use crate::client::{ClientError, SnapshotFetch};
 use crate::constants::{retry_interval_s, BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
 use crate::home::HomeState;
@@ -25,6 +26,8 @@ pub enum Screen {
     /// The Home view.
     #[default]
     Home,
+    /// The Agents screen: the ruled table of every agent.
+    Agents,
     /// The full-screen agent view for one agent id.
     Agent,
     /// The one-screen detail view for one needs-you item.
@@ -145,6 +148,12 @@ pub struct App {
     pub keys: KeyState,
     /// The Home slot: T2 owns its rows and motions.
     pub home: HomeState,
+    /// The Agents slot: the one sort the table shows.
+    pub agents: AgentsState,
+    /// Where the full-screen agent view returns: the screen its
+    /// `Enter` opened it from (Home or Agents), so `Esc` and `q`
+    /// back out to the table the operator came from.
+    pub agent_return: Screen,
     /// The peek slot: T3 owns its text and follow pin.
     pub peek: PeekState,
     /// The T5 search box: the query, its editing flag and the index
@@ -516,6 +525,19 @@ fn run_command(app: &mut App, raw: &str) -> Vec<Effect> {
             app.ascii = true;
             Vec::new()
         }
+        Command::Agents => {
+            if app.home.focus == crate::layout::Pane::Peek {
+                app.home.focus = crate::layout::Pane::Agents;
+            }
+            agents_view::ensure_selection(
+                &mut app.selected,
+                app.snapshot.as_ref(),
+                app.agents.sort,
+                app.home.fold_ended,
+            );
+            app.screen = Screen::Agents;
+            Vec::new()
+        }
         Command::Help => {
             app.home.show_help = true;
             Vec::new()
@@ -627,6 +649,7 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     // the Home rows exactly like the agent view does.
     let mode = match app.screen {
         Screen::Home => Mode::Home,
+        Screen::Agents => Mode::Agents,
         Screen::Agent => Mode::Agent,
         Screen::Detail => Mode::Detail,
     };
@@ -686,6 +709,193 @@ fn peek_probe_lines(app: &App) -> Vec<String> {
     )
 }
 
+/// Run one resolved action on the Agents screen: the table owns its
+/// motions (in sort order, never snapshot order), its sort cycle and
+/// its yank of the ticket reference; search, refetch and help ride
+/// the shared arms. Pane focus stays out: the table is the one
+/// focus, so focus and jump keys stay quiet here.
+fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) -> Vec<Effect> {
+    let step_by = |app: &mut App, delta: isize| {
+        agents_view::step(
+            &mut app.selected,
+            app.snapshot.as_ref(),
+            app.agents.sort,
+            app.home.fold_ended,
+            delta,
+        )
+    };
+    match action {
+        Some(Action::BackOrQuit) => {
+            if app.home.show_help {
+                app.home.show_help = false;
+            } else {
+                app.screen = Screen::Home;
+            }
+            Vec::new()
+        }
+        Some(Action::QuitNow) => {
+            app.quit = true;
+            vec![Effect::Quit(0)]
+        }
+        Some(Action::Close) => {
+            if app.home.show_help {
+                app.home.show_help = false;
+            } else {
+                app.screen = Screen::Home;
+            }
+            Vec::new()
+        }
+        Some(Action::Open) => {
+            if app
+                .selected
+                .as_deref()
+                .is_some_and(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some())
+            {
+                app.agent_return = Screen::Agents;
+                app.screen = Screen::Agent;
+                app.peek.open_before_agent = app.peek.open;
+                app.peek.open = true;
+            }
+            Vec::new()
+        }
+        Some(Action::Yank) => {
+            // `y` copies the selected row's ticket reference: the
+            // text the `TICKET` column shows. The effect runs the
+            // clipboard routes; the loop folds the outcome back as
+            // `CopyDone`, which sets the prompt-row flash, so the
+            // line always names what happened. Agent rows carry no
+            // ticket URL, so the reference is all there is to copy.
+            let reference = app.selected.as_deref().and_then(|id| {
+                peek::row_for_id(app.snapshot.as_ref(), id)
+                    .map(|row| crate::render::clean(&crate::home::ticket_ref(row)))
+            });
+            match reference {
+                Some(reference) => vec![Effect::Yank(reference)],
+                None => Vec::new(),
+            }
+        }
+        Some(Action::PeekFollow) => {
+            // `p` pins the peek follow to the selection without
+            // opening any pane: the pin shows where the peek draws.
+            let current = match (&app.snapshot, &app.selected) {
+                (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
+                _ => None,
+            };
+            peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref())
+        }
+        Some(Action::OpenAgents) => Vec::new(),
+        Some(Action::CycleSort) => {
+            app.agents.sort = app.agents.sort.next();
+            agents_view::ensure_selection(
+                &mut app.selected,
+                app.snapshot.as_ref(),
+                app.agents.sort,
+                app.home.fold_ended,
+            );
+            Vec::new()
+        }
+        Some(Action::FoldEnded) => {
+            app.home.fold_ended = !app.home.fold_ended;
+            agents_view::ensure_selection(
+                &mut app.selected,
+                app.snapshot.as_ref(),
+                app.agents.sort,
+                app.home.fold_ended,
+            );
+            Vec::new()
+        }
+        Some(Action::Refetch) => {
+            app.arm_retry();
+            let mut effects = vec![Effect::FetchSnapshot];
+            if let Some(target) = peek::ask_for(app) {
+                effects.push(Effect::FetchPeek {
+                    repo: target.repo,
+                    number: target.number,
+                    role: target.role,
+                });
+            }
+            effects
+        }
+        Some(Action::Search) => {
+            if app.home.show_help {
+                app.home.show_help = false;
+                return Vec::new();
+            }
+            app.search.editing = true;
+            app.search.query.clear();
+            app.search.current = 0;
+            app.search.saved = search::SavedCursor {
+                need_cursor: app.home.need_cursor,
+                selected: app.selected.clone(),
+                focus: app.home.focus,
+            };
+            Vec::new()
+        }
+        Some(Action::NextMatch) => step_match(app, true),
+        Some(Action::PrevMatch) => step_match(app, false),
+        Some(Action::CommandLine) => {
+            if app.home.show_help {
+                app.home.show_help = false;
+                return Vec::new();
+            }
+            app.command.editing = true;
+            app.command.buffer.clear();
+            app.command.notice = None;
+            Vec::new()
+        }
+        Some(Action::Help) => {
+            app.home.show_help = !app.home.show_help;
+            Vec::new()
+        }
+        Some(Action::MoveUp) => {
+            step_by(app, -count.map(|n| n as isize).unwrap_or(1));
+            Vec::new()
+        }
+        Some(Action::MoveDown) => {
+            step_by(app, count.map(|n| n as isize).unwrap_or(1));
+            Vec::new()
+        }
+        Some(Action::MoveCount(n)) => {
+            step_by(app, n as isize);
+            Vec::new()
+        }
+        Some(Action::FirstRow) => {
+            agents_view::edge(
+                &mut app.selected,
+                app.snapshot.as_ref(),
+                app.agents.sort,
+                app.home.fold_ended,
+                false,
+            );
+            Vec::new()
+        }
+        Some(Action::LastRow) => {
+            peek::refollow(&mut app.peek);
+            agents_view::edge(
+                &mut app.selected,
+                app.snapshot.as_ref(),
+                app.agents.sort,
+                app.home.fold_ended,
+                true,
+            );
+            Vec::new()
+        }
+        Some(Action::HalfDown) => {
+            let half = (app.home.view_height / 2).max(1) as isize;
+            step_by(app, half);
+            Vec::new()
+        }
+        Some(Action::HalfUp) => {
+            let half = (app.home.view_height / 2).max(1) as isize;
+            step_by(app, -half);
+            Vec::new()
+        }
+        // Pane focus and jumps stay quiet: the table is the one
+        // focus, so `Tab`, `h`/`l` and the `g` jumps park nowhere.
+        _ => Vec::new(),
+    }
+}
+
 /// Run one resolved action: app-level transitions stay here, and
 /// each pane group dispatches to its slot's stub handler so T2, T3
 /// and later tickets never edit the same match arm.
@@ -725,6 +935,11 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // The Home focus probe sizes these lines; rendering them once per
     // dispatch keeps Tab, Enter and `gp` on the rows the screen shows.
     let peek = peek_probe_lines(app);
+    // The Agents screen owns its motions and its sort: pane focus
+    // and Home snapshot order stay out of the table.
+    if app.screen == Screen::Agents {
+        return dispatch_agents(app, action, count);
+    }
     match action {
         Some(Action::BackOrQuit) => {
             // The help overlay backs out first: `?` then `q` closes
@@ -737,7 +952,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 app.quit = true;
                 vec![Effect::Quit(0)]
             } else if app.screen == Screen::Agent {
-                app.screen = Screen::Home;
+                app.screen = app.agent_return;
                 app.peek.open = app.peek.open_before_agent;
                 Vec::new()
             } else {
@@ -758,7 +973,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             if app.home.show_help {
                 app.home.show_help = false;
             } else if app.screen == Screen::Agent {
-                app.screen = Screen::Home;
+                app.screen = app.agent_return;
                 app.peek.open = app.peek.open_before_agent;
             } else if app.screen == Screen::Detail {
                 app.screen = Screen::Home;
@@ -825,12 +1040,33 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                     .as_deref()
                     .is_some_and(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some())
             {
+                app.agent_return = Screen::Home;
                 app.screen = Screen::Agent;
                 app.peek.open_before_agent = app.peek.open;
                 app.peek.open = true;
             }
             Vec::new()
         }
+        Some(Action::OpenAgents) => {
+            // `a` opens the Agents table from Home: peek focus
+            // returns to the list first (a peek scroll must never
+            // swallow the table's motions), and the selection
+            // reclamps to the table's sort order.
+            if app.screen == Screen::Home {
+                if app.home.focus == crate::layout::Pane::Peek {
+                    app.home.focus = crate::layout::Pane::Agents;
+                }
+                agents_view::ensure_selection(
+                    &mut app.selected,
+                    app.snapshot.as_ref(),
+                    app.agents.sort,
+                    app.home.fold_ended,
+                );
+                app.screen = Screen::Agents;
+            }
+            Vec::new()
+        }
+        Some(Action::CycleSort) => Vec::new(),
         Some(Action::Yank) => {
             // `y` copies the shown ticket URL: the server-sent ticket
             // URL when one reads, else the cursor item's route on
@@ -1244,8 +1480,17 @@ impl App {
                 // A fresh snapshot reclamps the Home selection: an id
                 // that is still visible survives, anything else falls
                 // back to the first visible row, so the cursor never
-                // points past the list.
+                // points past the list. On the Agents screen the
+                // table's sort order reclamps instead.
                 home::ensure_selection(&mut self.home, &mut self.selected, self.snapshot.as_ref());
+                if self.screen == Screen::Agents {
+                    agents_view::ensure_selection(
+                        &mut self.selected,
+                        self.snapshot.as_ref(),
+                        self.agents.sort,
+                        self.home.fold_ended,
+                    );
+                }
                 // A refetch can shrink the `/` hit list under a kept
                 // query: reclamp the kept match index too, so the
                 // prompt never reads past the list (no `(3/1)`).
@@ -1749,6 +1994,62 @@ mod tests {
         );
         assert!(app.snapshot.is_some());
         assert_eq!(app.missed, 1);
+    }
+
+    #[test]
+    fn the_agents_screen_opens_sorts_yanks_and_returns() {
+        // `a` opens the table from Home and does nothing on it;
+        // `:agents` does the same. `s` cycles the sort, `y` yanks
+        // the ticket reference (never a URL: agent rows carry no
+        // ticket URL), `za` folds the ended rows, and `q` (and
+        // `Esc`) go back Home, never quitting.
+        use crate::agents_view::SortKey;
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.home.focus = Pane::Agents;
+        assert_eq!(app.screen, Screen::Home);
+        assert_eq!(press(&mut app, "a"), Vec::new());
+        assert_eq!(app.screen, Screen::Agents, "`a` opens the table");
+        assert_eq!(press(&mut app, "a"), Vec::new());
+        assert_eq!(app.screen, Screen::Agents, "`a` does nothing on Agents");
+        assert_eq!(app.agents.sort, SortKey::Running);
+        assert_eq!(press(&mut app, "s"), Vec::new());
+        assert_eq!(app.agents.sort, SortKey::Ticket, "`s` cycles the sort");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.screen, Screen::Home, "Esc goes back Home");
+        assert!(!app.quit, "Esc never quits");
+        assert_eq!(press(&mut app, ":"), Vec::new());
+        for key in ["a", "g", "e", "n", "t", "s"] {
+            assert_eq!(press(&mut app, key), Vec::new());
+        }
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agents, "`:agents` opens the table");
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank("repo-a#41".to_string())],
+            "`y` yanks the ticket reference"
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent, "Enter opens the agent view");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(
+            app.screen,
+            Screen::Agents,
+            "Esc in the agent view returns to Agents"
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent);
+        assert_eq!(press(&mut app, "q"), Vec::new());
+        assert_eq!(
+            app.screen,
+            Screen::Agents,
+            "`q` in the agent view backs out to Agents too"
+        );
+        assert!(!app.quit, "`q` never quits from the agent view");
+        assert_eq!(press(&mut app, "q"), Vec::new());
+        assert_eq!(app.screen, Screen::Home, "`q` goes back Home");
+        assert!(!app.quit, "`q` never quits from Agents");
     }
 
     fn app_with_now(now: f64) -> App {

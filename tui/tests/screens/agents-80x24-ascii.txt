@@ -1,0 +1,24 @@
+host-1  data as of 19:42:16, 3 s old
+5 agents (of 6): 4 workers, 1 reviewer | proj-a 4, proj-b 1
++- Agents (4) ----------+----------+---------+---------------------------------+
+| TICKET     | PROJECT  | ROLE     | RUNNING | TITLE                           |
++============+==========+==========+=========+=================================+
+| repo-a#42    proj-a     reviewer       30m   Rework the overview cards       |
+| repo-b#7     proj-b     worker         20m   Add the capacity meter          |
+| repo-a#40    proj-a     worker        1h06   x failed Land the dashboard fix |
+| repo-a#41    proj-a     worker         50m   x lost Fix the board sync retry |
++------------+----------+----------+---------+- - 1 ended, za to unfold -------+
+
+
+
+
+
+
+
+
+
+
+
+
+
+q home j/k move Enter open s sort za fold y yank / search : command ? help
