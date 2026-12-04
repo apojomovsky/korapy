@@ -209,8 +209,10 @@ since when:
 
 - **Header.** The title words Home uses (same host, freshness and
   outage wording, including the saved-copy and server-down
-  titles), then one counts line from the server (`3 of 6 slots |
-  2 workers, 1 reviewer | proj-a 1, proj-b 1`): the TUI counts
+  titles), then one counts line from the server: the slots part,
+  the role parts, then the project parts (`3 of 6 slots`,
+  `2 workers, 1 reviewer`, `proj-a 1, proj-b 1`, joined on screen
+  with ` | `). The TUI counts
   nothing itself: roles read `agents_summary.by_role`, projects
   read `capacity.by_project` (the only server-sent per-project
   tally; `agents_summary` carries roles and statuses, never

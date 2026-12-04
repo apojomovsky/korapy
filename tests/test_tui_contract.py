@@ -165,8 +165,9 @@ HOST_ONLY_READS: dict[str, str] = {}
 #: other argument must map below, so a new path read fails here
 #: until the Dockerfile carries it or it lands in `HOST_ONLY_READS`.
 #: `", "` joins display words (the header counts), `"  "` joins the
-#: bottom-border labels; neither reads a path.
-KNOWN_FORMAT_JOINS = {" ", "  ", "   ", ". ", "; ", "\\n", ", "}
+#: bottom-border labels, `" | "` joins the header count clauses;
+#: none reads a path.
+KNOWN_FORMAT_JOINS = {" ", "  ", "   ", ". ", "; ", "\\n", ", ", " | "}
 
 JOIN_ARG = re.compile(r'\.join\("([^"]+)"\)')
 REPO_PATH_LITERAL = re.compile(r'"((?:src|docs)/[^"\s]+)"')
