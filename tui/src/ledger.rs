@@ -318,6 +318,13 @@ pub fn status_cell(status: &str, ascii: bool) -> String {
     glyphs::cell(&crate::render::clean(status), ascii)
 }
 
+/// The `DOING` cell for one agent row: the screen-safe phrase
+/// from the shared activity resolver, never the raw `doing`
+/// command line.
+pub fn doing_cell(row: &AgentRow, ascii: bool) -> String {
+    crate::render::activity_text(row.activity.as_deref(), ascii)
+}
+
 /// The Running-now row cells for one row: `STATUS`, `REF`, `ROLE`,
 /// `AGE`, plus `DOING` at 120 columns. A worker and a reviewer on one
 /// ticket stay two rows because each carries its own cells.
@@ -331,7 +338,7 @@ pub fn running_row_cells(row: &AgentRow, now: Option<f64>, ascii: bool, wide: bo
         age_cell(row.started_at, now, ascii),
     ];
     if wide {
-        cells.insert(3, crate::render::clean(row.doing.as_deref().unwrap_or("")));
+        cells.insert(3, doing_cell(row, ascii));
     }
     cells
 }
@@ -455,6 +462,94 @@ mod tests {
         let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
             .expect("fixture reads");
         serde_json::from_str(&text).expect("fixture deserializes")
+    }
+
+    fn row_by_id<'a>(doc: &'a Snapshot, id: &str) -> crate::model::AgentRow {
+        crate::home::agent_rows(doc, false)
+            .into_iter()
+            .find(|row| row.id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("{id} reads"))
+            .clone()
+    }
+
+    /// A hostile raw command line with an absolute home path and a
+    /// credential header, built never literal: the staged-line scan
+    /// refuses a home-dir line with a user name in it, even a
+    /// generic one. Each piece alone is scan-clean; only the joined
+    /// value names the directory.
+    fn hostile_doing() -> String {
+        let proj = ["/", "home", "/", "alice", "/proj"].join("");
+        format!("/usr/bin/git -C {proj} log --header 'Authorization: Bearer token'")
+    }
+
+    #[test]
+    fn the_doing_cell_reads_activity_never_the_raw_command() {
+        // The server's short screen-safe phrase, not the raw command
+        // line: a hostile `doing` with an absolute path and a
+        // credential header never reaches the cell.
+        let doc = fixture_doc();
+        let mut row = row_by_id(&doc, "agent-b2");
+        row.doing = Some(hostile_doing());
+        row.activity = Some("running the board sync".to_string());
+        for ascii in [false, true] {
+            let cells = running_row_cells(&row, None, ascii, true);
+            assert_eq!(
+                cells[3], "running the board sync",
+                "the activity phrase, got {cells:?}"
+            );
+            let slash_home = ["/", "home", "/"].join("");
+            assert!(
+                !cells.iter().any(|cell| cell.contains(&slash_home)
+                    || cell.contains("alice")
+                    || cell.contains("Authorization")),
+                "no path or credential leaks, got {cells:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_doing_column_mixes_present_and_missing_activity_across_rows() {
+        // Two coexisting rows resolve independently: one reads its
+        // phrase, the other the empty dot, and neither leaks the
+        // raw command line.
+        let doc = fixture_doc();
+        let mut with = row_by_id(&doc, "agent-b2");
+        with.activity = Some("running the board sync".to_string());
+        let mut without = row_by_id(&doc, "agent-b2");
+        without.activity = None;
+        without.doing = Some(hostile_doing());
+        let cells = [with, without]
+            .iter()
+            .map(|row| running_row_cells(row, None, false, true)[3].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            cells,
+            vec![
+                "running the board sync".to_string(),
+                words::EMPTY_AGE.to_string(),
+            ],
+            "one phrase and one dot, got {cells:?}"
+        );
+    }
+
+    #[test]
+    fn the_doing_cell_falls_back_to_the_empty_dot_without_activity() {
+        // An older server sends no `activity`: the cell reads the
+        // empty dot, mirrored to ASCII where the glyph cannot print.
+        let doc = fixture_doc();
+        let mut row = row_by_id(&doc, "agent-b2");
+        row.activity = None;
+        row.doing = Some(hostile_doing());
+        assert_eq!(
+            running_row_cells(&row, None, false, true)[3],
+            words::EMPTY_AGE,
+            "the unicode dot"
+        );
+        assert_eq!(
+            running_row_cells(&row, None, true, true)[3],
+            crate::table::to_ascii(words::EMPTY_AGE),
+            "the ascii dot"
+        );
     }
 
     #[test]

@@ -248,12 +248,14 @@
   "paths": [
    {
     "path": "/state",
+    "label": "state",
     "total": 107374182400,
     "used": 48318382080,
     "free": 59055789056
    },
    {
     "path": "/cache",
+    "label": "cache",
     "total": 107374182400,
     "used": 9663676416,
     "free": 97710541824
@@ -687,7 +689,7 @@
    "so_what": "Room for 4 more agents. The tick is the share the loop reserved for its agents."
   },
   "disk": {
-   "so_what": "The /state disk is 45% full."
+   "so_what": "The state disk is 45% full."
   }
  },
  "activity": {
