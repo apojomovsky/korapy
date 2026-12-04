@@ -55,6 +55,20 @@ def scope_of(title):
     return scopes.get(title, "")
 
 
+def unknown_titles(milestones):
+    """Titles with no scope entry, in tracker order without repeats.
+
+    A retitled milestone renders a blank Scope cell, so the caller warns
+    naming each one instead of shipping the blank silently.
+    """
+    seen = []
+    for entry in milestones:
+        title = entry.get("title") or ""
+        if not scope_of(title) and title not in seen:
+            seen.append(title)
+    return seen
+
+
 def render(milestones, as_of=None):
     """The table body, earliest due date first, undated rows last."""
     if as_of is None:
@@ -103,7 +117,20 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     text = DOC.read_text(encoding="utf-8")
-    rendered = render(fetch_milestones())
+    if (
+        TABLE_START not in text
+        or TABLE_END not in text
+        or text.index(TABLE_START) > text.index(TABLE_END)
+    ):
+        print(
+            "docs/30-releases.md missing releases-table markers; not writing",
+            file=sys.stderr,
+        )
+        raise SystemExit(4)
+    milestones = fetch_milestones()
+    for title in unknown_titles(milestones):
+        print(f"warning: no scope for milestone {title!r}; add it to scope_of", file=sys.stderr)
+    rendered = render(milestones)
     if args.check:
         if without_date(table_in(text)) != without_date(rendered):
             raise SystemExit(

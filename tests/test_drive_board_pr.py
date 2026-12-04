@@ -19,6 +19,7 @@ tracker double for the pulls listing, and a recording launcher.
 
 import io
 import os
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -130,6 +131,7 @@ class BoardOpenPrTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("reviewer takes over", out)
         self.assertNotIn("fresh start", out)
+        self.assertIn("pulls calls 0", out)
 
     def test_plan_unclaimed_open_pr_is_refused_never_a_fresh_start(self):
         store = board_stored(self.db, [(REPO, 7, "open", "In Review")])
@@ -144,9 +146,10 @@ class BoardOpenPrTest(unittest.TestCase):
         self.addCleanup(store.close)
         store.claim(REPO, 7, WORKER, "host-1", now=NOW - 10.0)
         launcher = FakeLauncher()
+        fake = open_pr_tracker()
         code, out, _ = self.run_claiming(
             store,
-            open_pr_tracker(),
+            fake,
             launcher,
             finished_for={(REPO, 7): (WORKER, "worker", "ok")},
         )
@@ -156,6 +159,9 @@ class BoardOpenPrTest(unittest.TestCase):
         self.assertEqual((project, repo, number, kind, author), ("blue", REPO, 7, "review", WORKER))
         self.assertIn("reviewer takes over", out)
         self.assertNotIn("fresh start", out)
+        self.assertIn("pulls calls 1", out)
+        pulls_calls = [call for call in fake.calls if call[0] == "pulls_index"]
+        self.assertEqual(len(pulls_calls), 1)
 
     def test_claiming_unclaimed_open_pr_is_refused_never_a_fresh_start(self):
         store = board_stored(self.db, [(REPO, 7, "open", "In Review")])
@@ -216,8 +222,48 @@ class BoardOpenPrTest(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertIn("unclaimed, fresh start", out)
 
+    def test_plan_with_unreadable_status_records_is_exit_four(self):
+        errors = (
+            board.StoreError("status_sets gone"),
+            sqlite3.OperationalError("no such table: status_sets"),
+        )
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                store = board_stored(self.db, [(REPO, 7, "open", "In Review")])
+                self.addCleanup(store.close)
+                launcher = FakeLauncher()
+                with mock.patch.object(store, "status_set_of", side_effect=error):
+                    code, out, err = self.run_plan(store, launcher=launcher)
+                self.assertEqual(code, drive.USAGE)
+                self.assertEqual(launcher.calls, [])
+                self.assertIn(f"korapy drive: cannot read Status records: {error}", err)
+
+    def test_claiming_with_unreadable_status_records_is_exit_four(self):
+        errors = (
+            board.StoreError("status_sets gone"),
+            sqlite3.OperationalError("no such table: status_sets"),
+        )
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                store = board_stored(self.db, [(REPO, 7, "open", "In Review")])
+                self.addCleanup(store.close)
+                launcher = FakeLauncher()
+                with mock.patch.object(store, "status_set_of", side_effect=error):
+                    code, out, err = self.run_claiming(store, open_pr_tracker(), launcher)
+                self.assertEqual(code, drive.USAGE)
+                self.assertEqual(launcher.calls, [])
+                self.assertIn(f"korapy drive: cannot read Status records: {error}", err)
+
 
 class BoardReviewRecordTest(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-board-review-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+
     def test_recorded_review_rides_the_row(self):
         item = board.Item(repo=REPO, number=7, extra={"board_status": "In Review"})
         (row,) = eligibility.rows_from_items([item], review_by_key={(REPO, 7): True})
@@ -232,7 +278,7 @@ class BoardReviewRecordTest(unittest.TestCase):
 
     def test_recorded_review_map_reads_only_review_verdicts(self):
         store = board_stored(
-            os.path.join(tempfile.mkdtemp(prefix="korapy-board-review-"), "board.sqlite"),
+            self.db,
             [
                 (REPO, 7, "open", "In Review"),
                 (REPO, 8, "open", "Available"),
