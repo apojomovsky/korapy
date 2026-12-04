@@ -1768,7 +1768,7 @@ def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
         )
         if session_dir is not None and reviewer in units.started_units(session_dir):
             return os.path.join(session_dir, REPROMPT_MARK), None
-    except (paths.PathError, units.UnitsError) as err:
+    except (paths.PathError, units.UnitsError, ValueError) as err:
         return None, (f"refused: {err}", "the reviewer session is unknown")
     return None, (
         "refused: the reviewer session is unknown",
@@ -1870,15 +1870,18 @@ def reprompt_missing_reviews(
     launch target (or None when the ticket has none). The remote tip
     reads through `push.remote_head` over `run` (None reads the host),
     the mark lives in the reviewer leaf under `sessions_root` (None
-    reads the host default), and `resume(repo, number, tgt, message)`
-    relaunches the reviewer session. With no `resume` seam nothing is
-    read or written: the skips stand, exactly as before.
+    reads the host default), and `resume(repo, number, tgt, message,
+    expect_session=leaf)` relaunches the pinned reviewer leaf. With
+    no `resume` seam nothing is read or written: the skips stand,
+    exactly as before.
 
     Per ticket: resolve the mark, refuse through `needs_reprompt`
     when marked, pin the tip, revalidate the tip and the reviewer
     leaf before the resume (a move or a newer leaf spends no mark
-    and no resume), write the mark, resume through the seam
-    (a refusal keeps the skip), then revalidate after (a move just
+    and no resume), write the mark, resume through the seam with the
+    verified leaf pinned (a refusal keeps the skip, and a newer leaf
+    landing after the recheck refuses inside the resume instead of
+    opening the wrong session), then revalidate after (a move just
     proceeds: the mark is spent and the next pass orders a fresh
     review of the new tip). Every refusal fails closed to today's
     skip, and the pass never crashes on one ticket's cause. One line
@@ -1975,8 +1978,16 @@ def reprompt_missing_reviews(
             )
             continue
         try:
-            resume(repo, number, tgt, message)
+            resume(repo, number, tgt, message, expect_session=os.path.dirname(mark))
         except Exception as err:
+            if "the reviewer session changed" in str(err):
+                outcomes[key] = "refused: the reviewer session changed"
+                print(
+                    f"{repo}#{number}: review reprompt refused "
+                    "(the reviewer session changed), skipped",
+                    file=stream,
+                )
+                continue
             outcomes[key] = f"refused: resume refused ({err})"
             print(
                 f"{repo}#{number}: review reprompt refused (resume refused ({err})), skipped",
@@ -7603,9 +7614,9 @@ def production_reprompt_resume(
 ):
     """A `reprompt_missing_reviews` resume over the existing launch path.
 
-    Returns `resume_one(repo, number, tgt, message)`: the unit name of
-    the resumed reviewer with the budget note. The resume goes through
-    `launch.resume`
+    Returns `resume_one(repo, number, tgt, message, expect_session=None)`:
+    the unit name of the resumed reviewer with the budget note. The
+    resume goes through `launch.resume`
     with role reviewer (read-only preserved, like every reviewer
     resume), the store-backed hold check, and the production seams;
     a held ticket or a missing session raises before anything is
@@ -7616,10 +7627,12 @@ def production_reprompt_resume(
     falling back to `hold_label`. A project in `hold_disagreements`
     (its entries disagree, resolved once per pass beside the labels)
     raises instead of resuming: the check cannot name the owning
-    entry's label.
+    entry's label. `expect_session` pins the verified reviewer leaf:
+    it forwards to `launch.resume`, which refuses when the newest
+    leaf moved instead of opening the wrong session.
     """
 
-    def resume_one(repo, number, tgt, message):
+    def resume_one(repo, number, tgt, message, *, expect_session=None):
         project = projects.for_root(tgt.root, registered)
         if project is None:
             raise launch.LaunchError(f"{repo}#{number}: unknown project for ops root {tgt.root!r}")
@@ -7650,6 +7663,7 @@ def production_reprompt_resume(
             usage=disk.production_usage,
             host_ledger_fn=host_ledger.ensure,
             git=worktrees.git,
+            expect_session=expect_session,
         )
         return unit
 
