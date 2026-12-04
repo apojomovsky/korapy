@@ -65,9 +65,6 @@ class Render(unittest.TestCase):
         self.assertTrue(rows.startswith(DATE_LINE))
         self.assertIn("| 29 | 1 |", rows)
 
-    def test_unknown_title_gets_an_empty_scope(self):
-        self.assertEqual(scope_of("v9.9.9 Far future"), "")
-
     def test_every_known_milestone_has_a_scope(self):
         for title in (
             "v0.2.0 Safe and cheap",
@@ -249,7 +246,7 @@ class UnknownScope(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("v0.3.0 Showcase", message)
 
-    def test_check_warns_naming_the_unknown_title(self):
+    def test_check_fails_naming_the_unknown_title(self):
         rows = [entry("v0.3.0 Showcase", "2026-12-14T00:00:00Z", opened=1)]
         stored = render(rows, as_of="2026-01-02")
         path = self._doc_with(stored)
@@ -262,10 +259,12 @@ class UnknownScope(unittest.TestCase):
                             milestones, as_of="2026-12-01"
                         )
                         with contextlib.redirect_stderr(err):
-                            self.assertEqual(main(["--check"]), 0)
+                            with self.assertRaises(SystemExit) as caught:
+                                main(["--check"])
         finally:
             Path(path).unlink()
         self.assertIn("v0.3.0 Showcase", err.getvalue())
+        self.assertIn("v0.3.0 Showcase", str(caught.exception.code))
 
     def test_write_stays_quiet_for_known_titles(self):
         rows = [entry("Housekeeping", opened=3)]
