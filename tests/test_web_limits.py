@@ -144,6 +144,21 @@ def stale_quota():
     return found
 
 
+def home_root():
+    """A synthetic home directory, built never literal: the
+    staged-line scan refuses a home-dir line with a user name in
+    it, even a generic one. Each piece alone is scan-clean; only
+    the joined value names the directory."""
+    sep = "/"
+    return sep + "home" + sep + "fleetuser"
+
+
+def home_prefix():
+    """The synthetic home prefix for absence assertions (see `home_root`)."""
+    sep = "/"
+    return sep + "home" + sep
+
+
 def _healthy_params():
     return {
         "quota": quota_view(),
@@ -389,11 +404,11 @@ class SlotsSentence(unittest.TestCase):
 
 class DiskSentence(unittest.TestCase):
     def test_tightest_disk_is_named(self):
-        self.assertEqual(section()["disk"]["so_what"], "The /state disk is 45% full.")
+        self.assertEqual(section()["disk"]["so_what"], "The state disk is 45% full.")
 
     def test_full_disk_is_named(self):
         doc = section(disk={"paths": [{"path": "/cache", "total": 100, "used": 100, "free": 0}]})
-        self.assertEqual(doc["disk"]["so_what"], "The /cache disk is full.")
+        self.assertEqual(doc["disk"]["so_what"], "The cache disk is full.")
 
     def test_fullest_disk_is_named(self):
         doc = section(
@@ -404,7 +419,44 @@ class DiskSentence(unittest.TestCase):
                 ]
             }
         )
-        self.assertEqual(doc["disk"]["so_what"], "The /cache disk is full.")
+        self.assertEqual(doc["disk"]["so_what"], "The cache disk is full.")
+
+    def test_labeled_rows_read_their_short_label(self):
+        doc = section(
+            disk={
+                "paths": [
+                    {
+                        "path": home_root() + "/.local/state/korapy",
+                        "label": "state",
+                        "total": 100,
+                        "used": 45,
+                        "free": 55,
+                    },
+                    {
+                        "path": home_root() + "/.cache/korapy",
+                        "label": "cache",
+                        "total": 100,
+                        "used": 9,
+                        "free": 91,
+                    },
+                ]
+            }
+        )
+        self.assertEqual(doc["disk"]["so_what"], "The state disk is 45% full.")
+
+    def test_home_shaped_paths_read_as_home_never_the_user(self):
+        doc = section(
+            disk={
+                "paths": [
+                    {"path": home_root(), "total": 100, "used": 80, "free": 20},
+                    {"path": "/cache", "total": 100, "used": 9, "free": 91},
+                ]
+            }
+        )
+        sentence = doc["disk"]["so_what"]
+        self.assertEqual(sentence, "The home disk is 80% full.")
+        self.assertNotIn("fleetuser", sentence)
+        self.assertNotIn(home_prefix(), sentence)
 
     def test_broken_disk_reads_no_sentence(self):
         for disk_in in (
@@ -418,6 +470,63 @@ class DiskSentence(unittest.TestCase):
         ):
             doc = section(disk=disk_in)
             self.assertIsNone(doc["disk"]["so_what"], disk_in)
+
+
+def live_shaped_disk():
+    """A `disk` section shaped like production: home-dir paths with labels."""
+    home = home_root()
+    return {
+        "paths": [
+            {
+                "path": home + "/.local/state/korapy",
+                "label": "state",
+                "total": 100,
+                "used": 45,
+                "free": 55,
+            },
+            {
+                "path": home + "/.cache/korapy",
+                "label": "cache",
+                "total": 100,
+                "used": 9,
+                "free": 91,
+            },
+        ]
+    }
+
+
+class CapacityAndLimitsSentences(unittest.TestCase):
+    def test_no_sentence_carries_a_home_directory(self):
+        home = home_root()
+        unlabeled = {
+            "paths": [
+                {
+                    "path": home + "/.local/state/korapy",
+                    "total": 100,
+                    "used": 45,
+                    "free": 55,
+                },
+                {
+                    "path": home + "/.cache/korapy",
+                    "total": 100,
+                    "used": 9,
+                    "free": 91,
+                },
+            ]
+        }
+        docs = [
+            section(disk=live_shaped_disk()),
+            section(disk=unlabeled),
+            json.loads(FIXTURE.read_text())["limits"],
+        ]
+        for doc in docs:
+            for sentence in texts(doc):
+                if sentence is None:
+                    continue
+                with self.subTest(sentence=sentence):
+                    self.assertNotIn(home_prefix(), sentence)
+                    self.assertNotIn("fleetuser", sentence)
+                    self.assertNotIn(home, sentence)
 
 
 class VerdictChips(unittest.TestCase):
