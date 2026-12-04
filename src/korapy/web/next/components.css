@@ -1719,6 +1719,13 @@ a.tcard:hover { border-color: var(--border-strong); color: var(--text); text-dec
 
 .palette__input::placeholder { color: var(--text-3); }
 
+/* The input itself stays borderless: the field draws the focus ring
+   around it, so a keyboard user opening the palette sees where they are. */
+.palette__field:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 .palette__group {
   padding: var(--sp-3) var(--sp-4) var(--sp-1);
 }
@@ -1805,11 +1812,13 @@ a.tcard:hover { border-color: var(--border-strong); color: var(--text); text-dec
   .brand__word { display: none; }
   .topbar .nav,
   .hide-phone { display: none; }
-  /* The palette stays reachable without a keyboard: Go to collapses
-     to its icon, keeping the full tap target for the phone bar. */
+  /* The palette and its help stay reachable without a keyboard:
+     Go to and the shortcut help collapse to their icons, keeping the
+     full tap target for the phone bar. */
   #go-to .go-to__text,
   #go-to kbd { display: none; }
-  #go-to { width: var(--tap); padding: 0; }
+  #go-to,
+  #keys-help { width: var(--tap); padding: 0; }
   .view-head { flex-direction: column; align-items: flex-start; gap: var(--sp-3); }
   .freshness { font-size: var(--fs-xs); }
 
