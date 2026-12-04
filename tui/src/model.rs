@@ -9,11 +9,11 @@
 //! state instead. Unknown fields are ignored; missing fields read
 //! as absent and render as the no-reading wording.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// A section that may arrive as the server's bare failure body.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum Section<T> {
     /// The ready shape.
     Data(T),
@@ -50,7 +50,7 @@ where
 }
 
 /// An integer-or-`unknown` age (`dashboard.agent_state` sends both).
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum IdleS {
     /// Seconds since the last output.
@@ -61,7 +61,7 @@ pub enum IdleS {
 
 /// A list that may read as the string `unknown` when its panel state
 /// is unknown (the `attention` and `plan` unknown shapes).
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum ListOrUnknown<T> {
     /// The ready list.
@@ -205,7 +205,7 @@ where
 }
 
 /// The fleet header: host, the snapshot's own `now`, and counts.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct FleetHeader {
     #[serde(default)]
     pub host: Option<String>,
@@ -226,7 +226,7 @@ pub struct FleetHeader {
 }
 
 /// One agent row in snapshot order.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct AgentRow {
     #[serde(default)]
     pub id: Option<String>,
@@ -272,7 +272,7 @@ pub struct AgentRow {
 }
 
 /// The needs-you verdict: counts and one plain sentence.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Verdict {
     #[serde(default)]
     pub sentence: Option<String>,
@@ -285,7 +285,7 @@ pub struct Verdict {
 }
 
 /// One decision option from the server's Options-block parse.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct DecisionOption {
     #[serde(default)]
     pub number: Option<i64>,
@@ -296,7 +296,7 @@ pub struct DecisionOption {
 }
 
 /// One needs-you item in the order sent.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct NeedsYouItem {
     #[serde(default)]
     pub kind: Option<String>,
@@ -332,7 +332,7 @@ pub struct NeedsYouItem {
 }
 
 /// The `needs_you` section: items plus the verdict.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct NeedsYou {
     #[serde(default)]
     pub items: Vec<NeedsYouItem>,
@@ -341,7 +341,7 @@ pub struct NeedsYou {
 }
 
 /// One limits verdict chip.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct VerdictChip {
     #[serde(default)]
     pub tone: Option<String>,
@@ -354,7 +354,7 @@ pub struct VerdictChip {
 /// meter the Limits pane draws reads the tick back from here. Other
 /// cards send no denominator, so they read as `None` and render
 /// their sentence only, never an invented number.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct LimitCard {
     #[serde(default)]
     pub so_what: Option<String>,
@@ -365,7 +365,7 @@ pub struct LimitCard {
 /// One provider window's used share: the sent percent behind the
 /// provider meter. A missing or unreadable share reads as no
 /// reading, never a guessed zero.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct QuotaWindow {
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub used_pct: Option<f64>,
@@ -376,7 +376,7 @@ pub struct QuotaWindow {
 /// `exhausted` name a tone); the TUI keeps no threshold of its own.
 /// `stale` marks a reading too old to trust (the web's `old data`
 /// mark); a missing flag reads as fresh.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct QuotaProvider {
     #[serde(default)]
     pub state: Option<String>,
@@ -388,14 +388,14 @@ pub struct QuotaProvider {
 
 /// The `quota` section: providers keyed by name in sorted order, so
 /// the provider meters render deterministically.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Quota {
     #[serde(default)]
     pub providers: BTreeMap<String, QuotaProvider>,
 }
 
 /// The `limits` panel: verdict chips plus one sentence per card.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Limits {
     #[serde(default)]
     pub verdict: Vec<VerdictChip>,
@@ -410,7 +410,7 @@ pub struct Limits {
 }
 
 /// The loop record inside `holds`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct LoopState {
     #[serde(default, deserialize_with = "de_bool_or_unknown")]
     pub paused: Option<bool>,
@@ -425,7 +425,7 @@ pub struct LoopState {
 }
 
 /// The `holds` panel.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Holds {
     #[serde(default, rename = "loop")]
     pub loop_state: LoopState,
@@ -436,7 +436,7 @@ pub struct Holds {
 }
 
 /// One planned start inside `plan.next`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct PlanNext {
     #[serde(default)]
     pub what: Option<String>,
@@ -449,7 +449,7 @@ pub struct PlanNext {
 }
 
 /// The `plan` panel: `ready` lists, or `unknown` strings.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Plan {
     #[serde(default)]
     pub state: Option<String>,
@@ -473,7 +473,7 @@ where
 }
 
 /// The `attention` panel: ready lists, or `unknown` strings.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Attention {
     #[serde(default)]
     pub state: Option<String>,
@@ -494,7 +494,7 @@ pub struct Attention {
 }
 
 /// The whole snapshot: every section Home formats.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Snapshot {
     #[serde(default)]
     pub schema_version: u32,
@@ -594,14 +594,14 @@ impl Snapshot {
 }
 
 /// The version document from `GET /v1/version`.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct VersionDoc {
     pub api: u32,
     pub schema_version: u32,
 }
 
 /// One peek line: the local-offset stamp and one capped line.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct PeekLine {
     #[serde(default)]
     pub at: String,
@@ -610,7 +610,7 @@ pub struct PeekLine {
 }
 
 /// The peek document from `GET /v1/peek`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct PeekDoc {
     #[serde(default)]
     pub state: String,
@@ -621,7 +621,7 @@ pub struct PeekDoc {
 }
 
 /// The peek route wraps the body under `peek`.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PeekResponse {
     pub peek: PeekDoc,
 }

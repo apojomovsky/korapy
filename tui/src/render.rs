@@ -32,8 +32,12 @@ pub fn clean(text: &str) -> String {
 }
 
 /// The as-of line from the snapshot's own `now`, with the age the
-/// 1 Hz ticker keeps in the footer.
+/// 1 Hz ticker keeps in the footer. A saved copy labels its age
+/// instead, so the line never passes for live data.
 fn as_of_line(app: &App) -> String {
+    if app.is_saved {
+        return saved_title(app);
+    }
     title_for(
         app.snapshot.as_ref(),
         app.footer_age().unwrap_or(0),
@@ -42,12 +46,63 @@ fn as_of_line(app: &App) -> String {
     )
 }
 
+/// The saved-copy title: the host plus the saved label in place of
+/// `data as of ...`, so the saved copy reads as a saved reading on
+/// every surface that names the as-of line.
+pub(crate) fn saved_title(app: &App) -> String {
+    let host = app
+        .snapshot
+        .as_ref()
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .map(|header| clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST)))
+        .unwrap_or_else(|| words::UNKNOWN_HOST.to_string());
+    format!(
+        "{host}  {}",
+        words::saved_copy_line(app.footer_age().unwrap_or(0))
+    )
+}
+
+/// Mark the Home frame as a saved reading: the header title names
+/// the saved copy and its age, and the Needs-you, Running-now and
+/// Limits titles carry the saved mark, so every row reads as a saved
+/// reading. The peek pane stays live (it fetches on its own
+/// cadence), so it carries no mark.
+pub(crate) fn mark_saved_frame(app: &App, frame: &mut crate::home::HomeFrame) {
+    if !frame.header.is_empty() {
+        frame.header[0] = saved_title(app);
+    }
+    for title in [
+        &mut frame.needs_title,
+        &mut frame.agents_title,
+        &mut frame.limits_title,
+    ] {
+        if !title.is_empty() {
+            title.push_str(&format!(" ({})", words::SAVED_MARK));
+        }
+    }
+}
+
 /// The down sentence for the app state, if the server is down: the
 /// one sentence every surface names, so Home, the agent view and
 /// `--plain` can never disagree. Before the first read it names the
 /// tried address and the live retry countdown; after that it names
 /// the last-good age.
 fn down_sentence(app: &App) -> Option<String> {
+    // A failed first request keeps the saved copy on screen and adds
+    // the existing down sentence with the retry countdown: the saved
+    // line stays first, so the copy never passes for live data while
+    // down. The countdown names the worker's live retry, and the age
+    // keeps counting on the 1 Hz beat.
+    if app.is_saved {
+        if let Some(Footer::Down { .. }) = &app.footer {
+            return Some(format!(
+                "{}  {}",
+                words::saved_copy_line(app.footer_age().unwrap_or(0)),
+                words::cannot_reach_at_line(&clean(&app.server_addr), app.retry_in_s.max(1))
+            ));
+        }
+        return None;
+    }
     match &app.footer {
         Some(Footer::Down {
             addr: Some(addr), ..
@@ -283,9 +338,13 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
     let mut y = 0u16;
     // Down, the agent header keeps its rows and names the outage
     // once below them: the same sentence Home titles, so the two
-    // surfaces can never disagree or double it.
+    // surfaces can never disagree or double it. A saved copy names
+    // itself first, so the agent view never passes for live state.
     let mut agent_header =
         crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref());
+    if app.is_saved {
+        agent_header.insert(0, saved_title(app));
+    }
     if let Some(down) = down_sentence(app) {
         agent_header.push(down);
     }
@@ -410,6 +469,11 @@ fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u1
         }
         None => vec![crate::words::NEED_GONE.to_string()],
     };
+    // Enter on a Decision shows the detail with the saved age in its
+    // first line, so the ticket never passes for a live reading.
+    if app.is_saved {
+        lines.insert(0, words::saved_copy_line(app.footer_age().unwrap_or(0)));
+    }
     if let Some(down) = down_sentence(app) {
         lines.push(down);
     }
@@ -644,7 +708,7 @@ pub fn draw_home<B: Backend>(
         let down = matches!(app.footer, Some(crate::app::Footer::Down { .. }));
         let cold = cold_info(app);
         let peek = peek_lines(app, width as usize, ascii);
-        let fr = crate::home::home_frame(
+        let mut fr = crate::home::home_frame(
             &app.home,
             snapshot,
             selected,
@@ -657,6 +721,12 @@ pub fn draw_home<B: Backend>(
             &peek,
             &app.search.query,
         );
+        // A saved copy marks the frame after assembly: the header
+        // names the copy and its age, and every pane title carries
+        // the saved mark, so no row passes for live state.
+        if app.is_saved {
+            mark_saved_frame(app, &mut fr);
+        }
         let buffer = frame.buffer_mut();
         let palette = app.palette;
         // One style per tone from the stored palette: under
@@ -1947,6 +2017,70 @@ mod tests {
             first.trim_end(),
             "host-1  data as of 19:42:16, 3 s old",
             "no cold tail survives recovery, got {first:?}"
+        );
+    }
+
+    /// A saved-copy app: the fixture snapshot applied with a
+    /// four-minute-old build time, like the ticket's example.
+    fn saved_app() -> App {
+        let mut app = App::default();
+        app.poll_s = 5;
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.apply_saved(fixture_snapshot(), 900, 900 + 240);
+        app
+    }
+
+    #[test]
+    fn the_saved_header_labels_the_copy_with_its_age() {
+        // The header shows `saved copy, 4m` in place of `data as
+        // of ...`, every pane title carries the saved mark, and the
+        // footer names the same line: the copy never passes for live
+        // state.
+        let app = saved_app();
+        assert_eq!(footer_line(&app), "host-1  saved copy, 4m");
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("saved copy, 4m"),
+            "the header labels the copy with its age, got {out:?}"
+        );
+        assert!(
+            !out.contains("data as of"),
+            "no live as-of line survives on a saved screen, got {out:?}"
+        );
+        for pane in ["Needs you", "Running now", "Limits"] {
+            assert!(
+                out.lines()
+                    .any(|line| line.contains(pane) && line.contains("(saved)")),
+                "the {pane} title carries the saved mark, got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_first_request_adds_the_down_sentence_and_the_retry() {
+        // The copy stays on screen and the footer adds the existing
+        // down sentence with the retry countdown; the saved age keeps
+        // counting on the tick.
+        use crate::client::ClientError;
+        let mut app = saved_app();
+        app.note_fetch(Err(ClientError::Down("refused".to_string())));
+        let line = footer_line(&app);
+        assert!(
+            line.contains("saved copy, 4m"),
+            "the down footer keeps the saved line, got {line:?}"
+        );
+        assert!(
+            line.contains("Cannot reach the server at 127.0.0.1:8420; retrying in 5 s."),
+            "the down footer adds the down sentence and the retry, got {line:?}"
+        );
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("saved copy, 4m"),
+            "the saved header survives the outage, got {out:?}"
         );
     }
 

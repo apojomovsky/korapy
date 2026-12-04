@@ -16,6 +16,7 @@ pub mod limits;
 pub mod model;
 pub mod peek;
 pub mod render;
+pub mod saved;
 pub mod search;
 pub mod table;
 pub mod terminal;

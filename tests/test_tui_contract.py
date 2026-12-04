@@ -597,5 +597,49 @@ class TuiBuiltFor(unittest.TestCase):
         self.assertEqual(match.group(1), tracker.NEEDS_DECISION)
 
 
+class TuiSavedCopy(unittest.TestCase):
+    """One fact, one place: the saved-copy location lives in `paths`.
+
+    The Rust copy (`tui/src/saved.rs`) mirrors the resolver
+    (`KORAPY_CACHE`, `XDG_CACHE_HOME`, the `korapy` suffix) and the
+    file shape; a rename on either side fails here instead of
+    splitting the copies across two directories.
+    """
+
+    def _rust_const(self, name):
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        match = re.search(rf'pub const {name}\s*:\s*[^=]+=\s*"([^"]+)"', text)
+        self.assertIsNotNone(match, f"{name} missing in saved.rs")
+        assert match is not None
+        return match.group(1)
+
+    def test_the_rust_copy_lives_under_the_python_cache_dir(self):
+        from korapy import paths
+
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        for var in ("KORAPY_CACHE", "XDG_CACHE_HOME"):
+            self.assertIn(f'"{var}"', text, f"saved.rs no longer resolves {var}")
+        self.assertIn('korapy"', text, "saved.rs no longer carries the korapy suffix")
+        self.assertEqual(self._rust_const("SUBDIR"), paths.TUI_SAVED_COPY_DIRNAME)
+        self.assertEqual(self._rust_const("PREFIX"), paths.TUI_SAVED_COPY_PREFIX)
+        self.assertEqual(self._rust_const("NO_SAVED_COPY_ENV"), "KORAPY_TUI_NO_SAVED_COPY")
+
+    def test_the_rust_and_python_file_names_agree(self):
+        from korapy import paths
+
+        env = {"KORAPY_CACHE": "/o/cache"}
+        for addr in ("127.0.0.1:8420", "[::1]:8420", "localhost:8420"):
+            expected = paths.tui_saved_copy_path(addr, env)
+            self.assertTrue(
+                expected.startswith(paths.tui_saved_copy_dir(env) + "/"),
+                f"{addr} escapes the saved-copy dir: {expected}",
+            )
+            self.assertTrue(expected.endswith(".json"))
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        self.assertIn("5 * 1024 * 1024", text, "the 5 MB cap moved")
+        self.assertIn("7 * 24 * 3600", text, "the 7-day ignore moved")
+        self.assertIn("WRITE_THROTTLE_S: u64 = 10", text, "the 10 s throttle moved")
+
+
 if __name__ == "__main__":
     unittest.main()

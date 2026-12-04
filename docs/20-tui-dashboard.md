@@ -425,6 +425,35 @@ lines and exits 0, or exit 3 when the server is unreachable.
 The TUI has no other exit codes in version 1 because it decides
 nothing else a script branches on.
 
+### 2.6 Saved copies
+
+After every good snapshot the TUI writes one saved copy per server
+address (`--addr`) under the user's cache directory, resolved through
+the same path resolver the rest of korapy uses (`paths.cache_dir`,
+one file per address, never a path built at the call site),
+owner-only (the file `0600`, its directory `0700`), written
+atomically (a temp file in the same directory, flushed and synced,
+then renamed, so a kill between the write and the rename leaves no
+partial file) and at most once every 10 seconds. The file records
+the built-for pair, the build time and the snapshot body as received.
+At start, before the first request, a valid copy for this address
+renders at once: the header shows `saved copy, <age>` in place of
+`data as of ...`, every pane title carries the `(saved)` mark, and
+the detail view names the saved age in its first line, so no row
+passes for live state. The first live answer replaces the copy with
+no residue; a failed first request keeps it and adds the down
+sentence with the retry countdown, and the age keeps counting while
+the copy stays on screen. `Enter` on a Decision shows the detail,
+`y` still yanks, the dashboard answer refuses with `refreshing
+first` until a live snapshot arrives, and `r` refetches at once. A
+missing, unreadable, corrupt, oversized (over 5 MB), future-dated,
+wrong-schema or wrong-API copy is ignored silently (one debug line
+under `--verbose`) and deleted when proved corrupt or stale; a copy
+older than 7 days is ignored. Nothing reads or writes the file when
+`--no-saved-copy` or `KORAPY_TUI_NO_SAVED_COPY=1` is set (shared
+machines). `korapy doctor` checks the directory and file modes with
+its `tui-saved-copy` row, under the `state-dir` owner-only rule.
+
 ### 2.5 Words: the web's table, plus a few of the TUI's own
 
 All screen words live in one module (section 6, rule 7), and a

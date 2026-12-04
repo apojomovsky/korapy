@@ -48,6 +48,17 @@ pub const LOOP_PAUSED: &str = "Loop paused";
 pub const DATA_AS_OF: &str = "data as of ";
 /// The down-state sentence.
 pub const CANNOT_REACH: &str = "Cannot reach the server; showing data from ";
+/// The saved-copy header word: a saved reading is labelled with its
+/// age (`saved copy, 4m`) in place of `data as of ...`, so it is
+/// never mistaken for live state.
+pub const SAVED_COPY: &str = "saved copy";
+/// The saved-copy row mark: every pane title carries it while the
+/// screen shows the saved copy, so every row reads as a saved
+/// reading.
+pub const SAVED_MARK: &str = "saved";
+/// The answer-flow refusal while the screen shows the saved copy:
+/// the dashboard answer runs only against live state.
+pub const REFRESHING_FIRST: &str = "refreshing first";
 /// The cold down-state stem: no snapshot yet, so the header names
 /// the address it is trying and the poll interval before the next
 /// try. The address rides through `render::clean` at the call site,
@@ -236,6 +247,33 @@ pub fn ended_line(count: usize) -> String {
 /// The down line for an age phrase (`never`, `3 s ago`).
 pub fn down_line(age: &str) -> String {
     format!("{CANNOT_REACH}{age}.")
+}
+
+/// A compact age in words, mirroring the web's `formatDuration`
+/// (`just now`, `40s`, `4m`, `4h`, `4d`): the saved-copy header
+/// labels the copy with this, so `saved copy, 4m` reads like the
+/// sibling dashboard's saved label.
+pub fn compact_age(age_s: u64) -> String {
+    if age_s < 5 {
+        return JUST_NOW.to_string();
+    }
+    if age_s < 60 {
+        return format!("{age_s}s");
+    }
+    let mins = age_s / 60;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    let hours = mins / 60;
+    if hours < 48 {
+        return format!("{hours}h");
+    }
+    format!("{}d", hours / 24)
+}
+
+/// The saved-copy header line for an age (`saved copy, 4m`).
+pub fn saved_copy_line(age_s: u64) -> String {
+    format!("{SAVED_COPY}, {}", compact_age(age_s))
 }
 
 /// The cold down line: no snapshot yet, so the header names the
@@ -869,5 +907,19 @@ mod tests {
             agent_facts("running", MODEL_NOT_RECORDED, None),
             "running, model not recorded"
         );
+    }
+
+    #[test]
+    fn the_saved_copy_line_labels_the_age_like_the_sibling_dashboard() {
+        // The ticket's example: a four-minute-old copy reads
+        // `saved copy, 4m`, the sibling dashboard's saved label.
+        assert_eq!(saved_copy_line(240), "saved copy, 4m");
+        assert_eq!(compact_age(0), "just now");
+        assert_eq!(compact_age(4), "just now");
+        assert_eq!(compact_age(40), "40s");
+        assert_eq!(compact_age(3600), "1h");
+        assert_eq!(compact_age(7 * 24 * 3600), "7d");
+        assert_eq!(SAVED_COPY, "saved copy");
+        assert_eq!(REFRESHING_FIRST, "refreshing first");
     }
 }

@@ -32,6 +32,12 @@ struct Config {
     theme: String,
     version: bool,
     help: bool,
+    /// `--no-saved-copy`: never read or write the saved copy (shared
+    /// machines). The `KORAPY_TUI_NO_SAVED_COPY=1` environment value
+    /// disables it the same way.
+    no_saved_copy: bool,
+    /// `--verbose`: one debug line per ignored saved copy.
+    verbose: bool,
 }
 
 /// The `--help` text: every version 1 flag, matching `tui/README.md`.
@@ -40,7 +46,8 @@ fn help_text() -> String {
         "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
         String::new(),
         "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]".to_string(),
-        "                   [--theme dark|light|auto] [--version] [--help]".to_string(),
+        "                   [--theme dark|light|auto] [--no-saved-copy] [--verbose]".to_string(),
+        "                   [--version] [--help]".to_string(),
         String::new(),
         "Flags:".to_string(),
         format!(
@@ -55,8 +62,16 @@ fn help_text() -> String {
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
         "                    pick the theme (default auto)".to_string(),
+        "  --no-saved-copy   never read or write the saved copy".to_string(),
+        "  --verbose         one debug line per ignored saved copy".to_string(),
         "  --version         print the crate version and the built-for pair".to_string(),
         "  --help            print this help and exit".to_string(),
+        String::new(),
+        "Saved copies: after every good snapshot the TUI writes one saved".to_string(),
+        "copy per server address under the cache dir, and starts from the".to_string(),
+        "last one labelled with its age (`saved copy, 4m`) before the".to_string(),
+        "first request answers. `KORAPY_TUI_NO_SAVED_COPY=1` disables".to_string(),
+        "every saved-copy read and write (shared machines).".to_string(),
         String::new(),
     ]
     .join("\n")
@@ -71,6 +86,8 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         theme: "auto".to_string(),
         version: false,
         help: false,
+        no_saved_copy: false,
+        verbose: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -91,6 +108,8 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
             }
             "--plain" => config.plain = true,
             "--ascii" => config.ascii = true,
+            "--no-saved-copy" => config.no_saved_copy = true,
+            "--verbose" => config.verbose = true,
             "--theme" => {
                 i += 1;
                 let value = argv.get(i).ok_or("missing value for --theme")?;
@@ -285,6 +304,63 @@ fn note_version_seen(state: &mut VersionBackoff, done: Instant, fingerprint: &st
     }
     state.last = Some(fingerprint.to_string());
     state.next = done + Duration::from_secs(state.interval_s);
+}
+
+/// The saved-copy keeper: the flag, the environment opt-out and the
+/// last write time in one place. Nothing reads or writes the file
+/// when `--no-saved-copy` or `KORAPY_TUI_NO_SAVED_COPY=1` is set.
+struct Saver {
+    enabled: bool,
+    verbose: bool,
+    last: Option<Instant>,
+    env: korapy_tui::saved::Env,
+}
+
+impl Saver {
+    fn new(config: &Config) -> Saver {
+        let env = korapy_tui::saved::Env::live();
+        Saver {
+            enabled: !config.no_saved_copy && !korapy_tui::saved::disabled_from_env(&env),
+            verbose: config.verbose,
+            last: None,
+            env,
+        }
+    }
+
+    /// Load the valid saved copy for `addr`, if the keeper is enabled.
+    /// Every reject reads as no copy; proved-corrupt files are
+    /// already deleted by the load.
+    fn load(&self, addr: &str, now_epoch_s: u64) -> Option<(korapy_tui::model::Snapshot, u64)> {
+        if !self.enabled {
+            return None;
+        }
+        korapy_tui::saved::load(addr, &self.env, now_epoch_s, self.verbose).ok()
+    }
+
+    /// Write the saved copy for `addr` after a good snapshot, at most
+    /// once every ten seconds. A live snapshot only: the caller never
+    /// calls this while the screen shows the saved copy, so the copy
+    /// never rewrites itself.
+    fn maybe_write(&mut self, addr: &str, app: &App) {
+        if !self.enabled || app.is_saved {
+            return;
+        }
+        let Some(snapshot) = app.snapshot.as_ref() else {
+            return;
+        };
+        let now = Instant::now();
+        if !korapy_tui::saved::should_write(self.last, now) {
+            return;
+        }
+        let Ok(body) = serde_json::to_value(snapshot) else {
+            return;
+        };
+        match korapy_tui::saved::write(addr, &self.env, &body, unix_now()) {
+            Ok(()) => self.last = Some(now),
+            Err(e) if self.verbose => eprintln!("korapy-tui: saved copy write failed: {e}"),
+            Err(_) => {}
+        }
+    }
 }
 
 /// The fetch worker: owns the poll timer and feeds answers into the
@@ -582,7 +658,14 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     (words::down_line(words::NEVER), 3)
 }
 
-fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll_s: u64) -> i32 {
+fn run_plain(
+    client: &Client,
+    ascii: bool,
+    theme: Theme,
+    auto_theme: Theme,
+    poll_s: u64,
+    saver: &mut Saver,
+) -> i32 {
     // The startup triple resolves once here: the flag, the theme
     // and the colour depth all land in `App`, and the draw paths
     // read the stored facts instead of the environment. The poll
@@ -626,6 +709,9 @@ fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll
     // (`note_fetch` keeps it); a schema that moved between the two
     // reads re-checks the version route now, like the loop does.
     run_plain_poll(client, &mut app);
+    // A good plain poll refreshes the saved copy for the next
+    // interactive start; `--plain` never reads it.
+    saver.maybe_write(client.addr(), &app);
     let (line, code) = plain_result(&app, ascii);
     println!("{line}");
     code
@@ -666,12 +752,14 @@ fn main() {
     let auto_ascii = theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
+        let mut saver = Saver::new(&config);
         std::process::exit(run_plain(
             &client,
             config.ascii,
             theme,
             auto_theme,
             config.poll_s,
+            &mut saver,
         ));
     }
 
@@ -698,6 +786,17 @@ fn main() {
         }
     };
 
+    // The terminal the loop draws: created before any network, so
+    // a saved copy renders at once even while the server is still
+    // building its first answer.
+    let mut terminal =
+        match ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())) {
+            Ok(terminal) => terminal,
+            Err(e) => {
+                eprintln!("korapy-tui: cannot take the terminal: {e}");
+                std::process::exit(3);
+            }
+        };
     let mut app = App {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
@@ -716,6 +815,15 @@ fn main() {
     if let Ok((width, height)) = crossterm::terminal::size() {
         let _ = app::update(&mut app, Event::Resize { width, height });
     }
+    let mut saver = Saver::new(&config);
+    // Before the first request, a valid saved copy for this address
+    // renders at once with its age, so the start feels instant
+    // whatever the server does.
+    if let Some((snapshot, built_at)) = saver.load(client.addr(), unix_now()) {
+        let now = unix_now();
+        app.apply_saved(snapshot, built_at, now);
+        let _ = render::draw_home(&mut terminal, &app, config.ascii);
+    }
     // The startup version check runs here too (design 2.4): a
     // refusal, a 401 or a warning lands in the footer, a down
     // server keeps the waiting footer until the first snapshot
@@ -728,6 +836,13 @@ fn main() {
     // mode on this path and returns to snapshot polls once the server
     // reports a compatible major again.
     let startup = startup_version(&client, &mut app);
+    if matches!(startup, Startup::Refused(_)) {
+        // A refused API major never renders fleet data, saved or
+        // live: the copy goes with the refusal.
+        app.snapshot = None;
+        app.is_saved = false;
+        app.saved_built_at = None;
+    }
     // The one ETag owner both poll paths share: the worker re-reads
     // it before every poll, and the main loop mirrors `App.etag`
     // into it after every event (see below).
@@ -762,16 +877,11 @@ fn main() {
             *etag_slot.lock().unwrap() = app.etag.clone();
         }
     }
-    // The terminal the loop draws: every event below redraws
-    // through `draw_home`, the same path the snapshot screens pin.
-    let mut terminal =
-        match ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())) {
-            Ok(terminal) => terminal,
-            Err(e) => {
-                eprintln!("korapy-tui: cannot take the terminal: {e}");
-                std::process::exit(3);
-            }
-        };
+    // A good first poll replaces the saved copy on screen and
+    // refreshes the file behind it, throttled.
+    saver.maybe_write(client.addr(), &app);
+    // Every event below redraws through `draw_home`, the same path
+    // the snapshot screens pin.
     let _ = render::draw_home(&mut terminal, &app, config.ascii);
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
@@ -806,6 +916,10 @@ fn main() {
     let mut quit_code: Option<i32> = None;
     'events: for event in rx {
         let pending = render::step(&mut app, event, &mut terminal, config.ascii);
+        // Every good snapshot refreshes the saved copy behind the
+        // screen, throttled; `r` refetches at once and replaces the
+        // copy on the answer.
+        saver.maybe_write(client.addr(), &app);
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, the
         // sticky refusal into the worker's mode flag, and the
@@ -1147,6 +1261,24 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_copy_flags_parse_and_default_to_a_live_start() {
+        // `--no-saved-copy` and `--verbose` parse; the default start
+        // keeps the saved copy enabled.
+        let argv = vec!["korapy-tui".to_string(), "--no-saved-copy".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert!(config.no_saved_copy);
+        assert!(!Saver::new(&config).enabled);
+        let argv = vec!["korapy-tui".to_string(), "--verbose".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert!(config.verbose);
+        assert!(Saver::new(&config).enabled);
+        let argv = vec!["korapy-tui".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert!(!config.no_saved_copy && !config.verbose);
+        assert!(Saver::new(&config).enabled);
+    }
+
+    #[test]
     fn version_flag_parses_and_unknown_flags_fail() {
         // T6: the release export. `--version` parses so `main`
         // prints the crate-plus-pair line and exits 0; an unknown
@@ -1174,6 +1306,8 @@ mod tests {
             "--plain",
             "--ascii",
             "--theme",
+            "--no-saved-copy",
+            "--verbose",
             "--version",
             "--help",
         ] {
@@ -1192,6 +1326,8 @@ mod tests {
             "--plain",
             "--ascii",
             "--theme",
+            "--no-saved-copy",
+            "--verbose",
             "--version",
             "--help",
         ] {
@@ -1215,13 +1351,20 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
         let client = Client::loopback(&addr).expect("loopback client");
+        let mut saver = Saver {
+            enabled: false,
+            verbose: false,
+            last: None,
+            env: korapy_tui::saved::Env::default(),
+        };
         assert_eq!(
             run_plain(
                 &client,
                 false,
                 Theme::Dark,
                 Theme::Dark,
-                constants::POLL_S_DEFAULT
+                constants::POLL_S_DEFAULT,
+                &mut saver,
             ),
             3
         );

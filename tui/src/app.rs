@@ -104,6 +104,15 @@ pub struct App {
     pub screen: Screen,
     /// The last good snapshot, when one arrived.
     pub snapshot: Option<Snapshot>,
+    /// Whether the shown snapshot is a saved copy, not live state:
+    /// a saved copy is never mistaken for live readings, so the
+    /// header labels its age, every row carries the saved mark, and
+    /// the dashboard answer flow refuses until a live snapshot
+    /// arrives.
+    pub is_saved: bool,
+    /// The saved copy's build time: the shown saved age counts from
+    /// here, never from the snapshot's own `now`.
+    pub saved_built_at: Option<u64>,
     /// The ETag of the last good snapshot, for 304s.
     pub etag: Option<String>,
     /// The last `schema_version` seen on either route: the startup
@@ -1052,18 +1061,20 @@ impl App {
 
     /// The worker's current wait for this miss streak, mirrored
     /// for the header: one interval while healthy, the shared
-    /// backoff step per miss after that. A streak with no snapshot
-    /// yet counts the startup direct poll, which never stepped the
-    /// worker schedule, so it reads one step back: the first failed
-    /// poll names one interval, the second two, matching the
-    /// worker's walk exactly.
+    /// backoff step per miss after that. A streak with no live
+    /// snapshot yet counts the startup direct poll, which never
+    /// stepped the worker schedule, so it reads one step back: the
+    /// first failed poll names one interval, the second two,
+    /// matching the worker's walk exactly. A saved copy counts the
+    /// same way: the direct poll ran after the copy loaded, so the
+    /// copy on screen never inflates the countdown.
     fn scheduled_retry_s(&self) -> u64 {
         if self.missed == 0 {
             return self.poll_s;
         }
         let stepped = self
             .missed
-            .saturating_sub(u32::from(self.snapshot.is_none()));
+            .saturating_sub(u32::from(self.snapshot.is_none() || self.is_saved));
         retry_interval_s(self.poll_s, stepped)
     }
 
@@ -1076,7 +1087,15 @@ impl App {
 
     /// Seconds since the snapshot's own `now`: the pure age for one
     /// tick, falling back to the carried age before the first read.
+    /// A saved copy counts from its build time instead, so the shown
+    /// age keeps counting while the copy stays on screen.
     fn as_of_age(&self, now_epoch_s: u64) -> u64 {
+        if self.is_saved {
+            return self
+                .saved_built_at
+                .map(|built| now_epoch_s.saturating_sub(built))
+                .unwrap_or_else(|| self.footer_age().unwrap_or(0));
+        }
         self.snapshot
             .as_ref()
             .and_then(|doc| doc.fleet_header.as_ref())
@@ -1148,6 +1167,11 @@ impl App {
                 };
                 self.last_schema = Some(snapshot.schema_version);
                 self.snapshot = Some(*snapshot);
+                // The first live answer replaces the saved copy with
+                // no residue: the saved mark and its build time go
+                // with the copy.
+                self.is_saved = false;
+                self.saved_built_at = None;
                 self.etag = etag;
                 self.missed = 0;
                 // The first success clears the countdown residue: the
@@ -1222,6 +1246,9 @@ impl App {
                     // Before the first read the tried address rides
                     // along across further misses, so the empty
                     // screen keeps naming it until the first success.
+                    // A saved copy stays on screen instead: the miss
+                    // only flips the footer to down, keeping the copy
+                    // and adding the down sentence with its countdown.
                     let addr = match &self.footer {
                         Some(Footer::Down { addr, .. }) if self.snapshot.is_none() => addr.clone(),
                         _ => None,
@@ -1232,6 +1259,35 @@ impl App {
             }
         }
         Vec::new()
+    }
+
+    /// Apply the saved copy loaded at startup: the snapshot renders
+    /// at once with the header labelling its age, every row carrying
+    /// the saved mark. The saved copy's own poll runs right after,
+    /// and the first live answer replaces it with no residue.
+    pub fn apply_saved(&mut self, snapshot: Snapshot, built_at: u64, now_epoch_s: u64) {
+        self.snapshot = Some(snapshot);
+        self.is_saved = true;
+        self.saved_built_at = Some(built_at);
+        self.etag = None;
+        self.missed = 0;
+        self.footer = Some(Footer::Ok {
+            age_s: now_epoch_s.saturating_sub(built_at),
+        });
+        self.arm_retry();
+        home::ensure_selection(&mut self.home, &mut self.selected, self.snapshot.as_ref());
+    }
+
+    /// The dashboard-answer guard: the answer flow runs only against
+    /// live state, so while the screen shows the saved copy it
+    /// refuses with the `refreshing first` line until a live
+    /// snapshot arrives.
+    pub fn answer_guard(&self) -> Option<&'static str> {
+        if self.is_saved {
+            Some(words::REFRESHING_FIRST)
+        } else {
+            None
+        }
     }
 }
 
@@ -1714,6 +1770,73 @@ mod tests {
                 .is_some_and(|doc| doc.fleet_header.is_none()),
             "a good poll replaces the snapshot, keeping no residue"
         );
+    }
+
+    #[test]
+    fn a_saved_copy_applies_with_its_age_and_marks_the_screen() {
+        // Startup with a valid copy: the snapshot renders at once,
+        // the screen reads saved, and the shown age counts from the
+        // copy's build time.
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        let mut snapshot = Snapshot::default();
+        snapshot.fleet_header = Some(crate::model::FleetHeader {
+            now: Some(900.0),
+            host: Some("host-1".to_string()),
+            ..Default::default()
+        });
+        app.apply_saved(snapshot, 900, 960);
+        assert!(app.is_saved, "the screen reads saved until live arrives");
+        assert_eq!(app.saved_built_at, Some(900));
+        assert_eq!(app.footer, Some(Footer::Ok { age_s: 60 }));
+        assert_eq!(app.answer_guard(), Some(words::REFRESHING_FIRST));
+        update(&mut app, Event::Tick { now_epoch_s: 970 });
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok { age_s: 70 }),
+            "the copy's age keeps counting while it stays on screen"
+        );
+    }
+
+    #[test]
+    fn a_failed_first_poll_keeps_the_saved_copy_and_a_live_one_replaces_it() {
+        // A failed first request keeps the copy on screen and flips
+        // the footer to down; the first live answer replaces it with
+        // no residue, clearing the saved mark and the answer guard.
+        use crate::client::{ClientError, SnapshotFetch};
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.poll_s = 5;
+        let mut snapshot = Snapshot::default();
+        snapshot.fleet_header = Some(crate::model::FleetHeader {
+            now: Some(900.0),
+            host: Some("host-1".to_string()),
+            ..Default::default()
+        });
+        app.apply_saved(snapshot, 900, 960);
+        app.note_fetch(Err(ClientError::Down("refused".to_string())));
+        assert!(app.is_saved, "a failed poll keeps the saved copy");
+        assert!(
+            app.snapshot.as_ref().is_some_and(|doc| doc
+                .fleet_header
+                .as_ref()
+                .is_some_and(|header| header.host.as_deref() == Some("host-1"))),
+            "a failed first request keeps the copy on screen"
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::Down { .. })),
+            "a failed first request adds the down sentence, got {:?}",
+            app.footer
+        );
+        assert_eq!(app.retry_in_s, 5, "the first miss names one interval");
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+        }));
+        assert!(!app.is_saved, "the first live answer clears the saved mark");
+        assert_eq!(app.saved_built_at, None);
+        assert_eq!(app.answer_guard(), None);
+        assert_eq!(app.footer, Some(Footer::Ok { age_s: 0 }));
     }
 
     #[test]

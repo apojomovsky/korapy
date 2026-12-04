@@ -155,13 +155,15 @@ class TuiSmoke(unittest.TestCase):
         self.addCleanup(server.server_close)
         return server
 
-    def _spawn_tui(self, port, poll_s=None):
+    def _spawn_tui(self, port, poll_s=None, extra_env=None, extra_argv=()):
         """Spawn the binary on an 80x24 pty against the stub server."""
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         self.addCleanup(os.close, master)
         env = dict(os.environ, TERM="xterm-256color")
-        argv = [str(BINARY), "--addr", f"127.0.0.1:{port}"]
+        if extra_env:
+            env.update(extra_env)
+        argv = [str(BINARY), "--addr", f"127.0.0.1:{port}", *extra_argv]
         if poll_s is not None:
             argv += ["--poll-s", str(poll_s)]
         try:
@@ -535,6 +537,86 @@ class TuiSmoke(unittest.TestCase):
                     lflag & termios.ECHO and lflag & termios.ICANON,
                     f"raw mode is off after signal {signum}: echo and canonical mode are back",
                 )
+
+    def test_saved_copy_starts_instantly_while_the_server_builds(self):
+        """The saved copy renders at once, labelled with its age.
+
+        The stub sleeps 3 s before answering its first snapshot (a
+        large board still building, but inside the client's read
+        timeout), but a valid saved copy for this address renders in
+        under one second with `saved copy`. When the live answer
+        arrives it replaces the copy with no residue: the header
+        reads `data as of` and no later output repeats the saved
+        line.
+        """
+        import json
+        import shutil
+        import tempfile
+
+        from korapy import paths
+
+        class SlowSnapshotStub(StubHandler):
+            def do_GET(self):
+                if self.path == "/v1/snapshot":
+                    time.sleep(3)
+                super().do_GET()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowSnapshotStub)
+        server.daemon_threads = True
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        addr = f"127.0.0.1:{port}"
+
+        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
+        self.addCleanup(shutil.rmtree, cache, True)
+        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
+        os.makedirs(os.path.dirname(saved))
+        os.chmod(os.path.dirname(saved), 0o700)
+        body = json.loads(FIXTURE.read_bytes())
+        with open(saved, "w", encoding="utf-8") as handle:
+            json.dump(
+                {"api": 1, "schema_version": 12, "built_at": int(time.time()), "body": body},
+                handle,
+            )
+        os.chmod(saved, 0o600)
+
+        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
+        try:
+            read_until(master, ENTER_ALTERNATE)
+            started = time.monotonic()
+            seen = read_until(master, b"saved copy", timeout_s=10)
+            elapsed = time.monotonic() - started
+            self.assertLess(
+                elapsed,
+                1.0,
+                f"the saved copy renders in under one second, took {elapsed:.2f}s",
+            )
+            self.assertIn(
+                b"(saved)",
+                seen,
+                "every row carries the saved mark",
+            )
+            # The live header lands as a terminal diff over the saved
+            # one (`d` then `ta as of ...`), so the needle is the
+            # contiguous `as of`, not the split `data as of`.
+            live = read_until(master, b"as of", timeout_s=30)
+            rest = self._drain(master, b"")
+            self.assertNotIn(
+                b"saved copy",
+                live + rest,
+                "the first live answer replaces the copy with no residue",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q still quits after the live answer")
 
 
 if __name__ == "__main__":
