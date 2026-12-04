@@ -482,6 +482,14 @@ fn clamp_scroll(state: &mut PeekState) {
     state.scroll = state.scroll.min(len.saturating_sub(1));
 }
 
+/// Clamp a scroll offset into a visible window: the last offset that
+/// still fills the pane, so the end state shows a full box instead
+/// of one tail line over blank rows. A window of zero (or an empty
+/// document) pins the offset at zero.
+pub fn clamp_visible(scroll: usize, len: usize, visible: usize) -> usize {
+    scroll.min(len.saturating_sub(visible))
+}
+
 /// The label for a target: `repo-a#41 worker`, or `repo-a#41` with no
 /// role.
 pub fn label(target: &PeekTarget) -> String {
@@ -559,6 +567,49 @@ fn render_line(line: &crate::model::PeekLine) -> String {
     crate::render::clean(&format!("{} {}", line.at, line.text))
 }
 
+/// The pane text: the title plus the full unscrolled body, each line
+/// cut to the visible width so a narrow terminal never wraps the
+/// pane. The Home frame windows the body to the rows left under the
+/// lists (where the visible height is known) and clamps the offset
+/// there, so the end state fills the pane; the agent view and the
+/// focus probe use the scrolled [`render`] instead.
+pub fn render_full(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+) -> Vec<String> {
+    let mut out = vec![title_line(state, snapshot, width, ascii)];
+    let body = body_for(state);
+    out.extend(body.iter().map(|line| truncate(line, width, ascii)));
+    out
+}
+
+/// The pane title line: the no-ticket line when nothing is
+/// addressed, else the target title. Every line runs through the
+/// shared sanitiser, so agent text can never move the cursor.
+fn title_line(state: &PeekState, snapshot: Option<&Snapshot>, width: usize, ascii: bool) -> String {
+    if state.shown.is_none() && state.doc.is_none() && !state.miss {
+        // No ticket, or the agent left: one line names it, with no
+        // title above it.
+        let line = if state.unknown {
+            crate::render::clean(crate::words::UNKNOWN_AGENT)
+        } else {
+            crate::render::clean(crate::words::PEEK_NO_TICKET)
+        };
+        return truncate(&line, width, ascii);
+    }
+    let row = state
+        .shown
+        .as_ref()
+        .and_then(|target| row_for_target(snapshot, target));
+    truncate(
+        &crate::render::clean(&title_for(state.shown.as_ref(), state.following, row)),
+        width,
+        ascii,
+    )
+}
+
 /// The pane text: the title plus the scrolled body window, each line
 /// cut to the visible width so a narrow terminal never wraps the
 /// pane. `render_peek` calls this with the snapshot (for the title's
@@ -570,26 +621,11 @@ pub fn render(
     ascii: bool,
 ) -> Vec<String> {
     if state.shown.is_none() && state.doc.is_none() && !state.miss {
-        // No ticket, or the agent left: one line names it, with no
-        // title above it.
-        let line = if state.unknown {
-            crate::render::clean(crate::words::UNKNOWN_AGENT)
-        } else {
-            crate::render::clean(crate::words::PEEK_NO_TICKET)
-        };
-        return vec![truncate(&line, width, ascii)];
+        return vec![title_line(state, snapshot, width, ascii)];
     }
-    let row = state
-        .shown
-        .as_ref()
-        .and_then(|target| row_for_target(snapshot, target));
-    let mut out = vec![truncate(
-        &crate::render::clean(&title_for(state.shown.as_ref(), state.following, row)),
-        width,
-        ascii,
-    )];
     let body = body_for(state);
     let start = state.scroll.min(body.len());
+    let mut out = vec![title_line(state, snapshot, width, ascii)];
     out.extend(
         body[start..]
             .iter()
@@ -1181,6 +1217,40 @@ mod tests {
         assert_eq!(state.scroll, 0, "a climb saturates at the top");
         scroll_by(&mut state, 50);
         assert_eq!(state.scroll, 5, "a descent clamps into the document");
+    }
+
+    #[test]
+    fn clamping_into_the_visible_window_fills_the_pane_at_the_end() {
+        // At the end the pane is full: the effective offset leaves
+        // exactly the visible rows showing, for every document length
+        // 1 to 60 and every pane height. A zero window (or an empty
+        // document) pins the offset at zero.
+        for len in 0..=60usize {
+            for visible in [0usize, 1, 2, 5, 11, 21, 40] {
+                let end = clamp_visible(usize::MAX, len, visible);
+                assert_eq!(
+                    end,
+                    len.saturating_sub(visible),
+                    "len={len} visible={visible}: the end offset shows the tail"
+                );
+                let shown = (len - end).min(visible);
+                assert_eq!(
+                    shown,
+                    visible.min(len),
+                    "len={len} visible={visible}: the end pane is full"
+                );
+                // A mid offset never advances past the request and
+                // never runs past the document.
+                for scroll in [0usize, 1, len / 2, len] {
+                    let eff = clamp_visible(scroll, len, visible);
+                    assert!(eff <= scroll, "len={len} visible={visible} scroll={scroll}");
+                    assert!(
+                        eff + visible.min(len.saturating_sub(eff)) <= len,
+                        "len={len} visible={visible} scroll={scroll}: the window stays inside"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

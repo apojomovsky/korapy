@@ -7,13 +7,18 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 +-----------------+------------+-----------------------------------------------+-------+-------------------------------+
 | ! Decision        repo-a#38    Choose a cache layout                               -   Answer on the ticket.         |
 | x Agent lost      repo-a#41    Sync the board twice                              16m   Resume it, or release the cl~ |
-+- 5 more below -------------------------------------------------------------------------------------------------------+
+| x Agent failed    repo-a#40    Land the dashboard fix                             5m   Fix the cause and resume, or~ |
+| ^ Stuck           repo-a#44    Board says review, no pull open                   30h   Open the ticket's timeline f~ |
++- 3 more below -------------------------------------------------------------------------------------------------------+
 +- Running now (4) -----+----------+---------------------+-------+- Limits -----+---------------------------+----------+
 | STATUS    | REF       | ROLE     | DOING               |   AGE | NAME         | READING                   | NOTE     |
 +-----------+-----------+----------+---------------------+-------+--------------+---------------------------+----------+
-| * running   repo-b#7    worker     running the board ~     20m | v provider-a   ####....:. 42%              weekly   |
-+- - 1 ended, za to unfold  1 above, 2 below --------------------+- 5 more below --------------------------------------+
-+- Peek: repo-b#7 worker running m1 (following) -----------------------------------------------------------------------+
+| x lost      repo-a#41   worker     waiting on checks       50m | v provider-a   ####....:. 42%              weekly   |
+| * running   repo-b#7    worker     running the board ~     20m | ^ provider-b   ########:. 88%, old data    daily    |
+| * running   repo-a#42   reviewer   reviewing the dash~     30m |   provider     New starts use provider-a. The tick~ |
+| x failed    repo-a#40   worker     running the checks       1h |   github       Pacing is normal.                    |
++- - 1 ended, za to unfold --------------------------------------+- 2 more below --------------------------------------+
++- Peek: repo-b#7 worker running m1 (paused, G to follow) -------------------------------------------------------------+
 +======================================================================================================================+
 | 19:40:00 tail line 0                                                                                                 |
 | 19:40:01 tail line 1                                                                                                 |
@@ -31,10 +36,5 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | 19:40:13 tail line 13                                                                                                |
 | 19:40:14 tail line 14                                                                                                |
 | 19:40:15 tail line 15                                                                                                |
-| 19:40:16 tail line 16                                                                                                |
-| 19:40:17 tail line 17                                                                                                |
-| 19:40:18 tail line 18                                                                                                |
-| 19:40:19 tail line 19                                                                                                |
-| 19:40:20 tail line 20                                                                                                |
-+- 20 more below ------------------------------------------------------------------------------------------------------+
++- 25 more below ------------------------------------------------------------------------------------------------------+
 q quit Tab panes p peek Esc back to list / search : command r refetch ? help

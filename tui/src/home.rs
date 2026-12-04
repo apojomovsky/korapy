@@ -2071,10 +2071,10 @@ pub fn home_frame(
 }
 
 /// Lay out the Home screen with the peek pane's scroll offset: the
-/// peek rows arrive pre-scrolled (the pane text is the scrolled
-/// document), so the offset rides alongside to name the rows hidden
-/// above in the bottom-border label. Every caller without a scrolled
-/// peek uses [`home_frame`], which parks the offset at zero.
+/// peek rows arrive unscrolled (the title plus the full body), so the
+/// offset rides alongside while the frame windows the rows it shows.
+/// Every caller without a scrolled peek uses [`home_frame`], which
+/// parks the offset at zero.
 #[allow(clippy::too_many_arguments)]
 pub fn home_frame_with_scroll(
     state: &HomeState,
@@ -2379,9 +2379,16 @@ fn ledger_frame(
     if side {
         // 0 = needs, 1 = pair, 2 = peek.
         let d_pair = if focused == Pane::Limits { d_p } else { 0 };
+        // Every list keeps a body floor of rows: four at the wide
+        // width, three below it. The floor rides beside the detail
+        // row, so the focused table keeps its detail line without
+        // dropping a body row. Unfocused tables claim their floors
+        // before any wants grow, so shrinking room comes out of
+        // Peek (and the empty space) first, never below its minimum.
+        let body_floor = if wide { 4usize } else { 3usize };
         let wants = [
-            (n_full + d_n, 2usize, 4usize),
-            (r_full.max(l_full) + d_pair, 1usize, 4usize),
+            (n_full + d_n, body_floor + d_n, 4usize),
+            (r_full.max(l_full) + d_pair, body_floor + d_pair, 4usize),
             (
                 k_full,
                 if focused == Pane::Peek && peek_drawn {
@@ -2655,14 +2662,25 @@ fn assemble_pair_tables(
             share_pair,
         );
     }
-    // Peek pane below the pair. The rows arrive pre-scrolled, so the
-    // scrolled offset joins the windowed above count: above plus
-    // drawn plus below still equals the whole document.
+    // Peek pane below the pair. The rows arrive unscrolled (title
+    // plus the full body) with the offset alongside: the frame
+    // windows them to the rows left under the lists, where the
+    // visible height is known. The effective offset clamps into the
+    // visible window, so the end state fills the pane instead of
+    // leaving one tail line over blank rows; above plus drawn plus
+    // below still equals the whole document.
     if peek_drawn && k_take > 0 {
-        let (rows, above_w, below_k) =
-            window_capped(peek_rows, None, k_cap.saturating_add(peek_extra), 1);
-        let above_k = peek_scroll.saturating_add(above_w);
-        let bottom_label = scroll_label(above_k, below_k);
+        let visible_k = k_cap.saturating_add(peek_extra);
+        let eff_scroll = crate::peek::clamp_visible(peek_scroll, peek_rows.len(), visible_k);
+        let end = (eff_scroll + visible_k).min(peek_rows.len());
+        let rows: Vec<String> = peek_rows[eff_scroll..end].to_vec();
+        let below_k = peek_rows.len() - end;
+        // `following` shows only while the offset is at the end: a
+        // pinned pane parked off the live tail reads held instead.
+        if eff_scroll != peek_rows.len().saturating_sub(visible_k) {
+            frame.peek_title = words::peek_held_title(&frame.peek_title);
+        }
+        let bottom_label = scroll_label(eff_scroll, below_k);
         push_peek_table(
             frame,
             rows,
@@ -3381,6 +3399,23 @@ pub fn home_plain_lines(
     cold: Option<(&str, u64)>,
     ascii: bool,
 ) -> Vec<String> {
+    home_plain_lines_at_width(state, snapshot, selected, age_s, down, cold, 80, ascii)
+}
+
+/// The `--plain` assembly at one width: the sweep compares the tall
+/// live frame against this at every spec width, so the one-shot
+/// print matches the screen wherever it fits.
+#[allow(clippy::too_many_arguments)]
+pub fn home_plain_lines_at_width(
+    state: &HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    age_s: u64,
+    down: bool,
+    cold: Option<(&str, u64)>,
+    width: u16,
+    ascii: bool,
+) -> Vec<String> {
     home_frame(
         state,
         snapshot,
@@ -3388,7 +3423,7 @@ pub fn home_plain_lines(
         age_s,
         down,
         cold,
-        80,
+        width,
         u16::MAX,
         ascii,
         &[],
@@ -4298,6 +4333,26 @@ mod tests {
         (before("above", label), before("below", label))
     }
 
+    /// The Needs-you sentence row for a sweep doc: the empty-fleet
+    /// sentence or the failure line, mirroring `needs_content` so the
+    /// span assertion reads what the table draws. `None` for docs
+    /// with listed items, which draw column rows instead.
+    fn needs_sentence(doc: &Snapshot) -> Option<String> {
+        if doc.needs_you.is_none() || doc.section_is_error("needs_you") {
+            return Some(words::LIST_FAILED.to_string());
+        }
+        if needs_items(doc).is_empty() {
+            let mut line = words::NOTHING_NEEDS_YOU.to_string();
+            let rest = needs_verdict_rest(doc);
+            if !rest.is_empty() {
+                line.push(' ');
+                line.push_str(&rest);
+            }
+            return Some(line);
+        }
+        None
+    }
+
     /// The display-column positions of the interior vertical rules on
     /// one joined line: header `│` separators or underline `┴`/`┷`
     /// closers and `┼` seams. Edges never count: only the columns
@@ -4335,6 +4390,8 @@ mod tests {
         peek_scroll: usize,
         width: usize,
         tag: &str,
+        roomy: bool,
+        floor: usize,
     ) {
         use crate::table::display_width;
         let rules = usize::from(frame.needs_heavy)
@@ -4526,6 +4583,56 @@ mod tests {
                     "{tag}: a shared bottom border hides no Needs you row"
                 ),
             }
+            // With room for every floor, the list keeps its body
+            // floor of rows: four at the wide width, three below.
+            if roomy {
+                assert!(
+                    drawn >= total.min(floor),
+                    "{tag}: Needs you keeps its floor, got {drawn} drawn of {total}"
+                );
+            }
+            // The empty and errored sentences span the whole pane:
+            // the whole sentence shows on one Needs-you line at
+            // every width 80 and up, never squeezed into one column
+            // cell. Past the pane edge the cut lands at the pane
+            // edge with the shared marker, never at a column rule. A
+            // starved table draws its chrome only: then the border
+            // names the one hidden sentence instead.
+            if width >= 80 {
+                if let Some(sentence) = needs_sentence(doc) {
+                    let row = frame
+                        .body
+                        .iter()
+                        .flat_map(|line| line.halves.iter())
+                        .find(|half| half.table == TableTag::Needs && half.role == LineRole::Row);
+                    match row {
+                        None => assert_eq!(
+                            drawn, 0,
+                            "{tag}: a starved sentence hides named, got {drawn} drawn"
+                        ),
+                        Some(row) => {
+                            let inner = row.text.trim_matches(['│', '|']).to_string();
+                            assert!(
+                                !inner.contains('│') && !inner.contains('|'),
+                                "{tag}: the sentence spans the pane, got {:?}",
+                                row.text
+                            );
+                            let mark = crate::render::truncation_mark(ascii);
+                            if display_width(sentence.as_str()) <= display_width(inner.as_str()) {
+                                assert!(
+                                    inner.contains(&sentence),
+                                    "{tag}: the whole sentence shows, got {inner:?}"
+                                );
+                            } else {
+                                assert!(
+                                    inner.trim_end().ends_with(mark),
+                                    "{tag}: the cut lands at the pane edge, got {inner:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Running now: padding halves carry no row, content does. An
         // empty fleet spans its next-start sentences instead of
@@ -4569,6 +4676,12 @@ mod tests {
                     "{tag}: a shared bottom border hides no Running now row"
                 ),
             }
+            if roomy {
+                assert!(
+                    drawn >= total.min(floor),
+                    "{tag}: Running now keeps its floor, got {drawn} drawn of {total}"
+                );
+            }
         }
         // Limits: the meter and sentence rows fit one to one.
         if !frame.limits_title.is_empty() {
@@ -4604,6 +4717,12 @@ mod tests {
                     "{tag}: a shared bottom border hides no Limits row"
                 ),
             }
+            if roomy {
+                assert!(
+                    drawn >= total.min(floor),
+                    "{tag}: Limits keeps its floor, got {drawn} drawn of {total}"
+                );
+            }
         }
         // Peek: the scrolled offset joins the windowed counts, so
         // above plus drawn plus below equals the whole document.
@@ -4621,12 +4740,29 @@ mod tests {
                 .find(|half| half.table == TableTag::Peek && half.role == LineRole::Border)
                 .expect("the peek box closes");
             let (above, below) = parse_counts(&border.text);
-            assert_eq!(
-                above, peek_scroll,
-                "{tag}: peek names its scrolled rows above, got {above} for scroll \
+            // The frame clamps the offset into its visible window, so
+            // the named above never runs past the requested scroll;
+            // at the end it is the smaller, windowed count.
+            assert!(
+                above <= peek_scroll,
+                "{tag}: peek names at most its scrolled rows above, got {above} for scroll \
                  {peek_scroll} in {:?}",
                 border.text
             );
+            // `following` shows only while the offset is at the end:
+            // a cut tail (rows below) always reads held instead. A
+            // bare tail (nothing below) is the end by construction.
+            if frame.peek_title.contains("(following)")
+                || frame.peek_title.contains("paused, G to follow")
+            {
+                assert_eq!(
+                    frame.peek_title.contains("(following)"),
+                    below == 0,
+                    "{tag}: following reads only at the end, got {:?} with {above} above, \
+                     {below} below",
+                    frame.peek_title,
+                );
+            }
             assert_eq!(
                 above + drawn + below,
                 peek_total,
@@ -4678,10 +4814,10 @@ mod tests {
         peek
     }
 
-    /// One swept frame: build it with its scrolled peek offset, pin
-    /// its height, and hold every ledger invariant for its tag. The
-    /// peek rows arrive pre-scrolled with the offset alongside, the
-    /// same pair the draw path assembles.
+    /// One swept frame: build it with its peek offset, pin its
+    /// height, and hold every ledger invariant for its tag. The peek
+    /// rows arrive unscrolled with the offset alongside, the same
+    /// pair the draw path assembles.
     #[allow(clippy::too_many_arguments)]
     fn assert_swept_frame(
         name: &str,
@@ -4700,17 +4836,10 @@ mod tests {
         if focus == Pane::Peek && (peek_full.is_empty() || width < 120) {
             return;
         }
-        // Slice the scrolled body the way the pane text arrives: the
-        // title rides first, the offset names the rows hidden above.
-        let peek: Vec<String> = if peek_full.is_empty() {
-            Vec::new()
-        } else {
-            let body = &peek_full[1..];
-            let start = peek_scroll.min(body.len());
-            let mut sliced = vec![peek_full[0].clone()];
-            sliced.extend(body[start..].iter().cloned());
-            sliced
-        };
+        // The rows arrive unscrolled the way the draw path assembles
+        // them: the title rides first with the full body behind it,
+        // the offset alongside naming the rows hidden above.
+        let peek: Vec<String> = peek_full.to_vec();
         let peek_total = peek_full.len().saturating_sub(1);
         let state = HomeState {
             focus,
@@ -4744,6 +4873,17 @@ mod tests {
             "{tag}: no overflow, got {}",
             frame.flatten().len()
         );
+        // The floor invariant binds only with room for every floor
+        // (plus a detail row and every chrome): smaller screens
+        // starve tables by design, naming the hidden rows instead.
+        // Stacked widths keep the narrow ticket's own minimums.
+        let floor = if wide { 4 } else { 3 };
+        let body = (height as usize).saturating_sub(frame.header.len() + 1);
+        let mut required = (floor + 1 + 4) * 2;
+        if !frame.peek_title.is_empty() {
+            required += 1 + 3;
+        }
+        let roomy = width >= 80 && body >= required;
         assert_ledger_frame(
             &frame,
             doc,
@@ -4754,16 +4894,21 @@ mod tests {
             peek_scroll,
             width,
             &tag,
+            roomy,
+            floor,
         );
     }
 
-    /// Cursor and scroll samples for a sweep doc: both ends, beside
-    /// the ends, and the middle, so windows slide through every side.
+    /// Cursor samples for a sweep doc: both ends and the middle. The
+    /// exhaustive run below owns every offset 0 to end at the short
+    /// height on the two ledger sizes; elsewhere three samples keep
+    /// the windows sliding on every size without paying for every
+    /// offset twice.
     fn sweep_cursors(len: usize) -> Vec<usize> {
         if len == 0 {
             return vec![0];
         }
-        let mut cursors = vec![0, 1, len / 2, len.saturating_sub(1), len];
+        let mut cursors = vec![0, len / 2, len];
         cursors.sort_unstable();
         cursors.dedup();
         cursors
@@ -4771,11 +4916,11 @@ mod tests {
 
     /// Ledger frames over every width 40 to 160: the column fitting
     /// and the shared-junction math move with the width, so every
-    /// width draws at a short and a tall height on every sweep doc,
-    /// with peek open and closed where it draws. Widths below 60
-    /// keep the narrow tiers the narrow ticket owns (heights 12 to
-    /// 50 there too); cursors and scrolls ride the ends and the
-    /// middle.
+    /// width draws at one height on every sweep doc, with peek open
+    /// and closed where it draws. (The offsets sweep below owns the
+    /// heights and every scroll; the narrow tiers keep their own
+    /// heights 12 to 50.) Widths below 60 keep the narrow tiers the
+    /// narrow ticket owns; cursors and scrolls ride the middle.
     #[test]
     fn ledger_rows_hold_the_frame_over_every_width() {
         let docs = sweep_docs();
@@ -4827,37 +4972,31 @@ mod tests {
                 if width >= 120 {
                     focuses.push(Pane::Peek);
                 }
-                for height in [14u16, 24] {
+                for height in [24u16] {
                     for focus in focuses.iter().copied() {
                         // The offsets sweep below owns every cursor and
-                        // scroll; here one middle cursor and one
-                        // scrolled peek per frame keep every width fast.
+                        // scroll; here one middle cursor per frame keeps
+                        // every width fast, and the scrolled peek rides
+                        // along only under peek focus (other panes read
+                        // the same lists open and closed).
                         let need_cursor = need_len / 2;
                         let selected = ids.last().map(String::as_str);
+                        let (peek, scroll) = if focus == Pane::Peek {
+                            (peek_full.as_slice(), end_scroll / 2)
+                        } else {
+                            (&[][..], 0)
+                        };
                         assert_swept_frame(
                             name,
                             doc,
                             focus,
                             need_cursor,
                             selected,
-                            &[],
-                            0,
+                            peek,
+                            scroll,
                             width,
                             height,
                         );
-                        if width >= 120 {
-                            assert_swept_frame(
-                                name,
-                                doc,
-                                focus,
-                                need_cursor,
-                                selected,
-                                &peek_full,
-                                end_scroll / 2,
-                                width,
-                                height,
-                            );
-                        }
                     }
                 }
             }
@@ -4878,7 +5017,7 @@ mod tests {
         let docs = sweep_docs();
         let peek_full = sweep_peek();
         let body_len = peek_full.len().saturating_sub(1);
-        let heights: Vec<u16> = vec![12, 20, 24, 30, 40, 50];
+        let heights: Vec<u16> = vec![12, 16, 20, 24, 30, 40, 50];
         for (name, doc) in &docs {
             let ids = visible_ids(doc, false);
             let need_len = needs_items(doc).len();
@@ -4968,42 +5107,52 @@ mod tests {
             let ids = visible_ids(doc, false);
             for focus in [Pane::NeedsYou, Pane::Agents, Pane::Limits] {
                 for ascii in [false, true] {
-                    let state = HomeState {
-                        focus,
-                        fold_ended: false,
-                        ..HomeState::default()
-                    };
-                    let selected = ids.first().map(String::as_str);
-                    let live = home_lines(
-                        &state,
-                        Some(doc),
-                        selected,
-                        3,
-                        false,
-                        None,
-                        80,
-                        200,
-                        ascii,
-                        &[],
-                        "",
-                    );
-                    // A fitting frame shows every row with no counts:
-                    // only then does the unbounded print have to match.
-                    let fitting = live
-                        .iter()
-                        .all(|line| !(line.contains("above") || line.contains("below")))
-                        && live.len() < 200;
-                    if !fitting {
-                        continue;
+                    for width in [60u16, 80, 100, 120, 160] {
+                        let state = HomeState {
+                            focus,
+                            fold_ended: false,
+                            ..HomeState::default()
+                        };
+                        let selected = ids.first().map(String::as_str);
+                        let live = home_lines(
+                            &state,
+                            Some(doc),
+                            selected,
+                            3,
+                            false,
+                            None,
+                            width,
+                            200,
+                            ascii,
+                            &[],
+                            "",
+                        );
+                        // A fitting frame shows every row with no counts:
+                        // only then does the unbounded print have to match.
+                        let fitting = live
+                            .iter()
+                            .all(|line| !(line.contains("above") || line.contains("below")))
+                            && live.len() < 200;
+                        if !fitting {
+                            continue;
+                        }
+                        let plain = home_plain_lines_at_width(
+                            &state,
+                            Some(doc),
+                            selected,
+                            3,
+                            false,
+                            None,
+                            width,
+                            ascii,
+                        );
+                        assert_eq!(
+                            plain,
+                            live[..live.len() - 1],
+                            "{name} {width} {focus:?} ascii={ascii}: --plain prints the live frame"
+                        );
+                        compared += 1;
                     }
-                    let plain =
-                        home_plain_lines(&state, Some(doc), selected, 3, false, None, ascii);
-                    assert_eq!(
-                        plain,
-                        live[..live.len() - 1],
-                        "{name} {focus:?} ascii={ascii}: --plain prints the live frame"
-                    );
-                    compared += 1;
                 }
             }
         }
@@ -6600,6 +6749,97 @@ mod tests {
     }
 
     #[test]
+    fn the_peek_pane_stays_full_at_the_end_and_names_follow_honestly() {
+        // At the end the pane is full (no blank rows inside the box)
+        // for every peek length 1 to 60 and every pane height: the
+        // tail window draws what the head window draws, with exact
+        // counts and nothing below. Off the tail the title reads
+        // held; `following` shows only while the offset is at the
+        // end.
+        let doc = fixture_doc();
+        for len in 1..=60usize {
+            let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
+            peek.extend((0..len).map(|n| format!("19:40:{n:02} tail line {n}")));
+            for height in [12u16, 24, 40] {
+                let state = HomeState {
+                    focus: Pane::Peek,
+                    ..HomeState::default()
+                };
+                let build = |scroll: usize| {
+                    home_frame_with_scroll(
+                        &state,
+                        Some(&doc),
+                        None,
+                        3,
+                        false,
+                        None,
+                        120,
+                        height,
+                        false,
+                        &peek,
+                        scroll,
+                        "",
+                    )
+                };
+                let head = build(0);
+                let tail = build(usize::MAX);
+                let tag = format!("len={len} height={height}");
+                if tail.peek_title.is_empty() {
+                    // Starved of every row, the pane hides with its
+                    // title: the head hides with it, and the counts
+                    // wait for a taller screen.
+                    assert!(
+                        head.peek_title.is_empty(),
+                        "{tag}: a hidden tail hides its head too"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    table_rows(&tail, TableTag::Peek).len(),
+                    table_rows(&head, TableTag::Peek).len(),
+                    "{tag}: the tail window draws what the head window draws"
+                );
+                let border_of = |frame: &HomeFrame| {
+                    frame
+                        .body
+                        .iter()
+                        .flat_map(|line| line.halves.iter())
+                        .find(|half| half.table == TableTag::Peek && half.role == LineRole::Border)
+                        .expect("the peek box closes")
+                        .text
+                        .clone()
+                };
+                let (tail_above, tail_below) = parse_counts(&border_of(&tail));
+                assert_eq!(
+                    tail_below, 0,
+                    "{tag}: nothing hides below the tail, got {tail_above} above"
+                );
+                assert_eq!(
+                    tail_above + table_rows(&tail, TableTag::Peek).len(),
+                    len,
+                    "{tag}: tail counts stay exact"
+                );
+                assert!(
+                    tail.peek_title.contains("(following)"),
+                    "{tag}: the tail reads following, got {:?}",
+                    tail.peek_title
+                );
+                // Off the tail the title reads held: below names the
+                // cut rows, so following never shows there.
+                let mid = build(len / 2);
+                let (_, mid_below) = parse_counts(&border_of(&mid));
+                if mid_below > 0 {
+                    assert!(
+                        mid.peek_title.contains("paused, G to follow"),
+                        "{tag}: off the tail the pane reads held, got {:?}",
+                        mid.peek_title
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn probe_numbers() {
         let doc = fixture_doc();
         let mut long = vec!["Peek: repo-b#7 worker running (following)".to_string()];
@@ -7464,8 +7704,12 @@ mod tests {
                 app.home.focus = *focus;
                 app.home.view_width = width as usize;
                 app.home.view_height = height as usize;
-                let peek =
-                    crate::peek::render(&app.peek, app.snapshot.as_ref(), width as usize, false);
+                let peek = crate::peek::render_full(
+                    &app.peek,
+                    app.snapshot.as_ref(),
+                    width as usize,
+                    false,
+                );
                 let frame = home_frame(
                     &app.home,
                     app.snapshot.as_ref(),

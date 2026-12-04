@@ -506,6 +506,19 @@ pub fn peek_title(
     title
 }
 
+/// The held title for a peek pane that claims to follow while its
+/// offset sits off the live tail: the exact `following` suffix reads
+/// as the held word instead, so `following` shows only while the
+/// offset is at the end. Any other title (held, failure, no ticket)
+/// passes through untouched.
+pub fn peek_held_title(title: &str) -> String {
+    let suffix = format!(" ({FOLLOWING})");
+    match title.strip_suffix(&suffix) {
+        Some(stem) => format!("{stem} ({PEEK_HELD})"),
+        None => title.to_string(),
+    }
+}
+
 /// The failure line for a failed peek fetch (T3): a refused host
 /// names the refusal, every other failure (a 4xx or 5xx, a timeout)
 /// reads the web's `peek unavailable`, never an empty pane.
@@ -889,6 +902,22 @@ mod tests {
             for banned in BANNED {
                 assert!(!word.contains(banned), "{word:?} carries banned {banned:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_held_title_replaces_only_the_following_suffix() {
+        assert_eq!(
+            peek_held_title("Peek: repo-a#41 worker (following)"),
+            "Peek: repo-a#41 worker (paused, G to follow)"
+        );
+        for title in [
+            "Peek: repo-a#41 worker (paused, G to follow)",
+            "Peek: no ticket, no peek",
+            "Peek: repo-a#41 (peek unavailable)",
+            "this agent is no longer listed",
+        ] {
+            assert_eq!(peek_held_title(title), title, "{title:?} passes through");
         }
     }
 

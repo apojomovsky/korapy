@@ -197,17 +197,15 @@ pub fn render_peek(app: &App, width: usize, ascii: bool) -> String {
     crate::peek::render(&app.peek, app.snapshot.as_ref(), width, ascii).join("\n")
 }
 
-/// The peek lines for one frame: the pane text split into rows, or
-/// nothing while the pane is closed. The frame windows them to the
-/// rows left under the lists.
+/// The peek lines for one frame: the title plus the full unscrolled
+/// body split into rows, or nothing while the pane is closed. The
+/// frame windows the body to the rows left under the lists with the
+/// pane's offset alongside, where the visible height is known.
 fn peek_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
     if !app.peek.open {
         return Vec::new();
     }
-    render_peek(app, width, ascii)
-        .lines()
-        .map(str::to_string)
-        .collect()
+    crate::peek::render_full(&app.peek, app.snapshot.as_ref(), width, ascii)
 }
 
 /// Stub: the footer (T4 owns the chips and sentences).
@@ -644,8 +642,8 @@ pub fn draw_home<B: Backend>(
         let down = matches!(app.footer, Some(crate::app::Footer::Down { .. }));
         let cold = cold_info(app);
         let peek = peek_lines(app, width as usize, ascii);
-        // The peek rows arrive pre-scrolled, so the pane's offset
-        // rides alongside to name the rows hidden above.
+        // The peek rows arrive unscrolled, so the pane's offset
+        // rides alongside while the frame windows the rows it shows.
         let fr = crate::home::home_frame_with_scroll(
             &app.home,
             snapshot,

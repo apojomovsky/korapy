@@ -2306,12 +2306,12 @@ mod tests {
             ] {
                 press(&mut app, key);
                 let peek = if app.peek.open {
-                    peek::render(&app.peek, app.snapshot.as_ref(), width as usize, false)
+                    peek::render_full(&app.peek, app.snapshot.as_ref(), width as usize, false)
                 } else {
                     Vec::new()
                 };
-                // The scrolled offset rides with the pre-scrolled rows,
-                // the same pair the draw path assembles.
+                // The offset rides with the unscrolled rows, the same
+                // pair the draw path assembles.
                 let frame = home::home_frame_with_scroll(
                     &app.home,
                     app.snapshot.as_ref(),
