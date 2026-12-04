@@ -230,6 +230,12 @@ pub fn more_below(count: usize) -> String {
 pub fn more_above(count: usize) -> String {
     format!("{count} more above")
 }
+/// The bottom-border scroll counts when rows hide on both sides of
+/// the window: both counts ride one label, so neither side drops
+/// silently.
+pub fn more_above_below(above: usize, below: usize) -> String {
+    format!("{above} above, {below} below")
+}
 /// The empty-fleet next-start list head in Running now (design 1.1):
 /// an empty fleet still names what comes next from `plan.next`.
 pub const NEXT_STARTS: &str = "Next starts";

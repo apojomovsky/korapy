@@ -320,14 +320,18 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
             tone: crate::theme::Tone::Text,
         });
     }
-    if let Some(starts) = starts_line(snapshot) {
-        rows.push(LimitRow {
-            name: String::new(),
-            reading: starts,
-            note: String::new(),
-            span: LimitSpan::All,
-            tone: crate::theme::Tone::Text,
-        });
+    // The starts line reads once: the pipeline strip already names
+    // it at the wide width, so the table keeps it only below that.
+    if !wide {
+        if let Some(starts) = starts_line(snapshot) {
+            rows.push(LimitRow {
+                name: String::new(),
+                reading: starts,
+                note: String::new(),
+                span: LimitSpan::All,
+                tone: crate::theme::Tone::Text,
+            });
+        }
     }
     rows
 }
@@ -880,6 +884,15 @@ mod t4_tests {
             rows.last().map(|row| (row.reading.as_str(), row.span)),
             Some(("4 of 50 starts today", LimitSpan::All)),
             "the starts line spans the table, got {rows:?}"
+        );
+        // At the wide width the pipeline strip already names the
+        // starts line, so the table reads it once by leaving it out.
+        let wide_rows = table_rows(&doc, false, true);
+        assert!(
+            wide_rows
+                .iter()
+                .all(|row| row.reading != "4 of 50 starts today"),
+            "wide tables leave the starts line to the strip, got {wide_rows:?}"
         );
     }
 

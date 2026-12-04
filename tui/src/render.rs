@@ -734,13 +734,16 @@ pub fn draw_home<B: Backend>(
                         ascii,
                         height,
                     );
-                    // The shared junction column belongs to the left
-                    // half, so the right half drops its left edge.
+                    // The shared junction column belongs to both
+                    // halves: the right half drops its first column
+                    // (its left edge) onto the junction the left half
+                    // drew, so the joined row is exactly the frame
+                    // width with no gap and no lost border.
                     let right_text: String = right.text.chars().skip(1).collect();
-                    let right_width = width.saturating_sub(left_width + 1);
+                    let right_width = width.saturating_sub(left_width);
                     put_row(
                         buffer,
-                        left_width + 1,
+                        left_width,
                         y,
                         &right_text,
                         right_width,
@@ -1357,6 +1360,88 @@ mod tests {
         check_screen(name, &out);
     }
 
+    /// The draw path paints exactly the frame text: every buffer
+    /// row carries the truncated frame line (padded only by the
+    /// terminal), the hint bar pins to the bottom row, and `--plain`
+    /// prints the same live frame without the hint bar. One frame
+    /// function feeds all three, so the stored screens record what
+    /// the binary shows.
+    #[test]
+    fn draw_and_plain_match_the_live_frame() {
+        for ascii in [false, true] {
+            for (width, height) in [(80u16, 24u16), (120, 40)] {
+                let tag = format!("{width}x{height} ascii={ascii}");
+                let mut app = App::default();
+                app.snapshot = Some(fixture_snapshot());
+                app.footer = Some(Footer::Ok { age_s: 3 });
+                app.selected = Some("agent-b2".to_string());
+                let mut terminal = backend(width, height);
+                draw_home(&mut terminal, &app, ascii).unwrap();
+                let lines = crate::home::home_lines(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    3,
+                    false,
+                    None,
+                    width,
+                    height,
+                    ascii,
+                    &[],
+                    "",
+                );
+                let body = &lines[..lines.len() - 1];
+                let mut expected = Vec::new();
+                for row in 0..height as usize {
+                    if row < height as usize - 1 {
+                        if row < body.len() {
+                            expected.push(truncate_line(&body[row], width, ascii));
+                        } else {
+                            expected.push(String::new());
+                        }
+                    } else {
+                        expected.push(truncate_line(&lines[lines.len() - 1], width, ascii));
+                    }
+                }
+                let out = rendered(&terminal);
+                let rows: Vec<&str> = out.lines().collect();
+                assert_eq!(
+                    rows.len(),
+                    height as usize,
+                    "{tag}: the buffer fills the terminal"
+                );
+                for (row, (got, want)) in rows.iter().zip(expected.iter()).enumerate() {
+                    assert_eq!(
+                        got.trim_end(),
+                        want.trim_end(),
+                        "{tag} row {row}: the buffer paints the frame text"
+                    );
+                }
+                // `--plain` prints the same frame at print width
+                // without the hint bar.
+                let live = crate::home::home_lines(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    3,
+                    false,
+                    None,
+                    80,
+                    u16::MAX,
+                    ascii,
+                    &[],
+                    "",
+                );
+                let plain = plain_lines(&app, ascii);
+                assert_eq!(
+                    plain,
+                    live[..live.len() - 1],
+                    "{tag}: --plain prints the live frame without the hint bar"
+                );
+            }
+        }
+    }
+
     #[test]
     fn detail_lines_wrap_on_word_boundaries() {
         // Words ride whole onto the next row; only a word longer
@@ -1929,8 +2014,8 @@ mod tests {
             "",
         )
         .join("\n");
-        // The fold count rides the pair bottom border, cut with the
-        // shared marker where the labels crowd it at 80 columns.
+        // The fold count rides the pair bottom border, spanning
+        // the left side to the shared junction.
         assert!(
             text.contains("1 end"),
             "the folded ended rows read as one line, got {text:?}"

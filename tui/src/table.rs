@@ -508,17 +508,19 @@ pub fn header_row(headers: &[&str], widths: &[usize], aligns: &[Align], ascii: b
     out
 }
 
-/// The underline below the header: thin (`├─┼─┤`, `+--+` in ASCII)
+/// The underline below the header: thin (`├─┴─┤`, `+--+` in ASCII)
 /// for every unfocused pane, heavy (`┝━┷━┥`, `+==+` in ASCII) for
 /// the one focused pane. The heavy underline is the one focus
-/// rule, so exactly one table per screen draws it.
+/// rule, so exactly one table per screen draws it. Body rows carry
+/// no column rules, so the thin underline closes each column with
+/// `┴` instead of repeating the top border's `┬`.
 pub fn underline(widths: &[usize], heavy: bool, ascii: bool) -> String {
     let (left, mid, right, fill) = if ascii {
         ('+', '+', '+', if heavy { '=' } else { '-' })
     } else if heavy {
         ('┝', '┷', '┥', '━')
     } else {
-        ('├', '┼', '┤', '─')
+        ('├', '┴', '┤', '─')
     };
     if widths.is_empty() {
         return format!("{left}{right}");
@@ -562,23 +564,25 @@ pub fn body_row(
 }
 
 /// The bottom border with a label per leading segment
-/// (`└─ ○ 1 ended, za to unfold ─┴─ 1 more ─┘`): label `k` rides
+/// (`└─ ○ 1 ended, za to unfold ─── 1 more ───┘`): label `k` rides
 /// in segment `k`, so a two-table pair names each side. Fewer
-/// labels than segments leaves the rest plain dashes.
+/// labels than segments leaves the rest plain dashes. The border
+/// itself is plain (no mid junctions): body rows carry no column
+/// rules, so only the labels mark the segments.
 pub fn bottom_border(labels: &[&str], widths: &[usize], ascii: bool) -> String {
     assert!(
         labels.len() <= widths.len(),
         "at most one label per segment"
     );
-    let (left, mid, right, fill) = if ascii {
-        ('+', '+', '+', '-')
+    let (left, right, fill) = if ascii {
+        ('+', '+', '-')
     } else {
-        ('└', '┴', '┘', '─')
+        ('└', '┘', '─')
     };
     if widths.is_empty() {
         return format!("{left}{right}");
     }
-    let mids = vec![mid; widths.len().max(1)];
+    let mids = vec![fill; widths.len().max(1)];
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left, &mids, right, &fills, widths);
     let starts = segment_starts(widths);
@@ -643,10 +647,12 @@ pub fn pair_top(
 }
 
 /// The pair underline below the pair header: each side thin or
-/// heavy on its own. A mixed seam falls back to the thin `┼` (the
-/// one focus rule stays readable); the shared junction is `┷`
-/// when both sides are heavy, else `┼` (`+` in ASCII). The fills
-/// follow each side.
+/// heavy on its own (`├───┴───┼───┴──┤`, `+---+---+---+` in
+/// ASCII). A mixed seam falls back to the thin `┼` (the one focus
+/// rule stays readable); the shared junction is `┷` when both
+/// sides are heavy, else `┼` (`+` in ASCII). Within a side the
+/// columns close with `┴` when thin and `┷` when heavy, the way
+/// the single underline does. The fills follow each side.
 pub fn pair_underline(
     left: &[usize],
     right: &[usize],
@@ -683,7 +689,7 @@ pub fn pair_underline(
         } else if heavy {
             '┷'
         } else {
-            '┼'
+            '┴'
         });
     }
     let mut fills = Vec::with_capacity(widths.len());
@@ -711,8 +717,9 @@ pub fn pair_underline(
 }
 
 /// The pair bottom border with a label per leading segment on each
-/// side. The shared junction is `┴` (`+`); labels overlay like
-/// [`bottom_border`].
+/// side. The border is plain except for the shared junction `┴`
+/// (`+`): body rows carry no column rules, so only the labels mark
+/// the segments. Labels overlay like [`bottom_border`].
 pub fn pair_bottom(
     left_labels: &[&str],
     left: &[usize],
@@ -729,12 +736,13 @@ pub fn pair_bottom(
         "at most one label per right segment"
     );
     let (widths, shared) = joined_widths(left, right);
-    let (left_edge, mid, right_edge, fill) = if ascii {
-        ('+', '+', '+', '-')
+    let (left_edge, right_edge, fill) = if ascii {
+        ('+', '+', '-')
     } else {
-        ('└', '┴', '┘', '─')
+        ('└', '┘', '─')
     };
-    let mids = vec![mid; widths.len().max(1)];
+    let mut mids = vec![fill; widths.len().max(1)];
+    mids[shared] = if ascii { '+' } else { '┴' };
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left_edge, &mids, right_edge, &fills, &widths);
     let starts = segment_starts(&widths);
@@ -1118,7 +1126,14 @@ mod tests {
                 assert!(heavy.starts_with('┝') && heavy.ends_with('┥'), "{heavy:?}");
                 assert!(heavy.contains('┷') && heavy.contains('━'), "{heavy:?}");
                 assert!(!heavy.contains('─'), "{heavy:?}");
-                assert!(thin.contains('┼'), "{thin:?}");
+                // Body rows carry no column rules, so the thin
+                // underline closes the columns and the bottom border
+                // runs plain.
+                assert!(thin.contains('┴') && !thin.contains('┼'), "{thin:?}");
+                assert!(
+                    !bottom.contains(['┴', '┼', '┬']),
+                    "plain border, got {bottom:?}"
+                );
                 assert!(bottom.starts_with("└─ 1 more "), "{bottom:?}");
             }
         }
@@ -1259,9 +1274,10 @@ mod tests {
     #[test]
     fn bottom_labels_cap_at_the_next_label_and_hold_the_edge() {
         // A long first label once spilled into the next segment and
-        // the next label overwrote its tail (losing the shared `┴`
-        // in pairs). Each label now caps at the next non-empty
-        // label's start minus one rule cell, cutting with `…`.
+        // the next label overwrote its tail. Each label now caps at
+        // the next non-empty label's start minus one rule cell,
+        // cutting with `…`. The border itself runs plain (body rows
+        // carry no column rules), so only the labels mark segments.
         for outer in 20..=80usize {
             let cols = needs_cols();
             let widths = fit_columns(&cols, outer);
@@ -1284,21 +1300,20 @@ mod tests {
                     bottom.chars().all(|c| !c.is_control()),
                     "outer {outer}: {bottom:?}"
                 );
-                // The junction before a labelled segment always
-                // survives: the earlier label caps there, and the
-                // label's own splice starts past it. (The last label
-                // runs to the edge, so junctions inside unlabelled
-                // trailing segments may yield by design.)
-                if let Some(pos) = char_find(bottom.as_str(), "1 more") {
-                    let mark = if ascii { '+' } else { '┴' };
-                    assert_eq!(
-                        char_at(bottom.as_str(), pos - 3),
-                        mark,
-                        "outer {outer}: {bottom:?}"
-                    );
-                }
+                // No mid junctions: the two labels share one plain
+                // run, cut apart by the capping rule.
                 if ascii {
                     assert!(bottom.is_ascii(), "outer {outer}: {bottom:?}");
+                    assert_eq!(
+                        bottom.chars().filter(|&c| c == '+').count(),
+                        2,
+                        "only the edges stay '+', got {bottom:?} outer {outer}"
+                    );
+                } else {
+                    assert!(
+                        !bottom.contains(['┴', '┼', '┬']),
+                        "plain border, got {bottom:?} outer {outer}"
+                    );
                 }
             }
         }
@@ -1308,7 +1323,10 @@ mod tests {
         let bottom = bottom_border(&["○ 1 ended, za to unfold", "1 more"], &widths, false);
         assert!(bottom.contains('…'), "{bottom:?}");
         assert!(bottom.contains("1 more"), "{bottom:?}");
-        assert!(bottom.contains('┴'), "{bottom:?}");
+        assert!(
+            !bottom.contains(['┴', '┼', '┬']),
+            "plain border, got {bottom:?}"
+        );
     }
 
     #[test]

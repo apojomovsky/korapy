@@ -1125,26 +1125,36 @@ fn window<T: Clone>(
 
 /// Window rows into a content cap that may be zero: an empty cap
 /// shows no rows, while the scroll counts still name every hidden
-/// row. A starved table draws its chrome only instead of forcing a
-/// row past its take and overflowing the screen.
+/// row on the side it hides (the cursor row counts below, so above
+/// plus drawn plus below still equals the total). A starved table
+/// draws its chrome only instead of forcing a row past its take and
+/// overflowing the screen.
 fn window_capped<T: Clone>(
     rows: &[T],
     cursor: Option<usize>,
     cap: usize,
     row_lines: usize,
 ) -> (Vec<T>, usize, usize) {
+    // A cursor past the last row parks on it: every caller clamps
+    // already, and the window holds even for a stale one.
+    let cursor = cursor.map(|at| at.min(rows.len().saturating_sub(1)));
     if cap == 0 {
-        let hidden = rows.len() / row_lines.max(1);
-        return (Vec::new(), 0, hidden);
+        let total = rows.len();
+        let at = cursor.unwrap_or(0).min(total);
+        let unit = row_lines.max(1);
+        return (Vec::new(), at / unit, (total - at) / unit);
     }
     window(rows, cursor, cap, row_lines)
 }
 
-/// The bottom-border scroll label: the rows windowed out below, or
-/// above when nothing hides below. Empty when the window shows every
-/// row, so a fitting table keeps a plain border.
+/// The bottom-border scroll label: both hidden counts when rows
+/// hide on both sides, else the one side that hides. Empty when the
+/// window shows every row, so a fitting table keeps a plain border.
+/// Above plus drawn plus below always equals the table total.
 fn scroll_label(above: usize, below: usize) -> String {
-    if below > 0 {
+    if above > 0 && below > 0 {
+        words::more_above_below(above, below)
+    } else if below > 0 {
         words::more_below(below)
     } else if above > 0 {
         words::more_above(above)
@@ -1435,11 +1445,15 @@ fn needs_verdict_rest(doc: &Snapshot) -> String {
 
 /// One unwindowed Running-now body row: the fitted cells and its
 /// tone. Ended rows stay rows here; the fold happens at windowing,
-/// where the fold count moves to the bottom border.
+/// where the fold count moves to the bottom border. A spanned row
+/// carries one line across the whole table instead of column cells
+/// (the empty-fleet head and entries, the failure sentence).
 struct RunRow {
     cells: Vec<String>,
     cuts: Vec<Cut>,
     tone: Tone,
+    /// Span one line across the table instead of fitting columns.
+    span: bool,
 }
 
 /// The unwindowed Running-now content: body rows with their status
@@ -1455,74 +1469,37 @@ fn running_content(
     ascii: bool,
     wide: bool,
 ) -> (Vec<RunRow>, Option<usize>) {
+    // A sentence row spans the whole table: the failure sentence
+    // for an unreadable section, never squeezed into one cell.
+    let failed = || RunRow {
+        cells: vec![words::AGENTS_FAILED.to_string()],
+        cuts: vec![Cut::Right],
+        tone: Tone::Err,
+        span: true,
+    };
     let Some(doc) = snapshot else {
-        let (cells, cuts) = fallback_cells(
-            vec![
-                String::new(),
-                words::AGENTS_FAILED.to_string(),
-                String::new(),
-                String::new(),
-            ],
-            wide,
-        );
-        return (
-            vec![RunRow {
-                cells,
-                cuts,
-                tone: Tone::Err,
-            }],
-            None,
-        );
+        return (vec![failed()], None);
     };
     if doc.agents.is_none() || doc.section_is_error("agents") {
-        let (cells, cuts) = fallback_cells(
-            vec![
-                String::new(),
-                words::AGENTS_FAILED.to_string(),
-                String::new(),
-                String::new(),
-            ],
-            wide,
-        );
-        return (
-            vec![RunRow {
-                cells,
-                cuts,
-                tone: Tone::Err,
-            }],
-            None,
-        );
+        return (vec![failed()], None);
     }
     let rows = agent_rows(doc, state_fold_ended);
     if rows.is_empty() {
-        let cuts = if wide {
-            vec![Cut::Right; 5]
-        } else {
-            vec![Cut::Right; 4]
-        };
-        let mut cells = vec![
-            String::new(),
-            words::NEXT_STARTS.to_string(),
-            String::new(),
-            String::new(),
-        ];
-        if wide {
-            cells.insert(3, String::new());
-        }
+        // An empty fleet still names what comes next: the `Next
+        // starts` head with one spanned line per planned start, so
+        // no sentence squeezes into a column cell.
         let mut out = vec![RunRow {
-            cells,
-            cuts: cuts.clone(),
+            cells: vec![words::NEXT_STARTS.to_string()],
+            cuts: vec![Cut::Right],
             tone: Tone::Text,
+            span: true,
         }];
         for entry in next_starts_entries(doc) {
-            let mut cells = vec![String::new(), entry, String::new(), String::new()];
-            if wide {
-                cells.insert(3, String::new());
-            }
             out.push(RunRow {
-                cells,
-                cuts: cuts.clone(),
+                cells: vec![entry],
+                cuts: vec![Cut::Right],
                 tone: Tone::Idle,
+                span: true,
             });
         }
         return (out, None);
@@ -1537,6 +1514,7 @@ fn running_content(
             cells: crate::ledger::running_row_cells(row, now, ascii, wide),
             cuts: crate::ledger::running_row_cuts(row, wide),
             tone: crate::theme::tone_for_status(row_status(row)),
+            span: false,
         });
     }
     (out, selected_idx)
@@ -1580,10 +1558,11 @@ fn next_starts_entries(doc: &Snapshot) -> Vec<String> {
 /// Distribute body rows over tables in priority order: each table
 /// keeps its floor first (with its chrome), then the remaining rows
 /// go to wants in order. Chrome is 4 per ledger table (top, header,
-/// rule, bottom) and 2 for the peek pane (top, rule). Detail lines
-/// ride inside the content caps. Takes are all or nothing: a table
-/// that cannot afford its chrome hides (its title stays empty, so
-/// the focus probe skips it) instead of drawing a clipped table.
+/// rule, bottom) and 3 for the peek pane (top, rule, bottom).
+/// Detail lines ride inside the content caps. Takes are all or
+/// nothing: a table that cannot afford its chrome hides (its title
+/// stays empty, so the focus probe skips it) instead of drawing a
+/// clipped table.
 /// Returns the content caps with each table's take, so assembly
 /// draws exactly its take: full chrome with up to `cap` rows, and
 /// nothing at all for a hidden table.
@@ -1625,8 +1604,10 @@ fn share(body: usize, wants: &[(usize, usize, usize)]) -> (Vec<usize>, Vec<usize
 }
 
 /// Split a pair-joined border line into its halves: the left half
-/// keeps the shared junction column, the right half starts past it,
-/// so the halves concatenate back to the line. Widths count display
+/// keeps the shared junction column, and the right half starts
+/// with it, so the halves join back to the line through
+/// [`crate::table::pair_row`] (which drops the right half's
+/// first column onto the shared junction). Widths count display
 /// columns, so a wide label never moves the junction.
 fn split_pair(line: &str, left_outer: usize) -> (String, String) {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -1645,13 +1626,24 @@ fn split_pair(line: &str, left_outer: usize) -> (String, String) {
         taken += w;
         chars.next();
     }
-    let mut right: String = chars.collect();
-    // The junction column belongs to the left half.
-    if taken == left_outer && !right.is_empty() {
-        let mut rest = right.chars();
-        rest.next();
-        right = rest.collect();
-    }
+    let rest: String = chars.collect();
+    // The junction column belongs to both halves: the left half
+    // ends with it and the right half starts with it. The draw
+    // path drops the right half's first column onto the junction
+    // and the flatten path joins on it, so both read one line.
+    let right = if taken == left_outer {
+        match left.chars().next_back() {
+            Some(junction) => {
+                let mut joined = String::new();
+                joined.push(junction);
+                joined.push_str(&rest);
+                joined
+            }
+            None => rest,
+        }
+    } else {
+        rest
+    };
     (left, right)
 }
 
@@ -2231,7 +2223,13 @@ fn ledger_frame(
         running_content(snapshot, state.fold_ended, selected, now, ascii, wide);
     let run_fitted: Vec<(String, Tone)> = run_rows
         .iter()
-        .map(|row| (ledger_row(&row.cells, &spec_r, &row.cuts, ascii), row.tone))
+        .map(|row| {
+            if row.span {
+                (span_row(&row.cells.join(" "), run_outer, ascii), row.tone)
+            } else {
+                (ledger_row(&row.cells, &spec_r, &row.cuts, ascii), row.tone)
+            }
+        })
         .collect();
     let hidden_ended = snapshot
         .map(|doc| {
@@ -2315,12 +2313,29 @@ fn ledger_frame(
     };
 
     // --- Titles and counts ---
+    // An unreadable section states its data problem once (in the
+    // header list and its spanned row); its title carries no count,
+    // because there is nothing counted to name.
+    let needs_errored = snapshot
+        .map(|doc| doc.needs_you.is_none() || doc.section_is_error("needs_you"))
+        .unwrap_or(true);
+    let agents_errored = snapshot
+        .map(|doc| doc.agents.is_none() || doc.section_is_error("agents"))
+        .unwrap_or(true);
     let needs_count = snapshot.map(|doc| needs_items(doc).len()).unwrap_or(0);
     let agents_count = snapshot
         .map(|doc| agent_rows(doc, state.fold_ended).len())
         .unwrap_or(0);
-    frame.needs_title = format!("{} ({needs_count})", words::NEEDS_YOU_TITLE);
-    frame.agents_title = format!("{} ({agents_count})", words::AGENTS_TITLE);
+    frame.needs_title = if needs_errored {
+        words::NEEDS_YOU_TITLE.to_string()
+    } else {
+        format!("{} ({needs_count})", words::NEEDS_YOU_TITLE)
+    };
+    frame.agents_title = if agents_errored {
+        words::AGENTS_TITLE.to_string()
+    } else {
+        format!("{} ({agents_count})", words::AGENTS_TITLE)
+    };
     frame.limits_title = words::LIMITS_TITLE.to_string();
     frame.peek_title = peek_title_text;
     frame.needs_heavy = focused == Pane::NeedsYou;
@@ -2354,7 +2369,7 @@ fn ledger_frame(
                 } else {
                     0
                 },
-                if peek_drawn { 2 } else { 0 },
+                if peek_drawn { 3 } else { 0 },
             ),
         ];
         // Focused table first.
@@ -2590,8 +2605,16 @@ fn assemble_pair_tables(
     }
     // Peek pane below the pair.
     if peek_drawn && k_take > 0 {
-        let (rows, _, _) = window_capped(peek_rows, None, k_cap, 1);
-        push_peek_table(frame, rows, focused == Pane::Peek, width, ascii);
+        let (rows, _, below_k) = window_capped(peek_rows, None, k_cap, 1);
+        let bottom_label = scroll_label(0, below_k);
+        push_peek_table(
+            frame,
+            rows,
+            bottom_label,
+            focused == Pane::Peek,
+            width,
+            ascii,
+        );
     } else {
         frame.peek_title.clear();
         frame.peek_heavy = false;
@@ -2637,18 +2660,17 @@ fn assemble_pair_sides(
         ascii,
     );
     let left_detail = None;
-    let mut left_labels = vec![String::new(); spec_r.widths.len().min(2)];
-    if !fold_label.is_empty() {
-        left_labels[0] = fold_label;
-    }
+    // The fold label spans the left side to the shared junction
+    // (the capping rule cuts it with `…` past the junction, never
+    // to the first column); a scroll count on the same side joins
+    // the fold label instead of squeezing beside it.
     let scroll_r = scroll_label(above_r, below_r);
-    if !scroll_r.is_empty() {
-        if left_labels.len() > 1 {
-            left_labels[1] = scroll_r;
-        } else {
-            left_labels[0] = scroll_r;
-        }
-    }
+    let left_labels: Vec<String> = match (fold_label.is_empty(), scroll_r.is_empty()) {
+        (true, true) => Vec::new(),
+        (false, true) => vec![fold_label],
+        (true, false) => vec![scroll_r],
+        (false, false) => vec![format!("{fold_label}  {scroll_r}")],
+    };
     let right_labels = vec![scroll_label(above_l, below_l)];
     let left: Vec<(String, Tone, bool)> = run_rows
         .into_iter()
@@ -2771,8 +2793,16 @@ fn assemble_stacked_tables(
             &spec_r.aligns,
             ascii,
         );
-        let mut run_labels = vec![fold_label, scroll_label(above_r, below_r)];
-        run_labels.retain(|label| !label.is_empty());
+        // The fold label spans the table to the edge (cutting with
+        // `…` past it, never to the first column); a scroll count
+        // joins it instead of squeezing beside it.
+        let scroll_r = scroll_label(above_r, below_r);
+        let run_labels: Vec<String> = match (fold_label.is_empty(), scroll_r.is_empty()) {
+            (true, true) => Vec::new(),
+            (false, true) => vec![fold_label],
+            (true, false) => vec![scroll_r],
+            (false, false) => vec![format!("{fold_label}  {scroll_r}")],
+        };
         frame.body.extend(assemble_table(
             &frame.agents_title,
             &spec_r.widths,
@@ -2844,11 +2874,20 @@ fn run_selected_index(
     shown.iter().position(|row| row == target)
 }
 
-/// Push the peek pane: the top border with its title, the underline
-/// and the windowed rows. No bottom border: the hint bar is the
-/// visual foot.
-fn push_peek_table(frame: &mut HomeFrame, rows: Vec<String>, hot: bool, width: usize, ascii: bool) {
-    use crate::table::{top_border, underline};
+/// Push the peek pane: the top border with its title, the
+/// underline, the windowed rows in one bordered column, and the
+/// bottom border closing the box like every other pane. The rows
+/// arrive pre-cut to the frame width, so the box re-cuts them to
+/// its inner width with the shared marker.
+fn push_peek_table(
+    frame: &mut HomeFrame,
+    rows: Vec<String>,
+    bottom_label: String,
+    hot: bool,
+    width: usize,
+    ascii: bool,
+) {
+    use crate::table::{body_row, bottom_border, top_border, underline};
     let outer = width;
     let widths = vec![outer.saturating_sub(4)];
     let title = frame.peek_title.clone();
@@ -2870,7 +2909,13 @@ fn push_peek_table(frame: &mut HomeFrame, rows: Vec<String>, hot: bool, width: u
     }));
     for row in rows {
         frame.body.push(BodyLine::full(BodyHalf {
-            text: row,
+            text: body_row(
+                &[row.as_str()],
+                &widths,
+                &[Align::Left],
+                &[crate::table::Cut::Right],
+                ascii,
+            ),
             tone: Tone::Text,
             role: LineRole::Row,
             hot,
@@ -2878,6 +2923,14 @@ fn push_peek_table(frame: &mut HomeFrame, rows: Vec<String>, hot: bool, width: u
             table: TableTag::Peek,
         }));
     }
+    frame.body.push(BodyLine::full(BodyHalf {
+        text: bottom_border(&[bottom_label.as_str()], &widths, ascii),
+        tone: Tone::Text,
+        role: LineRole::Border,
+        hot: false,
+        selected: false,
+        table: TableTag::Peek,
+    }));
 }
 /// Split the builder title row from its body rows, shifting the
 /// cursor display index past the removed title.
@@ -3278,6 +3331,12 @@ mod tests {
             .filter(|half| half.table == table && half.role == LineRole::Row)
             .map(|half| half.text.clone())
             .collect()
+    }
+
+    /// Whether a table text names windowed-out rows: either scroll
+    /// count, alone or beside the other (`1 above, 3 below`).
+    fn names_hidden(text: &str) -> bool {
+        text.contains("more ") || text.contains("above") || text.contains("below")
     }
 
     /// The non-blank body-row texts of one table: the pair pads
@@ -4046,7 +4105,7 @@ mod tests {
         );
         let needs = frame.needs_block().join("\n");
         assert!(
-            needs.contains("more below") || needs.contains("more above"),
+            needs.contains("below") || needs.contains("above"),
             "Needs you names its hidden rows, got {needs:?}"
         );
         assert!(
@@ -4075,6 +4134,546 @@ mod tests {
                 + usize::from(frame.limits_heavy);
             assert_eq!(rules, 1, "{pane:?} still marks one rule");
         }
+    }
+
+    /// Fixture snapshot with extra needs-you items and agent rows:
+    /// the ledger sweep scrolls every offset through its window.
+    fn long_doc(extra_needs: usize, extra_agents: usize) -> Snapshot {
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        for n in 0..extra_needs {
+            value["needs_you"]["items"]
+                .as_array_mut()
+                .expect("needs read as an array")
+                .push(serde_json::json!({
+                    "kind": "stuck",
+                    "ref": format!("repo-a#{}", 900 + n),
+                    "title": format!("Sweep item {n} holds the line"),
+                    "since": 900.0 - (n as f64),
+                    "why": "The sweep needs one more row.",
+                    "do": "Keep scrolling.",
+                }));
+        }
+        for n in 0..extra_agents {
+            value["agents"]
+                .as_array_mut()
+                .expect("agents read as an array")
+                .push(serde_json::json!({
+                    "id": format!("agent-sweep-{n}"),
+                    "status": "running",
+                    "repo": "repo-a",
+                    "number": 900 + n,
+                    "role": "worker",
+                }));
+        }
+        serde_json::from_value(value).expect("sweep doc parses")
+    }
+
+    /// One ledger frame invariant per blocker, over the fixture and
+    /// the sweep doc: every table line is exactly the frame width,
+    /// pair halves share one junction column, every bordered box is
+    /// closed, exactly one pane carries the heavy rule, and no
+    /// windowed row drops without its count.
+    fn assert_ledger_frame(
+        frame: &HomeFrame,
+        doc: &Snapshot,
+        fold_ended: bool,
+        peek_rows: usize,
+        width: usize,
+        tag: &str,
+    ) {
+        use crate::table::display_width;
+        let rules = usize::from(frame.needs_heavy)
+            + usize::from(frame.agents_heavy)
+            + usize::from(frame.limits_heavy)
+            + usize::from(frame.peek_heavy);
+        assert_eq!(rules, 1, "{tag}: one heavy rule, got {frame:?}");
+        for line in &frame.body {
+            match line.halves.as_slice() {
+                [half] => {
+                    assert_eq!(
+                        display_width(half.text.as_str()),
+                        width,
+                        "{tag}: a table line fills the frame, got {:?}",
+                        half.text
+                    );
+                    let first = half.text.chars().next().unwrap_or(' ');
+                    let last = half.text.chars().next_back().unwrap_or(' ');
+                    assert!(
+                        matches!(first, '┌' | '├' | '┝' | '└' | '│'),
+                        "{tag}: the box opens on an edge, got {:?}",
+                        half.text
+                    );
+                    assert!(
+                        matches!(last, '┐' | '┤' | '┥' | '┘' | '│'),
+                        "{tag}: the box closes on an edge, got {:?}",
+                        half.text
+                    );
+                }
+                [left, right] => {
+                    // The shared junction belongs to both halves: the
+                    // join is the line, with no gap and no lost border.
+                    assert_eq!(
+                        left.text.chars().next_back(),
+                        right.text.chars().next(),
+                        "{tag}: halves share one junction, got {left:?} {right:?}",
+                        left = left.text,
+                        right = right.text,
+                    );
+                    assert_eq!(
+                        display_width(left.text.as_str()) + display_width(right.text.as_str()) - 1,
+                        width,
+                        "{tag}: a joined line fills the frame, got {left:?} {right:?}",
+                        left = left.text,
+                        right = right.text,
+                    );
+                    assert_eq!(
+                        crate::table::pair_row(&left.text, &right.text),
+                        line.text(),
+                        "{tag}: flatten joins what draw draws"
+                    );
+                }
+                _ => panic!("{tag}: a body line has one half or two"),
+            }
+        }
+        // Needs you: every item is drawn or named in the border.
+        if !frame.needs_title.is_empty() {
+            let total = needs_items(doc).len();
+            let drawn = frame
+                .body
+                .iter()
+                .flat_map(|line| line.halves.iter())
+                .filter(|half| half.table == TableTag::Needs && half.role == LineRole::Row)
+                .count();
+            if drawn < total {
+                let border = frame
+                    .body
+                    .iter()
+                    .flat_map(|line| line.halves.iter())
+                    .find(|half| half.table == TableTag::Needs && half.role == LineRole::Border)
+                    .expect("a windowed table keeps its border");
+                assert!(
+                    border.text.contains("above") || border.text.contains("below"),
+                    "{tag}: Needs you names its hidden rows, got {:?}",
+                    border.text
+                );
+            }
+        }
+        // Running now: padding halves carry no row, content does.
+        if !frame.agents_title.is_empty() {
+            let total = agent_rows(doc, fold_ended).len();
+            let drawn = frame
+                .body
+                .iter()
+                .flat_map(|line| line.halves.iter())
+                .filter(|half| {
+                    half.table == TableTag::Agents
+                        && half.role == LineRole::Row
+                        && half.text.chars().any(|c| c.is_alphanumeric())
+                })
+                .count();
+            if drawn < total {
+                let border = frame
+                    .body
+                    .iter()
+                    .flat_map(|line| line.halves.iter())
+                    .find(|half| half.table == TableTag::Agents && half.role == LineRole::Border)
+                    .expect("a windowed pair keeps its border");
+                assert!(
+                    border.text.contains("above") || border.text.contains("below"),
+                    "{tag}: Running now names its hidden rows, got {:?}",
+                    border.text
+                );
+            }
+        }
+        // Peek: rows window under the box, the count rides below.
+        if !frame.peek_title.is_empty() {
+            let drawn = frame
+                .body
+                .iter()
+                .flat_map(|line| line.halves.iter())
+                .filter(|half| half.table == TableTag::Peek && half.role == LineRole::Row)
+                .count();
+            if drawn < peek_rows {
+                let border = frame
+                    .body
+                    .iter()
+                    .flat_map(|line| line.halves.iter())
+                    .find(|half| half.table == TableTag::Peek && half.role == LineRole::Border)
+                    .expect("the peek box closes");
+                assert!(
+                    border.text.contains("below"),
+                    "{tag}: peek names its hidden rows, got {:?}",
+                    border.text
+                );
+            }
+        }
+    }
+
+    /// One swept frame: build it, pin its height, and hold every
+    /// ledger invariant for its tag.
+    fn assert_swept_frame(
+        doc: &Snapshot,
+        ids: &[String],
+        focus: Pane,
+        need_cursor: usize,
+        selected: Option<&str>,
+        peek: &[String],
+        width: usize,
+        height: u16,
+    ) {
+        // Peek focus only parks on a drawn peek; the app moves
+        // focus off a closing peek, so that state is unreachable.
+        if focus == Pane::Peek && peek.is_empty() {
+            return;
+        }
+        let peek_count = peek.len().saturating_sub(1);
+        let state = HomeState {
+            focus,
+            need_cursor,
+            fold_ended: false,
+            ..HomeState::default()
+        };
+        let frame = home_frame(
+            &state,
+            Some(doc),
+            selected,
+            3,
+            false,
+            None,
+            width as u16,
+            height,
+            false,
+            peek,
+            "",
+        );
+        let tag = format!(
+            "{width}x{height} {focus:?} cursor={need_cursor} selected={selected:?} peek={}",
+            peek.len()
+        );
+        // The frame never overflows: header, body and hint bar fit
+        // the height (taller screens leave blank rows the draw path
+        // never paints).
+        assert!(
+            frame.flatten().len() <= height as usize,
+            "{tag}: no overflow, got {}",
+            frame.flatten().len()
+        );
+        assert_ledger_frame(&frame, doc, false, peek_count, width, &tag);
+        let _ = ids;
+    }
+
+    /// Ledger frames over every width 60 to 160: the column fitting
+    /// and the shared-junction math move with the width, so every
+    /// width draws once at a short and a tall height, with peek open
+    /// and closed where it draws. Widths below 60 keep the narrow
+    /// tiers the narrow ticket owns; the light pass below only pins
+    /// their one rule and their hidden peek.
+    #[test]
+    fn ledger_rows_hold_the_frame_over_every_width() {
+        let doc = long_doc(25, 25);
+        let ids = visible_ids(&doc, false);
+        assert!(!ids.is_empty(), "the sweep doc keeps agent rows");
+        let mut peek_open = vec!["Peek: repo-a#900 worker (following)".to_string()];
+        peek_open.extend((0..40).map(|n| format!("19:40:{n:02} sweep tail line {n}")));
+        for width in 60usize..=160 {
+            let wide = crate::ledger::wide_columns(width);
+            let mut focuses = vec![Pane::NeedsYou, Pane::Agents, Pane::Limits];
+            if wide && width >= 120 {
+                focuses.push(Pane::Peek);
+            }
+            for height in [14u16, 24] {
+                for focus in focuses.iter().copied() {
+                    for peek in [Vec::new(), peek_open.clone()]
+                        .into_iter()
+                        .filter(|peek| peek.is_empty() || (wide && width >= 120))
+                    {
+                        assert_swept_frame(&doc, &ids, focus, 0, None, &peek, width, height);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ledger frames over every offset: heights 12 to 21 plus the
+    /// taller stops to 50, cursors and selections at both ends and
+    /// the middle, at the tier boundaries and the wide interior, so
+    /// above plus drawn plus below equals every total.
+    #[test]
+    fn ledger_rows_hold_their_counts_over_every_offset() {
+        let doc = long_doc(25, 25);
+        let ids = visible_ids(&doc, false);
+        assert!(!ids.is_empty(), "the sweep doc keeps agent rows");
+        let mut peek_open = vec!["Peek: repo-a#900 worker (following)".to_string()];
+        peek_open.extend((0..40).map(|n| format!("19:40:{n:02} sweep tail line {n}")));
+        let heights: Vec<u16> = (12u16..=21).chain([24, 30, 40, 50]).collect();
+        for width in [60usize, 79, 80, 100, 119, 120, 160] {
+            let wide = crate::ledger::wide_columns(width);
+            let mut focuses = vec![Pane::NeedsYou, Pane::Agents, Pane::Limits];
+            if wide && width >= 120 {
+                focuses.push(Pane::Peek);
+            }
+            for height in heights.iter().copied() {
+                for focus in focuses.iter().copied() {
+                    for need_cursor in [0usize, 16, 31] {
+                        for selected in [
+                            None,
+                            Some(ids[0].as_str()),
+                            Some(ids[ids.len() - 1].as_str()),
+                        ] {
+                            for peek in [Vec::new(), peek_open.clone()]
+                                .into_iter()
+                                .filter(|peek| peek.is_empty() || (wide && width >= 120))
+                            {
+                                assert_swept_frame(
+                                    &doc,
+                                    &ids,
+                                    focus,
+                                    need_cursor,
+                                    selected,
+                                    &peek,
+                                    width,
+                                    height,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Narrow widths keep their own tiers: one heavy rule, no peek
+    /// pane, and a frame that fits the height.
+    #[test]
+    fn narrow_widths_keep_one_rule_and_hide_peek() {
+        let doc = long_doc(25, 25);
+        for width in 40u16..60 {
+            for height in [12u16, 16, 21, 24] {
+                for focus in [Pane::NeedsYou, Pane::Agents, Pane::Limits] {
+                    let state = HomeState {
+                        focus,
+                        ..HomeState::default()
+                    };
+                    let frame = home_frame(
+                        &state,
+                        Some(&doc),
+                        None,
+                        3,
+                        false,
+                        None,
+                        width,
+                        height,
+                        false,
+                        &[],
+                        "",
+                    );
+                    let tag = format!("{width}x{height} {focus:?}");
+                    assert!(
+                        frame.flatten().len() <= height as usize,
+                        "{tag}: no overflow"
+                    );
+                    let rules = usize::from(frame.needs_heavy)
+                        + usize::from(frame.agents_heavy)
+                        + usize::from(frame.limits_heavy)
+                        + usize::from(frame.peek_heavy);
+                    assert_eq!(rules, 1, "{tag}: one heavy rule");
+                    assert!(
+                        frame.peek_title.is_empty(),
+                        "{tag}: no peek below 120 columns"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The split halves join back to the drawn line: the right half
+    /// starts with the shared junction the left half ends with.
+    #[test]
+    fn split_halves_share_the_junction_for_every_border() {
+        use crate::table::{pair_bottom, pair_top, pair_underline};
+        let left = vec![12usize, 8, 15];
+        let right = vec![14usize, 18];
+        let left_outer = 12 + 8 + 15 + 3 * 3 + 1;
+        let lines = vec![
+            pair_top("Running now (4)", &left, "Limits", &right, true, false),
+            pair_underline(&left, &right, false, false, false),
+            pair_underline(&left, &right, true, false, false),
+            pair_bottom(&["1 more"], &left, &["2 more"], &right, false),
+        ];
+        for line in &lines {
+            let (first, second) = split_pair(line, left_outer);
+            assert_eq!(
+                crate::table::display_width(first.as_str()),
+                left_outer,
+                "the left half keeps the junction column, got {first:?}"
+            );
+            assert_eq!(
+                first.chars().next_back(),
+                second.chars().next(),
+                "the right half starts with the shared junction, got {first:?} {second:?}"
+            );
+            assert_eq!(
+                crate::table::pair_row(&first, &second),
+                *line,
+                "the halves join back to the line"
+            );
+        }
+    }
+
+    /// Both scroll counts ride one label when rows hide on both
+    /// sides, and the window arithmetic stays exact at the edges.
+    #[test]
+    fn scroll_labels_name_both_sides_and_windows_stay_exact() {
+        assert_eq!(scroll_label(0, 0), "");
+        assert_eq!(scroll_label(0, 3), words::more_below(3));
+        assert_eq!(scroll_label(2, 0), words::more_above(2));
+        assert_eq!(scroll_label(4, 19), "4 above, 19 below");
+        // Above plus drawn plus below equals the total, at every
+        // offset including the starved cap.
+        for total in 0..=40usize {
+            let rows: Vec<usize> = (0..total).collect();
+            for cap in 0..=12usize {
+                for cursor in [None].into_iter().chain((0..=total).map(Some)) {
+                    let (shown, above, below) = window_capped(&rows, cursor, cap, 1);
+                    assert_eq!(
+                        above + shown.len() + below,
+                        total,
+                        "total={total} cap={cap} cursor={cursor:?}"
+                    );
+                    if cap > 0 && total > 0 {
+                        if let Some(at) = cursor {
+                            let at = at.min(total.saturating_sub(1));
+                            assert!(
+                                shown.contains(&at),
+                                "total={total} cap={cap}: the cursor stays drawn"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fold label spans the pair side to the shared junction
+    /// instead of cutting to the first column.
+    #[test]
+    fn fold_label_spans_to_the_junction() {
+        let doc = fixture_doc();
+        for (width, height) in [(80u16, 24u16), (120, 40)] {
+            let state = HomeState {
+                focus: Pane::Agents,
+                fold_ended: true,
+                ..HomeState::default()
+            };
+            let frame = home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                false,
+                None,
+                width,
+                height,
+                false,
+                &[],
+                "",
+            );
+            let text = frame.flatten().join("\n");
+            assert!(
+                text.contains("○ 1 ended, za to unfold"),
+                "{width}x{height}: the fold label reads whole, got {text:?}"
+            );
+        }
+    }
+
+    /// Sentence rows span the table and errored titles carry no
+    /// count: an empty fleet names its next starts whole, an
+    /// unreadable section names its failure sentence whole.
+    #[test]
+    fn sentences_span_and_errored_titles_carry_no_count() {
+        // Empty fleet: the head and the entries span whole.
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value["agents"] = serde_json::json!([]);
+        let empty: Snapshot = serde_json::from_value(value).expect("empty parses");
+        let state = HomeState::default();
+        let frame = home_frame(
+            &state,
+            Some(&empty),
+            None,
+            3,
+            false,
+            None,
+            80,
+            24,
+            false,
+            &[],
+            "",
+        );
+        assert_eq!(
+            frame.agents_title, "Running now (0)",
+            "an empty fleet still counts its zero rows"
+        );
+        let agents = frame.agents_block().join("\n");
+        assert!(
+            agents.contains(words::NEXT_STARTS),
+            "the next-starts head reads whole, got {agents:?}"
+        );
+        // Errored agents: no count, one spanned sentence.
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value["agents"] = serde_json::json!({"error": "boom"});
+        let errored: Snapshot = serde_json::from_value(value).expect("errored parses");
+        let frame = home_frame(
+            &state,
+            Some(&errored),
+            None,
+            3,
+            false,
+            None,
+            80,
+            24,
+            false,
+            &[],
+            "",
+        );
+        assert_eq!(
+            frame.agents_title, "Running now",
+            "an errored section carries no count"
+        );
+        let agents = frame.agents_block().join("\n");
+        assert!(
+            agents.contains(words::AGENTS_FAILED),
+            "the failure sentence reads whole, got {agents:?}"
+        );
+        // Errored needs: no count either.
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value["needs_you"] = serde_json::json!({"error": "boom"});
+        let errored_needs: Snapshot = serde_json::from_value(value).expect("errored needs parses");
+        let frame = home_frame(
+            &state,
+            Some(&errored_needs),
+            None,
+            3,
+            false,
+            None,
+            80,
+            24,
+            false,
+            &[],
+            "",
+        );
+        assert_eq!(
+            frame.needs_title, "Needs you",
+            "an errored section carries no count"
+        );
+        let needs = frame.needs_block().join("\n");
+        assert!(
+            needs.contains(words::LIST_FAILED),
+            "the failure sentence reads whole, got {needs:?}"
+        );
     }
 
     fn selected_none() -> Option<&'static str> {
@@ -4124,7 +4723,7 @@ mod tests {
                 // chrome with the scroll count naming the hidden
                 // rows, so no meter row is dropped silently.
                 assert!(
-                    limits.contains("more below") || limits.contains("more above"),
+                    limits.contains("below") || limits.contains("above"),
                     "{width}x{height}: the collapse names its hidden rows, got {limits:?}"
                 );
             }
@@ -5576,12 +6175,12 @@ mod tests {
         for row in agent_rows(&doc, state.fold_ended) {
             let reference = ticket_ref(row);
             assert!(
-                agents_text.contains(&reference) || agents_text.contains("more "),
+                agents_text.contains(&reference) || names_hidden(&agents_text),
                 "the row {reference:?} stays reachable, got {agents_text:?}"
             );
         }
         assert!(
-            agents_text.contains("more below") || agents_text.contains("more above"),
+            agents_text.contains("below") || agents_text.contains("above"),
             "the pair names its hidden agent rows, got {agents_text:?}"
         );
         assert_eq!(
@@ -5595,7 +6194,7 @@ mod tests {
             "limits shows rows at 80x24, got {limits_text:?}"
         );
         assert!(
-            limits_text.contains("more below") || limits_text.contains("more above"),
+            limits_text.contains("below") || limits_text.contains("above"),
             "limits names its hidden rows, got {limits_text:?}"
         );
         let small = home_frame(
@@ -5619,7 +6218,7 @@ mod tests {
         );
         let small_limits = small.limits_block().join("\n");
         assert!(
-            small_limits.contains("more below") || small_limits.contains("more above"),
+            small_limits.contains("below") || small_limits.contains("above"),
             "the collapsed Limits names its hidden rows, got {small_limits:?}"
         );
     }
@@ -5985,7 +6584,7 @@ mod tests {
                         for item in needs_items(&doc) {
                             let head = item.title.as_deref().unwrap_or("");
                             assert!(
-                                needs.contains(head) || needs.contains("more "),
+                                needs.contains(head) || names_hidden(&needs),
                                 "{tag}: the needs-you row {head:?} stays reachable, got {needs:?}"
                             );
                         }
@@ -5993,7 +6592,7 @@ mod tests {
                         for row in agent_rows(&doc, fold) {
                             let reference = ticket_ref(row);
                             assert!(
-                                agents.contains(&reference) || agents.contains("more "),
+                                agents.contains(&reference) || names_hidden(&agents),
                                 "{tag}: the running-now row {reference:?} stays reachable, got {agents:?}"
                             );
                         }
@@ -6060,12 +6659,12 @@ mod tests {
                 for item in needs_items(&doc) {
                     let head = item.title.as_deref().unwrap_or("");
                     assert!(
-                        needs.contains(head) || needs.contains("more "),
+                        needs.contains(head) || names_hidden(&needs),
                         "{tag}: the needs-you row {head:?} stays reachable, got {needs:?}"
                     );
                 }
                 assert!(
-                    needs.contains("more below") || needs.contains("more above"),
+                    needs.contains("below") || needs.contains("above"),
                     "{tag}: Needs you names its hidden rows, got {needs:?}"
                 );
                 let agents = frame.agents_block().join("\n");
@@ -6074,7 +6673,7 @@ mod tests {
                     "{tag}: the selected row stays drawn, got {agents:?}"
                 );
                 assert!(
-                    agents.contains("more below") || agents.contains("more above"),
+                    agents.contains("below") || agents.contains("above"),
                     "{tag}: Running now names its hidden rows, got {agents:?}"
                 );
                 if fold {
@@ -6086,7 +6685,7 @@ mod tests {
                 for row in agent_rows(&doc, fold) {
                     let reference = ticket_ref(row);
                     assert!(
-                        agents.contains(&reference) || agents.contains("more "),
+                        agents.contains(&reference) || names_hidden(&agents),
                         "{tag}: the running-now row {reference:?} stays reachable, got {agents:?}"
                     );
                 }
@@ -6103,7 +6702,7 @@ mod tests {
                     "{tag}: Limits keeps its chrome"
                 );
                 assert!(
-                    limits.contains("more below") || limits.contains("more above"),
+                    limits.contains("below") || limits.contains("above"),
                     "{tag}: the collapsed Limits names its hidden rows, got {limits:?}"
                 );
                 let rules = usize::from(frame.needs_heavy)
@@ -6259,7 +6858,7 @@ mod tests {
             );
             let limits = frame.limits_block().join("\n");
             assert!(
-                limits.contains("more below") || limits.contains("more above"),
+                limits.contains("below") || limits.contains("above"),
                 "open={open}: the collapsed Limits names its hidden rows, got {limits:?}"
             );
             let rules = usize::from(frame.needs_heavy)
