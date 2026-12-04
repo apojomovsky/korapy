@@ -417,7 +417,7 @@ def _cmd_resume_pause(args, *, pause_file, hard_pause_file, freeze_file) -> int:
         raise launch.LaunchError(
             "korapy resume: --role needs REPO N; bare `korapy resume` clears a pause"
         )
-    if getattr(args, "started_by", "hand") != "hand":
+    if getattr(args, "started_by", None) is not None:
         raise launch.LaunchError(
             "korapy resume: --started-by needs REPO N; bare `korapy resume` clears a pause"
         )
@@ -496,8 +496,8 @@ def add_parser(sub, seams: Seams) -> None:
     p.add_argument("--runtime-config", default=None, help="a JSON object file, the runtime config")
     p.add_argument(
         "--started-by",
-        default="hand",
-        help="who starts this agent: loop, coordinator or hand (default: %(default)s)",
+        default=None,
+        help="who starts this agent: loop, coordinator or hand (default: hand)",
     )
     p.set_defaults(func=_verb(cmd_launch, seams))
 
@@ -526,8 +526,8 @@ def add_parser(sub, seams: Seams) -> None:
     )
     p.add_argument(
         "--started-by",
-        default="hand",
-        help="who resumes this agent: loop, coordinator or hand (default: %(default)s)",
+        default=None,
+        help="who resumes this agent: loop, coordinator or hand (default: hand)",
     )
     p.set_defaults(func=_verb(cmd_resume, seams))
 

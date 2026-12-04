@@ -351,6 +351,8 @@ function ticketRef(row) {
 // the tallies once (`agents_summary`), so this card never counts what
 // the server already counted. Both maps must read well formed: a
 // malformed `by_role` fails the summary like a malformed `by_status`.
+// The role pairs ride along for the meta line, biggest group first,
+// so a fleet of workers and reviewers reads as such on the card.
 function summaryCounts(doc) {
   const summary = doc !== null && typeof doc === "object" ? doc.agents_summary : null;
   if (summary === null || typeof summary !== "object" || Array.isArray(summary)) {
@@ -381,6 +383,9 @@ function summaryCounts(doc) {
     }
     counts[key] = value;
   }
+  counts.roles = Object.keys(byRole)
+    .sort((a, b) => byRole[b] - byRole[a] || (a < b ? -1 : a > b ? 1 : 0))
+    .map((role) => [role, byRole[role]]);
   return counts;
 }
 
@@ -476,6 +481,15 @@ function runningSection(doc, nowMs) {
   }
   if (failed > 0) {
     meta += ", " + failed + " failed";
+  }
+  // The role breakdown the server sent (`worker 6, reviewer 2`),
+  // never counted here: on old servers the meta stays status-only.
+  const roleText =
+    counted !== null
+      ? counted.roles.map(([role, count]) => role + " " + count).join(", ")
+      : "";
+  if (roleText !== "") {
+    meta += " (" + roleText + ")";
   }
   if (listed === null) {
     meta = "agent list unavailable";

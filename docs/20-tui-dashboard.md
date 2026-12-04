@@ -373,10 +373,7 @@ The never-derive rule, enforced there:
 - Every field the server sends arrives ready made and is only
   formatted: the per-agent status word `status` (new in T0,
   section 1.1; the only agent state word the TUI prints), `derived`,
-  `idle_s`, `doing`, the screen-safe phrase `activity`, the starter
-  `started_by`, the long-runner verdict `typical_s` and `long`,
-  `command` and `command_age_s` per agent, the `agents_summary`
-  counts (read instead of counting rows),
+  `idle_s`, `doing`, `command` and `command_age_s` per agent,
   `state` (which may read `stale`, read but never printed: `stale`
   and `stalled` stay under the section 2.5 ban),
   `fleet_header.stale_s` when the snapshot stamps it (the
@@ -393,7 +390,15 @@ The never-derive rule, enforced there:
   words always come from the document). It never ports the web's
   `agentStatus` classifier: T0 moves that decision to the server
   once, and both clients print the word it sends. It never counts
-  what the server did not send.
+  what the server did not send: the Running now title counts the
+  listed (server-sent) agent rows, and role tallies will come from
+  `agents_summary` in the Agents screen, never from row counting.
+- The schema-13 agent fields travel parsed but unprinted: the
+  screen-safe phrase `activity`, the starter `started_by`, the
+  long-runner verdict `typical_s` and `long`, and the
+  `agents_summary` counts. The model carries them for the coming
+  Agents screen, which renders them in a follow-up; until then
+  Running now keeps its current columns and title.
 - Unknown fields are ignored (the additive-only rule in
   `05-dashboard-api.md` section 4), missing fields deserialize
   as null or absent and render as the no-reading wording in

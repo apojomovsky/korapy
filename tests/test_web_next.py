@@ -277,6 +277,8 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIn("summaryCounts(doc)", home)
         self.assertIn("by_status", home)
         self.assertIn("by_role", home)
+        self.assertIn("counted.roles", home)
+        self.assertIn("roleText", home)
         self.assertIn("agent counts unavailable", home)
         self.assertIn('rowStatus(row) === "running"', home)
 

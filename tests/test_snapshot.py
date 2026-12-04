@@ -779,6 +779,59 @@ class SchemaThirteenFields(unittest.TestCase):
         self.assertNotIn("/users/", text)
 
 
+class EndedRunsHistory(unittest.TestCase):
+    """Ticket 1542: `_ended_runs` reads only provable durations, oldest first."""
+
+    def ended(self, agent_id, started, ended_at, project="proj-a", role="worker"):
+        data = dict(entry(agent_id, state="finished", project=project, role=role))
+        data["started_at"] = started
+        data["last_seen"] = ended_at
+        data["ended_at"] = ended_at
+        return (data, "finished")
+
+    def test_well_formed_runs_read_oldest_first(self):
+        rows = view(
+            self.ended("new", T0 - 200, T0 - 100),
+            self.ended("old", T0 - 400, T0 - 300),
+        )
+        self.assertEqual(
+            snapshot._ended_runs(rows),
+            [
+                ("proj-a", "worker", 100.0, T0 - 300),
+                ("proj-a", "worker", 100.0, T0 - 100),
+            ],
+        )
+
+    def test_defensive_branches_drop_unprovable_runs(self):
+        naked = dict(entry("naked", state="finished"))
+        del naked["started_at"]
+        del naked["ended_at"]
+        rows = view(
+            self.ended("good", T0 - 100, T0 - 40),
+            ("not-a-dict", "finished"),
+            (
+                dict(entry("bools", state="finished"), started_at=True, ended_at=T0),
+                "finished",
+            ),
+            (
+                dict(
+                    entry("unbounded", state="finished"),
+                    started_at=T0 - 100,
+                    ended_at=float("inf"),
+                ),
+                "finished",
+            ),
+            (
+                dict(entry("words", state="finished"), started_at="then", ended_at=T0),
+                "finished",
+            ),
+            (self.ended("backwards", T0 - 10, T0 - 100), "finished"),
+            (self.ended("instant", T0 - 10, T0 - 10), "finished"),
+            (naked, "finished"),
+        )
+        self.assertEqual(snapshot._ended_runs(rows), [("proj-a", "worker", 60.0, T0 - 40)])
+
+
 class SectionErrors(unittest.TestCase):
     def test_broken_section_isolated_from_rest(self):
         doc = doc_of(quota_view=ValueError("ledger gone"))

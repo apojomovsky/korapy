@@ -64,12 +64,16 @@ a busy row reads `working` with the command and its age as `doing`,
 while a silent, idle row past `registry.stale_s` reads `stalled`, so
 a long suite shows what it runs, never stalled. `doing` stays in the
 row payload (raw, for API consumers) but no shipped dashboard renders
-it: the web list, the web agent pane and terminal screens all read
-`activity` and never print a raw command line), `agents_summary` (the
+it: the web list and the web agent pane read `activity` and never
+print a raw command line; terminal screens parse the new per-agent
+fields and carry them for the coming Agents screen, which renders
+them in a follow-up, so Running now keeps its current columns until
+then), `agents_summary` (the
 role and status counts as one object: `by_role` plus `by_status`, each
 a name-to-count map over the listed rows, computed once by
-`dashboard.agents_summary` over the agent rows, so both dashboards read
-the same field instead of counting rows; it mirrors the agents error
+`dashboard.agents_summary` over the agent rows; the web card reads
+that field instead of counting rows (terminal screens follow in the
+Agents screen), and it mirrors the agents error
 body when the rows never built), `tickets` rows
 (repo, number, title, project, pipeline `stage`, `round`, open
 `blocked_by` refs, linked `pull`, `since`, the drive's latest `wait`,

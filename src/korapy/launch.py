@@ -687,7 +687,7 @@ def _env(adapter, session, unit, extra=None):
     return env
 
 
-def _marker_extra(tgt, number, started_by="hand"):
+def _marker_extra(tgt, number, started_by=None):
     """The agent marker plus the lane opt-in for one ticket's unit environment.
 
     The one place the overlay is resolved: the registered project name,
@@ -695,8 +695,11 @@ def _marker_extra(tgt, number, started_by="hand"):
     and `KORAPY_LANE=1` so the run queues on the shared test lane. Both
     `launch` and `resume` merge these in, so every agent run carries them
     whatever its role; a person's shell never sets either, so it runs
-    at once.
+    at once. A missing starter reads the registry default, so the one
+    fact lives in `registry.DEFAULT_STARTED_BY`, never here.
     """
+    if started_by is None:
+        started_by = registry.DEFAULT_STARTED_BY
     project = projects.for_root(tgt.root)
     name = project.name if project is not None else tgt.prefix
     return {
@@ -933,7 +936,7 @@ def _close_previous(tgt, number, list_fn, now_fn=None):
 
 
 def _register_started(
-    tgt, unit, number, model, role=None, *, runtime, profile, limit_s, started_by="hand"
+    tgt, unit, number, model, role=None, *, runtime, profile, limit_s, started_by=None
 ):
     """Register the unit before it starts, so agent list and snapshot show it.
 
@@ -950,10 +953,13 @@ def _register_started(
     close time. It is required too: the launch already resolved it for
     the unit's RuntimeMaxSec. `started_by` is who started the agent
     (validated by `_check_started_by`), recorded next to the role so the
-    snapshot can tell a loop start from a hand start.
+    snapshot can tell a loop start from a hand start. A missing starter
+    reads the registry default through `_check_started_by`, so the one
+    fact lives in `registry.DEFAULT_STARTED_BY`, never here.
     Raises LaunchError naming the unit when the registry cannot record
     it; the unit is not running yet.
     """
+    started_by = _check_started_by(started_by)
     project = projects.for_root(tgt.root)
     ticket = registry.make_ticket(tgt.repo, number, project.name if project is not None else None)
     try:
@@ -1036,7 +1042,7 @@ def launch(
     ssh_probe=None,
     gh_login=None,
     idle=None,
-    started_by="hand",
+    started_by=None,
 ):
     """Start a new agent for ticket `number`. Returns `(unit, workdir, note)`.
 
@@ -1465,7 +1471,7 @@ def resume(
     ssh_probe=None,
     gh_login=None,
     idle=None,
-    started_by="hand",
+    started_by=None,
     expect_session=None,
 ):
     """Resume ticket `number`'s newest session of `role` in a new unit.

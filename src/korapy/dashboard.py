@@ -225,9 +225,14 @@ ACTIVITY_MAX = 40
 _SECRET_WORDS = frozenset({"authorization", "bearer", "token", "password", "secret"})
 
 #: `key=value` fragments that mark a credential (`?token=`, an
-#: `api-key=` header value, a pasted secret assignment): the whole
-#: token is dropped, wherever it hides, including inside a URL.
-_SECRET_KV = _re.compile(r"(?i)(token|secret|passwd|password|api[_-]?key|auth[_-]?token)\s*=")
+#: `api-key=` header value, a bare `KEY=` assignment, a pasted secret
+#: assignment): the whole token is dropped, wherever it hides,
+#: including inside a URL. The bare `key` needs a non-word boundary
+#: before it, so `monkey=` stays a word while `KEY=` never reaches
+#: a screen.
+_SECRET_KV = _re.compile(
+    r"(?i)(token|secret|passwd|password|api[_-]?key|auth[_-]?token|(?<![\w-])key)\s*="
+)
 
 #: A Windows drive path (`C:\...`, `C:/...`): an absolute path that
 #: never reaches a screen, like any POSIX one.
@@ -236,7 +241,12 @@ _WINDOWS_PATH = _re.compile(r"^[A-Za-z]:[\\/]")
 #: A long opaque blob: 48 or more base64-ish characters holding both
 #: letters and digits, the shape of a pasted credential, never of a
 #: tool or file name. Shorter hex (a commit SHA) survives: capping at
-#: 48 keeps the check from eating file stems.
+#: 48 keeps the check from eating file stems. Residual risk, kept on
+#: purpose: an opaque token that misses this shape (letters only, or
+#: shorter than the cap, like a 40-character deploy key) reads like a
+#: SHA and survives, truncated to `ACTIVITY_MAX`. The screen favors
+#: keeping SHAs over dropping them; a `doing` line that is only such
+#: a token still prints its first 40 characters.
 _BLOB_CHARS = _re.compile(r"[A-Za-z0-9+/=_-]+\Z")
 _BLOB_MIN = 48
 

@@ -1064,6 +1064,17 @@ class ActivityPhrase(unittest.TestCase):
         self.assertIn("curl", got)
         self.assertIn("repos", got)
 
+    def test_bare_key_assignments_are_dropped(self):
+        for doing in ("migrate key=7f3a9c live", "migrate KEY=7f3a9c live"):
+            with self.subTest(doing=doing):
+                got = dashboard.activity(doing)
+                self.assertEqual(got, "migrate live")
+                self.assertNotIn("key", got.lower())
+                self.assertNotIn("7f3a9c", got)
+
+    def test_key_like_words_without_a_secret_keep_their_value(self):
+        self.assertEqual(dashboard.activity("run monkey=x"), "run monkey=x")
+
     def test_long_base64_blobs_are_dropped(self):
         blob = "dGhpcyBpcyBhIHZlcnkgbG9uZyBiYXNlNjQgZW5jb2RlZCBzdHJpbmcgdGhhdDEyMw"
         got = dashboard.activity(f"run {blob} dothing")

@@ -12,6 +12,7 @@ and points at temp dirs.
 import argparse
 import copy
 import dataclasses
+import inspect
 import io
 import json
 import os
@@ -564,6 +565,22 @@ class StartedByTest(OpsCase):
         self.assertEqual(self.entry(unit)["started_by"], "hand")
         env = self.setenv(self.system.started[-1])
         self.assertEqual(env[launch.STARTED_BY_VAR], "hand")
+
+    def test_the_default_starter_is_the_registry_default(self):
+        # One fact, one place: no launch entry point names the default.
+        for func in (
+            launch.launch,
+            launch.resume,
+            launch._register_started,
+            launch._marker_extra,
+        ):
+            with self.subTest(func=func.__name__):
+                default = inspect.signature(func).parameters["started_by"].default
+                self.assertIsNone(default)
+        unit, _ = self.start()
+        self.assertEqual(self.entry(unit)["started_by"], registry.DEFAULT_STARTED_BY)
+        extra = launch._marker_extra(self.target("lib"), 5)
+        self.assertEqual(extra[launch.STARTED_BY_VAR], registry.DEFAULT_STARTED_BY)
 
     def test_a_loop_launch_records_the_loop(self):
         unit, _ = self.start(started_by="loop")
