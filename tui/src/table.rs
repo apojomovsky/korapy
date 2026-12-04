@@ -82,50 +82,51 @@ pub fn truncate(text: &str, max: usize, cut: Cut, ascii: bool) -> String {
     if max == 1 {
         return mark.to_string();
     }
+    // The budget check measures the kept string whole
+    // (`display_width`), never a per-character sum: an emoji with a
+    // variation selector or a zero-width joiner counts what the
+    // terminal shows (⚠️ two columns, the family one grapheme two
+    // columns), so the cut never splits one or drifts the edge.
     match cut {
         Cut::Right => {
             let mut out = String::new();
-            let mut taken = 0usize;
             for ch in text.chars() {
-                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w == 0 {
-                    out.push(ch);
-                    continue;
-                }
-                if taken + w > max - 1 {
+                out.push(ch);
+                if display_width(out.as_str()) > max - 1 {
+                    out.pop();
                     break;
                 }
-                out.push(ch);
-                taken += w;
             }
             out.push(mark);
             out
         }
         Cut::Left => {
             let chars: Vec<char> = text.chars().collect();
-            let mut kept: Vec<char> = Vec::new();
-            // Combining marks wait here until the base they ride
-            // keeps: a cut never orphans a mark onto the cut marker.
-            let mut pending: Vec<char> = Vec::new();
-            let mut taken = 0usize;
+            // Zero-width characters wait here until the base they ride
+            // keeps: a cut never orphans a mark onto the cut marker,
+            // and a variation selector or joiner never parts from its
+            // base. The budget check measures the whole candidate, so
+            // a multi-character emoji keeps or drops whole.
+            let mut pending = String::new();
+            let mut out = String::new();
             for &ch in chars.iter().rev() {
-                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w == 0 {
-                    pending.push(ch);
+                if UnicodeWidthChar::width(ch).unwrap_or(0) == 0 {
+                    pending.insert(0, ch);
                     continue;
                 }
-                if taken + w > max - 1 {
+                let mut candidate = String::new();
+                candidate.push(ch);
+                candidate.push_str(&pending);
+                candidate.push_str(&out);
+                if display_width(candidate.as_str()) > max - 1 {
                     break;
                 }
-                kept.append(&mut pending);
-                kept.push(ch);
-                taken += w;
+                out = candidate;
+                pending.clear();
             }
-            let mut out = mark.to_string();
-            for ch in kept.iter().rev() {
-                out.push(*ch);
-            }
-            out
+            let mut kept = mark.to_string();
+            kept.push_str(&out);
+            kept
         }
     }
 }
@@ -330,16 +331,21 @@ fn segment_starts(widths: &[usize]) -> Vec<usize> {
 }
 
 /// Overlay `─ {label} ` at the start of a segment, truncated to
-/// what fits before the right edge. A junction the label reaches
-/// is skipped (the label wins); an empty label, or no room for
-/// even one character, leaves the dashes alone. The splice counts
-/// display columns throughout, so a wide or combining character in
-/// the label never panics and never moves the right edge. Returns
-/// the change in character count, so callers overlaying several
-/// labels left to right can shift the later starts past it.
+/// what fits before `limit` (an exclusive char index: the caller
+/// caps it at the next labelled segment's start minus one rule
+/// cell, so a label never overwrites the next label, and left pair
+/// labels at the shared junction). A junction the label reaches
+/// inside its cap is skipped (the label wins); an empty label, or
+/// no room for even one character, leaves the dashes alone. Every
+/// width counts display columns of the whole string, so an emoji
+/// with a variation selector or joiner never panics, never splits
+/// and never moves the right edge. Returns the change in character
+/// count, so callers overlaying several labels left to right can
+/// shift the later starts past it.
 fn overlay_label(
     line: &mut Vec<char>,
     start: usize,
+    limit: usize,
     label: &str,
     fill: char,
     ascii: bool,
@@ -347,13 +353,11 @@ fn overlay_label(
     if label.is_empty() || start >= line.len() {
         return 0;
     }
-    // Display columns from `start` to the right edge: the line may
-    // already carry a wide label from an earlier overlay, so the
-    // char count is not the width.
-    let available: usize = line[start..line.len() - 1]
-        .iter()
-        .map(|c| UnicodeWidthChar::width(*c).unwrap_or(0))
-        .sum();
+    let limit = limit.min(line.len().saturating_sub(1)).max(start);
+    // Display columns from `start` to the cap, measured on the
+    // whole string: the line may already carry an emoji from an
+    // earlier overlay, whose per-character sum is not its width.
+    let available: usize = display_width(line[start..limit].iter().collect::<String>().as_str());
     let kept = truncate(label, available.saturating_sub(3), Cut::Right, ascii);
     if kept.is_empty() {
         return 0;
@@ -364,55 +368,68 @@ fn overlay_label(
     prefix.push_str(&kept);
     prefix.push(' ');
     let span = display_width(prefix.as_str()).min(available);
-    // Drain up to `span` display columns, keeping a combining mark
-    // with its base so no cut orphans one onto the fill. A wide
-    // character straddling the span boundary stays put (an earlier
-    // wide label can spill into this segment); `taken` then lands
-    // short of `span` and the insert below covers exactly what was
-    // drained, so the right edge never moves.
+    // Drain whole grapheme-ish units (a base with its trailing
+    // zero-width marks, extended past a joiner) up to `span`
+    // columns, measured whole. A unit straddling the boundary stays
+    // put (an earlier wide label can spill into this segment);
+    // `taken` then lands short of `span` and the insert below covers
+    // exactly what was drained, so the right edge never moves.
     let mut end = start;
-    let mut taken = 0usize;
-    while end < line.len() && taken < span {
-        let w = UnicodeWidthChar::width(line[end]).unwrap_or(0);
-        if w == 0 {
+    let mut drained = String::new();
+    while end < limit {
+        let mut unit = String::new();
+        unit.push(line[end]);
+        end += 1;
+        while end < limit && UnicodeWidthChar::width(line[end]).unwrap_or(0) == 0 {
+            unit.push(line[end]);
             end += 1;
-            continue;
         }
-        if taken + w > span {
+        while unit.ends_with('\u{200D}') && end < limit {
+            unit.push(line[end]);
+            end += 1;
+            while end < limit && UnicodeWidthChar::width(line[end]).unwrap_or(0) == 0 {
+                unit.push(line[end]);
+                end += 1;
+            }
+        }
+        let mut tentative = drained.clone();
+        tentative.push_str(&unit);
+        if display_width(tentative.as_str()) > span {
+            end -= unit.chars().count();
             break;
         }
-        end += 1;
-        taken += w;
-        while end < line.len() && UnicodeWidthChar::width(line[end]).unwrap_or(0) == 0 {
-            end += 1;
-        }
+        drained = tentative;
     }
+    let taken = display_width(drained.as_str());
+    // Keep whole units of the prefix up to what was drained, so a
+    // short drain never splits the label's own emoji.
+    let chars: Vec<char> = prefix.chars().collect();
+    let mut i = 0usize;
     let mut piece = String::new();
-    let mut used = 0usize;
-    let mut pending = String::new();
-    let mut rest = prefix.chars();
-    loop {
-        match rest.next() {
-            None => {
-                piece.push_str(&pending);
-                break;
-            }
-            Some(ch) => {
-                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w == 0 {
-                    pending.push(ch);
-                    continue;
-                }
-                if used + w > taken {
-                    break;
-                }
-                piece.push_str(&pending);
-                pending.clear();
-                piece.push(ch);
-                used += w;
+    while i < chars.len() {
+        let mut unit = String::new();
+        unit.push(chars[i]);
+        i += 1;
+        while i < chars.len() && UnicodeWidthChar::width(chars[i]).unwrap_or(0) == 0 {
+            unit.push(chars[i]);
+            i += 1;
+        }
+        while unit.ends_with('\u{200D}') && i < chars.len() {
+            unit.push(chars[i]);
+            i += 1;
+            while i < chars.len() && UnicodeWidthChar::width(chars[i]).unwrap_or(0) == 0 {
+                unit.push(chars[i]);
+                i += 1;
             }
         }
+        let mut tentative = piece.clone();
+        tentative.push_str(&unit);
+        if display_width(tentative.as_str()) > taken {
+            break;
+        }
+        piece = tentative;
     }
+    let used = display_width(piece.as_str());
     let old_len = line.len();
     let mut insert: Vec<char> = piece.chars().collect();
     insert.extend(std::iter::repeat_n(fill, taken - used));
@@ -421,26 +438,35 @@ fn overlay_label(
 }
 
 /// The top border with the table title in it
-/// (`┌─ Needs you (7) ┬───┐`, `+-- ... --+` in ASCII).
+/// (`┌─ Needs you (7) ┬───┐`, `+-- ... --+` in ASCII). An empty
+/// column list draws the bare edge pair (`┌┐`, `++`): a pane with
+/// nothing to show still frames.
 pub fn top_border(title: &str, widths: &[usize], ascii: bool) -> String {
     let (left, mid, right, fill) = if ascii {
         ('+', '+', '+', '-')
     } else {
         ('┌', '┬', '┐', '─')
     };
+    if widths.is_empty() {
+        return format!("{left}{right}");
+    }
     let mids = vec![mid; widths.len().max(1)];
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left, &mids, right, &fills, widths);
     let starts = segment_starts(widths);
     if let Some(&start) = starts.first() {
-        overlay_label(&mut line, start, title, fill, ascii);
+        let limit = line.len().saturating_sub(1);
+        overlay_label(&mut line, start, limit, title, fill, ascii);
     }
     line.iter().collect()
 }
 
 /// Overlay one label per leading segment, shifting each later
 /// start past the character-count change the earlier overlays made
-/// (a wide label is fewer chars than the columns it covers).
+/// (a wide label is fewer chars than the columns it covers). Each
+/// label is capped at the next non-empty label's segment start
+/// minus one rule cell, so a long label cuts with `…` instead of
+/// overwriting the next label; the last label runs to the edge.
 fn overlay_labels(
     line: &mut Vec<char>,
     starts: &[usize],
@@ -449,9 +475,16 @@ fn overlay_labels(
     ascii: bool,
 ) {
     let mut shift = 0isize;
-    for (k, label) in labels.iter().enumerate() {
+    for k in 0..labels.len() {
         let at = starts[k].saturating_add_signed(shift);
-        shift += overlay_label(line, at, label, fill, ascii);
+        let mut cap = line.len().saturating_sub(1);
+        for j in (k + 1)..labels.len() {
+            if !labels[j].is_empty() {
+                cap = starts[j].saturating_add_signed(shift).saturating_sub(1);
+                break;
+            }
+        }
+        shift += overlay_label(line, at, cap.max(at), labels[k], fill, ascii);
     }
 }
 
@@ -487,6 +520,9 @@ pub fn underline(widths: &[usize], heavy: bool, ascii: bool) -> String {
     } else {
         ('├', '┼', '┤', '─')
     };
+    if widths.is_empty() {
+        return format!("{left}{right}");
+    }
     let mids = vec![mid; widths.len().max(1)];
     let fills = vec![fill; widths.len()];
     rule_chars(left, &mids, right, &fills, widths)
@@ -539,6 +575,9 @@ pub fn bottom_border(labels: &[&str], widths: &[usize], ascii: bool) -> String {
     } else {
         ('└', '┴', '┘', '─')
     };
+    if widths.is_empty() {
+        return format!("{left}{right}");
+    }
     let mids = vec![mid; widths.len().max(1)];
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left, &mids, right, &fills, widths);
@@ -584,9 +623,22 @@ pub fn pair_top(
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left_edge, &mids, right_edge, &fills, &widths);
     let starts = segment_starts(&widths);
-    let shift = overlay_label(&mut line, starts[0], left_title, fill, ascii);
+    // The left title never invades the right side: it caps at the
+    // first right segment's start minus one rule cell (the shared
+    // junction survives), cutting with `…` like a bottom label.
+    let right_at = starts[shared + 1];
+    let right_cap = line.len().saturating_sub(1);
+    let shift = overlay_label(
+        &mut line,
+        starts[0],
+        right_at.saturating_sub(1),
+        left_title,
+        fill,
+        ascii,
+    );
     let at = starts[shared + 1].saturating_add_signed(shift);
-    overlay_label(&mut line, at, right_title, fill, ascii);
+    let cap = right_cap.saturating_add_signed(shift);
+    overlay_label(&mut line, at, cap.max(at), right_title, fill, ascii);
     line.iter().collect()
 }
 
@@ -686,14 +738,37 @@ pub fn pair_bottom(
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left_edge, &mids, right_edge, &fills, &widths);
     let starts = segment_starts(&widths);
+    // Left labels never cross the shared junction; every label caps
+    // at the next non-empty label's segment start minus one rule
+    // cell, so a long label cuts instead of overwriting its neighbour.
     let mut shift = 0isize;
-    for (k, label) in left_labels.iter().enumerate() {
+    for k in 0..left_labels.len() {
         let at = starts[k].saturating_add_signed(shift);
-        shift += overlay_label(&mut line, at, label, fill, ascii);
+        // The shared junction always caps a left label; a nearer
+        // non-empty left label caps it further.
+        let mut cap = starts[shared + 1]
+            .saturating_add_signed(shift)
+            .saturating_sub(1);
+        for j in (k + 1)..left_labels.len() {
+            if !left_labels[j].is_empty() {
+                cap = cap.min(starts[j].saturating_add_signed(shift).saturating_sub(1));
+                break;
+            }
+        }
+        shift += overlay_label(&mut line, at, cap.max(at), left_labels[k], fill, ascii);
     }
-    for (k, label) in right_labels.iter().enumerate() {
+    for k in 0..right_labels.len() {
         let at = starts[shared + 1 + k].saturating_add_signed(shift);
-        shift += overlay_label(&mut line, at, label, fill, ascii);
+        let mut cap = line.len().saturating_sub(1);
+        for j in (k + 1)..right_labels.len() {
+            if !right_labels[j].is_empty() {
+                cap = starts[shared + 1 + j]
+                    .saturating_add_signed(shift)
+                    .saturating_sub(1);
+                break;
+            }
+        }
+        shift += overlay_label(&mut line, at, cap.max(at), right_labels[k], fill, ascii);
     }
     line.iter().collect()
 }
@@ -839,6 +914,20 @@ mod tests {
             bottom_border(&["1 more"], &widths, ascii),
         ];
         lines
+    }
+
+    /// The character index where a substring starts, so label
+    /// overlap checks can look at the rule cell before it without
+    /// tripping on multibyte junctions.
+    fn char_find(line: &str, needle: &str) -> Option<usize> {
+        line.find(needle).map(|byte| line[..byte].chars().count())
+    }
+
+    /// The character at a character index.
+    fn char_at(line: &str, index: usize) -> char {
+        line.chars()
+            .nth(index)
+            .unwrap_or_else(|| panic!("index {index} past {line:?}"))
     }
 
     /// The character shown at a display column, if a character
@@ -1126,6 +1215,198 @@ mod tests {
         let ascii = top_border("A very long pane title that cannot fit", &widths, true);
         assert!(ascii.is_ascii(), "{ascii:?}");
         assert!(ascii.contains('~'), "{ascii:?}");
+    }
+
+    #[test]
+    fn emoji_sequences_hold_the_edge() {
+        // Per-character sums miscount emoji: ⚠️ is one char-width
+        // plus a zero-width selector for two columns whole, while a
+        // zero-joiner family is six char-widths for two columns
+        // whole. Both once drifted the edge; every width below is
+        // whole-string, so both hold it.
+        let warnings: String = "⚠️".repeat(16);
+        let top = top_border(warnings.as_str(), &[10, 10], false);
+        assert_eq!(display_width(top.as_str()), 27, "{top:?}");
+        let row = body_row(
+            &["⚠️ ⚠️ ⚠️ ⚠️ ⚠️ ⚠️ fix", "REF"],
+            &[10, 10],
+            &[Align::Left, Align::Left],
+            &[Cut::Right, Cut::Right],
+            false,
+        );
+        assert_eq!(display_width(row.as_str()), 27, "{row:?}");
+        // A joiner family, a flag pair and a skin-tone sequence all
+        // keep or drop whole at width 10, and their titles frame.
+        for cell in [
+            "👨\u{200D}👩\u{200D}👧 family fixes",
+            "🇺🇸 flag flies",
+            "👋\u{1F3FD} tone marks",
+        ] {
+            let kept = truncate(cell, 10, Cut::Right, false);
+            assert_eq!(display_width(kept.as_str()), 10, "{cell:?}");
+            assert!(kept.ends_with('…'), "{cell:?} {kept:?}");
+            let top = top_border(cell, &[10, 10], false);
+            assert_eq!(display_width(top.as_str()), 27, "{cell:?}");
+        }
+        // Cutting from the left keeps the whole emoji too: the
+        // joiner family drops or keeps as one grapheme, never half.
+        let kept = truncate("xy👨\u{200D}👩\u{200D}👧z", 4, Cut::Left, false);
+        assert_eq!(display_width(kept.as_str()), 4, "{kept:?}");
+        assert!(kept.starts_with('…'), "{kept:?}");
+        assert!(kept.contains("👨\u{200D}👩\u{200D}👧"), "{kept:?}");
+    }
+
+    #[test]
+    fn bottom_labels_cap_at_the_next_label_and_hold_the_edge() {
+        // A long first label once spilled into the next segment and
+        // the next label overwrote its tail (losing the shared `┴`
+        // in pairs). Each label now caps at the next non-empty
+        // label's start minus one rule cell, cutting with `…`.
+        for outer in 20..=80usize {
+            let cols = needs_cols();
+            let widths = fit_columns(&cols, outer);
+            // Under `--ascii` the caller mirrors text first (the way
+            // `table_lines` mirrors cells through `to_ascii`), so the
+            // builders only ever see ASCII.
+            let mirrored: Vec<String> = ["○ 1 ended, za to unfold", "1 more"]
+                .iter()
+                .map(|s| to_ascii(s))
+                .collect();
+            for ascii in [false, true] {
+                let shown: Vec<&str> = if ascii {
+                    mirrored.iter().map(|s| s.as_str()).collect()
+                } else {
+                    vec!["○ 1 ended, za to unfold", "1 more"]
+                };
+                let bottom = bottom_border(&shown, &widths, ascii);
+                assert_eq!(display_width(bottom.as_str()), outer, "outer {outer}");
+                assert!(
+                    bottom.chars().all(|c| !c.is_control()),
+                    "outer {outer}: {bottom:?}"
+                );
+                // The junction before a labelled segment always
+                // survives: the earlier label caps there, and the
+                // label's own splice starts past it. (The last label
+                // runs to the edge, so junctions inside unlabelled
+                // trailing segments may yield by design.)
+                if let Some(pos) = char_find(bottom.as_str(), "1 more") {
+                    let mark = if ascii { '+' } else { '┴' };
+                    assert_eq!(
+                        char_at(bottom.as_str(), pos - 3),
+                        mark,
+                        "outer {outer}: {bottom:?}"
+                    );
+                }
+                if ascii {
+                    assert!(bottom.is_ascii(), "outer {outer}: {bottom:?}");
+                }
+            }
+        }
+        // At a comfortable width both labels read whole-ish: the
+        // first cuts, the second survives untouched.
+        let widths = fit_columns(&needs_cols(), 60);
+        let bottom = bottom_border(&["○ 1 ended, za to unfold", "1 more"], &widths, false);
+        assert!(bottom.contains('…'), "{bottom:?}");
+        assert!(bottom.contains("1 more"), "{bottom:?}");
+        assert!(bottom.contains('┴'), "{bottom:?}");
+    }
+
+    #[test]
+    fn pair_bottom_labels_keep_the_shared_junction() {
+        // The pair version of the overwrite above: the left label
+        // never crosses the shared junction, so the `┴` survives
+        // and the right label reads.
+        let left_cols = vec![
+            Column {
+                header: "STATUS".to_string(),
+                size: Size::Min(10),
+                align: Align::Left,
+                cut: Cut::Right,
+                shrink: 2,
+            },
+            Column {
+                header: "REF".to_string(),
+                size: Size::Min(8),
+                align: Align::Left,
+                cut: Cut::Left,
+                shrink: 1,
+            },
+        ];
+        let right_cols = vec![
+            Column {
+                header: "NAME".to_string(),
+                size: Size::Flex { min: 10, weight: 1 },
+                align: Align::Left,
+                cut: Cut::Right,
+                shrink: 3,
+            },
+            Column {
+                header: "READING".to_string(),
+                size: Size::Min(6),
+                align: Align::Left,
+                cut: Cut::Right,
+                shrink: 0,
+            },
+        ];
+        for outer in 30..=80usize {
+            let left_outer = (outer + 1) / 2;
+            let right_outer = outer - left_outer + 1;
+            if left_outer < 9 || right_outer < 9 {
+                continue;
+            }
+            let left = fit_columns(&left_cols, left_outer);
+            let right = fit_columns(&right_cols, right_outer);
+            let pair_outer = left_outer + right_outer - 1;
+            let mirror_left = to_ascii("○ 1 ended, za to unfold");
+            for ascii in [false, true] {
+                let shown_left = if ascii {
+                    mirror_left.as_str()
+                } else {
+                    "○ 1 ended, za to unfold"
+                };
+                let bottom = pair_bottom(&[shown_left], &left, &["1 more"], &right, ascii);
+                assert_eq!(display_width(bottom.as_str()), pair_outer, "outer {outer}");
+                assert!(
+                    bottom.chars().all(|c| !c.is_control()),
+                    "outer {outer}: {bottom:?}"
+                );
+                // The shared junction always survives: left labels cap
+                // there, and the right label's splice starts past it.
+                if let Some(pos) = char_find(bottom.as_str(), "1 more") {
+                    let mark = if ascii { '+' } else { '┴' };
+                    assert_eq!(
+                        char_at(bottom.as_str(), pos - 3),
+                        mark,
+                        "outer {outer}: {bottom:?}"
+                    );
+                }
+                if ascii {
+                    assert!(bottom.is_ascii(), "outer {outer}: {bottom:?}");
+                }
+            }
+        }
+        let left = vec![10, 8];
+        let right = vec![14, 6];
+        let bottom = pair_bottom(
+            &["○ 1 ended, za to unfold"],
+            &left,
+            &["1 more"],
+            &right,
+            false,
+        );
+        assert!(bottom.contains("1 more"), "{bottom:?}");
+        assert!(bottom.contains('┴'), "{bottom:?}");
+        assert!(bottom.contains('…'), "{bottom:?}");
+    }
+
+    #[test]
+    fn empty_column_lists_draw_bare_edges() {
+        assert_eq!(top_border("Title", &[], false).as_str(), "┌┐");
+        assert_eq!(top_border("Title", &[], true).as_str(), "++");
+        assert_eq!(underline(&[], false, false).as_str(), "├┤");
+        assert_eq!(underline(&[], true, false).as_str(), "┝┥");
+        assert_eq!(underline(&[], true, true).as_str(), "++");
+        assert_eq!(bottom_border(&[], &[], false).as_str(), "└┘");
     }
 
     #[test]
