@@ -72,6 +72,19 @@ CPU_ADVANCE_S = 1.0
 #: never an explicit ticket.
 EXPLICIT, INFERRED = "explicit", "inferred"
 
+#: Who started the agent: the dispatch loop, a coordinator, or a person's
+#: untagged hand invocation. Recorded at register time from the launch's
+#: `--started-by`, never inferred: entries from before the field read as
+#: unknown. The launch overlay carries the same value into the unit's
+#: environment, so the agent's hooks can tell a loop start from a hand
+#: start without reading the registry.
+STARTED_BY = ("loop", "coordinator", "hand")
+
+#: The starter a launch records when none is named: a person's untagged
+#: invocation. One fact, one place: the launch and resume verbs default
+#: here, and an invalid value refuses at validation, never silently.
+DEFAULT_STARTED_BY = "hand"
+
 settings.register(
     "registry.stale_s",
     int,
@@ -495,6 +508,7 @@ def register(
     role=None,
     profile=None,
     max_time_s=None,
+    started_by=None,
     parent=None,
     pid=None,
     transcript=None,
@@ -523,7 +537,11 @@ def register(
     ``max_time_s`` is the wall-clock limit in seconds the unit launched
     under, or None; a re-register without one keeps the recorded limit,
     so the close path attributes the timeout from the launch's limit,
-    never from the setting at close time.
+    never from the setting at close time. ``started_by`` is who started
+    the agent (one of ``STARTED_BY``: the loop, a coordinator, or a
+    hand invocation), or None; a re-register without one keeps the
+    recorded starter, so a retry never drops it, and entries from before
+    the field simply carry none (unknown, never a guess).
     """
     if not agent_id or not agent_id.strip():
         raise RegistryError("agent id must not be empty")
@@ -540,6 +558,10 @@ def register(
         isinstance(max_time_s, bool) or not isinstance(max_time_s, (int, float)) or max_time_s < 1
     ):
         raise RegistryError(f"bad max_time_s {max_time_s!r}: want a positive number of seconds")
+    if started_by is not None and started_by not in STARTED_BY:
+        raise RegistryError(
+            f"unknown started_by {started_by!r}: want one of {', '.join(STARTED_BY)}"
+        )
     ticket = _check_ticket(ticket)
     if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid < 1):
         raise RegistryError(f"bad pid {pid!r}: want a positive integer")
@@ -563,6 +585,8 @@ def register(
             profile = old.get("profile")
         if max_time_s is None and running:
             max_time_s = old.get("max_time_s")
+        if started_by is None and running:
+            started_by = old.get("started_by")
         unit_cpu_s = old.get("unit_cpu_s") if running else None
         unit_cpu_at = old.get("unit_cpu_at") if running else None
         entry = {
@@ -574,6 +598,7 @@ def register(
             "role": role,
             "profile": profile,
             "max_time_s": max_time_s,
+            "started_by": started_by,
             "parent": parent,
             "pid": pid,
             "transcript": transcript,

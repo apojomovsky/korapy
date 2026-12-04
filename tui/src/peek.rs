@@ -371,6 +371,13 @@ pub fn ask_for(app: &App) -> Option<PeekTarget> {
     if !app.peek.open {
         return None;
     }
+    // The Home peek pane draws only at 120 columns and up: below
+    // that it draws no poll while focus and selection keep working
+    // on the tables. The agent view keeps its own full-screen pane
+    // at every width.
+    if app.screen == crate::app::Screen::Home && !crate::ledger::peek_draws(app.home.view_width) {
+        return None;
+    }
     resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek)
 }
 
@@ -427,7 +434,10 @@ pub fn on_fetched(
             state.miss = false;
             state.fail = None;
             state.unknown = false;
-            clamp_scroll(state);
+            // The fetch path knows no pane height: keep the offset
+            // inside the document and let the frame window it (and
+            // the next scroll snap it) once the pane draws.
+            state.scroll = state.scroll.min(body_for(state).len());
         }
         Ok(_) => {
             // A 200 with no ready state (the server's
@@ -504,11 +514,24 @@ pub fn peek_due(poll: &mut PeekPoll, ask: Option<PeekTarget>, now: Instant) -> O
     }
 }
 
-/// Clamp the scroll offset into the shown document (no document
-/// pins the offset at zero).
-fn clamp_scroll(state: &mut PeekState) {
-    let len = state.doc.as_ref().map(|doc| doc.lines.len()).unwrap_or(0);
-    state.scroll = state.scroll.min(len.saturating_sub(1));
+/// Clamp the scroll offset into the visible window: the last
+/// offset that still fills the pane, so the end state shows a full
+/// box instead of one tail line over blank rows. `visible_body`
+/// counts the body rows the pane shows (title excluded), the same
+/// number the frame windows. A zero window (the pane is not drawn)
+/// clamps line-wise, the way the offset read before windows; the
+/// frame windows it once the pane draws.
+fn clamp_scroll(state: &mut PeekState, visible_body: usize) {
+    let window = visible_body.max(1);
+    state.scroll = clamp_visible(state.scroll, body_for(state).len(), window);
+}
+
+/// Clamp a scroll offset into a visible window: the last offset that
+/// still fills the pane, so the end state shows a full box instead
+/// of one tail line over blank rows. A window of zero (or an empty
+/// document) pins the offset at zero.
+pub fn clamp_visible(scroll: usize, len: usize, visible: usize) -> usize {
+    scroll.min(len.saturating_sub(visible))
 }
 
 /// The label for a target: `repo-a#41 worker`, or `repo-a#41` with no
@@ -588,6 +611,49 @@ fn render_line(line: &crate::model::PeekLine) -> String {
     crate::render::clean(&format!("{} {}", line.at, line.text))
 }
 
+/// The pane text: the title plus the full unscrolled body, each line
+/// cut to the visible width so a narrow terminal never wraps the
+/// pane. The Home frame windows the body to the rows left under the
+/// lists (where the visible height is known) and clamps the offset
+/// there, so the end state fills the pane; the agent view and the
+/// focus probe use the scrolled [`render`] instead.
+pub fn render_full(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+) -> Vec<String> {
+    let mut out = vec![title_line(state, snapshot, width, ascii)];
+    let body = body_for(state);
+    out.extend(body.iter().map(|line| truncate(line, width, ascii)));
+    out
+}
+
+/// The pane title line: the no-ticket line when nothing is
+/// addressed, else the target title. Every line runs through the
+/// shared sanitiser, so agent text can never move the cursor.
+fn title_line(state: &PeekState, snapshot: Option<&Snapshot>, width: usize, ascii: bool) -> String {
+    if state.shown.is_none() && state.doc.is_none() && !state.miss {
+        // No ticket, or the agent left: one line names it, with no
+        // title above it.
+        let line = if state.unknown {
+            crate::render::clean(crate::words::UNKNOWN_AGENT)
+        } else {
+            crate::render::clean(crate::words::PEEK_NO_TICKET)
+        };
+        return truncate(&line, width, ascii);
+    }
+    let row = state
+        .shown
+        .as_ref()
+        .and_then(|target| row_for_target(snapshot, target));
+    truncate(
+        &crate::render::clean(&title_for(state.shown.as_ref(), state.following, row)),
+        width,
+        ascii,
+    )
+}
+
 /// The pane text: the title plus the scrolled body window, each line
 /// cut to the visible width so a narrow terminal never wraps the
 /// pane. `render_peek` calls this with the snapshot (for the title's
@@ -599,28 +665,56 @@ pub fn render(
     ascii: bool,
 ) -> Vec<String> {
     if state.shown.is_none() && state.doc.is_none() && !state.miss {
-        // No ticket, or the agent left: one line names it, with no
-        // title above it.
-        let line = if state.unknown {
-            crate::render::clean(crate::words::UNKNOWN_AGENT)
-        } else {
-            crate::render::clean(crate::words::PEEK_NO_TICKET)
-        };
-        return vec![truncate(&line, width, ascii)];
+        return vec![title_line(state, snapshot, width, ascii)];
     }
-    let row = state
-        .shown
-        .as_ref()
-        .and_then(|target| row_for_target(snapshot, target));
-    let mut out = vec![truncate(
-        &crate::render::clean(&title_for(state.shown.as_ref(), state.following, row)),
-        width,
-        ascii,
-    )];
     let body = body_for(state);
     let start = state.scroll.min(body.len());
+    let mut out = vec![title_line(state, snapshot, width, ascii)];
     out.extend(
         body[start..]
+            .iter()
+            .map(|line| truncate(line, width, ascii)),
+    );
+    out
+}
+
+/// The pane text windowed into the visible rows: the title plus the
+/// body window that fills the pane, so the end state shows a full
+/// box instead of one tail line over blank rows. `visible` counts
+/// every row the pane may use, title included. The agent view calls
+/// this with the rows left under its header, where the visible height
+/// is known; Home windows `render_full` itself with the same clamp.
+/// `following` reads only while the tail is visible: a cut tail
+/// (rows below) on a tracking pane reads scrolled with the rows
+/// hidden above, and a held pane keeps its own paused word.
+pub fn render_windowed(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+    visible: usize,
+) -> Vec<String> {
+    if visible == 0 {
+        return Vec::new();
+    }
+    if state.shown.is_none() && state.doc.is_none() && !state.miss {
+        return vec![title_line(state, snapshot, width, ascii)];
+    }
+    let body = body_for(state);
+    let visible_body = visible.saturating_sub(1);
+    let eff = clamp_visible(state.scroll, body.len(), visible_body);
+    let end = (eff + visible_body).min(body.len());
+    let mut title = title_line(state, snapshot, width, ascii);
+    if end != body.len() {
+        title = truncate(
+            &crate::render::clean(&crate::words::peek_scrolled_title(&title, eff)),
+            width,
+            ascii,
+        );
+    }
+    let mut out = vec![title];
+    out.extend(
+        body[eff..end]
             .iter()
             .map(|line| truncate(line, width, ascii)),
     );
@@ -635,18 +729,21 @@ fn truncate(line: &str, width: usize, ascii: bool) -> String {
 }
 
 /// Scroll by a signed line count: negative climbs, positive
-/// descends, clamped into the document. Dispatch routes counted
-/// motions here with their direction intact, so `5k` climbs five
-/// lines while `5j` descends five.
-pub fn scroll_by(state: &mut PeekState, delta: i64) {
+/// descends, clamped into the visible window. Dispatch routes
+/// counted motions here with their direction intact, so `5k`
+/// climbs five lines while `5j` descends five. A climb first snaps
+/// a stale overshoot (a shrunk document, a smaller pane) into the
+/// window, so every press moves the text from the first line.
+pub fn scroll_by(state: &mut PeekState, delta: i64, visible_body: usize) {
     // Counted motions are never the `G` tail request: any pending
     // tail parks only through `LastRow`.
     state.want_tail = false;
     if delta < 0 {
+        clamp_scroll(state, visible_body);
         state.scroll = state.scroll.saturating_sub(delta.unsigned_abs() as usize);
     } else {
         state.scroll = state.scroll.saturating_add(delta as usize);
-        clamp_scroll(state);
+        clamp_scroll(state, visible_body);
     }
 }
 
@@ -664,11 +761,15 @@ pub fn pause_for_up_scroll(state: &mut PeekState) {
 /// (the caller resolves it): pinning onto the already shown target
 /// keeps the reader's place, and only a changed target resets the
 /// scroll. A changed target that still awaits its fetch resets again
-/// in `on_fetched`, so no scroll ever carries over.
+/// in `on_fetched`, so no scroll ever carries over. `visible_body`
+/// counts the body rows the pane shows (title excluded), the same
+/// number the frame windows: the offset clamps into the window at
+/// once, so `G` parks exactly on the end and one `k` moves one line.
 pub fn on_action(
     state: &mut PeekState,
     action: Action,
     current: Option<&PeekTarget>,
+    visible_body: usize,
 ) -> Vec<Effect> {
     match action {
         Action::PeekFollow => {
@@ -688,13 +789,12 @@ pub fn on_action(
         }
         Action::MoveUp => {
             pause_for_up_scroll(state);
-            state.scroll = state.scroll.saturating_sub(1);
+            scroll_by(state, -1, visible_body);
             state.want_tail = false;
             Vec::new()
         }
         Action::MoveDown => {
-            state.scroll = state.scroll.saturating_add(1);
-            clamp_scroll(state);
+            scroll_by(state, 1, visible_body);
             state.want_tail = false;
             Vec::new()
         }
@@ -702,7 +802,7 @@ pub fn on_action(
             // A bare counted motion means down (`5j` scrolls five
             // lines). Counted climbs arrive through `scroll_by`
             // instead, which keeps the direction dispatch resolved.
-            scroll_by(state, n as i64);
+            scroll_by(state, n as i64, visible_body);
             state.want_tail = false;
             Vec::new()
         }
@@ -718,18 +818,17 @@ pub fn on_action(
             // first `G` after a retarget, not the second).
             state.want_tail = true;
             state.scroll = usize::MAX;
-            clamp_scroll(state);
+            clamp_scroll(state, visible_body);
             Vec::new()
         }
         Action::HalfUp => {
             pause_for_up_scroll(state);
-            state.scroll = state.scroll.saturating_sub(HALF_PAGE);
+            scroll_by(state, -(HALF_PAGE as i64), visible_body);
             state.want_tail = false;
             Vec::new()
         }
         Action::HalfDown => {
-            state.scroll = state.scroll.saturating_add(HALF_PAGE);
-            clamp_scroll(state);
+            scroll_by(state, HALF_PAGE as i64, visible_body);
             state.want_tail = false;
             Vec::new()
         }
@@ -796,10 +895,10 @@ mod tests {
         // itself is idempotent, never a toggle.
         let mut state = PeekState::default();
         assert!(state.following);
-        on_action(&mut state, Action::PeekFollow, Some(&target()));
+        on_action(&mut state, Action::PeekFollow, Some(&target()), 0);
         assert!(state.following, "`p` keeps follow pinned");
         state.following = false;
-        on_action(&mut state, Action::PeekFollow, Some(&target()));
+        on_action(&mut state, Action::PeekFollow, Some(&target()), 0);
         assert!(state.following, "`p` re-pins a paused pane");
     }
 
@@ -814,7 +913,7 @@ mod tests {
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         state.scroll = 2;
-        on_action(&mut state, Action::PeekFollow, Some(&target()));
+        on_action(&mut state, Action::PeekFollow, Some(&target()), 0);
         assert!(state.following);
         assert_eq!(state.scroll, 2, "a no-op re-follow keeps the scroll");
     }
@@ -832,7 +931,7 @@ mod tests {
             number: 7,
             role: None,
         };
-        on_action(&mut state, Action::PeekFollow, Some(&other));
+        on_action(&mut state, Action::PeekFollow, Some(&other), 0);
         assert!(state.following);
         assert_eq!(state.scroll, 0, "a changed target leaves no scroll behind");
     }
@@ -843,7 +942,7 @@ mod tests {
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         state.scroll = 2;
-        on_action(&mut state, Action::PeekFollow, Some(&target()));
+        on_action(&mut state, Action::PeekFollow, Some(&target()), 0);
         assert!(state.following, "pinning keeps follow pinned");
         assert_eq!(state.scroll, 2, "pinning never moves the reader");
     }
@@ -851,7 +950,7 @@ mod tests {
     #[test]
     fn the_jump_row_resolves_and_stays_quiet() {
         let mut state = PeekState::default();
-        assert_eq!(on_action(&mut state, Action::JumpPeek, None), Vec::new());
+        assert_eq!(on_action(&mut state, Action::JumpPeek, None, 0), Vec::new());
         assert!(state.following);
     }
 
@@ -1009,7 +1108,11 @@ mod tests {
         let mut app = App::default();
         app.screen = screen;
         app.home.focus = crate::layout::Pane::Peek;
-        // The pane is open: `p` opened it and moved focus to it.
+        // The pane is open: `p` opened it and moved focus to it. The
+        // Home pane draws at 120 columns and up, so the helper sizes
+        // there; the agent view draws at every width.
+        app.home.view_width = 120;
+        app.home.view_height = 40;
         app.peek.open = true;
         app.snapshot = Some(snapshot_with(vec![agent_row(
             "agent-a9", "repo-a", 41, "worker",
@@ -1036,6 +1139,26 @@ mod tests {
         let mut closed_agent = app_with_selection_on(Screen::Agent);
         closed_agent.peek.open = false;
         assert_eq!(ask_for(&closed_agent), None);
+    }
+
+    #[test]
+    fn ask_below_120_columns_stays_quiet_on_home_only() {
+        // The Home pane draws at 120 columns and up: below that an
+        // open pane draws no poll while focus and selection keep
+        // working on the tables. The agent view keeps its own
+        // full-screen pane at every width.
+        let mut home = app_with_selection_on(Screen::Home);
+        home.home.view_width = 80;
+        home.home.view_height = 24;
+        assert_eq!(ask_for(&home), None, "no poll where no pane draws");
+        let mut agent = app_with_selection_on(Screen::Agent);
+        agent.home.view_width = 80;
+        agent.home.view_height = 24;
+        assert_eq!(
+            ask_for(&agent),
+            Some(target()),
+            "the agent view polls at every width"
+        );
     }
 
     #[test]
@@ -1184,9 +1307,9 @@ mod tests {
         let mut state = PeekState::default();
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         assert!(state.following);
-        on_action(&mut state, Action::MoveUp, None);
+        on_action(&mut state, Action::MoveUp, None, 10);
         assert!(!state.following, "`k` pauses follow");
-        on_action(&mut state, Action::MoveDown, None);
+        on_action(&mut state, Action::MoveDown, None, 10);
         assert!(!state.following, "descending never re-follows");
         refollow(&mut state);
         assert!(state.following, "`G` follows again");
@@ -1251,38 +1374,253 @@ mod tests {
 
     #[test]
     fn scroll_motions_move_the_offset() {
+        // A two-row window over four lines: the end parks at the
+        // last full window, and every motion clamps into it.
+        let visible = 2;
         let mut state = PeekState::default();
         state.doc = Some(ready_doc(&["a", "b", "c", "d"]));
-        on_action(&mut state, Action::MoveDown, None);
+        on_action(&mut state, Action::MoveDown, None, visible);
         assert_eq!(state.scroll, 1);
-        on_action(&mut state, Action::MoveCount(5), None);
-        assert_eq!(state.scroll, 3, "the offset clamps into the document");
-        on_action(&mut state, Action::MoveDown, None);
-        assert_eq!(state.scroll, 3, "scrolling never runs past the end");
-        on_action(&mut state, Action::MoveUp, None);
-        assert_eq!(state.scroll, 2);
-        on_action(&mut state, Action::FirstRow, None);
+        on_action(&mut state, Action::MoveCount(5), None, visible);
+        assert_eq!(state.scroll, 2, "the offset clamps into the window");
+        on_action(&mut state, Action::MoveDown, None, visible);
+        assert_eq!(state.scroll, 2, "scrolling never runs past the end");
+        on_action(&mut state, Action::MoveUp, None, visible);
+        assert_eq!(state.scroll, 1);
+        on_action(&mut state, Action::FirstRow, None, visible);
         assert_eq!(state.scroll, 0);
-        on_action(&mut state, Action::LastRow, None);
-        assert_eq!(state.scroll, 3, "last row is the bottom line");
-        on_action(&mut state, Action::HalfDown, None);
-        assert_eq!(state.scroll, 3);
-        on_action(&mut state, Action::HalfUp, None);
+        on_action(&mut state, Action::LastRow, None, visible);
+        assert_eq!(state.scroll, 2, "last row is the last full window");
+        on_action(&mut state, Action::HalfDown, None, visible);
+        assert_eq!(state.scroll, 2);
+        on_action(&mut state, Action::HalfUp, None, visible);
         assert_eq!(state.scroll, 0, "a half page from the top saturates");
     }
 
     #[test]
     fn a_signed_scroll_keeps_its_direction() {
+        // A one-row window: every offset shows one line, so the
+        // numbers read exactly, and the direction still holds.
+        let visible = 1;
         let mut state = PeekState::default();
         state.doc = Some(ready_doc(&["a", "b", "c", "d", "e", "f"]));
-        scroll_by(&mut state, 5);
+        scroll_by(&mut state, 5, visible);
         assert_eq!(state.scroll, 5);
-        scroll_by(&mut state, -5);
+        scroll_by(&mut state, -5, visible);
         assert_eq!(state.scroll, 0, "`5k` climbs what `5j` descended");
-        scroll_by(&mut state, -5);
+        scroll_by(&mut state, -5, visible);
         assert_eq!(state.scroll, 0, "a climb saturates at the top");
-        scroll_by(&mut state, 50);
-        assert_eq!(state.scroll, 5, "a descent clamps into the document");
+        scroll_by(&mut state, 50, visible);
+        assert_eq!(state.scroll, 5, "a descent clamps into the window");
+    }
+
+    #[test]
+    fn after_the_end_one_climb_moves_one_line() {
+        // `G` parks exactly on the last full window, so a single `k`
+        // moves the text by exactly one line: no dead presses before
+        // anything visibly moves, for every document length 1 to 60
+        // and every pane height.
+        for len in 1..=60usize {
+            let texts: Vec<String> = (0..len).map(|n| format!("tail line {n}")).collect();
+            let refs: Vec<&str> = texts.iter().map(|line| line.as_str()).collect();
+            for visible_body in 1..=25usize {
+                let mut state = PeekState::default();
+                state.shown = Some(target());
+                state.doc = Some(ready_doc(&refs));
+                on_action(&mut state, Action::LastRow, None, visible_body);
+                let want_end = len.saturating_sub(visible_body);
+                assert_eq!(
+                    state.scroll, want_end,
+                    "len={len} window={visible_body}: `G` parks on the last full window"
+                );
+                let end_shown = render_windowed(&state, None, 80, false, visible_body + 1);
+                assert_eq!(
+                    end_shown.len(),
+                    visible_body.min(len) + 1,
+                    "len={len} window={visible_body}: the end pane is full"
+                );
+                if want_end == 0 {
+                    continue;
+                }
+                on_action(&mut state, Action::MoveUp, None, visible_body);
+                assert_eq!(
+                    state.scroll,
+                    want_end - 1,
+                    "len={len} window={visible_body}: one `k` moves one line"
+                );
+                let moved = render_windowed(&state, None, 80, false, visible_body + 1);
+                assert_eq!(
+                    moved.len(),
+                    end_shown.len(),
+                    "len={len} window={visible_body}: the pane stays full"
+                );
+                assert_eq!(
+                    moved[2..],
+                    end_shown[1..end_shown.len() - 1],
+                    "len={len} window={visible_body}: the text shifts by exactly one line"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clamping_into_the_visible_window_fills_the_pane_at_the_end() {
+        // At the end the pane is full: the effective offset leaves
+        // exactly the visible rows showing, for every document length
+        // 1 to 60 and every pane height. A zero window (or an empty
+        // document) pins the offset at zero.
+        for len in 0..=60usize {
+            for visible in [0usize, 1, 2, 5, 11, 21, 40] {
+                let end = clamp_visible(usize::MAX, len, visible);
+                assert_eq!(
+                    end,
+                    len.saturating_sub(visible),
+                    "len={len} visible={visible}: the end offset shows the tail"
+                );
+                let shown = (len - end).min(visible);
+                assert_eq!(
+                    shown,
+                    visible.min(len),
+                    "len={len} visible={visible}: the end pane is full"
+                );
+                // A mid offset never advances past the request and
+                // never runs past the document.
+                for scroll in [0usize, 1, len / 2, len] {
+                    let eff = clamp_visible(scroll, len, visible);
+                    assert!(eff <= scroll, "len={len} visible={visible} scroll={scroll}");
+                    assert!(
+                        eff + visible.min(len.saturating_sub(eff)) <= len,
+                        "len={len} visible={visible} scroll={scroll}: the window stays inside"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_windowed_agent_view_stays_full_at_the_end() {
+        // The agent view windows the peek into the rows left under its
+        // header: at the end offset the pane is full (no blank rows
+        // inside the box) for every document length 1 to 60 and every
+        // pane height, and `following` reads only while the offset
+        // sits at the end.
+        for len in 1..=60usize {
+            let texts: Vec<String> = (0..len).map(|n| format!("tail line {n}")).collect();
+            let refs: Vec<&str> = texts.iter().map(|line| line.as_str()).collect();
+            for visible in [1usize, 2, 5, 11, 21, 40] {
+                let mut state = PeekState::default();
+                state.shown = Some(target());
+                state.doc = Some(ready_doc(&refs));
+                state.scroll = usize::MAX;
+                let shown = render_windowed(&state, None, 80, false, visible);
+                let want = visible.min(1 + len);
+                assert_eq!(
+                    shown.len(),
+                    want,
+                    "len={len} visible={visible}: the end pane is full"
+                );
+                assert!(
+                    shown[0].contains("following"),
+                    "len={len} visible={visible}: the end title follows, got {:?}",
+                    shown[0]
+                );
+                // One line up parks off the tail: the tracking
+                // title names the rows hidden above instead of
+                // claiming the hold.
+                if len > 1 && visible_body(visible) < len {
+                    let above = len.saturating_sub(visible_body(visible) + 1);
+                    state.scroll = above;
+                    state.following = true;
+                    let parked = render_windowed(&state, None, 80, false, visible);
+                    assert!(
+                        parked[0].contains(&format!("(scrolled, {above} above)")),
+                        "len={len} visible={visible}: a parked pane names its offset, got {:?}",
+                        parked[0]
+                    );
+                }
+            }
+        }
+    }
+
+    fn visible_body(visible: usize) -> usize {
+        visible.saturating_sub(1)
+    }
+
+    #[test]
+    fn peek_titles_name_pin_and_position_at_every_width() {
+        // Three states at every width 40 to 160: pinned at the tail
+        // reads `following`, pinned off the tail reads `scrolled`
+        // with the rows hidden above, and a held pane reads the
+        // paused word wherever it parks (never while the target
+        // still tracks the selection). Narrow widths cut the title
+        // at the pane edge, so there the stem must read with the
+        // cut marker instead of the full suffix.
+        let target = target();
+        let expect = |title: &str, full: &str, stem: &str, width: usize, ascii: bool| {
+            if crate::table::display_width(full) <= width {
+                assert!(
+                    title.contains(full),
+                    "width={width} ascii={ascii}: the title reads whole, got {title:?}"
+                );
+            } else {
+                assert!(
+                    title.contains(stem),
+                    "width={width} ascii={ascii}: the cut title keeps its word, got {title:?}"
+                );
+                assert!(
+                    title.ends_with(crate::render::truncation_mark(ascii)),
+                    "width={width} ascii={ascii}: the cut lands at the pane edge, got {title:?}"
+                );
+            }
+        };
+        for width in 40..=160usize {
+            for ascii in [false, true] {
+                let texts: Vec<String> = (0..10).map(|n| format!("tail line {n}")).collect();
+                let refs: Vec<&str> = texts.iter().map(|line| line.as_str()).collect();
+                let visible = 6;
+                let body = visible_body(visible);
+                // Pinned at the tail: following, both glyph sets.
+                let mut end = PeekState::default();
+                end.shown = Some(target.clone());
+                end.doc = Some(ready_doc(&refs));
+                end.scroll = 10 - body;
+                let shown = render_windowed(&end, None, width, ascii, visible);
+                let full = title_for(Some(&target), true, None);
+                expect(&shown[0], &full, "(following)", width, ascii);
+                // Pinned off the tail: scrolled with the offset.
+                for above in [0usize, 3] {
+                    let mut parked = PeekState::default();
+                    parked.shown = Some(target.clone());
+                    parked.doc = Some(ready_doc(&refs));
+                    parked.scroll = above;
+                    let lines = render_windowed(&parked, None, width, ascii, visible);
+                    let full = format!(
+                        "{} (scrolled, {above} above)",
+                        title_for(Some(&target), true, None)
+                            .strip_suffix(" (following)")
+                            .unwrap_or("")
+                    );
+                    expect(&lines[0], &full, "(scrolled,", width, ascii);
+                    assert!(
+                        !lines[0].contains("paused"),
+                        "width={width} ascii={ascii}: a tracking pane never reads paused, got {:?}",
+                        lines[0]
+                    );
+                }
+                // Held off the selection: paused at the tail and
+                // mid-document alike.
+                for at in [0usize, 4, 10 - body] {
+                    let mut held = PeekState::default();
+                    held.following = false;
+                    held.shown = Some(target.clone());
+                    held.doc = Some(ready_doc(&refs));
+                    held.scroll = at;
+                    let lines = render_windowed(&held, None, width, ascii, visible);
+                    let full = title_for(Some(&target), false, None);
+                    expect(&lines[0], &full, "(paused,", width, ascii);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1310,7 +1648,8 @@ mod tests {
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["a", "b"]));
         state.scroll = 0;
-        on_action(&mut state, Action::LastRow, None);
+        // One body row visible, so the tail window starts at line 1.
+        on_action(&mut state, Action::LastRow, None, 1);
         assert!(state.want_tail, "`G` parks a tail request");
         assert_eq!(state.scroll, 1, "`G` shows the old tail at once");
         let other = PeekTarget {
@@ -1326,7 +1665,13 @@ mod tests {
             Some(&other),
         );
         assert_eq!(state.shown, Some(other));
-        assert_eq!(state.scroll, 2, "the retarget fetch reaches the new tail");
+        // The fetch parks past the end; the frame windows it onto the
+        // new tail (the last offset that still fills the pane).
+        assert_eq!(
+            clamp_visible(state.scroll, 3, 1),
+            2,
+            "the retarget fetch reaches the new tail"
+        );
         assert!(!state.want_tail, "the request spends on its fetch");
     }
 

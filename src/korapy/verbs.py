@@ -995,7 +995,7 @@ VERBS: tuple[Verb, ...] = (
     {
         "name": "snapshot",
         "summary": (
-            "one read-only view of the host: agents, quota, capacity, "
+            "one read-only view of the host: agents, agents_summary, quota, capacity, "
             "resources, disks, drive, github, tickets, pipeline, projects, needs_you, "
             "attention, plan, holds and limits"
         ),
@@ -1003,7 +1003,7 @@ VERBS: tuple[Verb, ...] = (
         "flags": ["--json"],
         "access": "read",
         "supports_json": True,
-        "json_schema": 12,
+        "json_schema": 13,
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 3, 4],
@@ -1215,6 +1215,7 @@ VERBS: tuple[Verb, ...] = (
             "--root",
             "--runtime",
             "--runtime-config",
+            "--started-by",
             "--title",
         ],
         "access": "write",
@@ -1235,6 +1236,7 @@ VERBS: tuple[Verb, ...] = (
             "--role",
             "--root",
             "--runtime",
+            "--started-by",
         ],
         "access": "write",
         "supports_json": False,

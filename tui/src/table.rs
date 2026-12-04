@@ -455,17 +455,36 @@ pub fn top_border(title: &str, widths: &[usize], ascii: bool) -> String {
     let mut line = rule_chars(left, &mids, right, &fills, widths);
     let starts = segment_starts(widths);
     if let Some(&start) = starts.first() {
-        // A long title never touches its junction: one fill stays
-        // before the first mid so `┌─ Needs you (39) ┬` keeps its
-        // dash. A single segment has no junction to keep.
-        let limit = if widths.len() > 1 && starts.len() > 1 {
-            starts[1].saturating_sub(2).max(start)
-        } else {
-            line.len().saturating_sub(1)
-        };
-        overlay_label(&mut line, start, limit, title, fill, ascii);
+        // Keep one fill before every junction (ticket 1547): a title
+        // ending exactly on a junction would otherwise touch it
+        // (`┌─ Needs you (39) ┬`), so its trailing space is promoted
+        // to a fill below. A fitting title spans freely and keeps its
+        // fills; a single segment has no junction to keep.
+        let limit = line.len().saturating_sub(1);
+        let shift = overlay_label(&mut line, start, limit, title, fill, ascii);
+        if shift == 0 {
+            promote_touching_fill(&mut line, &starts, mid, fill);
+        }
     }
     line.iter().collect()
+}
+
+/// Promote a label's touching space to a fill: when a title ends
+/// exactly at a junction, its trailing space would read as touching
+/// (`┌─ Needs you (39) ┬`), so the space becomes a fill instead.
+/// Only exact fits change: short titles never reach, and a junction
+/// a spanning label overwrote is gone by now.
+fn promote_touching_fill(line: &mut [char], starts: &[usize], mid: char, fill: char) {
+    for start in starts.iter().skip(1) {
+        let junction = start.saturating_sub(1);
+        if junction < line.len()
+            && line[junction] == mid
+            && junction > 0
+            && line[junction - 1] == ' '
+        {
+            line[junction - 1] = fill;
+        }
+    }
 }
 
 /// Overlay one label per leading segment, shifting each later
@@ -487,17 +506,67 @@ fn overlay_labels(
         let mut cap = line.len().saturating_sub(1);
         for j in (k + 1)..labels.len() {
             if !labels[j].is_empty() {
-                // One fill stays before the next label's junction,
-                // like the top border (ticket 1547).
-                cap = starts[j]
-                    .saturating_add_signed(shift)
-                    .saturating_sub(2)
-                    .max(at);
+                cap = starts[j].saturating_add_signed(shift).saturating_sub(1);
                 break;
             }
         }
         shift += overlay_label(line, at, cap.max(at), labels[k], fill, ascii);
     }
+}
+
+/// The attached top border: a full-width table opening directly
+/// under another table's detail line, sharing that row with it
+/// (`├─ Peek ─┤`, `+--+` in ASCII). Column junctions stay `┬`
+/// (`+`), the way the detached [`top_border`] draws them; only the
+/// edges change, so a stacked ledger reads as one ruled surface.
+pub fn top_border_attached(title: &str, widths: &[usize], ascii: bool) -> String {
+    let (left, mid, right, fill) = if ascii {
+        ('+', '+', '+', '-')
+    } else {
+        ('├', '┬', '┤', '─')
+    };
+    if widths.is_empty() {
+        return format!("{left}{right}");
+    }
+    let mids = vec![mid; widths.len().max(1)];
+    let fills = vec![fill; widths.len()];
+    let mut line = rule_chars(left, &mids, right, &fills, widths);
+    let starts = segment_starts(widths);
+    if let Some(&start) = starts.first() {
+        let limit = line.len().saturating_sub(1);
+        overlay_label(&mut line, start, limit, title, fill, ascii);
+    }
+    line.iter().collect()
+}
+
+/// Stamp the shared junction onto an attached top border: the
+/// display column where the pair above splits reads `┴` (`+` in
+/// ASCII), so the joining row closes the pair it opens under.
+/// Title text wins: a title reaching the column keeps its
+/// character and the junction yields, so the stamp never corrupts
+/// text. Any other column passes through untouched.
+pub fn stamp_junction(line: &str, column: usize, ascii: bool) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if UnicodeWidthStr::width(line) <= column {
+        return line.to_string();
+    }
+    let mut chars: Vec<char> = line.chars().collect();
+    let mut taken = 0usize;
+    for (index, &ch) in chars.iter().enumerate() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if taken == column {
+            let stamped = if ascii { '+' } else { '┴' };
+            if (ch == '─' || ch == '-') && width == 1 {
+                chars[index] = stamped;
+            }
+            break;
+        }
+        if taken + width > column {
+            return line.to_string();
+        }
+        taken += width;
+    }
+    chars.iter().collect()
 }
 
 /// The header row of column names (`│ KIND │ REF │`, `|` in
@@ -520,17 +589,19 @@ pub fn header_row(headers: &[&str], widths: &[usize], aligns: &[Align], ascii: b
     out
 }
 
-/// The underline below the header: thin (`├─┼─┤`, `+--+` in ASCII)
+/// The underline below the header: thin (`├─┴─┤`, `+--+` in ASCII)
 /// for every unfocused pane, heavy (`┝━┷━┥`, `+==+` in ASCII) for
 /// the one focused pane. The heavy underline is the one focus
-/// rule, so exactly one table per screen draws it.
+/// rule, so exactly one table per screen draws it. Body rows carry
+/// no column rules, so the thin underline closes each column with
+/// `┴` instead of repeating the top border's `┬`.
 pub fn underline(widths: &[usize], heavy: bool, ascii: bool) -> String {
     let (left, mid, right, fill) = if ascii {
         ('+', '+', '+', if heavy { '=' } else { '-' })
     } else if heavy {
         ('┝', '┷', '┥', '━')
     } else {
-        ('├', '┼', '┤', '─')
+        ('├', '┴', '┤', '─')
     };
     if widths.is_empty() {
         return format!("{left}{right}");
@@ -574,23 +645,25 @@ pub fn body_row(
 }
 
 /// The bottom border with a label per leading segment
-/// (`└─ ○ 1 ended, za to unfold ─┴─ 1 more ─┘`): label `k` rides
+/// (`└─ ○ 1 ended, za to unfold ─── 1 more ───┘`): label `k` rides
 /// in segment `k`, so a two-table pair names each side. Fewer
-/// labels than segments leaves the rest plain dashes.
+/// labels than segments leaves the rest plain dashes. The border
+/// itself is plain (no mid junctions): body rows carry no column
+/// rules, so only the labels mark the segments.
 pub fn bottom_border(labels: &[&str], widths: &[usize], ascii: bool) -> String {
     assert!(
         labels.len() <= widths.len(),
         "at most one label per segment"
     );
-    let (left, mid, right, fill) = if ascii {
-        ('+', '+', '+', '-')
+    let (left, right, fill) = if ascii {
+        ('+', '+', '-')
     } else {
-        ('└', '┴', '┘', '─')
+        ('└', '┘', '─')
     };
     if widths.is_empty() {
         return format!("{left}{right}");
     }
-    let mids = vec![mid; widths.len().max(1)];
+    let mids = vec![fill; widths.len().max(1)];
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left, &mids, right, &fills, widths);
     let starts = segment_starts(widths);
@@ -637,19 +710,30 @@ pub fn pair_top(
     let starts = segment_starts(&widths);
     // The left title never invades the right side: it caps at the
     // first right segment's start minus one rule cell (the shared
-    // junction survives), cutting with `…` like a bottom label.
+    // junction survives), cutting with `…` like a bottom label. A
+    // left title ending exactly on the shared junction gets its
+    // touching space promoted to a fill below, so one fill stays
+    // (ticket 1547).
     let right_at = starts[shared + 1];
     let right_cap = line.len().saturating_sub(1);
-    // The left title never touches the shared junction: one fill
-    // stays before it, like the single-table top border.
     let shift = overlay_label(
         &mut line,
         starts[0],
-        right_at.saturating_sub(2).max(starts[0]),
+        right_at.saturating_sub(1).max(starts[0]),
         left_title,
         fill,
         ascii,
     );
+    if shift == 0 {
+        let junction = right_at.saturating_sub(1);
+        if junction < line.len()
+            && line[junction] == mid
+            && junction > 0
+            && line[junction - 1] == ' '
+        {
+            line[junction - 1] = fill;
+        }
+    }
     let at = starts[shared + 1].saturating_add_signed(shift);
     let cap = right_cap.saturating_add_signed(shift);
     overlay_label(&mut line, at, cap.max(at), right_title, fill, ascii);
@@ -657,10 +741,12 @@ pub fn pair_top(
 }
 
 /// The pair underline below the pair header: each side thin or
-/// heavy on its own. A mixed seam falls back to the thin `┼` (the
-/// one focus rule stays readable); the shared junction is `┷`
-/// when both sides are heavy, else `┼` (`+` in ASCII). The fills
-/// follow each side.
+/// heavy on its own (`├───┴───┼───┴──┤`, `+---+---+---+` in
+/// ASCII). A mixed seam falls back to the thin `┼` (the one focus
+/// rule stays readable); the shared junction is `┷` when both
+/// sides are heavy, else `┼` (`+` in ASCII). Within a side the
+/// columns close with `┴` when thin and `┷` when heavy, the way
+/// the single underline does. The fills follow each side.
 pub fn pair_underline(
     left: &[usize],
     right: &[usize],
@@ -697,7 +783,7 @@ pub fn pair_underline(
         } else if heavy {
             '┷'
         } else {
-            '┼'
+            '┴'
         });
     }
     let mut fills = Vec::with_capacity(widths.len());
@@ -725,8 +811,9 @@ pub fn pair_underline(
 }
 
 /// The pair bottom border with a label per leading segment on each
-/// side. The shared junction is `┴` (`+`); labels overlay like
-/// [`bottom_border`].
+/// side. The border is plain except for the shared junction `┴`
+/// (`+`): body rows carry no column rules, so only the labels mark
+/// the segments. Labels overlay like [`bottom_border`].
 pub fn pair_bottom(
     left_labels: &[&str],
     left: &[usize],
@@ -743,36 +830,34 @@ pub fn pair_bottom(
         "at most one label per right segment"
     );
     let (widths, shared) = joined_widths(left, right);
-    let (left_edge, mid, right_edge, fill) = if ascii {
-        ('+', '+', '+', '-')
+    let (left_edge, right_edge, fill) = if ascii {
+        ('+', '+', '-')
     } else {
-        ('└', '┴', '┘', '─')
+        ('└', '┘', '─')
     };
-    let mids = vec![mid; widths.len().max(1)];
+    let mut mids = vec![fill; widths.len().max(1)];
+    mids[shared] = if ascii { '+' } else { '┴' };
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left_edge, &mids, right_edge, &fills, &widths);
     let starts = segment_starts(&widths);
     // Left labels never cross the shared junction; every label caps
     // at the next non-empty label's segment start minus one rule
     // cell, so a long label cuts instead of overwriting its neighbour.
+    // Only the shared junction is real here (the rest read plain),
+    // and a label ending exactly on it gets its touching space
+    // promoted to a fill below, so one fill stays (ticket 1547).
+    let shared_mark = if ascii { '+' } else { '┴' };
     let mut shift = 0isize;
     for k in 0..left_labels.len() {
         let at = starts[k].saturating_add_signed(shift);
         // The shared junction always caps a left label; a nearer
-        // non-empty left label caps it further. One fill stays
-        // before the junction either way (ticket 1547).
+        // non-empty left label caps it further.
         let mut cap = starts[shared + 1]
             .saturating_add_signed(shift)
-            .saturating_sub(2)
-            .max(at);
+            .saturating_sub(1);
         for j in (k + 1)..left_labels.len() {
             if !left_labels[j].is_empty() {
-                cap = cap.min(
-                    starts[j]
-                        .saturating_add_signed(shift)
-                        .saturating_sub(2)
-                        .max(at),
-                );
+                cap = cap.min(starts[j].saturating_add_signed(shift).saturating_sub(1));
                 break;
             }
         }
@@ -785,12 +870,23 @@ pub fn pair_bottom(
             if !right_labels[j].is_empty() {
                 cap = starts[shared + 1 + j]
                     .saturating_add_signed(shift)
-                    .saturating_sub(2)
-                    .max(at);
+                    .saturating_sub(1);
                 break;
             }
         }
         shift += overlay_label(&mut line, at, cap.max(at), right_labels[k], fill, ascii);
+    }
+    if shift == 0 {
+        // Only the shared junction is real; a label ending exactly
+        // on it gets its touching space promoted to a fill.
+        let junction = starts[shared + 1].saturating_sub(1);
+        if junction < line.len()
+            && line[junction] == shared_mark
+            && junction > 0
+            && line[junction - 1] == ' '
+        {
+            line[junction - 1] = fill;
+        }
     }
     line.iter().collect()
 }
@@ -1144,10 +1240,89 @@ mod tests {
                 assert!(heavy.starts_with('┝') && heavy.ends_with('┥'), "{heavy:?}");
                 assert!(heavy.contains('┷') && heavy.contains('━'), "{heavy:?}");
                 assert!(!heavy.contains('─'), "{heavy:?}");
-                assert!(thin.contains('┼'), "{thin:?}");
+                // Body rows carry no column rules, so the thin
+                // underline closes the columns and the bottom border
+                // runs plain.
+                assert!(thin.contains('┴') && !thin.contains('┼'), "{thin:?}");
+                assert!(
+                    !bottom.contains(['┴', '┼', '┬']),
+                    "plain border, got {bottom:?}"
+                );
                 assert!(bottom.starts_with("└─ 1 more "), "{bottom:?}");
             }
         }
+    }
+
+    #[test]
+    fn attached_top_shares_the_row_with_detached_junctions() {
+        for ascii in [false, true] {
+            let widths = vec![76];
+            let outer = 80;
+            let open = top_border("Peek: repo-a#41 worker", &widths, ascii);
+            let attached = top_border_attached("Peek: repo-a#41 worker", &widths, ascii);
+            assert_eq!(display_width(&attached), outer, "{attached:?}");
+            assert_eq!(
+                display_width(&attached),
+                display_width(&open),
+                "attached and detached fill the same frame"
+            );
+            if ascii {
+                assert!(attached.is_ascii(), "{attached:?}");
+                assert!(
+                    attached.starts_with("+- Peek") && attached.ends_with('+'),
+                    "{attached:?}"
+                );
+            } else {
+                assert!(
+                    attached.starts_with("├─ Peek: repo-a#41 worker "),
+                    "{attached:?}"
+                );
+                assert!(attached.ends_with('┤'), "{attached:?}");
+                assert!(!attached.contains('┌'), "{attached:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_joining_row_carries_the_shared_junction() {
+        // Peek opens attached under the pair, sharing its bottom
+        // row: the pair's split column reads `┴` (`+`) on the
+        // joining row, closing the pair above, in both glyph sets.
+        for ascii in [false, true] {
+            let outer = 120;
+            let widths = vec![outer - 4];
+            let top = top_border_attached("Peek: repo-a#41 worker (following)", &widths, ascii);
+            assert_eq!(display_width(&top), outer, "{top:?}");
+            let joined = stamp_junction(&top, 65, ascii);
+            assert_eq!(display_width(&joined), outer, "{joined:?}");
+            let mark = if ascii { '+' } else { '┴' };
+            assert_eq!(
+                char_at_column(&joined, 65),
+                mark,
+                "the split column closes the pair, got {joined:?}"
+            );
+            // Title text wins over the rule: a title reaching the
+            // split keeps its character, never a stamped junction.
+            let long = format!("Peek: {}", "w".repeat(100));
+            let stamped = stamp_junction(&top_border_attached(&long, &widths, ascii), 65, ascii);
+            assert_eq!(display_width(&stamped), outer, "{stamped:?}");
+            assert_eq!(
+                char_at_column(&stamped, 65),
+                'w',
+                "text survives the stamp, got {stamped:?}"
+            );
+        }
+    }
+
+    fn char_at_column(line: &str, column: usize) -> char {
+        let mut taken = 0usize;
+        for ch in line.chars() {
+            if taken == column {
+                return ch;
+            }
+            taken += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+        ' '
     }
 
     #[test]
@@ -1246,26 +1421,32 @@ mod tests {
     #[test]
     fn a_long_title_keeps_one_fill_before_every_junction() {
         // Ticket 1547: `┌─ Needs you (39) ┬` once touched the
-        // junction. A long title caps before the first mid with one
-        // fill left, in both glyph sets, and the pair left title
-        // keeps its dash before the shared junction too.
+        // junction. An exact-fit title gets its touching space
+        // promoted to a fill instead, in both glyph sets, and the
+        // pair titles keep their dash before the shared junction
+        // too.
         for ascii in [false, true] {
-            let widths = vec![10, 10];
+            // An exact fit: `─ Needs you (39) ` is 17 columns, and the
+            // first segment holds exactly 17, so the title used to
+            // touch the junction (`┌─ Needs you (39) ┬`). The touch
+            // becomes a fill instead, and the full count still reads.
+            let widths = vec![15, 10];
             let top = top_border("Needs you (39)", &widths, ascii);
             let fill = if ascii { '-' } else { '─' };
-            // The first mid sits after the first segment's fills:
-            // `1 + (10 + 2)` for these widths. The title must leave
-            // one fill before it.
+            assert!(
+                top.contains("Needs you (39)"),
+                "the full count still reads, got {top:?}"
+            );
             let chars: Vec<char> = top.chars().collect();
             assert_eq!(
-                chars[1 + 12 - 1],
+                chars[1 + 17 - 1],
                 fill,
                 "one fill before the junction, got {top:?}"
             );
             if !ascii {
-                assert_eq!(chars[1 + 12], '┬', "the junction survives, got {top:?}");
+                assert_eq!(chars[1 + 17], '┬', "the junction survives, got {top:?}");
             }
-            assert_eq!(display_width(top.as_str()), 10 + 10 + 7, "{top:?}");
+            assert_eq!(display_width(top.as_str()), 15 + 10 + 7, "{top:?}");
             let pair = pair_top("Needs you (39)", &[10], "Limits", &[10], false, ascii);
             let chars: Vec<char> = pair.chars().collect();
             assert_eq!(
@@ -1273,16 +1454,22 @@ mod tests {
                 fill,
                 "one fill before the shared junction, got {pair:?}"
             );
-            // Bottom labels keep the same dash: a long first label
-            // caps before the mid junction instead of touching it.
-            let bottom = bottom_border(&["Needs you (39) and more", "1 more"], &[10, 10], ascii);
+            // The pair bottom keeps the same dash on its one real
+            // junction: a left label ending exactly on the shared
+            // junction gets its touching space promoted to a fill.
+            // (Single bottom borders read plain by design, so only
+            // the shared pair junction applies.)
+            let bottom = pair_bottom(&["123456789"], &[10], &["R"], &[10], ascii);
             let chars: Vec<char> = bottom.chars().collect();
             assert_eq!(
                 chars[1 + 12 - 1],
                 fill,
-                "one fill before the bottom junction, got {bottom:?}"
+                "one fill before the shared junction, got {bottom:?}"
             );
-            assert_eq!(display_width(bottom.as_str()), 10 + 10 + 7, "{bottom:?}");
+            if !ascii {
+                assert_eq!(chars[1 + 12], '┴', "the junction survives, got {bottom:?}");
+            }
+            assert_eq!(display_width(bottom.as_str()), 27, "{bottom:?}");
         }
     }
 
@@ -1328,9 +1515,10 @@ mod tests {
     #[test]
     fn bottom_labels_cap_at_the_next_label_and_hold_the_edge() {
         // A long first label once spilled into the next segment and
-        // the next label overwrote its tail (losing the shared `┴`
-        // in pairs). Each label now caps at the next non-empty
-        // label's start minus one rule cell, cutting with `…`.
+        // the next label overwrote its tail. Each label now caps at
+        // the next non-empty label's start minus one rule cell,
+        // cutting with `…`. The border itself runs plain (body rows
+        // carry no column rules), so only the labels mark segments.
         for outer in 20..=80usize {
             let cols = needs_cols();
             let widths = fit_columns(&cols, outer);
@@ -1353,21 +1541,20 @@ mod tests {
                     bottom.chars().all(|c| !c.is_control()),
                     "outer {outer}: {bottom:?}"
                 );
-                // The junction before a labelled segment always
-                // survives: the earlier label caps there, and the
-                // label's own splice starts past it. (The last label
-                // runs to the edge, so junctions inside unlabelled
-                // trailing segments may yield by design.)
-                if let Some(pos) = char_find(bottom.as_str(), "1 more") {
-                    let mark = if ascii { '+' } else { '┴' };
-                    assert_eq!(
-                        char_at(bottom.as_str(), pos - 3),
-                        mark,
-                        "outer {outer}: {bottom:?}"
-                    );
-                }
+                // No mid junctions: the two labels share one plain
+                // run, cut apart by the capping rule.
                 if ascii {
                     assert!(bottom.is_ascii(), "outer {outer}: {bottom:?}");
+                    assert_eq!(
+                        bottom.chars().filter(|&c| c == '+').count(),
+                        2,
+                        "only the edges stay '+', got {bottom:?} outer {outer}"
+                    );
+                } else {
+                    assert!(
+                        !bottom.contains(['┴', '┼', '┬']),
+                        "plain border, got {bottom:?} outer {outer}"
+                    );
                 }
             }
         }
@@ -1377,7 +1564,10 @@ mod tests {
         let bottom = bottom_border(&["○ 1 ended, za to unfold", "1 more"], &widths, false);
         assert!(bottom.contains('…'), "{bottom:?}");
         assert!(bottom.contains("1 more"), "{bottom:?}");
-        assert!(bottom.contains('┴'), "{bottom:?}");
+        assert!(
+            !bottom.contains(['┴', '┼', '┬']),
+            "plain border, got {bottom:?}"
+        );
     }
 
     #[test]

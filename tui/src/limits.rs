@@ -49,26 +49,6 @@ fn error_of<T>(name: &str, section: &Option<Section<T>>) -> Option<(String, Opti
     }
 }
 
-/// One metered card: its server-sent sentence, its data-problem note
-/// when the backing source is unreadable, or the no-reading value.
-/// Never an error and never a guessed number.
-fn card_line(
-    label: &str,
-    sentence: Option<String>,
-    missing: Option<(String, Option<String>)>,
-) -> String {
-    if let Some(text) = sentence {
-        if !text.is_empty() {
-            return format!("{label}: {text}");
-        }
-    }
-    if let Some((section, error)) = missing.as_ref() {
-        let note = words::data_problem_card_line(section, error.as_deref());
-        return format!("{label}: {note}");
-    }
-    format!("{label}: {}", words::NOT_REPORTED)
-}
-
 /// Whether a card clause names the meter tick as its own word:
 /// `tickets`, `sticky`, `ticked` and friends name no tick, only the
 /// bare word counts (case-insensitively), so a sentence about the
@@ -114,12 +94,253 @@ fn card_sentence(so_what: Option<&str>, meter_drawn: bool) -> Option<String> {
     Some(sentence)
 }
 
-/// The Limits sentences: one line per metered card, in card order.
-/// Each card reads its own backing section, so a failed quota reads
-/// as the provider card's note while the other cards keep theirs.
-/// `meter_drawn` names whether the pane drew a provider meter: only
-/// then may the provider sentence keep its tick clause.
-fn limit_lines(snapshot: &Snapshot, meter_drawn: bool) -> [String; 4] {
+/// The meter width both glyph sets share: ten cells, so one cell is
+/// ten percent and the fill math stays exact on whole tens.
+const METER_WIDTH: usize = 10;
+
+/// The provider states that tone a meter: the server's `low` reads
+/// its word back, `exhausted` reads its own. Any other state
+/// (including a missing one) leaves the meter neutral, never toned
+/// by a threshold in the TUI.
+fn meter_tone(state: Option<&str>) -> Option<&str> {
+    match state {
+        Some("low") => Some("low"),
+        Some("exhausted") => Some("exhausted"),
+        _ => None,
+    }
+}
+
+/// A neutral bar for a sent percent with the sent allowance tick:
+/// unicode fills `█` over `░` with the `╎` tick, ASCII fills `#`
+/// over `.` with the `:` tick (section 4). Bar math is rendering,
+/// not derivation: the percent and the tick both arrive ready made,
+/// and the bar only draws them.
+fn meter_bar(pct: f64, tick: Option<f64>, ascii: bool) -> String {
+    let width = METER_WIDTH as f64;
+    let fill = (pct / 100.0 * width).round().clamp(0.0, width) as usize;
+    let tick_at = tick.map(|line| (line / 100.0 * width).round().clamp(1.0, width) as usize);
+    let mut cells = String::new();
+    for cell in 1..=METER_WIDTH {
+        if tick_at == Some(cell) {
+            cells.push(if ascii { ':' } else { '╎' });
+        } else if cell <= fill {
+            cells.push(if ascii { '#' } else { '█' });
+        } else {
+            cells.push(if ascii { '.' } else { '░' });
+        }
+    }
+    cells
+}
+
+/// A sent percent in display form: whole reads whole, anything else
+/// reads one decimal. Mirrors the server's tick text, which trims
+/// the same way.
+fn pct_text(pct: f64) -> String {
+    if pct.fract() == 0.0 {
+        format!("{:.0}%", pct)
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+/// One provider meter row per sent window reading: the provider
+/// name, its bar, its percent of cap and the tick, toned only by the
+/// One provider meter reading: the provider, the window, the sent
+/// percent and the sent state, all server facts. Providers sort by
+/// name and windows by id, so the rows render deterministically. A
+/// provider with no usable window draws no meter: no reading, no
+/// invented number.
+pub struct MeterReading {
+    /// The cleaned provider name.
+    pub provider: String,
+    /// The cleaned window id.
+    pub window: String,
+    /// The sent percent used.
+    pub used: f64,
+    /// The sent provider state (`ok`, `low`, `exhausted`, ...).
+    pub state: Option<String>,
+    /// Whether the server marks the reading stale.
+    pub stale: bool,
+}
+
+/// The provider meter readings in render order. The tick the bar
+/// draws is the provider card's `low_pct`; with none sent the bar
+/// draws without it.
+fn meter_readings(snapshot: &Snapshot) -> (Vec<MeterReading>, Option<f64>) {
+    let quota = match snapshot.quota.as_ref() {
+        Some(Section::Data(quota)) => quota,
+        _ => return (Vec::new(), None),
+    };
+    let tick = snapshot
+        .limits
+        .as_ref()
+        .and_then(|limits| limits.provider.low_pct)
+        .filter(|line| line.is_finite());
+    let mut rows = Vec::new();
+    for (name, provider) in &quota.providers {
+        let mut usable: Vec<(&String, f64)> = provider
+            .windows
+            .iter()
+            .filter_map(|(window, reading)| {
+                let used = reading.used_pct?;
+                if !used.is_finite() {
+                    return None;
+                }
+                Some((window, used))
+            })
+            .collect();
+        usable.sort_by(|a, b| a.0.cmp(b.0));
+        for (window, used) in usable {
+            rows.push(MeterReading {
+                provider: clean(name),
+                window: clean(window),
+                used,
+                state: provider.state.clone(),
+                stale: provider.stale == Some(true),
+            });
+        }
+    }
+    (rows, tick)
+}
+
+/// The state glyph key for one meter: `ok` reads its check, `low`
+/// its warning triangle, `exhausted` its cross. Any other state
+/// (including a missing one) reads as a blank, never a guessed tone.
+fn meter_mark(state: Option<&str>) -> &'static str {
+    match state {
+        Some("ok") => "ok",
+        Some("low") => "warning",
+        Some("exhausted") => "failed",
+        _ => "",
+    }
+}
+
+/// One Limits table row: meter rows carry `NAME`/`READING`/`NOTE`
+/// cells, sentence rows carry `NAME` plus a reading that spans
+/// `READING` and `NOTE` at 120 columns, and the starts line spans the
+/// whole table.
+#[derive(Debug)]
+pub struct LimitRow {
+    /// The `NAME` cell, glyph gap included.
+    pub name: String,
+    /// The `READING` cell (plus the `NOTE` cell when `span` merges).
+    pub reading: String,
+    /// The `NOTE` cell (the window on meter rows, empty elsewhere).
+    pub note: String,
+    /// How the cells span the table columns.
+    pub span: LimitSpan,
+    /// The row tone: neutral, unless the server marks the provider
+    /// low or exhausted.
+    pub tone: crate::theme::Tone,
+}
+
+/// How one Limits row spans the table columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitSpan {
+    /// One cell per column.
+    Cells,
+    /// The reading spans `READING` and `NOTE`.
+    ReadingNote,
+    /// The reading spans every column.
+    All,
+}
+
+/// The `NAME` cell for a card or provider: the state glyph beside the
+/// name, or the blank glyph gap beside a sentence name, so the
+/// readings stay aligned under one another.
+fn name_cell(mark: &str, name: &str, ascii: bool) -> String {
+    if mark.is_empty() {
+        return format!("  {name}");
+    }
+    match crate::glyphs::glyph(mark) {
+        Some(glyph) if ascii => format!("{} {name}", glyph.ascii),
+        Some(glyph) => format!("{} {name}", glyph.unicode),
+        None => format!("  {name}"),
+    }
+}
+
+/// The Limits table rows in render order: the provider meters, one
+/// sentence per metered card, and the starts line. The verdict chips
+/// stay out: the header chip line already carries them, so the screen
+/// names each chip once. A meter row reads the bar, the percent and
+/// the window, marked with the server's `old data` word when the
+/// server marks the reading stale; the window rides the reading below
+/// 120 columns and the `NOTE` column above it. A card with no meter
+/// spans its sentence, and an unreadable source reads as its
+/// data-problem note, never an error and never a guessed number.
+pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow> {
+    let mut rows = Vec::new();
+    let (meters, tick) = meter_readings(snapshot);
+    for meter in &meters {
+        let name = name_cell(meter_mark(meter.state.as_deref()), &meter.provider, ascii);
+        // The server's stale word, never a TUI threshold: only a
+        // reading the server marks stale carries it.
+        let old = if meter.stale {
+            format!(", {}", words::OLD_DATA)
+        } else {
+            String::new()
+        };
+        let bar = format!(
+            "{} {}",
+            meter_bar(meter.used, tick, ascii),
+            pct_text(meter.used)
+        );
+        let (reading, note) = if wide {
+            (format!("{bar}{old}"), meter.window.clone())
+        } else {
+            (format!("{bar} {}{old}", meter.window), String::new())
+        };
+        // Meters stay neutral unless the server marks the provider
+        // low or exhausted; the tone never comes from a threshold.
+        let tone = match meter_tone(meter.state.as_deref()) {
+            Some("low") => crate::theme::Tone::Warn,
+            Some("exhausted") => crate::theme::Tone::Err,
+            _ => crate::theme::Tone::Text,
+        };
+        rows.push(LimitRow {
+            name,
+            reading,
+            note,
+            span: LimitSpan::Cells,
+            tone,
+        });
+    }
+    let sentences = card_rows(snapshot, !meters.is_empty());
+    for (label, sentence) in sentences {
+        let name = format!("  {label}");
+        rows.push(LimitRow {
+            name,
+            reading: sentence,
+            note: String::new(),
+            span: if wide {
+                LimitSpan::ReadingNote
+            } else {
+                LimitSpan::Cells
+            },
+            tone: crate::theme::Tone::Text,
+        });
+    }
+    // The starts line reads once: the pipeline strip already names
+    // it at the wide width, so the table keeps it only below that.
+    if !wide {
+        if let Some(starts) = starts_line(snapshot) {
+            rows.push(LimitRow {
+                name: String::new(),
+                reading: starts,
+                note: String::new(),
+                span: LimitSpan::All,
+                tone: crate::theme::Tone::Text,
+            });
+        }
+    }
+    rows
+}
+
+/// The four card sentences in card order: the server's `so_what`,
+/// the data-problem note when the backing source is unreadable, or
+/// the no-reading value. The `meter_drawn` rule keeps a tick clause
+/// only where a meter is drawn (see [`card_sentence`]).
+fn card_rows(snapshot: &Snapshot, meter_drawn: bool) -> [(String, String); 4] {
     let limits = snapshot.limits.as_ref();
     let provider = card_sentence(
         limits.and_then(|limits| limits.provider.so_what.as_deref()),
@@ -149,128 +370,38 @@ fn limit_lines(snapshot: &Snapshot, meter_drawn: bool) -> [String; 4] {
         ("github".to_string(), detail)
     });
     [
-        card_line(
-            words::CARD_PROVIDER,
-            provider,
-            error_of("quota", &snapshot.quota),
+        (
+            words::CARD_PROVIDER.to_string(),
+            sentence_or_note(provider, error_of("quota", &snapshot.quota)),
         ),
-        card_line(words::CARD_GITHUB, github, github_missing),
-        card_line(words::CARD_SLOTS, slots, slots_missing),
-        card_line(words::CARD_DISK, disk, error_of("disk", &snapshot.disk)),
+        (
+            words::CARD_GITHUB.to_string(),
+            sentence_or_note(github, github_missing),
+        ),
+        (
+            words::CARD_SLOTS.to_string(),
+            sentence_or_note(slots, slots_missing),
+        ),
+        (
+            words::CARD_DISK.to_string(),
+            sentence_or_note(disk, error_of("disk", &snapshot.disk)),
+        ),
     ]
 }
 
-/// The meter width both glyph sets share: ten cells, so one cell is
-/// ten percent and the fill math stays exact on whole tens.
-const METER_WIDTH: usize = 10;
-
-/// The provider states that tone a meter: the server's `low` reads
-/// its word back, `exhausted` reads its own. Any other state
-/// (including a missing one) leaves the meter neutral, never toned
-/// by a threshold in the TUI.
-fn meter_tone(state: Option<&str>) -> Option<&str> {
-    match state {
-        Some("low") => Some("low"),
-        Some("exhausted") => Some("exhausted"),
-        _ => None,
-    }
-}
-
-/// A neutral bar for a sent percent with the sent allowance tick:
-/// unicode fills `█` over `░`, ASCII wraps `[#` over `-` in
-/// brackets, and the tick reads as `|` over whichever cell it lands
-/// on. Bar math is rendering, not derivation: the percent and the
-/// tick both arrive ready made, and the bar only draws them.
-fn meter_bar(pct: f64, tick: Option<f64>, ascii: bool) -> String {
-    let width = METER_WIDTH as f64;
-    let fill = (pct / 100.0 * width).round().clamp(0.0, width) as usize;
-    let tick_at = tick.map(|line| (line / 100.0 * width).round().clamp(1.0, width) as usize);
-    let mut cells = String::new();
-    for cell in 1..=METER_WIDTH {
-        if tick_at == Some(cell) {
-            cells.push('|');
-        } else if cell <= fill {
-            cells.push(if ascii { '#' } else { '█' });
-        } else {
-            cells.push(if ascii { '-' } else { '░' });
+/// One card's reading: its sentence, its data-problem note when the
+/// backing source is unreadable, or the no-reading value. Never an
+/// error and never a guessed number.
+fn sentence_or_note(sentence: Option<String>, missing: Option<(String, Option<String>)>) -> String {
+    if let Some(text) = sentence {
+        if !text.is_empty() {
+            return text;
         }
     }
-    if ascii {
-        format!("[{cells}]")
-    } else {
-        cells
+    if let Some((section, error)) = missing.as_ref() {
+        return words::data_problem_card_line(section, error.as_deref());
     }
-}
-
-/// A sent percent in display form: whole reads whole, anything else
-/// reads one decimal. Mirrors the server's tick text, which trims
-/// the same way.
-fn pct_text(pct: f64) -> String {
-    if pct.fract() == 0.0 {
-        format!("{:.0}%", pct)
-    } else {
-        format!("{pct:.1}%")
-    }
-}
-
-/// One provider meter row per sent window reading: the provider
-/// name, its bar, its percent of cap and the tick, toned only by the
-/// provider's sent state and marked with the server's `old data`
-/// word when the server marks the reading stale. Providers sort by
-/// name and windows by id, so the rows render deterministically. A
-/// provider with no usable window draws no meter: no reading, no
-/// invented number. The tick is the provider card's `low_pct`; with
-/// none sent the bar draws without it.
-fn provider_meters(snapshot: &Snapshot, ascii: bool) -> Vec<String> {
-    let quota = match snapshot.quota.as_ref() {
-        Some(Section::Data(quota)) => quota,
-        _ => return Vec::new(),
-    };
-    let tick = snapshot
-        .limits
-        .as_ref()
-        .and_then(|limits| limits.provider.low_pct)
-        .filter(|line| line.is_finite());
-    let mut rows = Vec::new();
-    for (name, provider) in &quota.providers {
-        let usable: Vec<(&String, f64)> = provider
-            .windows
-            .iter()
-            .filter_map(|(window, reading)| {
-                let used = reading.used_pct?;
-                if !used.is_finite() {
-                    return None;
-                }
-                Some((window, used))
-            })
-            .collect();
-        if usable.is_empty() {
-            continue;
-        }
-        let tone = meter_tone(provider.state.as_deref())
-            .map(|tone| format!(" ({tone})"))
-            .unwrap_or_default();
-        // The server's stale word, never a TUI threshold: only a
-        // reading the server marks stale carries it.
-        let old = if provider.stale == Some(true) {
-            format!(", {}", words::OLD_DATA)
-        } else {
-            String::new()
-        };
-        for (window, used) in &usable {
-            let label = if usable.len() == 1 {
-                clean(name)
-            } else {
-                format!("{} ({})", clean(name), clean(window))
-            };
-            rows.push(format!(
-                "{label} {} {} of cap{tone}{old}",
-                meter_bar(*used, tick, ascii),
-                pct_text(*used)
-            ));
-        }
-    }
-    rows
+    words::NOT_REPORTED.to_string()
 }
 
 /// The starts line from the drive section's own counts (`N of M
@@ -292,54 +423,28 @@ pub fn starts_line(snapshot: &Snapshot) -> Option<String> {
     Some(words::starts_line(&today, &max))
 }
 
-/// The pipeline counts from the server's pipeline section, in
-/// `STAGES` pipeline order. The server computes the counts once and
-/// the terminal reads the same field as the web dashboard, never
-/// counting rows itself, so no count shows that the server did not
-/// send. A stage the server never saw reads nowhere, never as a
-/// guessed row. A missing, errored or partial section reads as the
-/// no-reading value, never as guessed counts.
-pub fn pipeline_line(snapshot: &Snapshot) -> String {
-    let not_reported = format!("{}: {}", words::PIPELINE_LABEL, words::NOT_REPORTED);
-    let total = match snapshot.pipeline.as_ref() {
-        Some(Section::Data(value)) => value.get("total"),
-        _ => None,
-    };
-    let Some(total) = total.and_then(|total| total.as_object()) else {
-        return not_reported;
-    };
-    // Sized from the stages table, never a second literal: a new
-    // stage compiles into a wider read, and an unknown sent stage
-    // counts nowhere.
-    let mut parts = Vec::with_capacity(words::STAGES.len());
-    for stage in words::STAGES {
-        match total.get(stage).and_then(|value| value.as_u64()) {
-            Some(count) => parts.push(format!("{stage} {count}")),
-            None => return not_reported,
+/// The Limits detail sentences for the focused pane: one sentence
+/// per card that carries one, in card order. When Limits holds focus
+/// its `so_what` sentences move to the fixed detail line, so the
+/// rows never move with the selection.
+pub fn detail_sentences(snapshot: &Snapshot) -> Vec<String> {
+    let limits = snapshot.limits.as_ref();
+    [
+        limits.and_then(|limits| limits.provider.so_what.as_deref()),
+        limits.and_then(|limits| limits.github.so_what.as_deref()),
+        limits.and_then(|limits| limits.slots.so_what.as_deref()),
+        limits.and_then(|limits| limits.disk.so_what.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|sentence| {
+        let sentence = clean(sentence?);
+        if sentence.is_empty() {
+            None
+        } else {
+            Some(sentence)
         }
-    }
-    format!("{}: {}", words::PIPELINE_LABEL, parts.join(" "))
-}
-
-/// The Limits pane content rows (the Home frame adds the title):
-/// the provider meters, one sentence per metered card, the starts
-/// line and the pipeline counts. The verdict chips stay out: the
-/// header chip line already carries them, so the screen names each
-/// chip once.
-pub fn home_limits_block(snapshot: &Snapshot, ascii: bool) -> Vec<String> {
-    let mut rows = Vec::new();
-    let meters = provider_meters(snapshot, ascii);
-    rows.extend(meters.iter().cloned());
-    let [provider, github, slots, disk] = limit_lines(snapshot, !meters.is_empty());
-    rows.push(provider);
-    rows.push(github);
-    rows.push(slots);
-    if let Some(starts) = starts_line(snapshot) {
-        rows.push(starts);
-    }
-    rows.push(disk);
-    rows.push(pipeline_line(snapshot));
-    rows
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -390,28 +495,63 @@ mod t4_tests {
     }
 
     #[test]
-    fn limit_lines_carry_one_sentence_per_metered_card() {
+    fn table_rows_carry_one_sentence_per_metered_card() {
         let doc = fixture_snapshot();
-        let [provider, github, slots, disk] = limit_lines(&doc, true);
+        let rows = table_rows(&doc, false, false);
+        let by_name = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("no {name:?} row, got {rows:?}"))
+        };
+        let provider = by_name("  provider");
         assert!(
-            provider.starts_with("provider: New starts use provider-a."),
+            provider.reading.starts_with("New starts use provider-a."),
             "provider sentence, got {provider:?}"
         );
         assert!(
-            provider.contains("The tick marks the 90% line"),
+            provider.reading.contains("The tick marks the 90% line"),
             "the drawn meter keeps its tick clause, got {provider:?}"
         );
         assert_eq!(
-            github, "github: Pacing is normal.",
-            "github sentence, got {github:?}"
+            by_name("  github").reading,
+            "Pacing is normal.",
+            "github sentence"
         );
         assert_eq!(
-            slots, "slots: Room for 4 more agents.",
-            "slots shows the sentence without its dangling tick clause, got {slots:?}"
+            by_name("  slots").reading,
+            "Room for 4 more agents.",
+            "slots shows the sentence without its dangling tick clause"
         );
         assert_eq!(
-            disk, "disk: The /state disk is 45% full.",
-            "disk sentence, got {disk:?}"
+            by_name("  disk").reading,
+            "The /state disk is 45% full.",
+            "disk sentence"
+        );
+        assert!(
+            rows.iter()
+                .filter(|row| !row.name.is_empty())
+                .all(|row| row.span == LimitSpan::Cells),
+            "narrow sentences read one cell per column, got {rows:?}"
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row.span == LimitSpan::All).count(),
+            1,
+            "only the starts line spans every column, got {rows:?}"
+        );
+        let wide = table_rows(&doc, false, true);
+        assert!(
+            wide.iter()
+                .filter(|row| row.span == LimitSpan::Cells)
+                .count()
+                == 2,
+            "only the meters keep separate note cells at 120, got {wide:?}"
+        );
+        assert!(
+            wide.iter()
+                .skip(2)
+                .take(4)
+                .all(|row| row.span == LimitSpan::ReadingNote),
+            "sentences span reading and note at 120, got {wide:?}"
         );
     }
 
@@ -460,47 +600,48 @@ mod t4_tests {
     }
 
     #[test]
-    fn provider_meters_draw_the_sent_percent_with_the_sent_tick() {
+    fn meters_draw_the_sent_percent_with_the_sent_tick() {
         let doc = fixture_snapshot();
-        let rows = provider_meters(&doc, false);
+        let rows = table_rows(&doc, false, false);
+        assert_eq!(rows[0].name, "\u{2713} provider-a");
+        assert_eq!(rows[0].reading, "\u{2588}\u{2588}\u{2588}\u{2588}\u{2591}\u{2591}\u{2591}\u{2591}\u{254e}\u{2591} 42% weekly");
+        assert_eq!(rows[1].name, "\u{25b2} provider-b");
         assert_eq!(
-            rows,
-            vec![
-                "provider-a ████░░░░|░ 42% of cap".to_string(),
-                "provider-b ████████|░ 88% of cap (low), old data".to_string(),
-            ],
-            "unicode meters, got {rows:?}"
+            rows[1].reading,
+            "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{254e}\u{2591} 88% daily, old data"
         );
-        let rows = provider_meters(&doc, true);
+        let rows = table_rows(&doc, true, false);
+        assert_eq!(rows[0].name, "v provider-a");
+        assert_eq!(rows[0].reading, "####....:. 42% weekly");
+        assert_eq!(rows[1].name, "^ provider-b");
+        assert_eq!(rows[1].reading, "########:. 88% daily, old data");
+        let wide = table_rows(&doc, false, true);
         assert_eq!(
-            rows,
-            vec![
-                "provider-a [####----|-] 42% of cap".to_string(),
-                "provider-b [########|-] 88% of cap (low), old data".to_string(),
-            ],
-            "ascii meters, got {rows:?}"
+            wide[0].reading,
+            "\u{2588}\u{2588}\u{2588}\u{2588}\u{2591}\u{2591}\u{2591}\u{2591}\u{254e}\u{2591} 42%"
         );
+        assert_eq!(wide[0].note, "weekly");
     }
 
     #[test]
     fn a_stale_reading_carries_the_server_word_and_a_fresh_one_does_not() {
         let doc = fixture_snapshot();
-        let rows = provider_meters(&doc, false);
+        let rows = table_rows(&doc, false, false);
         assert!(
-            rows[1].ends_with(", old data"),
+            rows[1].reading.ends_with(", old data"),
             "the stale provider-b reading is marked, got {rows:?}"
         );
         assert!(
-            !rows[0].contains("old data"),
+            !rows[0].reading.contains("old data"),
             "the fresh provider-a reading stays unmarked, got {rows:?}"
         );
         let mut fresh = fixture_value();
         fresh["quota"]["providers"]["provider-b"]["stale"] = serde_json::json!(false);
         let fresh: Snapshot = serde_json::from_value(fresh).expect("fresh parses");
         assert!(
-            provider_meters(&fresh, false)
+            table_rows(&fresh, false, false)
                 .iter()
-                .all(|row| !row.contains("old data")),
+                .all(|row| !row.reading.contains("old data")),
             "a cleared stale flag clears the mark"
         );
         let mut missing = fixture_value();
@@ -510,9 +651,9 @@ mod t4_tests {
             .remove("stale");
         let missing: Snapshot = serde_json::from_value(missing).expect("missing parses");
         assert!(
-            provider_meters(&missing, false)
+            table_rows(&missing, false, false)
                 .iter()
-                .all(|row| !row.contains("old data")),
+                .all(|row| !row.reading.contains("old data")),
             "a missing stale flag reads as fresh"
         );
     }
@@ -526,14 +667,19 @@ mod t4_tests {
         // A high percent with a calm state stays neutral: the bar
         // never tones from a threshold, and the fill clamps to the
         // width instead of running past it.
-        assert_eq!(meter_bar(99.0, Some(90.0), false), "████████|█");
-        assert_eq!(meter_bar(5.0, None, true), "[#---------]");
+        assert_eq!(meter_bar(99.0, Some(90.0), false), "████████╎█");
+        assert_eq!(meter_bar(5.0, None, true), "#.........");
         let doc = fixture_snapshot();
-        let rows = provider_meters(&doc, false);
+        let rows = table_rows(&doc, false, false);
         assert!(
-            rows[0].ends_with("of cap") && !rows[0].contains('('),
-            "an ok provider reads neutral, got {:?}",
-            rows[0]
+            rows[0].name.starts_with("\u{2713} "),
+            "an ok provider reads its check, got {:?}",
+            rows[0].name
+        );
+        assert!(
+            rows[1].name.starts_with("\u{25b2} "),
+            "a low provider reads its warning, got {:?}",
+            rows[1].name
         );
     }
 
@@ -542,13 +688,15 @@ mod t4_tests {
         let mut value = fixture_value();
         value["quota"]["providers"]["provider-a"]["windows"] = serde_json::json!({});
         let doc: Snapshot = serde_json::from_value(value).expect("windowless parses");
-        let rows = provider_meters(&doc, false);
+        let rows = table_rows(&doc, false, false);
         assert_eq!(
-            rows.len(),
+            rows.iter()
+                .filter(|row| row.span == LimitSpan::Cells && row.name.contains("provider-"))
+                .count(),
             1,
             "only the readable provider meters, got {rows:?}"
         );
-        assert!(rows[0].starts_with("provider-b"), "got {rows:?}");
+        assert!(rows[0].name.ends_with("provider-b"), "got {rows:?}");
     }
 
     #[test]
@@ -557,15 +705,20 @@ mod t4_tests {
         value["quota"]["providers"]["provider-a"]["windows"]["daily"] =
             serde_json::json!({"used_pct": 10.0});
         let doc: Snapshot = serde_json::from_value(value).expect("two windows parse");
-        let rows = provider_meters(&doc, false);
+        let narrow = table_rows(&doc, false, false);
         assert!(
-            rows.iter().any(|row| row.starts_with("provider-a (daily)")),
-            "windows disambiguate, got {rows:?}"
+            narrow.iter().any(|row| row.reading.contains("daily")),
+            "the window rides the reading below 120, got {narrow:?}"
         );
         assert!(
-            rows.iter()
-                .any(|row| row.starts_with("provider-a (weekly)")),
-            "windows disambiguate, got {rows:?}"
+            narrow.iter().any(|row| row.reading.contains("weekly")),
+            "every window reads its own row, got {narrow:?}"
+        );
+        let wide = table_rows(&doc, false, true);
+        assert!(
+            wide.iter()
+                .any(|row| row.note == "daily" && row.name.ends_with("provider-a")),
+            "the window rides the note at 120, got {wide:?}"
         );
     }
 
@@ -575,9 +728,14 @@ mod t4_tests {
         if let Some(limits) = doc.limits.as_mut() {
             limits.provider.low_pct = None;
         }
-        let rows = provider_meters(&doc, false);
+        let rows = table_rows(&doc, false, false);
+        let meters = rows
+            .iter()
+            .filter(|row| row.name.contains("provider-"))
+            .collect::<Vec<_>>();
+        assert!(!meters.is_empty(), "meters still draw, got {rows:?}");
         assert!(
-            rows.iter().all(|row| !row.contains('|')),
+            meters.iter().all(|row| !row.reading.contains('\u{254e}')),
             "no tick sent means no tick drawn, got {rows:?}"
         );
     }
@@ -588,18 +746,19 @@ mod t4_tests {
         if let Some(limits) = doc.limits.as_mut() {
             limits.provider.so_what = None;
         }
-        let [provider, _, _, _] = limit_lines(&doc, false);
+        let rows = table_rows(&doc, false, false);
+        let provider = rows
+            .iter()
+            .find(|row| row.name == "  provider")
+            .expect("provider card reads its note");
         assert_eq!(
-            provider,
-            format!(
-                "provider: {}",
-                words::data_problem_card_line("quota", Some("boom"))
-            ),
+            provider.reading,
+            words::data_problem_card_line("quota", Some("boom")),
             "provider card names its short note, got {provider:?}"
         );
         assert!(
-            provider_meters(&doc, false).is_empty(),
-            "no reading means no meter"
+            rows.iter().all(|row| !row.name.contains("provider-")),
+            "no reading means no meter, got {rows:?}"
         );
     }
 
@@ -612,23 +771,28 @@ mod t4_tests {
         if let Some(limits) = doc.limits.as_mut() {
             limits.github.so_what = None;
         }
-        let [_, github, _, _] = limit_lines(&doc, false);
+        let rows = table_rows(&doc, false, false);
+        let github = rows
+            .iter()
+            .find(|row| row.name == "  github")
+            .expect("github card reads its note");
         assert_eq!(
-            github,
-            format!(
-                "github: {}",
-                words::data_problem_card_line("github", Some("boom"))
-            ),
+            github.reading,
+            words::data_problem_card_line("github", Some("boom")),
             "github card names its note on the shared stem, got {github:?}"
         );
         let mut unstringed = fixture_with("github", serde_json::json!({"error": 500}));
         if let Some(limits) = unstringed.limits.as_mut() {
             limits.github.so_what = None;
         }
-        let [_, github, _, _] = limit_lines(&unstringed, false);
+        let rows = table_rows(&unstringed, false, false);
+        let github = rows
+            .iter()
+            .find(|row| row.name == "  github")
+            .expect("github card reads its note");
         assert_eq!(
-            github,
-            format!("github: {}", words::data_problem_card_line("github", None)),
+            github.reading,
+            words::data_problem_card_line("github", None),
             "a non-string body names no detail, got {github:?}"
         );
     }
@@ -637,19 +801,26 @@ mod t4_tests {
     fn a_missing_limits_section_reads_as_no_reading() {
         let mut doc = fixture_snapshot();
         doc.limits = None;
-        let [provider, github, slots, disk] = limit_lines(&doc, false);
-        for line in [&provider, &github, &slots, &disk] {
-            assert!(
-                line.ends_with(words::NOT_REPORTED),
-                "missing reads as no reading, got {line:?}"
+        let rows = table_rows(&doc, false, false);
+        for row in rows.iter().filter(|row| row.span != LimitSpan::All) {
+            if row.name.contains("provider-") {
+                continue;
+            }
+            assert_eq!(
+                row.reading,
+                words::NOT_REPORTED,
+                "missing reads as no reading, got {row:?}"
             );
         }
         // The quota readings survive without the limits card, so the
         // bars still draw; only the tick is gone with the card.
-        let rows = provider_meters(&doc, false);
-        assert_eq!(rows.len(), 2, "bars need no limits card, got {rows:?}");
+        let meters = rows
+            .iter()
+            .filter(|row| row.name.contains("provider-"))
+            .collect::<Vec<_>>();
+        assert_eq!(meters.len(), 2, "bars need no limits card, got {rows:?}");
         assert!(
-            rows.iter().all(|row| !row.contains('|')),
+            meters.iter().all(|row| !row.reading.contains('\u{254e}')),
             "no tick without the limits card, got {rows:?}"
         );
     }
@@ -677,103 +848,52 @@ mod t4_tests {
     }
 
     #[test]
-    fn pipeline_line_counts_every_stage_in_pipeline_order() {
+    fn the_table_rows_order_meters_sentences_starts_with_no_chips() {
         let doc = fixture_snapshot();
-        assert_eq!(
-            pipeline_line(&doc),
-            "pipeline: queued 2 blocked 1 working 2 in review 1 fixing 1 shipping 1 merged 1",
-            "pipeline counts in STAGES order"
-        );
-    }
-
-    #[test]
-    fn pipeline_line_ignores_stages_the_server_never_saw() {
-        let mut value = fixture_value();
-        value["pipeline"]["total"]["limbo"] = serde_json::json!(9);
-        let doc: Snapshot = serde_json::from_value(value).expect("unknown stage parses");
-        assert_eq!(
-            pipeline_line(&doc),
-            "pipeline: queued 2 blocked 1 working 2 in review 1 fixing 1 shipping 1 merged 1",
-            "unknown stages count nowhere"
-        );
-    }
-
-    #[test]
-    fn an_unreadable_pipeline_reads_as_no_reading() {
-        let doc = fixture_with("pipeline", serde_json::json!({"error": "boom"}));
-        assert_eq!(
-            pipeline_line(&doc),
-            "pipeline: not reported",
-            "no guessed counts on an unreadable pipeline"
-        );
-        let mut missing = fixture_snapshot();
-        missing.pipeline = None;
-        assert_eq!(
-            pipeline_line(&missing),
-            "pipeline: not reported",
-            "no guessed counts on a missing pipeline"
-        );
-    }
-
-    #[test]
-    fn a_partial_pipeline_reads_as_no_reading() {
-        // A total missing one stage is not a count the server sent:
-        // the line reads as no reading instead of guessing the gap.
-        let mut value = fixture_value();
-        value["pipeline"]["total"]
-            .as_object_mut()
-            .unwrap()
-            .remove("queued");
-        let doc: Snapshot = serde_json::from_value(value).expect("partial pipeline parses");
-        assert_eq!(
-            pipeline_line(&doc),
-            "pipeline: not reported",
-            "no guessed counts on a partial pipeline"
-        );
-    }
-
-    #[test]
-    fn the_limits_block_orders_meters_sentences_starts_pipeline_with_no_chips() {
-        let doc = fixture_snapshot();
-        let rows = home_limits_block(&doc, false);
-        let text = rows.join("\n");
+        let rows = table_rows(&doc, false, false);
         // The N1 rule: the header chip line already carries the
-        // chips, so the block names each chip nowhere.
+        // chips, so the rows name no chip nowhere.
+        let text = rows
+            .iter()
+            .map(|row| format!("{} {}", row.name, row.reading))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            !text.contains('['),
-            "no chip brackets reach the Limits block, got {text:?}"
+            !text.contains('[') && !text.contains(']'),
+            "no chip brackets reach the Limits rows, got {text:?}"
         );
-        for marker in [
-            "provider-a ████░░░░|░ 42% of cap",
-            "provider-b ████████|░ 88% of cap (low), old data",
-            "provider: New starts use provider-a.",
-            "github: Pacing is normal.",
-            "slots: Room for 4 more agents.",
-            "4 of 50 starts today",
-            "disk: The /state disk is 45% full.",
-            "pipeline: queued 2",
-        ] {
-            assert!(
-                text.contains(marker),
-                "block names {marker:?}, got {text:?}"
-            );
-        }
-        let positions: Vec<usize> = [
-            "provider-a █",
-            "provider-b █",
-            "provider: New starts",
-            "github: Pacing",
-            "slots: Room",
-            "4 of 50 starts today",
-            "disk: The /state",
-            "pipeline: queued",
-        ]
-        .iter()
-        .map(|marker| text.find(marker).unwrap_or(usize::MAX))
-        .collect();
-        let mut ordered = positions.clone();
-        ordered.sort();
-        assert_eq!(positions, ordered, "block order, got {text:?}");
+        assert!(
+            !text.contains("pipeline:"),
+            "the strip owns the pipeline counts now, got {text:?}"
+        );
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "\u{2713} provider-a",
+                "\u{25b2} provider-b",
+                "  provider",
+                "  github",
+                "  slots",
+                "  disk",
+                "",
+            ],
+            "meters, sentences, then the starts line, got {names:?}"
+        );
+        assert_eq!(
+            rows.last().map(|row| (row.reading.as_str(), row.span)),
+            Some(("4 of 50 starts today", LimitSpan::All)),
+            "the starts line spans the table, got {rows:?}"
+        );
+        // At the wide width the pipeline strip already names the
+        // starts line, so the table reads it once by leaving it out.
+        let wide_rows = table_rows(&doc, false, true);
+        assert!(
+            wide_rows
+                .iter()
+                .all(|row| row.reading != "4 of 50 starts today"),
+            "wide tables leave the starts line to the strip, got {wide_rows:?}"
+        );
     }
 
     #[test]
@@ -793,14 +913,14 @@ mod t4_tests {
                 limits.slots.so_what = None;
                 limits.disk.so_what = None;
             }
-            let [_, _, slots, disk] = limit_lines(&doc, false);
-            let line = if card == "slots" { slots } else { disk };
+            let rows = table_rows(&doc, false, false);
+            let line = rows
+                .iter()
+                .find(|row| row.name == format!("  {card}"))
+                .unwrap_or_else(|| panic!("no {card} row, got {rows:?}"));
             assert_eq!(
-                line,
-                format!(
-                    "{card}: {}",
-                    words::data_problem_card_line(section, Some("boom"))
-                ),
+                line.reading,
+                words::data_problem_card_line(section, Some("boom")),
                 "an errored {errored} reads as the {card} note"
             );
         }
@@ -812,10 +932,14 @@ mod t4_tests {
         if let Some(limits) = doc.limits.as_mut() {
             limits.slots.so_what = Some("Room for 4 more agents.\u{8}".to_string());
         }
-        let [_, _, slots, _] = limit_lines(&doc, false);
+        let rows = table_rows(&doc, false, false);
+        let slots = rows
+            .iter()
+            .find(|row| row.name == "  slots")
+            .expect("slots card reads");
         assert!(
-            !slots.contains('\u{8}'),
-            "no control byte reaches a card line, got {slots:?}"
+            !slots.reading.contains('\u{8}'),
+            "no control byte reaches a card reading, got {slots:?}"
         );
     }
 }

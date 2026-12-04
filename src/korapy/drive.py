@@ -7618,7 +7618,8 @@ def production_reprompt_resume(
     the unit name of the resumed reviewer with the budget note. The
     resume goes through `launch.resume`
     with role reviewer (read-only preserved, like every reviewer
-    resume), the store-backed hold check, and the production seams;
+    resume), the store-backed hold check, and the production seams,
+    recording the loop as its starter (`started_by="loop"`);
     a held ticket or a missing session raises before anything is
     made, and the caller keeps the skip. `tgt` is the already-resolved
     launch target, so this never resolves settings twice. `hold_labels`
@@ -7663,6 +7664,7 @@ def production_reprompt_resume(
             usage=disk.production_usage,
             host_ledger_fn=host_ledger.ensure,
             git=worktrees.git,
+            started_by="loop",
             expect_session=expect_session,
         )
         return unit
@@ -7830,7 +7832,9 @@ def production_launcher(
     answers with one Findings comment instead of a change; `review`
     launches with the reviewer role and the worker id as its author,
     which the prompt carries to record time; `resume` relaunches the
-    holder's session with the fix message. The
+    holder's session with the fix message. Every start records the
+    loop as its starter (`started_by="loop"`), so the snapshot tells
+    loop starts from hand starts. The
     target resolves from the project's ops root, and the unit starts
     through `launch.launch` (or `launch.resume`) with the production
     seams. A review without an author, a resume without the store-backed
@@ -7885,6 +7889,7 @@ def production_launcher(
                 usage=disk.production_usage,
                 host_ledger_fn=host_ledger.ensure,
                 idle=idle,
+                started_by="loop",
             )
             return unit, note
         if kind == "resume":
@@ -7908,6 +7913,7 @@ def production_launcher(
                 host_ledger_fn=host_ledger.ensure,
                 git=worktrees.git,
                 idle=idle,
+                started_by="loop",
             )
             return unit, note
         worker_role = "research" if kind == "research" else "worker"
@@ -7923,6 +7929,7 @@ def production_launcher(
             usage=disk.production_usage,
             host_ledger_fn=host_ledger.ensure,
             idle=idle,
+            started_by="loop",
         )
         return unit, note
 

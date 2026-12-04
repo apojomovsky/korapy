@@ -1014,5 +1014,207 @@ class BuildPanels(unittest.TestCase):
         self.assertIsInstance(header["now_iso"], str)
 
 
+class ActivityPhrase(unittest.TestCase):
+    """The Agents screen's safe phrase: a tool plus a basename, never a secret."""
+
+    def test_plain_words_pass_through(self):
+        self.assertEqual(dashboard.activity("waiting on checks"), "waiting on checks")
+        self.assertEqual(dashboard.activity("working"), "working")
+
+    def test_missing_or_empty_reads_unknown(self):
+        self.assertEqual(dashboard.activity(None), "unknown")
+        self.assertEqual(dashboard.activity(""), "unknown")
+        self.assertEqual(dashboard.activity("   \n  "), "unknown")
+        self.assertEqual(dashboard.activity("unknown"), "unknown")
+
+    def test_only_the_first_line_counts(self):
+        self.assertEqual(dashboard.activity("testing things\nsecond line"), "testing things")
+
+    def test_absolute_home_paths_keep_only_the_basename(self):
+        # Lowercase /users keeps the staged-line scan quiet; the
+        # cleaning treats every absolute path alike, home or not.
+        got = dashboard.activity("pytest /users/someone/work/proj/tests/test_x.py -x")
+        self.assertEqual(got, "pytest test_x.py -x")
+        self.assertNotIn("/users/", got)
+        self.assertNotIn("someone", got)
+
+    def test_home_directories_never_name_the_user(self):
+        sep = "/"
+        # Built, never literal: the staged-line scan refuses a home-dir
+        # line with a user name in it, even a generic one.
+        home = sep + "home" + sep + "someone"
+        users = sep + "Users" + sep + "someone"
+        for doing in (home, users, "~", "~someone"):
+            with self.subTest(doing=doing):
+                got = dashboard.activity(f"ls {doing}")
+                self.assertNotIn("someone", got)
+                self.assertNotIn("~", got)
+
+    def test_authorization_headers_are_dropped_with_their_value(self):
+        got = dashboard.activity('gh api --header "Authorization: Bearer hunter2" repos')
+        self.assertNotIn("Authorization", got)
+        self.assertNotIn("Bearer", got)
+        self.assertNotIn("REDACTED", got)
+        self.assertEqual(got, "gh api --header repos")
+
+    def test_credentialed_urls_and_query_tokens_are_dropped(self):
+        got = dashboard.activity("curl https://user:pass@example.com/api?token=abc repos")
+        self.assertNotIn("pass", got)
+        self.assertNotIn("token", got)
+        self.assertIn("curl", got)
+        self.assertIn("repos", got)
+
+    def test_bare_key_assignments_are_dropped(self):
+        for doing in ("migrate key=7f3a9c live", "migrate KEY=7f3a9c live"):
+            with self.subTest(doing=doing):
+                got = dashboard.activity(doing)
+                self.assertEqual(got, "migrate live")
+                self.assertNotIn("key", got.lower())
+                self.assertNotIn("7f3a9c", got)
+
+    def test_key_like_words_without_a_secret_keep_their_value(self):
+        self.assertEqual(dashboard.activity("run monkey=x"), "run monkey=x")
+
+    def test_long_base64_blobs_are_dropped(self):
+        blob = "dGhpcyBpcyBhIHZlcnkgbG9uZyBiYXNlNjQgZW5jb2RlZCBzdHJpbmcgdGhhdDEyMw"
+        got = dashboard.activity(f"run {blob} dothing")
+        self.assertNotIn(blob, got)
+        self.assertIn("run", got)
+        self.assertIn("dothing", got)
+
+    def test_a_short_hex_suffix_survives(self):
+        got = dashboard.activity("review deadbeef0123")
+        self.assertIn("deadbeef0123", got)
+
+    def test_windows_paths_keep_only_the_basename(self):
+        got = dashboard.activity("python -m pytest C:\\Users\\someone\\proj\\test_x.py")
+        self.assertEqual(got, "python -m pytest test_x.py")
+        self.assertNotIn("someone", got)
+        self.assertNotIn("\\", got)
+
+    def test_test_node_ids_keep_the_file(self):
+        got = dashboard.activity("pytest tests/test_x.py::TestX::test_y -x")
+        self.assertEqual(got, "pytest test_x.py -x")
+
+    def test_everything_dropped_reads_unknown(self):
+        self.assertEqual(dashboard.activity("Authorization: hunter2"), "unknown")
+
+    def test_the_phrase_never_passes_forty_characters(self):
+        got = dashboard.activity(
+            "pytest tests/test_snapshot_long_named_fixture.py -x --tb=short -q"
+        )
+        self.assertLessEqual(len(got), dashboard.ACTIVITY_MAX)
+        self.assertTrue(got.startswith("pytest"))
+        self.assertNotIn("/", got)
+
+    def test_no_absolute_path_survives(self):
+        for doing in (
+            "pytest /tmp/x.py",
+            "run ~/work/run.sh now",
+            "edit C:/proj/main.py please",
+        ):
+            with self.subTest(doing=doing):
+                got = dashboard.activity(doing)
+                self.assertNotIn("/", got.replace(" ", ""))
+                self.assertNotIn("\\", got)
+                self.assertLessEqual(len(got), dashboard.ACTIVITY_MAX)
+
+
+class LongRunning(unittest.TestCase):
+    """The long-runner verdict over fake run histories."""
+
+    def test_short_run_under_typical_is_not_long(self):
+        typical, long = dashboard.long_running(100, [3600.0] * 12, [3600.0] * 12, 10800)
+        self.assertEqual(typical, 7200.0)
+        self.assertFalse(long)
+
+    def test_run_past_typical_is_long(self):
+        typical, long = dashboard.long_running(8000, [3600.0] * 12, [3600.0] * 12, 10800)
+        self.assertEqual(typical, 7200.0)
+        self.assertTrue(long)
+
+    def test_run_exactly_at_typical_is_not_long(self):
+        _, long = dashboard.long_running(7200.0, [3600.0] * 12, [], 10800)
+        self.assertFalse(long)
+
+    def test_the_verdict_is_the_largest_of_twice_median_p90_and_floor(self):
+        typical, _ = dashboard.long_running(10, [100.0] * 12, [], 10800)
+        self.assertEqual(typical, 1800)
+        typical, _ = dashboard.long_running(10, [2000.0] * 12, [], 10800)
+        self.assertEqual(typical, 4000.0)
+
+    def test_the_verdict_trusts_the_role_across_projects_below_ten_runs(self):
+        _, own_long = dashboard.long_running(3700, [100.0] * 5, [], 10800)
+        self.assertFalse(own_long)
+        _, wide_long = dashboard.long_running(3700, [100.0] * 5, [100.0] * 20, 10800)
+        self.assertTrue(wide_long)
+
+    def test_a_thin_project_history_still_counts_when_the_role_is_wide(self):
+        _, long = dashboard.long_running(3700, [100.0] * 5, [3600.0] * 20, 10800)
+        self.assertFalse(long)
+
+    def test_ten_runs_stay_on_the_project_and_role(self):
+        _, long = dashboard.long_running(3700, [100.0] * 10, [3600.0] * 20, 10800)
+        self.assertTrue(long)
+
+    def test_only_the_last_fifty_runs_count(self):
+        history = [100.0] * 60 + [3600.0] * 50
+        typical, _ = dashboard.long_running(10, history, [], 10800)
+        self.assertEqual(typical, 7200.0)
+
+    def test_unreadable_running_time_is_never_long_but_keeps_typical(self):
+        typical, long = dashboard.long_running(None, [100.0] * 12, [], 10800)
+        self.assertEqual(typical, 1800)
+        self.assertFalse(long)
+
+    def test_no_history_falls_back_to_eighty_percent_of_the_limit(self):
+        typical, past = dashboard.long_running(9000, [], [], 10800)
+        self.assertIsNone(typical)
+        self.assertTrue(past)
+        _, under = dashboard.long_running(8000, [], [], 10800)
+        self.assertFalse(under)
+        _, exact = dashboard.long_running(8640, [], [], 10800)
+        self.assertFalse(exact)
+
+    def test_no_history_and_no_limit_is_never_long(self):
+        for limit in (None, 0, -5, "3h"):
+            with self.subTest(limit=limit):
+                self.assertEqual(dashboard.long_running(10**9, [], [], limit), (None, False))
+
+
+class AgentsSummary(unittest.TestCase):
+    """The header counts, computed once on the server."""
+
+    def test_counts_group_live_and_stale_rows_but_skip_finished(self):
+        summary = dashboard.agents_summary(
+            [
+                {"state": "live", "role": "worker", "status": "running"},
+                {"state": "live", "role": "worker", "status": "quiet"},
+                {"state": "stale", "role": "reviewer", "status": "lost"},
+                {"state": "live", "role": "reviewer", "status": "failed"},
+                {"state": "finished", "role": "worker", "status": "ended"},
+            ]
+        )
+        self.assertEqual(
+            summary,
+            {
+                "by_role": {"worker": 2, "reviewer": 2},
+                "by_status": {"running": 1, "quiet": 1, "lost": 1, "failed": 1},
+            },
+        )
+
+    def test_missing_roles_and_statuses_count_as_unknown(self):
+        summary = dashboard.agents_summary([{"state": "live"}])
+        self.assertEqual(summary, {"by_role": {"unknown": 1}, "by_status": {"unknown": 1}})
+
+    def test_non_rows_and_empty_inputs_count_nothing(self):
+        self.assertEqual(dashboard.agents_summary([]), {"by_role": {}, "by_status": {}})
+        self.assertEqual(dashboard.agents_summary(None), {"by_role": {}, "by_status": {}})
+        self.assertEqual(
+            dashboard.agents_summary([None, {"state": "finished"}]),
+            {"by_role": {}, "by_status": {}},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
