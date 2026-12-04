@@ -538,10 +538,12 @@ meets the threshold: lows alone are merge-ready and stay in the record
 for the coordinator to file as issues. A fresh start never launches on
 a ticket with an open linked pull request.
 
-Restarts and the budget close the loop. The pass restarts work whose
-agent died, subject to `drive.max_starts_per_day` (default 50): real
-starts per UTC calendar day. Resumes and plans never count toward it.
-Once the cap stops a start the pass exits 1; the counter lives in the
+Fresh starts and the budget close the loop.
+`drive.max_starts_per_day` (default 50) caps fresh starts per UTC
+calendar day (`0` disables the cap): only `start` and `research`
+launches count, never a resume, fix, review or restart; plans never
+count. The quota gate and the host budget are the real brakes. Once
+the cap stops a start the pass exits 1; the counter lives in the
 state dir (`drive.starts.json`) beside the journal
 (`drive/journal.jsonl`).
 
@@ -722,7 +724,9 @@ not a failure.
 
 Suites share one test lane across agents on a host: `korapy lane run
 --name tests -- CMD` takes one of `lanes.tests` slots (default 3) and
-runs the command, waiting in a queue otherwise; a wait past
+runs the command, waiting in a queue otherwise, but only when the lane
+switch is set (`LANE=1`, or `KORAPY_LANE=1` in the environment);
+without it the command runs at once with no queue; a wait past
 `lanes.wait_s` exits 75, and the command's exit passes through
 unchanged. `make check` runs the suite once on the pinned interpreter
 (the full matrix stays in CI with `make check MATRIX=1`), and one green

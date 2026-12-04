@@ -67,6 +67,11 @@ class PullRequest(NamedTuple):
     labels: tuple[str, ...]
     checks_state: str  # "passing" | "failing" | "pending" on the head SHA
     merge_sha: str | None  # the merge commit once merged, else None
+    # Epoch seconds of the pull request's creation, else 0.0: the
+    # timeline reads the pull step's open time from here, never from a
+    # sync stamp. A missing or null stamp reads as unknown, never a
+    # guess. Fakes set it explicitly, like the checks count below.
+    opened_at: float = 0.0
     # How many checks on the head SHA are still running. Fakes set it
     # explicitly; the adapter leaves the default and reports the live
     # count through `pending_checks` instead.

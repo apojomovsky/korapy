@@ -62,12 +62,7 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
 
     server_version = "stub"
     snapshot_body = FIXTURE.read_bytes()
-    # The version route reports the schema of the fixture snapshot it
-    # serves: a stale literal would warn for the whole run and pin
-    # the warm-outage case on its warning footer.
-    version_body = (
-        f'{{"api":1,"schema_version":{json.loads(snapshot_body)["schema_version"]}}}'
-    ).encode()
+    version_body = b'{"api":1,"schema_version":13}'
     peek_body = (
         b'{"peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}}'
     )

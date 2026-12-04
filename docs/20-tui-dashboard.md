@@ -120,7 +120,10 @@ and an underline, each formatting only what the snapshot sent:
   `NAME` and `READING` (plus `NOTE` at 120 columns, section 5).
   A worker and a reviewer on one ticket are two rows, each with
   its own `role`; at 120 columns a `DOING` column carries the
-  server-sent doing word. Ended rows fold into one line (`za`
+  server-sent `activity` phrase (never the raw `doing` command
+  line, which may hold home paths or credentials; an older
+  server sends no `activity`, which reads as the empty dot).
+  Ended rows fold into one line (`za`
   unfolds them) and the fold count lives in the bottom-border
   label, as do the scroll counts (`N more`). A meter prints its
   number and its allowance tick (`████░░░░╎░ 42% weekly`); a
@@ -181,7 +184,9 @@ the client.
 
 `Enter` on an agent row opens the full-screen agent view for that
 agent id: the row's facts (status word, ticket, stage, run time),
-the pipeline counts for its ticket, and its peek text. `Enter` on
+the doing line from the screen-safe `activity` phrase (never the
+raw `doing` command line), the pipeline counts for its ticket,
+and its peek text. `Enter` on
 a needs-you item jumps to its agent row first; an item with no
 agent row (a decision, a stuck or failed-checks ticket with no
 live row, a doctor finding) opens the one-screen detail view
@@ -393,12 +398,14 @@ The never-derive rule, enforced there:
   what the server did not send: the Running now title counts the
   listed (server-sent) agent rows, and role tallies will come from
   `agents_summary` in the Agents screen, never from row counting.
-- The schema-13 agent fields travel parsed but unprinted: the
-  screen-safe phrase `activity`, the starter `started_by`, the
+- The schema-13 agent fields travel parsed, and the screen-safe
+  phrase `activity` prints in two places: the Running now `DOING`
+  cell and the agent view doing line (both fall back to the empty
+  dot on older servers). The starter `started_by`, the
   long-runner verdict `typical_s` and `long`, and the
-  `agents_summary` counts. The model carries them for the coming
-  Agents screen, which renders them in a follow-up; until then
-  Running now keeps its current columns and title.
+  `agents_summary` counts stay parsed but unprinted: the model
+  carries them for the coming Agents screen, which renders them
+  in a follow-up.
 - Unknown fields are ignored (the additive-only rule in
   `05-dashboard-api.md` section 4), missing fields deserialize
   as null or absent and render as the no-reading wording in
@@ -753,6 +760,10 @@ as-of title with no residue.
    `role`).
 5. Rendering is pure functions over `&App`, `&Theme`, `&Glyphs`,
    with one `layout` module mapping size and peek state to areas.
+   Every free-text server field passes through the one `clean`
+   sanitiser, which strips control bytes and scrubs absolute home
+   paths to `~` as a second line of defence behind the
+   server-side labels.
 6. A guard, a panic hook and a SIGTERM/SIGHUP/SIGINT watcher
    restore raw mode, the alternate screen and the cursor on every
    exit path except SIGKILL, which cannot be caught.

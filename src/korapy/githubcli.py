@@ -466,6 +466,7 @@ _PR_FIELDS = (
     "merge_sha",
     "checks_pending",
     "body",
+    "opened_at",
 )
 
 
@@ -491,6 +492,7 @@ def _pr_from_payload(repo, number, payload):
         merge_sha = payload["merge_sha"]
         checks_pending = payload["checks_pending"]
         body = payload["body"]
+        opened_at = payload["opened_at"]
         if (
             isinstance(payload["number"], bool)
             or payload["number"] != number
@@ -502,6 +504,8 @@ def _pr_from_payload(repo, number, payload):
         if merge_sha is not None and not isinstance(merge_sha, str):
             return None
         if isinstance(checks_pending, bool) or not isinstance(checks_pending, int):
+            return None
+        if isinstance(opened_at, bool) or not isinstance(opened_at, (int, float)):
             return None
         if not isinstance(body, str):
             return None
@@ -536,6 +540,7 @@ def _pr_from_payload(repo, number, payload):
             merge_sha=merge_sha,
             checks_pending=checks_pending,
             body=body,
+            opened_at=opened_at,
         )
     except (KeyError, TypeError):
         return None

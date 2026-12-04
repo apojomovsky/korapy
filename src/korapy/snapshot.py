@@ -222,7 +222,15 @@ def _ended_runs(registry_view):
     One entry per registry entry that recorded both stamps with a
     positive span: the histories the long-runner verdict reads. Runs
     with unreadable or non-positive spans never judge a live one.
+    Only the newest `dashboard.LONG_RUN_HISTORY` runs per
+    `(project, role)` group are kept, so old regimes never judge a
+    live run while a busy group can never evict a quiet one; the cap
+    itself stays owned by `dashboard`, and this collector only reads
+    it. The verdict slices each group again, so this cap only bounds
+    the histories, never the verdict.
     """
+    from korapy import dashboard
+
     runs = []
     for entry, _state in registry_view or ():
         if not isinstance(entry, dict):
@@ -245,7 +253,14 @@ def _ended_runs(registry_view):
         project = ticket.get("project") if isinstance(ticket, dict) else None
         runs.append((project, entry.get("role"), duration, float(ended)))
     runs.sort(key=lambda run: run[3])
-    return runs
+    capped = []
+    by_group = {}
+    for run in runs:
+        by_group.setdefault((run[0], run[1]), []).append(run)
+    for group_runs in by_group.values():
+        capped.extend(group_runs[-dashboard.LONG_RUN_HISTORY :])
+    capped.sort(key=lambda run: run[3])
+    return capped
 
 
 def _agent_row(
@@ -496,23 +511,25 @@ def _capacity(registry_view, settings, host, project_shares=None):
 def _disk(usage_fn):
     """`{paths: [...]}` for the state dir and the cache dir.
 
-    A path that cannot be read gives `{path, error}`; an unresolvable
+    Each row carries the short `label` the limits sentence reads
+    (`state`, `cache`), so no sentence ever prints the path. A path
+    that cannot be read gives `{path, label, error}`; an unresolvable
     directory gives a section `{"error": ...}`.
     """
     from korapy import paths
 
     try:
-        names = (paths.state_dir(), paths.cache_dir())
+        names = (("state", paths.state_dir()), ("cache", paths.cache_dir()))
     except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
         return _section_error(exc)
     out = []
-    for name in names:
+    for label, name in names:
         try:
             total, used, free = usage_fn(name)
         except Exception as exc:  # noqa: BLE001 - per-path failure, not a section failure
-            out.append({"path": name, "error": error_text(exc)})
+            out.append({"path": name, "label": label, "error": error_text(exc)})
         else:
-            out.append({"path": name, "total": total, "used": used, "free": free})
+            out.append({"path": name, "label": label, "total": total, "used": used, "free": free})
     return {"paths": out}
 
 

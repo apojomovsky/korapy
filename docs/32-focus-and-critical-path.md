@@ -1,4 +1,4 @@
-# 26: a declared top priority (focus) that shapes scheduling along the critical path
+# 32: a declared top priority (focus) that shapes scheduling along the critical path
 
 Status: design, awaiting maintainer approval (no product code ships with this doc).
 
@@ -81,10 +81,13 @@ section 4), so a `focus set --slot primary` and a `focus set --slot
 secondary` never share a read-modify-write: each writes only its own
 file, both updates survive, and a half-written file never reads.
 Setting the same slot twice replaces: last write wins per slot, and
-the replaced record stays in the logbook. Clearing one slot is a write
-like any other: removing that slot's file (a missing file clears
-nothing) is per-slot atomic, races a concurrent `set` on the same slot
-with last write wins, and lands one logbook line naming the slot.
+the replaced record stays in the logbook. Clearing one slot goes
+through the same per-slot path as any other write: removing that
+slot's file (a missing file clears nothing) is per-slot atomic,
+races a concurrent `set` on the same slot
+with last write wins, and lands one logbook line naming the slot
+when it actually clears the slot (clearing an already-empty slot
+writes no line).
 `clear --slot all` clears primary then secondary as two such per-slot
 clears, one logbook line per slot actually cleared, so a concurrent
 `set` races only with its own slot's clear and the other slot stays
@@ -109,8 +112,9 @@ primary is active leaves the primary untouched. `clear` defaults to
 `--slot all`. `set` with no kind stores `pending` and asks the
 scope-or-detour question first (section 4), and the answer updates the
 kind to `detour` or `scope`; an explicit kind still records the choice
-directly. Every set and clear lands one logbook line with who, when,
-what and why.
+directly. Every set and every clear that actually changes a slot lands
+one logbook line with who, when, what and why; clearing an
+already-empty slot writes no line (a missing file clears nothing).
 
 ## 2. The critical path
 
@@ -331,9 +335,13 @@ any new GitHub call fails its test.
   (write A, then B, assert B wins with A preserved in the logbook);
   set-vs-clear on the same slot converges with last write wins both
   orders (set then clear reads null, clear then set reads the set, both
-  lines in the logbook); clear-all against a concurrent set on one slot
-  clears the other slot and converges last-write-wins on the raced slot;
-  a half-written file never reads; set with no kind stores `pending`;
+  lines in the logbook); clear-all against a concurrent set on one slot,
+  pinned as two deterministic interleavings through a sequencing hook
+  or sequential fault injection (never threads): set injected between
+  the two per-slot clears, and set after both clears, each converging
+  last-write-wins on the raced slot while the other slot stays cleared;
+  a half-written file never reads; clearing an already-empty slot
+  writes no line; set with no kind stores `pending`;
   `set --kind detour` without `--expires` exits 4 and changes nothing;
   an expired slot reads as null while its file stays on disk, and the
   clearing `focus clear` writes the logbook line. GitHub calls: none.

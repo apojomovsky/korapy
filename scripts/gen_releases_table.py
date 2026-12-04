@@ -59,14 +59,20 @@ def unknown_titles(milestones):
     """Titles with no scope entry, in tracker order without repeats.
 
     A retitled milestone renders a blank Scope cell, so the caller warns
-    naming each one instead of shipping the blank silently.
+    naming each one instead of shipping the blank silently. A milestone
+    with no title at all is a tracker-data problem, not a scope-mapping
+    gap, so blank titles are skipped.
     """
-    seen = []
+    unknowns = []
+    seen = set()
     for entry in milestones:
         title = entry.get("title") or ""
-        if not scope_of(title) and title not in seen:
-            seen.append(title)
-    return seen
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        if not scope_of(title):
+            unknowns.append(title)
+    return unknowns
 
 
 def render(milestones, as_of=None):

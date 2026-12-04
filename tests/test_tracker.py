@@ -295,6 +295,21 @@ class ItemTest(unittest.TestCase):
         self.assertFalse(found.from_fork)
         self.assertEqual(self.gh.paths(), ["repos/acme/app/issues/7"])
 
+    def test_created_at_parses(self):
+        self.gh.add("repos/acme/app/issues/7", item_payload(7, created_at=ISO0))
+        found = self.adapter.item("acme/app", 7)
+        self.assertEqual(found.created_at, tracker.parse_cursor(ISO0))
+
+    def test_missing_created_at_reads_unknown(self):
+        self.gh.add("repos/acme/app/issues/7", item_payload(7))
+        found = self.adapter.item("acme/app", 7)
+        self.assertEqual(found.created_at, 0.0)
+
+    def test_malformed_created_at_raises(self):
+        self.gh.add("repos/acme/app/issues/7", item_payload(7, created_at="yesterday"))
+        with self.assertRaises(tracker.TrackerError):
+            self.adapter.item("acme/app", 7)
+
     def test_pr_in_issues_feed_is_kind_pr(self):
         payload = item_payload(9)
         payload["pull_request"] = {"url": "https://example.com/pulls/9"}
@@ -559,6 +574,34 @@ class PriorityTest(unittest.TestCase):
 
     def test_no_priority_label_reads_empty(self):
         self.assertEqual(self.read_priority([{"name": "ready"}]), "")
+
+
+class PriorityClassTest(unittest.TestCase):
+    """One resolver for a ticket's priority class: prefixed rank wins,
+    else the bare low label, else empty. Fakes only; no network."""
+
+    def test_prefixed_label_wins(self):
+        self.assertEqual(tracker.priority_class(["priority:low"], "low"), "low")
+        self.assertEqual(tracker.priority_class(["priority:normal"], "normal"), "normal")
+
+    def test_bare_low_label_reads_low(self):
+        self.assertEqual(tracker.priority_class(["hold", "bug", "low"], ""), "low")
+
+    def test_prefixed_label_beats_bare_low(self):
+        self.assertEqual(tracker.priority_class(["priority:high", "low"], "high"), "high")
+        self.assertEqual(tracker.priority_class(["priority:normal", "low"], "normal"), "normal")
+
+    def test_no_class_labels_read_empty(self):
+        self.assertEqual(tracker.priority_class(["hold", "bug"], ""), "")
+        self.assertEqual(tracker.priority_class([], ""), "")
+        self.assertEqual(tracker.priority_class(None, ""), "")
+
+    def test_board_rank_wins_over_labels(self):
+        self.assertEqual(tracker.priority_class(["hold", "low"], "", {"priority": "high"}), "high")
+
+    def test_odd_labels_and_ranks_read_empty(self):
+        self.assertEqual(tracker.priority_class(["hold", 7, None], ""), "")
+        self.assertEqual(tracker.priority_class(["hold"], None), "")
 
 
 class SharedVocabularyTest(unittest.TestCase):
