@@ -122,7 +122,7 @@ def base_inputs(**overrides):
             "tickets": [],
             "area_locks": [],
         },
-        "collected": {"decisions": [], "claims": set(), "failed_checks": {}},
+        "collected": {"decisions": [], "claims": set(), "failed_checks": {}, "urls": {}},
     }
     params.update(overrides)
     return params
@@ -265,6 +265,25 @@ class ParseOptions(unittest.TestCase):
             ],
         )
 
+    def test_a_stale_body_header_does_not_shadow_a_valid_comment_block(self):
+        options, problems = needsyou.parse_options(
+            "Options:\nnotes, not options\n",
+            "A maintainer asks:\n\nOptions:\n1. disk\n2. memory\n",
+        )
+        self.assertEqual(
+            [option["text"] for option in options],
+            ["disk", "memory"],
+        )
+        self.assertEqual(problems, ["line 1 is not a numbered option; ignored"])
+
+    def test_an_empty_body_block_does_not_shadow_a_valid_comment_block(self):
+        options, problems = needsyou.parse_options(
+            "Options:\n1. (recommended)\n",
+            "Options:\n1. disk\n",
+        )
+        self.assertEqual([option["text"] for option in options], ["disk"])
+        self.assertEqual(problems, ["option 1 has no text; ignored"])
+
 
 class CleanTextContract(unittest.TestCase):
     """`needsyou.clean_text` strips what the web `cleanText` drops.
@@ -385,7 +404,14 @@ class LimitCodes(unittest.TestCase):
 
 class DecisionItems(unittest.TestCase):
     def test_label_decision_names_the_label(self):
-        section = build(collected={"decisions": [decision()], "claims": set(), "failed_checks": {}})
+        section = build(
+            collected={
+                "decisions": [decision()],
+                "claims": set(),
+                "failed_checks": {},
+                "urls": {("repo-a", 1): "https://example.com/repo-a/1"},
+            }
+        )
         got = item_of(section, "decision")
         self.assertEqual(
             got,
@@ -398,6 +424,7 @@ class DecisionItems(unittest.TestCase):
                 "do": "Answer on the ticket.",
                 "since": None,
                 "link": "#/t/repo-a/1",
+                "url": "https://example.com/repo-a/1",
                 "options": [],
                 "options_problems": [],
             },
@@ -497,6 +524,7 @@ class AgentLostItems(unittest.TestCase):
                 "do": "Resume it, or release the claim.",
                 "since": T0 - 10,
                 "link": "#/a/a1",
+                "url": "",
             },
         )
 
@@ -557,6 +585,7 @@ class StuckItems(unittest.TestCase):
                 "do": "Open the ticket's timeline for the cause.",
                 "since": T0 - 9 * 3600,
                 "link": "#/t/repo-a/1",
+                "url": "",
             },
         )
 
@@ -595,6 +624,7 @@ class CiFailedItems(unittest.TestCase):
                 "do": "Fix the failing checks, then merge the pull request.",
                 "since": T0 - 60,
                 "link": "#/t/repo-a/1",
+                "url": "",
             },
         )
 
@@ -642,6 +672,7 @@ class LimitBlockedItems(unittest.TestCase):
                 "do": "Free the limit or wait for the reset.",
                 "since": None,
                 "link": "#/limits",
+                "url": "",
             },
         )
 
@@ -698,6 +729,7 @@ class DoctorItems(unittest.TestCase):
                 "do": "install it",
                 "since": None,
                 "link": "#/limits",
+                "url": "",
             },
         )
 
@@ -713,6 +745,81 @@ class DoctorItems(unittest.TestCase):
     def test_a_broken_doctor_reading_is_not_an_item(self):
         for view in (None, ValueError("unreadable")):
             self.assertEqual(build(doctor_view=view)["items"], [])
+
+
+class ItemUrls(unittest.TestCase):
+    """Every item naming a ticket carries the forge address for it.
+
+    The tracker adapter is the only code knowing the forge's URL
+    shapes; `gather` carries each address through as `urls`, and
+    every item kind naming a ticket reads it from there, cleaned
+    like every external string. An item naming no check (doctor) or
+    a ticket with no address on file reads `""`, never a guess.
+    """
+
+    def test_every_ticket_kind_carries_its_address(self):
+        section = build(
+            agents=[agent_row(state="stale", derived="stalled")],
+            tickets=[
+                ticket_row(number=1, stage="in review", since=T0 - 9 * 3600),
+                ticket_row(number=2, stage="shipping", pull=9, since=T0 - 60),
+            ],
+            drive_view=dict(
+                DRIVE,
+                waits=[{"ticket": "repo-a#1", "code": "cap", "reason": "repo-a#1: refused"}],
+            ),
+            collected={
+                "decisions": [decision()],
+                "claims": set(),
+                "failed_checks": {("repo-a", 2): None},
+                "urls": {
+                    ("repo-a", 1): "https://example.com/repo-a/1",
+                    ("repo-a", 2): "https://example.com/repo-a/2",
+                },
+            },
+        )
+        by_kind = {}
+        for item in section["items"]:
+            by_kind.setdefault(item["kind"], []).append(item)
+        self.assertEqual(
+            {item["ref"]: item["url"] for item in by_kind["decision"]},
+            {"repo-a#1": "https://example.com/repo-a/1"},
+        )
+        self.assertEqual(
+            {item["ref"]: item["url"] for item in by_kind["agent-lost"]},
+            {"repo-a#1": "https://example.com/repo-a/1"},
+        )
+        self.assertEqual(
+            {item["ref"]: item["url"] for item in by_kind["stuck"]},
+            {"repo-a#1": "https://example.com/repo-a/1"},
+        )
+        self.assertEqual(
+            {item["ref"]: item["url"] for item in by_kind["ci-failed"]},
+            {"repo-a#2": "https://example.com/repo-a/2"},
+        )
+        self.assertEqual(
+            {item["ref"]: item["url"] for item in by_kind["limit-blocked"]},
+            {"repo-a#1": "https://example.com/repo-a/1"},
+        )
+
+    def test_a_hostile_address_is_cleaned(self):
+        section = build(
+            tickets=[ticket_row(stage="in review", since=T0 - 9 * 3600)],
+            collected={
+                "decisions": [],
+                "claims": set(),
+                "failed_checks": {},
+                "urls": {("repo-a", 1): "https://example.com/\x00repo-a/1\u202e"},
+            },
+        )
+        self.assertEqual(item_of(section, "stuck")["url"], "https://example.com/repo-a/1")
+
+    def test_a_ticket_with_no_address_reads_empty(self):
+        section = build(
+            tickets=[ticket_row(stage="in review", since=T0 - 9 * 3600)],
+            collected={"decisions": [], "claims": set(), "failed_checks": {}},
+        )
+        self.assertEqual(item_of(section, "stuck")["url"], "")
 
 
 class EmptyList(unittest.TestCase):
@@ -1194,6 +1301,112 @@ class GatherComments(unittest.TestCase):
                 comments_for=lambda repo, number: "Options:\n1. comment choice\n",
             )
 
+    def test_a_stale_body_header_does_not_shadow_a_comment_block(self):
+        from korapy import needsyou
+
+        found = needsyou.gather(
+            store=self.store("Options:\nnotes, not options\n"),
+            project_by_repo={"owner/repo-a": "proj-a"},
+            comments_for=lambda repo, number: ("Options:\n1. comment choice\n",),
+        )
+        self.assertEqual(len(found["decisions"]), 1)
+        self.assertEqual(
+            [option["text"] for option in found["decisions"][0]["options"]],
+            ["comment choice"],
+        )
+        self.assertEqual(
+            found["decisions"][0]["options_problems"],
+            ["line 1 is not a numbered option; ignored"],
+        )
+
+
+class GatherUrls(unittest.TestCase):
+    """`gather` carries each ticket's forge address through as `urls`."""
+
+    def store(self, *items):
+        from korapy import board
+
+        class FakeStore:
+            def items(self, state=None):
+                return list(items)
+
+            def claim_of(self, repo, number):
+                return None
+
+        return FakeStore()
+
+    def item(self, number, state="open", labels=(), body="", url=""):
+        from korapy import board
+
+        return board.Item(
+            repo="owner/repo-a",
+            number=number,
+            kind="issue",
+            title="Pick a cache",
+            body=body,
+            state=state,
+            author="op",
+            labels=list(labels),
+            priority="",
+            assignees=[],
+            url=url,
+            tracker_updated_at=T0,
+            fetched_at=T0,
+            confidence=board.CONFIRMED,
+            external=False,
+            extra={},
+            agent="",
+            status="",
+            from_fork=False,
+        )
+
+    def test_open_and_closed_tickets_contribute_addresses(self):
+        from korapy import needsyou
+
+        found = needsyou.gather(
+            store=self.store(
+                self.item(
+                    1,
+                    labels=["needs-decision"],
+                    url="https://example.com/owner/repo-a/1",
+                ),
+                self.item(2, state="closed", url="https://example.com/owner/repo-a/2"),
+            ),
+            project_by_repo={"owner/repo-a": "proj-a"},
+        )
+        self.assertEqual(
+            found["urls"],
+            {
+                ("owner/repo-a", 1): "https://example.com/owner/repo-a/1",
+                ("owner/repo-a", 2): "https://example.com/owner/repo-a/2",
+            },
+        )
+        self.assertEqual([row["number"] for row in found["decisions"]], [1])
+
+    def test_a_hostile_address_is_cleaned(self):
+        from korapy import needsyou
+
+        found = needsyou.gather(
+            store=self.store(
+                self.item(
+                    1,
+                    labels=["needs-decision"],
+                    url="https://example.com/\x00owner/repo-a/1\u202e",
+                )
+            ),
+            project_by_repo={"owner/repo-a": "proj-a"},
+        )
+        self.assertEqual(found["urls"], {("owner/repo-a", 1): "https://example.com/owner/repo-a/1"})
+
+    def test_a_malformed_only_block_with_no_label_lists_nothing(self):
+        from korapy import needsyou
+
+        found = needsyou.gather(
+            store=self.store(self.item(1, body="Options:\n1. (recommended)\n")),
+            project_by_repo={"owner/repo-a": "proj-a"},
+        )
+        self.assertEqual(found["decisions"], [])
+
 
 class NeedsYouBuild(unittest.TestCase):
     def test_build_carries_a_ready_section(self):
@@ -1317,7 +1530,7 @@ class FixtureContract(ServeCase):
         for item in items:
             self.assertEqual(
                 set(item) - {"options", "options_problems"},
-                {"kind", "project", "ref", "title", "why", "do", "since", "link"},
+                {"kind", "project", "ref", "title", "why", "do", "since", "link", "url"},
                 item.get("ref"),
             )
             if item["kind"] == "decision":
@@ -1348,6 +1561,11 @@ class FixtureContract(ServeCase):
             self.assertNotIsInstance(item["since"], bool)
             self.assertIsInstance(item["link"], str)
             self.assertTrue(item["link"].startswith("#/"))
+            self.assertIsInstance(item["url"], str)
+            if item["kind"] == "doctor":
+                self.assertEqual(item["url"], "")
+            else:
+                self.assertTrue(item["url"], item.get("ref"))
         verdict = self.fixture()["needs_you"]["verdict"]
         self.assertEqual(set(verdict), {"needs_you", "running", "waiting", "held", "sentence"})
         for key in ("needs_you", "running", "waiting", "held"):

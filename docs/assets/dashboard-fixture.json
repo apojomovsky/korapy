@@ -440,6 +440,7 @@
     "do": "Answer on the ticket.",
     "since": null,
     "link": "#/t/repo-a/38",
+    "url": "https://example.com/repo-a/38",
     "options": [
      {
       "number": 1,
@@ -467,7 +468,8 @@
     "why": "The process is gone and no exit was recorded.",
     "do": "Resume it, or release the claim.",
     "since": 1794090336.6496754,
-    "link": "#/a/agent-a9"
+    "link": "#/a/agent-a9",
+    "url": "https://example.com/repo-a/41"
   },
   {
     "kind": "agent-failed",
@@ -477,7 +479,8 @@
     "why": "The worker exited with an error.",
     "do": "Fix the cause and resume, or release the claim.",
     "since": 1794091036.6496754,
-    "link": "#/a/agent-a8"
+    "link": "#/a/agent-a8",
+    "url": "https://example.com/repo-a/40"
   },
   {
     "kind": "stuck",
@@ -487,7 +490,8 @@
     "why": "In 'queued' for 30 h; tickets usually leave 'queued' in under 24 h.",
     "do": "Open the ticket's timeline for the cause.",
     "since": 1793983336.6496754,
-    "link": "#/t/repo-a/44"
+    "link": "#/t/repo-a/44",
+    "url": "https://example.com/repo-a/44"
   },
   {
     "kind": "ci-failed",
@@ -497,7 +501,8 @@
     "why": "Its checks failed and no agent is on the ticket.",
     "do": "Fix the failing checks, then merge the pull request.",
     "since": 1794088336.6496754,
-    "link": "#/t/repo-b/5"
+    "link": "#/t/repo-b/5",
+    "url": "https://example.com/repo-b/5"
   },
   {
     "kind": "limit-blocked",
@@ -507,7 +512,8 @@
     "why": "A limit said no: day cap reached (4 of 50 today), not started (the daily start cap).",
     "do": "Free the limit or wait for the reset.",
     "since": null,
-    "link": "#/limits"
+    "link": "#/limits",
+    "url": "https://example.com/repo-a/41"
   },
   {
     "kind": "doctor",
@@ -517,7 +523,8 @@
     "why": "example-tool is not installed",
     "do": "install example-tool, then run `korapy doctor` again",
     "since": null,
-    "link": "#/limits"
+    "link": "#/limits",
+    "url": ""
   }
   ],
   "verdict": {

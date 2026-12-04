@@ -301,6 +301,14 @@ class BackedItemTest(unittest.TestCase):
         backed_tracker(run).write(REPO, 7, "agent", "agent-1")
         self.assertEqual(len(run.graphql_variables("BoardWriteText")), 1)
 
+    def test_item_carries_the_rest_issue_url(self):
+        run = BoardFakeRun()
+        script_schema(run)
+        script_item(run, 7)
+        rest_issue(run, 7, repo=REPO)
+        found = backed_tracker(run).item(REPO, 7)
+        self.assertEqual(found.url, "https://example.com/acme/app/7")
+
 
 class BackedEnsureTest(unittest.TestCase):
     """A board repo bootstraps labels through the same REST adapter call."""

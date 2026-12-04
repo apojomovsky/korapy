@@ -256,22 +256,28 @@ items, which name no ticket), `ref` (`repo#n`, or the check name for
 doctor items), `title`, `why` (the cause in one sentence), `do` (what
 to do in one sentence), `since` (epoch seconds behind the item, null
 when the cause carries no time: decisions, limit waits and doctor
-rows), and `link` (the hash route that shows the cause: the ticket
+rows), `link` (the hash route that shows the cause: the ticket
 detail `#/t/<repo>/<n>`, the agent pane `#/a/<id>`, or `#/limits` for
-limits and doctor rows). Decision items also carry `options` (the
-parsed `Options:` block as a list of `{number, text, recommended}`,
-empty on label-sourced decisions) and `options_problems` (the
-block's data problems: a skipped line, an empty option, an extra
-`(recommended)` marker, options past the sixth; empty when the block
-parsed clean).
+limits and doctor rows), and `url` (the ticket's address on the
+forge, built by the tracker adapter and cleaned like every external
+string; empty on doctor items, which name no ticket, and on items
+whose ticket carries no address on file). Decision items also carry
+`options` (the parsed `Options:` block as a list of `{number, text,
+recommended}`, empty on label-sourced decisions) and
+`options_problems` (the block's data problems: a skipped line, an
+empty option, an extra `(recommended)` marker, options past the
+sixth; empty when the block parsed clean; problems ride only emitted
+items, so a malformed-only block with no label lists nothing).
 
 The kinds, each from local evidence only, never a GitHub call:
 
 - `decision`: an open ticket with an Options block (an `Options:` line
   followed by numbered options, with a `(recommended)` marker when the
-  author names one; the block scans the body, first block wins, parsed
-  once by `needsyou.parse_options`, which also reads comment bodies
-  for callers that pass them, though the snapshot stays offline and
+  author names one; the block scans the body, then the comments, and
+  the first block yielding an option wins, so a stale body header
+  cannot shadow a valid comment block; parsed once by
+  `needsyou.parse_options`, which also reads comment bodies for
+  callers that pass them, though the snapshot stays offline and
   reads the body only)
   or the needs-decision label. The loop will not
   start it; only the human's answer moves it.

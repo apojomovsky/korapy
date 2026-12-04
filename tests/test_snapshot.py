@@ -342,6 +342,7 @@ class FullDocument(unittest.TestCase):
                             "do": "Resume it, or release the claim.",
                             "since": T0 - 700,
                             "link": "#/a/a2",
+                            "url": "",
                         }
                     ],
                     "verdict": {
