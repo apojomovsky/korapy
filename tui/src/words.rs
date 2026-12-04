@@ -66,10 +66,19 @@ pub const MOVE_WORD: &str = "move";
 /// line live in the help overlay and on the prompt row instead.
 /// Home quits on `q`, so the bar says quit, not back.
 pub const BACK_WORD: &str = "quit";
-/// The hint-bar word for opening the full-screen agent view.
+/// The hint-bar word for opening the full-screen agent view, and for
+/// Enter on a needs-you row that jumps to its agent row first.
 pub const OPEN_WORD: &str = "open";
+/// The hint-bar word for opening the needs-you detail view: Enter on
+/// an item with no agent row shows the ticket there, never a jump.
+pub const DETAILS_WORD: &str = "details";
+/// The hint-bar word for Enter on a limit item: it parks focus on the
+/// Limits pane that shows the item's sentence.
+pub const LIMITS_WORD: &str = "limits";
+/// The hint-bar word for the yank key: it copies the shown ticket URL
+/// through an OSC 52 sequence and flashes it on the prompt row.
+pub const YANK_WORD: &str = "yank";
 pub const PANES_WORD: &str = "panes";
-pub const JUMP_WORD: &str = "jump";
 pub const FOLD_WORD: &str = "fold";
 pub const FOLLOW_WORD: &str = "follow";
 /// The hint-bar word for the open peek pane: `p` closes it now.
@@ -248,6 +257,92 @@ pub const AGE_DAYS: &str = "d";
 /// The needs-you detail labels.
 pub const WHY_LABEL: &str = "why: ";
 pub const DO_LABEL: &str = "do: ";
+/// The detail view labels: the full title, the ticket ref, the
+/// server-sent ticket URL, the dashboard route the snapshot sent
+/// for it, the label that puts a decision here, its age, and the
+/// one command that answers it.
+pub const DETAIL_TITLE_LABEL: &str = "Title: ";
+pub const DETAIL_TICKET_LABEL: &str = "Ticket: ";
+pub const DETAIL_TICKET_URL_LABEL: &str = "Ticket URL: ";
+pub const DETAIL_DASHBOARD_LABEL: &str = "Dashboard: ";
+pub const DETAIL_LABEL_LABEL: &str = "Label: ";
+pub const DETAIL_AGE_LABEL: &str = "Age: ";
+pub const DETAIL_ANSWER_LABEL: &str = "Answer: ";
+/// The label that puts a decision item on Needs you, owned by
+/// `tracker.NEEDS_DECISION` on the server: a copy
+/// `tests/test_tui_contract.py` pins against the server spelling, so
+/// the two can never disagree.
+pub const NEEDS_DECISION_LABEL: &str = "needs-decision";
+/// The detail line when the shown item left the snapshot: the pane's
+/// own miss line, mirroring the agent view's unknown-agent line.
+pub const NEED_GONE: &str = "this item is no longer listed";
+/// The prompt-row flash when `y` finds no URL to copy.
+pub const NOTHING_TO_YANK: &str = "nothing to yank: this item names no link";
+
+/// Split a ticket ref into its repo and number (`owner/repo#N`)
+/// on the last `#`: the shape `gh issue view` pastes. `None` when
+/// the ref names no ticket: a doctor finding names a tool, not a
+/// ticket, and an empty or numberless ref answers nothing.
+pub fn ticket_parts(reference: &str) -> Option<(&str, u64)> {
+    let (repo, number) = reference.rsplit_once('#')?;
+    if repo.is_empty() {
+        return None;
+    }
+    Some((repo, number.parse::<u64>().ok()?))
+}
+
+/// The one command that answers a ticket: `gh issue view` with the
+/// number and `-R` repo, so the line works when pasted (a bare
+/// `owner/repo#N` is not valid `gh` syntax). The ref rides through
+/// `render::clean` at the call site, never raw.
+pub fn answer_command(reference: &str) -> String {
+    match ticket_parts(reference) {
+        Some((repo, number)) => format!("gh issue view {number} -R {repo}"),
+        None => format!("gh issue view {reference}"),
+    }
+}
+
+/// The gate for a server-sent ticket URL: only `http://` and
+/// `https://` display or yank. Anything else (empty, a hash route,
+/// a tool name, another scheme) reads as no ticket URL, and the
+/// caller falls back to the dashboard route. The text rides
+/// through `render::clean` at the call site, never raw.
+pub fn ticket_url(url: &str) -> Option<&str> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+/// Bracket the host of an `--addr` base for a URL: a bare IPv6 host
+/// (`::1:8420`) becomes `[::1]:8420`, every other shape (already
+/// bracketed, IPv4, names) rides through unchanged.
+fn bracket_host(addr: &str) -> String {
+    if addr.starts_with('[') {
+        return addr.to_string();
+    }
+    match addr.rsplit_once(':') {
+        Some((host, port)) if host.contains(':') => format!("[{host}]:{port}"),
+        _ => addr.to_string(),
+    }
+}
+
+/// The dashboard URL for a snapshot route: the server address the
+/// TUI polls as the base plus the route the snapshot sent
+/// (`http://<addr>/#/t/repo/38`). The TUI never builds forge URLs
+/// itself: until the server sends a real ticket URL, the dashboard
+/// address is the only URL it can show or yank.
+pub fn dashboard_url(addr: &str, route: &str) -> String {
+    let route = route.strip_prefix('/').unwrap_or(route);
+    format!("http://{}/{route}", bracket_host(addr))
+}
+
+/// The prompt-row flash after `y` copies a URL: the URL itself, so it
+/// stays visible when the terminal ignores the OSC 52 sequence.
+pub fn yanked_line(url: &str) -> String {
+    format!("yanked {url}")
+}
 
 /// An age phrase mirroring the web's `formatAge` (`40s ago`).
 pub fn age_phrase(secs: u64, unit: &str) -> String {
@@ -526,11 +621,105 @@ mod tests {
             command_line("41"),
             no_command_match_line("foo"),
             goto_candidate_line("repo-a#41", "agent-a9"),
+            NEED_GONE.to_string(),
+            NOTHING_TO_YANK.to_string(),
+            answer_command("repo-a#38"),
+            yanked_line("#/t/repo-a/38"),
+            DETAIL_TICKET_URL_LABEL.to_string(),
+            yanked_line("https://example.com/repo-a/38"),
         ];
         for line in lines {
             for banned in BANNED {
                 assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_answer_command_and_yank_flash_carry_the_url() {
+        assert_eq!(answer_command("repo-a#38"), "gh issue view 38 -R repo-a");
+        assert_eq!(yanked_line("#/t/repo-a/38"), "yanked #/t/repo-a/38");
+    }
+
+    #[test]
+    fn the_answer_command_pastes() {
+        // `gh` rejects a bare `owner/repo#N`, so the command splits
+        // the ref on the last `#`: a hyphenated repo and a nested
+        // owner both paste as `view <N> -R <repo>`.
+        assert_eq!(
+            answer_command("my-org/my-repo#12"),
+            "gh issue view 12 -R my-org/my-repo"
+        );
+        assert_eq!(
+            answer_command("org/team/repo#7"),
+            "gh issue view 7 -R org/team/repo"
+        );
+    }
+
+    #[test]
+    fn ticket_parts_names_only_repo_and_number() {
+        assert_eq!(ticket_parts("repo-a#38"), Some(("repo-a", 38)));
+        assert_eq!(
+            ticket_parts("my-org/my-repo#12"),
+            Some(("my-org/my-repo", 12))
+        );
+        assert_eq!(ticket_parts("org/team/repo#7"), Some(("org/team/repo", 7)));
+        assert_eq!(ticket_parts("deps:example-tool"), None);
+        assert_eq!(ticket_parts(""), None);
+        assert_eq!(ticket_parts("repo-a#"), None);
+        assert_eq!(ticket_parts("repo-a#x"), None);
+        assert_eq!(ticket_parts("#38"), None);
+    }
+
+    #[test]
+    fn the_dashboard_url_prefixes_the_polled_base() {
+        // The default base, a custom one, and both IPv6 spellings:
+        // bare hosts gain brackets, the rest rides through.
+        assert_eq!(
+            dashboard_url("127.0.0.1:8420", "#/t/repo-a/38"),
+            "http://127.0.0.1:8420/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("127.0.0.1:9999", "#/t/repo-a/38"),
+            "http://127.0.0.1:9999/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("::1:8420", "#/t/repo-a/38"),
+            "http://[::1]:8420/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("[::1]:8420", "#/t/repo-a/38"),
+            "http://[::1]:8420/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("localhost:8420", "#/limits"),
+            "http://localhost:8420/#/limits"
+        );
+    }
+
+    #[test]
+    fn the_ticket_url_gate_keeps_only_http() {
+        // The server-sent ticket URL shows and yanks only on an
+        // `http(s)` scheme: hash routes, tool names, other schemes
+        // and the empty string read as no ticket URL, so the detail
+        // and the yank fall back to the dashboard route.
+        assert_eq!(
+            ticket_url("https://example.com/repo-a/38"),
+            Some("https://example.com/repo-a/38")
+        );
+        assert_eq!(
+            ticket_url("http://example.com/repo-a/38"),
+            Some("http://example.com/repo-a/38")
+        );
+        for bad in [
+            "",
+            "#/t/repo-a/38",
+            "deps:example-tool",
+            "ftp://example.com/repo-a/38",
+            "javascript:alert(1)",
+            "HTTP://example.com/repo-a/38",
+        ] {
+            assert_eq!(ticket_url(bad), None, "{bad:?} reads as no ticket URL");
         }
     }
 
