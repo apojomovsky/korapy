@@ -303,7 +303,7 @@ class NextSourceDiscipline(unittest.TestCase):
         # Literal keys only: at runtime the shell also reads korapy.token
         # through the imported TOKEN_KEY, pinned by the resolver test.
         found = set()
-        for name in ("app.js", "home.js", "words.js", "theme.js", "index.html"):
+        for name in NEXT_FILES:
             text = next_bytes(name).decode("utf-8")
             found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
         self.assertEqual(found, {"korapy.theme"})
@@ -385,6 +385,17 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertIn(f'href="{hash_}" data-view="{view_id}"', shell, view_id)
             self.assertIn(f'{view_id}: "{title}"', titles, view_id)
             self.assertIn(f'"{hash_}"', routes, hash_)
+        # Reverse: a view added to the navs but not to VIEWS must fail
+        # too, so neither copy can drift on its own. (PLACEHOLDERS keeps
+        # its own extra "ticket" key and parseRoute its detail routes,
+        # so neither joins this exact equality.)
+        nav_ids = re.findall(r'data-view="([^"]+)"', shell)
+        self.assertEqual(sorted(set(nav_ids)), sorted(view_id for view_id, _, _ in entries))
+        keys = re.search(r"export const KEYS = \[(.*?)\];", app, re.S)
+        self.assertIsNotNone(keys, "the KEYS table")
+        assert keys is not None
+        goes = re.findall(r'go:\s*"([^"]+)"', keys.group(1))
+        self.assertEqual(sorted(goes), sorted(hash_ for _, _, hash_ in entries))
 
     def test_offline_state_greys_the_page(self):
         app = next_bytes("app.js").decode("utf-8")
