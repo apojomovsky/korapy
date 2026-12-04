@@ -12,7 +12,8 @@ Idempotent like the `github comment --expect` verb: the marker line
 is the key, matched as a whole comment line, so answering twice posts
 once and says so. The comment posts before the label leaves, so a
 failed post keeps the label and the retry still converges; removing
-an absent label succeeds.
+an absent label succeeds. One operator at a time: the verb takes no
+lock, so two concurrent answers of the same ticket can each post.
 
 Tickets go through the tracker, the seam every ticket write uses;
 only the GitHub adapter calls `gh`. The Options parse lives in
