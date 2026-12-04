@@ -7,13 +7,16 @@ reader seams the way `ProductionTailWiring` does. No `gh`, no
 systemd, no network beyond loopback, no real state dirs.
 """
 
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from types import SimpleNamespace
 from unittest import mock
 
-from korapy import launch, settings, timeline
+from korapy import launch, projects, settings, timeline
 from tests.test_serve import FakeBuilder, ServeCase, T0 as SERVER_NOW, healthy_doc
 
 T = 1700000000.0
@@ -888,18 +891,32 @@ class TimelineRoute(ServeCase):
                 self.assertIn("error", doc)
         self.assertEqual(reader.calls, [])
 
-    def test_unknown_repo_and_ticket_are_404(self):
+    def test_unknown_repo_is_404_unknown_repo(self):
+        server, _ = self.start(FakeTimeline(error=timeline.RepoUnknown("nope")))
+        status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+        self.assertEqual(status, 404)
+        self.assertEqual(doc, {"error": "unknown repo"})
+
+    def test_unknown_ticket_is_404_unknown_ticket(self):
+        server, _ = self.start(FakeTimeline(error=timeline.TicketUnknown("nope")))
+        status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+        self.assertEqual(status, 404)
+        self.assertEqual(doc, {"error": "unknown ticket"})
+
+    def test_settings_and_launch_failures_are_500_with_the_cause_on_stderr(self):
         for error in (
-            timeline.RepoUnknown("nope"),
-            timeline.TicketUnknown("nope"),
             launch.LaunchError("no session"),
             settings.SettingsError("unknown repo 'nosuch'"),
         ):
             with self.subTest(error=error):
                 server, _ = self.start(FakeTimeline(error=error))
-                status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
-                self.assertEqual(status, 404, error)
-                self.assertEqual(doc, {"error": "not found"})
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+                self.assertEqual(status, 500, error)
+                self.assertEqual(doc, {"error": "timeline unavailable"})
+                self.assertIn("korapy serve:", err.getvalue())
+                self.assertIn(str(error), err.getvalue())
 
     def test_failed_read_is_a_generic_500(self):
         server, _ = self.start(FakeTimeline(error=RuntimeError("gone")))
@@ -940,7 +957,7 @@ class TimelineRoute(ServeCase):
         ) as assemble:
             status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
             self.assertEqual(status, 404)
-            self.assertEqual(doc, {"error": "not found"})
+            self.assertEqual(doc, {"error": "unknown repo"})
         assemble.assert_called_once()
         _, kwargs = assemble.call_args
         self.assertIs(kwargs["created_cache"], server.state.timeline_created)
@@ -979,23 +996,109 @@ class FakeTracker:
         raise AssertionError("unfaked pulls_index")
 
 
+class QuietTracker(FakeTracker):
+    """A tracker double with a benign empty pulls index (no network)."""
+
+    def pulls_index(self, repo, max_calls, *, merged_since=None):
+        return SimpleNamespace(by_issue={}, complete=True)
+
+
+class TimelineFromBareCwd(ServeCase):
+    """The installed service's startup shape: no ops-root working directory.
+
+    The service unit starts outside any checkout, so the old
+    checkout-relative resolution answered 404 for every repo. With
+    the owner resolving through the registered projects, a listed
+    ticket answers 200 with all twelve steps from a bare cwd: the
+    production resolve and limits readers run for real (only the
+    network seams stay faked), driving `timeline_bundle` through
+    `assemble_bundle` and `build_timeline`.
+    """
+
+    def get_json(self, server, target):
+        status, headers, body = self.fetch(server, "GET", target)
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+        return status, json.loads(body)
+
+    def test_listed_ticket_answers_200_with_twelve_steps(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-timeline-ops-") as ops:
+            clone = os.path.join(ops, "clone")
+            os.makedirs(os.path.join(clone, ".git"))
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[[repo]]\nname = "app"\nclone = { path = "clone" }\n')
+            owned = [projects.Project(name="demo", unit_prefix="demo", root=ops)]
+            tracker = QuietTracker({("acme/app", 7): FakeTrackerItem()})
+            with (
+                tempfile.TemporaryDirectory(prefix="korapy-timeline-bare-") as bare,
+                mock.patch.object(timeline.projects, "load_all", return_value=owned),
+                mock.patch.object(
+                    timeline.repomaps,
+                    "production_repo_maps",
+                    return_value={"demo": {"app": "acme/app"}},
+                ),
+                mock.patch.object(timeline.trackers, "production_tracker", return_value=tracker),
+                mock.patch.object(
+                    timeline.trackers,
+                    "production_forge",
+                    side_effect=RuntimeError("no forge in this test"),
+                ),
+            ):
+                server, _ = self.start_server(FakeBuilder(healthy_doc()))
+                old = os.getcwd()
+                os.chdir(bare)
+                try:
+                    status, headers, body = self.fetch(
+                        server, "GET", "/v1/timeline?repo=app&number=7"
+                    )
+                finally:
+                    os.chdir(old)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+        doc = json.loads(body)
+        self.assertEqual(doc["ref"], "app#7")
+        self.assertEqual([step["key"] for step in doc["steps"]], list(timeline.STEPS))
+        self.assertEqual(doc["steps"][0]["state"], "done")
+        self.assertIn(("acme/app", 7), tracker.calls)
+
+    def test_unlisted_repo_stays_404_from_a_bare_cwd(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-timeline-bare-") as bare:
+            with (
+                mock.patch.object(timeline.projects, "load_all", return_value=[]),
+                mock.patch.object(
+                    timeline.trackers,
+                    "production_tracker",
+                    side_effect=AssertionError("no tracker read"),
+                ),
+            ):
+                server, _ = self.start_server(FakeBuilder(healthy_doc()))
+                old = os.getcwd()
+                os.chdir(bare)
+                try:
+                    status, doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+                finally:
+                    os.chdir(old)
+        self.assertEqual(status, 404)
+        self.assertEqual(doc, {"error": "unknown repo"})
+
+
 class ProductionResolve(unittest.TestCase):
+    def registered(self, *entries):
+        return [projects.Project(name=name, unit_prefix=name, root=root) for name, root in entries]
+
     def test_unknown_repo_is_repo_unknown(self):
         with (
-            mock.patch.object(timeline.settings, "find_root", return_value=None),
             mock.patch.object(timeline.projects, "load_all", return_value=[]),
             mock.patch.object(
-                timeline.launch, "target", side_effect=settings.SettingsError("nope")
+                timeline.launch, "target", side_effect=AssertionError("no target read")
             ),
         ):
             self.assertRaises(timeline.RepoUnknown, timeline.production_resolve, "app")
 
-    def test_known_repo_maps_through_the_registered_projects(self):
-        project = mock.Mock()
-        project.name = "demo"
+    def test_known_repo_validates_once_in_the_owning_root(self):
+        owned = self.registered(("demo", "/ops/demo"))
         with (
-            mock.patch.object(timeline.launch, "target", return_value=mock.sentinel.tgt),
-            mock.patch.object(timeline.projects, "load_all", return_value=[project]),
+            mock.patch.object(timeline.launch, "target", return_value=mock.sentinel.tgt) as target,
+            mock.patch.object(timeline.projects, "load_all", return_value=owned),
             mock.patch.object(
                 timeline.repomaps,
                 "production_repo_maps",
@@ -1003,49 +1106,123 @@ class ProductionResolve(unittest.TestCase):
             ),
         ):
             self.assertEqual(timeline.production_resolve("app"), ("app", "acme/app"))
+        target.assert_called_once_with("/ops/demo", "app")
 
-    def test_broken_maps_fall_back_to_the_repo_itself(self):
+    def test_spelling_comes_from_the_owning_project_map_only(self):
+        owned = self.registered(("demo", "/ops/demo"), ("other", "/ops/other"))
         with (
             mock.patch.object(timeline.launch, "target", return_value=mock.sentinel.tgt),
-            mock.patch.object(timeline.projects, "load_all", side_effect=RuntimeError),
+            mock.patch.object(timeline.projects, "load_all", return_value=owned),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value={
+                    "demo": {"app": "acme/app"},
+                    "other": {"web": "acme/web"},
+                },
+            ),
         ):
-            self.assertEqual(timeline.production_resolve("app"), ("app", "app"))
+            self.assertEqual(timeline.production_resolve("app"), ("app", "acme/app"))
 
-    def test_repo_resolves_through_the_registered_project_outside_any_checkout(self):
-        project = mock.Mock()
-        project.name = "demo"
-        project.root = "/ops/demo"
-
-        def target(root, repo):
-            if (root, repo) == ("/ops/demo", "app"):
-                return mock.sentinel.tgt
-            raise settings.SettingsError(f"no [[repo]] named {repo!r}")
-
+    def test_duplicate_short_names_are_unknown(self):
+        owned = self.registered(("demo", "/ops/demo"), ("other", "/ops/other"))
         with (
-            tempfile.TemporaryDirectory(prefix="korapy-timeline-bare-") as bare,
-            mock.patch.object(timeline.settings, "find_root", return_value=None),
-            mock.patch.object(timeline.projects, "load_all", return_value=[project]),
-            mock.patch.object(timeline.launch, "target", side_effect=target),
+            mock.patch.object(
+                timeline.launch, "target", side_effect=AssertionError("no target read")
+            ) as target,
+            mock.patch.object(timeline.projects, "load_all", return_value=owned),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value={
+                    "demo": {"app": "acme/app"},
+                    "other": {"app": "acme/other-app"},
+                },
+            ),
+        ):
+            self.assertRaises(timeline.RepoUnknown, timeline.production_resolve, "app")
+        target.assert_not_called()
+
+    def test_broken_registry_propagates(self):
+        with (
+            mock.patch.object(
+                timeline.projects,
+                "load_all",
+                side_effect=projects.ProjectsError("bad registration"),
+            ),
+            mock.patch.object(
+                timeline.launch, "target", side_effect=AssertionError("no target read")
+            ),
+        ):
+            self.assertRaises(projects.ProjectsError, timeline.production_resolve, "app")
+
+    def test_broken_maps_propagate(self):
+        owned = self.registered(("demo", "/ops/demo"))
+        with (
+            mock.patch.object(timeline.projects, "load_all", return_value=owned),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                side_effect=settings.SettingsError("bad toml"),
+            ),
+            mock.patch.object(
+                timeline.launch, "target", side_effect=AssertionError("no target read")
+            ),
+        ):
+            self.assertRaises(settings.SettingsError, timeline.production_resolve, "app")
+
+    def test_broken_clone_propagates_instead_of_reading_unknown(self):
+        owned = self.registered(("demo", "/ops/demo"))
+        with (
+            mock.patch.object(
+                timeline.launch,
+                "target",
+                side_effect=launch.LaunchError("not a git clone"),
+            ),
+            mock.patch.object(timeline.projects, "load_all", return_value=owned),
             mock.patch.object(
                 timeline.repomaps,
                 "production_repo_maps",
                 return_value={"demo": {"app": "acme/app"}},
             ),
         ):
-            old = os.getcwd()
-            os.chdir(bare)
-            try:
-                found = timeline.production_resolve("app")
-            finally:
-                os.chdir(old)
+            self.assertRaises(launch.LaunchError, timeline.production_resolve, "app")
+
+    def test_repo_resolves_through_the_registered_project_outside_any_checkout(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-timeline-ops-") as ops:
+            clone = os.path.join(ops, "clone")
+            os.makedirs(os.path.join(clone, ".git"))
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[[repo]]\nname = "app"\nclone = { path = "clone" }\n')
+            owned = self.registered(("demo", ops))
+            with (
+                tempfile.TemporaryDirectory(prefix="korapy-timeline-bare-") as bare,
+                mock.patch.object(timeline.projects, "load_all", return_value=owned),
+                mock.patch.object(
+                    timeline.repomaps,
+                    "production_repo_maps",
+                    return_value={"demo": {"app": "acme/app"}},
+                ),
+            ):
+                old = os.getcwd()
+                os.chdir(bare)
+                try:
+                    found = timeline.production_resolve("app")
+                finally:
+                    os.chdir(old)
         self.assertEqual(found, ("app", "acme/app"))
 
     def test_unknown_repo_stays_unknown_outside_any_checkout(self):
         with (
-            mock.patch.object(timeline.settings, "find_root", return_value=None),
+            tempfile.TemporaryDirectory(prefix="korapy-timeline-bare-") as bare,
             mock.patch.object(timeline.projects, "load_all", return_value=[]),
         ):
-            self.assertRaises(timeline.RepoUnknown, timeline.production_resolve, "app")
+            old = os.getcwd()
+            os.chdir(bare)
+            try:
+                self.assertRaises(timeline.RepoUnknown, timeline.production_resolve, "app")
+            finally:
+                os.chdir(old)
 
 
 class ProductionStore(unittest.TestCase):
@@ -1213,6 +1390,12 @@ class ProductionRecords(unittest.TestCase):
 
 
 class ProductionLimits(unittest.TestCase):
+    def owned(self, *entries):
+        return [projects.Project(name=name, unit_prefix=name, root=root) for name, root in entries]
+
+    def maps(self, **per_project):
+        return dict(per_project)
+
     def test_settings_win(self):
         resolved = {
             "drive.worker_resume_max": 5,
@@ -1220,7 +1403,16 @@ class ProductionLimits(unittest.TestCase):
             "drive.fix_round_threshold": "high",
         }
         with (
-            mock.patch.object(timeline.settings, "find_root", return_value="/ops"),
+            mock.patch.object(
+                timeline.projects,
+                "load_all",
+                return_value=self.owned(("demo", "/ops/demo")),
+            ),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value=self.maps(demo={"app": "acme/app"}),
+            ),
             mock.patch.object(timeline.settings, "load", return_value=resolved),
         ):
             found = timeline.production_limits("app")
@@ -1229,9 +1421,6 @@ class ProductionLimits(unittest.TestCase):
         )
 
     def test_limits_read_the_owning_project_settings_outside_any_checkout(self):
-        project = mock.Mock()
-        project.name = "demo"
-        project.root = "/ops/demo"
         resolved = {
             "drive.worker_resume_max": 5,
             "drive.worker_resume_backoff_s": 60.0,
@@ -1244,8 +1433,16 @@ class ProductionLimits(unittest.TestCase):
             raise settings.SettingsError(f"no [[repo]] named {repo!r}")
 
         with (
-            mock.patch.object(timeline.settings, "find_root", return_value=None),
-            mock.patch.object(timeline.projects, "load_all", return_value=[project]),
+            mock.patch.object(
+                timeline.projects,
+                "load_all",
+                return_value=self.owned(("demo", "/ops/demo")),
+            ),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value=self.maps(demo={"app": "acme/app"}),
+            ),
             mock.patch.object(timeline.settings, "load", side_effect=load),
         ):
             found = timeline.production_limits("app")
@@ -1267,7 +1464,16 @@ class ProductionLimits(unittest.TestCase):
             env={},
         )
         with (
-            mock.patch.object(timeline.settings, "find_root", return_value="/ops"),
+            mock.patch.object(
+                timeline.projects,
+                "load_all",
+                return_value=self.owned(("demo", "/ops/demo")),
+            ),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value=self.maps(demo={"app": "acme/app"}),
+            ),
             mock.patch.object(timeline.settings, "load", return_value=resolved),
         ):
             found = timeline.production_limits("app")
@@ -1275,10 +1481,33 @@ class ProductionLimits(unittest.TestCase):
 
     def test_unreadable_settings_read_defaults(self):
         with (
-            mock.patch.object(
-                timeline.settings, "find_root", side_effect=settings.SettingsError("nope")
-            ),
             mock.patch.object(timeline.projects, "load_all", return_value=[]),
+            mock.patch.object(
+                timeline.settings, "load", side_effect=AssertionError("no settings read")
+            ),
+        ):
+            found = timeline.production_limits("app")
+        self.assertEqual(
+            found,
+            {
+                "resume_max": 3,
+                "resume_backoff_s": 600.0,
+                "fix_threshold": "normal",
+            },
+        )
+
+    def test_broken_owner_settings_read_defaults(self):
+        with (
+            mock.patch.object(
+                timeline.projects,
+                "load_all",
+                return_value=self.owned(("demo", "/ops/demo")),
+            ),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value=self.maps(demo={"app": "acme/app"}),
+            ),
             mock.patch.object(
                 timeline.settings, "load", side_effect=settings.SettingsError("nope")
             ),
