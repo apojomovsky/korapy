@@ -402,7 +402,7 @@ Schema change, detected two ways and handled before rendering:
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
    against the pair it was built for (API 1, schema 12 after
-   T0, named as constants in `model.rs` beside the types).
+   T0, named as constants in `constants.rs`).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the
    server reports API N in the footer, and keeps polling the
@@ -732,8 +732,9 @@ real pull), `tui/.dockerignore`, the Makefile targets and
 `tui/target/` in `.gitignore`, with `target` added to the dist
 test's copy-ignore; the build context is `tui/` with the fixture
 plus the web words and home files brought in as named build
-contexts; the Rust build runs under the host test lane with at most
-two jobs, with a BuildKit cache mount for the registry only;
+contexts; the Rust build runs with at most two jobs and a
+BuildKit cache mount for the registry only, through the host test
+lane when the lane switch is set and with no lane queue by default;
 the crate target dir is deliberately not cached, so a build can
 never reuse compiled artifacts (or test binaries) from another
 worktree's sources: every image build compiles its own COPY'd
@@ -750,18 +751,20 @@ cache entries sat in the builder cache) ran the same test count as
 host `cargo test` for this tree (332 lib plus 20 bin, 352 total);
 the build-stage image is 2.05GB (toolchain plus its own target
 dir; only the release binary leaves the image via `make tui`); the registry mount stays shared because crates are
-content-addressed downloads; `make tui` and the image stage of
-`make tui-check` pass the same build contexts through one shared
-Makefile variable;
+content-addressed downloads; the `make tui` Docker fallback
+(inside `korapy.tuibuild`) and the image stage of `make tui-check`
+pass the same build contexts, pinned equal by a test;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
 warnings as errors, plus the image's own test stage when Docker is
 available, so the container suite gates TUI work, and each TUI
 ticket pastes its `make tui-check` output in its `## Review`; the wheel and the
 sdist contain no `tui/` member (a test); only the latest TUI image is kept:
-`make tui` and the `make tui-check` image stage record the image ID the tag
-pointed to before the build and remove that ID after the retag, because one
+the `make tui` Docker fallback and the `make tui-check` image stage record
+the image ID the tag pointed to before the build and remove that ID after
+the retag, because one
 build would otherwise leave a 2 GB toolchain layer set behind on the host.
+A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), with no lane queue unless `LANE=1` opts in.
 The reference-copy rule
 (section 9) stays an explicit review check; never copy any
 private project's code or text.
@@ -772,7 +775,8 @@ built binary to a directory already on the operator's PATH
 (`~/.local/bin/korapy-tui`, the directory the runtime
 installers already use), with the version it was built for shown
 by `korapy-tui --version` (the crate version plus the API and
-schema pair it was built against). One approval covers one
+schema pair it was built against, rendered from the `constants.rs`
+built-for constants with no separate string). One approval covers one
 install of one built binary on one host; a rebuilt binary is a
 new install. The install is a file copy and nothing else: no
 systemd unit, no change to any home config, no `system-deps.toml`
@@ -795,8 +799,8 @@ Gating, stated plainly so a reviewer can hold the line:
   TUI ticket's acceptance. In order it runs `cargo fmt --check`,
   clippy with warnings as errors, and the host test suite (all
   offline and locked), then the image's own test stage
-  (`docker buildx build --target build`, under the host test
-  lane) so the container suite gates TUI work. Without Docker on
+  (`docker buildx build --target build`, through the host test
+  lane when the lane switch is set) so the container suite gates TUI work. Without Docker on
   the host the image stage prints a skip note and the gate passes
   on the host suite; with Docker installed but its daemon
   unreachable the image stage fails. The gate ends with the pty
@@ -858,9 +862,11 @@ tickets build on the detail line next.
   reads as the no-reading value; mutated fixtures pin the
   degraded shapes (a section replaced with `{"error": ...}`,
   `attention` and `plan` in their `unknown` string shapes, an
-  `idle_s` of `unknown`); fake-server tests pin the down, 401,
-  304 and schema-warning footer states; the built-for Python
-  test pins the constants. Call count: 1 version call at
+  `idle_s` of `unknown`); fake-server tests bind `127.0.0.1` port
+  `0`, assert the bound address is loopback, and pin the down, 401,
+  304 and schema-warning footer states (`tests/suiteguard.py` guards
+  only the Python suite, so the Rust tests pin loopback themselves);
+  the built-for Python test pins the constants. Call count: 1 version call at
   startup, then 1 snapshot call per poll; the tests make 0
   external calls.
 - **T2: Home, motions, focus, help.** The title bar, verdict,
@@ -909,15 +915,17 @@ tickets build on the detail line next.
   status cell asserting glyph and word text. Call count:
   unchanged.
 - **T6: release export, `--version`, dist and wheel checks.**
-  `--version` naming the crate version plus the API and schema
-  pair it was built against, proof the korapy wheel and sdist
+  `--version` rendering the crate version plus the API and schema
+  pair it was built against from the `constants.rs` built-for constants
+  (no separate string), proof the korapy wheel and sdist
   contain no `tui/` member (a test in the Python suite), and
   the install documented in `tui/README.md` as a
   maintainer-approved file copy (the ticket documents it; it
   does not install anything on any host). T6 runs in parallel
   with T2 to T4 after T1. Tests: `make tui` and `make
   tui-check` pass on a clean checkout in Docker; the
-  wheel-contents check runs in the Python suite. Call count: 0
+  wheel-contents check runs in the Python suite; a Rust test asserts
+  `--version` output equals the `constants.rs` constants. Call count: 0
   (the build calls no korapy API; the first image pull is the
   only network the build ever needs, UNVERIFIED until T6 runs
   it).
@@ -925,7 +933,8 @@ tickets build on the detail line next.
 Review gate for every TUI ticket: a separate reviewer reads the
 diff against AGENTS.md and this doc, asked one question (does
 the TUI format only what the snapshot sends, derive nothing,
-and stay inside the opt-in gate), with the reference-copy rule
+make no outside-world call, and stay inside the opt-in gate),
+with the reference-copy rule
 in section 9 as an explicit check. Findings follow the fix in
 place or file rule in AGENTS.md.
 

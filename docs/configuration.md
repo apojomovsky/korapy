@@ -155,7 +155,24 @@ re-reading load. Each distinct `--name` leaves its own lock files
 under `<state>/lanes/`: only the journal trims old rows, so ad-hoc
 names litter the state dir.
 `korapy doctor` carries a `test-lane` row saying whether the host can
-carry a higher agent count.
+carry a higher agent count. It also warns when a live agent unit's
+launch environment lacks the lane switch, since that unit's suites
+run outside the lane.
+
+The lane is opt-in: a command queues on the lane only when the lane
+switch is set (`LANE=1`, or `KORAPY_LANE=1` in the environment).
+Only the value `1` opts in, so `LANE=0` forces no lane; the make
+variable wins over the environment. The default is no lane: a
+person's command runs at once, with no queue, no wait limit and no
+timeout. Every agent unit's environment exports `KORAPY_LANE=1`
+(beside the `KORAPY_AGENT=1` marker with `KORAPY_PROJECT`, the
+registered project name else the unit prefix, and `KORAPY_TICKET`,
+`repo#number`), so agent runs queue while anything else runs at once:
+a person's shell, a coordinator shell outside a unit, or a stray
+direct `korapy lane run`, which prints one line saying it skipped
+the lane instead of queueing silently. This covers `make test`, `make
+test-pinned`, `make test-matrix`, `make tui`, `make tui-check` and the
+suite phase of `make pre-pr-check` (`TEST=1`).
 
 ## Private terms
 
@@ -376,15 +393,16 @@ what it means. Do not edit this table by hand.
 | `disk.min_free_gb` | `5` | free gigabytes under which the disk reads low |
 | `disk.min_free_pct` | `10` | free-space percent under which the disk reads low |
 | `disk.session_retention_days` | `14` | days before a finished ticket's session dir is a reclaim candidate |
+| `doctor.worker_stalled_after_s` | `1800` | seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it |
 | `drive.agent_host` | `''` | display name for the host segment of minted agent ids (empty hashes the hostname) |
 | `drive.area_fail_open` | `False` | area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets |
 | `drive.area_hold_until_merged` | `True` | area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked |
 | `drive.area_prefix` | `''` | label prefix naming ticket areas for the area lock (empty means off; for example "area:") |
 | `drive.backfill.classes` | `'low'` | comma-separated priority classes the backfill releases (default only the low class) |
-| `drive.backfill.enabled` | `False` | release held low tickets when slots sit idle and nothing else can start |
+| `drive.backfill.enabled` | `False` | release held low tickets into the release room left after the pass's proceeding rows take their slots |
 | `drive.backfill.max_per_day` | `20` | held tickets one UTC day releases at most (0 means no daily cap) |
 | `drive.backfill.max_per_pass` | `3` | held tickets one pass releases at most (0 releases nothing) |
-| `drive.backfill.min_free_slots` | `1` | free slots a project needs under its ceiling and the host cap before the backfill releases |
+| `drive.backfill.min_free_slots` | `1` | release room a project needs under its ceiling and the host cap before the backfill releases (free slots minus the pass's proceeding rows) |
 | `drive.backfill.require_green_default_branch` | `True` | release only when the ticket's default branch reads green |
 | `drive.fix_round_threshold` | `'normal'` | lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready |
 | `drive.max_starts_per_day` | `50` | fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes) |
@@ -392,6 +410,8 @@ what it means. Do not edit this table by hand.
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
 | `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
 | `drive.sync_order` | `0` | this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order) |
+| `drive.worker_resume_backoff_s` | `600` | seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead) |
+| `drive.worker_resume_max` | `3` | max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for a human |
 | `eligibility.milestone_first` | `False` | order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone |
 | `freeze.max_age_s` | `86400` | age in seconds after which a standing freeze warns in doctor instead of silently blocking starts |
 | `git.branch` | `'{type}/{issue}-{slug}'` | branch name template |

@@ -494,11 +494,39 @@ def apply(actions, requested, cwd, seams, out):
     may have appeared between the gate and this step. No asserts: these
     steps run after the gates, against the live tree, where anything can
     change under them (and `python -O` would strip an assert away).
+
+    A failure before the release commit leaves a half-applied tree, so
+    `apply` restores the two files it may have touched
+    (`git reset HEAD --` to unstage, then
+    `git checkout -- pyproject.toml uv.lock`) and says so; a failure
+    after the commit cannot restore and instead prints the exact unwind
+    (`git reset --hard HEAD~1`). Either way the rerun refusal then
+    describes the real tree, not the half-applied one. When the restore
+    itself fails, the message says the tree may still be dirty and gives
+    the manual commands instead of claiming a restore.
     """
     push = ""
 
     def fail(line):
         print(f"release: {line}", file=sys.stderr)
+
+    def restore_half_applied():
+        reset_code, reset_detail = seams.run_git(
+            ("reset", "HEAD", "--", PYPROJECT_NAME, UV_LOCK_NAME), cwd
+        )
+        code, detail = seams.run_git(("checkout", "--", PYPROJECT_NAME, UV_LOCK_NAME), cwd)
+        if reset_code == 0 and code == 0:
+            return (
+                f"; ran git checkout -- {PYPROJECT_NAME} {UV_LOCK_NAME} "
+                "to restore the half-applied tree"
+            )
+        problem = reset_detail if reset_code != 0 else detail
+        return (
+            "; warning: the half-applied tree may still be dirty "
+            f"(restore failed: {problem.strip() or f'exit {code if code != 0 else reset_code}'}): "
+            f"run git reset HEAD -- {PYPROJECT_NAME} {UV_LOCK_NAME} "
+            f"and git checkout -- {PYPROJECT_NAME} {UV_LOCK_NAME} to finish the restore"
+        )
 
     for action in actions:
         if isinstance(action, WriteVersion):
@@ -514,7 +542,7 @@ def apply(actions, requested, cwd, seams, out):
             try:
                 seams.write_path(os.path.join(cwd, PYPROJECT_NAME), updated)
             except OSError as err:
-                fail(f"cannot write {PYPROJECT_NAME}: {err}")
+                fail(f"cannot write {PYPROJECT_NAME}: {err}{restore_half_applied()}")
                 return 1
             out(
                 f"release: wrote version {version_mod.format_version(requested)} to {PYPROJECT_NAME}"
@@ -522,7 +550,7 @@ def apply(actions, requested, cwd, seams, out):
         elif isinstance(action, UvLock):
             code, detail = seams.run_cmd(("uv", "lock"), cwd)
             if code != 0:
-                fail(f"uv lock failed: {detail.strip() or f'exit {code}'}")
+                fail(f"uv lock failed: {detail.strip() or f'exit {code}'}{restore_half_applied()}")
                 return 1
             out("release: re-locked: uv lock refreshed uv.lock")
         elif isinstance(action, GitCommit):
@@ -530,12 +558,14 @@ def apply(actions, requested, cwd, seams, out):
             if code != 0:
                 fail(
                     f"git add {PYPROJECT_NAME} {UV_LOCK_NAME} failed: "
-                    f"{detail.strip() or f'exit {code}'}"
+                    f"{detail.strip() or f'exit {code}'}{restore_half_applied()}"
                 )
                 return 1
             code, detail = seams.run_git(("commit", "-m", action.message), cwd)
             if code != 0:
-                fail(f"git commit failed: {detail.strip() or f'exit {code}'}")
+                fail(
+                    f"git commit failed: {detail.strip() or f'exit {code}'}{restore_half_applied()}"
+                )
                 return 1
             out(f"release: committed: {action.message}")
         elif isinstance(action, GitTag):
@@ -545,6 +575,7 @@ def apply(actions, requested, cwd, seams, out):
                     f"git tag {action.name} failed "
                     f"({detail.strip() or f'exit {code}'}): "
                     "the tag may have appeared mid-release"
+                    "; to unwind the release commit, run git reset --hard HEAD~1"
                 )
                 return 2
             out(f"release: tagged: {action.name}")

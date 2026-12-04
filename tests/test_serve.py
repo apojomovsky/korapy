@@ -2645,6 +2645,10 @@ class TransitiveSeamClosure(unittest.TestCase):
                 "subprocess",
             ): "the gh seam other verbs call; reads inject fakes instead",
             (
+                "korapy.lane",
+                "subprocess",
+            ): "the lane runner other verbs call; reads inject fakes instead",
+            (
                 "korapy.launch",
                 "socket",
             ): "socket.gethostname names launch records; the tail read never shells out",

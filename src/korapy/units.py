@@ -256,6 +256,46 @@ def unit_workdirs(names, run=default_run):
     return found
 
 
+def unit_environments(names, run=default_run):
+    """{unit: raw `Environment=` text} for the named units, in one batched read.
+
+    Units the manager does not know are absent; a missing property
+    reads as "". The names ride after `--`, so a name starting with
+    a dash can never read as an option. Raises Unreachable when the
+    query cannot run or fails. The doctor reads the lane switch off
+    this text (`korapy.lane.unmarked_units`); `run` is the required
+    seam, tests inject a fake.
+    """
+    names = list(names)
+    if not names:
+        return {}
+    argv = [
+        "systemctl",
+        "--user",
+        "show",
+        "--property=Id,Environment",
+        "--",
+        *names,
+    ]
+    try:
+        proc = run(argv, timeout=LIST_TIMEOUT_S)
+    except OSError as err:
+        raise Unreachable(f"cannot read unit environments: {err}") from err
+    if proc.returncode != 0:
+        raise Unreachable(f"cannot read unit environments: {(proc.stderr or '').strip()}")
+    found = {}
+    for block in (proc.stdout or "").split("\n\n"):
+        entry = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                entry[key.strip()] = value.strip()
+        name = entry.get("Id", "").removesuffix(".service")
+        if name:
+            found[name] = entry.get("Environment", "")
+    return found
+
+
 def agent_units(ids, prefixes):
     """`{id: unit}` for the ids that parse as a unit under one of `prefixes` (pure).
 

@@ -28,7 +28,7 @@ from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 
 from korapy import accounts, board, cli, hold, host_ledger, launch, launchcli, models, paths
-from korapy import pressure, profiles, prompts, registry, resources, runtimes
+from korapy import lane, pressure, profiles, prompts, registry, resources, runtimes
 from korapy import settings, units
 from korapy.runtimes import muse, omp
 from tests.test_profiles_launch import FakeStore
@@ -1605,6 +1605,80 @@ class PushEnvTest(OpsCase):
         env = self.setenv(self.system.started[-1])
         self.assertEqual(env["KORAPY_AGENT_ID"], unit)
         self.assertEqual(env["KORAPY_SESSION"], self.leaf("lib", 5))
+
+    def test_the_unit_env_marks_the_run_as_an_agent(self):
+        self.start()
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_AGENT"], "1")
+        self.assertEqual(env["KORAPY_PROJECT"], "korapy-agent-")
+        self.assertEqual(env["KORAPY_TICKET"], "lib#5")
+        self.assertEqual(env[lane.LANE_VAR], "1")
+
+    def test_the_resumed_unit_env_keeps_the_marker(self):
+        self.start()
+        with open(os.path.join(self.leaf("lib", 5), "chat.jsonl"), "w", encoding="utf-8"):
+            pass
+        self.system.finish("korapy-agent-lib-5")
+        launch.resume(
+            self.target("lib"),
+            5,
+            "keep going",
+            hold_reason_fn=_free_hold,
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+        )
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env["KORAPY_AGENT"], "1")
+        self.assertEqual(env["KORAPY_PROJECT"], "korapy-agent-")
+        self.assertEqual(env["KORAPY_TICKET"], "lib#5")
+        self.assertEqual(env[lane.LANE_VAR], "1")
+
+    def test_every_role_exports_the_lane_switch(self):
+        for role in ("worker", "reviewer", "research", "triage", "coordinator"):
+            with (
+                self.subTest(role=role),
+                mock.patch.object(runtimes, "get", return_value=FakeAdapter()),
+            ):
+                unit, _ = self.start(number=5, role=None if role == "worker" else role)
+            env = self.setenv(self.system.started[-1])
+            self.assertEqual(env[lane.LANE_VAR], "1", role)
+            self.assertEqual(env["KORAPY_TICKET"], "lib#5", role)
+            # The generation ends: the next launch closes its entry
+            # and the host cap never fills across subtests.
+            self.system.finish(unit)
+
+    def test_the_resumed_reviewer_keeps_the_lane_switch(self):
+        class ResumableAdapter(FakeAdapter):
+            def resume_handle(self, session_dir):
+                return "handle-1"
+
+        with mock.patch.object(runtimes, "get", return_value=ResumableAdapter()):
+            self.start(number=21, role="reviewer")
+        with open(os.path.join(self.leaf("lib", 21, role="reviewer"), "chat.jsonl"), "w"):
+            pass
+        self.system.finish("korapy-agent-lib-21")
+        with mock.patch.object(runtimes, "get", return_value=ResumableAdapter()):
+            launch.resume(
+                self.target("lib"),
+                21,
+                "keep going",
+                role="reviewer",
+                hold_reason_fn=_free_hold,
+                list_fn=self.system.list_fn,
+                run=self.system.run,
+                usage=roomy,
+                host_ledger_fn=self.system.host_ledger_fn,
+            )
+        env = self.setenv(self.system.started[-1])
+        self.assertEqual(env[lane.LANE_VAR], "1")
+
+    def test_a_persons_shell_carries_no_lane_switch(self):
+        with mock.patch.dict(os.environ, clear=True):
+            self.assertNotIn(lane.LANE_VAR, os.environ)
+            self.assertNotIn(lane.LANE_FLAG, os.environ)
+            self.assertFalse(lane.use_lane(os.environ))
 
     def test_the_fallback_env_reaches_the_unit(self):
         unit, _ = self.start()
