@@ -197,14 +197,15 @@ class BoardBackedTracker(BoardTracker):
         """The loop-owned labels, through the REST adapter."""
         self._issues.add_label(repo, number, label)
 
-    def remove_label(self, repo: str, number: int, label: str) -> None:
-        """The one decision label's removal, through the REST adapter.
+    def remove_label(self, repo: str, number: int, label: str, *, hold_label=None) -> None:
+        """One loop-owned label's removal, through the REST adapter.
 
         Labels live on the repository whatever the tracker variant, so
         a board repo removes through the same adapter call as a labels
-        one.
+        one. ``hold_label`` carries the resolved hold label for a
+        backfill release, None reading as the default.
         """
-        self._issues.remove_label(repo, number, label)
+        self._issues.remove_label(repo, number, label, hold_label=hold_label)
 
     def ensure_labels(self, repo: str, *, hold_label: str | None = None) -> iface.LabelReport:
         """The bootstrap labels, through the REST adapter.
