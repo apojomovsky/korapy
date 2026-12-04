@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from korapy import (
     accounts,
     agentcli,
+    answercli,
     boardcli,
     coordcli,
     decisioncli,
@@ -373,6 +374,7 @@ def build_parser() -> argparse.ArgumentParser:
     budget.add_flags(p)
     p.set_defaults(func=cmd_budget)
     init.add_parser(sub)
+    answercli.add_parser(sub)
     coordcli.add_parser(sub)
     decisioncli.add_parser(sub)
     diskcli.add_parser(sub)

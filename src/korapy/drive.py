@@ -2916,7 +2916,8 @@ def _gate_all(
     listing to the older of the oldest live claim start and the
     horizon behind the pass (the horizon alone when nothing is
     claimed, never past the hard maximum), so every merge the scope
-    could fire on is listed. `review_by_key` ({(repo, number): recorded in review}
+    could fire on is listed, except merges older than the hard maximum.
+    `review_by_key` ({(repo, number): recorded in review}
     from `board_review_keys`, None reads every row as no recorded
     review) carries the board's stored Status verdict onto the rows,
     so a pulls-less pass (a plan, which never contacts the tracker)
