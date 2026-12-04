@@ -30,6 +30,14 @@ TUI_README = ROOT / "tui" / "README.md"
 
 VERSION_LINE = "korapy-tui 0.1.0 (api 1 schema 12)"
 
+#: The contexts the Makefile passes to the module (its TUI_BUILD_CONTEXTS).
+CONTEXT_ARGV = [
+    "--build-context",
+    "fixture=docs/assets",
+    "--build-context",
+    "words=src/korapy/web/next",
+]
+
 #: The one sentence docs/20 and tui/README.md say about the new build.
 PERSON_SENTENCE = (
     "A person's `make tui` builds natively with cargo when it is on PATH "
@@ -261,12 +269,12 @@ class NativeBuildTest(unittest.TestCase):
 class DockerBuildTest(unittest.TestCase):
     """The Docker fallback keeps the prune, the extract and the pair."""
 
-    def run_main(self, root, script, env):
+    def run_main(self, root, script, env, argv=None):
         out, err = io.StringIO(), io.StringIO()
         ticks = iter([10.0, 94.0])
         with redirect_stdout(out), redirect_stderr(err):
             code = tuibuild.main(
-                [],
+                list(CONTEXT_ARGV) if argv is None else argv,
                 env=env,
                 root=str(root),
                 run=script,
@@ -307,7 +315,7 @@ class DockerBuildTest(unittest.TestCase):
         )
         return script
 
-    def test_docker_build_uses_the_shared_contexts_and_extracts(self):
+    def test_docker_build_splices_argv_contexts_verbatim_and_extracts(self):
         tmp, root = make_root()
         self.addCleanup(tmp.cleanup)
         script = self.docker_script(root)
@@ -319,14 +327,32 @@ class DockerBuildTest(unittest.TestCase):
         self.assertIn("build", builds[0])
         self.assertIn("-t", builds[0])
         self.assertIn("korapy-tui:local", builds[0])
-        for part in tuibuild.TUI_BUILD_CONTEXTS:
-            self.assertIn(part, builds[0])
+        load_at = builds[0].index("--load")
+        target_at = builds[0].index("--target")
+        self.assertEqual(builds[0][load_at + 1 : target_at], CONTEXT_ARGV)
         self.assertNotIn("cargo", script.names())
         binary = root / "tui" / "target" / "korapy-tui"
         self.assertEqual(binary.read_text(), "new-binary")
         self.assertFalse((root / "tui" / "target" / "korapy-tui.tmp").exists())
         self.assertIn(VERSION_LINE, out)
         self.assertIn("84.0s", out)
+
+    def test_stray_argv_is_a_usage_error(self):
+        for argv in (["--bogus"], ["--build-context"], ["--build-context", ""]):
+            with self.subTest(argv=argv):
+                tmp, root = make_root()
+                self.addCleanup(tmp.cleanup)
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = tuibuild.main(
+                        argv,
+                        env={"DOCKER": "1"},
+                        root=str(root),
+                        run=Script(),
+                        which=lambda name: None,
+                    )
+                self.assertEqual(code, 4)
+                self.assertIn("usage", err.getvalue())
 
     def test_cargo_absent_falls_back_to_docker_without_the_flag(self):
         tmp, root = make_root()
@@ -548,15 +574,25 @@ class MakeLaneTest(unittest.TestCase):
         self.assertNotIn("lane run", done.stdout)
 
 
-class ContextAgreementTest(unittest.TestCase):
-    """The module and the Makefile pass the same Docker build contexts."""
+class ContextSourceTest(unittest.TestCase):
+    """The Makefile owns the contexts; the module only splices its argv."""
 
-    def test_the_module_matches_the_makefile_contexts(self):
+    def test_the_recipe_passes_the_makefile_contexts(self):
         import re
 
-        match = re.search(r"^TUI_BUILD_CONTEXTS\s*=\s*(.+)$", MAKEFILE.read_text(), re.MULTILINE)
-        assert match is not None, "Makefile has no TUI_BUILD_CONTEXTS"
-        self.assertEqual(match.group(1).split(), list(tuibuild.TUI_BUILD_CONTEXTS))
+        match = re.search(r"^tui:.*\n((?:\t.*\n)+)", MAKEFILE.read_text(), re.MULTILINE)
+        assert match is not None, "Makefile has no tui target"
+        self.assertIn("python -m korapy.tuibuild $(TUI_BUILD_CONTEXTS)", match.group(1))
+
+    def test_the_module_keeps_no_contexts_of_its_own(self):
+        self.assertFalse(hasattr(tuibuild, "TUI_BUILD_CONTEXTS"))
+
+    def test_parse_contexts_only_takes_pairs(self):
+        self.assertEqual(tuibuild.parse_contexts([]), [])
+        self.assertEqual(tuibuild.parse_contexts(list(CONTEXT_ARGV)), CONTEXT_ARGV)
+        for argv in (["--bogus"], ["--build-context"], ["--build-context", ""]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(tuibuild.parse_contexts(argv))
 
 
 class BuildDocsTest(unittest.TestCase):

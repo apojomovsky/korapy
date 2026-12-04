@@ -6,7 +6,9 @@ what it is doing with the elapsed time, copies the binary to
 `tui/target/korapy-tui` atomically, and prints the built-for pair the
 binary reports. A person's run never queues: the Makefile takes a lane
 slot only for runs with the lane switch set, so this module never
-touches the lane itself.
+touches the lane itself. The named Docker build contexts arrive as
+argv from the Makefile's `TUI_BUILD_CONTEXTS`, the one place listing
+them; anything else on the command line is a usage error.
 
 Pure core, thin seams: `plan` and `needs_fetch` are pure decisions over
 plain data, and every subprocess goes through the injected `run` seam
@@ -31,15 +33,6 @@ IMAGE_TAG = "korapy-tui:local"
 
 #: Where the image stage exports the release binary.
 IN_IMAGE_PATH = "/repo/korapy-tui"
-
-#: The named build contexts the image needs beyond `tui/`, kept in step
-#: with the Makefile's `TUI_BUILD_CONTEXTS` (pinned by a test).
-TUI_BUILD_CONTEXTS = (
-    "--build-context",
-    "fixture=docs/assets",
-    "--build-context",
-    "words=src/korapy/web/next",
-)
 
 #: Offline-build output fragments that mean the crate cache is
 #: incomplete, so one network fetch may fix the build. Anything else is
@@ -194,8 +187,13 @@ def build_docker(
     reason: str,
     root: str,
     run: Callable[[list[str], str, bool], Proc],
+    contexts: list[str],
 ) -> int:
-    """Build in Docker and extract the binary; the tool's exit on failure."""
+    """Build in Docker and extract the binary; the tool's exit on failure.
+
+    `contexts` is the argv the Makefile passed (its `TUI_BUILD_CONTEXTS`
+    verbatim), spliced into the build command unchanged.
+    """
     _say(f"tui: building in Docker ({reason})")
     out = os.path.join(root, "tui", "target", BINARY_NAME)
     tmp = out + ".tmp"
@@ -208,7 +206,7 @@ def build_docker(
             "-f",
             "tui/Dockerfile",
             "--load",
-            *TUI_BUILD_CONTEXTS,
+            *contexts,
             "--target",
             "build",
             "-t",
@@ -267,8 +265,23 @@ def print_built_for(root: str, run: Callable[[list[str], str, bool], Proc]) -> i
     return 0
 
 
+def parse_contexts(argv: list[str]) -> list[str] | None:
+    """The `--build-context SPEC` pairs from argv, or None when malformed.
+
+    Pure: only even-length runs of `--build-context SPEC` pairs parse,
+    so a stray flag fails closed as a usage error instead of reaching
+    the Docker command.
+    """
+    if len(argv) % 2:
+        return None
+    for index in range(0, len(argv), 2):
+        if argv[index] != "--build-context" or not argv[index + 1]:
+            return None
+    return list(argv)
+
+
 def usage() -> int:
-    _err("usage: python -m korapy.tuibuild")
+    _err("usage: python -m korapy.tuibuild [--build-context SPEC ...]")
     return 4
 
 
@@ -283,7 +296,8 @@ def main(
 ) -> int:
     """Build the TUI and print the pair; see the module docstring."""
     args = list(sys.argv[1:] if argv is None else argv)
-    if args:
+    contexts = parse_contexts(args)
+    if contexts is None:
         return usage()
     resolved_env = env if env is not None else os.environ
     resolved_root = root if root is not None else os.getcwd()
@@ -298,9 +312,9 @@ def main(
     if mode == "native":
         code = build_native(resolved_env, resolved_root, resolved_run)
     elif want_docker(resolved_env):
-        code = build_docker("DOCKER=1", resolved_root, resolved_run)
+        code = build_docker("DOCKER=1", resolved_root, resolved_run, contexts)
     else:
-        code = build_docker("cargo is not on PATH", resolved_root, resolved_run)
+        code = build_docker("cargo is not on PATH", resolved_root, resolved_run, contexts)
     if code != 0:
         return code
     code = print_built_for(resolved_root, resolved_run)

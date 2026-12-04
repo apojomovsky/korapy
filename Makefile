@@ -125,8 +125,9 @@ changelog: ## Regenerate only the Unreleased section of CHANGELOG.md from the hi
 	uv run --script scripts/changelog.py update --relative-links
 
 # The named build contexts the TUI image needs beyond tui/ itself,
-# used by the `tui` Docker fallback (through korapy.tuibuild) and by
-# `tui-check`, so the two Docker recipes agree.
+# the one place listing them: passed as argv to korapy.tuibuild by the
+# `tui` Docker fallback and used directly by `tui-check`, so the two
+# Docker recipes agree.
 TUI_BUILD_CONTEXTS = --build-context fixture=docs/assets --build-context words=src/korapy/web/next
 
 # The prune step of the `tui-check` image stage: `TUI_PRUNE_PRE` records
@@ -141,7 +142,7 @@ TUI_PRUNE_PRE = prev=$$(docker image inspect korapy-tui:local --format "{{.Id}}"
 TUI_PRUNE_POST = new=$$(docker image inspect korapy-tui:local --format "{{.Id}}" 2>/dev/null || true); if [ "$$code" = "0" ] && [ -n "$$prev" ] && [ -n "$$new" ] && [ "$$prev" != "$$new" ]; then docker image rm "$$prev" >/dev/null 2>&1 || echo "tui: leaving previous image $$prev in place"; fi
 
 tui: ## Build the TUI natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), with no lane queue unless LANE=1 opts in.
-	uv run --locked $(LANE_TESTS) python -m korapy.tuibuild
+	uv run --locked $(LANE_TESTS) python -m korapy.tuibuild $(TUI_BUILD_CONTEXTS)
 
 tui-check: ## The Rust gate: fmt, clippy as errors, tests, the image test stage when Docker is available, and the pty smoke test
 	uv run --locked $(LANE_TESTS) sh -c 'cd tui && cargo fmt --check && CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -- -D warnings && CARGO_BUILD_JOBS=2 cargo test --locked --offline'
