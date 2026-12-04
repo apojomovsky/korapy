@@ -62,18 +62,23 @@ pub fn running_secs(started_at: Option<f64>, now: Option<f64>) -> Option<u64> {
     }
 }
 
-/// The duration word for whole seconds: `41m`, `2h05`, `3d`. Under a
-/// minute reads seconds, under two days reads hours with zero-padded
-/// minutes, at and past two days reads whole days.
+/// The duration word for whole seconds: `45s`, `41m`, `2h05`,
+/// `3d04`, then `99d+`. Under a minute reads seconds, under an hour
+/// reads whole minutes, under a day reads hours with zero-padded
+/// minutes, under a hundred days reads days with zero-padded hours,
+/// and at and past a hundred days caps at `99d+` so the word always
+/// fits the `RUNNING` column.
 pub fn format_running_secs(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
         format!("{}m", secs / 60)
-    } else if secs < 2 * 86_400 {
+    } else if secs < 86_400 {
         format!("{}h{:02}", secs / 3600, (secs % 3600) / 60)
+    } else if secs < 100 * 86_400 {
+        format!("{}d{:02}", secs / 86_400, (secs % 86_400) / 3600)
     } else {
-        format!("{}d", secs / 86_400)
+        "99d+".to_string()
     }
 }
 
@@ -104,8 +109,10 @@ pub fn short_model(model: Option<&str>) -> String {
     }
 }
 
-/// The sort order of the table: the `s` key cycles these in order.
-/// The default (and the first) is `RUNNING`, longest run first.
+/// The sort order of the table: the `s` key cycles these in order
+/// and `S` reverses whichever one shows (longest run first is the
+/// default direction for `RUNNING`). The sort label in the bottom
+/// border names the key and the direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SortKey {
     /// Longest run first.
@@ -146,12 +153,17 @@ impl SortKey {
 pub struct AgentsState {
     /// The current sort order (`s` cycles it).
     pub sort: SortKey,
+    /// Whether `S` reversed the sort: ties still keep snapshot
+    /// order, since the reverse flips the comparison, never the
+    /// stability.
+    pub reverse: bool,
 }
 
 /// One table row: every cell cleaned at build time, so hostile
 /// titles can never move the cursor. `live` is false for the lost,
-/// failed and ended rows; `ended` only for the ended ones.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// failed and ended rows; `ended` only for the ended ones. No `Eq`:
+/// the stamps are floats, compared field by field in tests.
+#[derive(Debug, Clone, PartialEq)]
 pub struct AgentLine {
     /// The agent id (selection keys on this, never a row index).
     pub id: String,
@@ -165,11 +177,16 @@ pub struct AgentLine {
     pub started_by: &'static str,
     /// The run time in whole seconds, when both stamps read.
     pub running_secs: Option<u64>,
+    /// The server's `started_at` stamp, when it sends one.
+    pub started_at: Option<f64>,
+    /// The server's `last_seen` stamp, when it sends one.
+    pub last_seen: Option<f64>,
     /// The `RUNNING` word, `?` with no reading.
     pub running: String,
     /// The short model word.
     pub model: String,
-    /// The last activity note (may be empty).
+    /// The last activity note (may be empty): the server's
+    /// `activity` phrase when it sends one, else the `doing` word.
     pub doing: String,
     /// The ticket title (may be empty).
     pub title: String,
@@ -211,9 +228,17 @@ pub fn build_lines(snapshot: &Snapshot) -> Vec<AgentLine> {
                     .unwrap_or_else(|| words::ROLE_NOT_RECORDED.to_string()),
                 started_by: started_by(row.id.as_deref()),
                 running_secs: running_secs(row.started_at, now),
+                started_at: row.started_at.filter(|stamp| stamp.is_finite()),
+                last_seen: row.last_seen.filter(|stamp| stamp.is_finite()),
                 running: format_running(row.started_at, now),
                 model: short_model(row.model.as_deref()),
-                doing: crate::render::clean(row.doing.as_deref().unwrap_or("")),
+                doing: crate::render::clean(
+                    row.activity
+                        .as_deref()
+                        .filter(|text| !text.is_empty())
+                        .or(row.doing.as_deref())
+                        .unwrap_or(""),
+                ),
                 title: crate::render::clean(row.title.as_deref().unwrap_or("")),
                 live: !matches!(status.as_str(), "lost" | "failed" | "ended"),
                 ended: status == "ended",
@@ -226,62 +251,97 @@ pub fn build_lines(snapshot: &Snapshot) -> Vec<AgentLine> {
 /// Sort rows in place by the sort key. Live, dead and ended rows sort
 /// together here; the caller partitions them after, so a sort never
 /// mixes a dead row above a live one. The sort is stable: ties keep
-/// snapshot order.
-pub fn sort_lines(lines: &mut [AgentLine], sort: SortKey) {
+/// snapshot order, reversed or not, since the reverse flips the
+/// comparison, never the stability.
+pub fn sort_lines(lines: &mut [AgentLine], sort: SortKey, reverse: bool) {
+    let flip: fn(std::cmp::Ordering) -> std::cmp::Ordering = if reverse {
+        std::cmp::Ordering::reverse
+    } else {
+        |order| order
+    };
     match sort {
         SortKey::Running => {
             lines.sort_by(|a, b| {
-                b.running_secs
-                    .unwrap_or(0)
-                    .cmp(&a.running_secs.unwrap_or(0))
+                flip(
+                    b.running_secs
+                        .unwrap_or(0)
+                        .cmp(&a.running_secs.unwrap_or(0)),
+                )
             });
         }
         SortKey::Ticket => {
-            lines.sort_by(|a, b| a.ticket.cmp(&b.ticket));
+            lines.sort_by(|a, b| flip(a.ticket.cmp(&b.ticket)));
         }
         SortKey::Project => {
-            lines.sort_by(|a, b| a.project.cmp(&b.project));
+            lines.sort_by(|a, b| flip(a.project.cmp(&b.project)));
         }
         SortKey::Role => {
-            lines.sort_by(|a, b| a.role.cmp(&b.role));
+            lines.sort_by(|a, b| flip(a.role.cmp(&b.role)));
         }
     }
 }
 
-/// The visible rows in screen order: live first, then the lost and
-/// failed rows, then the ended rows unless the fold hides them. Each
-/// group keeps the sort order.
+/// The status groups in screen order: the live words the server
+/// sends first, then the lost and failed rows, then the ended rows.
+/// A word the table never saw still groups under its own word (in
+/// first-seen order after the known live words), so a new server
+/// word never vanishes silently and never borrows a glyph.
+fn group_order(status: &str) -> usize {
+    match status {
+        "running" => 0,
+        "quiet" => 1,
+        "lost" => 10,
+        "failed" => 11,
+        "ended" => 12,
+        _ => 2,
+    }
+}
+
+/// The visible rows in screen order: one divider group per status
+/// word (live words, then lost and failed, then ended unless the
+/// fold hides them), the sort applying within each group. Ties keep
+/// snapshot order. Returns the rows and the ended rows the fold
+/// hides; the frame draws one divider per group from the row order.
 pub fn visible_lines(
     snapshot: &Snapshot,
     sort: SortKey,
+    reverse: bool,
     fold_ended: bool,
 ) -> (Vec<AgentLine>, usize) {
     let mut lines = build_lines(snapshot);
-    sort_lines(&mut lines, sort);
-    let mut live = Vec::new();
-    let mut dead = Vec::new();
-    let mut ended = Vec::new();
+    sort_lines(&mut lines, sort, reverse);
+    let mut groups: Vec<(usize, String, Vec<AgentLine>)> = Vec::new();
     for line in lines {
-        if line.ended {
-            ended.push(line);
-        } else if line.live {
-            live.push(line);
-        } else {
-            dead.push(line);
+        let rank = group_order(&line.status);
+        let word = line.status.clone();
+        match groups.iter_mut().find(|(r, w, _)| *r == rank && *w == word) {
+            Some((_, _, rows)) => rows.push(line),
+            None => groups.push((rank, word, vec![line])),
         }
     }
-    let hidden = if fold_ended { ended.len() } else { 0 };
-    live.extend(dead);
-    if !fold_ended {
-        live.extend(ended);
+    groups.sort_by_key(|group| group.0);
+    let mut out = Vec::new();
+    let mut hidden = 0;
+    for (_, _, rows) in groups {
+        let ended = rows.first().is_some_and(|line| line.ended);
+        if ended && fold_ended {
+            hidden += rows.len();
+            continue;
+        }
+        out.extend(rows);
     }
-    (live, hidden)
+    (out, hidden)
 }
 
 /// The visible agent ids in screen order: selection keys on these, so
 /// a worker and a reviewer on one ticket stay two rows.
-pub fn visible_ids(snapshot: &Snapshot, sort: SortKey, fold_ended: bool) -> Vec<String> {
-    visible_lines(snapshot, sort, fold_ended)
+pub fn visible_ids(
+    snapshot: &Snapshot,
+    sort: SortKey,
+    reverse: bool,
+    fold_ended: bool,
+) -> Vec<String> {
+    visible_lines(snapshot, sort, reverse, fold_ended)
         .0
         .into_iter()
         .map(|line| line.id)
@@ -295,13 +355,14 @@ pub fn ensure_selection(
     selected: &mut Option<String>,
     snapshot: Option<&Snapshot>,
     sort: SortKey,
+    reverse: bool,
     fold_ended: bool,
 ) {
     let Some(doc) = snapshot else {
         *selected = None;
         return;
     };
-    let ids = visible_ids(doc, sort, fold_ended);
+    let ids = visible_ids(doc, sort, reverse, fold_ended);
     let keep = selected
         .as_deref()
         .is_some_and(|id| ids.iter().any(|v| v == id));
@@ -316,13 +377,14 @@ pub fn step(
     selected: &mut Option<String>,
     snapshot: Option<&Snapshot>,
     sort: SortKey,
+    reverse: bool,
     fold_ended: bool,
     delta: isize,
 ) {
     let Some(doc) = snapshot else {
         return;
     };
-    let ids = visible_ids(doc, sort, fold_ended);
+    let ids = visible_ids(doc, sort, reverse, fold_ended);
     if ids.is_empty() {
         *selected = None;
         return;
@@ -340,13 +402,14 @@ pub fn edge(
     selected: &mut Option<String>,
     snapshot: Option<&Snapshot>,
     sort: SortKey,
+    reverse: bool,
     fold_ended: bool,
     last: bool,
 ) {
     let Some(doc) = snapshot else {
         return;
     };
-    let ids = visible_ids(doc, sort, fold_ended);
+    let ids = visible_ids(doc, sort, reverse, fold_ended);
     if ids.is_empty() {
         *selected = None;
         return;
@@ -470,14 +533,14 @@ impl ColumnId {
         match self {
             ColumnId::Ticket => table::Column {
                 header: self.header().to_string(),
-                size: Size::Min(10),
+                size: Size::Min(8),
                 align: Align::Left,
                 cut: Cut::Left,
                 shrink: 5,
             },
             ColumnId::Project => table::Column {
                 header: self.header().to_string(),
-                size: Size::Min(8),
+                size: Size::Min(10),
                 align: Align::Left,
                 cut: Cut::Right,
                 shrink: 4,
@@ -505,21 +568,21 @@ impl ColumnId {
             },
             ColumnId::Model => table::Column {
                 header: self.header().to_string(),
-                size: Size::Fixed(10),
+                size: Size::Fixed(12),
                 align: Align::Left,
                 cut: Cut::Right,
                 shrink: 1,
             },
             ColumnId::Doing => table::Column {
                 header: self.header().to_string(),
-                size: Size::Flex { min: 10, weight: 1 },
+                size: Size::Flex { min: 14, weight: 1 },
                 align: Align::Left,
                 cut: Cut::Right,
                 shrink: 2,
             },
             ColumnId::Title => table::Column {
                 header: self.header().to_string(),
-                size: Size::Flex { min: 12, weight: 2 },
+                size: Size::Flex { min: 20, weight: 2 },
                 align: Align::Left,
                 cut: Cut::Right,
                 shrink: 8,
@@ -562,8 +625,8 @@ impl ColumnId {
     }
 }
 
-/// The columns the table shows at a width: the fixed widths drop in
-/// this order as the screen narrows (`MODEL`, `DOING`, `STARTED BY`,
+/// The columns the table shows at a width: all eight at 132 and
+/// up, then one drops per step (`MODEL`, `DOING`, `STARTED BY`,
 /// `PROJECT`), keeping `TICKET`, `ROLE`, `RUNNING` and `TITLE` down
 /// to 60 columns.
 pub fn visible_columns(width: usize) -> Vec<ColumnId> {
@@ -571,17 +634,33 @@ pub fn visible_columns(width: usize) -> Vec<ColumnId> {
     let mut cols = vec![
         Ticket, Project, Role, StartedBy, Running, Model, Doing, Title,
     ];
-    if width < 130 {
+    if width < 132 {
         cols.retain(|c| *c != Model);
     }
-    if width < 110 {
+    if width < 100 {
         cols.retain(|c| *c != Doing);
     }
-    if width < 90 {
+    if width < 86 {
         cols.retain(|c| *c != StartedBy);
     }
-    if width < 70 {
+    if width < 72 {
         cols.retain(|c| *c != Project);
+    }
+    cols
+}
+
+/// The columns the table shows for these rows: the width story
+/// above, minus a column the snapshot does not carry. `STARTED BY`
+/// and `DOING` appear only when at least one row carries the field:
+/// every starter unknown, or every activity note empty, drops the
+/// whole column instead of printing `?` or `·` under every row.
+pub fn shown_columns(width: usize, lines: &[AgentLine]) -> Vec<ColumnId> {
+    let mut cols = visible_columns(width);
+    if !lines.is_empty() && lines.iter().all(|line| line.started_by == "?") {
+        cols.retain(|c| *c != ColumnId::StartedBy);
+    }
+    if !lines.is_empty() && lines.iter().all(|line| line.doing.is_empty()) {
+        cols.retain(|c| *c != ColumnId::Doing);
     }
     cols
 }
@@ -666,13 +745,118 @@ fn folded_label(hidden: usize, ascii: bool) -> String {
     format!("{mark} {}, za to unfold", words::ended_line(hidden))
 }
 
+/// The sort label for the bottom border: the cycled column header
+/// plus the direction, so the sort state reads in the frame and `S`
+/// inverts it.
+fn sort_label(sort: SortKey, reverse: bool) -> String {
+    if reverse {
+        format!("sort: {} (reversed)", sort.header_word())
+    } else {
+        format!("sort: {}", sort.header_word())
+    }
+}
+
+/// One divider line: the group glyph and word Home uses plus the
+/// group count (`● running (2)`). A word with no glyph renders bare
+/// (`mystery (1)`), never borrowing another group's mark.
+fn divider_text(status: &str, count: usize, ascii: bool) -> String {
+    let cleaned = crate::render::clean(status);
+    match glyphs::glyph(status) {
+        Some(g) => {
+            let mark = if ascii { g.ascii } else { g.unicode };
+            format!("{mark} {cleaned} ({count})")
+        }
+        None => format!("{cleaned} ({count})"),
+    }
+}
+
+/// The fixed detail line at the foot of the table, for the selected
+/// row. A live row names what it is doing, its model and its id; a
+/// lost, failed or ended row names its status word and when it was
+/// last seen (from the snapshot's own clock, `?` with no reading).
+/// The running-long clause reads only when the server sends it, so
+/// it stays out until that schema lands.
+pub fn detail_line(selected: Option<&AgentLine>, now: Option<f64>, ascii: bool) -> Option<String> {
+    let line = selected?;
+    if line.live {
+        let doing = if line.doing.is_empty() {
+            if ascii { "-" } else { "·" }.to_string()
+        } else {
+            line.doing.clone()
+        };
+        Some(format!(
+            "doing {}   model {}   id {}",
+            doing, line.model, line.id
+        ))
+    } else {
+        let seen = match (line_status_seen(line), now) {
+            (Some(seen_at), Some(now)) if seen_at.is_finite() && now.is_finite() => {
+                format_running_secs((now - seen_at).max(0.0) as u64)
+            }
+            _ => "?".to_string(),
+        };
+        Some(format!(
+            "{}, last seen {seen}",
+            glyphs::cell(&line.status, ascii)
+        ))
+    }
+}
+
+/// The last-seen stamp of one row: the server's `last_seen` when it
+/// sends one, else the row's start.
+fn line_status_seen(line: &AgentLine) -> Option<f64> {
+    line.last_seen.or(line.started_at)
+}
+
+/// One `Next starts` line from the plan: what starts and on which
+/// ticket, plus what it waits on when the server names it. Empty
+/// items stay out, so a bare plan never prints a blank line.
+fn next_starts_lines(snapshot: &Snapshot) -> Vec<String> {
+    let items = match &snapshot.plan {
+        Some(plan) => match &plan.next {
+            Some(crate::model::ListOrUnknown::Items(items)) => items.clone(),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let mut main = vec![];
+            if let Some(what) = item.what.as_deref().map(crate::render::clean) {
+                if !what.is_empty() {
+                    main.push(what);
+                }
+            }
+            if let Some(ticket) = item.ticket.as_deref().map(crate::render::clean) {
+                if !ticket.is_empty() {
+                    main.push(ticket);
+                }
+            }
+            if main.is_empty() {
+                return None;
+            }
+            let mut out = main.join(" ");
+            if let Some(waits) = item.waits.as_deref().map(crate::render::clean) {
+                if !waits.is_empty() {
+                    out.push_str(&format!(" ({waits})"));
+                }
+            }
+            Some(out)
+        })
+        .collect()
+}
+
 /// Lay out the Agents screen. `reserved` counts the rows the frame
 /// does not own (the prompt, the go-to candidates and the hint bar),
 /// so the body windows against the rows it really has; `--plain`
-/// passes no reservation and an unbounded height.
+/// passes no reservation and an unbounded height. `peek` carries the
+/// peek pane lines (empty while the pane is closed): they draw below
+/// the table on wide, tall screens only.
 #[allow(clippy::too_many_arguments)]
 pub fn agents_frame(
     sort: SortKey,
+    reverse: bool,
     fold_ended: bool,
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
@@ -685,6 +869,7 @@ pub fn agents_frame(
     show_help: bool,
     hint: String,
     highlight: &str,
+    peek: &[String],
 ) -> AgentsFrame {
     let width_usize = width as usize;
     let narrow = two_line(width_usize);
@@ -737,38 +922,73 @@ pub fn agents_frame(
     lines.push(counts);
     tones.push(Tone::Text);
     let (rows, hidden) = if agents_ok {
-        visible_lines(doc, sort, fold_ended)
+        visible_lines(doc, sort, reverse, fold_ended)
     } else {
         (Vec::new(), 0)
     };
-    let chrome = 1 + 1 + if narrow { 1 } else { 4 };
+    if agents_ok && rows.is_empty() && hidden == 0 {
+        lines.push(words::NO_AGENTS_RUNNING.to_string());
+        tones.push(Tone::Text);
+        for start in next_starts_lines(doc) {
+            lines.push(start);
+            tones.push(Tone::Text);
+        }
+        lines.push(hint);
+        tones.push(Tone::Text);
+        return AgentsFrame {
+            lines,
+            tones,
+            selected: None,
+            highlight: highlight.to_string(),
+            header_row: None,
+        };
+    }
+    let now = doc.fleet_header.as_ref().and_then(|h| h.now);
+    let detail = detail_line(
+        selected.and_then(|id| rows.iter().find(|line| line.id == id)),
+        now,
+        ascii,
+    )
+    .map(|detail| crate::table::truncate(&detail, width_usize, Cut::Right, ascii));
+    let chrome = 1 + 1 + if narrow { 1 } else { 4 } + usize::from(detail.is_some());
     let cap = (height as usize).saturating_sub(chrome + reserved as usize);
     if narrow {
         lines.push(crate::home::focus_rule(width_usize, ascii));
         tones.push(Tone::Text);
-        let blocks: Vec<RowBlock> = rows
-            .iter()
-            .map(|line| {
-                let tone = crate::theme::tone_for_status(&line.status);
-                let first = format!("{} {} {}", line.ticket, line.role, line.running);
-                let title = if line.live {
-                    line.title.clone()
-                } else {
-                    format!("{} {}", glyphs::cell(&line.status, ascii), line.title)
-                };
-                RowBlock {
-                    lines: vec![first, format!("    {title}")],
-                    tone,
-                    id: line.id.clone(),
-                }
-            })
-            .collect();
+        let mut blocks: Vec<RowBlock> = Vec::new();
+        let mut group = String::new();
+        for line in &rows {
+            if line.status != group {
+                group = line.status.clone();
+                let count = rows.iter().filter(|row| row.status == group).count();
+                blocks.push(RowBlock {
+                    lines: vec![divider_text(&group, count, ascii)],
+                    tone: crate::theme::tone_for_status(&group),
+                    id: String::new(),
+                });
+            }
+            let tone = crate::theme::tone_for_status(&line.status);
+            let first = format!("{} {} {}", line.ticket, line.role, line.running);
+            let title = if line.live {
+                line.title.clone()
+            } else {
+                format!("{} {}", glyphs::cell(&line.status, ascii), line.title)
+            };
+            blocks.push(RowBlock {
+                lines: vec![first, format!("    {title}")],
+                tone,
+                id: line.id.clone(),
+            });
+        }
         let cursor = selected.and_then(|id| blocks.iter().position(|b| b.id == id));
         let shown = window_blocks(&blocks, cursor, cap, 2);
         let more = blocks.len().saturating_sub(shown.len());
         let mut selected_at = None;
         for block in &shown {
-            if selected.is_some_and(|id| block.id == id) && selected_at.is_none() {
+            if !block.id.is_empty()
+                && selected.is_some_and(|id| block.id == id)
+                && selected_at.is_none()
+            {
                 selected_at = Some(lines.len());
             }
             for line in &block.lines {
@@ -777,11 +997,17 @@ pub fn agents_frame(
             }
         }
         if fold_ended && hidden > 0 {
-            lines.push(words::ended_line(hidden));
+            lines.push(folded_label(hidden, ascii));
             tones.push(Tone::Idle);
         }
         if more > 0 {
             lines.push(format!("{more} more"));
+            tones.push(Tone::Text);
+        }
+        lines.push(sort_label(sort, reverse));
+        tones.push(Tone::Text);
+        if let Some(detail) = detail {
+            lines.push(detail);
             tones.push(Tone::Text);
         }
         lines.push(hint);
@@ -794,7 +1020,7 @@ pub fn agents_frame(
             header_row: None,
         };
     }
-    let cols = visible_columns(width_usize);
+    let cols = shown_columns(width_usize, &rows);
     let specs: Vec<table::Column> = cols.iter().map(|c| c.spec()).collect();
     let widths = table::fit_columns(&specs, width_usize);
     let aligns: Vec<Align> = specs.iter().map(|c| c.align).collect();
@@ -811,47 +1037,77 @@ pub fn agents_frame(
     let header_row = Some(lines.len() - 1);
     lines.push(table::underline(&widths, true, ascii));
     tones.push(Tone::Text);
-    let blocks: Vec<RowBlock> = rows
-        .iter()
-        .map(|line| {
-            let tone = crate::theme::tone_for_status(&line.status);
-            let cells: Vec<String> = cols.iter().map(|c| c.cell(line, ascii)).collect();
-            let refs: Vec<&str> = cells.iter().map(String::as_str).collect();
-            RowBlock {
-                lines: vec![table::body_row(&refs, &widths, &aligns, &cuts, ascii)],
-                tone,
-                id: line.id.clone(),
-            }
-        })
-        .collect();
+    let mut blocks: Vec<RowBlock> = Vec::new();
+    let mut group = String::new();
+    for line in &rows {
+        if line.status != group {
+            group = line.status.clone();
+            let count = rows.iter().filter(|row| row.status == group).count();
+            blocks.push(RowBlock {
+                lines: vec![divider_line(
+                    &divider_text(&group, count, ascii),
+                    &widths,
+                    ascii,
+                )],
+                tone: crate::theme::tone_for_status(&group),
+                id: String::new(),
+            });
+        }
+        let tone = crate::theme::tone_for_status(&line.status);
+        let cells: Vec<String> = cols.iter().map(|c| c.cell(line, ascii)).collect();
+        let refs: Vec<&str> = cells.iter().map(String::as_str).collect();
+        blocks.push(RowBlock {
+            lines: vec![table::body_row(&refs, &widths, &aligns, &cuts, ascii)],
+            tone,
+            id: line.id.clone(),
+        });
+    }
     let cursor = selected.and_then(|id| blocks.iter().position(|b| b.id == id));
     let shown = window_blocks(&blocks, cursor, cap, 1);
     let more = blocks.len().saturating_sub(shown.len());
     let mut selected_at = None;
     for block in &shown {
-        if selected.is_some_and(|id| block.id == id) && selected_at.is_none() {
+        if !block.id.is_empty()
+            && selected.is_some_and(|id| block.id == id)
+            && selected_at.is_none()
+        {
             selected_at = Some(lines.len());
         }
         lines.push(block.lines[0].clone());
         tones.push(block.tone);
     }
-    let mut label_parts = Vec::new();
-    if fold_ended && hidden > 0 {
-        label_parts.push(folded_label(hidden, ascii));
-    }
+    // The sort label opens the border and the folded line closes
+    // it: each reads from its own end, so the folded count and the
+    // sort state never cut each other, whatever the table width.
+    // `N more` rides with the sort, away from the folded count.
+    let mut first = sort_label(sort, reverse);
     if more > 0 {
-        label_parts.push(format!("{more} more"));
+        first.push_str(&format!("  {more} more"));
     }
-    let bottom = if label_parts.is_empty() {
-        table::bottom_border(&[], &widths, ascii)
-    } else {
-        let mut labels = vec![String::new(); widths.len().saturating_sub(1)];
-        labels.push(label_parts.join("  "));
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        table::bottom_border(&refs, &widths, ascii)
-    };
+    let mut labels = vec![String::new(); widths.len()];
+    labels[0] = first;
+    if fold_ended && hidden > 0 {
+        let last = labels.len() - 1;
+        labels[last] = folded_label(hidden, ascii);
+    }
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let bottom = table::bottom_border(&refs, &widths, ascii);
     lines.push(bottom);
     tones.push(Tone::Text);
+    if let Some(detail) = detail.as_deref() {
+        lines.push(detail.to_string());
+        tones.push(Tone::Text);
+    }
+    if width_usize >= 120 && (height as usize) >= 40 && !peek.is_empty() {
+        let used: usize = shown.iter().map(|block| block.lines.len()).sum::<usize>()
+            + usize::from(detail.is_some())
+            + 1;
+        let leftover = cap.saturating_sub(used);
+        for peek_line in peek.iter().take(leftover) {
+            lines.push(peek_line.clone());
+            tones.push(Tone::Text);
+        }
+    }
     lines.push(hint);
     tones.push(Tone::Text);
     AgentsFrame {
@@ -863,20 +1119,40 @@ pub fn agents_frame(
     }
 }
 
+/// One full-width divider row inside the box edges: the group word
+/// padded out to the content columns, so dividers line up with the
+/// body rows above and below them.
+fn divider_line(text: &str, widths: &[usize], ascii: bool) -> String {
+    let edge = if ascii { '|' } else { '│' };
+    let content: usize = widths.iter().sum::<usize>() + 3 * widths.len().saturating_sub(1);
+    let mut out = String::new();
+    out.push(edge);
+    out.push(' ');
+    out.push_str(&table::pad_to(
+        &table::truncate(text, content, Cut::Right, ascii),
+        content,
+    ));
+    out.push(' ');
+    out.push(edge);
+    out
+}
+
 /// The lowercase heads for `--plain agents`: the coordinator's
 /// printout words, so the one-shot print pastes into a chat.
 pub const PLAIN_HEADS: &str = "ticket project role started by running model doing title";
 
 /// The Agents screen lines for `--plain`: the title words Home
 /// uses, the same header counts line, the lowercase heads and one
-/// uncut line per row (live, then lost and failed, then ended), so
-/// the print pastes into a chat or a terminal without the
-/// full-screen UI. Titles are never cut. Ended rows always print: a
-/// one-shot print names no keys, so it can offer no `za` to unfold
-/// with. The footer sentence rides below when the read is not live,
-/// exactly like the Home print.
+/// uncut line per row in the screen's groups (live, then lost and
+/// failed, then ended), so the print pastes into a chat or a terminal
+/// without the full-screen UI. Titles are never cut. Ended rows
+/// always print: a one-shot print names no keys, so it can offer no
+/// `za` to unfold with. The footer sentence rides below when the
+/// read is not live, exactly like the Home print. `▲` becomes `^`
+/// under `--ascii`, like every other glyph mirror.
 pub fn agents_plain_lines(
     sort: SortKey,
+    reverse: bool,
     snapshot: Option<&Snapshot>,
     age_s: u64,
     outage: crate::render::Outage<'_>,
@@ -892,19 +1168,21 @@ pub fn agents_plain_lines(
         return lines;
     }
     lines.push(header_line(doc));
-    lines.push(PLAIN_HEADS.to_string());
-    let (rows, _) = visible_lines(doc, sort, false);
-    let cols = [
-        ColumnId::Ticket,
-        ColumnId::Project,
-        ColumnId::Role,
-        ColumnId::StartedBy,
-        ColumnId::Running,
-        ColumnId::Model,
-        ColumnId::Doing,
-        ColumnId::Title,
-    ];
+    let (rows, _) = visible_lines(doc, sort, reverse, false);
+    let cols = shown_columns(usize::MAX, &rows);
+    lines.push(
+        cols.iter()
+            .map(|c| c.header().to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let mut group = String::new();
     for line in &rows {
+        if line.status != group {
+            group = line.status.clone();
+            let count = rows.iter().filter(|row| row.status == group).count();
+            lines.push(divider_text(&group, count, ascii));
+        }
         lines.push(
             cols.iter()
                 .map(|c| c.cell(line, ascii))
@@ -984,11 +1262,13 @@ mod tests {
     #[test]
     fn the_duration_formatter_pins_the_ticket_values() {
         assert_eq!(format_running_secs(0), "0s");
+        assert_eq!(format_running_secs(45), "45s");
         assert_eq!(format_running_secs(59), "59s");
         assert_eq!(format_running_secs(61), "1m");
+        assert_eq!(format_running_secs(41 * 60), "41m");
         assert_eq!(format_running_secs(59 * 60), "59m");
         assert_eq!(format_running_secs(2 * 3600 + 5 * 60), "2h05");
-        assert_eq!(format_running_secs(3 * 86_400), "3d");
+        assert_eq!(format_running_secs(3 * 86_400 + 4 * 3600), "3d04");
     }
 
     #[test]
@@ -996,9 +1276,15 @@ mod tests {
         assert_eq!(format_running_secs(60), "1m");
         assert_eq!(format_running_secs(3599), "59m");
         assert_eq!(format_running_secs(3600), "1h00");
-        assert_eq!(format_running_secs(47 * 3600 + 59 * 60), "47h59");
-        assert_eq!(format_running_secs(2 * 86_400), "2d");
-        assert_eq!(format_running_secs(2 * 86_400 + 3600), "2d");
+        assert_eq!(format_running_secs(23 * 3600 + 59 * 60), "23h59");
+        assert_eq!(format_running_secs(47 * 3600 + 59 * 60), "1d23");
+        assert_eq!(format_running_secs(86_400 - 1), "23h59");
+        assert_eq!(format_running_secs(86_400), "1d00");
+        assert_eq!(format_running_secs(2 * 86_400), "2d00");
+        assert_eq!(format_running_secs(2 * 86_400 + 3600), "2d01");
+        assert_eq!(format_running_secs(99 * 86_400 + 23 * 3600), "99d23");
+        assert_eq!(format_running_secs(100 * 86_400), "99d+");
+        assert_eq!(format_running_secs(365 * 86_400), "99d+");
     }
 
     #[test]
@@ -1039,16 +1325,21 @@ mod tests {
             Ticket, Project, Role, StartedBy, Running, Model, Doing, Title,
         ];
         assert_eq!(visible_columns(140), all);
+        assert_eq!(visible_columns(132), all);
         assert_eq!(
             visible_columns(120),
             vec![Ticket, Project, Role, StartedBy, Running, Doing, Title]
         );
         assert_eq!(
             visible_columns(100),
-            vec![Ticket, Project, Role, StartedBy, Running, Title]
+            vec![Ticket, Project, Role, StartedBy, Running, Doing, Title]
         );
         assert_eq!(
             visible_columns(80),
+            vec![Ticket, Project, Role, Running, Title]
+        );
+        assert_eq!(
+            visible_columns(72),
             vec![Ticket, Project, Role, Running, Title]
         );
         assert_eq!(visible_columns(60), vec![Ticket, Role, Running, Title]);
@@ -1057,16 +1348,89 @@ mod tests {
 
     #[test]
     fn columns_drop_exactly_on_the_thresholds() {
-        assert!(visible_columns(130).contains(&ColumnId::Model));
-        assert!(!visible_columns(129).contains(&ColumnId::Model));
-        assert!(visible_columns(110).contains(&ColumnId::Doing));
-        assert!(!visible_columns(109).contains(&ColumnId::Doing));
-        assert!(visible_columns(90).contains(&ColumnId::StartedBy));
-        assert!(!visible_columns(89).contains(&ColumnId::StartedBy));
-        assert!(visible_columns(70).contains(&ColumnId::Project));
-        assert!(!visible_columns(69).contains(&ColumnId::Project));
+        assert!(visible_columns(132).contains(&ColumnId::Model));
+        assert!(!visible_columns(131).contains(&ColumnId::Model));
+        assert!(visible_columns(100).contains(&ColumnId::Doing));
+        assert!(!visible_columns(99).contains(&ColumnId::Doing));
+        assert!(visible_columns(86).contains(&ColumnId::StartedBy));
+        assert!(!visible_columns(85).contains(&ColumnId::StartedBy));
+        assert!(visible_columns(72).contains(&ColumnId::Project));
+        assert!(!visible_columns(71).contains(&ColumnId::Project));
         assert!(two_line(59));
         assert!(!two_line(60));
+    }
+
+    #[test]
+    fn unknown_fields_hide_their_whole_column() {
+        let mut known = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        known.doing = Some("working".to_string());
+        let doc = doc_with(vec![known], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert!(shown_columns(140, &rows).contains(&ColumnId::StartedBy));
+        assert!(shown_columns(140, &rows).contains(&ColumnId::Doing));
+        let mut strange = full_row(
+            "mystery-9",
+            "proj-a",
+            "repo-a",
+            1,
+            "worker",
+            "running",
+            100.0,
+            "A",
+        );
+        strange.doing = Some(String::new());
+        let hidden = doc_with(vec![strange], 1000.0);
+        let (rows, _) = visible_lines(&hidden, SortKey::Running, false, true);
+        assert!(!shown_columns(140, &rows).contains(&ColumnId::StartedBy));
+        assert!(!shown_columns(140, &rows).contains(&ColumnId::Doing));
+        assert!(shown_columns(140, &[]).contains(&ColumnId::StartedBy));
+    }
+
+    #[test]
+    fn the_activity_phrase_wins_over_doing_when_the_server_sends_it() {
+        let mut row = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        row.doing = Some("stale doing".to_string());
+        row.activity = Some("fresh activity".to_string());
+        let doc = doc_with(vec![row], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(rows[0].doing, "fresh activity");
+        let mut row = full_row(
+            "agent-2", "proj-a", "repo-a", 2, "worker", "running", 100.0, "B",
+        );
+        row.doing = Some("kept doing".to_string());
+        row.activity = Some(String::new());
+        let doc = doc_with(vec![row], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(rows[0].doing, "kept doing");
+    }
+
+    #[test]
+    fn the_reverse_sort_flips_every_key_and_keeps_ties_stable() {
+        let doc = doc_with(
+            vec![
+                full_row(
+                    "agent-a", "proj-a", "repo-a", 1, "worker", "running", 100.0, "First",
+                ),
+                full_row(
+                    "agent-b", "proj-a", "repo-a", 2, "worker", "running", 100.0, "Second",
+                ),
+                full_row(
+                    "agent-c", "proj-a", "repo-a", 3, "worker", "running", 50.0, "Third",
+                ),
+            ],
+            1000.0,
+        );
+        let (rows, _) = visible_lines(&doc, SortKey::Running, true, true);
+        let ids: Vec<&str> = rows.iter().map(|line| line.id.as_str()).collect();
+        // Shortest first now, the tied pair still in snapshot order.
+        assert_eq!(ids, vec!["agent-a", "agent-b", "agent-c"]);
+        let (rows, _) = visible_lines(&doc, SortKey::Ticket, true, true);
+        let ids: Vec<&str> = rows.iter().map(|line| line.id.as_str()).collect();
+        assert_eq!(ids, vec!["agent-c", "agent-b", "agent-a"]);
     }
 
     #[test]
@@ -1085,7 +1449,7 @@ mod tests {
             ],
             1000.0,
         );
-        let (rows, _) = visible_lines(&doc, SortKey::Running, true);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
         let ids: Vec<&str> = rows.iter().map(|line| line.id.as_str()).collect();
         // agent-c ran longest (950 s), then the tied pair in snapshot order.
         assert_eq!(ids, vec!["agent-c", "agent-a", "agent-b"]);
@@ -1104,10 +1468,10 @@ mod tests {
             ],
             1000.0,
         );
-        let (rows, _) = visible_lines(&doc, SortKey::Ticket, true);
+        let (rows, _) = visible_lines(&doc, SortKey::Ticket, false, true);
         let ids: Vec<&str> = rows.iter().map(|line| line.id.as_str()).collect();
         assert_eq!(ids, vec!["agent-a", "agent-b"]);
-        let (rows, _) = visible_lines(&doc, SortKey::Project, true);
+        let (rows, _) = visible_lines(&doc, SortKey::Project, false, true);
         let ids: Vec<&str> = rows.iter().map(|line| line.id.as_str()).collect();
         assert_eq!(ids, vec!["agent-b", "agent-a"]);
     }
@@ -1139,7 +1503,7 @@ mod tests {
             ],
             1000.0,
         );
-        let (rows, _) = visible_lines(&doc, SortKey::Running, true);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
         let ids: Vec<&str> = rows.iter().map(|line| line.id.as_str()).collect();
         assert_eq!(ids, vec!["agent-live", "agent-dead"]);
         let marked = ColumnId::Title.cell(&rows[1], false);
@@ -1178,10 +1542,10 @@ mod tests {
             ],
             1000.0,
         );
-        let (rows, hidden) = visible_lines(&doc, SortKey::Running, true);
+        let (rows, hidden) = visible_lines(&doc, SortKey::Running, false, true);
         assert_eq!(rows.len(), 1);
         assert_eq!(hidden, 1);
-        let (rows, hidden) = visible_lines(&doc, SortKey::Running, false);
+        let (rows, hidden) = visible_lines(&doc, SortKey::Running, false, false);
         assert_eq!(rows.len(), 2);
         assert_eq!(hidden, 0);
         assert_eq!(rows[1].id, "agent-ended");
@@ -1190,7 +1554,7 @@ mod tests {
     #[test]
     fn rows_without_an_id_never_reach_the_screen() {
         let doc = doc_with(vec![AgentRow::default(), row("agent-a")], 1000.0);
-        let (rows, _) = visible_lines(&doc, SortKey::Running, true);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "agent-a");
     }
@@ -1251,7 +1615,7 @@ mod tests {
             .collect();
         let big = doc_with(many, 1000.0);
         assert_eq!(header_line(&big), "200 agents: 200 workers | proj-a 200");
-        let (rows, _) = visible_lines(&big, SortKey::Running, true);
+        let (rows, _) = visible_lines(&big, SortKey::Running, false, true);
         assert_eq!(rows.len(), 200);
     }
 
@@ -1270,11 +1634,12 @@ mod tests {
             )],
             1000.0,
         );
-        let (rows, _) = visible_lines(&doc, SortKey::Running, true);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
         assert_eq!(rows[0].title, "Fix[2J the board twice");
         assert!(!rows[0].title.chars().any(|c| c.is_control()));
         let frame = agents_frame(
             SortKey::Running,
+            false,
             true,
             Some(&doc),
             Some("agent-1"),
@@ -1287,6 +1652,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
+            &[],
         );
         for line in &frame.lines {
             assert!(
@@ -1309,6 +1675,7 @@ mod tests {
         );
         let frame = agents_frame(
             SortKey::Running,
+            false,
             true,
             Some(&doc),
             Some("agent-1"),
@@ -1321,6 +1688,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
+            &[],
         );
         assert!(
             frame.lines[0].contains("Cannot reach the server"),
@@ -1345,6 +1713,7 @@ mod tests {
         for (width, height) in [(80u16, 24u16), (120u16, 40u16)] {
             let frame = agents_frame(
                 SortKey::Running,
+                false,
                 true,
                 Some(&doc),
                 Some("agent-1"),
@@ -1357,6 +1726,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
+                &[],
             );
             for line in &frame.lines {
                 assert!(
@@ -1384,6 +1754,7 @@ mod tests {
         );
         let frame = agents_frame(
             SortKey::Running,
+            false,
             true,
             Some(&doc),
             Some("agent-1"),
@@ -1396,6 +1767,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
+            &[],
         );
         let at = frame.selected.expect("the selection shows");
         assert!(
@@ -1417,7 +1789,7 @@ mod tests {
         );
         row.doing = Some(String::new());
         let doc = doc_with(vec![row], 1000.0);
-        let (rows, _) = visible_lines(&doc, SortKey::Running, true);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
         assert_eq!(ColumnId::Doing.cell(&rows[0], false), "·");
         assert_eq!(ColumnId::Doing.cell(&rows[0], true), "-");
     }
@@ -1441,6 +1813,7 @@ mod tests {
         );
         let lines = agents_plain_lines(
             SortKey::Running,
+            false,
             Some(&doc),
             3,
             crate::render::Outage::Live { read_s: None },
@@ -1452,26 +1825,31 @@ mod tests {
             lines[1]
         );
         assert_eq!(lines[2], PLAIN_HEADS);
-        assert_eq!(lines.len(), 6, "title, counts, heads and one line per row");
+        // Title, counts, heads, then one divider plus one row per
+        // group: running, failed, ended.
+        assert_eq!(lines.len(), 9, "groups divide the rows, got {lines:?}");
+        assert_eq!(lines[3], "● running (1)");
         assert!(
-            lines[3].contains(&long),
+            lines[4].contains(&long),
             "titles never cut, got {:?}",
-            lines[3]
-        );
-        assert!(
-            lines[3].starts_with("repo-a#41 proj-a worker hand "),
-            "ticket project role starter lead, got {:?}",
-            lines[3]
-        );
-        assert!(
-            lines[4].contains("✕ failed Short"),
-            "the dead row keeps the Home mark, got {:?}",
             lines[4]
         );
         assert!(
-            lines[5].contains("ended Old"),
+            lines[4].starts_with("repo-a#41 proj-a worker hand "),
+            "ticket project role starter lead, got {:?}",
+            lines[4]
+        );
+        assert_eq!(lines[5], "✕ failed (1)");
+        assert!(
+            lines[6].contains("✕ failed Short"),
+            "the dead row keeps the Home mark, got {:?}",
+            lines[6]
+        );
+        assert_eq!(lines[7], "○ ended (1)");
+        assert!(
+            lines[8].contains("ended Old"),
             "ended rows print (no `za` in a one-shot print), got {:?}",
-            lines[5]
+            lines[8]
         );
         for line in &lines {
             assert!(
@@ -1491,6 +1869,7 @@ mod tests {
         );
         let lines = agents_plain_lines(
             SortKey::Running,
+            false,
             Some(&doc),
             3,
             crate::render::Outage::Live { read_s: None },
@@ -1510,6 +1889,7 @@ mod tests {
         });
         let lines = agents_plain_lines(
             SortKey::Running,
+            false,
             Some(&failed),
             3,
             crate::render::Outage::Live { read_s: None },
@@ -1521,5 +1901,227 @@ mod tests {
             "title plus the failed-list line, got {lines:?}"
         );
         assert_eq!(lines[1], words::AGENTS_FAILED);
+    }
+
+    #[test]
+    fn the_frame_groups_rows_behind_dividers_with_counts() {
+        let doc = doc_with(
+            vec![
+                full_row(
+                    "agent-live",
+                    "proj-a",
+                    "repo-a",
+                    1,
+                    "worker",
+                    "running",
+                    900.0,
+                    "New",
+                ),
+                full_row(
+                    "agent-quiet",
+                    "proj-a",
+                    "repo-a",
+                    2,
+                    "worker",
+                    "quiet",
+                    800.0,
+                    "Hush",
+                ),
+                full_row(
+                    "agent-lost",
+                    "proj-a",
+                    "repo-a",
+                    3,
+                    "worker",
+                    "lost",
+                    100.0,
+                    "Gone",
+                ),
+                full_row(
+                    "agent-dead",
+                    "proj-a",
+                    "repo-a",
+                    4,
+                    "worker",
+                    "failed",
+                    10.0,
+                    "Old",
+                ),
+            ],
+            1000.0,
+        );
+        let frame = agents_frame(
+            SortKey::Running,
+            false,
+            true,
+            Some(&doc),
+            Some("agent-live"),
+            0,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            1,
+            false,
+            false,
+            "hint".to_string(),
+            "",
+            &[],
+        );
+        let text = frame.lines.join("\n");
+        for divider in ["● running (1)", "◐ quiet (1)", "✕ lost (1)", "✕ failed (1)"] {
+            assert!(
+                text.contains(divider),
+                "the frame divides {divider:?}, got {text:?}"
+            );
+        }
+        let running = text.find("● running (1)").unwrap();
+        let quiet = text.find("◐ quiet (1)").unwrap();
+        let lost = text.find("✕ lost (1)").unwrap();
+        let failed = text.find("✕ failed (1)").unwrap();
+        assert!(
+            running < quiet && quiet < lost && lost < failed,
+            "groups read running, quiet, lost, failed, got {text:?}"
+        );
+        assert!(
+            text.find("repo-a#1").unwrap() < text.find("repo-a#3").unwrap(),
+            "live rows list before the lost ones, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn the_detail_line_names_doing_model_and_id_for_a_live_row() {
+        let doc = doc_with(
+            vec![full_row(
+                "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+            )],
+            1000.0,
+        );
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(
+            detail_line(Some(&rows[0]), Some(1000.0), false),
+            Some("doing working   model m1   id agent-1".to_string())
+        );
+        let frame = agents_frame(
+            SortKey::Running,
+            false,
+            true,
+            Some(&doc),
+            Some("agent-1"),
+            0,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            1,
+            false,
+            false,
+            "hint".to_string(),
+            "",
+            &[],
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.contains("doing working   model m1   id agent-1")),
+            "the foot of the table details the selection, got {:?}",
+            frame.lines
+        );
+    }
+
+    #[test]
+    fn the_detail_line_names_status_and_last_seen_for_a_dead_row() {
+        let mut dead = full_row(
+            "agent-dead",
+            "proj-a",
+            "repo-a",
+            40,
+            "worker",
+            "failed",
+            10.0,
+            "Old",
+        );
+        dead.last_seen = Some(900.0);
+        let doc = doc_with(vec![dead], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(
+            detail_line(Some(&rows[0]), Some(1000.0), false),
+            Some("✕ failed, last seen 1m".to_string())
+        );
+        assert_eq!(
+            detail_line(Some(&rows[0]), None, false),
+            Some("✕ failed, last seen ?".to_string())
+        );
+        assert_eq!(detail_line(None, Some(1000.0), false), None);
+    }
+
+    #[test]
+    fn an_empty_agent_list_names_no_agents_and_the_next_starts() {
+        let mut doc = doc_with(Vec::new(), 1000.0);
+        doc.plan = Some(crate::model::Plan {
+            next: Some(crate::model::ListOrUnknown::Items(vec![
+                crate::model::PlanNext {
+                    what: Some("start workers".to_string()),
+                    ticket: Some("repo-a#41".to_string()),
+                    waits: Some("quota".to_string()),
+                    ..Default::default()
+                },
+            ])),
+            ..Default::default()
+        });
+        let frame = agents_frame(
+            SortKey::Running,
+            false,
+            true,
+            Some(&doc),
+            None,
+            0,
+            crate::render::Outage::Live { read_s: None },
+            80,
+            24,
+            1,
+            false,
+            false,
+            "hint".to_string(),
+            "",
+            &[],
+        );
+        assert_eq!(frame.lines[1], "0 agents");
+        assert_eq!(frame.lines[2], words::NO_AGENTS_RUNNING);
+        assert_eq!(frame.lines[3], "start workers repo-a#41 (quota)");
+        assert_eq!(frame.lines.last().unwrap(), "hint");
+    }
+
+    #[test]
+    fn the_bottom_border_names_the_sort_and_its_direction() {
+        let doc = doc_with(
+            vec![full_row(
+                "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+            )],
+            1000.0,
+        );
+        for (reverse, word) in [(false, "sort: RUNNING"), (true, "sort: RUNNING (reversed)")] {
+            let frame = agents_frame(
+                SortKey::Running,
+                reverse,
+                true,
+                Some(&doc),
+                Some("agent-1"),
+                0,
+                crate::render::Outage::Live { read_s: None },
+                120,
+                40,
+                1,
+                false,
+                false,
+                "hint".to_string(),
+                "",
+                &[],
+            );
+            assert!(
+                frame.lines.iter().any(|line| line.contains(word)),
+                "the bottom border names {word:?}, got {:?}",
+                frame.lines
+            );
+        }
     }
 }

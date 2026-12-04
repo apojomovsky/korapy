@@ -74,6 +74,8 @@ pub enum Action {
     OpenAgents,
     /// Cycle the Agents sort (`RUNNING`, `TICKET`, `PROJECT`, `ROLE`).
     CycleSort,
+    /// Reverse the Agents sort (`S` inverts whichever key shows).
+    ReverseSort,
     /// Next match.
     NextMatch,
     /// Previous match.
@@ -294,6 +296,12 @@ pub const KEY_TABLE: &[KeyBinding] = &[
         key: "s",
         help: "cycle sort",
         action: Action::CycleSort,
+    },
+    KeyBinding {
+        mode: Mode::Agents,
+        key: "S",
+        help: "reverse sort",
+        action: Action::ReverseSort,
     },
 ];
 
@@ -519,9 +527,8 @@ fn with_agents_pair(bar: String) -> String {
 
 /// The hint bar for the Agents screen: home, move, open, sort, fold,
 /// yank, search, command and help, all from the key table like the
-/// Home bars. `Enter` names `open` only while a row is selected;
-/// `p` pins the peek but draws nothing here (it opens no pane on
-/// this screen), so the bar stays under 80 columns.
+/// Home bars. `Enter` names `open` only while a row is selected, so
+/// the bar stays under 80 columns.
 pub fn hint_bar_agents(enter: bool) -> String {
     let back = format!(
         "{} {}",
@@ -540,8 +547,9 @@ pub fn hint_bar_agents(enter: bool) -> String {
         crate::words::OPEN_WORD
     );
     let sort = format!(
-        "{} {}",
+        "{}/{} {}",
         first_key_for(Action::CycleSort),
+        first_key_for(Action::ReverseSort),
         crate::words::SORT_WORD
     );
     let fold = format!(
@@ -586,6 +594,7 @@ pub fn hint_text_agents(width: u16, enter: bool) -> String {
             keys.push(first_key_for(Action::Open).to_string());
         }
         keys.push(first_key_for(Action::CycleSort).to_string());
+        keys.push(first_key_for(Action::ReverseSort).to_string());
         keys.push(first_key_for(Action::FoldEnded).to_string());
         keys.push(first_key_for(Action::Yank).to_string());
         keys.push(first_key_for(Action::Search).to_string());
@@ -731,6 +740,11 @@ mod tests {
             lookup(Mode::Agents, "s"),
             Some(Action::CycleSort),
             "the agents sort cycles on s"
+        );
+        assert_eq!(
+            lookup(Mode::Agents, "S"),
+            Some(Action::ReverseSort),
+            "the agents sort reverses on S"
         );
     }
 
@@ -970,7 +984,7 @@ mod tests {
             "q home",
             "j/k move",
             "Enter open",
-            "s sort",
+            "s/S sort",
             "za fold",
             "y yank",
             "/ search",

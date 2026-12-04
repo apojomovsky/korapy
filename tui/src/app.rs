@@ -603,6 +603,7 @@ fn run_command(app: &mut App, raw: &str) -> Vec<Effect> {
                 &mut app.selected,
                 app.snapshot.as_ref(),
                 app.agents.sort,
+                app.agents.reverse,
                 app.home.fold_ended,
             );
             app.screen = Screen::Agents;
@@ -781,15 +782,17 @@ fn peek_probe_lines(app: &App) -> Vec<String> {
 
 /// Run one resolved action on the Agents screen: the table owns its
 /// motions (in sort order, never snapshot order), its sort cycle and
-/// its yank of the ticket reference; search, refetch and help ride
-/// the shared arms. Pane focus stays out: the table is the one
-/// focus, so focus and jump keys stay quiet here.
+/// reverse, its peek toggle and its yank of the ticket reference;
+/// search, refetch and help ride the shared arms. Pane focus stays
+/// out: the table is the one focus, so focus and jump keys stay
+/// quiet here.
 fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) -> Vec<Effect> {
     let step_by = |app: &mut App, delta: isize| {
         agents_view::step(
             &mut app.selected,
             app.snapshot.as_ref(),
             app.agents.sort,
+            app.agents.reverse,
             app.home.fold_ended,
             delta,
         )
@@ -845,8 +848,12 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
             }
         }
         Some(Action::PeekFollow) => {
-            // `p` pins the peek follow to the selection without
-            // opening any pane: the pin shows where the peek draws.
+            // `p` opens the peek below the table and pins follow to
+            // the selection (closing it when open again), so the pin
+            // draws where the peek shows. The worker fetches only
+            // while the pane is open, so a closed pane costs zero
+            // calls, exactly like Home.
+            app.peek.open = !app.peek.open;
             let current = match (&app.snapshot, &app.selected) {
                 (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
                 _ => None,
@@ -860,6 +867,21 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
                 &mut app.selected,
                 app.snapshot.as_ref(),
                 app.agents.sort,
+                app.agents.reverse,
+                app.home.fold_ended,
+            );
+            Vec::new()
+        }
+        Some(Action::ReverseSort) => {
+            // `S` inverts whichever sort shows: ties keep snapshot
+            // order, since the reverse flips the comparison, never
+            // the stability. The bottom border names the direction.
+            app.agents.reverse = !app.agents.reverse;
+            agents_view::ensure_selection(
+                &mut app.selected,
+                app.snapshot.as_ref(),
+                app.agents.sort,
+                app.agents.reverse,
                 app.home.fold_ended,
             );
             Vec::new()
@@ -870,6 +892,7 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
                 &mut app.selected,
                 app.snapshot.as_ref(),
                 app.agents.sort,
+                app.agents.reverse,
                 app.home.fold_ended,
             );
             Vec::new()
@@ -934,6 +957,7 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
                 &mut app.selected,
                 app.snapshot.as_ref(),
                 app.agents.sort,
+                app.agents.reverse,
                 app.home.fold_ended,
                 false,
             );
@@ -945,6 +969,7 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
                 &mut app.selected,
                 app.snapshot.as_ref(),
                 app.agents.sort,
+                app.agents.reverse,
                 app.home.fold_ended,
                 true,
             );
@@ -1130,6 +1155,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                     &mut app.selected,
                     app.snapshot.as_ref(),
                     app.agents.sort,
+                    app.agents.reverse,
                     app.home.fold_ended,
                 );
                 app.screen = Screen::Agents;
@@ -1137,6 +1163,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             Vec::new()
         }
         Some(Action::CycleSort) => Vec::new(),
+        Some(Action::ReverseSort) => Vec::new(),
         Some(Action::Yank) => {
             // `y` copies the shown ticket URL: the server-sent ticket
             // URL when one reads, else the cursor item's route on
@@ -1554,6 +1581,7 @@ impl App {
                         &mut self.selected,
                         self.snapshot.as_ref(),
                         self.agents.sort,
+                        self.agents.reverse,
                         self.home.fold_ended,
                     );
                 }
@@ -2162,10 +2190,10 @@ mod tests {
     #[test]
     fn the_agents_screen_opens_sorts_yanks_and_returns() {
         // `a` opens the table from Home and does nothing on it;
-        // `:agents` does the same. `s` cycles the sort, `y` yanks
-        // the ticket reference (never a URL: agent rows carry no
-        // ticket URL), `za` folds the ended rows, and `q` (and
-        // `Esc`) go back Home, never quitting.
+        // `:agents` does the same. `s` cycles the sort and `S`
+        // reverses it, `y` yanks the ticket reference (never a URL:
+        // agent rows carry no ticket URL), `za` folds the ended
+        // rows, and `q` (and `Esc`) go back Home, never quitting.
         use crate::agents_view::SortKey;
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
@@ -2179,6 +2207,10 @@ mod tests {
         assert_eq!(app.agents.sort, SortKey::Running);
         assert_eq!(press(&mut app, "s"), Vec::new());
         assert_eq!(app.agents.sort, SortKey::Ticket, "`s` cycles the sort");
+        assert_eq!(press(&mut app, "S"), Vec::new());
+        assert!(app.agents.reverse, "`S` reverses the sort");
+        assert_eq!(press(&mut app, "S"), Vec::new());
+        assert!(!app.agents.reverse, "`S` again restores the direction");
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert_eq!(app.screen, Screen::Home, "Esc goes back Home");
         assert!(!app.quit, "Esc never quits");
@@ -2191,9 +2223,14 @@ mod tests {
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert!(
             app.peek.following,
-            "`p` pins the peek follow without opening a pane"
+            "`p` pins the peek follow to the selection"
         );
-        assert!(!app.peek.open, "no pane opens on the Agents screen");
+        assert!(
+            app.peek.open,
+            "`p` opens the peek below the table, where the pin draws"
+        );
+        assert_eq!(press(&mut app, "p"), Vec::new());
+        assert!(!app.peek.open, "`p` again closes the peek");
         assert_eq!(
             press(&mut app, "y"),
             vec![Effect::Yank("repo-a#41".to_string())],

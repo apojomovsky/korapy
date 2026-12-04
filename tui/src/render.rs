@@ -584,6 +584,7 @@ pub fn plain_agents_lines(app: &App, ascii: bool) -> Vec<String> {
     let outage = Outage::of(&app.footer, None);
     let mut lines = crate::agents_view::agents_plain_lines(
         app.agents.sort,
+        app.agents.reverse,
         Some(snapshot),
         age_s,
         outage,
@@ -732,8 +733,16 @@ fn draw_agents(
     let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
     let enter = selected.is_some_and(|id| crate::peek::row_for_id(snapshot, id).is_some());
     let hint = crate::keys::hint_text_agents(width, enter);
+    // The peek draws below the table on wide, tall screens only
+    // (120x40 and up): under that the table owns every row.
+    let peek: Vec<String> = if (width as usize) >= 120 && (height as usize) >= 40 {
+        peek_lines(app, width as usize, ascii)
+    } else {
+        Vec::new()
+    };
     let fr = crate::agents_view::agents_frame(
         app.agents.sort,
+        app.agents.reverse,
         app.home.fold_ended,
         snapshot,
         selected,
@@ -746,6 +755,7 @@ fn draw_agents(
         app.home.show_help,
         hint,
         &app.search.query,
+        &peek,
     );
     let buffer = frame.buffer_mut();
     let palette = app.palette;
@@ -1980,17 +1990,32 @@ mod tests {
                 "{name}: the buffer keeps {marker:?}, got {out:?}"
             );
         }
-        let live_first = out.find("repo-a#42").unwrap_or(usize::MAX);
+        // The ticket column keeps the number end of the ref, so a
+        // nine-column ref reads cut on an eight-column ticket.
+        let live_first = out.find("po-a#42").unwrap_or(usize::MAX);
         let live_second = out.find("repo-b#7").unwrap_or(usize::MAX);
         assert!(
             live_first < live_second,
             "{name}: the longest live run lists first, got {out:?}"
         );
-        let failed = out.find("failed").unwrap_or(usize::MAX);
-        let lost = out.find("lost").unwrap_or(usize::MAX);
+        let lost = out.find("lost (1)").unwrap_or(usize::MAX);
+        let failed = out.find("failed (1)").unwrap_or(usize::MAX);
         assert!(
-            failed < lost,
-            "{name}: dead rows list after the live ones, got {out:?}"
+            lost < failed,
+            "{name}: the lost group divides before the failed one, got {out:?}"
+        );
+        let running = out.find("running (2)").unwrap_or(usize::MAX);
+        assert!(
+            running < lost,
+            "{name}: live groups divide before the dead ones, got {out:?}"
+        );
+        assert!(
+            out.contains("sort: RUNNING"),
+            "{name}: the bottom border names the sort, got {out:?}"
+        );
+        assert!(
+            out.contains("doing running the board sync"),
+            "{name}: the foot of the table details the selection, got {out:?}"
         );
         assert!(
             out.contains("1 ended"),
@@ -2000,7 +2025,7 @@ mod tests {
             !out.contains("misreading"),
             "{name}: the folded row hides its title, got {out:?}"
         );
-        for marker in ["q home", "s sort", "? help"] {
+        for marker in ["q home", "s/S sort", "? help"] {
             assert!(
                 out.contains(marker),
                 "{name}: the hint bar names {marker:?}, got {out:?}"

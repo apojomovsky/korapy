@@ -211,6 +211,8 @@ pub const ROLE_NOT_RECORDED: &str = "role not recorded";
 pub const NO_PROJECT: &str = "no project";
 /// The Agents screen title: the ruled table of every agent.
 pub const AGENTS_SCREEN_TITLE: &str = "Agents";
+/// The empty Agents screen: no live, lost, failed or ended row reads.
+pub const NO_AGENTS_RUNNING: &str = "No agents running.";
 /// The hint-bar word for the key opening the Agents screen.
 pub const AGENTS_WORD: &str = "agents";
 /// The hint-bar word for the key cycling the Agents sort.

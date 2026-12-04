@@ -254,6 +254,12 @@ pub struct AgentRow {
     pub idle_s: Option<IdleS>,
     #[serde(default)]
     pub doing: Option<String>,
+    /// The server's activity phrase for the `DOING` column (new in
+    /// schema 13): the TUI prefers it over `doing` and falls back to
+    /// `doing` until the server sends it, so the column lights up
+    /// automatically when the schema lands. Absent on older schemas.
+    #[serde(default)]
+    pub activity: Option<String>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default, deserialize_with = "de_opt_f64")]

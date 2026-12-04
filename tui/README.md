@@ -14,14 +14,20 @@ The Agents screen:
 
 - `a` opens the Agents screen from Home (`:agents` does the same):
   one ruled table of every agent with its ticket, project, role,
-  starter, running time, model, doing and title, sorted by running
-  time longest first. `Esc` and `q` go back Home, never quitting.
-  `Enter` opens the per-agent view for the row, `p` pins the peek,
-  `s` cycles the sort, `y` yanks the ticket reference, `za` folds
-  the ended rows, and `/` searches ticket, title, role, project
-  and started-by. Under 60 columns each row becomes two lines.
+  starter, running time, model, doing and title, grouped by status
+  with a divider and a count per group. Rows sort by running time
+  longest first; `s` cycles the sort, `S` reverses it, and the
+  bottom border names the sort. `Esc` and `q` go back Home, never
+  quitting. `Enter` opens the per-agent view for the row, `p`
+  opens the peek below the table (120x40 and up) and pins follow,
+  `y` yanks the ticket reference, `za` folds the ended rows, and
+  `/` searches ticket, title, role, project and started-by. A
+  detail line at the foot of the table follows the selection;
+  zero agents reads `No agents running.` plus the `Next starts`
+  list. Under 60 columns each row becomes two lines.
   `korapy-tui --plain agents` prints the same table once with
-  lowercase heads and uncut values, for pasting into a chat.
+  lowercase heads, group dividers and uncut values, for pasting
+  into a chat.
 
 Search and the command line:
 
