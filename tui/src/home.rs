@@ -2767,12 +2767,14 @@ fn assemble_pair_tables(
     if peek_drawn && k_take > 0 {
         let visible_k = k_cap.saturating_add(peek_extra);
         frame.peek_visible = visible_k;
-        // The offset arrives window-clamped from the scroll keys;
-        // only a shrunk document or a smaller pane overshoots, and
-        // the bound below keeps the slice inside (the next scroll
-        // snaps it exact). Above plus drawn plus below still equals
-        // the whole document.
-        let eff_scroll = peek_scroll.min(peek_rows.len());
+        // The offset usually arrives window-clamped from the scroll
+        // keys, but a parked `G` tail request lands as past-the-end
+        // while its retarget fetch is in flight, and a shrunk
+        // document or a smaller pane overshoots too: clamp into the
+        // visible window here so the end state fills the pane
+        // instead of drawing no rows. Above plus drawn plus below
+        // still equals the whole document.
+        let eff_scroll = crate::peek::clamp_visible(peek_scroll, peek_rows.len(), visible_k);
         let end = (eff_scroll + visible_k).min(peek_rows.len());
         let rows: Vec<String> = peek_rows[eff_scroll..end].to_vec();
         let below_k = peek_rows.len() - end;
@@ -7134,6 +7136,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_parked_tail_request_frames_as_the_tail() {
+        // Ticket 1547 re-review finding: `on_fetched` parks
+        // `usize::MAX` while a `G` tail request waits out its retarget
+        // fetch. The frame must window-clamp that raw offset onto the
+        // tail: slicing with `min(len)` reads past the end and draws
+        // an empty peek pane on Home until the next scroll key.
+        let doc = fixture_doc();
+        let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
+        peek.extend((0..20).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let state = HomeState {
+            focus: Pane::Peek,
+            ..HomeState::default()
+        };
+        let build = |scroll: usize| {
+            home_frame_with_scroll(
+                &state,
+                Some(&doc),
+                None,
+                3,
+                crate::render::Outage::Live { read_s: None },
+                120,
+                40,
+                false,
+                &peek,
+                scroll,
+                "",
+            )
+        };
+        let head = build(0);
+        assert!(!head.peek_title.is_empty(), "the peek pane draws at 120x40");
+        let end = crate::peek::clamp_visible(
+            usize::MAX,
+            peek.len().saturating_sub(1),
+            head.peek_visible.max(1),
+        );
+        let raw = build(usize::MAX);
+        let tail = build(end);
+        assert_eq!(
+            table_rows(&raw, TableTag::Peek),
+            table_rows(&tail, TableTag::Peek),
+            "a raw parked tail windows onto the tail"
+        );
+        assert!(
+            !table_rows(&raw, TableTag::Peek).is_empty(),
+            "the tail draws rows, never an empty pane"
+        );
+        assert!(
+            raw.peek_title.contains("(following)"),
+            "the visible tail reads following, got {:?}",
+            raw.peek_title
+        );
     }
 
     #[test]
