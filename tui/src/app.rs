@@ -670,6 +670,35 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     dispatch(app, lookup(mode, key).or_else(|| lookup(Mode::Home, key)))
 }
 
+/// The peek body rows the current surface shows (title excluded):
+/// the agent view's rows under its header, else the Home frame's own
+/// number. Scroll keys never change the layout, so the pre-mutation
+/// frame reads exactly what the draw path paints; a hidden peek
+/// reads zero and the clamp keeps the offset inside the document
+/// until the pane draws.
+fn peek_visible_body(app: &App) -> usize {
+    if app.screen == Screen::Agent {
+        return crate::render::agent_peek_visible(app, app.home.view_height.max(1));
+    }
+    let width = app.home.view_width.min(u16::MAX as usize) as u16;
+    let height = app.home.view_height.min(u16::MAX as usize) as u16;
+    let peek = crate::render::peek_lines(app, width as usize, app.ascii);
+    crate::home::home_frame_with_scroll(
+        &app.home,
+        app.snapshot.as_ref(),
+        app.selected.as_deref(),
+        app.footer_age().unwrap_or(0),
+        crate::render::Outage::of(&app.footer, crate::render::cold_info(app)),
+        width,
+        height,
+        app.ascii,
+        &peek,
+        app.peek.scroll,
+        &app.search.query,
+    )
+    .peek_visible
+}
+
 /// The peek pane's current lines for the Home focus probe: the same
 /// text the frame lays out, so Tab skips exactly the panes the screen
 /// hides. Row counts never depend on the width or the glyph set, so
@@ -704,22 +733,26 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // T3: movement keys scroll the peek pane while it holds focus
     // (design 1.1, key map section 3). A count rides along with its
     // direction intact, so `5k` climbs where `5j` descends; the Home
-    // motion arm below keeps its own count handoff untouched.
+    // motion arm below keeps its own count handoff untouched. The
+    // offset clamps into the visible window at once (the same
+    // number the draw path windows), so `G` parks exactly on the
+    // end and one `k` moves one line.
     if app.home.focus == Pane::Peek && action.is_some_and(peek::is_scroll_action) {
+        let visible = peek_visible_body(app);
         match (action.unwrap(), count) {
             (Action::MoveUp, Some(n)) => {
                 // A counted climb (`5k`) pauses like a plain `k`: the
                 // reader is leaving the live tail.
                 peek::pause_for_up_scroll(&mut app.peek);
-                peek::scroll_by(&mut app.peek, -(n as i64));
+                peek::scroll_by(&mut app.peek, -(n as i64), visible);
                 return Vec::new();
             }
             (Action::MoveDown, Some(n)) => {
-                peek::scroll_by(&mut app.peek, n as i64);
+                peek::scroll_by(&mut app.peek, n as i64, visible);
                 return Vec::new();
             }
             // Scroll motions never retarget: no re-follow comparison.
-            (other, _) => return peek::on_action(&mut app.peek, other, None),
+            (other, _) => return peek::on_action(&mut app.peek, other, None, visible),
         }
     }
     // The Home focus probe sizes these lines; rendering them once per
@@ -917,7 +950,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                     (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
                     _ => None,
                 };
-                peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref())
+                peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref(), 0)
             }
         }
         Some(Action::JumpPeek) => {

@@ -513,6 +513,36 @@ pub fn top_border_attached(title: &str, widths: &[usize], ascii: bool) -> String
     line.iter().collect()
 }
 
+/// Stamp the shared junction onto an attached top border: the
+/// display column where the pair above splits reads `┴` (`+` in
+/// ASCII), so the joining row closes the pair it opens under.
+/// Title text wins: a title reaching the column keeps its
+/// character and the junction yields, so the stamp never corrupts
+/// text. Any other column passes through untouched.
+pub fn stamp_junction(line: &str, column: usize, ascii: bool) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if UnicodeWidthStr::width(line) <= column {
+        return line.to_string();
+    }
+    let mut chars: Vec<char> = line.chars().collect();
+    let mut taken = 0usize;
+    for (index, &ch) in chars.iter().enumerate() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if taken == column {
+            let stamped = if ascii { '+' } else { '┴' };
+            if (ch == '─' || ch == '-') && width == 1 {
+                chars[index] = stamped;
+            }
+            break;
+        }
+        if taken + width > column {
+            return line.to_string();
+        }
+        taken += width;
+    }
+    chars.iter().collect()
+}
+
 /// The header row of column names (`│ KIND │ REF │`, `|` in
 /// ASCII). Headers cut right on overflow; they are short words by
 /// construction.
@@ -1192,6 +1222,48 @@ mod tests {
                 assert!(!attached.contains('┌'), "{attached:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_joining_row_carries_the_shared_junction() {
+        // Peek opens attached under the pair, sharing its bottom
+        // row: the pair's split column reads `┴` (`+`) on the
+        // joining row, closing the pair above, in both glyph sets.
+        for ascii in [false, true] {
+            let outer = 120;
+            let widths = vec![outer - 4];
+            let top = top_border_attached("Peek: repo-a#41 worker (following)", &widths, ascii);
+            assert_eq!(display_width(&top), outer, "{top:?}");
+            let joined = stamp_junction(&top, 65, ascii);
+            assert_eq!(display_width(&joined), outer, "{joined:?}");
+            let mark = if ascii { '+' } else { '┴' };
+            assert_eq!(
+                char_at_column(&joined, 65),
+                mark,
+                "the split column closes the pair, got {joined:?}"
+            );
+            // Title text wins over the rule: a title reaching the
+            // split keeps its character, never a stamped junction.
+            let long = format!("Peek: {}", "w".repeat(100));
+            let stamped = stamp_junction(&top_border_attached(&long, &widths, ascii), 65, ascii);
+            assert_eq!(display_width(&stamped), outer, "{stamped:?}");
+            assert_eq!(
+                char_at_column(&stamped, 65),
+                'w',
+                "text survives the stamp, got {stamped:?}"
+            );
+        }
+    }
+
+    fn char_at_column(line: &str, column: usize) -> char {
+        let mut taken = 0usize;
+        for ch in line.chars() {
+            if taken == column {
+                return ch;
+            }
+            taken += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+        ' '
     }
 
     #[test]

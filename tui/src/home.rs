@@ -1946,6 +1946,11 @@ pub struct HomeFrame {
     pub limits_title: String,
     /// The peek pane title (empty while hidden).
     pub peek_title: String,
+    /// The peek body rows this frame shows (title excluded), the
+    /// number the scroll clamp shares with the frame window so `G`
+    /// parks exactly on the end the draw path paints. Zero while the
+    /// peek pane is undrawn.
+    pub peek_visible: usize,
     /// Whether each table carries the heavy underline.
     pub needs_heavy: bool,
     /// Whether each table carries the heavy underline.
@@ -2132,6 +2137,7 @@ pub fn home_frame_with_scroll(
         agents_heavy: false,
         limits_heavy: false,
         peek_heavy: false,
+        peek_visible: 0,
     };
     if state.show_help {
         for line in help_text().lines() {
@@ -2670,14 +2676,22 @@ fn assemble_pair_tables(
     // below still equals the whole document.
     if peek_drawn && k_take > 0 {
         let visible_k = k_cap.saturating_add(peek_extra);
-        let eff_scroll = crate::peek::clamp_visible(peek_scroll, peek_rows.len(), visible_k);
+        frame.peek_visible = visible_k;
+        // The offset arrives window-clamped from the scroll keys;
+        // only a shrunk document or a smaller pane overshoots, and
+        // the bound below keeps the slice inside (the next scroll
+        // snaps it exact). Above plus drawn plus below still equals
+        // the whole document.
+        let eff_scroll = peek_scroll.min(peek_rows.len());
         let end = (eff_scroll + visible_k).min(peek_rows.len());
         let rows: Vec<String> = peek_rows[eff_scroll..end].to_vec();
         let below_k = peek_rows.len() - end;
-        // `following` shows only while the offset is at the end: a
-        // pinned pane parked off the live tail reads held instead.
-        if eff_scroll != peek_rows.len().saturating_sub(visible_k) {
-            frame.peek_title = words::peek_held_title(&frame.peek_title);
+        // `following` shows only while the tail is visible: a
+        // tracking pane parked off the tail reads scrolled with the
+        // rows hidden above, and a held pane keeps its paused word
+        // (the helper rewrites only the following suffix).
+        if below_k != 0 {
+            frame.peek_title = words::peek_scrolled_title(&frame.peek_title, eff_scroll);
         }
         let bottom_label = scroll_label(eff_scroll, below_k);
         push_peek_table(
@@ -2687,6 +2701,7 @@ fn assemble_pair_tables(
             focused == Pane::Peek,
             width,
             share_pair,
+            share_pair.then(|| pair_left.saturating_sub(1)),
             ascii,
         );
     } else {
@@ -2961,7 +2976,11 @@ fn run_selected_index(
 /// arrive pre-cut to the frame width, so the box re-cuts them to
 /// its inner width with the shared marker. Under the pair the pane
 /// opens attached, sharing the pair's bottom row instead of hanging
-/// another border under it.
+/// another border under it; the shared junction column the pair
+/// splits on reads `┴` on that row (`+` in ASCII), closing the pair
+/// above. Title text wins over the stamp, so a title reaching the
+/// split keeps its character.
+#[allow(clippy::too_many_arguments)]
 fn push_peek_table(
     frame: &mut HomeFrame,
     rows: Vec<String>,
@@ -2969,17 +2988,23 @@ fn push_peek_table(
     hot: bool,
     width: usize,
     attached: bool,
+    junction: Option<usize>,
     ascii: bool,
 ) {
-    use crate::table::{body_row, bottom_border, top_border, top_border_attached, underline};
+    use crate::table::{
+        body_row, bottom_border, stamp_junction, top_border, top_border_attached, underline,
+    };
     let outer = width;
     let widths = vec![outer.saturating_sub(4)];
     let title = frame.peek_title.clone();
-    let top = if attached {
+    let mut top = if attached {
         top_border_attached(&title, &widths, ascii)
     } else {
         top_border(&title, &widths, ascii)
     };
+    if let Some(column) = junction.filter(|_| attached) {
+        top = stamp_junction(&top, column, ascii);
+    }
     frame.body.push(BodyLine::full(BodyHalf {
         text: top,
         tone: Tone::Text,
@@ -4376,6 +4401,20 @@ mod tests {
         (before("above", label), before("below", label))
     }
 
+    /// The character at one display column, or `None` past the
+    /// line: combining marks ride with their base, so the walk
+    /// measures whole characters, never code points.
+    fn char_at_display(text: &str, column: usize) -> Option<char> {
+        let mut taken = 0usize;
+        for ch in text.chars() {
+            if taken == column {
+                return Some(ch);
+            }
+            taken += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+        None
+    }
+
     /// The Needs-you sentence row for a sweep doc: the empty-fleet
     /// sentence or the failure line, mirroring `needs_content` so the
     /// span assertion reads what the table draws. `None` for docs
@@ -4591,6 +4630,42 @@ mod tests {
                 "{tag}: the pair rules sit under their header columns"
             );
         }
+        // The joining row under a shared pair bottom carries the
+        // shared junction: when the pair omits its bottom border
+        // (nothing folded, nothing hidden) and the peek pane opens
+        // attached on that row, the split column reads `┴` (`+` in
+        // ASCII), closing the pair above instead of hanging a bare
+        // rule under it. Stacked and narrow frames join no pair, so
+        // they never reach the assertion.
+        let pair_split = frame
+            .body
+            .iter()
+            .find_map(|line| (line.halves.len() == 2).then_some(line.left_width));
+        let pair_border_drawn = frame
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .any(|half| {
+                matches!(half.table, TableTag::Agents | TableTag::Limits)
+                    && half.role == LineRole::Border
+            });
+        if let Some(left_outer) = pair_split {
+            if !pair_border_drawn {
+                let joining = frame
+                    .body
+                    .iter()
+                    .flat_map(|line| line.halves.iter())
+                    .find(|half| half.table == TableTag::Peek && half.role == LineRole::Title)
+                    .expect("an attached peek opens its top on the shared row");
+                let column = left_outer.saturating_sub(1);
+                assert_eq!(
+                    char_at_display(&joining.text, column),
+                    Some(if ascii { '+' } else { '┴' }),
+                    "{tag}: the joining row carries the shared junction, got {:?}",
+                    joining.text
+                );
+            }
+        }
         // Needs you: above plus drawn plus below equals the rows. A
         // sentence row (the empty calm line, the failure line) counts
         // as the one row when there are no items.
@@ -4792,16 +4867,22 @@ mod tests {
                  {peek_scroll} in {:?}",
                 border.text
             );
-            // `following` shows only while the offset is at the end:
-            // a cut tail (rows below) always reads held instead. A
-            // bare tail (nothing below) is the end by construction.
-            if frame.peek_title.contains("(following)")
-                || frame.peek_title.contains("paused, G to follow")
-            {
+            // `following` shows only while the tail is visible; a
+            // cut tail on a tracking pane reads scrolled with the
+            // rows hidden above instead. A held pane keeps its paused
+            // word anywhere, so it constrains nothing.
+            if frame.peek_title.contains("(following)") {
                 assert_eq!(
-                    frame.peek_title.contains("(following)"),
-                    below == 0,
-                    "{tag}: following reads only at the end, got {:?} with {above} above, \
+                    below, 0,
+                    "{tag}: following reads only with the tail visible, got {:?} with \
+                     {above} above, {below} below",
+                    frame.peek_title,
+                );
+            }
+            if frame.peek_title.contains("(scrolled,") {
+                assert!(
+                    below > 0,
+                    "{tag}: scrolled names a cut tail, got {:?} with {above} above, \
                      {below} below",
                     frame.peek_title,
                 );
@@ -5144,7 +5225,8 @@ mod tests {
     fn plain_prints_the_live_frame_for_every_combination() {
         let docs = sweep_docs();
         let mut compared = 0usize;
-        for (name, doc) in &docs {
+        let mut per_doc = vec![0usize; docs.len()];
+        for (doc_index, (name, doc)) in docs.iter().enumerate() {
             let ids = visible_ids(doc, false);
             for focus in [Pane::NeedsYou, Pane::Agents, Pane::Limits] {
                 for ascii in [false, true] {
@@ -5155,7 +5237,7 @@ mod tests {
                             ..HomeState::default()
                         };
                         let selected = ids.first().map(String::as_str);
-                        let live = home_lines(
+                        let frame = home_frame_with_scroll(
                             &state,
                             Some(doc),
                             selected,
@@ -5165,14 +5247,25 @@ mod tests {
                             200,
                             ascii,
                             &[],
+                            0,
                             "",
                         );
-                        // A fitting frame shows every row with no counts:
-                        // only then does the unbounded print have to match.
-                        let fitting = live
-                            .iter()
-                            .all(|line| !(line.contains("above") || line.contains("below")))
-                            && live.len() < 200;
+                        let live = frame.flatten();
+                        // A fitting frame shows every row with no
+                        // hidden counts: only then does the unbounded
+                        // print have to match. Counts read off the
+                        // border roles (a data-problem sentence may
+                        // name "below" without hiding a row).
+                        let fitting =
+                            frame
+                                .body
+                                .iter()
+                                .flat_map(|line| line.halves.iter())
+                                .all(|half| {
+                                    half.role != LineRole::Border
+                                        || parse_counts(&half.text) == (0, 0)
+                                })
+                                && live.len() < 200;
                         if !fitting {
                             continue;
                         }
@@ -5191,6 +5284,7 @@ mod tests {
                             "{name} {width} {focus:?} ascii={ascii}: --plain prints the live frame"
                         );
                         compared += 1;
+                        per_doc[doc_index] += 1;
                     }
                 }
             }
@@ -5199,6 +5293,12 @@ mod tests {
             compared >= docs.len() * 3,
             "every doc compares at least its unfocused panes, got {compared}"
         );
+        for (index, (name, _)) in docs.iter().enumerate() {
+            assert!(
+                per_doc[index] > 0,
+                "the {name} doc compares at least one frame, got {per_doc:?}"
+            );
+        }
     }
 
     /// The split halves join back to the drawn line: the right half
@@ -6772,9 +6872,9 @@ mod tests {
         // At the end the pane is full (no blank rows inside the box)
         // for every peek length 1 to 60 and every pane height: the
         // tail window draws what the head window draws, with exact
-        // counts and nothing below. Off the tail the title reads
-        // held; `following` shows only while the offset is at the
-        // end.
+        // counts and nothing below. Off the tail a tracking title
+        // reads scrolled with the rows hidden above; `following`
+        // shows only while the tail is visible.
         let doc = fixture_doc();
         for len in 1..=60usize {
             let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
@@ -6800,7 +6900,15 @@ mod tests {
                     )
                 };
                 let head = build(0);
-                let tail = build(usize::MAX);
+                // The end parks through the same clamp the `G` key
+                // shares with the frame: no raw offset reaches the
+                // window unclamped.
+                let end = crate::peek::clamp_visible(
+                    usize::MAX,
+                    peek.len().saturating_sub(1),
+                    head.peek_visible.max(1),
+                );
+                let tail = build(end);
                 let tag = format!("len={len} height={height}");
                 if tail.peek_title.is_empty() {
                     // Starved of every row, the pane hides with its
@@ -6842,18 +6950,83 @@ mod tests {
                     "{tag}: the tail reads following, got {:?}",
                     tail.peek_title
                 );
-                // Off the tail the title reads held: below names the
-                // cut rows, so following never shows there.
+                // Off the tail a tracking pane reads scrolled with
+                // its offset: below names the cut rows, so following
+                // never shows there.
                 let mid = build(len / 2);
-                let (_, mid_below) = parse_counts(&border_of(&mid));
+                let (mid_above, mid_below) = parse_counts(&border_of(&mid));
                 if mid_below > 0 {
                     assert!(
-                        mid.peek_title.contains("paused, G to follow"),
-                        "{tag}: off the tail the pane reads held, got {:?}",
+                        mid.peek_title
+                            .contains(&format!("(scrolled, {mid_above} above)")),
+                        "{tag}: off the tail the pane names its offset, got {:?}",
                         mid.peek_title
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_attached_peek_top_carries_the_pair_junction() {
+        // The reviewer's repro at 120x40 (`Tab`, `za`, `p`, `Tab`):
+        // focus on Limits with Peek open, nothing folded and nothing
+        // hidden, so the pair shares its bottom row with the peek
+        // top. The split column reads `┴` (`+` in ASCII) on the
+        // joining row, closing the pair above, in both glyph sets.
+        let doc = fixture_doc();
+        let mut peek = vec!["Peek: repo-a#41 worker (following)".to_string()];
+        peek.extend((0..3).map(|n| format!("19:40:0{n} tail line {n}")));
+        for ascii in [false, true] {
+            // `za` unfolds the ended agent first: no fold label, no
+            // scroll counts, so the pair shares its bottom row.
+            let state = HomeState {
+                focus: Pane::Limits,
+                fold_ended: false,
+                ..HomeState::default()
+            };
+            let frame = home_frame_with_scroll(
+                &state,
+                Some(&doc),
+                None,
+                3,
+                crate::render::Outage::Live { read_s: None },
+                120,
+                40,
+                ascii,
+                &peek,
+                0,
+                "",
+            );
+            let tag = format!("120x40 ascii={ascii}");
+            // The pair draws with no bottom border of its own: the
+            // peek top below is the shared row.
+            assert!(
+                frame
+                    .body
+                    .iter()
+                    .flat_map(|line| line.halves.iter())
+                    .all(|half| half.role != LineRole::Border
+                        || !matches!(half.table, TableTag::Agents | TableTag::Limits)),
+                "{tag}: the pair shares its bottom row"
+            );
+            let left_outer = frame
+                .body
+                .iter()
+                .find_map(|line| (line.halves.len() == 2).then_some(line.left_width))
+                .expect("the side-by-side pair joins");
+            let joining = frame
+                .body
+                .iter()
+                .flat_map(|line| line.halves.iter())
+                .find(|half| half.table == TableTag::Peek && half.role == LineRole::Title)
+                .expect("the peek top opens on the shared row");
+            assert_eq!(
+                char_at_display(&joining.text, left_outer.saturating_sub(1)),
+                Some(if ascii { '+' } else { '┴' }),
+                "{tag}: the joining row carries the shared junction, got {:?}",
+                joining.text
+            );
         }
     }
 

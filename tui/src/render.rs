@@ -46,7 +46,7 @@ fn as_of_line(app: &App) -> String {
 /// view and `--plain` can never disagree. Before the first read it
 /// names the tried address and the live retry countdown; after that
 /// it names the last-good age beside the elapsed read for slow.
-fn down_sentence(app: &App) -> Option<String> {
+pub(crate) fn down_sentence(app: &App) -> Option<String> {
     match &app.footer {
         Some(Footer::Slow {
             addr: Some(addr),
@@ -290,7 +290,7 @@ pub fn render_peek(app: &App, width: usize, ascii: bool) -> String {
 /// body split into rows, or nothing while the pane is closed. The
 /// frame windows the body to the rows left under the lists with the
 /// pane's offset alongside, where the visible height is known.
-fn peek_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
+pub(crate) fn peek_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
     if !app.peek.open {
         return Vec::new();
     }
@@ -354,6 +354,22 @@ pub fn step<B: Backend>(
     pending
 }
 
+/// The peek body rows the agent view shows: the rows left under
+/// the header, the same number the agent draw windows. The scroll
+/// clamp shares it, so `G` parks exactly on the end the view
+/// paints. The Home frame carries its own number (see
+/// [`crate::home::HomeFrame::peek_visible`]): each surface windows
+/// with the count its own draw path paints.
+pub(crate) fn agent_peek_visible(app: &App, height: usize) -> usize {
+    let mut header =
+        crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref()).len();
+    if down_sentence(app).is_some() {
+        header += 1;
+    }
+    let shown = header.min(height.saturating_sub(1));
+    height.saturating_sub(shown + 1)
+}
+
 /// Draw the full-screen agent view: the agent's header (ticket,
 /// role, server status word, model, stage) and the peek at full
 /// size, with the agent hint bar pinned to the bottom row.
@@ -387,7 +403,7 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
     // window that fills the pane, so the end state shows a full box
     // instead of one tail line over blank rows. The rows already count
     // columns, so the cell writer keeps them verbatim.
-    let body_h = (height as usize).saturating_sub(y as usize + 1);
+    let body_h = agent_peek_visible(app, height as usize);
     let lines = crate::peek::render_windowed(
         &app.peek,
         app.snapshot.as_ref(),
@@ -562,7 +578,7 @@ fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u1
 /// down before the first read: the tried address and the live
 /// retry countdown. Warm outages carry no address; live and
 /// waiting states carry none either.
-fn cold_info(app: &App) -> Option<(&str, u64)> {
+pub(crate) fn cold_info(app: &App) -> Option<(&str, u64)> {
     match &app.footer {
         Some(Footer::Down {
             addr: Some(addr), ..

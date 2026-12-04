@@ -496,6 +496,11 @@ pub const WRONG_TOKEN: &str = "Wrong token: this server answered 401.";
 /// TUI-only words, used nowhere on the web.
 pub const FOLLOWING: &str = "following";
 pub const PEEK_HELD: &str = "paused, G to follow";
+/// The word for a peek pane that tracks the selected row while
+/// parked off the live tail: the reader scrolled (or the target
+/// just moved) but the pane still follows, so the title names the
+/// rows hidden above instead of claiming the hold.
+pub const SCROLLED: &str = "scrolled";
 /// The peek pane line with no ticket addressed: the web's
 /// `NO_TICKET_TEXT` under the pane prefix (T3).
 pub const PEEK_NO_TICKET: &str = "Peek: no ticket, no peek";
@@ -530,15 +535,17 @@ pub fn peek_title(
     title
 }
 
-/// The held title for a peek pane that claims to follow while its
-/// offset sits off the live tail: the exact `following` suffix reads
-/// as the held word instead, so `following` shows only while the
-/// offset is at the end. Any other title (held, failure, no ticket)
+/// The scrolled title for a peek pane that tracks the selected
+/// row while parked off the live tail: the exact `following`
+/// suffix reads as the scrolled word with the rows hidden above,
+/// so `following` shows only while the tail is visible and
+/// `paused, G to follow` only while the pane holds its target off
+/// the selection. Any other title (held, failure, no ticket)
 /// passes through untouched.
-pub fn peek_held_title(title: &str) -> String {
+pub fn peek_scrolled_title(title: &str, above: usize) -> String {
     let suffix = format!(" ({FOLLOWING})");
     match title.strip_suffix(&suffix) {
-        Some(stem) => format!("{stem} ({PEEK_HELD})"),
+        Some(stem) => format!("{stem} ({SCROLLED}, {above} above)"),
         None => title.to_string(),
     }
 }
@@ -673,6 +680,7 @@ mod tests {
             WRONG_TOKEN,
             FOLLOWING,
             PEEK_HELD,
+            SCROLLED,
             BACK_TO_LIST_WORD,
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
@@ -738,6 +746,7 @@ mod tests {
             PEEK_TRUNCATED.to_string(),
             peek_title("repo-a#41 worker", true, Some("running"), Some("model-x")),
             peek_title("repo-a#41 worker", false, None, None),
+            peek_scrolled_title("Peek: repo-a#41 worker (following)", 5),
             peek_failed(Some("repo-a#41 worker"), false),
             peek_failed(Some("repo-a#41 worker"), true),
             peek_failed(None, false),
@@ -930,18 +939,27 @@ mod tests {
     }
 
     #[test]
-    fn the_held_title_replaces_only_the_following_suffix() {
+    fn the_scrolled_title_replaces_only_the_following_suffix() {
         assert_eq!(
-            peek_held_title("Peek: repo-a#41 worker (following)"),
-            "Peek: repo-a#41 worker (paused, G to follow)"
+            peek_scrolled_title("Peek: repo-a#41 worker (following)", 5),
+            "Peek: repo-a#41 worker (scrolled, 5 above)"
+        );
+        assert_eq!(
+            peek_scrolled_title("Peek: repo-a#41 worker (following)", 0),
+            "Peek: repo-a#41 worker (scrolled, 0 above)"
         );
         for title in [
             "Peek: repo-a#41 worker (paused, G to follow)",
+            "Peek: repo-a#41 worker (scrolled, 5 above)",
             "Peek: no ticket, no peek",
             "Peek: repo-a#41 (peek unavailable)",
             "this agent is no longer listed",
         ] {
-            assert_eq!(peek_held_title(title), title, "{title:?} passes through");
+            assert_eq!(
+                peek_scrolled_title(title, 5),
+                title,
+                "{title:?} passes through"
+            );
         }
     }
 
