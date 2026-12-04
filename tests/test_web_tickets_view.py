@@ -184,8 +184,19 @@ class TwoClickTargets(TicketsLoopback):
     def test_ticket_links_name_rows_with_a_linkable_cause(self):
         doc = fixture_doc()
         rows = {(row["repo"], row["number"]): row for row in doc["tickets"]}
+
+        def parses(repo, ref):
+            if not isinstance(ref, str) or not ref:
+                return False
+            if ref.startswith("#"):
+                return True
+            at = ref.find("#")
+            return at > 0 and ref[at + 1 :].isdigit()
+
         agents = {
-            (row.get("repo"), row.get("number")) for row in doc["agents"] if isinstance(row, dict)
+            (row.get("repo"), row.get("number"))
+            for row in doc["agents"]
+            if isinstance(row, dict) and row.get("id")
         }
         ticket_links = [
             item["link"]
@@ -207,9 +218,10 @@ class TwoClickTargets(TicketsLoopback):
             row = rows.get((repo, int(raw)))
             self.assertIsNotNone(row, f"needs-you link names no ticket row: {link}")
             assert row is not None
+            refs = row["blocked_by"] if isinstance(row.get("blocked_by"), list) else []
             cause = (
-                bool(row["blocked_by"])
-                or row["wait"] is not None
+                any(parses(repo, ref) for ref in refs)
+                or bool(row.get("wait"))
                 or (repo, int(raw)) in agents
                 or not row["board_matches"]
             )
@@ -241,7 +253,9 @@ class AmbiguousNumber(TicketsLoopback):
             self.assertTrue(row["title"], row)
 
     def test_candidates_link_to_the_full_ref(self):
-        self.assertIn("ticketHash(row.repo, row.number)", next_text("app.js"))
+        app = next_text("app.js")
+        self.assertIn("ticketHash(row.repo, row.number)", app)
+        self.assertIn('linkEl(row.repo + "#" + row.number', app)
 
 
 class TicketsModuleShape(unittest.TestCase):
@@ -381,6 +395,22 @@ class TicketsSource(unittest.TestCase):
     def test_timeline_refetches_while_the_detail_stays_open(self):
         app = next_text("app.js")
         self.assertIn('state.activity.status === "ready"', app)
+
+    def test_timeline_resolve_ignores_a_stale_generation(self):
+        app = next_text("app.js")
+        self.assertIn("timelineSeq", app)
+        self.assertIn("state.activity.seq !== seq", app)
+
+    def test_unknown_stages_keep_a_visible_notice(self):
+        app = next_text("app.js")
+        self.assertIn("!STAGES.includes(row.stage)", app)
+        self.assertIn("in an unexpected stage: ", app)
+
+    def test_agent_sentence_names_the_role(self):
+        app = next_text("app.js")
+        self.assertIn('agent.role === "worker"', app)
+        self.assertIn('agentNoun(agent, true) + " " + agent.id + " is on this ticket. "', app)
+        self.assertIn('agentNoun(agent, false) + " " + agent.id', app)
 
     def test_phone_folds_survive_a_poll(self):
         app = next_text("app.js")

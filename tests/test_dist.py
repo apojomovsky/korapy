@@ -125,6 +125,14 @@ class MakeDist(unittest.TestCase):
         head = run(["git", "rev-parse", "HEAD"], cls.copy)
         assert head.returncode == 0
         cls.head = head.stdout.strip()
+        stale_dist = cls.copy / "dist"
+        stale_dist.mkdir(parents=True, exist_ok=True)
+        cls.stale_names = [
+            "korapy-0.0.0-py3-none-any.whl",
+            "korapy-0.0.0.tar.gz",
+        ]
+        for name in (*cls.stale_names, "SHA256SUMS"):
+            (stale_dist / name).write_bytes(b"stale artifact from a previous version\n")
         text = (cls.copy / "pyproject.toml").read_text(encoding="utf-8")
         parsed = version.parse_version(text)
         assert parsed is not None
@@ -173,10 +181,20 @@ class MakeDist(unittest.TestCase):
         recipe = match.group(1)
         for token in ("uv build", "sha256sum", "SHA256SUMS", "_build_info"):
             self.assertIn(token, recipe)
+        self.assertIn("dist/korapy-", recipe)
 
     def test_the_wheel_and_sdist_are_built(self):
         self.assertTrue(self.wheel.is_file())
         self.assertTrue(self.sdist.is_file())
+
+    def test_stale_artifacts_do_not_survive_the_build(self):
+        """A previous version's artifacts left in `dist/` are cleaned first."""
+        for name in self.stale_names:
+            self.assertFalse((self.dist / name).exists(), name)
+        sums = (self.dist / "SHA256SUMS").read_bytes()
+        self.assertNotIn(b"stale artifact", sums)
+        names = sorted(p.name for p in self.dist.iterdir() if p.name != ".gitignore")
+        self.assertEqual(names, sorted([self.wheel.name, self.sdist.name, "SHA256SUMS"]))
 
     def test_sha256sums_verifies_both_artifacts(self):
         sums = (self.dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
