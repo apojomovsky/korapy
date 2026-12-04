@@ -225,6 +225,33 @@ class RunInLane(unittest.TestCase):
         self.assertEqual(row["waited_s"], 0.0)
         self.assertGreaterEqual(row["duration_s"], 0.0)
 
+    def test_the_journal_appends_while_the_slot_is_still_held(self):
+        held_at_append = []
+        seen = []
+
+        def journal(row):
+            held_at_append.append(list(self.flock.held))
+
+        lane.run_in_lane(
+            "tests",
+            ["make", "check"],
+            cwd="/tmp/work",
+            env=self.env,
+            slots=3,
+            wait_s=60.0,
+            run=runner(0, seen),
+            flock=self.flock.flock,
+            release=self.flock.release,
+            sleep=self.clock.sleep,
+            monotonic=self.clock.monotonic,
+            now=1700000000.0,
+            journal=journal,
+        )
+        (held,) = held_at_append
+        self.assertEqual(len(held), 1)
+        self.assertIn(held[0], paths("tests", 3, self.env))
+        self.assertEqual(self.flock.held, {})
+
     def test_a_failing_journal_warns_and_keeps_the_command_exit(self):
         def failing(row):
             raise OSError("state dir full")
