@@ -172,6 +172,8 @@ No highlights recorded yet.
 - address round-3 review findings on the changelog generator ([#907](../../issues/907))
 - close round-5 review gaps on exit codes, fetch, and dist hermeticity ([#908](../../issues/908))
 - date-stable table check, exit 3 on gh failure, bare-low retriage ([#909](../../issues/909))
+- unwind the half-applied tree on apply failure ([#1020](../../issues/1020))
+- warn naming milestones with no scope entry ([#1021](../../issues/1021))
 - exit 4 with one line when table markers are missing ([#1026](../../issues/1026))
 
 #### resources
@@ -266,6 +268,7 @@ No highlights recorded yet.
 - 09: conditional unset-budget doctor warning after 819 ([#937](../../issues/937))
 - commands: name the drive crash-path exit code 4 ([#940](../../issues/940))
 - 990: address review lows on the notifier design ([#990](../../issues/990))
+- 26: regenerate Unreleased past the 0.1.0 baseline ([#1019](../../issues/1019))
 - 31: fix round-4 review findings on trust design ([#1029](../../issues/1029))
 - 17: name the filed takeoff-HEAD follow-up as #997 ([#1039](../../issues/1039))
 - 09: name the zero-project case in the unset-budget warning ([#1055](../../issues/1055))
