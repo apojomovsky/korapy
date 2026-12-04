@@ -234,7 +234,26 @@ class RemoveLabelTest(unittest.TestCase):
 
     def test_remove_of_other_labels_is_refused(self):
         with self.assertRaises(ValueError):
-            self.adapter.remove_label(TRACKER_REPO, NUMBER, "hold")
+            self.adapter.remove_label(TRACKER_REPO, NUMBER, "ready")
+        self.assertEqual(self.calls, [])
+
+    def test_remove_of_the_hold_label_posts_delete(self):
+        self.adapter.remove_label(TRACKER_REPO, NUMBER, "hold")
+        self.assertEqual(len(self.calls), 1)
+        posted = self.calls[0]
+        self.assertIn("DELETE", posted)
+        self.assertIn(f"repos/{TRACKER_REPO}/issues/{NUMBER}/labels/hold", posted)
+
+    def test_remove_of_a_custom_hold_label_posts_delete(self):
+        self.adapter.remove_label(TRACKER_REPO, NUMBER, "paused", hold_label="paused")
+        self.assertEqual(len(self.calls), 1)
+        posted = self.calls[0]
+        self.assertIn("DELETE", posted)
+        self.assertIn(f"repos/{TRACKER_REPO}/issues/{NUMBER}/labels/paused", posted)
+
+    def test_remove_of_a_hold_mismatch_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.adapter.remove_label(TRACKER_REPO, NUMBER, "paused", hold_label="waiting")
         self.assertEqual(self.calls, [])
 
     def test_remove_failure_is_a_tracker_error(self):
