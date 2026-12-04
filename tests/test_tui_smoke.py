@@ -224,13 +224,14 @@ class TuiSmoke(unittest.TestCase):
         """Enter on a Decision opens its detail; y copies its URL.
 
         Needs you opens with the decision row selected, so one Enter
-        shows the detail with the ticket ref, its route and the
-        answer command; ``y`` then emits the OSC 52 copy of the
-        route, and Esc returns to Home with ``q`` quitting cleanly.
+        shows the detail with the ticket ref, its dashboard URL and
+        the answer command; ``y`` then emits the OSC 52 copy of the
+        URL, and Esc returns to Home with ``q`` quitting cleanly.
         """
         import base64
 
         port = self._stub_port()
+        url = f"http://127.0.0.1:{port}/#/t/repo-a/38".encode()
         proc, master = self._spawn_tui(port)
         try:
             read_until(master, ENTER_ALTERNATE)
@@ -239,17 +240,22 @@ class TuiSmoke(unittest.TestCase):
             seen = read_until(master, b"#/t/repo-a/38", timeout_s=10)
             seen = self._drain(master, seen)
             self.assertIn(
-                b"Answer: gh issue view repo-a#38",
+                b"Answer: gh issue view 38 -R repo-a",
                 seen,
                 "the detail shows the command that answers the ticket",
             )
+            self.assertIn(
+                b"Dashboard: " + url,
+                seen,
+                "the detail shows the dashboard URL under the polled address",
+            )
             os.write(master, b"y")
             seen = read_until(master, b"\x1b]52;c;", timeout_s=10)
-            payload = base64.b64encode(b"#/t/repo-a/38")
+            payload = base64.b64encode(url)
             self.assertIn(
                 payload,
                 seen,
-                "yank copies the ticket route through OSC 52",
+                "yank copies the dashboard URL through OSC 52",
             )
             os.write(master, b"\x1b")
             time.sleep(0.5)

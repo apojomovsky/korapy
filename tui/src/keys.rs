@@ -326,8 +326,10 @@ fn first_key_for(action: Action) -> &'static str {
 /// (`details`, `open` or `limits` from the words table): where Enter
 /// stays quiet the pair is gone, so a silent key is never
 /// advertised. Needs you drops the fold pair (it folds Running now
-/// rows, advertised on the Running now bar) so the per-row Enter
-/// verb still fits at 80 columns.
+/// rows, advertised on the Running now bar) and the refetch pair
+/// (refetch works from anywhere, advertised on every other bar and
+/// in `?` help) so the per-row Enter verb and the yank pair still
+/// fit at 80 columns.
 pub fn hint_bar(focus: crate::layout::Pane, enter_word: Option<&str>) -> String {
     use crate::layout::Pane;
     let back = format!(
@@ -358,6 +360,11 @@ pub fn hint_bar(focus: crate::layout::Pane, enter_word: Option<&str>) -> String 
     let search = format!("{} {}", first_key_for(Action::Search), help_for("/"));
     let command = format!("{} {}", first_key_for(Action::CommandLine), help_for(":"));
     let refetch = format!("{} {}", first_key_for(Action::Refetch), help_for("r"));
+    let yank = format!(
+        "{} {}",
+        first_key_for(Action::Yank),
+        crate::words::YANK_WORD
+    );
     let help = format!("{} {}", first_key_for(Action::Help), help_for("?"));
     // Single spaces between pairs: the pairs must still fit at 80
     // columns, where double spaces would cut the trailing keys.
@@ -367,9 +374,9 @@ pub fn hint_bar(focus: crate::layout::Pane, enter_word: Option<&str>) -> String 
             if let Some(enter) = enter {
                 parts.push(enter);
             }
+            parts.push(yank);
             parts.push(search);
             parts.push(command);
-            parts.push(refetch);
             parts.push(help);
             parts.join(" ")
         }
@@ -426,6 +433,7 @@ pub fn hint_bar_compact(focus: crate::layout::Pane, enter: bool) -> String {
             if enter {
                 keys.push(first_key_for(Open).to_string());
             }
+            keys.push(first_key_for(Yank).to_string());
             keys.push(first_key_for(FoldEnded).to_string());
         }
         crate::layout::Pane::Agents => {
@@ -677,6 +685,22 @@ mod tests {
             "a quiet Enter row advertises no Enter, got {:?}",
             hint_bar(Pane::NeedsYou, None)
         );
+        for enter in [
+            Some(words::DETAILS_WORD),
+            Some(words::OPEN_WORD),
+            Some(words::LIMITS_WORD),
+            None,
+        ] {
+            let bar = hint_bar(Pane::NeedsYou, enter);
+            assert!(
+                bar.contains("y yank"),
+                "the needs-you bar names the yank pair, got {bar:?}"
+            );
+            assert!(
+                !bar.contains("refetch"),
+                "the needs-you bar drops refetch for room, got {bar:?}"
+            );
+        }
         // The per-row verb still fits the 80-column bar: every
         // Needs you wording rides the bottom row uncut.
         for enter in [
@@ -720,7 +744,9 @@ mod tests {
         use crate::layout::Pane;
         use crate::words;
         // Under 80 columns the bar is keys alone, so `?` survives
-        // the cut; the working-key set matches the full bar.
+        // the cut; every working key stays listed (the full
+        // Needs-you bar drops the refetch pair for room, the
+        // compact bar keeps it).
         for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
             let bar = hint_bar_compact(focus, true);
             for key in ["q", "Tab", "r", "?"] {
@@ -739,6 +765,11 @@ mod tests {
         assert!(hint_bar_compact(Pane::NeedsYou, true).contains("Enter"));
         assert!(hint_bar_compact(Pane::Agents, true).contains("Enter"));
         assert!(!hint_bar_compact(Pane::NeedsYou, false).contains("Enter"));
+        assert!(
+            hint_bar_compact(Pane::NeedsYou, true).contains('y'),
+            "the compact needs-you bar keeps the yank key, got {:?}",
+            hint_bar_compact(Pane::NeedsYou, true)
+        );
         // Words drop before keys below 80 columns, but `/` and `:`
         // stay listed.
         for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
@@ -836,8 +867,10 @@ mod tests {
         assert!(help.contains("j"));
         assert!(help.contains("refetch"));
         let bar = hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD));
-        assert!(bar.contains(help_for("r")));
+        assert!(bar.contains(words::YANK_WORD));
         assert!(bar.contains(help_for("?")));
+        let agents = hint_bar(Pane::Agents, Some(words::OPEN_WORD));
+        assert!(agents.contains(help_for("r")));
         let keys: HashSet<&str> = KEY_TABLE.iter().map(|b| b.key).collect();
         assert!(keys.contains("?"));
     }

@@ -17,4 +17,4 @@ Is the dashboard server running, or the SSH tunnel up?
 
 
 
-q Tab j/k za / : r ?
+q Tab j/k y za / : r ?

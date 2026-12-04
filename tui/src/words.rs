@@ -262,7 +262,7 @@ pub const DO_LABEL: &str = "do: ";
 /// decision here, its age, and the one command that answers it.
 pub const DETAIL_TITLE_LABEL: &str = "Title: ";
 pub const DETAIL_TICKET_LABEL: &str = "Ticket: ";
-pub const DETAIL_LINK_LABEL: &str = "Link: ";
+pub const DETAIL_DASHBOARD_LABEL: &str = "Dashboard: ";
 pub const DETAIL_LABEL_LABEL: &str = "Label: ";
 pub const DETAIL_AGE_LABEL: &str = "Age: ";
 pub const DETAIL_ANSWER_LABEL: &str = "Answer: ";
@@ -277,11 +277,50 @@ pub const NEED_GONE: &str = "this item is no longer listed";
 /// The prompt-row flash when `y` finds no URL to copy.
 pub const NOTHING_TO_YANK: &str = "nothing to yank: this item names no link";
 
-/// The one command that answers a ticket: `gh issue view` on the row's
-/// own ref, so the next step is visible without leaving the TUI. The
-/// ref rides through `render::clean` at the call site, never raw.
+/// Split a ticket ref into its repo and number (`owner/repo#N`)
+/// on the last `#`: the shape `gh issue view` pastes. `None` when
+/// the ref names no ticket: a doctor finding names a tool, not a
+/// ticket, and an empty or numberless ref answers nothing.
+pub fn ticket_parts(reference: &str) -> Option<(&str, u64)> {
+    let (repo, number) = reference.rsplit_once('#')?;
+    if repo.is_empty() {
+        return None;
+    }
+    Some((repo, number.parse::<u64>().ok()?))
+}
+
+/// The one command that answers a ticket: `gh issue view` with the
+/// number and `-R` repo, so the line works when pasted (a bare
+/// `owner/repo#N` is not valid `gh` syntax). The ref rides through
+/// `render::clean` at the call site, never raw.
 pub fn answer_command(reference: &str) -> String {
-    format!("gh issue view {reference}")
+    match ticket_parts(reference) {
+        Some((repo, number)) => format!("gh issue view {number} -R {repo}"),
+        None => format!("gh issue view {reference}"),
+    }
+}
+
+/// Bracket the host of an `--addr` base for a URL: a bare IPv6 host
+/// (`::1:8420`) becomes `[::1]:8420`, every other shape (already
+/// bracketed, IPv4, names) rides through unchanged.
+fn bracket_host(addr: &str) -> String {
+    if addr.starts_with('[') {
+        return addr.to_string();
+    }
+    match addr.rsplit_once(':') {
+        Some((host, port)) if host.contains(':') => format!("[{host}]:{port}"),
+        _ => addr.to_string(),
+    }
+}
+
+/// The dashboard URL for a snapshot route: the server address the
+/// TUI polls as the base plus the route the snapshot sent
+/// (`http://<addr>/#/t/repo/38`). The TUI never builds forge URLs
+/// itself: until the server sends a real ticket URL, the dashboard
+/// address is the only URL it can show or yank.
+pub fn dashboard_url(addr: &str, route: &str) -> String {
+    let route = route.strip_prefix('/').unwrap_or(route);
+    format!("http://{}/{route}", bracket_host(addr))
 }
 
 /// The prompt-row flash after `y` copies a URL: the URL itself, so it
@@ -581,8 +620,64 @@ mod tests {
 
     #[test]
     fn the_answer_command_and_yank_flash_carry_the_url() {
-        assert_eq!(answer_command("repo-a#38"), "gh issue view repo-a#38");
+        assert_eq!(answer_command("repo-a#38"), "gh issue view 38 -R repo-a");
         assert_eq!(yanked_line("#/t/repo-a/38"), "yanked #/t/repo-a/38");
+    }
+
+    #[test]
+    fn the_answer_command_pastes() {
+        // `gh` rejects a bare `owner/repo#N`, so the command splits
+        // the ref on the last `#`: a hyphenated repo and a nested
+        // owner both paste as `view <N> -R <repo>`.
+        assert_eq!(
+            answer_command("my-org/my-repo#12"),
+            "gh issue view 12 -R my-org/my-repo"
+        );
+        assert_eq!(
+            answer_command("org/team/repo#7"),
+            "gh issue view 7 -R org/team/repo"
+        );
+    }
+
+    #[test]
+    fn ticket_parts_names_only_repo_and_number() {
+        assert_eq!(ticket_parts("repo-a#38"), Some(("repo-a", 38)));
+        assert_eq!(
+            ticket_parts("my-org/my-repo#12"),
+            Some(("my-org/my-repo", 12))
+        );
+        assert_eq!(ticket_parts("org/team/repo#7"), Some(("org/team/repo", 7)));
+        assert_eq!(ticket_parts("deps:example-tool"), None);
+        assert_eq!(ticket_parts(""), None);
+        assert_eq!(ticket_parts("repo-a#"), None);
+        assert_eq!(ticket_parts("repo-a#x"), None);
+        assert_eq!(ticket_parts("#38"), None);
+    }
+
+    #[test]
+    fn the_dashboard_url_prefixes_the_polled_base() {
+        // The default base, a custom one, and both IPv6 spellings:
+        // bare hosts gain brackets, the rest rides through.
+        assert_eq!(
+            dashboard_url("127.0.0.1:8420", "#/t/repo-a/38"),
+            "http://127.0.0.1:8420/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("127.0.0.1:9999", "#/t/repo-a/38"),
+            "http://127.0.0.1:9999/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("::1:8420", "#/t/repo-a/38"),
+            "http://[::1]:8420/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("[::1]:8420", "#/t/repo-a/38"),
+            "http://[::1]:8420/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("localhost:8420", "#/limits"),
+            "http://localhost:8420/#/limits"
+        );
     }
 
     #[test]

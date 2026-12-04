@@ -592,6 +592,7 @@ fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        server_addr: client.addr().to_string(),
         poll_s,
         ascii,
         auto_ascii: theme::auto_ascii(),
@@ -701,6 +702,7 @@ fn main() {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        server_addr: client.addr().to_string(),
         poll_s: config.poll_s,
         ascii: config.ascii,
         auto_ascii,
@@ -865,10 +867,10 @@ fn main() {
                     // up at once instead of waiting out the slice.
                     let _ = wake_tx.send(());
                 }
-                // `y` copies the ticket URL through OSC 52, straight
-                // to the terminal the loop already draws on. A
-                // terminal that refuses the sequence ignores it; the
-                // prompt-row flash carries the same URL either way.
+                // `y` copies the dashboard URL through OSC 52,
+                // straight to the terminal the loop already draws on.
+                // A terminal that refuses the sequence ignores it;
+                // the prompt-row flash carries the same URL either way.
                 Effect::Yank(url) => {
                     use std::io::Write;
                     let sequence = korapy_tui::terminal::osc52_copy(url);
@@ -1135,6 +1137,7 @@ mod tests {
             footer: Some(Footer::Waiting {
                 addr: client.addr().to_string(),
             }),
+            server_addr: client.addr().to_string(),
             poll_s: constants::POLL_S_DEFAULT,
             ..Default::default()
         };

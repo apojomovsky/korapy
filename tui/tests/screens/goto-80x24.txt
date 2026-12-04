@@ -21,4 +21,4 @@ repo-a#40 agent-a8
 repo-a#42 agent-a1
 repo-a#41 agent-a9
 :4
-q quit Tab panes j/k move Enter details / search : command r refetch ? help
+q quit Tab panes j/k move Enter details y yank / search : command ? help

@@ -21,4 +21,4 @@ Running now (4)
 Limits
 provider-a ████░░░░|░ 42% of cap
 /a
-q quit Tab panes j/k move Enter details / search : command r refetch ? help
+q quit Tab panes j/k move Enter details y yank / search : command ? help

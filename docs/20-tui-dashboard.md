@@ -149,7 +149,9 @@ and an underline, each formatting only what the snapshot sent:
   the same key table as the help overlay, so the two can never
   disagree. On Needs you and Running now the `Enter` pair names
   what `Enter` does on the selected row (`details`, `open` or
-  `limits`), and stays out where `Enter` does nothing.
+  `limits`), and stays out where `Enter` does nothing. On Needs
+  you the bar also names `y yank`, which copies the shown
+  dashboard URL.
 
 What the ledger costs, stated plainly: at 80x24 the rules cost
 about six rows, so the live 17-item list shows about 7 rows where
@@ -175,10 +177,11 @@ the pipeline counts for its ticket, and its peek text. `Enter` on
 a needs-you item jumps to its agent row first; an item with no
 agent row (a decision, a stuck or failed-checks ticket with no
 live row, a doctor finding) opens the one-screen detail view
-instead: the full title, the ticket ref and the dashboard route
-the snapshot sent for it, the why and do lines in full, the label
-that put a decision here, its age, and the one command that
-answers it (`gh issue view <ref>`). A limit item, which names no
+instead: the full title, the dashboard URL for the route the
+snapshot sent (under the polled server address, never a forge
+URL), the why and do lines in full, the label that put a
+decision here, its age, and the one command that answers it
+(`gh issue view <number> -R <repo>`, which pastes). A limit item, which names no
 ticket of its own, parks focus on the Limits pane that shows its
 sentence instead. `Esc` closes overlays, the agent view and the
 detail view and never quits. `q` backs out one level and quits on
@@ -481,7 +484,7 @@ from the one key table in section 6, rule 3):
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | move pane focus (Needs you, Running now, Peek, Limits) |
 | `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view |
-| `y` | yank the selected ticket's route through OSC 52, flashing the URL on the prompt row for ten seconds where the terminal refuses the sequence |
+| `y` | yank the selected ticket's dashboard URL through OSC 52, flashing the URL on the prompt row for ten seconds where the terminal refuses the sequence |
 | `Esc` | close overlays, the agent view and the detail view; never quits |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`) |
 | `za` | fold or unfold the ended rows |
@@ -605,7 +608,7 @@ the words-and-attributes contract, section 4):
 │ ● running   repo-a#42  reviewer   30m │   github      Pacing is normal.      │
 │ ✕ failed    repo-a#40  worker    1h06 │   slots       Room for 4 more agent… │
 └─ ○ 1 ended, za to unfold ─────────────┴─ 1 more ─────────────────────────────┘
- q quit  Tab panes  j/k move  Enter jump  za fold  / search  : command  ? help
+ q quit  Tab panes  j/k move  Enter open  za fold  / search  : command  ? help
 ```
 
 80x24 with `--ascii` (the same screen, rows abbreviated here;
@@ -625,7 +628,7 @@ heavy underline `=`, meter tick `:`, truncation `~`):
 +- Running now (4) ----+---------+------+- Limits ----+------------------------+
 | x lost      repo-a#41  worker     50m | v provider-a  ####....:. 42% weekly  |
 +- - 1 ended, za to unfold -------------+- 1 more -----------------------------+
- q quit  Tab panes  j/k move  Enter jump  za fold  / search  : command  ? help
+ q quit  Tab panes  j/k move  Enter open  za fold  / search  : command  ? help
 ```
 
 120x40 (the column layout: the new `NEXT STEP`, `DOING` and

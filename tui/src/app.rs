@@ -113,6 +113,12 @@ pub struct App {
     pub last_schema: Option<u32>,
     /// The selected agent id (never a row index).
     pub selected: Option<String>,
+    /// The `--addr` base the TUI polls (`HOST:PORT`): the detail view
+    /// prefixes it onto the snapshot's hash routes, so the shown and
+    /// yanked dashboard URLs open where this TUI reads. Set once at
+    /// startup from the client address; the draw paths never parse
+    /// flags or the environment themselves.
+    pub server_addr: String,
     /// The needs-you item the detail view shows, by kind and ref so
     /// a refetch never shows the wrong ticket behind the view.
     pub need_detail: Option<home::NeedDetail>,
@@ -804,12 +810,13 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             Vec::new()
         }
         Some(Action::Yank) => {
-            // `y` copies the ticket URL: the cursor item's route on
-            // Needs you, the shown item's on the detail view. The
-            // effect writes the OSC 52 sequence; the prompt-row flash
-            // carries the same URL for ten seconds where the terminal
-            // refuses it. Anywhere else `y` stays quiet, and an item
-            // with no route flashes that instead of copying nothing.
+            // `y` copies the dashboard URL: the cursor item's route
+            // on Needs you, the shown item's on the detail view, each
+            // under the polled server address. The effect writes the
+            // OSC 52 sequence; the prompt-row flash carries the same
+            // URL for ten seconds where the terminal refuses it.
+            // Anywhere else `y` stays quiet, and an item with no
+            // route flashes that instead of copying nothing.
             let detail = if app.screen == Screen::Detail {
                 app.need_detail.clone()
             } else if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou
@@ -819,22 +826,24 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 None
             };
             match detail {
-                Some(detail) => match home::need_link_for(app.snapshot.as_ref(), &detail) {
-                    Some(url) => {
-                        app.yank = Some(YankFlash {
-                            line: words::yanked_line(&url),
-                            ticks_left: YANK_TICKS,
-                        });
-                        vec![Effect::Yank(url)]
+                Some(detail) => {
+                    match home::need_link_for(app.snapshot.as_ref(), &detail, &app.server_addr) {
+                        Some(url) => {
+                            app.yank = Some(YankFlash {
+                                line: words::yanked_line(&url),
+                                ticks_left: YANK_TICKS,
+                            });
+                            vec![Effect::Yank(url)]
+                        }
+                        None => {
+                            app.yank = Some(YankFlash {
+                                line: words::NOTHING_TO_YANK.to_string(),
+                                ticks_left: YANK_TICKS,
+                            });
+                            Vec::new()
+                        }
                     }
-                    None => {
-                        app.yank = Some(YankFlash {
-                            line: words::NOTHING_TO_YANK.to_string(),
-                            ticks_left: YANK_TICKS,
-                        });
-                        Vec::new()
-                    }
-                },
+                }
                 None => Vec::new(),
             }
         }
@@ -1234,6 +1243,9 @@ mod tests {
         app.snapshot = Some(Snapshot::default());
         app.footer = Some(Footer::Ok { age_s: 0 });
         app.selected = Some("agent-a9".to_string());
+        // The test app polls the default base, like a real startup
+        // against the default `--addr`.
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
         app
     }
 
@@ -1412,11 +1424,12 @@ mod tests {
             })),
             ..Default::default()
         });
+        let url = "http://127.0.0.1:8420/#/t/repo-a/38".to_string();
+        assert_eq!(press(&mut app, "y"), vec![Effect::Yank(url.clone())]);
         assert_eq!(
-            press(&mut app, "y"),
-            vec![Effect::Yank("#/t/repo-a/38".to_string())]
+            app.prompt_line().as_deref(),
+            Some("yanked http://127.0.0.1:8420/#/t/repo-a/38")
         );
-        assert_eq!(app.prompt_line().as_deref(), Some("yanked #/t/repo-a/38"));
         for _ in 0..9 {
             update(&mut app, Event::Tick { now_epoch_s: 0 });
             assert!(app.prompt_line().is_some(), "the flash survives nine ticks");
@@ -1424,10 +1437,7 @@ mod tests {
         update(&mut app, Event::Tick { now_epoch_s: 0 });
         assert_eq!(app.prompt_line(), None, "the tenth tick clears the flash");
         // A keypress clears the flash at once.
-        assert_eq!(
-            press(&mut app, "y"),
-            vec![Effect::Yank("#/t/repo-a/38".to_string())]
-        );
+        assert_eq!(press(&mut app, "y"), vec![Effect::Yank(url)]);
         assert!(app.prompt_line().is_some());
         assert_eq!(press(&mut app, "j"), Vec::new());
         assert_eq!(app.prompt_line(), None, "a key clears the flash sooner");
@@ -1455,9 +1465,41 @@ mod tests {
         assert_eq!(app.screen, Screen::Detail);
         assert_eq!(
             press(&mut app, "y"),
-            vec![Effect::Yank("#/t/repo-a/38".to_string())]
+            vec![Effect::Yank(
+                "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
+            )]
         );
-        assert_eq!(app.prompt_line().as_deref(), Some("yanked #/t/repo-a/38"));
+        assert_eq!(
+            app.prompt_line().as_deref(),
+            Some("yanked http://127.0.0.1:8420/#/t/repo-a/38")
+        );
+    }
+
+    #[test]
+    fn yank_uses_the_polled_server_address() {
+        // The copied URL rides on the `--addr` base the app polls:
+        // a custom port lands in the yanked URL verbatim.
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.server_addr = "127.0.0.1:9999".to_string();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:9999/#/t/repo-a/38".to_string()
+            )]
+        );
     }
 
     #[test]

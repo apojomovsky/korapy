@@ -583,14 +583,12 @@ pub fn need_enter_target(
         return NeedTarget::Limits;
     }
     if let Some(reference) = item.ref_.as_deref() {
-        if let Some((repo, number)) = reference.split_once('#') {
-            if let Ok(number) = number.parse::<u64>() {
-                for row in agent_rows(doc, fold_ended) {
-                    if row.repo.as_deref() == Some(repo) && row.number == Some(number) {
-                        if let Some(id) = row.id.clone() {
-                            if !id.is_empty() {
-                                return NeedTarget::Agent(id);
-                            }
+        if let Some((repo, number)) = words::ticket_parts(reference) {
+            for row in agent_rows(doc, fold_ended) {
+                if row.repo.as_deref() == Some(repo) && row.number == Some(number) {
+                    if let Some(id) = row.id.clone() {
+                        if !id.is_empty() {
+                            return NeedTarget::Agent(id);
                         }
                     }
                 }
@@ -622,10 +620,18 @@ pub fn need_detail_for(snapshot: Option<&Snapshot>, cursor: usize) -> Option<Nee
     })
 }
 
-/// The dashboard route one detail identity names, cleaned sent text.
-/// `None` when the item left the snapshot or names no route: the
-/// yank flashes that instead of copying an invented URL.
-pub fn need_link_for(snapshot: Option<&Snapshot>, detail: &NeedDetail) -> Option<String> {
+/// The dashboard URL one detail identity names: the route the
+/// snapshot sent for it, cleaned sent text, under the server address
+/// the TUI polls. `None` when the item left the snapshot or names
+/// no route: the yank flashes that instead of copying an invented
+/// URL. The TUI never builds forge URLs itself: until the server
+/// sends a real ticket URL, the dashboard address is the only URL
+/// it can show or yank.
+pub fn need_link_for(
+    snapshot: Option<&Snapshot>,
+    detail: &NeedDetail,
+    addr: &str,
+) -> Option<String> {
     let doc = snapshot?;
     let items = needs_items(doc);
     let item = items.iter().find(|item| {
@@ -636,21 +642,26 @@ pub fn need_link_for(snapshot: Option<&Snapshot>, detail: &NeedDetail) -> Option
     if link.is_empty() {
         None
     } else {
-        Some(link)
+        Some(words::dashboard_url(addr, &link))
     }
 }
 
 /// The one-screen detail lines for a needs-you item: the kind and
-/// ref, the full title, the ticket ref and the dashboard route the
-/// snapshot sent for it, the why and do lines in full, the label that
-/// put a decision here, its age, and the one command that answers it.
-/// Every part is cleaned sent text, and nothing truncates: the draw
-/// path wraps these lines instead. An item that left the snapshot
-/// reads as the pane's miss line, never a stale ticket.
+/// ref, the full title, the dashboard URL for the route the snapshot
+/// sent (under the polled server address, never a forge URL), the
+/// why and do lines in full, the label that put a decision here, its
+/// age, and the one command that answers it. The Ticket and Answer
+/// lines read only when the ref parses as `repo#number`: a doctor
+/// finding names a tool, not a ticket, so its own `do` text carries
+/// the command instead. Every part is cleaned sent text, and nothing
+/// truncates: the draw path wraps these lines instead. An item that
+/// left the snapshot reads as the pane's miss line, never a stale
+/// ticket.
 pub fn need_detail_lines(
     snapshot: Option<&Snapshot>,
     detail: &NeedDetail,
     now: Option<f64>,
+    addr: &str,
 ) -> Vec<String> {
     let clean = crate::render::clean;
     let Some(doc) = snapshot else {
@@ -674,23 +685,18 @@ pub fn need_detail_lines(
     if !title.is_empty() {
         lines.push(format!("{}{title}", words::DETAIL_TITLE_LABEL));
     }
-    lines.push(format!(
-        "{}{}",
-        words::DETAIL_TICKET_LABEL,
-        if reference.is_empty() {
-            words::NO_TICKET.to_string()
-        } else {
-            reference.clone()
-        }
-    ));
+    let ticket = words::ticket_parts(&reference);
+    if ticket.is_some() {
+        lines.push(format!("{}{reference}", words::DETAIL_TICKET_LABEL));
+    }
     let link = clean(item.link.as_deref().unwrap_or(""));
     lines.push(format!(
         "{}{}",
-        words::DETAIL_LINK_LABEL,
+        words::DETAIL_DASHBOARD_LABEL,
         if link.is_empty() {
             words::NOT_REPORTED.to_string()
         } else {
-            link
+            words::dashboard_url(addr, &link)
         }
     ));
     let why = clean(item.why.as_deref().unwrap_or(""));
@@ -713,7 +719,7 @@ pub fn need_detail_lines(
         words::DETAIL_AGE_LABEL,
         format_age(item.since, now)
     ));
-    if !reference.is_empty() {
+    if ticket.is_some() {
         lines.push(format!(
             "{}{}",
             words::DETAIL_ANSWER_LABEL,
@@ -2779,14 +2785,16 @@ mod tests {
     #[test]
     fn the_decision_detail_shows_the_ticket_and_how_to_answer_it() {
         // Cursor 0 of the fixture is the decision: the detail lines
-        // carry the full title, the ref and its route, the why and do
-        // in full, the label, the age and the answer command.
+        // carry the full title, the ref and its dashboard URL, the
+        // why and do in full, the label, the age and the answer
+        // command that pastes.
         let doc = fixture_doc();
         let now = doc.fleet_header.as_ref().and_then(|h| h.now);
         let detail = need_detail_for(Some(&doc), 0).expect("cursor 0 names the decision");
         assert_eq!(detail.kind, "decision");
         assert_eq!(detail.ref_, "repo-a#38");
-        let lines = need_detail_lines(Some(&doc), &detail, now);
+        let addr = crate::constants::DEFAULT_ADDR;
+        let lines = need_detail_lines(Some(&doc), &detail, now, addr);
         let text = lines.join("\n");
         assert!(
             text.contains("Decision repo-a#38"),
@@ -2801,8 +2809,8 @@ mod tests {
             "the ticket ref shows, got {text:?}"
         );
         assert!(
-            text.contains("Link: #/t/repo-a/38"),
-            "the ticket route shows, got {text:?}"
+            text.contains("Dashboard: http://127.0.0.1:8420/#/t/repo-a/38"),
+            "the dashboard URL shows, got {text:?}"
         );
         assert!(
             text.contains("why: An Options block asks for a decision: 3 options, one recommended."),
@@ -2821,8 +2829,8 @@ mod tests {
             "a decision with no stamp has no age to show, got {text:?}"
         );
         assert!(
-            text.contains("Answer: gh issue view repo-a#38"),
-            "the answer command shows, got {text:?}"
+            text.contains("Answer: gh issue view 38 -R repo-a"),
+            "the answer command pastes, got {text:?}"
         );
         for line in &lines {
             assert!(
@@ -2834,8 +2842,10 @@ mod tests {
 
     #[test]
     fn the_detail_view_misses_nothing_it_is_shown() {
-        // A doctor item has no `#` ref and no ticket rows: the detail
-        // still shows its title, why and do, with no invented URL.
+        // A doctor item names a tool, not a ticket: the detail still
+        // shows its title, why and do (the `do` text carries its own
+        // install command), with no Ticket or Answer line and no
+        // invented forge URL.
         let doc = fixture_doc();
         let now = doc.fleet_header.as_ref().and_then(|h| h.now);
         let cursor = needs_items(&doc)
@@ -2843,7 +2853,8 @@ mod tests {
             .position(|item| item.kind.as_deref() == Some("doctor"))
             .expect("fixture names a doctor item");
         let detail = need_detail_for(Some(&doc), cursor).expect("doctor resolves");
-        let text = need_detail_lines(Some(&doc), &detail, now).join("\n");
+        let addr = crate::constants::DEFAULT_ADDR;
+        let text = need_detail_lines(Some(&doc), &detail, now, addr).join("\n");
         assert!(
             text.contains("Doctor deps:example-tool"),
             "the doctor header shows, got {text:?}"
@@ -2851,6 +2862,22 @@ mod tests {
         assert!(
             text.contains("why: example-tool is not installed"),
             "the doctor why shows in full, got {text:?}"
+        );
+        assert!(
+            text.contains("do: install example-tool"),
+            "the doctor do keeps its own command, got {text:?}"
+        );
+        assert!(
+            !text.contains("Ticket:"),
+            "a tool names no ticket, got {text:?}"
+        );
+        assert!(
+            !text.contains("Answer:"),
+            "a tool takes no gh command, got {text:?}"
+        );
+        assert!(
+            text.contains("Dashboard: http://127.0.0.1:8420/#/limits"),
+            "the dashboard route still shows, got {text:?}"
         );
         assert!(
             !text.contains("Label:"),
@@ -2863,15 +2890,48 @@ mod tests {
             ref_: "repo-a#404".to_string(),
         };
         assert_eq!(
-            need_detail_lines(Some(&doc), &gone, now),
+            need_detail_lines(Some(&doc), &gone, now, addr),
             vec![words::NEED_GONE.to_string()]
         );
         assert_eq!(
-            need_detail_lines(None, &gone, now),
+            need_detail_lines(None, &gone, now, addr),
             vec![words::NEED_GONE.to_string()]
         );
         assert_eq!(need_detail_for(Some(&doc), 99), None);
         assert_eq!(need_detail_for(None, 0), None);
+    }
+
+    #[test]
+    fn the_shown_link_follows_the_polled_address() {
+        // The dashboard URL rides on the `--addr` base: the default
+        // and a custom one, with an unbracketed IPv6 host bracketed.
+        let doc = fixture_doc();
+        let detail = NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#38".to_string(),
+        };
+        assert_eq!(
+            need_link_for(Some(&doc), &detail, crate::constants::DEFAULT_ADDR).as_deref(),
+            Some("http://127.0.0.1:8420/#/t/repo-a/38")
+        );
+        assert_eq!(
+            need_link_for(Some(&doc), &detail, "127.0.0.1:9999").as_deref(),
+            Some("http://127.0.0.1:9999/#/t/repo-a/38")
+        );
+        assert_eq!(
+            need_link_for(Some(&doc), &detail, "::1:8420").as_deref(),
+            Some("http://[::1]:8420/#/t/repo-a/38")
+        );
+        assert_eq!(need_link_for(None, &detail, "127.0.0.1:8420"), None);
+        let gone = NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#404".to_string(),
+        };
+        assert_eq!(
+            need_link_for(Some(&doc), &gone, "127.0.0.1:8420"),
+            None,
+            "an item that left the snapshot links nowhere"
+        );
     }
 
     #[test]
@@ -2898,14 +2958,15 @@ mod tests {
             kind: "decision".to_string(),
             ref_: "repo-a#38".to_string(),
         };
-        let text = need_detail_lines(Some(&doc), &detail, None).join("\n");
+        let addr = crate::constants::DEFAULT_ADDR;
+        let text = need_detail_lines(Some(&doc), &detail, None, addr).join("\n");
         assert!(
             text.contains("Title: first") && !text.contains("second"),
             "the first sent item wins, got {text:?}"
         );
         assert_eq!(
-            need_link_for(Some(&doc), &detail).as_deref(),
-            Some("#/t/repo-a/38")
+            need_link_for(Some(&doc), &detail, addr).as_deref(),
+            Some("http://127.0.0.1:8420/#/t/repo-a/38")
         );
     }
 
