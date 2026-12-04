@@ -247,7 +247,7 @@ class AttentionTest(unittest.TestCase):
             )
 
     def test_negative_window_reads_the_default(self):
-        for window in (-1, -0.5, 0, 0.0, float("nan")):
+        for window in (-1, -0.5, 0, 0.0, float("nan"), float("inf"), float("-inf")):
             with self.subTest(window=window):
                 self.assertEqual(hold.window_or_default(window), hold.DEFAULT_HOLD_MAX_AGE_S)
         rows = [item("app", 8, ["hold"], "low", NOW - 100)]
@@ -256,16 +256,26 @@ class AttentionTest(unittest.TestCase):
         self.assertEqual(hold.attention(rows, now=NOW, max_age_s=0), [])
         self.assertEqual(hold.attention(rows, now=NOW, max_age_s=0.0), [])
         self.assertEqual(hold.attention(rows, now=NOW, max_age_s=float("nan")), [])
+        self.assertEqual(hold.attention(rows, now=NOW, max_age_s=float("inf")), [])
+        self.assertEqual(hold.attention(rows, now=NOW, max_age_s=float("-inf")), [])
         old = [item("app", 8, ["hold"], "low", NOW - 21 * 86400)]
         self.assertEqual(
             hold.attention(old, now=NOW, max_age_s=float("nan")),
             [{"ref": "app#8", "reason": "held 21 days"}],
         )
+        self.assertEqual(
+            hold.attention(old, now=NOW, max_age_s=float("inf")),
+            [{"ref": "app#8", "reason": "held 21 days"}],
+        )
 
-    def test_infinite_window_passes_through(self):
-        self.assertEqual(hold.window_or_default(float("inf")), float("inf"))
+    def test_infinite_window_reads_the_default(self):
+        self.assertEqual(hold.window_or_default(float("inf")), hold.DEFAULT_HOLD_MAX_AGE_S)
+        self.assertEqual(hold.window_or_default(float("-inf")), hold.DEFAULT_HOLD_MAX_AGE_S)
         old = [item("app", 8, ["hold"], "low", NOW - 21 * 86400)]
-        self.assertEqual(hold.attention(old, now=NOW, max_age_s=float("inf")), [])
+        self.assertEqual(
+            hold.attention(old, now=NOW, max_age_s=float("inf")),
+            [{"ref": "app#8", "reason": "held 21 days"}],
+        )
 
     def test_hold_max_age_setting_default_is_fourteen_days(self):
         self.assertEqual(settings.REGISTRY["board.hold_max_age_s"].default, 14 * 86400)

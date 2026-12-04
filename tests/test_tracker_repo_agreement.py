@@ -340,7 +340,7 @@ def _ternary_offenders(tree, name):
 
 
 def _scan_offenders(root):
-    """`["{relative path}:{lineno}"]` for every `tracker.repo` fallback.
+    """`["{relative path}:{lineno}"]` for every file:line with a `tracker.repo` fallback.
 
     Every file under `root` (including subpackages), so a fallback
     hiding in `github/` or `web/` cannot pass the gate by nesting.
@@ -354,7 +354,8 @@ def _scan_offenders(root):
 
     One line overlapping two spellings (a `.get` default inside an `or`
     or a ternary) reports once: the gate checks emptiness, and the scan
-    keeps a one-entry-per-fallback contract.
+    keeps a one-entry-per-file-line contract, so two distinct fallbacks
+    sharing one line collapse to a single entry.
     """
     root = pathlib.Path(root)
     offenders = []
@@ -508,6 +509,15 @@ class ResolverGuard(unittest.TestCase):
             handle.write('repo = resolved.get("tracker.repo", fb) or other\n')
             handle.write('repo = resolved["tracker.repo"] if c else other\n')
         self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1", "mod.py:2"])
+
+    def test_scan_reports_two_fallbacks_on_one_line_once(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-dedupe-line-")
+        self.addCleanup(tmp.cleanup)
+        with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
+            handle.write(
+                'a = resolved.get("tracker.repo", x); b = resolved.get("tracker.repo", y)\n'
+            )
+        self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
 
     def test_or_with_unrelated_keyword_literal_passes(self):
         tree = ast.parse('repo = label(mode="tracker.repo") or name\n')
