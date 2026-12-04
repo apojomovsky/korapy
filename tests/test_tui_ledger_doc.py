@@ -96,6 +96,15 @@ class LedgerMockupWidths(unittest.TestCase):
         else:
             self.fail("no full-height 80x24 unicode ledger mockup found")
 
+    def test_a_120_wide_ledger_reference_exists(self):
+        """The 120-column mockup keeps its wide columns: max width 120."""
+        for _info, lines in ledger_blocks(DOC.read_text(encoding="utf-8")):
+            widths = [display_width(line) for line in lines]
+            if max(widths) == 120:
+                break
+        else:
+            self.fail("no 120-wide ledger mockup found")
+
     def test_a_redrawn_mockup_does_not_silently_narrow(self):
         """The ticket's failing scenario: a trimmed rule edge."""
         text = DOC.read_text(encoding="utf-8")
