@@ -217,6 +217,18 @@ pub enum Event {
     /// over untouched and `update` folds it through `note_fetch`, so
     /// the direct and worker polls share the one path.
     Fetched(Result<SnapshotFetch, ClientError>),
+    /// The startup probe's answers in one event: the version check
+    /// and the first snapshot poll (`None` while an API-major
+    /// refusal holds, exactly like the skipped direct poll). Both
+    /// fold in poll order under the single draw `step` owns, so the
+    /// first paint after a blank screen lands whole instead of
+    /// diffing the live frame against an intermediate frame.
+    Started {
+        /// The version answer, when the route answered.
+        version: Option<VersionDoc>,
+        /// The first snapshot answer, unless a refusal skipped it.
+        fetch: Option<Result<SnapshotFetch, ClientError>>,
+    },
     /// A version fetch answered: the worker's version-only poll
     /// while an API refusal holds, or a re-check after a schema
     /// change. `None` means the version route did not answer.
@@ -342,6 +354,16 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
         // folds every fetch answer, so a worker 401 keeps its
         // WrongToken exactly like a direct one.
         Event::Fetched(answer) => app.note_fetch(answer),
+        // The startup probe's answers fold in poll order, version
+        // first like the direct startup path, under the one draw the
+        // caller owns: no intermediate frame ever reaches the screen.
+        Event::Started { version, fetch } => {
+            let mut effects = update_event(app, Event::Version { version });
+            if let Some(fetch) = fetch {
+                effects.extend(update_event(app, Event::Fetched(fetch)));
+            }
+            effects
+        }
         Event::Version { version } => {
             let was_refused = matches!(app.footer, Some(Footer::ApiMismatch { .. }));
             if let Some(doc) = version {
@@ -350,9 +372,14 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                 if !was_refused && matches!(check, VersionCheck::ApiMismatch { .. }) {
                     // A mid-run major change refuses the panes too,
                     // not just the footer: the stored fleet data was
-                    // fetched under a compatible major and must go.
+                    // fetched under a compatible major and must go. A
+                    // refused major at startup drops the saved copy
+                    // the same way: refused fleet data never renders,
+                    // saved or live.
                     app.snapshot = None;
                     app.etag = None;
+                    app.is_saved = false;
+                    app.saved_built_at = None;
                 }
                 if was_refused && !matches!(check, VersionCheck::ApiMismatch { .. }) {
                     // The server was rebuilt back to a compatible
@@ -2112,6 +2139,90 @@ mod tests {
                 age_s: 0,
                 read_s: None
             })
+        );
+    }
+
+    #[test]
+    fn the_startup_event_folds_both_answers_in_poll_order() {
+        // The probe's one event carries the version check and the
+        // first snapshot poll: a saved copy on screen is replaced by
+        // the live answer in a single fold, with no intermediate
+        // frame between them.
+        use crate::client::{ClientError, SnapshotFetch};
+        use crate::model::VersionDoc;
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.poll_s = 5;
+        let mut snapshot = Snapshot::default();
+        snapshot.fleet_header = Some(crate::model::FleetHeader {
+            now: Some(900.0),
+            host: Some("host-1".to_string()),
+            ..Default::default()
+        });
+        app.apply_saved(snapshot, 900, 960);
+        let live = SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+            read_s: 0,
+        };
+        update(
+            &mut app,
+            Event::Started {
+                version: Some(VersionDoc {
+                    api: crate::constants::BUILT_API_VERSION,
+                    schema_version: crate::constants::BUILT_SCHEMA_VERSION,
+                }),
+                fetch: Some(Ok(live)),
+            },
+        );
+        assert!(!app.is_saved, "the startup answers clear the saved mark");
+        assert_eq!(app.saved_built_at, None);
+        assert!(
+            matches!(app.footer, Some(Footer::Ok { .. })),
+            "the startup answers land the live footer, got {:?}",
+            app.footer
+        );
+        // A refused major arrives the same way but skips the poll:
+        // the saved copy goes with the refusal, like the direct path.
+        let mut refused = App::default();
+        refused.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        refused.apply_saved(Snapshot::default(), 900, 960);
+        update(
+            &mut refused,
+            Event::Started {
+                version: Some(VersionDoc {
+                    api: crate::constants::BUILT_API_VERSION + 1,
+                    schema_version: crate::constants::BUILT_SCHEMA_VERSION,
+                }),
+                fetch: None,
+            },
+        );
+        assert!(refused.snapshot.is_none(), "a refusal drops fleet data");
+        assert!(!refused.is_saved, "a refusal drops the saved mark");
+        assert!(
+            matches!(refused.footer, Some(Footer::ApiMismatch { .. })),
+            "a refusal lands the refusal footer, got {:?}",
+            refused.footer
+        );
+        // A down server keeps waiting through the version half and
+        // lands the cold down state on the snapshot half.
+        let mut down = App::default();
+        down.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        down.poll_s = 5;
+        down.footer = Some(Footer::Waiting {
+            addr: down.server_addr.clone(),
+        });
+        update(
+            &mut down,
+            Event::Started {
+                version: None,
+                fetch: Some(Err(ClientError::Down("refused".to_string()))),
+            },
+        );
+        assert!(
+            matches!(down.footer, Some(Footer::Down { .. })),
+            "a down startup lands the outage footer, got {:?}",
+            down.footer
         );
     }
 

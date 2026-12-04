@@ -388,6 +388,34 @@ impl Saver {
     }
 }
 
+/// The startup probe: the blocking version check and the first
+/// snapshot poll, off the UI thread. Both answers post in one event
+/// in poll order, so the loop folds them exactly like a direct poll
+/// (a refusal, a 401 or a warning lands the same way, a down server
+/// keeps waiting until the first snapshot poll fails) and paints
+/// them in a single frame. A refused major skips the snapshot poll
+/// exactly like `run_plain` does, and the sticky guard in
+/// `note_fetch` and `update` drops every later snapshot answer, so
+/// refused fleet data is never rendered. Keys, resize and redraw
+/// work the whole time: nothing here ever runs on the event loop.
+fn spawn_startup(tx: Sender<Event>, client: Client) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let version = client.version().ok();
+        let refused = version.as_ref().is_some_and(|doc| {
+            matches!(
+                app::check_version(doc),
+                app::VersionCheck::ApiMismatch { .. }
+            )
+        });
+        let fetch = if refused {
+            None
+        } else {
+            Some(client.snapshot(None))
+        };
+        let _ = tx.send(Event::Started { version, fetch });
+    })
+}
+
 /// The fetch worker: owns the poll timer and feeds answers into the
 /// one channel. While no API refusal holds it polls `GET
 /// /v1/snapshot`; while one holds it polls `GET /v1/version` only
@@ -431,9 +459,9 @@ fn spawn_fetcher(
         // an early wake never costs an extra call.
         let mut peek_poll = korapy_tui::peek::PeekPoll::default();
         // The first snapshot poll rides step 0 of the shared
-        // backoff: the main loop already polled once directly, so
-        // the worker waits out one capped interval before its own
-        // first poll. The cap matters: with a slow interval the
+        // backoff: the startup probe already polled once directly,
+        // so the worker waits out one capped interval before its
+        // own first poll. The cap matters: with a slow interval the
         // header counts from the capped step, and the worker must
         // wait that same step, never the bare interval.
         let mut snapshot_due =
@@ -881,37 +909,29 @@ fn main() {
     // Before the first request, a valid saved copy for this address
     // renders at once with its age, so the start feels instant
     // whatever the server does.
+    // Before the first request, a valid saved copy for this address
+    // renders at once with its age, so the start feels instant
+    // whatever the server does. The copy is the first full paint,
+    // so its words land contiguously; with no copy the first paint
+    // stays the first answer, exactly like a start with no copy on
+    // disk. Either way the loop below owns every later draw, so
+    // keys, resize and redraw all work while the first request is
+    // still pending.
     if let Some((snapshot, built_at)) = saver.load(client.addr(), unix_now()) {
         let now = unix_now();
         app.apply_saved(snapshot, built_at, now);
         let _ = render::draw_home(&mut terminal, &app, config.ascii);
-    }
-    // The startup version check runs here too (design 2.4): a
-    // refusal, a 401 or a warning lands in the footer, a down
-    // server keeps the waiting footer until the first snapshot
-    // poll fails, which flips it to the cold down state naming
-    // the tried address while the loop below retries.
-    // A refusal skips the snapshot poll exactly like `run_plain`
-    // does and keeps the refusal footer: the sticky guard in `note_fetch`
-    // and `update` drops every later snapshot answer, so refused
-    // fleet data is never rendered. The worker starts in version-only
-    // mode on this path and returns to snapshot polls once the server
-    // reports a compatible major again.
-    let startup = startup_version(&client, &mut app);
-    if matches!(startup, Startup::Refused(_)) {
-        // A refused API major never renders fleet data, saved or
-        // live: the copy goes with the refusal.
-        app.snapshot = None;
-        app.is_saved = false;
-        app.saved_built_at = None;
     }
     // The one ETag owner both poll paths share: the worker re-reads
     // it before every poll, and the main loop mirrors `App.etag`
     // into it after every event (see below).
     let etag_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // The one refusal owner the worker reads: while an API-major
-    // refusal holds, the worker polls the version route only.
-    let refused = Arc::new(AtomicBool::new(matches!(startup, Startup::Refused(_))));
+    // refusal holds, the worker polls the version route only. The
+    // startup probe sets it through the first version event, so the
+    // worker starts in snapshot mode and switches to version-only
+    // only once the refusal folds, exactly like a mid-run refusal.
+    let refused = Arc::new(AtomicBool::new(false));
     // T3: the one peek owner the worker reads. The main loop mirrors
     // the resolved ask into it after every event (see below); the
     // worker fetches only while it names a target, so an empty fleet
@@ -923,29 +943,6 @@ fn main() {
     // itself, so a silent server blocks the worker thread, never
     // the event loop and its ticker.
     let peek_refresh: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>> = Arc::new(Mutex::new(None));
-    match startup {
-        Startup::Refused(_) => {}
-        Startup::Go | Startup::Down | Startup::WrongToken => {
-            // The startup warning survives this poll (note_fetch
-            // keeps it at the same schema); a schema that moved
-            // between the two reads re-checks the version route now.
-            for effect in poll_once(&client, &mut app, None) {
-                if matches!(effect, Effect::FetchVersion)
-                    && recheck_version(&client, &mut app, &etag_slot, &refused).is_some()
-                {
-                    break;
-                }
-            }
-            *etag_slot.lock().unwrap() = app.etag.clone();
-        }
-    }
-    // A good first poll replaces the saved copy on screen and
-    // refreshes the file behind it, throttled.
-    saver.maybe_write(client.addr(), &app);
-    // Every event below redraws through `draw_home`, the same path
-    // the snapshot screens pin.
-    let _ = render::draw_home(&mut terminal, &app, config.ascii);
-
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
     // T3: the worker's wake channel. The main loop pings it when the
     // peek ask changes or an explicit refresh parks, so the worker
@@ -973,6 +970,10 @@ fn main() {
         Arc::clone(&snapshot_refetch),
     );
     let _input = spawn_input(tx.clone());
+    // The startup probe goes out now that the loop owns the screen:
+    // its version and snapshot answers arrive as events, so the
+    // first request never holds keys, resize or redraw.
+    let _startup = spawn_startup(tx.clone(), client.clone());
     // Whether the copy route starts at tmux: resolved once at
     // startup from the environment, like the theme and the ASCII
     // fallback, so the loop never re-reads it per copy. An empty
