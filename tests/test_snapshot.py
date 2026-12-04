@@ -207,7 +207,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 12,
+                "schema_version": 13,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -230,11 +230,14 @@ class FullDocument(unittest.TestCase):
                         "derived": "stalled",
                         "idle_s": 700,
                         "doing": "working",
+                        "activity": "working",
                         "command": None,
                         "command_age_s": None,
                         "started_at": T0 - 100,
                         "last_seen": T0 - 700,
                         "note": "working",
+                        "typical_s": 1800,
+                        "long": False,
                         "status": "lost",
                     },
                     {
@@ -251,11 +254,14 @@ class FullDocument(unittest.TestCase):
                         "derived": "working",
                         "idle_s": 10,
                         "doing": "working",
+                        "activity": "working",
                         "command": None,
                         "command_age_s": None,
                         "started_at": T0 - 100,
                         "last_seen": T0 - 10,
                         "note": "working",
+                        "typical_s": 1800,
+                        "long": False,
                         "status": "running",
                     },
                     {
@@ -272,14 +278,21 @@ class FullDocument(unittest.TestCase):
                         "derived": "finished",
                         "idle_s": 10,
                         "doing": "working",
+                        "activity": "working",
                         "command": None,
                         "command_age_s": None,
                         "started_at": T0 - 100,
                         "last_seen": T0 - 10,
                         "note": "working",
+                        "typical_s": 1800,
+                        "long": False,
                         "status": "ended",
                     },
                 ],
+                "agents_summary": {
+                    "by_role": {"unknown": 2},
+                    "by_status": {"running": 1, "lost": 1},
+                },
                 "quota": {
                     "now": T0,
                     "providers": {
@@ -453,6 +466,7 @@ class FullDocument(unittest.TestCase):
                 "schema_version",
                 "fleet_header",
                 "agents",
+                "agents_summary",
                 "quota",
                 "capacity",
                 "resources",
@@ -489,11 +503,14 @@ class FullDocument(unittest.TestCase):
                     "derived": "working",
                     "idle_s": 10,
                     "doing": "working",
+                    "activity": "working",
                     "command": None,
                     "command_age_s": None,
                     "started_at": T0 - 100,
                     "last_seen": T0 - 10,
                     "note": "working",
+                    "typical_s": None,
+                    "long": False,
                     "status": "running",
                 }
             ],
@@ -525,7 +542,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 12)
+        self.assertEqual(doc["schema_version"], 13)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -584,11 +601,14 @@ class FullDocument(unittest.TestCase):
                 "derived": "idle",
                 "idle_s": "unknown",
                 "doing": "unknown",
+                "activity": "unknown",
                 "command": None,
                 "command_age_s": None,
                 "started_at": None,
                 "last_seen": None,
                 "note": None,
+                "typical_s": None,
+                "long": False,
                 "status": "running",
             },
         )
@@ -618,6 +638,198 @@ class FullDocument(unittest.TestCase):
         del naked["profile"]
         doc = doc_of(registry_view=view((naked, "live")))
         self.assertEqual(doc["agents"][0]["profile"], "default")
+
+
+class SchemaThirteenFields(unittest.TestCase):
+    """Ticket 1542: starter, activity phrase, long-runner verdict, summary."""
+
+    def test_recorded_starters_show_for_every_role_and_status(self):
+        rows = view(
+            (dict(entry("w1", role="worker"), started_by="loop"), "live"),
+            (
+                dict(
+                    entry("r1", role="reviewer", repo="repo-b", number=2),
+                    started_by="coordinator",
+                ),
+                "stale",
+            ),
+            (
+                dict(entry("f1", state="finished", repo=None), started_by="hand"),
+                "finished",
+            ),
+        )
+        by_id = {row["id"]: row for row in doc_of(registry_view=rows)["agents"]}
+        self.assertEqual(by_id["w1"]["started_by"], "loop")
+        self.assertEqual(by_id["r1"]["started_by"], "coordinator")
+        self.assertEqual(by_id["f1"]["started_by"], "hand")
+
+    def test_an_old_entry_without_a_starter_omits_the_key(self):
+        naked = entry("old")
+        self.assertNotIn("started_by", naked)
+        (row,) = doc_of(registry_view=view((naked, "live")))["agents"]
+        self.assertNotIn("started_by", row)
+        for value in ("?", "", "unknown", "person"):
+            with self.subTest(value=value):
+                self.assertNotIn(value, set(row.values()))
+
+    def test_an_unknown_recorded_starter_is_never_sent(self):
+        (row,) = doc_of(registry_view=view((dict(entry("x1"), started_by="person"), "live")))[
+            "agents"
+        ]
+        self.assertNotIn("started_by", row)
+
+    def test_activity_cleans_the_doing_line(self):
+        (row,) = doc_of(
+            registry_view=view(
+                (entry("w1", note="pytest /users/someone/proj/tests/test_x.py -x"), "live")
+            )
+        )["agents"]
+        self.assertEqual(row["doing"], "pytest /users/someone/proj/tests/test_x.py -x")
+        self.assertEqual(row["activity"], "pytest test_x.py -x")
+        self.assertNotIn("/users/", row["activity"])
+
+    def ended(self, agent_id, duration, project="proj-a", role="worker", ended_at=T0):
+        return dict(
+            entry(agent_id, state="finished", project=project, role=role),
+            started_at=ended_at - duration,
+            last_seen=ended_at,
+            ended_at=ended_at,
+        )
+
+    def test_long_runner_reads_the_registry_histories(self):
+        history = [
+            (self.ended(f"old-{i}", 3600.0, ended_at=T0 - 3600 + i), "finished") for i in range(12)
+        ]
+        long = dict(entry("w1", role="worker"), started_at=T0 - 8000, last_seen=T0 - 10)
+        short = dict(entry("w2", role="worker"), started_at=T0 - 100, last_seen=T0 - 10)
+        doc = doc_of(registry_view=view(*history, (long, "live"), (short, "live")))
+        by_id = {row["id"]: row for row in doc["agents"]}
+        self.assertEqual(by_id["w1"]["typical_s"], 7200.0)
+        self.assertTrue(by_id["w1"]["long"])
+        self.assertEqual(by_id["w2"]["typical_s"], 7200.0)
+        self.assertFalse(by_id["w2"]["long"])
+
+    def test_no_history_reads_the_unit_limit(self):
+        live = dict(
+            entry("w1", role="worker"),
+            started_at=T0 - 9000,
+            last_seen=T0 - 10,
+            max_time_s=10800,
+        )
+        (row,) = doc_of(registry_view=view((live, "live")))["agents"]
+        self.assertIsNone(row["typical_s"])
+        self.assertTrue(row["long"])
+        naked = dict(entry("w2", role="worker"), started_at=T0 - 9000, last_seen=T0 - 10)
+        (row,) = doc_of(registry_view=view((naked, "live")))["agents"]
+        self.assertIsNone(row["typical_s"])
+        self.assertFalse(row["long"])
+
+    def test_summary_counts_roles_and_statuses_once(self):
+        doc = doc_of(
+            registry_view=view(
+                (entry("w1", role="worker"), "live"),
+                (entry("w2", role="worker", age=700), "stale"),
+                (entry("r1", role="reviewer", repo="repo-b", number=2), "live"),
+                (entry("f1", state="finished", repo=None), "finished"),
+            )
+        )
+        self.assertEqual(
+            doc["agents_summary"],
+            {
+                "by_role": {"worker": 2, "reviewer": 1},
+                "by_status": {"running": 2, "lost": 1},
+            },
+        )
+
+    def test_broken_registry_mirrors_the_error_into_the_summary(self):
+        doc = doc_of(registry_view=ValueError("registry gone"))
+        self.assertEqual(doc["agents"], {"error": "registry gone"})
+        self.assertEqual(doc["agents_summary"], {"error": "registry gone"})
+
+    def test_human_view_prints_activity_never_raw_doing(self):
+        doc = {
+            "agents": [
+                {
+                    "id": "w1",
+                    "runtime": "omp",
+                    "role": "worker",
+                    "state": "live",
+                    "derived": "working",
+                    "project": "proj-a",
+                    "repo": "repo-a",
+                    "number": 1,
+                    "doing": "pytest /users/someone/proj/tests/test_x.py -x",
+                    "activity": "pytest test_x.py -x",
+                    "note": None,
+                }
+            ],
+            "fleet_header": {
+                "host": HOST,
+                "now": T0,
+                "agents_live": 1,
+                "agents_stale": 0,
+                "agents_finished": 0,
+            },
+        }
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            snapshot._show(doc)
+        text = out.getvalue()
+        self.assertIn("pytest test_x.py -x", text)
+        self.assertNotIn("/users/", text)
+
+
+class EndedRunsHistory(unittest.TestCase):
+    """Ticket 1542: `_ended_runs` reads only provable durations, oldest first."""
+
+    def ended(self, agent_id, started, ended_at, project="proj-a", role="worker"):
+        data = dict(entry(agent_id, state="finished", project=project, role=role))
+        data["started_at"] = started
+        data["last_seen"] = ended_at
+        data["ended_at"] = ended_at
+        return (data, "finished")
+
+    def test_well_formed_runs_read_oldest_first(self):
+        rows = view(
+            self.ended("new", T0 - 200, T0 - 100),
+            self.ended("old", T0 - 400, T0 - 300),
+        )
+        self.assertEqual(
+            snapshot._ended_runs(rows),
+            [
+                ("proj-a", "worker", 100.0, T0 - 300),
+                ("proj-a", "worker", 100.0, T0 - 100),
+            ],
+        )
+
+    def test_defensive_branches_drop_unprovable_runs(self):
+        naked = dict(entry("naked", state="finished"))
+        del naked["started_at"]
+        del naked["ended_at"]
+        rows = view(
+            self.ended("good", T0 - 100, T0 - 40),
+            ("not-a-dict", "finished"),
+            (
+                dict(entry("bools", state="finished"), started_at=True, ended_at=T0),
+                "finished",
+            ),
+            (
+                dict(
+                    entry("unbounded", state="finished"),
+                    started_at=T0 - 100,
+                    ended_at=float("inf"),
+                ),
+                "finished",
+            ),
+            (
+                dict(entry("words", state="finished"), started_at="then", ended_at=T0),
+                "finished",
+            ),
+            (self.ended("backwards", T0 - 10, T0 - 100), "finished"),
+            (self.ended("instant", T0 - 10, T0 - 10), "finished"),
+            (naked, "finished"),
+        )
+        self.assertEqual(snapshot._ended_runs(rows), [("proj-a", "worker", 60.0, T0 - 40)])
 
 
 class SectionErrors(unittest.TestCase):
@@ -1629,6 +1841,7 @@ class CliExits(unittest.TestCase):
                 "schema_version",
                 "fleet_header",
                 "agents",
+                "agents_summary",
                 "quota",
                 "capacity",
                 "resources",
@@ -1645,7 +1858,7 @@ class CliExits(unittest.TestCase):
                 "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 12)
+        self.assertEqual(doc["schema_version"], 13)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)

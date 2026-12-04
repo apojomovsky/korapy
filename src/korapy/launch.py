@@ -55,6 +55,11 @@ AGENT_PROJECT_VAR = "KORAPY_PROJECT"
 #: The ticket of the agent run, as `repo#number`.
 AGENT_TICKET_VAR = "KORAPY_TICKET"
 
+#: Who started the agent run: `loop`, `coordinator` or `hand`. Every
+#: launch and resume exports it beside the marker, so the agent's hooks
+#: can tell a loop start from a hand start without reading the registry.
+STARTED_BY_VAR = "KORAPY_STARTED_BY"
+
 
 def agent_marker(project: str, repo: str, number: int) -> dict[str, str]:
     """The unit entries naming this run as an agent run.
@@ -682,18 +687,26 @@ def _env(adapter, session, unit, extra=None):
     return env
 
 
-def _marker_extra(tgt, number):
+def _marker_extra(tgt, number, started_by=None):
     """The agent marker plus the lane opt-in for one ticket's unit environment.
 
     The one place the overlay is resolved: the registered project name,
-    else the unit prefix, with the ticket, plus `KORAPY_LANE=1` so the
-    run queues on the shared test lane. Both `launch` and `resume`
-    merge these in, so every agent run carries them whatever its role;
-    a person's shell never sets either, so it runs at once.
+    else the unit prefix, with the ticket, the starter (`STARTED_BY_VAR`)
+    and `KORAPY_LANE=1` so the run queues on the shared test lane. Both
+    `launch` and `resume` merge these in, so every agent run carries them
+    whatever its role; a person's shell never sets either, so it runs
+    at once. A missing starter reads the registry default, so the one
+    fact lives in `registry.DEFAULT_STARTED_BY`, never here.
     """
+    if started_by is None:
+        started_by = registry.DEFAULT_STARTED_BY
     project = projects.for_root(tgt.root)
     name = project.name if project is not None else tgt.prefix
-    return {**agent_marker(name, tgt.repo, number), lane.LANE_VAR: "1"}
+    return {
+        **agent_marker(name, tgt.repo, number),
+        lane.LANE_VAR: "1",
+        STARTED_BY_VAR: started_by,
+    }
 
 
 def _push_extra(tgt, *, git, ssh_probe=None, gh_login=None):
@@ -922,7 +935,9 @@ def _close_previous(tgt, number, list_fn, now_fn=None):
     return closed
 
 
-def _register_started(tgt, unit, number, model, role=None, *, runtime, profile, limit_s):
+def _register_started(
+    tgt, unit, number, model, role=None, *, runtime, profile, limit_s, started_by=None
+):
     """Register the unit before it starts, so agent list and snapshot show it.
 
     The ticket names the registered project of the ops root, so the
@@ -936,10 +951,15 @@ def _register_started(tgt, unit, number, model, role=None, *, runtime, profile, 
     wall-clock limit in seconds the unit launches under, recorded so the
     close path attributes the timeout from it, never from the setting at
     close time. It is required too: the launch already resolved it for
-    the unit's RuntimeMaxSec.
+    the unit's RuntimeMaxSec. `started_by` is who started the agent
+    (validated by `_check_started_by`), recorded next to the role so the
+    snapshot can tell a loop start from a hand start. A missing starter
+    reads the registry default through `_check_started_by`, so the one
+    fact lives in `registry.DEFAULT_STARTED_BY`, never here.
     Raises LaunchError naming the unit when the registry cannot record
     it; the unit is not running yet.
     """
+    started_by = _check_started_by(started_by)
     project = projects.for_root(tgt.root)
     ticket = registry.make_ticket(tgt.repo, number, project.name if project is not None else None)
     try:
@@ -951,6 +971,7 @@ def _register_started(tgt, unit, number, model, role=None, *, runtime, profile, 
             role=role,
             profile=profile,
             max_time_s=limit_s,
+            started_by=started_by,
         )
     except (registry.RegistryError, OSError) as err:
         raise LaunchError(f"cannot register the agent {unit}: {err}") from None
@@ -976,6 +997,22 @@ def _check_role(role):
     if role is not None and role not in prompts.ROLES:
         raise LaunchError(f"unknown role {role!r}: expected one of {', '.join(prompts.ROLES)}")
     return role
+
+
+def _check_started_by(started_by):
+    """Who starts the agent, or a LaunchError for anything but a known starter.
+
+    None reads as the default (a person's untagged hand invocation), so a
+    caller that names no starter records a hand start; an invalid value
+    refuses (exit 4) naming the valid starters, never silently.
+    """
+    if started_by is None:
+        return registry.DEFAULT_STARTED_BY
+    if started_by not in registry.STARTED_BY:
+        raise LaunchError(
+            f"unknown started-by {started_by!r}: expected one of {', '.join(registry.STARTED_BY)}"
+        )
+    return started_by
 
 
 def launch(
@@ -1005,6 +1042,7 @@ def launch(
     ssh_probe=None,
     gh_login=None,
     idle=None,
+    started_by=None,
 ):
     """Start a new agent for ticket `number`. Returns `(unit, workdir, note)`.
 
@@ -1028,7 +1066,10 @@ def launch(
     the session and the registry entry, so a resume keeps the same mode
     and snapshot shows reviewer vs worker. A launch without a role runs
     as the worker role and writes its own worker generation, so it never
-    touches the reviewer's record either.
+    touches the reviewer's record either. `started_by` names who starts
+    the agent (`loop`, `coordinator`, default `hand`); it is recorded in
+    the registry entry and exported into the unit's environment, and an
+    invalid value refuses (exit 4).
 
     `profile` is the `--profile` flag: the layer-1 profile name. `model`
     and `runtime` are one-shot refinements of the resolved profile for
@@ -1046,6 +1087,7 @@ def launch(
     if factory is None:
         _check_text(prompt, "prompt")
     role = _check_role(role)
+    started_by = _check_started_by(started_by)
     reviewer = role == "reviewer"
     session_role = prompts.DEFAULT_ROLE if role is None else role
     model = _check_model(model)
@@ -1202,7 +1244,7 @@ def launch(
                     adapter,
                     session,
                     unit,
-                    extra={**push_extra, **scratch_extra, **_marker_extra(tgt, number)},
+                    extra={**push_extra, **scratch_extra, **_marker_extra(tgt, number, started_by)},
                 )
             except ValueError as err:
                 raise LaunchError(str(err)) from None
@@ -1233,6 +1275,7 @@ def launch(
             runtime=session_runtime,
             profile=selection.profile.name,
             limit_s=limit_s,
+            started_by=started_by,
         )
         try:
             _ensure_slices(decided, run)
@@ -1428,6 +1471,7 @@ def resume(
     ssh_probe=None,
     gh_login=None,
     idle=None,
+    started_by=None,
     expect_session=None,
 ):
     """Resume ticket `number`'s newest session of `role` in a new unit.
@@ -1458,7 +1502,9 @@ def resume(
     selected profile to refine: with no declared or selected profile the
     missing default fails fast (exit 4) the same way a launch does.
     The reviewer mode is the one the launch ran with: a resumed reviewer
-    stays read-only.
+    stays read-only. `started_by` names who resumes the agent (`loop`,
+    `coordinator`, default `hand`) and is recorded and exported like at
+    launch; an invalid value refuses (exit 4).
     Raises LaunchError when there is no session to resume, and HeldError
     when the ticket is held for a human. `hold_reason_fn(tgt, number)`
     returns the hold text, or None when the ticket is free to resume; it
@@ -1472,6 +1518,7 @@ def resume(
     model = _check_model(model)
     model_given = model is not None
     role = _check_role(role) or prompts.DEFAULT_ROLE
+    started_by = _check_started_by(started_by)
     session = _newest(tgt, number, role)
     if session is None:
         raise _no_session(tgt, number, role, "session to resume")
@@ -1638,7 +1685,7 @@ def resume(
                 extra={
                     **push_extra,
                     **scratch_env(ensure_scratch_dir(tgt.repo, number)),
-                    **_marker_extra(tgt, number),
+                    **_marker_extra(tgt, number, started_by),
                 },
             )
         except ValueError as err:
@@ -1659,6 +1706,8 @@ def resume(
         )
         # A resumed agent always records its role: the session's own when
         # it names one, else the resume's (worker when no role was asked).
+        # The starter is recorded beside it, so a loop resume reads as
+        # loop-started like a loop launch does.
         _register_started(
             tgt,
             unit,
@@ -1668,6 +1717,7 @@ def resume(
             runtime=session_runtime,
             profile=profile_name,
             limit_s=limit_s,
+            started_by=started_by,
         )
         try:
             _ensure_slices(decided, run)

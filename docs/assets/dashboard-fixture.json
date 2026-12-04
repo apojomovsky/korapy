@@ -1,5 +1,5 @@
 {
- "schema_version": 12,
+ "schema_version": 13,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
@@ -24,11 +24,15 @@
    "derived": "stalled",
    "idle_s": 1000,
    "doing": "waiting on checks",
+   "activity": "waiting on checks",
    "command": null,
    "command_age_s": null,
    "started_at": 1794088336.6496754,
    "last_seen": 1794090336.6496754,
    "note": "waiting on checks",
+   "typical_s": null,
+   "long": false,
+   "started_by": "loop",
    "status": "lost"
   },
   {
@@ -45,11 +49,15 @@
    "derived": "working",
    "idle_s": 30,
    "doing": "running the board sync",
+   "activity": "running the board sync",
    "command": null,
    "command_age_s": null,
    "started_at": 1794090136.6496754,
    "last_seen": 1794091306.6496754,
    "note": "running the board sync",
+   "typical_s": null,
+   "long": false,
+   "started_by": "hand",
    "status": "running"
   },
   {
@@ -66,11 +74,15 @@
    "derived": "review",
    "idle_s": 100,
    "doing": "reviewing the dashboard patch",
+   "activity": "reviewing the dashboard patch",
    "command": null,
    "command_age_s": null,
    "started_at": 1794089536.6496754,
    "last_seen": 1794091236.6496754,
    "note": "reviewing the dashboard patch",
+   "typical_s": null,
+   "long": false,
+   "started_by": "coordinator",
    "status": "running"
   },
   {
@@ -87,11 +99,15 @@
    "derived": "finished",
    "idle_s": 500,
    "doing": "landed the fix",
+   "activity": "landed the fix",
    "command": null,
    "command_age_s": null,
    "started_at": 1794087336.6496754,
    "last_seen": 1794090836.6496754,
    "note": "landed the fix",
+   "typical_s": null,
+   "long": false,
+   "started_by": "loop",
    "status": "ended"
   },
   {
@@ -108,14 +124,27 @@
    "derived": "failed",
    "idle_s": 500,
    "doing": "running the checks",
+   "activity": "running the checks",
    "command": null,
    "command_age_s": null,
    "started_at": 1794087336.6496754,
    "last_seen": 1794091036.6496754,
    "note": "running the checks",
+   "typical_s": null,
+   "long": false,
    "status": "failed"
   }
  ],
+ "agents_summary": {
+  "by_role": {
+   "worker": 2,
+   "reviewer": 1
+  },
+  "by_status": {
+   "lost": 1,
+   "running": 2
+  }
+ },
  "quota": {
   "now": 1800000000.0,
   "providers": {
