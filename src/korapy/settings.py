@@ -99,6 +99,7 @@ def register(key, type_, default, help_, check=None):
 #: `config show` lists them. A test keeps this list complete.
 PROVIDERS = (
     "korapy.admission",
+    "korapy.backfill",
     "korapy.budget",
     "korapy.detect",
     "korapy.disk",
