@@ -363,9 +363,12 @@ impl Saver {
     }
 
     /// Write the saved copy for `addr` after a good snapshot, at most
-    /// once every ten seconds. A live snapshot only: the caller never
-    /// calls this while the screen shows the saved copy, so the copy
-    /// never rewrites itself.
+    /// once every ten seconds. A live snapshot only: the caller calls
+    /// this only for events that carried a good snapshot (see
+    /// `carried_good_snapshot`), and never while the screen shows the
+    /// saved copy, so a failed poll keeps the old build time instead
+    /// of re-dating hour-old data as fresh, and the copy never
+    /// rewrites itself.
     fn maybe_write(&mut self, addr: &str, app: &App) {
         if !self.enabled || app.is_saved {
             return;
@@ -385,6 +388,29 @@ impl Saver {
             Err(e) if self.verbose => eprintln!("korapy-tui: saved copy write failed: {e}"),
             Err(_) => {}
         }
+    }
+}
+
+/// Whether an event carried a good snapshot: a fresh fetch, a 304
+/// proving the server still answers, or a startup probe whose first
+/// poll answered well. Only such events may refresh the saved copy:
+/// a failed poll keeps the old snapshot on screen through
+/// `note_unreachable`, and writing then would stamp the hour-old
+/// body with a fresh build time, so the next start would show
+/// `saved copy, just now` for hour-old data and the age label (the
+/// never-mistake-for-live mechanism) would lie. Pure, so the
+/// gating test shares it with the loop.
+fn carried_good_snapshot(event: &Event) -> bool {
+    match event {
+        Event::Fetched(Ok(SnapshotFetch::Fresh { .. }))
+        | Event::Fetched(Ok(SnapshotFetch::NotModified)) => true,
+        Event::Started { fetch, .. } => {
+            matches!(
+                fetch,
+                Some(Ok(SnapshotFetch::Fresh { .. } | SnapshotFetch::NotModified))
+            )
+        }
+        _ => false,
     }
 }
 
@@ -992,11 +1018,17 @@ fn main() {
                 continue;
             }
         }
+        // Only an event that carried a good snapshot may refresh
+        // the copy: a failed poll keeps the old snapshot on screen,
+        // and writing then would re-date it as fresh (see
+        // `carried_good_snapshot`). The event moves into the step,
+        // so the check runs first. `r` refetches at once through the
+        // worker and replaces the copy on the good answer.
+        let good = carried_good_snapshot(&event);
         let pending = render::step(&mut app, event, &mut terminal, config.ascii);
-        // Every good snapshot refreshes the saved copy behind the
-        // screen, throttled; `r` refetches at once and replaces the
-        // copy on the answer.
-        saver.maybe_write(client.addr(), &app);
+        if good {
+            saver.maybe_write(client.addr(), &app);
+        }
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, the
         // sticky refusal into the worker's mode flag, and the
@@ -1505,6 +1537,52 @@ mod tests {
         let config = parse_args(&argv).unwrap();
         assert!(!config.no_saved_copy && !config.verbose);
         assert!(Saver::new(&config).enabled);
+    }
+
+    #[test]
+    fn only_good_snapshots_may_refresh_the_saved_copy() {
+        // A failed poll keeps the old snapshot on screen through
+        // `note_unreachable`: the loop must not refresh the copy
+        // for it, or hour-old data would re-date as fresh and the
+        // next start would show `saved copy, just now`. Every other
+        // event (keys, ticks, failed polls, startup probes with no
+        // good first poll) skips the write too.
+        let fresh = || {
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(korapy_tui::model::Snapshot::default()),
+                etag: None,
+                read_s: 0,
+            }))
+        };
+        assert!(carried_good_snapshot(&fresh()));
+        assert!(carried_good_snapshot(&Event::Fetched(Ok(
+            SnapshotFetch::NotModified
+        ))));
+        assert!(carried_good_snapshot(&Event::Started {
+            version: None,
+            fetch: Some(Ok(SnapshotFetch::NotModified)),
+        }));
+        assert!(!carried_good_snapshot(&Event::Fetched(Err(
+            ClientError::Down("refused".to_string())
+        ))));
+        assert!(!carried_good_snapshot(&Event::Fetched(Err(
+            ClientError::Slow {
+                elapsed_s: 6,
+                detail: "slow".to_string(),
+            }
+        ))));
+        assert!(!carried_good_snapshot(&Event::Fetched(Err(
+            ClientError::Warming
+        ))));
+        assert!(!carried_good_snapshot(&Event::Started {
+            version: None,
+            fetch: Some(Err(ClientError::Down("refused".to_string()))),
+        }));
+        assert!(!carried_good_snapshot(&Event::Started {
+            version: None,
+            fetch: None,
+        }));
+        assert!(!carried_good_snapshot(&Event::Tick { now_epoch_s: 0 }));
     }
 
     #[test]
