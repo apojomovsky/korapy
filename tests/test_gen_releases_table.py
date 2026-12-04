@@ -240,6 +240,9 @@ class UnknownScope(unittest.TestCase):
         rows = [entry("v0.3.0 Showcase"), entry("v0.3.0 Showcase"), entry("Housekeeping")]
         self.assertEqual(unknown_titles(rows), ["v0.3.0 Showcase"])
 
+    def test_blank_titles_are_not_reported(self):
+        self.assertEqual(unknown_titles([entry(""), {"title": ""}, {"title": None}]), [])
+
     def test_write_warns_naming_the_unknown_title(self):
         rows = [entry("v0.3.0 Showcase", "2026-12-14T00:00:00Z", opened=1)]
         code, message = self._run_main([], rows)
@@ -266,6 +269,22 @@ class UnknownScope(unittest.TestCase):
 
     def test_write_stays_quiet_for_known_titles(self):
         rows = [entry("Housekeeping", opened=3)]
+        code, message = self._run_main([], rows)
+        self.assertEqual(code, 0)
+        self.assertEqual(message, "")
+
+    def test_write_warns_once_for_a_repeated_unknown_title(self):
+        rows = [
+            entry("v0.3.0 Showcase", "2026-12-14T00:00:00Z", opened=1),
+            entry("v0.3.0 Showcase", "2026-12-14T00:00:00Z", opened=1),
+        ]
+        code, message = self._run_main([], rows)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(message.strip().splitlines()), 1)
+        self.assertIn("v0.3.0 Showcase", message)
+
+    def test_write_stays_quiet_for_blank_titles(self):
+        rows = [entry("", opened=1)]
         code, message = self._run_main([], rows)
         self.assertEqual(code, 0)
         self.assertEqual(message, "")

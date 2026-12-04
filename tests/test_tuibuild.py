@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MAKEFILE = ROOT / "Makefile"
 CONFIG_DOC = ROOT / "docs" / "configuration.md"
 DESIGN_DOC = ROOT / "docs" / "20-tui-dashboard.md"
+GUIDE_DOC = ROOT / "docs" / "guide.md"
 TUI_README = ROOT / "tui" / "README.md"
 
 VERSION_LINE = "korapy-tui 0.1.0 (api 1 schema 12)"
@@ -613,6 +614,13 @@ class BuildDocsTest(unittest.TestCase):
                 self.assertIn(target, text)
         self.assertIn("make tui-check", text)
         self.assertIn("make pre-pr-check", text)
+
+    def test_the_guide_qualifies_the_lane_as_opt_in(self):
+        text = GUIDE_DOC.read_text(encoding="utf-8").replace("\n", " ")
+        self.assertIn("LANE=1", text)
+        self.assertIn("KORAPY_LANE=1", text)
+        self.assertIn("only when the lane switch is set", text)
+        self.assertIn("without it the command runs at once", text)
 
     def test_the_design_doc_says_it_in_one_sentence(self):
         self.assertIn(PERSON_SENTENCE, DESIGN_DOC.read_text(encoding="utf-8"))
