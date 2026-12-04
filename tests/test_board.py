@@ -1546,5 +1546,87 @@ class PullRequestRowTest(TempStoreTest):
         self.assertFalse(store.adopt_claim("app", 9, "agent-1", epoch=2000, now=2000.0))
 
 
+class BulkReadsTest(TempStoreTest):
+    """Bulk store reads: one listing costs a fixed few statements.
+
+    The snapshot and the board route used to pay four statements per
+    ticket (row, claim, two queued reads) plus a second full listing
+    for titles, so a 1,400-ticket board blocked every request on
+    ~10,000 statements. `items`, `claims_all` and `titles` each cost
+    a fixed few statements whatever the board holds.
+    """
+
+    N = 60
+
+    def seed(self, store):
+        for number in range(1, self.N + 1):
+            store.upsert_item(
+                reading("app", number, title=f"Ticket {number}"),
+                operators=["alice"],
+                now=1000.0,
+            )
+        store.claim("app", 1, "agent-1", "host-1", now=1100.0)
+        store.enqueue("app", 2, "agent", "agent-2", now=1100.0)
+        store.enqueue("app", 2, "status", "Working", now=1100.0)
+
+    def count_selects(self, store, fn, *args, **kwargs):
+        seen = []
+        store._conn.set_trace_callback(seen.append)
+        try:
+            out = fn(*args, **kwargs)
+        finally:
+            store._conn.set_trace_callback(None)
+        selects = [text for text in seen if text.lstrip().upper().startswith("SELECT")]
+        return out, selects
+
+    def test_items_matches_single_reads_with_a_fixed_statement_count(self):
+        store = self.open()
+        self.seed(store)
+        listed, selects = self.count_selects(store, store.items)
+        self.assertEqual(len(listed), self.N)
+        self.assertLessEqual(len(selects), 6)
+        for number in range(1, self.N + 1):
+            single, _ = store.item("app", number, now=1200.0)
+            self.assertIsNotNone(single)
+            row = next(item for item in listed if item.number == number)
+            self.assertEqual(row, single)
+        claimed = next(item for item in listed if item.number == 1)
+        self.assertEqual(claimed.agent, "agent-1")
+        queued = next(item for item in listed if item.number == 2)
+        self.assertEqual(queued.agent, "agent-2")
+        self.assertEqual(queued.status, "Working")
+
+    def test_items_still_filters_and_orders(self):
+        store = self.open()
+        self.seed(store)
+        store.upsert_item(
+            reading("app", self.N + 1, state="closed"),
+            operators=["alice"],
+            now=1000.0,
+        )
+        listed, _ = self.count_selects(store, store.items, state="open")
+        self.assertEqual(len(listed), self.N)
+        self.assertEqual(
+            [(item.repo, item.number) for item in listed],
+            [("app", number) for number in range(1, self.N + 1)],
+        )
+
+    def test_claims_all_matches_claim_of(self):
+        store = self.open()
+        self.seed(store)
+        found, selects = self.count_selects(store, store.claims_all)
+        self.assertLessEqual(len(selects), 2)
+        self.assertEqual(set(found), {("app", 1)})
+        self.assertEqual(found[("app", 1)], store.claim_of("app", 1))
+
+    def test_titles_needs_no_row_json(self):
+        store = self.open()
+        self.seed(store)
+        found, selects = self.count_selects(store, store.titles)
+        self.assertLessEqual(len(selects), 2)
+        self.assertEqual(len(found), self.N)
+        self.assertEqual(found[("app", 3)], "Ticket 3")
+
+
 if __name__ == "__main__":
     unittest.main()

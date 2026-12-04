@@ -86,6 +86,8 @@ Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]
 Flags:
   --addr HOST:PORT  the loopback server to poll (default 127.0.0.1:8420)
   --poll-s SECS     snapshot poll interval in seconds (default 5)
+  --connect-timeout-s SECS  connect timeout in seconds (default 3)
+  --read-timeout-s SECS    read timeout in seconds (default 5)
   --plain           print Home once as plain lines and exit
   --ascii           use the ASCII glyph set
   --theme dark|light|auto

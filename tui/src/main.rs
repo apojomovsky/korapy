@@ -27,6 +27,8 @@ use korapy_tui::words;
 struct Config {
     addr: String,
     poll_s: u64,
+    connect_timeout_s: u64,
+    read_timeout_s: u64,
     plain: bool,
     ascii: bool,
     theme: String,
@@ -51,6 +53,14 @@ fn help_text() -> String {
             "  --poll-s SECS     snapshot poll interval in seconds (default {})",
             constants::POLL_S_DEFAULT
         ),
+        format!(
+            "  --connect-timeout-s SECS  connect timeout in seconds (default {})",
+            korapy_tui::client::CONNECT_TIMEOUT_S
+        ),
+        format!(
+            "  --read-timeout-s SECS    read timeout in seconds (default {})",
+            korapy_tui::client::READ_TIMEOUT_S
+        ),
         "  --plain           print Home once as plain lines and exit".to_string(),
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
@@ -62,10 +72,24 @@ fn help_text() -> String {
     .join("\n")
 }
 
+fn parse_timeout(argv: &[String], i: &mut usize, flag: &str) -> Result<u64, String> {
+    *i += 1;
+    let raw = argv.get(*i).ok_or(format!("missing value for {flag}"))?;
+    let value = raw
+        .parse::<u64>()
+        .map_err(|_| format!("{flag} must be a positive integer, got {raw:?}"))?;
+    if value == 0 {
+        return Err(format!("{flag} must be a positive integer, got \"0\""));
+    }
+    Ok(value)
+}
+
 fn parse_args(argv: &[String]) -> Result<Config, String> {
     let mut config = Config {
         addr: constants::DEFAULT_ADDR.to_string(),
         poll_s: POLL_S_DEFAULT,
+        connect_timeout_s: korapy_tui::client::CONNECT_TIMEOUT_S,
+        read_timeout_s: korapy_tui::client::READ_TIMEOUT_S,
         plain: false,
         ascii: false,
         theme: "auto".to_string(),
@@ -80,14 +104,13 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
                 config.addr = argv.get(i).ok_or("missing value for --addr")?.clone();
             }
             "--poll-s" => {
-                i += 1;
-                let raw = argv.get(i).ok_or("missing value for --poll-s")?;
-                config.poll_s = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("--poll-s must be a positive integer, got {raw:?}"))?;
-                if config.poll_s == 0 {
-                    return Err("--poll-s must be a positive integer, got \"0\"".to_string());
-                }
+                config.poll_s = parse_timeout(argv, &mut i, "--poll-s")?;
+            }
+            "--connect-timeout-s" => {
+                config.connect_timeout_s = parse_timeout(argv, &mut i, "--connect-timeout-s")?;
+            }
+            "--read-timeout-s" => {
+                config.read_timeout_s = parse_timeout(argv, &mut i, "--read-timeout-s")?;
             }
             "--plain" => config.plain = true,
             "--ascii" => config.ascii = true,
@@ -263,6 +286,8 @@ fn version_fingerprint(answer: &Result<VersionDoc, ClientError>) -> String {
     match answer {
         Ok(doc) => format!("ok {} {}", doc.api, doc.schema_version),
         Err(ClientError::Down(_)) => "down".to_string(),
+        Err(ClientError::Slow { .. }) => "slow".to_string(),
+        Err(ClientError::Warming) => "warming".to_string(),
         Err(ClientError::Unauthorized) => "unauthorized".to_string(),
         Err(ClientError::Misdirected) => "misdirected".to_string(),
         Err(ClientError::UnexpectedNotModified) => "unexpected-304".to_string(),
@@ -604,10 +629,13 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     if matches!(app.footer, Some(Footer::WrongToken)) {
         return (words::WRONG_TOKEN.to_string(), 3);
     }
-    // No snapshot: the cold down footer names the tried address
+    // No snapshot: the cold outage footer names the tried address
     // when a poll failed; waiting (no poll answered yet) falls
     // back to the never line.
-    if matches!(app.footer, Some(Footer::Down { .. })) {
+    if matches!(
+        app.footer,
+        Some(Footer::Down { .. }) | Some(Footer::Slow { .. })
+    ) {
         return (footer_line(app), 3);
     }
     (words::down_line(words::NEVER), 3)
@@ -680,7 +708,10 @@ fn main() {
         return;
     }
     let client = match Client::loopback(&config.addr) {
-        Ok(client) => client,
+        Ok(client) => client.with_timeouts(
+            Duration::from_secs(config.connect_timeout_s),
+            Duration::from_secs(config.read_timeout_s),
+        ),
         Err(message) => {
             eprintln!("korapy-tui: {message}");
             std::process::exit(4);
@@ -1371,6 +1402,8 @@ mod tests {
         for flag in [
             "--addr",
             "--poll-s",
+            "--connect-timeout-s",
+            "--read-timeout-s",
             "--plain",
             "--ascii",
             "--theme",
@@ -1389,6 +1422,8 @@ mod tests {
         for flag in [
             "--addr HOST:PORT",
             "--poll-s SECS",
+            "--connect-timeout-s",
+            "--read-timeout-s",
             "--plain",
             "--ascii",
             "--theme",
@@ -1404,6 +1439,38 @@ mod tests {
             readme.contains("127.0.0.1:8420") && readme.contains("(default 5)"),
             "the README names the same defaults, got {readme:?}"
         );
+    }
+
+    #[test]
+    fn timeout_flags_parse_with_documented_defaults() {
+        // The connect and read timeouts are flags with documented
+        // defaults (3 s connect, 5 s read): a slow server reads as
+        // slow, and the operator tunes the bound without rebuilding.
+        let argv = vec!["korapy-tui".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert_eq!(config.connect_timeout_s, 3);
+        assert_eq!(config.read_timeout_s, 5);
+        let argv = vec![
+            "korapy-tui".to_string(),
+            "--connect-timeout-s".to_string(),
+            "1".to_string(),
+            "--read-timeout-s".to_string(),
+            "10".to_string(),
+        ];
+        let config = parse_args(&argv).unwrap();
+        assert_eq!(config.connect_timeout_s, 1);
+        assert_eq!(config.read_timeout_s, 10);
+        for argv in [
+            vec!["korapy-tui", "--connect-timeout-s", "0"],
+            vec!["korapy-tui", "--read-timeout-s", "0"],
+            vec!["korapy-tui", "--read-timeout-s", "abc"],
+        ] {
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            assert!(parse_args(&argv).is_err());
+        }
+        let text = help_text();
+        assert!(text.contains("--connect-timeout-s"));
+        assert!(text.contains("--read-timeout-s"));
     }
 
     #[test]
@@ -1673,7 +1740,10 @@ mod tests {
             }),
             ..Default::default()
         });
-        app.footer = Some(Footer::Ok { age_s: 40 });
+        app.footer = Some(Footer::Ok {
+            age_s: 40,
+            read_s: None,
+        });
         app
     }
 

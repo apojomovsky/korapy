@@ -607,8 +607,16 @@ class Store:
     def items(self, repo=None, state=None, label=None):
         """Cached items, oldest first, filtered by repo, state and label.
 
-        Pull-request rows are never returned: only issue rows are tickets."""
-        query = "SELECT repo, number FROM items ORDER BY fetched_at ASC, repo ASC, number ASC"
+        Pull-request rows are never returned: only issue rows are tickets.
+        One bulk read, not one query per row: the item rows, the claims
+        and the queued overlays each arrive in a single statement, so a
+        2,000-ticket board lists in a fixed few statements."""
+        query = (
+            "SELECT repo, number, kind, title, body, state, author, labels,"
+            " priority, assignees, url, tracker_updated_at, fetched_at,"
+            " confidence, external, extra, from_fork"
+            " FROM items ORDER BY fetched_at ASC, repo ASC, number ASC"
+        )
         args: list = []
         clauses = []
         if repo is not None:
@@ -619,15 +627,31 @@ class Store:
             args.append(state)
         if clauses:
             query = (
-                "SELECT repo, number FROM items WHERE "
+                "SELECT repo, number, kind, title, body, state, author, labels,"
+                " priority, assignees, url, tracker_updated_at, fetched_at,"
+                " confidence, external, extra, from_fork FROM items WHERE "
                 + " AND ".join(clauses)
                 + " ORDER BY fetched_at ASC, repo ASC, number ASC"
             )
+        holders = self.claims_all()
+        queued: dict = {}
+        for row_repo, row_number, field, value in self._conn.execute(
+            "SELECT repo, number, field, value FROM outbox"
+            " WHERE state=? AND field IN ('agent', 'status') ORDER BY id ASC",
+            (QUEUED,),
+        ).fetchall():
+            queued.setdefault((row_repo, row_number, field), value)
         out = []
-        for key_repo, key_number in self._conn.execute(query, args).fetchall():
-            found = self._get(key_repo, key_number)
-            if found is None:
+        for row in self._conn.execute(query, args).fetchall():
+            if row[2] != "issue":
                 continue
+            found = self._item_from_row(row)
+            holder = holders.get((found.repo, found.number))
+            agent = (
+                holder.agent if holder else (queued.get((found.repo, found.number, "agent")) or "")
+            )
+            status = queued.get((found.repo, found.number, "status")) or ""
+            found = replace(found, agent=agent, status=status)
             if label is not None and label not in (found.labels or []):
                 continue
             out.append(found)
@@ -678,6 +702,36 @@ class Store:
         the claim row, so a pass can release with the stored epoch.
         """
         return self._holder(repo, number)
+
+    def claims_all(self):
+        """Every decided claim, keyed by (``repo``, ``number``).
+
+        One statement for the whole table: the bulk readers (`items`,
+        the tickets section, the needs-you join) never pay one query
+        per ticket. Rows with an empty agent read as no claim, exactly
+        like `claim_of`.
+        """
+        found = {}
+        for agent, host, epoch, claimed_at, repo, number in self._conn.execute(
+            "SELECT agent, host, epoch, claimed_at, repo, number FROM claims"
+        ).fetchall():
+            if not agent:
+                continue
+            found[(repo, number)] = Claim(repo, number, agent, host, epoch, claimed_at)
+        return found
+
+    def titles(self):
+        """Every issue title, keyed by (``repo``, ``number``).
+
+        One light statement with no row JSON: the snapshot title join
+        never parses the labels, assignees and extra of every row twice.
+        """
+        return {
+            (repo, number): title
+            for repo, number, title in self._conn.execute(
+                "SELECT repo, number, title FROM items WHERE kind='issue'"
+            ).fetchall()
+        }
 
     def get_cursor(self, repo, name):
         """The stored tracker cursor for ``repo`` and ``name``, or None."""

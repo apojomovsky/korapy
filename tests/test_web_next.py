@@ -72,6 +72,9 @@ class NextCase(unittest.TestCase):
     def start_server(self, build, **kwargs):
         kwargs.setdefault("quiet", True)
         server = serve.make_server(build=build, **kwargs)
+        # The routes serve the last good build: warm it before
+        # listening, the way `cmd_serve` does.
+        server.state.rebuild()
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.daemon = True
         thread.start()
@@ -299,12 +302,23 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIsNone(re.search(r"(const|let|var)\s+POLL_MS\s*=", app))
         self.assertIsNone(re.search(r"POLL_MS\s*=\s*\d+", app))
 
-    def test_only_the_theme_preference_touches_storage(self):
+    def test_only_theme_and_token_touch_storage(self):
+        # Literal keys: only the theme preference names one inline. The
+        # token key arrives through the shared TOKEN_KEY import, whose
+        # import and use are pinned in
+        # test_token_key_has_a_single_resolver, so a bare token literal
+        # here would be a second resolver. Pin the direct localStorage
+        # call sites too: a later read through another imported
+        # constant must fail here instead of staying green.
         found = set()
-        for name in ("app.js", "home.js", "words.js", "theme.js", "index.html"):
+        direct = {}
+        for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js", "index.html"):
             text = next_bytes(name).decode("utf-8")
             found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
+            for arg in re.findall(r"localStorage\.(?:getItem|setItem|removeItem)\(([^),]+)", text):
+                direct.setdefault(name, []).append(arg.strip())
         self.assertEqual(found, {"korapy.theme"})
+        self.assertEqual(direct, {"app.js": ["TOKEN_KEY"], "theme.js": ["KEY", "KEY"]})
 
     def test_no_external_references_in_next_html_or_css(self):
         for name in ("index.html", "tokens.css", "components.css"):
@@ -319,6 +333,10 @@ class NextSourceDiscipline(unittest.TestCase):
         theme, app = scripts
         self.assertIn('src="/ui/next/theme.js"', theme)
         self.assertNotIn("type=", theme)
+        # A deferred theme script runs after first paint, flashing
+        # stored-dark users with the light theme it exists to prevent.
+        self.assertIsNone(re.search(r"\bdefer\b", theme), "the theme script must block: no defer")
+        self.assertIsNone(re.search(r"\basync\b", theme), "the theme script must block: no async")
         self.assertIn('src="/ui/next/app.js"', app)
         self.assertIn('type="module"', app)
         head_end = text.find("</head>")
@@ -361,11 +379,54 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIn("aria-current", app)
         self.assertIn("Unknown view", app)
 
+    def test_views_table_matches_the_shell_nav_and_titles(self):
+        # VIEWS feeds the command palette while index.html carries two
+        # navs, placeholderView its own titles map and parseRoute its own
+        # branches: a view added to one copy but not the others fails
+        # here instead of drifting silently.
+        app = next_bytes("app.js").decode("utf-8")
+        match = re.search(r"const VIEWS = \[(.*?)\];", app, re.S)
+        self.assertIsNotNone(match, "the VIEWS table")
+        assert match is not None
+        entries = re.findall(
+            r'\{\s*id:\s*"([^"]+)",\s*title:\s*"([^"]+)",\s*hash:\s*"([^"]+)"\s*\}',
+            match.group(1),
+        )
+        self.assertEqual(len(entries), 4)
+        shell = next_bytes("index.html").decode("utf-8")
+        titles = function_body(app, "placeholderView")
+        routes = function_body(app, "parseRoute")
+        for view_id, title, hash_ in entries:
+            self.assertEqual(shell.count(f'data-view="{view_id}"'), 2, view_id)
+            self.assertIn(f'href="{hash_}" data-view="{view_id}"', shell, view_id)
+            self.assertIn(f'{view_id}: "{title}"', titles, view_id)
+            self.assertIn(f'"{hash_}"', routes, hash_)
+        # Reverse: a view added to the navs but not to VIEWS must fail
+        # too, so neither copy can drift on its own. (PLACEHOLDERS keeps
+        # its own extra "ticket" key and parseRoute its detail routes,
+        # so neither joins this exact equality.)
+        nav_ids = re.findall(r'data-view="([^"]+)"', shell)
+        self.assertEqual(sorted(set(nav_ids)), sorted(view_id for view_id, _, _ in entries))
+        keys = re.search(r"export const KEYS = \[(.*?)\];", app, re.S)
+        self.assertIsNotNone(keys, "the KEYS table")
+        assert keys is not None
+        goes = re.findall(r'go:\s*"([^"]+)"', keys.group(1))
+        self.assertEqual(sorted(goes), sorted(hash_ for _, _, hash_ in entries))
+
     def test_offline_state_greys_the_page(self):
         app = next_bytes("app.js").decode("utf-8")
         self.assertIn("data-offline", app)
         shell = next_bytes("index.html").decode("utf-8")
         self.assertIn('role="alert"', shell)
+        # The greying itself lives in CSS: without the rule below,
+        # setting data-offline would leave a connected-looking page.
+        css = next_bytes("components.css").decode("utf-8")
+        at = css.find('[data-offline="true"]')
+        self.assertGreater(at, -1, "the offline rule still greys the page")
+        self.assertIn("grayscale", css[at : at + 300])
+        # The banner names the data age, so stale data reads as stale.
+        self.assertIn("showing data from ", app)
+        self.assertIn(" ago.", function_body(app, "renderOffline"))
 
     def test_needs_token_banner_names_stale_data(self):
         # A 401 after good polls leaves the last snapshot on screen,

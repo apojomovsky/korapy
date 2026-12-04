@@ -51,7 +51,10 @@ WHEEL_DATA = (
 #: Canned answers for the probes `korapy deps` runs that the suite guards
 #: (gh, docker, systemd, loginctl, omp, muse, tailscale): shell scripts
 #: that print a passing version and exit 0, so the scratch run touches no
-#: real service. uv, git, make and curl answer for themselves.
+#: real service. uv, git, make and curl answer for themselves. `systemctl`
+#: is not a deps probe: it fakes the empty manager instead, because the
+#: packaged server builds its snapshot in the background at startup and
+#: the unit listing must read an empty fleet, never the host's agents.
 FAKE_PROBES = {
     "gh": "gh version 2.102.0 (test-double)",
     "docker": "29.9.0",
@@ -70,6 +73,9 @@ def write_fake_probes(directory):
         script = directory / name
         script.write_text(f"#!/bin/sh\necho '{answer}'\n", encoding="utf-8")
         script.chmod(0o755)
+    script = directory / "systemctl"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
     return directory
 
 

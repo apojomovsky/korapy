@@ -309,11 +309,22 @@ korapy setting, because the server already owns its cache TTL
 and a second resolver for the same fact would be a bug.
 
 Conditional requests: the TUI sends `If-None-Match` with the
-last `ETag`, and keeps its current screen on a `304`. A 304
-comes back only inside the server's snapshot TTL (the
-`serve.snapshot_ttl_s` setting, `SNAPSHOT_TTL_S_DEFAULT`, 2 s);
-each poll past it costs one snapshot build. The TUI treats a
-poll past the TTL as the normal case, not a failure to cache.
+last `ETag`, and keeps its current screen on a `304`. The server
+builds the snapshot in the background on its own interval (the
+`serve.snapshot_ttl_s` setting, `SNAPSHOT_TTL_S_DEFAULT`, 2 s)
+and every answer serves the last good build instantly with its
+age, so a poll past the interval reads stale data at once while
+the rebuild runs, never a blocked request. The TUI treats stale
+data as the normal case, not a failure to cache.
+
+Slow versus unreachable: the connect and read timeouts are flags
+with documented defaults (`--connect-timeout-s`, 3 s, and
+`--read-timeout-s`, 5 s). A failure before TCP connects reads as
+"cannot reach"; a failure after it connected reads as "slow"
+with the elapsed time, because the server answered but its reply
+never arrived. The header shows the TUI's own read time when a
+response took over 2 s. A 503 warming answer (no build yet) keeps
+the waiting state instead of reading down.
 
 There is no stream in version 1. A consumer that never opens the
 stream is fully correct, which is the same rule the API design
@@ -443,8 +454,9 @@ SIGKILL, which cannot be caught, including a panic hook and a
 SIGTERM/SIGHUP/SIGINT watcher that exits with 128 plus the signal
 number, so a crash or a TERM/HUP/INT kill never leaves a broken
 terminal). A usage
-error (an unknown flag or a non-numeric
-`--poll-s`, or a non-loopback `--addr`) exits 4 at startup
+error (an unknown flag, a non-numeric `--poll-s`,
+`--connect-timeout-s` or `--read-timeout-s`, or a non-loopback
+`--addr`) exits 4 at startup
 before the UI loop starts, matching the korapy exit code
 convention that 4 is configuration or usage. An unreachable
 server, including at startup, is not an exit at all: section
@@ -834,8 +846,9 @@ Gating, stated plainly so a reviewer can hold the line:
   maintainer decides the TUI is load-bearing.
 - `docs/commands.md` and `docs/configuration.md` do not change:
   the TUI adds no korapy verb, flag, setting or exit code. Its
-  own flags (`--addr`, `--poll-s`, `--stream` is not in version
-  1, `--plain`, `--ascii`, `--theme`) are documented in section
+  own flags (`--addr`, `--poll-s`, `--connect-timeout-s`,
+  `--read-timeout-s`, `--stream` is not in version 1, `--plain`,
+  `--ascii`, `--theme`) are documented in section
   8's tickets and in `tui/README.md` when it lands, not in the
   korapy reference. `README.md` (the front door) changes only if
   the pitch or quickstart gains the TUI; the design expects no
