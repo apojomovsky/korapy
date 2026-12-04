@@ -2123,6 +2123,89 @@ class LoadBackfillView(unittest.TestCase):
             )
         self.assertIn("error", view)
 
+    def test_view_resolves_through_the_one_resolver(self):
+        from korapy import backfill
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-view-") as tmp:
+            path = os.path.join(tmp, "backfill-day.json")
+            with mock.patch.object(
+                doctor.backfill,
+                "resolve_config",
+                side_effect=backfill.BackfillError("boom"),
+            ) as resolve:
+                view = doctor.load_backfill_view(self.mapping(), day_path=path, today="2026-12-03")
+        self.assertIn("error", view)
+        resolve.assert_called_once_with(self.mapping())
+
+    def write(self, path, text):
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def isolated(self, config_dir):
+        """Settings env reading only the temp host config, never outside."""
+        env = {key: value for key, value in os.environ.items() if not key.startswith("KORAPY_")}
+        env["KORAPY_CONFIG"] = config_dir
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_roots_report_the_ops_setting(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-roots-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            path = os.path.join(tmp, "backfill-day.json")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            self.write(os.path.join(ops, "korapy.toml"), "[drive.backfill]\nenabled = true\n")
+            self.write(
+                os.path.join(config_dir, "config.toml"), "[drive.backfill]\nenabled = false\n"
+            )
+            with self.isolated(config_dir):
+                view = doctor.load_backfill_view(roots=[ops], day_path=path, today="2026-12-03")
+        self.assertTrue(view["enabled"])
+
+    def test_roots_that_disagree_are_an_error(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-split-") as tmp:
+            roots = []
+            for name, enabled in (("a", "true"), ("b", "false")):
+                ops = os.path.join(tmp, name)
+                os.makedirs(ops)
+                self.write(
+                    os.path.join(ops, "korapy.toml"), f"[drive.backfill]\nenabled = {enabled}\n"
+                )
+                roots.append(ops)
+            config_dir = os.path.join(tmp, "config")
+            path = os.path.join(tmp, "backfill-day.json")
+            os.makedirs(config_dir)
+            with self.isolated(config_dir):
+                view = doctor.load_backfill_view(roots=roots, day_path=path, today="2026-12-03")
+        self.assertIn("disagree", view["error"])
+
+    def test_mislayered_repo_key_is_an_error(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-mis-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            path = os.path.join(tmp, "backfill-day.json")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            self.write(
+                os.path.join(ops, "korapy.toml"),
+                '[[repo]]\nname = "app"\n\n[repo.drive.backfill]\nenabled = true\n',
+            )
+            with self.isolated(config_dir):
+                view = doctor.load_backfill_view(roots=[ops], day_path=path, today="2026-12-03")
+        self.assertIn("drive.backfill.enabled", view["error"])
+
+    def test_no_roots_reads_the_host_layer(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-host-") as tmp:
+            config_dir = os.path.join(tmp, "config")
+            path = os.path.join(tmp, "backfill-day.json")
+            os.makedirs(config_dir)
+            self.write(
+                os.path.join(config_dir, "config.toml"), "[drive.backfill]\nenabled = true\n"
+            )
+            with self.isolated(config_dir):
+                view = doctor.load_backfill_view(roots=[], day_path=path, today="2026-12-03")
+        self.assertTrue(view["enabled"])
+
 
 def outbox_with(directory, *specs):
     """A temp store holding queued writes: specs are (number, age_s[, repo])."""

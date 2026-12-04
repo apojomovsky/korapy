@@ -1243,6 +1243,130 @@ class CmdDriveMapFailureTest(unittest.TestCase):
         self.assertIn("korapy drive: test config names no tracker repo", self.err.getvalue())
 
 
+class BackfillWiringTest(unittest.TestCase):
+    """Both drive branches resolve the backfill per driven project.
+
+    The plan preview and the claiming pass share
+    `drive.backfill_config_for_pass`: each branch calls it with its
+    registered projects and driven map, threads its config into
+    `run_pass`, and refuses with exit 4 on its problem.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-backfill-")
+        self.addCleanup(self.tmp.cleanup)
+        self.out, self.err = io.StringIO(), io.StringIO()
+        self.old_state = os.environ.get("KORAPY_STATE")
+        os.environ["KORAPY_STATE"] = self.tmp.name
+
+    def tearDown(self):
+        if self.old_state is None:
+            del os.environ["KORAPY_STATE"]
+        else:
+            os.environ["KORAPY_STATE"] = self.old_state
+
+    def project(self, name="p"):
+        root = os.path.join(self.tmp.name, name)
+        os.makedirs(root, exist_ok=True)
+        return projects_mod.Project(name=name, unit_prefix=f"{name}-agent-", root=root)
+
+    def host_settings(self):
+        return settings.resolve(
+            env={},
+            flags={"drive.max_starts_per_day": 50, "board.hold_label": "paused"},
+        )
+
+    def plan_inputs(self, registered, driven):
+        return {
+            "registered": registered,
+            "resolved": {},
+            "repo_map": {},
+            "agent_states": {},
+            "agent_tickets": {},
+            "finished_for": {},
+            "agent_roles": {},
+            "review_reader": mock.MagicMock(),
+            "live_units": frozenset(),
+            "held_worktrees": {},
+            "driven": driven,
+        }
+
+    def test_plan_threads_the_shared_backfill_config(self):
+        from korapy import backfill
+
+        registered = [self.project()]
+        driven = {"p": ["owner/app"]}
+        config = backfill.BackfillConfig(enabled=True)
+        host = self.host_settings()
+        with (
+            mock.patch.object(drive.board, "open_store", return_value=mock.MagicMock()),
+            mock.patch.object(drive.settings, "load", return_value=host),
+            mock.patch.object(
+                drive,
+                "production_plan_inputs",
+                return_value=(self.plan_inputs(registered, driven), None, None),
+            ),
+            mock.patch.object(drive, "production_load_inputs", return_value=(1.0, 1.2)),
+            mock.patch.object(drivehub, "in_pass_forge", return_value=mock.MagicMock()),
+            mock.patch.object(drive, "ordered_projects", return_value=["p"]),
+            mock.patch.object(
+                drive, "backfill_config_for_pass", return_value=(config, None)
+            ) as for_pass,
+            mock.patch.object(drive, "run_pass", return_value=7) as run_pass,
+            mock.patch.object(drive.sys, "stdout", self.out),
+            mock.patch.object(drive.sys, "stderr", self.err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=True, json=False, drive_verb=None))
+        self.assertEqual(code, 7)
+        for_pass.assert_called_once_with(registered, driven, host)
+        self.assertIs(run_pass.call_args.kwargs["backfill_config"], config)
+
+    def test_plan_refuses_a_backfill_problem_with_exit_four(self):
+        registered = [self.project()]
+        driven = {"p": ["owner/app"]}
+        host = self.host_settings()
+        with (
+            mock.patch.object(drive.board, "open_store", return_value=mock.MagicMock()),
+            mock.patch.object(drive.settings, "load", return_value=host),
+            mock.patch.object(
+                drive,
+                "production_plan_inputs",
+                return_value=(self.plan_inputs(registered, driven), None, None),
+            ),
+            mock.patch.object(
+                drive, "backfill_config_for_pass", return_value=(None, "test disagreement")
+            ) as for_pass,
+            mock.patch.object(drive.sys, "stdout", self.out),
+            mock.patch.object(drive.sys, "stderr", self.err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=True, json=False, drive_verb=None))
+        self.assertEqual(code, 4)
+        for_pass.assert_called_once_with(registered, driven, host)
+        self.assertIn("test disagreement", self.err.getvalue())
+
+    def test_claiming_refuses_a_backfill_problem_with_exit_four(self):
+        registered = [self.project()]
+        host = self.host_settings()
+        with (
+            mock.patch.object(drive.board, "open_store", return_value=mock.MagicMock()),
+            mock.patch.object(drive.settings, "load", return_value=host),
+            mock.patch.object(drive.projects, "load_all", return_value=registered),
+            mock.patch.object(drivehub.syncli, "repo_operators", return_value=({}, None)),
+            mock.patch.object(drive, "production_operators", return_value=(mock.MagicMock(), None)),
+            mock.patch.object(drive, "shared_hold_label_problem", return_value=None),
+            mock.patch.object(drive, "driven_repos", return_value=["owner/app"]),
+            mock.patch.object(
+                drive, "backfill_config_for_pass", return_value=(None, "test disagreement")
+            ) as for_pass,
+            mock.patch.object(drive.sys, "stdout", self.out),
+            mock.patch.object(drive.sys, "stderr", self.err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, json=False, drive_verb=None))
+        self.assertEqual(code, 4)
+        for_pass.assert_called_once_with(registered, {"p": ["owner/app"]}, host)
+        self.assertIn("test disagreement", self.err.getvalue())
+
+
 class UnreadableListingTest(unittest.TestCase):
     """A store whose repo listing cannot be read fails the pass cleanly.
 
