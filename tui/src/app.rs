@@ -2122,7 +2122,7 @@ mod tests {
                 read_s: None
             })
         );
-        assert!(app.is_saved, "the guard input stays set while saved");
+        assert!(app.is_saved, "the saved mark stays set while saved");
         update(&mut app, Event::Tick { now_epoch_s: 970 });
         assert_eq!(
             app.footer,
@@ -2138,7 +2138,7 @@ mod tests {
     fn a_failed_first_poll_keeps_the_saved_copy_and_a_live_one_replaces_it() {
         // A failed first request keeps the copy on screen and flips
         // the footer to down; the first live answer replaces it with
-        // no residue, clearing the saved mark and the answer guard.
+        // no residue, clearing the saved mark.
         use crate::client::{ClientError, SnapshotFetch};
         let mut app = App::default();
         app.server_addr = crate::constants::DEFAULT_ADDR.to_string();

@@ -908,9 +908,6 @@ fn main() {
     let mut saver = Saver::new(&config);
     // Before the first request, a valid saved copy for this address
     // renders at once with its age, so the start feels instant
-    // whatever the server does.
-    // Before the first request, a valid saved copy for this address
-    // renders at once with its age, so the start feels instant
     // whatever the server does. The copy is the first full paint,
     // so its words land contiguously; with no copy the first paint
     // stays the first answer, exactly like a start with no copy on

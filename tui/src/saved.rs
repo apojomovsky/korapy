@@ -97,10 +97,10 @@ fn cache_base(env: &Env) -> Option<PathBuf> {
     if override_refused(env) {
         return None;
     }
-    if let Some(dir) = absolute_var(env.korapy_cache.as_deref(), env.home.as_deref()) {
+    if let Some(dir) = absolute_override(env.korapy_cache.as_deref(), env.home.as_deref()) {
         return Some(dir.join(SUBDIR));
     }
-    if let Some(base) = absolute_var(env.xdg_cache_home.as_deref(), env.home.as_deref()) {
+    if let Some(base) = absolute_xdg(env.xdg_cache_home.as_deref()) {
         return Some(base.join(CACHE_SUFFIX).join(SUBDIR));
     }
     let home = env.home.as_deref()?;
@@ -117,29 +117,110 @@ fn cache_base(env: &Env) -> Option<PathBuf> {
     Some(base)
 }
 
-/// The absolute path in `value`, or `None` when unset, empty or
-/// relative (mirroring the XDG rule `paths` follows).
-fn absolute_var(value: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+/// The absolute override path in `value`, or `None` when unset,
+/// empty or relative. Mirrors `paths._override`: `~` and `~/...`
+/// expand against HOME, `~user/...` against that user's home, then
+/// the result must be absolute; the result is normalized like
+/// `os.path.normpath`, so `/a/b/../c` reads as `/a/c` on both
+/// sides and the byte-identical-path claim holds.
+fn absolute_override(value: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let raw = value?;
     if raw.is_empty() {
         return None;
     }
-    // Tilde expansion, mirroring `paths._override`: only a leading
-    // `~` (or `~/...`) expands against HOME.
-    let expanded = if raw == "~" || raw.starts_with("~/") {
+    let expanded = expand_user(raw, home)?;
+    if !expanded.starts_with('/') {
+        return None;
+    }
+    Some(normalize_absolute(&expanded))
+}
+
+/// The absolute XDG base in `value`, or `None` when unset, empty or
+/// relative. Mirrors `paths._xdg_base`: the XDG value itself is
+/// never tilde-expanded, so a relative value (including `~/c`,
+/// which is relative until expanded) is ignored and the caller
+/// falls back to the HOME default. An absolute value is normalized
+/// like `os.path.normpath`.
+fn absolute_xdg(value: Option<&str>) -> Option<PathBuf> {
+    let raw = value?;
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.starts_with('/') {
+        return None;
+    }
+    Some(normalize_absolute(raw))
+}
+
+/// Expand a leading `~`, `~/...` or `~user/...` like
+/// `os.path.expanduser`: a bare `~` names HOME, `~user` names that
+/// user's home (unknown users read as unusable, matching the
+/// `PathError` side which never resolves them to an absolute
+/// path). Anything else passes through unchanged.
+fn expand_user(raw: &str, home: Option<&str>) -> Option<String> {
+    if !raw.starts_with('~') {
+        return Some(raw.to_string());
+    }
+    if raw == "~" || raw.starts_with("~/") {
         let home = home?;
         if home.is_empty() {
             return None;
         }
-        raw.replacen('~', home, 1)
-    } else {
-        raw.to_string()
-    };
-    let path = PathBuf::from(expanded);
-    if path.is_relative() {
+        return Some(raw.replacen('~', home, 1));
+    }
+    let end = raw.find('/').unwrap_or(raw.len());
+    let user = &raw[1..end];
+    let rest = &raw[end..];
+    let dir = user_home(user)?;
+    Some(format!("{dir}{rest}"))
+}
+
+/// Look up one user's home directory, or `None` when unknown.
+#[cfg(unix)]
+fn user_home(user: &str) -> Option<String> {
+    use std::ffi::CString;
+    let name = CString::new(user).ok()?;
+    // SAFETY: `getpwnam` reads the user database for a name and
+    // has no other effects; the returned pointer is checked for
+    // null before use and never freed.
+    let entry = unsafe { libc::getpwnam(name.as_ptr()) };
+    if entry.is_null() {
         return None;
     }
-    Some(path)
+    let dir = unsafe { (*entry).pw_dir };
+    if dir.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_dir` is a null-terminated C string owned by the
+    // user database; it is read, never freed.
+    let dir = unsafe { std::ffi::CStr::from_ptr(dir) };
+    Some(dir.to_string_lossy().into_owned())
+}
+
+/// The non-Unix fallback: no user database, so `~user` is unusable.
+#[cfg(not(unix))]
+fn user_home(_user: &str) -> Option<String> {
+    None
+}
+
+/// Collapse an absolute path lexically like `os.path.normpath`:
+/// duplicate slashes collapse, `.` drops out, `..` pops the last
+/// part (never above the root), and a trailing slash goes away
+/// (the root stays `/`).
+fn normalize_absolute(path: &str) -> PathBuf {
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&parts.join("/"));
+    PathBuf::from(out)
 }
 
 /// Whether `KORAPY_CACHE` is set but unusable: present and
@@ -149,7 +230,7 @@ fn absolute_var(value: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
 /// directory the configuration never named.
 fn override_refused(env: &Env) -> bool {
     matches!(env.korapy_cache.as_deref(), Some(raw) if !raw.is_empty())
-        && absolute_var(env.korapy_cache.as_deref(), env.home.as_deref()).is_none()
+        && absolute_override(env.korapy_cache.as_deref(), env.home.as_deref()).is_none()
 }
 
 /// The file-safe form of a `--addr` value, mirroring
@@ -617,8 +698,43 @@ mod tests {
         let dot_cache = format!(".cache");
         assert_eq!(
             cache_base(&env).unwrap(),
-            home.join(dot_cache).join(CACHE_SUFFIX).join(SUBDIR)
+            home.join(&dot_cache).join(CACHE_SUFFIX).join(SUBDIR)
         );
+        // An XDG value with a leading tilde is ignored, never
+        // expanded: `paths._xdg_base` only accepts an absolute
+        // value, so `~/c` falls back to HOME on both sides.
+        let env = Env {
+            xdg_cache_home: Some("~/c".to_string()),
+            home: Some(home.to_str().unwrap().to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            cache_base(&env).unwrap(),
+            home.join(&dot_cache).join(CACHE_SUFFIX).join(SUBDIR)
+        );
+        // A `..` part normalizes away, like `os.path.normpath`,
+        // so both sides build the same bytes.
+        let env = Env {
+            korapy_cache: Some("/a/b/../c".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(cache_base(&env).unwrap(), PathBuf::from("/a/c/tui"));
+        let env = Env {
+            xdg_cache_home: Some("/x/y/../c".to_string()),
+            home: Some(home.to_str().unwrap().to_string()),
+            ..Env::default()
+        };
+        assert_eq!(cache_base(&env).unwrap(), PathBuf::from("/x/c/korapy/tui"));
+        // An unknown `~user` override is refused, never resolved
+        // against the cwd: the Python side never turns it into an
+        // absolute path either.
+        let env = Env {
+            korapy_cache: Some("~no-such-user-korapy/c".to_string()),
+            xdg_cache_home: Some("/x/cache".to_string()),
+            home: Some(home.to_str().unwrap().to_string()),
+            ..Env::default()
+        };
+        assert_eq!(cache_base(&env), None);
         // No HOME means no base, never a relative surprise.
         assert_eq!(cache_base(&Env::default()), None);
     }
@@ -653,6 +769,14 @@ mod tests {
         assert_eq!(
             path_for("localhost:8420", &env).unwrap(),
             PathBuf::from("/h/me/.cache/korapy/tui/snapshot-localhost_8420.json")
+        );
+        let env = Env {
+            korapy_cache: Some("/a/b/../c".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            path_for("127.0.0.1:8420", &env).unwrap(),
+            PathBuf::from("/a/c/tui/snapshot-127.0.0.1_8420.json")
         );
     }
 
