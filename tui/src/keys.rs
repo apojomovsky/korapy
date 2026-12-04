@@ -202,7 +202,7 @@ pub const KEY_TABLE: &[KeyBinding] = &[
     KeyBinding {
         mode: Mode::Home,
         key: "y",
-        help: "yank the ticket URL",
+        help: "yank the ticket URL (tmux load-buffer, else OSC 52)",
         action: Action::Yank,
     },
     KeyBinding {
@@ -533,9 +533,20 @@ pub fn hint_text_detail(width: u16) -> String {
     }
 }
 
-/// The help text, generated from the same key table.
+/// The help text, generated from the same key table. The copy
+/// lines come first, so the 80x24 overlay never cuts them.
 pub fn help_text() -> String {
-    let mut out = String::from("Help: every version 1 key (Esc closes, never quits)\n");
+    // How copying works, in the overlay itself: inside tmux `y`
+    // pipes the URL into `tmux load-buffer -w -` (needs tmux 3.2
+    // or newer with `set-clipboard` set so tmux owns the
+    // clipboard); a terminal write is only ever sent, never a
+    // verified copy, and a silent tmux reports `tmux did not
+    // answer`. The prompt row says which step won.
+    let mut out =
+        String::from("Copy: `y` pipes the URL into `tmux load-buffer -w -` inside tmux\n");
+    out.push_str(" (tmux 3.2 or newer, `set-clipboard` set), else an OSC 52 send\n");
+    out.push_str(" (sent, unverified; `tmux did not answer` when wedged)\n");
+    out.push_str("Help: every version 1 key (Esc closes, never quits)\n");
     for binding in KEY_TABLE {
         out.push_str(&format!(" {:<10} {}\n", binding.key, binding.help));
     }
