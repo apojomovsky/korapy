@@ -143,6 +143,34 @@ PULLS_MAX_CALLS = 5
 _NOT_FOUND_RE = re.compile(r"\(HTTP 404\)", re.IGNORECASE)
 
 
+def _candidate_roots():
+    """Ops roots that may own a timeline repo, cwd first. Never raises.
+
+    The checkout above the working directory wins when it names the
+    repo; otherwise every registered project's root is a candidate,
+    so the installed service (whose working directory is outside any
+    checkout) resolves the same repo the developer's shell does. The
+    cwd lookup stays first even when it finds nothing (``None`` names
+    no repo, so validation just moves on), preserving the single
+    legacy attempt when no root is known at all. A broken registry
+    reads as no extra candidate, never a failure.
+    """
+    try:
+        cwd_root = settings.find_root(os.getcwd())
+    except Exception:  # noqa: BLE001 - no checkout reads as a miss, never fatal
+        cwd_root = None
+    roots = [cwd_root]
+    try:
+        registered = projects.load_all()
+    except Exception:  # noqa: BLE001 - a broken registry degrades the candidates
+        registered = []
+    for project in registered or ():
+        root = getattr(project, "root", None)
+        if root and root not in roots:
+            roots.append(root)
+    return roots
+
+
 class RepoUnknown(Exception):
     """The timeline repo names no known target (the route answers 404)."""
 
@@ -858,18 +886,26 @@ def production_resolve(repo):
     """``(short repo, tracker repo)`` for a timeline repo, or ``RepoUnknown``.
 
     The repo spelling is the ticket family's (like tail and peek):
-    `launch.target` validates it, so an unknown repo fails exactly
-    where those routes fail. The tracker spelling resolves through
-    the registered projects' repo maps, the same maps the tickets
-    section reads, so the board, registry and journal joins agree
-    with each other; an unresolvable spelling falls back to the repo
-    as passed and degrades the joins instead of refusing.
+    `launch.target` validates it through the same rule. Each candidate
+    ops root is tried in
+    turn (the checkout first, then the registered projects), so the
+    installed service answers outside any checkout. The tracker
+    spelling resolves through the registered projects' repo maps,
+    the same maps the tickets section reads, so the board, registry
+    and journal joins agree with each other; an unresolvable
+    spelling falls back to the repo as passed and degrades the
+    joins instead of refusing.
     """
-    try:
-        root = settings.find_root(os.getcwd())
-        launch.target(root, repo)
-    except (settings.SettingsError, launch.LaunchError) as exc:
-        raise RepoUnknown(f"unknown timeline repo {repo!r}") from exc
+    error = None
+    for root in _candidate_roots():
+        try:
+            launch.target(root, repo)
+        except (settings.SettingsError, launch.LaunchError) as exc:
+            error = exc
+            continue
+        break
+    else:
+        raise RepoUnknown(f"unknown timeline repo {repo!r}") from error
     try:
         registered = projects.load_all()
         maps = repomaps.production_repo_maps(registered)
@@ -1054,25 +1090,39 @@ def production_limits(short_repo):
 
     The drive's own settings keys, with the registry defaults when
     the settings cannot be read: the timeline never refuses for a
-    configuration it does not need to enforce.
+    configuration it does not need to enforce. Each candidate ops
+    root is tried in turn, so the installed service reads the owning
+    project's settings outside any checkout.
     """
     resolved = None
-    try:
-        root = settings.find_root(os.getcwd())
-        resolved = settings.load(root=root, repo=short_repo)
-    except Exception:  # noqa: BLE001 - unreadable settings read as defaults, never fatal
-        resolved = None
+    for root in _candidate_roots():
+        try:
+            resolved = settings.load(root=root, repo=short_repo)
+        except Exception:  # noqa: BLE001 - the next root may own the repo
+            continue
+        break
+    if isinstance(resolved, dict):
+        values = resolved
+    elif resolved is None:
+        values = {}
+    else:
+        try:
+            values = {
+                "drive.worker_resume_max": resolved["drive.worker_resume_max"],
+                "drive.worker_resume_backoff_s": resolved["drive.worker_resume_backoff_s"],
+                "drive.fix_round_threshold": resolved["drive.fix_round_threshold"],
+            }
+        except Exception:  # noqa: BLE001 - unreadable values read as defaults
+            values = {}
     registry_defaults = settings.REGISTRY
-    resume_max = (resolved or {}).get(
+    resume_max = values.get(
         "drive.worker_resume_max", registry_defaults["drive.worker_resume_max"].default
     )
-    backoff = (resolved or {}).get(
+    backoff = values.get(
         "drive.worker_resume_backoff_s",
         registry_defaults["drive.worker_resume_backoff_s"].default,
     )
-    threshold = (resolved or {}).get(
-        "drive.fix_round_threshold", reviewrecord.DEFAULT_FIX_THRESHOLD
-    )
+    threshold = values.get("drive.fix_round_threshold", reviewrecord.DEFAULT_FIX_THRESHOLD)
     try:
         threshold = reviewrecord.check_threshold(threshold)
     except ValueError:

@@ -981,8 +981,12 @@ class FakeTracker:
 
 class ProductionResolve(unittest.TestCase):
     def test_unknown_repo_is_repo_unknown(self):
-        with mock.patch.object(
-            timeline.launch, "target", side_effect=settings.SettingsError("nope")
+        with (
+            mock.patch.object(timeline.settings, "find_root", return_value=None),
+            mock.patch.object(timeline.projects, "load_all", return_value=[]),
+            mock.patch.object(
+                timeline.launch, "target", side_effect=settings.SettingsError("nope")
+            ),
         ):
             self.assertRaises(timeline.RepoUnknown, timeline.production_resolve, "app")
 
@@ -1006,6 +1010,42 @@ class ProductionResolve(unittest.TestCase):
             mock.patch.object(timeline.projects, "load_all", side_effect=RuntimeError),
         ):
             self.assertEqual(timeline.production_resolve("app"), ("app", "app"))
+
+    def test_repo_resolves_through_the_registered_project_outside_any_checkout(self):
+        project = mock.Mock()
+        project.name = "demo"
+        project.root = "/ops/demo"
+
+        def target(root, repo):
+            if (root, repo) == ("/ops/demo", "app"):
+                return mock.sentinel.tgt
+            raise settings.SettingsError(f"no [[repo]] named {repo!r}")
+
+        with (
+            tempfile.TemporaryDirectory(prefix="korapy-timeline-bare-") as bare,
+            mock.patch.object(timeline.settings, "find_root", return_value=None),
+            mock.patch.object(timeline.projects, "load_all", return_value=[project]),
+            mock.patch.object(timeline.launch, "target", side_effect=target),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value={"demo": {"app": "acme/app"}},
+            ),
+        ):
+            old = os.getcwd()
+            os.chdir(bare)
+            try:
+                found = timeline.production_resolve("app")
+            finally:
+                os.chdir(old)
+        self.assertEqual(found, ("app", "acme/app"))
+
+    def test_unknown_repo_stays_unknown_outside_any_checkout(self):
+        with (
+            mock.patch.object(timeline.settings, "find_root", return_value=None),
+            mock.patch.object(timeline.projects, "load_all", return_value=[]),
+        ):
+            self.assertRaises(timeline.RepoUnknown, timeline.production_resolve, "app")
 
 
 class ProductionStore(unittest.TestCase):
@@ -1188,9 +1228,60 @@ class ProductionLimits(unittest.TestCase):
             found, {"resume_max": 5, "resume_backoff_s": 60.0, "fix_threshold": "high"}
         )
 
+    def test_limits_read_the_owning_project_settings_outside_any_checkout(self):
+        project = mock.Mock()
+        project.name = "demo"
+        project.root = "/ops/demo"
+        resolved = {
+            "drive.worker_resume_max": 5,
+            "drive.worker_resume_backoff_s": 60.0,
+            "drive.fix_round_threshold": "high",
+        }
+
+        def load(root=None, repo=None, **kwargs):
+            if (root, repo) == ("/ops/demo", "app"):
+                return dict(resolved)
+            raise settings.SettingsError(f"no [[repo]] named {repo!r}")
+
+        with (
+            mock.patch.object(timeline.settings, "find_root", return_value=None),
+            mock.patch.object(timeline.projects, "load_all", return_value=[project]),
+            mock.patch.object(timeline.settings, "load", side_effect=load),
+        ):
+            found = timeline.production_limits("app")
+        self.assertEqual(
+            found, {"resume_max": 5, "resume_backoff_s": 60.0, "fix_threshold": "high"}
+        )
+
+    def test_limits_read_a_real_resolved_object(self):
+        resolved = settings.resolve(
+            project={
+                "drive": {
+                    "worker_resume_max": 5,
+                    "worker_resume_backoff_s": 60,
+                    "fix_round_threshold": "high",
+                },
+                "repo": [{"name": "app"}],
+            },
+            repo="app",
+            env={},
+        )
+        with (
+            mock.patch.object(timeline.settings, "find_root", return_value="/ops"),
+            mock.patch.object(timeline.settings, "load", return_value=resolved),
+        ):
+            found = timeline.production_limits("app")
+        self.assertEqual(found, {"resume_max": 5, "resume_backoff_s": 60, "fix_threshold": "high"})
+
     def test_unreadable_settings_read_defaults(self):
-        with mock.patch.object(
-            timeline.settings, "find_root", side_effect=settings.SettingsError("nope")
+        with (
+            mock.patch.object(
+                timeline.settings, "find_root", side_effect=settings.SettingsError("nope")
+            ),
+            mock.patch.object(timeline.projects, "load_all", return_value=[]),
+            mock.patch.object(
+                timeline.settings, "load", side_effect=settings.SettingsError("nope")
+            ),
         ):
             found = timeline.production_limits("app")
         self.assertEqual(
