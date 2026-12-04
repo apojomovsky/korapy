@@ -842,9 +842,14 @@ class TuiSmoke(unittest.TestCase):
 
         proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
         try:
-            read_until(master, ENTER_ALTERNATE)
+            # The startup draw can ride in on the same pty read as
+            # the alternate-screen switch; keep those bytes, or the
+            # copy below waits for the next full redraw after the
+            # first request times out.
             started = time.monotonic()
-            seen = read_until(master, b"saved copy", timeout_s=10)
+            seen = read_until(master, ENTER_ALTERNATE, timeout_s=20)
+            if b"saved copy" not in seen:
+                seen += read_until(master, b"saved copy", timeout_s=10)
             elapsed = time.monotonic() - started
             self.assertLess(
                 elapsed,
