@@ -337,17 +337,26 @@ class NextSourceDiscipline(unittest.TestCase):
         # import and use are pinned in
         # test_token_key_has_a_single_resolver, so a bare token literal
         # here would be a second resolver. Pin the direct localStorage
-        # call sites too: a later read through another imported
-        # constant must fail here instead of staying green.
+        # call sites by method and key too: a later read through another
+        # imported constant must fail here instead of staying green, and
+        # so must turning the single token read into a write.
         found = set()
         direct = {}
         for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js", "index.html"):
             text = next_bytes(name).decode("utf-8")
             found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
-            for arg in re.findall(r"localStorage\.(?:getItem|setItem|removeItem)\(([^),]+)", text):
-                direct.setdefault(name, []).append(arg.strip())
+            for method, arg in re.findall(
+                r"localStorage\.(getItem|setItem|removeItem)\(([^),]+)", text
+            ):
+                direct.setdefault(name, []).append((method, arg.strip()))
         self.assertEqual(found, {"korapy.theme"})
-        self.assertEqual(direct, {"app.js": ["TOKEN_KEY"], "theme.js": ["KEY", "KEY"]})
+        self.assertEqual(
+            direct,
+            {
+                "app.js": [("getItem", "TOKEN_KEY")],
+                "theme.js": [("getItem", "KEY"), ("setItem", "KEY")],
+            },
+        )
 
     def test_no_external_references_in_next_html_or_css(self):
         for name in ("index.html", "tokens.css", "components.css"):
