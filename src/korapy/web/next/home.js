@@ -347,9 +347,10 @@ function ticketRef(row) {
 }
 
 // The server-sent agent counts, when they read well formed; counting
-// rows is the fallback for older servers. The snapshot computes the
-// tallies once (`agents_summary`), so this card never counts what the
-// server already counted.
+// rows is the fallback for older servers only. The snapshot computes
+// the tallies once (`agents_summary`), so this card never counts what
+// the server already counted. Both maps must read well formed: a
+// malformed `by_role` fails the summary like a malformed `by_status`.
 function summaryCounts(doc) {
   const summary = doc !== null && typeof doc === "object" ? doc.agents_summary : null;
   if (summary === null || typeof summary !== "object" || Array.isArray(summary)) {
@@ -358,6 +359,15 @@ function summaryCounts(doc) {
   const byStatus = summary.by_status;
   if (byStatus === null || typeof byStatus !== "object" || Array.isArray(byStatus)) {
     return null;
+  }
+  const byRole = summary.by_role;
+  if (byRole === null || typeof byRole !== "object" || Array.isArray(byRole)) {
+    return null;
+  }
+  for (const value of Object.values(byRole)) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      return null;
+    }
   }
   const counts = {};
   for (const key of ["running", "quiet", "lost", "failed", "ended"]) {
@@ -430,25 +440,36 @@ function runningSection(doc, nowMs) {
     ? rows.filter((row) => row && typeof row === "object" && rowStatus(row) === "ended")
     : [];
   const counted = listed === null ? null : summaryCounts(doc);
+  // Row counting stays only for older servers: on a new-schema
+  // document the card reads the server tally, and a missing or
+  // malformed summary reads as unavailable instead of a guessed
+  // count that can disagree with the server (a finished-but-`failed`
+  // row is no row the server counts, yet it is a row the card lists).
+  const newSchema =
+    doc !== null &&
+    typeof doc === "object" &&
+    typeof doc.schema_version === "number" &&
+    doc.schema_version >= 13;
+  const useRows = counted === null && !newSchema && listed !== null;
   const active =
     counted !== null
       ? counted.running + counted.quiet
-      : listed === null
-        ? 0
-        : listed.filter((row) => rowStatus(row) === "running" || rowStatus(row) === "quiet")
-            .length;
+      : useRows
+        ? listed.filter((row) => rowStatus(row) === "running" || rowStatus(row) === "quiet")
+            .length
+        : 0;
   const lost =
     counted !== null
       ? counted.lost
-      : listed === null
-        ? 0
-        : listed.filter((row) => rowStatus(row) === "lost").length;
+      : useRows
+        ? listed.filter((row) => rowStatus(row) === "lost").length
+        : 0;
   const failed =
     counted !== null
       ? counted.failed
-      : listed === null
-        ? 0
-        : listed.filter((row) => rowStatus(row) === "failed").length;
+      : useRows
+        ? listed.filter((row) => rowStatus(row) === "failed").length
+        : 0;
   let meta = active + " running";
   if (lost > 0) {
     meta += ", " + lost + " lost";
@@ -456,7 +477,12 @@ function runningSection(doc, nowMs) {
   if (failed > 0) {
     meta += ", " + failed + " failed";
   }
-  head.appendChild(textEl("span", listed === null ? "agent list unavailable" : meta, "card__meta"));
+  if (listed === null) {
+    meta = "agent list unavailable";
+  } else if (counted === null && newSchema) {
+    meta = "agent counts unavailable";
+  }
+  head.appendChild(textEl("span", meta, "card__meta"));
   if (ended.length > 0) {
     const action = linkEl(
       "#ended",
@@ -525,18 +551,22 @@ function runningSection(doc, nowMs) {
       ),
     );
     node.appendChild(ticket);
-    const doing = document.createElement("span");
-    doing.setAttribute("class", "agent__doing");
+    // The screen-safe phrase, never the raw command line: `doing`
+    // may carry home paths or credentials, and no screen prints it.
+    const activity = document.createElement("span");
+    activity.setAttribute("class", "agent__doing");
     if (status === "lost") {
-      doing.setAttribute("data-tone", "idle");
+      activity.setAttribute("data-tone", "idle");
     }
-    doing.appendChild(
+    activity.appendChild(
       document.createTextNode(
-        typeof row.doing === "string" && row.doing ? cleanText(row.doing) : "not reported",
+        typeof row.activity === "string" && row.activity
+          ? cleanText(row.activity)
+          : "not reported",
       ),
     );
-    doing.appendChild(textEl("span", doingSub(status, row, nowMs), "agent__doing-sub"));
-    node.appendChild(doing);
+    activity.appendChild(textEl("span", doingSub(status, row, nowMs), "agent__doing-sub"));
+    node.appendChild(activity);
     node.appendChild(
       textEl(
         "span",

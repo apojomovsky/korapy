@@ -269,12 +269,29 @@ class NextSourceDiscipline(unittest.TestCase):
     def test_running_now_prefers_the_server_summary(self):
         # The card reads the snapshot's agents_summary tallies, never
         # counting what the server did not send; row counting stays as
-        # the fallback for older servers and malformed summaries.
+        # the fallback for older servers only. A new-schema document
+        # with a missing or malformed summary reads as unavailable,
+        # never as a guessed count that can disagree with the server.
         home = next_bytes("home.js").decode("utf-8")
         self.assertIn("agents_summary", home)
         self.assertIn("summaryCounts(doc)", home)
         self.assertIn("by_status", home)
+        self.assertIn("by_role", home)
+        self.assertIn("agent counts unavailable", home)
         self.assertIn('rowStatus(row) === "running"', home)
+
+    def test_running_now_renders_activity_never_raw_doing(self):
+        # No screen prints the raw command line: the Running-now rows,
+        # the agent pane and the palette read the screen-safe phrase.
+        home = next_bytes("home.js").decode("utf-8")
+        self.assertIn("row.activity", home)
+        self.assertNotIn("row.doing", home)
+        agent = next_bytes("agent.js").decode("utf-8")
+        self.assertIn("agent.activity", agent)
+        self.assertNotIn("agent.doing", agent)
+        app = next_bytes("app.js").decode("utf-8")
+        self.assertIn("row.activity", app)
+        self.assertNotIn("row.doing", app)
 
     def test_token_key_has_a_single_resolver(self):
         app = next_bytes("app.js").decode("utf-8")

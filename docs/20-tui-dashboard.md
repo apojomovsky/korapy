@@ -373,7 +373,10 @@ The never-derive rule, enforced there:
 - Every field the server sends arrives ready made and is only
   formatted: the per-agent status word `status` (new in T0,
   section 1.1; the only agent state word the TUI prints), `derived`,
-  `idle_s`, `doing`, `command` and `command_age_s` per agent,
+  `idle_s`, `doing`, the screen-safe phrase `activity`, the starter
+  `started_by`, the long-runner verdict `typical_s` and `long`,
+  `command` and `command_age_s` per agent, the `agents_summary`
+  counts (read instead of counting rows),
   `state` (which may read `stale`, read but never printed: `stale`
   and `stalled` stay under the section 2.5 ban),
   `fleet_header.stale_s` when the snapshot stamps it (the

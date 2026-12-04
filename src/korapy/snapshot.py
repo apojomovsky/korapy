@@ -78,8 +78,10 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: ended runs, and the `agents_summary` counts per role and per
 #: status, computed once by `dashboard.agents_summary` over the rows
 #: so both dashboards read the same field instead of counting rows
-#: themselves. `doing` stays for the web agent pane; terminal screens
-#: read `activity` and never print a raw command line.
+#: themselves. `doing` stays in the row payload (raw, for API
+#: consumers) but no shipped dashboard renders it: the web list, the
+#: web agent pane and terminal screens all read `activity` and never
+#: print a raw command line.
 SCHEMA_VERSION = 13
 
 #: Sections whose `{"error"}` body marks the server degraded.
@@ -971,9 +973,9 @@ def _show(doc):
             note = f"  {row['note']}" if row.get("note") else ""
             role = row.get("role") or "-"
             derived = row.get("derived") or "unknown"
-            doing = f" ({row['doing']})" if row.get("doing") else ""
+            activity = f" ({row['activity']})" if row.get("activity") else ""
             print(
-                f"  {row['id']}  {row['runtime']}  {role}  {row['state']}/{derived}  {ticket}{doing}{note}"
+                f"  {row['id']}  {row['runtime']}  {role}  {row['state']}/{derived}  {ticket}{activity}{note}"
             )
     else:
         _err(

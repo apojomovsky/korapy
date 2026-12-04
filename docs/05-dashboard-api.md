@@ -62,8 +62,9 @@ advanced since a recent previous sample within `registry.stale_s`
 than the stale window);
 a busy row reads `working` with the command and its age as `doing`,
 while a silent, idle row past `registry.stale_s` reads `stalled`, so
-a long suite shows what it runs, never stalled. `doing` stays raw for
-the web agent pane, which renders the full line; terminal screens read
+a long suite shows what it runs, never stalled. `doing` stays in the
+row payload (raw, for API consumers) but no shipped dashboard renders
+it: the web list, the web agent pane and terminal screens all read
 `activity` and never print a raw command line), `agents_summary` (the
 role and status counts as one object: `by_role` plus `by_status`, each
 a name-to-count map over the listed rows, computed once by

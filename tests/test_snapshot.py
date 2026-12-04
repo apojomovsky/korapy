@@ -746,6 +746,38 @@ class SchemaThirteenFields(unittest.TestCase):
         self.assertEqual(doc["agents"], {"error": "registry gone"})
         self.assertEqual(doc["agents_summary"], {"error": "registry gone"})
 
+    def test_human_view_prints_activity_never_raw_doing(self):
+        doc = {
+            "agents": [
+                {
+                    "id": "w1",
+                    "runtime": "omp",
+                    "role": "worker",
+                    "state": "live",
+                    "derived": "working",
+                    "project": "proj-a",
+                    "repo": "repo-a",
+                    "number": 1,
+                    "doing": "pytest /users/someone/proj/tests/test_x.py -x",
+                    "activity": "pytest test_x.py -x",
+                    "note": None,
+                }
+            ],
+            "fleet_header": {
+                "host": HOST,
+                "now": T0,
+                "agents_live": 1,
+                "agents_stale": 0,
+                "agents_finished": 0,
+            },
+        }
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            snapshot._show(doc)
+        text = out.getvalue()
+        self.assertIn("pytest test_x.py -x", text)
+        self.assertNotIn("/users/", text)
+
 
 class SectionErrors(unittest.TestCase):
     def test_broken_section_isolated_from_rest(self):
