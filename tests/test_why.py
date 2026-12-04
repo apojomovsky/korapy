@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import admission, board, drive, drivehub, pressure, prompts, reviewrecord
+from korapy import admission, board, drive, drivehub, pressure, prompts, reviewrecord, settings
 from korapy import projects as projects_mod
 from korapy import why
 from tests.test_drive_branch_green import FakeBranchForge
@@ -277,7 +277,7 @@ class CmdWhyTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("cannot read live units", err)
 
-    def test_unavailable_merge_line_names_no_forge_read(self):
+    def test_unavailable_merge_line_names_no_merge_read(self):
         self.assertIn("merge: unavailable", why.render_text(held_doc()))
         self.assertIn("merge: unavailable", why.render_text(unknown_doc()))
 
@@ -673,6 +673,22 @@ class ProductionPlanRowBranchGreenTest(unittest.TestCase):
         ):
             setup = why._production_setup()
         self.assertIs(setup.forge, sentinel)
+
+    def test_production_setup_forge_error_closes_store(self):
+        store = mock.Mock()
+        inputs = {"registered": [], "repo_map": {}}
+        with (
+            mock.patch.object(board, "open_store", return_value=store),
+            mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(
+                why,
+                "_production_forge",
+                side_effect=settings.SettingsError("bad host settings"),
+            ),
+        ):
+            with self.assertRaises(why.SetupError):
+                why._production_setup()
+        store.close.assert_called_once_with()
 
 
 class ProductionSessionTest(unittest.TestCase):
