@@ -158,6 +158,96 @@ def classify_refusal(code, reason) -> str | None:
     return None
 
 
+#: Skip codes whose refusal clears by itself: capacity the next pass
+#: retries with no human touch. Anything else a pass skips on (a hold,
+#: a block, an area lock, a live claim) is ticket state, not a wait.
+TRANSIENT_CODES = frozenset(
+    {
+        drivestate.DAY_CAP_CODE,
+        drivestate.QUOTA_CODE,
+        admission.PROJECT_CEILING,
+        admission.REPO_CAP,
+        admission.TOTAL_FULL,
+        admission.LOAD,
+    }
+)
+
+#: The waiting note per transient code.
+TRANSIENT_NOTES = {
+    drivestate.DAY_CAP_CODE: "daily start cap",
+    drivestate.QUOTA_CODE: "provider quota",
+    admission.PROJECT_CEILING: "project ceiling",
+    admission.REPO_CAP: "repo cap",
+    admission.TOTAL_FULL: "host full",
+    admission.LOAD: "host load",
+}
+
+#: (needle, note) pairs for transient launch-refusal text, in match
+#: order: the late admission, resource, quota and pacer refusals that
+#: clear by themselves. One place for the wording, so the pass, `why`
+#: and the doctor read the same refusals.
+_TRANSIENT_TEXTS = (
+    ("repo cap", "repo cap"),
+    ("project ceiling", "project ceiling"),
+    ("ceiling", "project ceiling"),
+    ("host full", "host full"),
+    ("host saturated", "host full"),
+    ("host load", "host load"),
+    ("daily start cap", "daily start cap"),
+    ("day cap", "daily start cap"),
+    ("quota", "provider quota"),
+    ("exhausted", "provider quota"),
+    ("no live provider", "provider quota"),
+    ("rate limit", "GitHub pacer"),
+    ("rate_limit", "GitHub pacer"),
+    ("rate-limit", "GitHub pacer"),
+    ("ratelimited", "GitHub pacer"),
+    ("pacer", "GitHub pacer"),
+    ("throttl", "GitHub pacer"),
+)
+
+
+def transient_text(text) -> str | None:
+    """The waiting note for a launch-refusal text, or None. Pure.
+
+    A lost race is never a wait: another party may own the ticket, and
+    the caller keeps the claim for it. A resource-share refusal names
+    itself with "over its ... share". Anything else reads through the
+    one needle table above, so a dead manager or a usage error stays
+    ticket-level instead of waiting on a slot that never frees.
+    """
+    low = text.lower() if isinstance(text, str) else ""
+    if "race lost" in low:
+        return None
+    if "over its" in low and "share" in low:
+        return "resource share"
+    for needle, note in _TRANSIENT_TEXTS:
+        if needle in low:
+            return note
+    return None
+
+
+def transient_note(code, reason) -> str | None:
+    """The waiting note for one skipped row, or None when not transient. Pure.
+
+    Capacity codes read transient whatever the reason says; the launch
+    bucket (every late admission, resource, quota and pacer refusal
+    lands there) reads through the refusal text, so a lost race and a
+    dead manager stay ticket-level while a cap, share, quota or pacer
+    refusal waits. Anything else is ticket state, never a wait.
+
+    Deliberately narrower than `classify_refusal` above: the watchdog
+    counts any pressure (a low disk, an unrecognized launch error)
+    toward starvation, while a wait promises a retry on the same
+    ticket, so only refusals that clear by themselves wait.
+    """
+    if code in TRANSIENT_CODES:
+        return TRANSIENT_NOTES[code]
+    if code == "launch":
+        return transient_text(reason)
+    return None
+
+
 def summarize(
     rows,
     *,
