@@ -18,9 +18,7 @@ section, the recorded doctor checks and the holds section. Tests inject
 canned rows at these names.
 """
 
-import re as _re
-
-from korapy import admission, drivestate, tracker
+from korapy import admission, drivestate, options, tracker
 from korapy.tickets import STUCK_AFTER_S
 
 #: The needs-you kinds, in display order. The one owner of the
@@ -61,10 +59,6 @@ _DECISION_SOURCES = ("label", "options")
 #: The needs-decision label, through `tracker`, the one owner of the name.
 _NEEDS_DECISION = tracker.NEEDS_DECISION
 
-_OPTION_HEADER = _re.compile(r"^\s*options\s*:\s*$", _re.IGNORECASE)
-_OPTION_LINE = _re.compile(r"^\s*\d+[.)]\s+\S")
-_RECOMMENDED = _re.compile(r"\(recommended\)", _re.IGNORECASE)
-
 
 def options_block(body):
     """An Options block as `(count, recommended)`, else None. Pure.
@@ -74,22 +68,14 @@ def options_block(body):
     the first blank or non-option line, like the decision protocol in
     `AGENTS.md` writes them. `recommended` is whether any option line
     carries `(recommended)`. A header with no option lines, or no
-    header at all, reads None, never a zero-option decision.
+    header at all, reads None, never a zero-option decision. The parse
+    lives in `options`, the one owner of the block; this stays the
+    count view the needs-you section reads.
     """
-    if not isinstance(body, str) or not body:
+    parsed = options.parse_options(body)
+    if not parsed:
         return None
-    found = None
-    for line in body.splitlines():
-        if found is None:
-            if _OPTION_HEADER.match(line):
-                found = []
-            continue
-        if not line.strip() or not _OPTION_LINE.match(line):
-            break
-        found.append(line)
-    if not found:
-        return None
-    return (len(found), any(_RECOMMENDED.search(line) for line in found))
+    return (len(parsed), options.recommended(body))
 
 
 def format_span(seconds):

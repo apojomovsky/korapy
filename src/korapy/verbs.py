@@ -370,6 +370,18 @@ VERBS: tuple[Verb, ...] = (
         "exit_codes": [0, 1, 4],
     },
     {
+        "name": "answer",
+        "summary": "answer a ticket awaiting a decision",
+        "args": ["ref", "option"],
+        "flags": ["--confirm", "--message", "-m"],
+        "access": "write",
+        "supports_json": False,
+        "json_schema": None,
+        "no_json_reason": None,
+        "replays_inner": False,
+        "exit_codes": [0, 1, 3, 4],
+    },
+    {
         "name": "decision record",
         "summary": "record a decision: file, comment, label, logbook",
         "args": ["repo", "number"],
