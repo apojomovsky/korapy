@@ -66,10 +66,19 @@ pub const MOVE_WORD: &str = "move";
 /// line live in the help overlay and on the prompt row instead.
 /// Home quits on `q`, so the bar says quit, not back.
 pub const BACK_WORD: &str = "quit";
-/// The hint-bar word for opening the full-screen agent view.
+/// The hint-bar word for opening the full-screen agent view, and for
+/// Enter on a needs-you row that jumps to its agent row first.
 pub const OPEN_WORD: &str = "open";
+/// The hint-bar word for opening the needs-you detail view: Enter on
+/// an item with no agent row shows the ticket there, never a jump.
+pub const DETAILS_WORD: &str = "details";
+/// The hint-bar word for Enter on a limit item: it parks focus on the
+/// Limits pane that shows the item's sentence.
+pub const LIMITS_WORD: &str = "limits";
+/// The hint-bar word for the yank key: it copies the shown ticket URL
+/// through an OSC 52 sequence and flashes it on the prompt row.
+pub const YANK_WORD: &str = "yank";
 pub const PANES_WORD: &str = "panes";
-pub const JUMP_WORD: &str = "jump";
 pub const FOLD_WORD: &str = "fold";
 pub const FOLLOW_WORD: &str = "follow";
 /// The hint-bar word for the open peek pane: `p` closes it now.
@@ -248,6 +257,38 @@ pub const AGE_DAYS: &str = "d";
 /// The needs-you detail labels.
 pub const WHY_LABEL: &str = "why: ";
 pub const DO_LABEL: &str = "do: ";
+/// The detail view labels: the full title, the ticket ref, the
+/// dashboard route the snapshot sent for it, the label that put a
+/// decision here, its age, and the one command that answers it.
+pub const DETAIL_TITLE_LABEL: &str = "Title: ";
+pub const DETAIL_TICKET_LABEL: &str = "Ticket: ";
+pub const DETAIL_LINK_LABEL: &str = "Link: ";
+pub const DETAIL_LABEL_LABEL: &str = "Label: ";
+pub const DETAIL_AGE_LABEL: &str = "Age: ";
+pub const DETAIL_ANSWER_LABEL: &str = "Answer: ";
+/// The label that puts a decision item on Needs you, owned by
+/// `tracker.NEEDS_DECISION` on the server: a copy
+/// `tests/test_tui_contract.py` pins against the server spelling, so
+/// the two can never disagree.
+pub const NEEDS_DECISION_LABEL: &str = "needs-decision";
+/// The detail line when the shown item left the snapshot: the pane's
+/// own miss line, mirroring the agent view's unknown-agent line.
+pub const NEED_GONE: &str = "this item is no longer listed";
+/// The prompt-row flash when `y` finds no URL to copy.
+pub const NOTHING_TO_YANK: &str = "nothing to yank: this item names no link";
+
+/// The one command that answers a ticket: `gh issue view` on the row's
+/// own ref, so the next step is visible without leaving the TUI. The
+/// ref rides through `render::clean` at the call site, never raw.
+pub fn answer_command(reference: &str) -> String {
+    format!("gh issue view {reference}")
+}
+
+/// The prompt-row flash after `y` copies a URL: the URL itself, so it
+/// stays visible when the terminal ignores the OSC 52 sequence.
+pub fn yanked_line(url: &str) -> String {
+    format!("yanked {url}")
+}
 
 /// An age phrase mirroring the web's `formatAge` (`40s ago`).
 pub fn age_phrase(secs: u64, unit: &str) -> String {
@@ -526,12 +567,22 @@ mod tests {
             command_line("41"),
             no_command_match_line("foo"),
             goto_candidate_line("repo-a#41", "agent-a9"),
+            NEED_GONE.to_string(),
+            NOTHING_TO_YANK.to_string(),
+            answer_command("repo-a#38"),
+            yanked_line("#/t/repo-a/38"),
         ];
         for line in lines {
             for banned in BANNED {
                 assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_answer_command_and_yank_flash_carry_the_url() {
+        assert_eq!(answer_command("repo-a#38"), "gh issue view repo-a#38");
+        assert_eq!(yanked_line("#/t/repo-a/38"), "yanked #/t/repo-a/38");
     }
 
     #[test]

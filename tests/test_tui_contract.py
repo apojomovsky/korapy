@@ -12,11 +12,12 @@ import shlex
 import unittest
 from pathlib import Path
 
-from korapy import serve, snapshot
+from korapy import serve, snapshot, tracker
 
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "20-tui-dashboard.md"
 CONSTANTS = ROOT / "tui" / "src" / "constants.rs"
+WORDS = ROOT / "tui" / "src" / "words.rs"
 DOCKERFILE = ROOT / "tui" / "Dockerfile"
 MAKEFILE = ROOT / "Makefile"
 TUI_README = ROOT / "tui" / "README.md"
@@ -341,6 +342,19 @@ class TuiBuiltFor(unittest.TestCase):
         fixture = ROOT / "docs" / "assets" / "dashboard-fixture.json"
         doc = json.loads(fixture.read_text(encoding="utf-8"))
         self.assertEqual(doc["schema_version"], snapshot.SCHEMA_VERSION)
+
+    def test_the_tui_decision_label_matches_the_tracker(self):
+        """One fact, one place: the decision label lives in `tracker`.
+
+        The TUI detail view only carries a copy
+        (`NEEDS_DECISION_LABEL` in `tui/src/words.rs`); a rename on
+        the server fails here instead of showing a dead label.
+        """
+        text = WORDS.read_text(encoding="utf-8")
+        match = re.search(r'NEEDS_DECISION_LABEL\s*:\s*&str\s*=\s*"([^"]+)"', text)
+        self.assertIsNotNone(match, "NEEDS_DECISION_LABEL missing in words.rs")
+        assert match is not None
+        self.assertEqual(match.group(1), tracker.NEEDS_DECISION)
 
 
 if __name__ == "__main__":

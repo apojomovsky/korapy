@@ -37,4 +37,4 @@ pipeline: queued 2 blocked 1 working 2 in review 1 fixing 1 shipping 1 merged 1
 
 
 
-q quit Tab panes j/k move Enter jump za fold / search : command r refetch ? help
+q quit Tab panes j/k move Enter details / search : command r refetch ? help

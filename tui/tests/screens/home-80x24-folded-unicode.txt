@@ -21,4 +21,4 @@ Running now (4)
 Limits
 provider-a ████░░░░|░ 42% of cap
 provider-b ████████|░ 88% of cap (low), old data
-q quit Tab panes j/k move Enter jump za fold / search : command r refetch ? help
+q quit Tab panes j/k move Enter details / search : command r refetch ? help

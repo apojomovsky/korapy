@@ -104,7 +104,9 @@ what the snapshot sent:
   error and never a guessed number.
 - **Hint bar.** The version 1 keys (section 3), generated from
   the same key table as the help overlay, so the two can never
-  disagree.
+  disagree. On Needs you and Running now the `Enter` pair names
+  what `Enter` does on the selected row (`details`, `open` or
+  `limits`), and stays out where `Enter` does nothing.
 
 Deleted from the old design: the attention band, the board
 counts and the doctor-rows panel. There is no attention band: the
@@ -117,25 +119,31 @@ doctor-rows panel: doctor findings are needs-you items.
 `Enter` on an agent row opens the full-screen agent view for that
 agent id: the row's facts (status word, ticket, stage, run time),
 the pipeline counts for its ticket, and its peek text. `Enter` on
-a needs-you item jumps to its agent row first (doctor and limit
-items, which name no ticket, open the Limits pane instead).
-`Esc` closes overlays and the agent view and never quits. `q`
-backs out one level and quits on Home; `Ctrl-C` always quits at
-once. The Tickets, Limits and Log full views stay later work
-(section 1.3): version 1 has Home, the agent view, peek focus,
-search, the `:` line and help, and nothing else.
+a needs-you item jumps to its agent row first; an item with no
+agent row (a decision, a stuck or failed-checks ticket with no
+live row, a doctor finding) opens the one-screen detail view
+instead: the full title, the ticket ref and the dashboard route
+the snapshot sent for it, the why and do lines in full, the label
+that put a decision here, its age, and the one command that
+answers it (`gh issue view <ref>`). A limit item, which names no
+ticket of its own, parks focus on the Limits pane that shows its
+sentence instead. `Esc` closes overlays, the agent view and the
+detail view and never quits. `q` backs out one level and quits on
+Home; `Ctrl-C` always quits at once. The Tickets, Limits and Log
+full views stay later work (section 1.3): version 1 has Home, the
+agent view, the detail view, peek focus, search, the `:` line and
+help, and nothing else.
 
 ### 1.3 Later, each with its own ticket when a user asks
 
 None of this is in version 1, and version 1 code must not
 half-build it: a text filter over the agent list, sort by a
 chosen column, mouse support (click to select, wheel over peek),
-OSC 52 copy over ssh (copy the selected ticket or peek lines
-through the terminal escape, which needs a capability probe and
-a fallback message where the terminal refuses it; UNVERIFIED
-until tested over a real ssh session with a terminal that claims
-OSC 52 support), the Tickets full view, the Limits full view,
-and the Log full view. Sort and filter are display operations
+copying the peek lines through the terminal escape, the Tickets
+full view, the Limits full view, and the Log full view. (Copying
+the ticket URL, `y`, is in version 1: it writes the OSC 52
+sequence with no capability probe and flashes the URL on the
+prompt row for ten seconds where the terminal refuses it.) Sort and filter are display operations
 over rows already received; when they land they must be labelled
 as a local view and must restore snapshot order on reset, so the
 default view never disagrees with the snapshot about urgency.
@@ -407,8 +415,9 @@ from the one key table in section 6, rule 3):
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | move pane focus (Needs you, Running now, Peek, Limits) |
-| `Enter` | open: a needs-you item jumps to its agent row; an agent row opens the full-screen agent view |
-| `Esc` | close overlays and the agent view; never quits |
+| `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view |
+| `y` | yank the selected ticket's route through OSC 52, flashing the URL on the prompt row for ten seconds where the terminal refuses the sequence |
+| `Esc` | close overlays, the agent view and the detail view; never quits |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`) |
 | `za` | fold or unfold the ended rows |
 | `gn`, `ga`, `gp` | jump to Needs you, Running now, Peek (`n` stays `next match` as in vim) |
@@ -421,7 +430,7 @@ Later, each with its own ticket when a user asks for it (none is
 in version 1, and version 1 code must not half-build them):
 full vim-style counts beyond `j`/`k`, sort by a chosen column, a
 text filter over the agent list, mouse support (click to select,
-wheel over the peek pane), and OSC 52 copy over ssh.
+wheel over the peek pane), and copying the peek lines over ssh.
 
 Kept out of version 1: Alt chords, function keys, `Ctrl-s`,
 `Ctrl-q`, `Ctrl-z`, and mouse capture. `n` is never repurposed:

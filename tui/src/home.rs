@@ -544,26 +544,29 @@ pub fn title_line(
 }
 
 /// Where `Enter` on a needs-you item goes: the first agent row on
-/// the item's ticket, the Limits pane for limit items (which name no
-/// ticket of their own but read their sentence there), or nowhere
-/// with no target. A doctor finding stays on Needs you: its why and
-/// do live there, and the Limits pane shows no doctor text.
+/// the item's ticket, the one-screen detail view for items with no
+/// agent row, or the Limits pane for limit items (which name no
+/// ticket of their own but read their sentence there). A doctor
+/// finding opens the detail view too: the full why and do never
+/// truncate there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NeedTarget {
     /// Jump to this agent row first.
     Agent(String),
     /// Limit items, which open the Limits pane.
     Limits,
+    /// Items with no agent row, which open the detail view.
+    Detail,
     /// No target: stay quiet.
     None,
 }
 
 /// Resolve the `Enter` target for the cursor item. The jump lands
 /// on a visible row only: a ticket whose rows all fold away (or that
-/// names no row at all) stays quiet instead of selecting an
-/// invisible row no `>` mark can show. When a worker and a reviewer
-/// share one ticket the first visible row in snapshot order wins;
-/// selection keys on the id from there.
+/// names no row at all) opens the detail view instead of selecting
+/// an invisible row no `>` mark can show. When a worker and a
+/// reviewer share one ticket the first visible row in snapshot order
+/// wins; selection keys on the id from there.
 pub fn need_enter_target(
     snapshot: Option<&Snapshot>,
     cursor: usize,
@@ -579,25 +582,145 @@ pub fn need_enter_target(
     if matches!(item.kind.as_deref(), Some("limit-blocked")) {
         return NeedTarget::Limits;
     }
-    let Some(reference) = item.ref_.as_deref() else {
-        return NeedTarget::None;
-    };
-    let Some((repo, number)) = reference.split_once('#') else {
-        return NeedTarget::None;
-    };
-    let Ok(number) = number.parse::<u64>() else {
-        return NeedTarget::None;
-    };
-    for row in agent_rows(doc, fold_ended) {
-        if row.repo.as_deref() == Some(repo) && row.number == Some(number) {
-            if let Some(id) = row.id.clone() {
-                if !id.is_empty() {
-                    return NeedTarget::Agent(id);
+    if let Some(reference) = item.ref_.as_deref() {
+        if let Some((repo, number)) = reference.split_once('#') {
+            if let Ok(number) = number.parse::<u64>() {
+                for row in agent_rows(doc, fold_ended) {
+                    if row.repo.as_deref() == Some(repo) && row.number == Some(number) {
+                        if let Some(id) = row.id.clone() {
+                            if !id.is_empty() {
+                                return NeedTarget::Agent(id);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    NeedTarget::None
+    NeedTarget::Detail
+}
+
+/// The needs-you item an `Enter` opened the detail view for: the kind
+/// and ref that identify it across polls, so a refetch that reorders
+/// the list never shows the wrong ticket behind the view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NeedDetail {
+    /// The item kind (`decision`, `stuck`, `doctor`, ...).
+    pub kind: String,
+    /// The item ref (`repo-a#38`), empty when the item names none.
+    pub ref_: String,
+}
+
+/// The detail identity for the cursor item, when the list names one.
+pub fn need_detail_for(snapshot: Option<&Snapshot>, cursor: usize) -> Option<NeedDetail> {
+    let doc = snapshot?;
+    let items = needs_items(doc);
+    let item = items.get(cursor)?;
+    Some(NeedDetail {
+        kind: item.kind.clone().unwrap_or_default(),
+        ref_: item.ref_.clone().unwrap_or_default(),
+    })
+}
+
+/// The dashboard route one detail identity names, cleaned sent text.
+/// `None` when the item left the snapshot or names no route: the
+/// yank flashes that instead of copying an invented URL.
+pub fn need_link_for(snapshot: Option<&Snapshot>, detail: &NeedDetail) -> Option<String> {
+    let doc = snapshot?;
+    let items = needs_items(doc);
+    let item = items.iter().find(|item| {
+        item.kind.as_deref().unwrap_or_default() == detail.kind
+            && item.ref_.as_deref().unwrap_or_default() == detail.ref_
+    })?;
+    let link = crate::render::clean(item.link.as_deref().unwrap_or(""));
+    if link.is_empty() {
+        None
+    } else {
+        Some(link)
+    }
+}
+
+/// The one-screen detail lines for a needs-you item: the kind and
+/// ref, the full title, the ticket ref and the dashboard route the
+/// snapshot sent for it, the why and do lines in full, the label that
+/// put a decision here, its age, and the one command that answers it.
+/// Every part is cleaned sent text, and nothing truncates: the draw
+/// path wraps these lines instead. An item that left the snapshot
+/// reads as the pane's miss line, never a stale ticket.
+pub fn need_detail_lines(
+    snapshot: Option<&Snapshot>,
+    detail: &NeedDetail,
+    now: Option<f64>,
+) -> Vec<String> {
+    let clean = crate::render::clean;
+    let Some(doc) = snapshot else {
+        return vec![words::NEED_GONE.to_string()];
+    };
+    let items = needs_items(doc);
+    let Some(item) = items.iter().find(|item| {
+        item.kind.as_deref().unwrap_or_default() == detail.kind
+            && item.ref_.as_deref().unwrap_or_default() == detail.ref_
+    }) else {
+        return vec![words::NEED_GONE.to_string()];
+    };
+    let kind = clean(words::kind_title(item.kind.as_deref().unwrap_or("")));
+    let reference = clean(item.ref_.as_deref().unwrap_or(""));
+    let mut lines = vec![if reference.is_empty() {
+        format!("{kind} {}", words::NO_TICKET)
+    } else {
+        format!("{kind} {reference}")
+    }];
+    let title = clean(item.title.as_deref().unwrap_or(""));
+    if !title.is_empty() {
+        lines.push(format!("{}{title}", words::DETAIL_TITLE_LABEL));
+    }
+    lines.push(format!(
+        "{}{}",
+        words::DETAIL_TICKET_LABEL,
+        if reference.is_empty() {
+            words::NO_TICKET.to_string()
+        } else {
+            reference.clone()
+        }
+    ));
+    let link = clean(item.link.as_deref().unwrap_or(""));
+    lines.push(format!(
+        "{}{}",
+        words::DETAIL_LINK_LABEL,
+        if link.is_empty() {
+            words::NOT_REPORTED.to_string()
+        } else {
+            link
+        }
+    ));
+    let why = clean(item.why.as_deref().unwrap_or(""));
+    if !why.is_empty() {
+        lines.push(format!("{}{why}", words::WHY_LABEL));
+    }
+    let task = clean(item.do_.as_deref().unwrap_or(""));
+    if !task.is_empty() {
+        lines.push(format!("{}{task}", words::DO_LABEL));
+    }
+    if item.kind.as_deref() == Some("decision") {
+        lines.push(format!(
+            "{}{}",
+            words::DETAIL_LABEL_LABEL,
+            words::NEEDS_DECISION_LABEL
+        ));
+    }
+    lines.push(format!(
+        "{}{}",
+        words::DETAIL_AGE_LABEL,
+        format_age(item.since, now)
+    ));
+    if !reference.is_empty() {
+        lines.push(format!(
+            "{}{}",
+            words::DETAIL_ANSWER_LABEL,
+            words::answer_command(&reference)
+        ));
+    }
+    lines
 }
 
 fn focus_next(pane: Pane, peek_open: bool) -> Pane {
@@ -1109,7 +1232,27 @@ pub fn home_frame(
     // Side by side splits 60/40 for Needs you: its why lines stop
     // cutting at the column edge on wide screens.
     let left_width = (width as usize) * 3 / 5;
-    let hint = hint_text(state.focus, width);
+    // The Enter verb follows the selected row: what Enter does on
+    // Needs you depends on the cursor item's target, and on Running
+    // now on whether a row is selected at all. A quiet row passes
+    // `None`, so the bar never advertises a silent key.
+    let enter_word = match state.focus {
+        Pane::NeedsYou => match need_enter_target(snapshot, state.need_cursor, state.fold_ended) {
+            NeedTarget::Agent(_) => Some(words::OPEN_WORD),
+            NeedTarget::Limits => Some(words::LIMITS_WORD),
+            NeedTarget::Detail => Some(words::DETAILS_WORD),
+            NeedTarget::None => None,
+        },
+        Pane::Agents => {
+            if selected.is_some_and(|id| crate::peek::row_for_id(snapshot, id).is_some()) {
+                Some(words::OPEN_WORD)
+            } else {
+                None
+            }
+        }
+        Pane::Peek | Pane::Limits => None,
+    };
+    let hint = hint_text(state.focus, width, enter_word);
     // The header rows and their tones stay aligned through every
     // push below, so the text path and the draw path show the same
     // rows. Down, the title reads in the error tone beside the
@@ -2542,8 +2685,9 @@ mod tests {
     fn enter_targets_resolve_through_the_ticket() {
         let doc = fixture_doc();
         let folded = true;
-        // Cursor 0 is the decision on repo-a#38: no agent row, no jump.
-        assert_eq!(need_enter_target(Some(&doc), 0, folded), NeedTarget::None);
+        // Cursor 0 is the decision on repo-a#38: no agent row, so
+        // the detail view shows the ticket instead of a jump.
+        assert_eq!(need_enter_target(Some(&doc), 0, folded), NeedTarget::Detail);
         // Cursor 1 is the lost agent on repo-a#41: jump to its row.
         assert_eq!(
             need_enter_target(Some(&doc), 1, folded),
@@ -2561,16 +2705,208 @@ mod tests {
             NeedTarget::Agent("agent-a0".to_string()),
             "unfolded, the first row in snapshot order wins"
         );
-        // Cursors 3 and 4 name tickets with no agent row: no jump.
-        assert_eq!(need_enter_target(Some(&doc), 3, folded), NeedTarget::None);
-        assert_eq!(need_enter_target(Some(&doc), 4, folded), NeedTarget::None);
+        // Cursors 3 (stuck) and 4 (failed checks) name tickets with
+        // no agent row: the detail view shows them.
+        assert_eq!(need_enter_target(Some(&doc), 3, folded), NeedTarget::Detail);
+        assert_eq!(need_enter_target(Some(&doc), 4, folded), NeedTarget::Detail);
         // Cursor 5 is limit-blocked: it names no ticket of its own
         // and opens Limits instead. Cursor 6 is the doctor finding:
-        // it stays on Needs you, where its why and do live.
+        // the detail view shows its full why and do.
         assert_eq!(need_enter_target(Some(&doc), 5, folded), NeedTarget::Limits);
-        assert_eq!(need_enter_target(Some(&doc), 6, folded), NeedTarget::None);
+        assert_eq!(need_enter_target(Some(&doc), 6, folded), NeedTarget::Detail);
         assert_eq!(need_enter_target(Some(&doc), 99, folded), NeedTarget::None);
         assert_eq!(need_enter_target(None, 0, folded), NeedTarget::None);
+    }
+
+    #[test]
+    fn every_needs_you_kind_has_a_defined_enter_target() {
+        // Each kind the snapshot can send resolves to one target:
+        // agent rows jump, the limit parks on Limits, and everything
+        // else opens the detail view.
+        use crate::model::{NeedsYou, NeedsYouItem};
+        let kinds = [
+            ("decision", "repo-a#38", NeedTarget::Detail),
+            ("stuck", "repo-a#44", NeedTarget::Detail),
+            (
+                "agent-lost",
+                "repo-a#41",
+                NeedTarget::Agent("agent-a9".to_string()),
+            ),
+            (
+                "agent-failed",
+                "repo-a#40",
+                NeedTarget::Agent("agent-a8".to_string()),
+            ),
+            ("ci-failed", "repo-b#5", NeedTarget::Detail),
+            ("limit-blocked", "repo-a#41", NeedTarget::Limits),
+            ("doctor", "deps:example-tool", NeedTarget::Detail),
+        ];
+        let doc = fixture_doc();
+        for (kind, reference, target) in kinds {
+            let cursor = needs_items(&doc)
+                .iter()
+                .position(|item| {
+                    item.kind.as_deref() == Some(kind) && item.ref_.as_deref() == Some(reference)
+                })
+                .unwrap_or_else(|| panic!("fixture names a {kind} {reference} item"));
+            assert_eq!(
+                need_enter_target(Some(&doc), cursor, true),
+                target,
+                "kind {kind} has a defined Enter behaviour"
+            );
+        }
+        // A failed agent whose ticket carries no row opens the
+        // detail view instead of jumping nowhere.
+        let lonely = Snapshot {
+            agents: Some(Section::Data(Vec::new())),
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("agent-failed".to_string()),
+                    ref_: Some("repo-a#40".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            need_enter_target(Some(&lonely), 0, true),
+            NeedTarget::Detail,
+            "a failed agent with no row still opens the detail view"
+        );
+    }
+
+    #[test]
+    fn the_decision_detail_shows_the_ticket_and_how_to_answer_it() {
+        // Cursor 0 of the fixture is the decision: the detail lines
+        // carry the full title, the ref and its route, the why and do
+        // in full, the label, the age and the answer command.
+        let doc = fixture_doc();
+        let now = doc.fleet_header.as_ref().and_then(|h| h.now);
+        let detail = need_detail_for(Some(&doc), 0).expect("cursor 0 names the decision");
+        assert_eq!(detail.kind, "decision");
+        assert_eq!(detail.ref_, "repo-a#38");
+        let lines = need_detail_lines(Some(&doc), &detail, now);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("Decision repo-a#38"),
+            "the header names the kind and ref, got {text:?}"
+        );
+        assert!(
+            text.contains("Title: Choose a cache layout"),
+            "the full title shows, got {text:?}"
+        );
+        assert!(
+            text.contains("Ticket: repo-a#38"),
+            "the ticket ref shows, got {text:?}"
+        );
+        assert!(
+            text.contains("Link: #/t/repo-a/38"),
+            "the ticket route shows, got {text:?}"
+        );
+        assert!(
+            text.contains("why: An Options block asks for a decision: 3 options, one recommended."),
+            "the why line shows in full, got {text:?}"
+        );
+        assert!(
+            text.contains("do: Answer on the ticket."),
+            "the do line shows in full, got {text:?}"
+        );
+        assert!(
+            text.contains("Label: needs-decision"),
+            "the label that put it here shows, got {text:?}"
+        );
+        assert!(
+            text.contains("Age: not reported"),
+            "a decision with no stamp has no age to show, got {text:?}"
+        );
+        assert!(
+            text.contains("Answer: gh issue view repo-a#38"),
+            "the answer command shows, got {text:?}"
+        );
+        for line in &lines {
+            assert!(
+                line.chars().all(|c| !c.is_control()),
+                "no control byte reaches the detail, got {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_detail_view_misses_nothing_it_is_shown() {
+        // A doctor item has no `#` ref and no ticket rows: the detail
+        // still shows its title, why and do, with no invented URL.
+        let doc = fixture_doc();
+        let now = doc.fleet_header.as_ref().and_then(|h| h.now);
+        let cursor = needs_items(&doc)
+            .iter()
+            .position(|item| item.kind.as_deref() == Some("doctor"))
+            .expect("fixture names a doctor item");
+        let detail = need_detail_for(Some(&doc), cursor).expect("doctor resolves");
+        let text = need_detail_lines(Some(&doc), &detail, now).join("\n");
+        assert!(
+            text.contains("Doctor deps:example-tool"),
+            "the doctor header shows, got {text:?}"
+        );
+        assert!(
+            text.contains("why: example-tool is not installed"),
+            "the doctor why shows in full, got {text:?}"
+        );
+        assert!(
+            !text.contains("Label:"),
+            "only decisions name a label, got {text:?}"
+        );
+        // An item that left the snapshot reads as the miss line,
+        // never a stale ticket.
+        let gone = NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#404".to_string(),
+        };
+        assert_eq!(
+            need_detail_lines(Some(&doc), &gone, now),
+            vec![words::NEED_GONE.to_string()]
+        );
+        assert_eq!(
+            need_detail_lines(None, &gone, now),
+            vec![words::NEED_GONE.to_string()]
+        );
+        assert_eq!(need_detail_for(Some(&doc), 99), None);
+        assert_eq!(need_detail_for(None, 0), None);
+    }
+
+    #[test]
+    fn duplicate_kind_and_ref_resolves_to_the_first_item() {
+        // Identity is kind+ref, and the snapshot never sends two
+        // items sharing both: if it ever does, the first in sent
+        // order wins for the lines and the link alike.
+        use crate::model::{NeedsYou, NeedsYouItem};
+        let item = |title: &str| NeedsYouItem {
+            kind: Some("decision".to_string()),
+            ref_: Some("repo-a#38".to_string()),
+            title: Some(title.to_string()),
+            link: Some("#/t/repo-a/38".to_string()),
+            ..Default::default()
+        };
+        let doc = Snapshot {
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![item("first"), item("second")],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let detail = NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#38".to_string(),
+        };
+        let text = need_detail_lines(Some(&doc), &detail, None).join("\n");
+        assert!(
+            text.contains("Title: first") && !text.contains("second"),
+            "the first sent item wins, got {text:?}"
+        );
+        assert_eq!(
+            need_link_for(Some(&doc), &detail).as_deref(),
+            Some("#/t/repo-a/38")
+        );
     }
 
     #[test]
@@ -2661,7 +2997,7 @@ mod tests {
         .join("\n");
         assert!(shown.contains("every version 1 key"), "got {shown:?}");
         assert!(shown.contains("refetch"), "got {shown:?}");
-        assert!(shown.contains(&hint_bar(state.focus)));
+        assert!(shown.contains(&hint_bar(state.focus, Some(words::DETAILS_WORD))));
         on_action(&mut state, &mut selected, Some(&doc), Action::Help, &[]);
         assert!(!state.show_help);
     }
@@ -3046,7 +3382,7 @@ mod tests {
                 "width {width}: snapshot order, got {running:?}"
             );
             assert!(
-                text.contains(&hint_bar(state.focus)),
+                text.contains(&hint_bar(state.focus, Some(words::OPEN_WORD))),
                 "width {width}: hint bar, got {text:?}"
             );
             assert!(

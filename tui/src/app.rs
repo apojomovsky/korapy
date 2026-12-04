@@ -27,7 +27,25 @@ pub enum Screen {
     Home,
     /// The full-screen agent view for one agent id.
     Agent,
+    /// The one-screen detail view for one needs-you item.
+    Detail,
 }
+
+/// The yanked-URL flash: the prompt-row line plus the ticks it has
+/// left. A keypress clears it at once; the 1 Hz ticker clears it
+/// after ten ticks, so the URL stays visible for ten seconds where
+/// the terminal ignores the OSC 52 sequence.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct YankFlash {
+    /// The prompt-row line, carrying the URL itself.
+    pub line: String,
+    /// Ticks left before the ticker clears the flash.
+    pub ticks_left: u8,
+}
+
+/// Ticks a yank flash survives: the ten-second fallback the ticket
+/// promises for terminals that refuse the OSC 52 sequence.
+pub const YANK_TICKS: u8 = 10;
 
 /// Footer state: ok (with the as-of age), down (with the last-good
 /// as-of time, or the tried address before the first read), or a
@@ -95,6 +113,11 @@ pub struct App {
     pub last_schema: Option<u32>,
     /// The selected agent id (never a row index).
     pub selected: Option<String>,
+    /// The needs-you item the detail view shows, by kind and ref so
+    /// a refetch never shows the wrong ticket behind the view.
+    pub need_detail: Option<home::NeedDetail>,
+    /// The yanked-URL flash on the prompt row, if one reads.
+    pub yank: Option<YankFlash>,
     /// Consecutive missed polls.
     pub missed: u32,
     /// The pending key sequence (count and multi-key prefix).
@@ -209,6 +232,10 @@ pub enum Effect {
         /// The agent role.
         role: Option<String>,
     },
+    /// Copy one URL to the terminal clipboard through OSC 52. The
+    /// main loop writes the sequence; the prompt-row flash carries
+    /// the same URL where the terminal refuses it.
+    Yank(String),
     /// Quit the program with this exit code.
     Quit(i32),
 }
@@ -249,6 +276,14 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             // seconds left, not the bare interval.
             if matches!(app.footer, Some(Footer::Down { .. })) {
                 app.retry_in_s = app.retry_in_s.saturating_sub(1);
+            }
+            // The yank flash ages out after ten ticks: a keypress
+            // clears it sooner.
+            if let Some(flash) = app.yank.as_mut() {
+                flash.ticks_left = flash.ticks_left.saturating_sub(1);
+                if flash.ticks_left == 0 {
+                    app.yank = None;
+                }
             }
             Vec::new()
         }
@@ -556,14 +591,16 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     if app.search.editing {
         return update_search_key(app, key);
     }
-    // Any key clears a shown go-to notice: the feedback reads until
-    // the operator acts again.
+    // Any key clears a shown go-to notice and the yank flash: the
+    // feedback reads until the operator acts again.
     app.command.notice = None;
-    // One table resolves every key: T2 adds the Agent rows, until
-    // then the Agent screen falls back to the Home rows.
+    app.yank = None;
+    // One table resolves every key: the detail screen falls back to
+    // the Home rows exactly like the agent view does.
     let mode = match app.screen {
         Screen::Home => Mode::Home,
         Screen::Agent => Mode::Agent,
+        Screen::Detail => Mode::Detail,
     };
     // Esc clears a pending count or prefix instead of closing.
     if key == "Esc" && (app.keys.prefix.is_some() || app.keys.count.is_some()) {
@@ -671,9 +708,12 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             } else if app.screen == Screen::Home {
                 app.quit = true;
                 vec![Effect::Quit(0)]
-            } else {
+            } else if app.screen == Screen::Agent {
                 app.screen = Screen::Home;
                 app.peek.open = app.peek.open_before_agent;
+                Vec::new()
+            } else {
+                app.screen = Screen::Home;
                 Vec::new()
             }
         }
@@ -684,14 +724,16 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         Some(Action::Close) => {
             // Esc closes the help overlay first and never quits;
             // with no overlay open it closes the agent view (restoring
-            // the pane's prior openness), and on the peek pane it
-            // returns focus to the list (the spec: Esc back to the
-            // list). The pane stays open on Home.
+            // the pane's prior openness) and the detail view, and on
+            // the peek pane it returns focus to the list (the spec:
+            // Esc back to the list). The pane stays open on Home.
             if app.home.show_help {
                 app.home.show_help = false;
             } else if app.screen == Screen::Agent {
                 app.screen = Screen::Home;
                 app.peek.open = app.peek.open_before_agent;
+            } else if app.screen == Screen::Detail {
+                app.screen = Screen::Home;
             } else if app.home.focus == crate::layout::Pane::Peek {
                 app.home.focus = crate::layout::Pane::Agents;
             }
@@ -700,13 +742,14 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         Some(Action::Open) => {
             // Enter on a needs-you item jumps to its agent row first
             // (a limit item, which names no ticket, focuses Limits
-            // instead; a doctor finding stays put, its why and do
-            // live on Needs you); Enter on a Running now row opens
-            // the full-screen agent view for the selected agent
-            // (which opens the peek pane too, so the view is live).
-            // Enter stays quiet on the peek pane and on the agent
-            // view itself. T3 owns peek fetching, so a peek focus
-            // stays quiet here.
+            // instead; an item with no agent row opens the detail
+            // view, which shows the ticket and how to answer it);
+            // Enter on a Running now row opens the full-screen agent
+            // view for the selected agent (which opens the peek pane
+            // too, so the view is live). Enter stays quiet on the
+            // peek pane and on the agent and detail views themselves.
+            // T3 owns peek fetching, so a peek focus stays quiet
+            // here.
             if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
                 match home::need_enter_target(
                     app.snapshot.as_ref(),
@@ -734,6 +777,17 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                             app.home.focus = crate::layout::Pane::Limits;
                         }
                     }
+                    // Items with no agent row open the detail view
+                    // for the cursor item, identified by kind and ref
+                    // so a refetch never shows the wrong ticket.
+                    home::NeedTarget::Detail => {
+                        if let Some(detail) =
+                            home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor)
+                        {
+                            app.need_detail = Some(detail);
+                            app.screen = Screen::Detail;
+                        }
+                    }
                     home::NeedTarget::None => {}
                 }
             } else if app.screen == Screen::Home
@@ -748,6 +802,41 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 app.peek.open = true;
             }
             Vec::new()
+        }
+        Some(Action::Yank) => {
+            // `y` copies the ticket URL: the cursor item's route on
+            // Needs you, the shown item's on the detail view. The
+            // effect writes the OSC 52 sequence; the prompt-row flash
+            // carries the same URL for ten seconds where the terminal
+            // refuses it. Anywhere else `y` stays quiet, and an item
+            // with no route flashes that instead of copying nothing.
+            let detail = if app.screen == Screen::Detail {
+                app.need_detail.clone()
+            } else if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou
+            {
+                home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor)
+            } else {
+                None
+            };
+            match detail {
+                Some(detail) => match home::need_link_for(app.snapshot.as_ref(), &detail) {
+                    Some(url) => {
+                        app.yank = Some(YankFlash {
+                            line: words::yanked_line(&url),
+                            ticks_left: YANK_TICKS,
+                        });
+                        vec![Effect::Yank(url)]
+                    }
+                    None => {
+                        app.yank = Some(YankFlash {
+                            line: words::NOTHING_TO_YANK.to_string(),
+                            ticks_left: YANK_TICKS,
+                        });
+                        Vec::new()
+                    }
+                },
+                None => Vec::new(),
+            }
         }
         Some(Action::Refetch) => {
             // T3: an explicit refresh refetches the peek pane too,
@@ -898,19 +987,26 @@ impl App {
     }
 
     /// The search/command prompt line, when one is open, a query is
-    /// active, or a go-to notice reads: `:buffer` while the command
-    /// line edits, `/query` while search edits, `/query (i/N)` once
-    /// a query is kept for `n` / `N`, and the feedback line after a
-    /// go-to with no match. `None` keeps the screen exactly as
-    /// before T5. Every word comes from the words module; the
-    /// position clamps a kept index a refetch shrank under, so the
-    /// prompt never reads past the list.
+    /// active, a notice reads, or a yank flash reads: `:buffer` while
+    /// the command line edits, `/query` while search edits, `/query
+    /// (i/N)` once a query is kept for `n` / `N`, the feedback line
+    /// after a go-to with no match, and the yanked URL for ten ticks
+    /// after `y`. `None` keeps the screen exactly as before T5.
+    /// Every word comes from the words module; the position clamps a
+    /// kept index a refetch shrank under, so the prompt never reads
+    /// past the list.
     pub fn prompt_line(&self) -> Option<String> {
         if self.command.editing {
             return Some(words::command_line(&self.command.buffer));
         }
         if let Some(notice) = &self.command.notice {
             return Some(notice.clone());
+        }
+        // The yank flash rides the prompt row above the hint bar, so
+        // the copied URL stays visible where the terminal refuses
+        // the OSC 52 sequence.
+        if let Some(flash) = &self.yank {
+            return Some(flash.line.clone());
         }
         if self.search.editing {
             return Some(words::search_line(&self.search.query));
@@ -1225,11 +1321,149 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_doctor_item_stays_on_needs_you() {
-        // A doctor finding names no ticket, but its why and do live
-        // on Needs you and the Limits pane shows no doctor text, so
-        // Enter stays put instead of parking focus elsewhere.
+    fn enter_on_a_doctor_item_opens_the_detail_view() {
+        // A doctor finding names no agent row, so Enter opens the
+        // detail view that shows its full why and do.
         use crate::layout::Pane;
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("doctor".to_string()),
+                    ref_: Some("deps:example-tool".to_string()),
+                    link: Some("#/limits".to_string()),
+                    why: Some("example-tool is not installed".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Detail);
+        assert_eq!(
+            app.need_detail,
+            Some(home::NeedDetail {
+                kind: "doctor".to_string(),
+                ref_: "deps:example-tool".to_string(),
+            })
+        );
+        // Esc returns to Home; a following `q` quits from there.
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn enter_on_a_decision_opens_the_detail_and_q_backs_out() {
+        // The decision carries no agent row: Enter opens the detail
+        // view for the ticket, `q` backs out to Home, and the view
+        // stays read-only (no fetch, no write).
+        use crate::layout::Pane;
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Detail);
+        assert_eq!(
+            app.need_detail,
+            Some(home::NeedDetail {
+                kind: "decision".to_string(),
+                ref_: "repo-a#38".to_string(),
+            })
+        );
+        // Enter on the detail view itself stays quiet.
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Detail);
+        assert_eq!(press(&mut app, "q"), Vec::new());
+        assert_eq!(app.screen, Screen::Home);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn yank_copies_the_cursor_url_and_flashes_it_for_ten_ticks() {
+        // `y` on Needs you emits the OSC 52 effect for the cursor
+        // item's route and flashes the URL on the prompt row; ten
+        // ticks clear it, and any key clears it sooner.
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank("#/t/repo-a/38".to_string())]
+        );
+        assert_eq!(app.prompt_line().as_deref(), Some("yanked #/t/repo-a/38"));
+        for _ in 0..9 {
+            update(&mut app, Event::Tick { now_epoch_s: 0 });
+            assert!(app.prompt_line().is_some(), "the flash survives nine ticks");
+        }
+        update(&mut app, Event::Tick { now_epoch_s: 0 });
+        assert_eq!(app.prompt_line(), None, "the tenth tick clears the flash");
+        // A keypress clears the flash at once.
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank("#/t/repo-a/38".to_string())]
+        );
+        assert!(app.prompt_line().is_some());
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.prompt_line(), None, "a key clears the flash sooner");
+    }
+
+    #[test]
+    fn yank_on_the_detail_view_copies_the_shown_url() {
+        // `y` on the detail view copies the shown item's route, not
+        // the cursor's: the two agree until a refetch moves the list.
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Detail);
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank("#/t/repo-a/38".to_string())]
+        );
+        assert_eq!(app.prompt_line().as_deref(), Some("yanked #/t/repo-a/38"));
+    }
+
+    #[test]
+    fn yank_without_a_route_flashes_instead_of_copying_nothing() {
+        // An item with no route yanks nothing: the prompt row says
+        // so, and no effect reaches the terminal.
         use crate::model::Section;
         let mut app = app_with_snapshot();
         app.snapshot = Some(crate::model::Snapshot {
@@ -1242,10 +1476,22 @@ mod tests {
             })),
             ..Default::default()
         });
-        assert_eq!(app.home.focus, Pane::NeedsYou);
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
-        assert_eq!(app.home.focus, Pane::NeedsYou);
-        assert_eq!(app.screen, Screen::Home);
+        assert_eq!(press(&mut app, "y"), Vec::new());
+        assert_eq!(app.prompt_line().as_deref(), Some(words::NOTHING_TO_YANK));
+    }
+
+    #[test]
+    fn yank_stays_quiet_away_from_a_ticket() {
+        // `y` names a ticket URL: on Running now or the agent view,
+        // with no needs-you item addressed, it copies nothing.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.home.focus = Pane::Agents;
+        assert_eq!(press(&mut app, "y"), Vec::new());
+        assert_eq!(app.prompt_line(), None);
+        app.screen = Screen::Agent;
+        assert_eq!(press(&mut app, "y"), Vec::new());
+        assert_eq!(app.prompt_line(), None);
     }
 
     fn limit_snapshot() -> crate::model::Snapshot {

@@ -319,6 +319,85 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
     }
 }
 
+/// Wrap one detail line to the width by display cells, so the view
+/// never truncates a ticket fact with the cut marker: long lines fold
+/// onto the rows below instead. The line carries no control bytes
+/// (the builder cleans every part), so cells count straight.
+fn wrap_detail_line(line: &str, width: u16) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let width = (width as usize).max(1);
+    let mut rows = vec![String::new()];
+    let mut taken = 0usize;
+    for ch in line.chars() {
+        let cell = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+        if taken + cell > width {
+            rows.push(String::new());
+            taken = 0;
+        }
+        rows.last_mut().expect("a row reads").push(ch);
+        taken += cell;
+    }
+    rows
+}
+
+/// Draw the needs-you detail view: the item's lines wrapped to the
+/// width (never truncated), the down sentence once below them like
+/// the agent view, the prompt row while a flash or query reads, and
+/// the detail hint bar pinned to the bottom row.
+fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16, height: u16) {
+    let buffer = frame.buffer_mut();
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let plain = Style::default();
+    let now = app
+        .snapshot
+        .as_ref()
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .and_then(|header| header.now);
+    let mut lines = match app.need_detail.as_ref() {
+        Some(detail) => crate::home::need_detail_lines(app.snapshot.as_ref(), detail, now),
+        None => vec![crate::words::NEED_GONE.to_string()],
+    };
+    if let Some(down) = down_sentence(app) {
+        lines.push(down);
+    }
+    let prompt = app.prompt_line();
+    let reserved: usize = 1 + usize::from(prompt.is_some());
+    let rows: Vec<String> = lines
+        .iter()
+        .flat_map(|line| wrap_detail_line(line, width))
+        .collect();
+    let body_h = (height as usize).saturating_sub(reserved);
+    for (index, line) in rows.iter().take(body_h).enumerate() {
+        put(
+            buffer,
+            0,
+            index as u16,
+            line,
+            width,
+            if index == 0 { bold } else { plain },
+            ascii,
+            height,
+        );
+    }
+    if height > 0 {
+        if height > 1 {
+            if let Some(line) = &prompt {
+                put(buffer, 0, height - 2, line, width, plain, ascii, height);
+            }
+        }
+        put(
+            buffer,
+            0,
+            height - 1,
+            &crate::keys::hint_text_detail(width),
+            width,
+            plain,
+            ascii,
+            height,
+        );
+    }
+}
+
 /// The `--plain` print: the Home view once as plain lines (title,
 /// verdict, chips, data-problem lines and both panes, but no hint
 /// bar: a one-shot print names no keys), plus the footer sentence
@@ -477,6 +556,10 @@ pub fn draw_home<B: Backend>(
         let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
         if app.screen == crate::app::Screen::Agent {
             draw_agent(frame, app, ascii, width, height);
+            return;
+        }
+        if app.screen == crate::app::Screen::Detail {
+            draw_detail(frame, app, ascii, width, height);
             return;
         }
         let prompt = app.prompt_line();
@@ -1323,6 +1406,74 @@ mod tests {
             "{name}: the hint bar stays fixed on the bottom row, got {lines:?}"
         );
         check_screen(name, &out);
+    }
+
+    #[test]
+    fn detail_lines_wrap_instead_of_truncating() {
+        assert_eq!(
+            wrap_detail_line("abcdefghij", 4),
+            vec!["abcd".to_string(), "efgh".to_string(), "ij".to_string()]
+        );
+        assert_eq!(wrap_detail_line("", 10), vec![String::new()]);
+        assert_eq!(
+            wrap_detail_line("abc", 10),
+            vec!["abc".to_string()],
+            "a short line stays one row"
+        );
+    }
+
+    /// One Decision detail screen through the real draw path: the
+    /// fixture app (a live read, 3 s old) with the decision open, at
+    /// a size. The buffer is the same `draw_home` the main loop
+    /// calls, so the pinned screens show what the terminal shows. The
+    /// detail carries no glyphs, so the unicode render is already
+    /// ASCII by construction.
+    fn detail_screen(width: u16, height: u16, name: &str) {
+        use crate::home::NeedDetail;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.screen = crate::app::Screen::Detail;
+        app.need_detail = Some(NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#38".to_string(),
+        });
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        // The ticket facts reach the buffer: the header, the full
+        // title, the ref and its route, and the answer command, plus
+        // the yank key on the pinned hint bar.
+        for marker in [
+            "Decision repo-a#38",
+            "Choose a cache layout",
+            "Ticket: repo-a#38",
+            "Link: #/t/repo-a/38",
+            "Answer: gh issue view repo-a#38",
+            "y yank",
+        ] {
+            assert!(
+                out.contains(marker),
+                "{name}: the buffer keeps {marker:?}, got {out:?}"
+            );
+        }
+        assert!(
+            !out.contains('\u{2026}') && !out.contains('~'),
+            "{name}: nothing truncates in this view, got {out:?}"
+        );
+        assert!(
+            out.is_ascii(),
+            "{name}: the detail screen stays ASCII, got {out:?}"
+        );
+        check_screen(name, &out);
+    }
+
+    /// The Decision detail matrix: 80x24 and 120x40, pinned under
+    /// `tests/screens/` beside the Home matrix.
+    #[test]
+    fn decision_detail_screens_pin_the_matrix() {
+        detail_screen(80, 24, "detail-80x24.txt");
+        detail_screen(120, 40, "detail-120x40.txt");
     }
 
     /// The T2 Home matrix: 80x24, 120x40, 60x20 and 40x12, each
