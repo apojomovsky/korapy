@@ -809,19 +809,23 @@ class EndedRunsHistory(unittest.TestCase):
             [("proj-a", "worker", 60.0, T0 - 600 + i) for i in range(10, 60)],
         )
 
-    def test_newest_runs_win_across_groups(self):
+    def test_a_busy_group_never_evicts_a_quiet_one(self):
         rows = view(
             *(
-                [self.ended(f"a{i}", T0 - 600 + i - 60, T0 - 600 + i) for i in range(5)]
+                [
+                    self.ended(f"a{i}", T0 - 600 + i - 60, T0 - 600 + i, role="reviewer")
+                    for i in range(5)
+                ]
                 + [
-                    self.ended(f"b{i}", T0 - 595 + i - 60, T0 - 595 + i, project="proj-b")
-                    for i in range(50)
+                    self.ended(f"b{i}", T0 - 600 + i - 60, T0 - 600 + i, project="proj-b")
+                    for i in range(60)
                 ]
             )
         )
         self.assertEqual(
             snapshot._ended_runs(rows),
-            [("proj-b", "worker", 60.0, T0 - 595 + i) for i in range(50)],
+            [("proj-a", "reviewer", 60.0, T0 - 600 + i) for i in range(5)]
+            + [("proj-b", "worker", 60.0, T0 - 600 + i) for i in range(10, 60)],
         )
 
     def test_defensive_branches_drop_unprovable_runs(self):
