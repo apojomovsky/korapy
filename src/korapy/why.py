@@ -644,23 +644,22 @@ def _host_worker_limits():
 
     `why` never fails on resume settings: a broken host file reads as
     the drive defaults, while the drive pass itself still fails closed
-    on the same values.
+    on the same values. Resolves through the one helper the drive
+    pass uses (`drive.worker_setting` over `settings.load`), so the
+    two readers never disagree on a customized host.
     """
-    resume_max = drive.DEFAULT_WORKER_RESUME_MAX
-    backoff_s = drive.DEFAULT_WORKER_RESUME_BACKOFF_S
     try:
-        table = settings.read_host()
+        resolved = settings.load(root=None)
     except Exception:
-        return resume_max, backoff_s
-    if not isinstance(table, dict):
-        return resume_max, backoff_s
-    resume_max = drive.worker_limit(
-        table.get("drive.worker_resume_max"), drive.DEFAULT_WORKER_RESUME_MAX
+        resolved = None
+    return (
+        drive.worker_setting(resolved, "drive.worker_resume_max", drive.DEFAULT_WORKER_RESUME_MAX),
+        drive.worker_setting(
+            resolved,
+            "drive.worker_resume_backoff_s",
+            drive.DEFAULT_WORKER_RESUME_BACKOFF_S,
+        ),
     )
-    backoff_s = drive.worker_limit(
-        table.get("drive.worker_resume_backoff_s"), drive.DEFAULT_WORKER_RESUME_BACKOFF_S
-    )
-    return resume_max, backoff_s
 
 
 def _production_worker(setup, repo, number, trackers, local):

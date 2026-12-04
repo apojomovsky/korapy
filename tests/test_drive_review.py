@@ -18,6 +18,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from types import SimpleNamespace
+
 from korapy import board, drive, drivestate, registry
 from korapy.tracker import NEEDS_DECISION
 from tests.test_drive import stored
@@ -1888,6 +1890,60 @@ class FailedWorkerResumePassTest(unittest.TestCase):
         )
         self.assertEqual(seen_worktrees, [("app", 7, "Title")])
 
+    def test_a_refused_launch_spends_no_retry_and_journals_nothing(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        launcher.errors[("app", 7)] = Exception("quota exhausted")
+        resumes = os.path.join(self.tmp.name, "worker-resumes.json")
+        journal_path = os.path.join(self.tmp.name, "journal.jsonl")
+
+        def git_run(argv):
+            if "status" in argv:
+                return subprocess.CompletedProcess(argv, 0, " M a.py\n", "")
+            return subprocess.CompletedProcess(argv, 0, "3\t1\ta.py\n", "")
+
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            worker_resume_state_path=resumes,
+            resume_worktree_of=lambda repo, number, title: "/wt/app-7",
+            resume_git_run=git_run,
+            journal_path=journal_path,
+            **self.finished_failed(),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertIn("not started: quota exhausted", out)
+        self.assertFalse(os.path.exists(resumes))
+        if os.path.exists(journal_path):
+            with open(journal_path, encoding="utf-8") as handle:
+                entries = [json.loads(line) for line in handle.read().splitlines() if line.strip()]
+        else:
+            entries = []
+        self.assertEqual([entry for entry in entries if entry.get("event") == "worker-resume"], [])
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
+        launcher = FakeLauncher()
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            worker_resume_state_path=resumes,
+            resume_worktree_of=lambda repo, number, title: "/wt/app-7",
+            resume_git_run=git_run,
+            journal_path=journal_path,
+            **self.finished_failed(),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertIn("resume 1 of 3", out)
+
     def test_a_failed_worker_in_backoff_is_not_relaunched(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
@@ -2015,6 +2071,185 @@ class FailedWorkerResumePassTest(unittest.TestCase):
         self.assertEqual(launcher.calls[0][3], "review")
         self.assertEqual(seen, [("app", 7, "Title")])
         self.assertIn("takes over", out)
+
+
+def _git_proc(code, out):
+    return subprocess.CompletedProcess(["git"], code, out, "")
+
+
+class ResolveTicketBranchTest(unittest.TestCase):
+    def test_the_rendered_branch_wins_when_known(self):
+        self.assertEqual(
+            drive.resolve_ticket_branch(
+                7, "feat/7-brand-new-title", ["feat/7-brand-new-title", "feat/7-old-slug"]
+            ),
+            "feat/7-brand-new-title",
+        )
+
+    def test_one_renamed_branch_wins_alone(self):
+        self.assertEqual(
+            drive.resolve_ticket_branch(7, "feat/7-brand-new-title", ["feat/7-old-slug"]),
+            "feat/7-old-slug",
+        )
+
+    def test_no_candidate_reads_as_no_branch(self):
+        self.assertIsNone(drive.resolve_ticket_branch(7, "feat/7-brand-new-title", []))
+        self.assertIsNone(drive.resolve_ticket_branch(7, "feat/7-brand-new-title", None))
+
+    def test_several_unrelated_branches_fail_closed(self):
+        self.assertIsNone(
+            drive.resolve_ticket_branch(
+                7, "feat/7-brand-new-title", ["feat/7-old-slug", "fix/7-other-thing"]
+            )
+        )
+
+    def test_other_tickets_and_plain_branches_are_not_candidates(self):
+        self.assertIsNone(
+            drive.resolve_ticket_branch(
+                7, "feat/7-brand-new-title", ["feat/8-other", "main", "not-a-branch"]
+            )
+        )
+
+
+class FakeOrigin:
+    """A push-seam `run` double serving single refs and full listings."""
+
+    def __init__(self, refs):
+        self.refs = dict(refs)
+        self.calls = []
+
+    def __call__(self, argv, timeout=None, env=None):
+        self.calls.append(argv)
+        args = argv[3:] if argv[1:2] == ["-C"] else argv[1:]
+        assert args[:2] == ["ls-remote", "origin"], args
+        if len(args) == 2:
+            body = "".join(f"{sha}\trefs/heads/{name}\n" for name, sha in sorted(self.refs.items()))
+            return _git_proc(0, body)
+        ref = args[2]
+        sha = self.refs.get(ref.removeprefix("refs/heads/"))
+        return _git_proc(0, f"{sha}\t{ref}\n" if sha else "")
+
+    def listed(self):
+        return any(argv[3:] == ["ls-remote", "origin"] for argv in self.calls)
+
+
+class ProductionReviewTipTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-review-tip-")
+        self.addCleanup(self.tmp.cleanup)
+        self.target = SimpleNamespace(
+            clone=os.path.join(self.tmp.name, "clone"),
+            default_branch="main",
+            branch_template="{type}/{issue}-{slug}",
+        )
+
+    def tip_of(self, run):
+        registered = [SimpleNamespace(name="blue", root=self.tmp.name)]
+        with mock.patch.object(drive.launch, "target", return_value=self.target):
+            tip_of = drive.production_review_tip_of(
+                registered, {"blue": ["app"]}, {"app": "app"}, run=run
+            )
+            return tip_of("app", 7, "Brand new title")
+
+    def test_a_readable_rendered_tip_needs_no_scan(self):
+        run = FakeOrigin({"feat/7-brand-new-title": "aaa", "main": "base"})
+        self.assertEqual(self.tip_of(run), ("aaa", "base"))
+        self.assertFalse(run.listed())
+
+    def test_a_retitled_branch_resolves_by_number(self):
+        run = FakeOrigin({"feat/7-old-slug": "old", "main": "base"})
+        self.assertEqual(self.tip_of(run), ("old", "base"))
+
+    def test_no_ticket_branch_stays_unreadable(self):
+        run = FakeOrigin({"main": "base"})
+        self.assertEqual(self.tip_of(run), ("", "base"))
+
+    def test_several_unrelated_branches_fail_closed(self):
+        run = FakeOrigin({"feat/7-old-slug": "a", "fix/7-other-thing": "b", "main": "base"})
+        self.assertEqual(self.tip_of(run), ("", "base"))
+
+
+def fake_worktree_listing(trees):
+    def run(args, cwd):
+        assert args[:3] == ["worktree", "list", "--porcelain"], args
+        body = "".join(f"worktree {path}\nbranch refs/heads/{name}\n\n" for path, name in trees)
+        return _git_proc(0, body)
+
+    return run
+
+
+class ProductionResumeWorktreeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-resume-worktree-")
+        self.addCleanup(self.tmp.cleanup)
+        self.target = SimpleNamespace(
+            clone=os.path.join(self.tmp.name, "clone"),
+            default_branch="main",
+            branch_template="{type}/{issue}-{slug}",
+        )
+
+    def worktree_of(self, run):
+        registered = [SimpleNamespace(name="blue", root=self.tmp.name)]
+        with mock.patch.object(drive.launch, "target", return_value=self.target):
+            worktree_of = drive.production_resume_worktree_of(
+                registered, {"blue": ["app"]}, {"app": "app"}, run=run
+            )
+            return worktree_of("app", 7, "Brand new title")
+
+    def test_the_rendered_worktree_still_matches(self):
+        self.assertEqual(
+            self.worktree_of(fake_worktree_listing([("/wt/7", "feat/7-brand-new-title")])),
+            "/wt/7",
+        )
+
+    def test_a_retitled_worktree_matches_by_number(self):
+        self.assertEqual(
+            self.worktree_of(fake_worktree_listing([("/wt/7", "feat/7-old-slug")])),
+            "/wt/7",
+        )
+
+    def test_no_ticket_worktree_reads_as_none(self):
+        self.assertIsNone(self.worktree_of(fake_worktree_listing([])))
+        self.assertIsNone(self.worktree_of(fake_worktree_listing([("/wt/8", "feat/8-other")])))
+
+    def test_several_unrelated_worktrees_fail_closed(self):
+        self.assertIsNone(
+            self.worktree_of(
+                fake_worktree_listing(
+                    [("/wt/a", "feat/7-old-slug"), ("/wt/b", "fix/7-other-thing")]
+                )
+            )
+        )
+
+
+class WorktreeStatusCountsTest(unittest.TestCase):
+    def test_staged_changes_count_through_head(self):
+        seen = []
+
+        def run(argv):
+            seen.append(argv)
+            if "status" in argv:
+                return subprocess.CompletedProcess(argv, 0, "A  staged.py\n", "")
+            return subprocess.CompletedProcess(argv, 0, "10\t2\tstaged.py\n", "")
+
+        self.assertEqual(drive.worktree_status_counts("/wt/x", run=run), (1, 12))
+        diff_argv = [argv for argv in seen if "diff" in argv]
+        self.assertEqual(len(diff_argv), 1)
+        self.assertIn("HEAD", diff_argv[0])
+
+    def test_binary_rows_do_not_break_the_count(self):
+        def run(argv):
+            if "status" in argv:
+                return subprocess.CompletedProcess(argv, 0, " M a.py\n M img.png\n", "")
+            return subprocess.CompletedProcess(argv, 0, "1\t1\ta.py\n-\t-\timg.png\n", "")
+
+        self.assertEqual(drive.worktree_status_counts("/wt/x", run=run), (2, 2))
+
+    def test_an_unreadable_tree_reads_as_nulls(self):
+        def run(argv):
+            raise OSError("no git")
+
+        self.assertEqual(drive.worktree_status_counts("/wt/x", run=run), (None, None))
 
 
 if __name__ == "__main__":

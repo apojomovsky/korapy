@@ -2940,7 +2940,7 @@ def worker_limit(value, default):
     return value
 
 
-def _worker_setting(resolved, key, default):
+def worker_setting(resolved, key, default):
     """One worker-resume limit from the host settings, or the default. Pure reads.
 
     `resolved` is the `settings.load` result (None when the load
@@ -3145,11 +3145,11 @@ def _gate_all(
         except settings.SettingsError:
             resolved_settings = None
         if worker_resume_max is None:
-            worker_resume_max = _worker_setting(
+            worker_resume_max = worker_setting(
                 resolved_settings, "drive.worker_resume_max", DEFAULT_WORKER_RESUME_MAX
             )
         if worker_resume_backoff_s is None:
-            worker_resume_backoff_s = _worker_setting(
+            worker_resume_backoff_s = worker_setting(
                 resolved_settings,
                 "drive.worker_resume_backoff_s",
                 DEFAULT_WORKER_RESUME_BACKOFF_S,
@@ -4943,15 +4943,19 @@ def worktree_status_counts(workdir, *, run=None) -> tuple:
     """`(files, lines)` of uncommitted work in `workdir`, or `(None, None)`.
 
     `files` counts `git status --porcelain` lines, `lines` sums the
-    added-plus-deleted lines of `git diff --numstat`. Either side
-    unreadable reads `(None, None)`: a tree the loop cannot see never
-    blocks the resume, and the journal records the nulls. `run` is the
-    injected git runner (None reads the host default).
+    added-plus-deleted lines of `git diff HEAD --numstat`, so staged
+    and unstaged changes to tracked files both count. Untracked files
+    count as files but never as lines: exactness there would need file
+    reads, so a tree of only new files journals its file count with a
+    line count of 0. Either side unreadable reads `(None, None)`: a
+    tree the loop cannot see never blocks the resume, and the journal
+    records the nulls. `run` is the injected git runner (None reads
+    the host default).
     """
     runner = run if run is not None else push.default_run
     try:
         status = runner(["git", "-C", workdir, "status", "--porcelain"])
-        diff = runner(["git", "-C", workdir, "diff", "--numstat"])
+        diff = runner(["git", "-C", workdir, "diff", "HEAD", "--numstat"])
     except Exception:
         return (None, None)
     if status.returncode != 0 or diff.returncode != 0:
@@ -6834,6 +6838,7 @@ def _claim_and_launch(
             key = f"{gated.repo}#{gated.number}"
             stamps = budgets.get(key, [])
             unrecord = None
+            pending_resume = None
             if mode == "resume":
                 try:
                     store.refresh_claim(gated.repo, gated.number, holder, claim.epoch, now=now)
@@ -6879,41 +6884,25 @@ def _claim_and_launch(
                     files, lines = (None, None)
                     if workdir is not None:
                         files, lines = worktree_status_counts(workdir, run=resume_git_run)
-                    if events is not None:
-                        events.append(
-                            {
-                                "event": "worker-resume",
-                                "at": now,
-                                "ticket": ref,
-                                "agent": holder,
-                                "outcome": failure,
-                                "files": files,
-                                "lines": lines,
-                            }
-                        )
-                    recorded = record_worker_resume(
-                        resumes, gated.repo, gated.number, holder, now=now
-                    )
-                    if worker_resume_state_path is not None:
-                        try:
-                            save_worker_resumes(worker_resume_state_path, recorded)
-                        except OSError as problem:
-                            rows.append(
-                                Gated(
-                                    project=gated.project,
-                                    repo=gated.repo,
-                                    number=gated.number,
-                                    kind=effective,
-                                    verdict="skip",
-                                    reason=(
-                                        f"{ref}: worker resume state save failed "
-                                        f"({problem}), claim kept"
-                                    ),
-                                    code="claim",
-                                )
-                            )
-                            continue
-                    resumes = recorded
+                    # Stashed, never persisted here: the record and the
+                    # journal event land only after `_start_unit`
+                    # returns a unit below, so a refused launch (quota,
+                    # a race, a launch error) spends no retry and
+                    # journals no phantom resume.
+                    pending_resume = {
+                        "recorded": record_worker_resume(
+                            resumes, gated.repo, gated.number, holder, now=now
+                        ),
+                        "event": {
+                            "event": "worker-resume",
+                            "at": now,
+                            "ticket": ref,
+                            "agent": holder,
+                            "outcome": failure,
+                            "files": files,
+                            "lines": lines,
+                        },
+                    }
             else:
                 if not restart_allowed(stamps, now=now):
                     tracker = None
@@ -7116,6 +7105,19 @@ def _claim_and_launch(
                     )
                 )
                 continue
+            if pending_resume is not None:
+                recorded = pending_resume["recorded"]
+                if worker_resume_state_path is not None:
+                    try:
+                        save_worker_resumes(worker_resume_state_path, recorded)
+                    except OSError as problem:
+                        print(
+                            f"korapy drive: cannot save the worker resume state: {problem}",
+                            file=trouble,
+                        )
+                resumes = recorded
+                if events is not None:
+                    events.append(pending_resume["event"])
             launched.add((gated.project, gated.repo, gated.number))
             rows.append(
                 Gated(
@@ -7659,13 +7661,57 @@ def _ticket_branch_locator(registered, driven, repo_map):
     return locate
 
 
+def resolve_ticket_branch(number, rendered, candidates):
+    """The ticket branch to read among `candidates`, or None. Pure.
+
+    `rendered` is the branch rendered from the current row title,
+    `candidates` the ticket's known branch names by number. The branch
+    is named from the title at launch time, so a retitled ticket keeps
+    its old-slug branch: the rendered name wins when it is known (no
+    retitle, today's behavior), one renamed branch wins alone, and
+    none or several unrelated ones read as None so the caller fails
+    closed instead of reading another ticket's branch.
+    """
+    names = worktrees.ticket_branches(number, candidates or ())
+    if rendered in names:
+        return rendered
+    if len(names) == 1:
+        return names[0]
+    return None
+
+
+def scan_origin_ticket_branches(clone, number, *, run=None):
+    """Ticket `number`'s branch names on origin, or None. Reads only.
+
+    One live `git ls-remote origin` through the push seam (`run`,
+    None reading the host): the listing names the candidates, so a
+    retitled ticket resolves to its old-slug branch. An unreadable
+    listing reads as None, never refusing the pass.
+    """
+    runner = run or push.default_run
+    try:
+        proc = runner(["git", "-C", clone, "ls-remote", "origin"], env=None)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    names = []
+    for line in (proc.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1].startswith("refs/heads/"):
+            names.append(fields[1][len("refs/heads/") :])
+    return worktrees.ticket_branches(number, names)
+
+
 def production_review_tip_of(registered, driven, repo_map, *, run=None):
     """`(tip, base)` per ticket branch for the reviewer commit check.
 
     Reads the ticket branch tip and the default branch tip through the
     one `push.remote_head` seam (`run`, None reading the host);
     anything unreadable reads as `""`, which the check refuses as an
-    unreadable tip.
+    unreadable tip. A retitled ticket keeps its old-slug branch: when
+    the rendered tip is unreadable, one live scan names the ticket's
+    branch by number before giving up.
     """
     locate = _ticket_branch_locator(registered, driven, repo_map)
 
@@ -7675,16 +7721,23 @@ def production_review_tip_of(registered, driven, repo_map, *, run=None):
             return ("", "")
         clone, branch, default_branch = found
         tip, _proc = push.remote_head(clone, "origin", branch, run=run)
+        if not tip:
+            scanned = scan_origin_ticket_branches(clone, number, run=run)
+            pick = resolve_ticket_branch(number, branch, scanned) if scanned is not None else None
+            if pick is not None and pick != branch:
+                tip, _proc = push.remote_head(clone, "origin", pick, run=run)
         base, _proc = push.remote_head(clone, "origin", default_branch, run=run)
         return (tip, base)
 
     return tip_of
 
 
-def production_resume_worktree_of(registered, driven, repo_map):
+def production_resume_worktree_of(registered, driven, repo_map, *, run=None):
     """The ticket workdir for failed-worker resume journaling, else None.
 
-    Matches the ticket branch against the clone's registered worktrees;
+    Matches the ticket branch against the clone's registered worktrees
+    by ticket number (`run` injects the listing, None reading the
+    host), so a retitled ticket still journals its worktree's state;
     a ticket with no live worktree reads as None, and the resume
     journals nulls instead of refusing.
     """
@@ -7696,11 +7749,17 @@ def production_resume_worktree_of(registered, driven, repo_map):
             return None
         clone, branch, _default = found
         try:
-            trees = gc.registered_worktrees(clone)
+            if run is None:
+                trees = gc.registered_worktrees(clone)
+            else:
+                trees = gc.registered_worktrees(clone, run=run)
         except gc.GcError:
             return None
+        pick = resolve_ticket_branch(number, branch, [name for _, name in trees])
+        if pick is None:
+            return None
         for path, name in trees:
-            if name == branch:
+            if name == pick:
                 return path
         return None
 

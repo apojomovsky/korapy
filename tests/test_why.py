@@ -1284,6 +1284,34 @@ class WorkerLineTest(unittest.TestCase):
         self.assertIn("worker failed: failed, resumed 1 of 3, next try in 8 min", out)
 
 
+class HostWorkerLimitsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-why-limits-")
+        self.addCleanup(self.tmp.cleanup)
+
+    def limits(self, **env):
+        with mock.patch.dict(os.environ, {"KORAPY_CONFIG": os.path.join(self.tmp.name, "missing")}):
+            os.environ.pop("KORAPY_DRIVE_WORKER_RESUME_MAX", None)
+            os.environ.pop("KORAPY_DRIVE_WORKER_RESUME_BACKOFF_S", None)
+            os.environ.update(env)
+            return why._host_worker_limits()
+
+    def test_defaults_without_configuration(self):
+        self.assertEqual(self.limits(), (3, 600))
+
+    def test_custom_limits_resolve_like_the_pass(self):
+        self.assertEqual(
+            self.limits(
+                KORAPY_DRIVE_WORKER_RESUME_MAX="5",
+                KORAPY_DRIVE_WORKER_RESUME_BACKOFF_S="60",
+            ),
+            (5, 60),
+        )
+
+    def test_a_broken_value_falls_back_to_the_default(self):
+        self.assertEqual(self.limits(KORAPY_DRIVE_WORKER_RESUME_MAX="bogus"), (3, 600))
+
+
 def backfill_full_setup(store):
     return why.Setup(
         store=store,
