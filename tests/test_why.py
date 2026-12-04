@@ -1352,19 +1352,36 @@ class BackfillVerdictTest(unittest.TestCase):
         line = self.verdict(used=20)
         self.assertIn("daily bound exhausted (used 20 of 20)", line)
 
-    def test_standdown_from_the_last_pass_names_startable_work(self):
+    def test_no_room_from_the_last_pass_names_the_room(self):
         journal = [
             {
                 "event": "backfill-summary",
                 "released": 0,
                 "held": 4,
-                "skipped": {"startable-exists": 4},
+                "skipped": {"no-room": 4},
                 "free": {"acme": 3},
-                "top": "startable-exists",
+                "proceeding": {"acme": 3},
+                "release_room": {"acme": 0},
+                "top": "no-room",
             }
         ]
         line = self.verdict(journal=journal)
-        self.assertIn("startable work exists", line)
+        self.assertIn("no room", line)
+        self.assertIn("3 proceeding rows", line)
+
+    def test_legacy_summary_without_proceeding_reads_the_free_slots(self):
+        journal = [
+            {
+                "event": "backfill-summary",
+                "released": 0,
+                "held": 4,
+                "skipped": {"no-free-slot": 4},
+                "free": {"acme": 3},
+                "top": "no-free-slot",
+            }
+        ]
+        line = self.verdict(journal=journal)
+        self.assertEqual(line, "held: eligible for backfill, waiting for slot")
 
     def test_red_branch_refuses_with_the_reading(self):
         line = self.verdict(branch_ok={"owner/app": False})

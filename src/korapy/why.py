@@ -863,29 +863,33 @@ def _production_backfill(setup, trackers, number, plan):
         return static
 
 
-def _last_backfill_standdown():
-    """Whether the last pass stood the backfill down for startable work.
+def _last_backfill_proceeding():
+    """The last pass's proceeding rows per project.
 
-    Reads the last `backfill-summary` journal event's stand-down
-    bucket; anything unreadable reads False, so the verdict falls
-    back to the other pass context instead of claiming a stand-down
-    it cannot see.
+    Reads the last `backfill-summary` journal event's proceeding
+    counts; anything unreadable (or an event written before the
+    proceeding counts existed) reads no proceeding rows, so the
+    verdict falls back to the other pass context instead of
+    claiming room it cannot see.
     """
     try:
         from korapy import doctor
 
         tail = doctor.load_journal_tail()
     except Exception:
-        return False
+        return {}
     for entry in reversed(tail or ()):
         if not isinstance(entry, dict) or entry.get("event") != backfill.SUMMARY_EVENT:
             continue
-        skipped = entry.get("skipped")
-        if not isinstance(skipped, dict):
-            return False
-        value = skipped.get("startable-exists", 0)
-        return isinstance(value, int) and not isinstance(value, bool) and value > 0
-    return False
+        proceeding = entry.get("proceeding")
+        if not isinstance(proceeding, dict):
+            return {}
+        return {
+            str(project): count
+            for project, count in proceeding.items()
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0
+        }
+    return {}
 
 
 def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys):
@@ -934,7 +938,7 @@ def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys
         ticket,
         config,
         free_slots=free_slots,
-        startable_exists=_last_backfill_standdown(),
+        proceeding=_last_backfill_proceeding(),
         branch_ok=branch_ok,
         claimed_areas=claimed,
         used_today=used,
