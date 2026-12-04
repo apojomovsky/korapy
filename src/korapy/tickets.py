@@ -502,36 +502,64 @@ def gather(
                 sessions_root=sessions_root,
                 live_workers=live_workers,
             )
-    issues = store.items()
-    pr_rows = [row for row in store.poll_snapshot() if getattr(row, "kind", "") == "pr"]
+    rows = store.poll_snapshot()
+    issues = [row for row in rows if getattr(row, "kind", "issue") == "issue"]
+    pr_rows = [row for row in rows if getattr(row, "kind", "") == "pr"]
     pulls_by_ticket = link_pulls(pr_rows)
     claims = {}
-    for issue in issues:
-        held = store.claim_of(issue.repo, issue.number)
-        if held is not None:
-            claims[(issue.repo, issue.number)] = {
-                "agent": held.agent,
-                "claimed_at": held.claimed_at,
-            }
+    for (repo, number), held in store.claims_all().items():
+        claims[(repo, number)] = {
+            "agent": held.agent,
+            "claimed_at": held.claimed_at,
+        }
+    # One project load for the three joins below: the explicit-caller
+    # paths still behave as before (an unresolvable registry raises
+    # for the repo map, reads empty pairs for the records), so only
+    # the repeated loads go, never the error shapes.
+    registered: list = []
+    maps: dict = {}
+    loaded = False
     if project_by_repo is None:
         registered = projects.load_all()
-        project_by_repo = {}
         maps = repomaps.production_repo_maps(registered)
+        project_by_repo = {}
         for project in registered:
             for tracker in maps.get(project.name, {}).values():
                 project_by_repo.setdefault(tracker, project.name)
+        loaded = True
+    if record_lists is None or live_workers is None:
+        if not loaded:
+            try:
+                registered = projects.load_all()
+                maps = repomaps.production_repo_maps(registered)
+            except Exception:  # noqa: BLE001 - without names nothing is attributable
+                registered, maps = [], {}
     if record_lists is None:
         record_lists = {}
-        try:
-            registered = projects.load_all()
-            maps = repomaps.production_repo_maps(registered)
-        except Exception:  # noqa: BLE001 - without names nothing is attributable
-            maps = {}
         pairs = [(short, tracker) for shorts in maps.values() for short, tracker in shorts.items()]
+        # One spelling per tracker repo: the store keys thousands of
+        # tickets by a handful of repos, so resolve each repo once
+        # instead of re-walking the pairs per ticket.
+        shorts: dict = {}
+        # One session-tree listing: a ticket without a session dir
+        # reads no records, so only listed `<short>-<number>` dirs are
+        # ever opened instead of one failed read per ticket.
+        from korapy import paths as paths_mod
+
+        try:
+            root = sessions_root if sessions_root is not None else paths_mod.sessions_dir()
+            session_names = set(os.listdir(root))
+        except OSError:
+            session_names = set()
         for issue in issues:
-            try:
-                short = reviewrecord.local_repo(issue.repo, pairs)
-            except ValueError:
+            repo = issue.repo
+            if repo not in shorts:
+                try:
+                    shorts[repo] = reviewrecord.local_repo(repo, pairs)
+                except ValueError:
+                    shorts[repo] = None
+            short = shorts[repo]
+            if short is None or f"{short}-{issue.number}" not in session_names:
                 continue
             try:
                 found = reviewrecord.all_records(short, issue.number, sessions_root)
@@ -543,8 +571,6 @@ def gather(
         try:
             from korapy import registry
 
-            registered = projects.load_all()
-            maps = repomaps.production_repo_maps(registered)
             seen = registry.visible(now, registry.config())
         except Exception:  # noqa: BLE001 - an unreadable registry reads no live workers
             live_workers = set()
