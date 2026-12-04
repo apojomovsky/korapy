@@ -33,6 +33,7 @@ runs this after the build.
 
 import fcntl
 import http.server
+import json
 import os
 import pty
 import select
