@@ -319,6 +319,145 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
     }
 }
 
+/// Wrap one detail line to the width on word boundaries, so the
+/// view never truncates a ticket fact with the cut marker: long
+/// lines fold onto the rows below instead. Only a word longer than
+/// the width itself is cut, marked with the shared cut marker. The
+/// line carries no control bytes (the builder cleans every part),
+/// so cells count straight. Widths go through
+/// [`crate::table::display_width`], the one display-column ruler.
+fn wrap_detail_line(line: &str, width: u16, ascii: bool) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let width = (width as usize).max(1);
+    let mut rows = vec![String::new()];
+    let mut taken = 0usize;
+    // A blank line stays one blank row; leading and repeated spaces
+    // never open empty rows.
+    for word in line.split(' ').filter(|word| !word.is_empty()) {
+        let cells = crate::table::display_width(word);
+        if taken + usize::from(taken > 0) + cells > width {
+            if cells > width {
+                // A word longer than the width is the only thing
+                // ever cut: it fills rows to the marker like a
+                // truncated table cell, and the tail rides the
+                // rows below.
+                if taken > 0 {
+                    rows.push(String::new());
+                }
+                let mut rest = word;
+                while crate::table::display_width(rest) > width {
+                    let room = width.saturating_sub(1).max(1);
+                    let mut cut = String::new();
+                    let mut used = 0usize;
+                    for ch in rest.chars() {
+                        let cell = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+                        if !cut.is_empty() && used + cell > room {
+                            break;
+                        }
+                        cut.push(ch);
+                        used += cell;
+                    }
+                    // `cut` always holds at least the first char,
+                    // so the rest shrinks every pass.
+                    let next = &rest[cut.len()..];
+                    rows.last_mut().expect("a row reads").push_str(&cut);
+                    if !next.is_empty() && width >= 2 {
+                        rows.last_mut()
+                            .expect("a row reads")
+                            .push(truncation_mark(ascii));
+                    }
+                    rest = next;
+                    if !rest.is_empty() {
+                        rows.push(String::new());
+                    }
+                }
+                rows.last_mut().expect("a row reads").push_str(rest);
+                taken = crate::table::display_width(rows.last().expect("a row reads"));
+                continue;
+            }
+            rows.push(String::new());
+            taken = 0;
+        }
+        if taken > 0 {
+            rows.last_mut().expect("a row reads").push(' ');
+            taken += 1;
+        }
+        rows.last_mut().expect("a row reads").push_str(word);
+        taken += cells;
+    }
+    rows
+}
+
+/// Draw the needs-you detail view: the item's lines wrapped to the
+/// width on word boundaries (never truncated), the down sentence
+/// once below them like the agent view, the prompt row while a flash
+/// or query reads, and the detail hint bar pinned to the bottom row.
+/// When the wrapped lines overflow the rows left, the last row reads
+/// as the cut marker instead, so a cut is visible rather than
+/// silent.
+fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16, height: u16) {
+    let buffer = frame.buffer_mut();
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let plain = Style::default();
+    let now = app
+        .snapshot
+        .as_ref()
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .and_then(|header| header.now);
+    let mut lines = match app.need_detail.as_ref() {
+        Some(detail) => {
+            crate::home::need_detail_lines(app.snapshot.as_ref(), detail, now, &app.server_addr)
+        }
+        None => vec![crate::words::NEED_GONE.to_string()],
+    };
+    if let Some(down) = down_sentence(app) {
+        lines.push(down);
+    }
+    let prompt = app.prompt_line();
+    let reserved: usize = 1 + usize::from(prompt.is_some());
+    let rows: Vec<String> = lines
+        .iter()
+        .flat_map(|line| wrap_detail_line(line, width, ascii))
+        .collect();
+    let body_h = (height as usize).saturating_sub(reserved);
+    let shown: Vec<String> = if rows.len() > body_h && body_h > 0 {
+        let mut shown: Vec<String> = rows.iter().take(body_h - 1).cloned().collect();
+        shown.push(truncation_mark(ascii).to_string());
+        shown
+    } else {
+        rows.iter().take(body_h).cloned().collect()
+    };
+    for (index, line) in shown.iter().enumerate() {
+        put(
+            buffer,
+            0,
+            index as u16,
+            line,
+            width,
+            if index == 0 { bold } else { plain },
+            ascii,
+            height,
+        );
+    }
+    if height > 0 {
+        if height > 1 {
+            if let Some(line) = &prompt {
+                put(buffer, 0, height - 2, line, width, plain, ascii, height);
+            }
+        }
+        put(
+            buffer,
+            0,
+            height - 1,
+            &crate::keys::hint_text_detail(width),
+            width,
+            plain,
+            ascii,
+            height,
+        );
+    }
+}
+
 /// The `--plain` print: the Home view once as plain lines (title,
 /// verdict, chips, data-problem lines and both panes, but no hint
 /// bar: a one-shot print names no keys), plus the footer sentence
@@ -477,6 +616,10 @@ pub fn draw_home<B: Backend>(
         let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
         if app.screen == crate::app::Screen::Agent {
             draw_agent(frame, app, ascii, width, height);
+            return;
+        }
+        if app.screen == crate::app::Screen::Detail {
+            draw_detail(frame, app, ascii, width, height);
             return;
         }
         let prompt = app.prompt_line();
@@ -1323,6 +1466,140 @@ mod tests {
             "{name}: the hint bar stays fixed on the bottom row, got {lines:?}"
         );
         check_screen(name, &out);
+    }
+
+    #[test]
+    fn detail_lines_wrap_on_word_boundaries() {
+        // Words ride whole onto the next row; only a word longer
+        // than the width is cut, marked with the shared marker.
+        assert_eq!(
+            wrap_detail_line("aaa bbb ccc", 7, false),
+            vec!["aaa bbb".to_string(), "ccc".to_string()]
+        );
+        assert_eq!(
+            wrap_detail_line("An Options block", 10, false),
+            vec!["An Options".to_string(), "block".to_string()]
+        );
+        assert_eq!(
+            wrap_detail_line("abcdefghij", 4, false),
+            vec!["abc…".to_string(), "def…".to_string(), "ghij".to_string()]
+        );
+        assert_eq!(
+            wrap_detail_line("abcdefghij", 4, true),
+            vec!["abc~".to_string(), "def~".to_string(), "ghij".to_string()]
+        );
+        assert_eq!(wrap_detail_line("", 10, false), vec![String::new()]);
+        assert_eq!(
+            wrap_detail_line("abc", 10, false),
+            vec!["abc".to_string()],
+            "a short line stays one row"
+        );
+        assert_eq!(
+            wrap_detail_line("ab", 1, false),
+            vec!["a".to_string(), "b".to_string()],
+            "at one column a word splits across rows with no room to mark"
+        );
+    }
+
+    /// One Decision detail screen through the real draw path: the
+    /// fixture app (a live read, 3 s old) with the decision open, at
+    /// a size. The buffer is the same `draw_home` the main loop
+    /// calls, so the pinned screens show what the terminal shows. The
+    /// detail carries no glyphs, so the unicode render is already
+    /// ASCII by construction.
+    fn detail_screen(width: u16, height: u16, name: &str) {
+        use crate::home::NeedDetail;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.screen = crate::app::Screen::Detail;
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.need_detail = Some(NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#38".to_string(),
+        });
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        // The ticket facts reach the buffer: the header, the full
+        // title, the ref, the server-sent ticket URL above the
+        // dashboard URL, and the answer command that pastes, plus
+        // the yank key on the pinned bar.
+        for marker in [
+            "Decision repo-a#38",
+            "Choose a cache layout",
+            "Ticket: repo-a#38",
+            "Ticket URL: https://example.com/repo-a/38",
+            "Dashboard: http://127.0.0.1:8420/#/t/repo-a/38",
+            "Answer: gh issue view 38 -R repo-a",
+            "y yank",
+        ] {
+            assert!(
+                out.contains(marker),
+                "{name}: the buffer keeps {marker:?}, got {out:?}"
+            );
+        }
+        assert!(
+            !out.contains('\u{2026}') && !out.contains('~'),
+            "{name}: nothing truncates in this view, got {out:?}"
+        );
+        assert!(
+            out.is_ascii(),
+            "{name}: the detail screen stays ASCII, got {out:?}"
+        );
+        check_screen(name, &out);
+    }
+
+    /// A small detail screen says the cut out loud: a decision with
+    /// a long title at 40x12 overflows the rows left, so the last
+    /// body row reads as the cut marker instead of a silent cut.
+    #[test]
+    fn a_small_detail_screen_marks_the_cut() {
+        use crate::home::NeedDetail;
+        use crate::model::Section;
+        let mut doc = fixture_snapshot();
+        if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
+            if let Some(item) = needs.items.first_mut() {
+                item.title = Some(
+                    "a very long title that keeps going past the width \
+                     of the narrowest screen, word after word"
+                        .to_string(),
+                );
+            }
+        }
+        let mut app = App::default();
+        app.snapshot = Some(doc);
+        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.screen = crate::app::Screen::Detail;
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.need_detail = Some(NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#38".to_string(),
+        });
+        for (ascii, mark) in [(false, "…"), (true, "~")] {
+            let mut terminal = backend(40, 12);
+            draw_home(&mut terminal, &app, ascii).unwrap();
+            let out = rendered(&terminal);
+            let body: Vec<&str> = out.lines().take(11).collect();
+            assert_eq!(body.len(), 11, "the frame fills its rows, got {out:?}");
+            assert_eq!(
+                body[10].trim(),
+                mark,
+                "the last body row marks the cut, got {out:?}"
+            );
+            assert!(
+                out.contains("Decision repo-a#38"),
+                "the header still reads, got {out:?}"
+            );
+        }
+    }
+
+    /// The Decision detail matrix: 80x24 and 120x40, pinned under
+    /// `tests/screens/` beside the Home matrix.
+    #[test]
+    fn decision_detail_screens_pin_the_matrix() {
+        detail_screen(80, 24, "detail-80x24.txt");
+        detail_screen(120, 40, "detail-120x40.txt");
     }
 
     /// The T2 Home matrix: 80x24, 120x40, 60x20 and 40x12, each
