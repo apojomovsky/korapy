@@ -11,9 +11,10 @@ table, the exemption set against the layering test's ``SEAMS``, and
 the live behavior on fixture files through the locked ruff binary.
 """
 
+import os
 import pathlib
-import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -125,11 +126,17 @@ class SeamAgreementTest(unittest.TestCase):
 
 
 def locked_ruff():
-    """The locked ruff binary, or a failed test naming the fix."""
-    ruff = shutil.which("ruff")
-    if ruff is None:
-        raise AssertionError("no ruff on PATH (run: make bootstrap)")
-    return ruff
+    """The locked ruff binary, beside the running interpreter.
+
+    The suite runs through ``uv run --locked``, so the interpreter's
+    directory is the locked environment: resolving ruff there checks
+    the binary ``make lint`` uses, never whatever ``ruff`` names on
+    PATH. A missing binary fails naming the fix.
+    """
+    ruff = pathlib.Path(sys.executable).parent / "ruff"
+    if not (ruff.is_file() and os.access(ruff, os.X_OK)):
+        raise AssertionError(f"no ruff beside {sys.executable} (run: make bootstrap)")
+    return str(ruff)
 
 
 def run_ruff(*args):
@@ -173,6 +180,13 @@ class RuffBehaviorTest(unittest.TestCase):
     def test_the_checker_is_the_locked_one(self):
         proc = subprocess.run([locked_ruff(), "--version"], capture_output=True, text=True)
         self.assertEqual(proc.stdout.strip(), f"ruff {locked_pin()}")
+
+    def test_the_checker_resolves_beside_the_running_interpreter(self):
+        self.assertEqual(
+            pathlib.Path(locked_ruff()).parent,
+            pathlib.Path(sys.executable).parent,
+            "locked ruff comes from the locked environment, never from PATH",
+        )
 
 
 def locked_pin():
