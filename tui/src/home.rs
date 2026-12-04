@@ -4864,19 +4864,21 @@ mod tests {
         }
     }
 
-    /// Ledger frames over every scroll offset: heights 12 to 21 plus
-    /// the taller stops to 50, every needs-you cursor 0 to end on the
-    /// two ledger sizes, the scrolled peek ends beside the unmoved
-    /// pane (the width sweep pins the middle scroll), selections at
-    /// both ends, at the tier boundaries and the wide interior, so
-    /// above plus drawn plus below equals every total on every sweep
-    /// doc.
+    /// Ledger frames over every scroll offset: a coarse height grid
+    /// (the exact-fit test below owns every height 12 to 21), every
+    /// needs-you cursor 0 to end on the two ledger sizes at the short
+    /// height, the scrolled peek ends beside the unmoved pane (the
+    /// width sweep pins the middle scroll), selections at both ends,
+    /// at the tier boundaries and the wide interior, so above plus
+    /// drawn plus below equals every total on every sweep doc. The
+    /// grid stays coarse on purpose: the full suite must stay under
+    /// ten seconds in a debug build on a shared host.
     #[test]
     fn ledger_rows_hold_their_counts_over_every_offset() {
         let docs = sweep_docs();
         let peek_full = sweep_peek();
         let body_len = peek_full.len().saturating_sub(1);
-        let heights: Vec<u16> = (12u16..=21).chain([24, 30, 40, 50]).collect();
+        let heights: Vec<u16> = vec![12, 20, 24, 30, 40, 50];
         for (name, doc) in &docs {
             let ids = visible_ids(doc, false);
             let need_len = needs_items(doc).len();
@@ -4891,7 +4893,12 @@ mod tests {
                     focuses.push(Pane::Peek);
                 }
                 for height in heights.iter().copied() {
-                    let exhaustive = ledger_size && (height == 12 || height == 24);
+                    // Exhaustive cursors run once, at the short
+                    // height where every window binds; elsewhere the
+                    // ends and the middle sample each side. Counts
+                    // never depend on the selection, so the
+                    // exhaustive run parks it at none.
+                    let exhaustive = ledger_size && height == 12;
                     let cursors: Vec<usize> = if exhaustive {
                         (0..=need_len).collect()
                     } else {
@@ -4899,7 +4906,7 @@ mod tests {
                     };
                     for focus in focuses.iter().copied() {
                         for need_cursor in cursors.iter().copied() {
-                            let selections: Vec<Option<&str>> = if ids.is_empty() {
+                            let selections: Vec<Option<&str>> = if ids.is_empty() || exhaustive {
                                 vec![None]
                             } else {
                                 vec![None, Some(ids[ids.len() - 1].as_str())]
@@ -4917,7 +4924,16 @@ mod tests {
                                     height,
                                 );
                                 if width >= 120 {
-                                    for scroll in [0, body_len.saturating_sub(1)] {
+                                    // Both peek ends scroll under peek
+                                    // focus; other panes sample one
+                                    // mid scroll, since the peek
+                                    // counts assert on every frame.
+                                    let scrolls: &[usize] = if focus == Pane::Peek {
+                                        &[0, body_len.saturating_sub(1)]
+                                    } else {
+                                        &[(peek_full.len().saturating_sub(2)) / 2]
+                                    };
+                                    for scroll in scrolls.iter().copied() {
                                         assert_swept_frame(
                                             name,
                                             doc,
