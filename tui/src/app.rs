@@ -425,14 +425,18 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             // A resize can strand focus where no block draws (120 to
             // 80 with Peek focused leaves no heavy underline until
             // `Esc`): move focus to the nearest drawn pane, probed on
-            // the same lines the frame lays out.
-            let peek = peek_probe_lines(app);
-            crate::home::ensure_focus_visible(
-                &mut app.home,
-                app.snapshot.as_ref(),
-                app.selected.as_deref(),
-                &peek,
-            );
+            // the same lines the frame lays out. Home only: the agent
+            // view always draws the peek, so a Home-layout probe must
+            // never demote the focus it restores on return.
+            if app.screen == Screen::Home {
+                let peek = peek_probe_lines(app);
+                crate::home::ensure_focus_visible(
+                    &mut app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    &peek,
+                );
+            }
             Vec::new()
         }
     }
@@ -3326,6 +3330,32 @@ mod tests {
             app.home.focus,
             crate::layout::Pane::Peek,
             "a stranded Peek focus moves on resize"
+        );
+    }
+
+    #[test]
+    fn a_resize_on_the_agent_view_keeps_the_home_focus() {
+        // The agent view always draws the peek, so a resize there
+        // must never run the Home-layout probe: it would demote a
+        // Peek focus that Home restores on return.
+        let mut app = app_with_snapshot();
+        app.screen = Screen::Agent;
+        app.home.focus = crate::layout::Pane::Peek;
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 80,
+                    height: 24
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(app.home.view_width, 80);
+        assert_eq!(
+            app.home.focus,
+            crate::layout::Pane::Peek,
+            "an agent-view resize keeps the Home focus"
         );
     }
 
