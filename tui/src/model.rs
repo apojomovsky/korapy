@@ -275,6 +275,17 @@ pub struct AgentRow {
     /// as no reading until the server sends it.
     #[serde(default)]
     pub status: Option<String>,
+    /// The server's running-long verdict for the `RUNNING` column
+    /// (schema 13): true when the run passed its typical time, so
+    /// the TUI marks the row and never derives the verdict itself.
+    /// Absent on older schemas; no row reads long then.
+    #[serde(default)]
+    pub long: Option<bool>,
+    /// The typical run time in seconds for this project's role
+    /// (schema 13): the detail clause names it when the server
+    /// sends it. Absent on older schemas.
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub typical_s: Option<f64>,
 }
 
 /// The needs-you verdict: counts and one plain sentence.

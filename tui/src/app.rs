@@ -517,11 +517,35 @@ pub fn check_version(doc: &VersionDoc) -> VersionCheck {
     }
 }
 
+/// The matches the current screen can land on: the Agents screen
+/// never draws needs-you rows, so `/` there jumps between agent
+/// rows only and the prompt never counts an invisible hit. A
+/// needs-only query on Agents moves nothing.
+fn screen_hits(app: &App) -> Vec<search::Hit> {
+    let hits = search::matches_for(
+        app.snapshot.as_ref(),
+        &app.search.query,
+        app.home.fold_ended,
+    );
+    if app.screen == Screen::Agents {
+        hits.into_iter()
+            .filter(|hit| matches!(hit, search::Hit::Agent(_)))
+            .collect()
+    } else {
+        hits
+    }
+}
+
 /// Move the cursor and the selection onto one search hit: a
 /// needs-you hit focuses Needs you at its index, an agent hit
 /// focuses Running now at its id. Selection keys on ids, never row
 /// indexes, so the jump survives refetches like every other motion.
+/// A needs-you hit on the Agents screen lands nowhere: the table is
+/// the one focus, and it draws no such row.
 fn apply_hit(app: &mut App, hit: &search::Hit) {
+    if app.screen == Screen::Agents && matches!(hit, search::Hit::Need(_)) {
+        return;
+    }
     match hit {
         search::Hit::Need(index) => {
             app.home.focus = crate::layout::Pane::NeedsYou;
@@ -538,11 +562,7 @@ fn apply_hit(app: &mut App, hit: &search::Hit) {
 /// one, keeping the rows exactly as the snapshot sent them. An empty
 /// query (or no snapshot) jumps nowhere.
 fn rejump(app: &mut App) {
-    let hits = search::matches_for(
-        app.snapshot.as_ref(),
-        &app.search.query,
-        app.home.fold_ended,
-    );
+    let hits = screen_hits(app);
     app.search.current = 0;
     if let Some(hit) = hits.first() {
         apply_hit(app, hit);
@@ -552,11 +572,7 @@ fn rejump(app: &mut App) {
 /// Step the current search match forward (`n`) or back (`N`),
 /// wrapping around the list. Never hides or re-sorts rows.
 fn step_match(app: &mut App, forward: bool) -> Vec<Effect> {
-    let hits = search::matches_for(
-        app.snapshot.as_ref(),
-        &app.search.query,
-        app.home.fold_ended,
-    );
+    let hits = screen_hits(app);
     if hits.is_empty() {
         return Vec::new();
     }
@@ -1375,11 +1391,7 @@ impl App {
         if self.search.query.is_empty() {
             return None;
         }
-        let hits = search::matches_for(
-            self.snapshot.as_ref(),
-            &self.search.query,
-            self.home.fold_ended,
-        );
+        let hits = screen_hits(self);
         if hits.is_empty() {
             return Some(words::search_no_match_line(&self.search.query));
         }
@@ -4323,6 +4335,56 @@ mod tests {
         assert_eq!(app.home.focus, Pane::Agents);
         assert_eq!(app.prompt_line(), None);
         assert_eq!(press(&mut app, "n"), Vec::new(), "no query, no jump");
+    }
+
+    #[test]
+    fn search_on_agents_ignores_needs_you_hits() {
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, NeedsYouItem, Section};
+        let mut app = App {
+            snapshot: Some(Snapshot {
+                needs_you: Some(Section::Data(crate::model::NeedsYou {
+                    items: vec![NeedsYouItem {
+                        kind: Some("decision".to_string()),
+                        ref_: Some("repo-a#38".to_string()),
+                        title: Some("Choose a cache layout".to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+                agents: Some(Section::Data(vec![AgentRow {
+                    id: Some("agent-a9".to_string()),
+                    repo: Some("repo-a".to_string()),
+                    number: Some(41),
+                    role: Some("worker".to_string()),
+                    status: Some("running".to_string()),
+                    ..Default::default()
+                }])),
+                ..Default::default()
+            }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
+            selected: Some("agent-a9".to_string()),
+            screen: Screen::Agents,
+            ..Default::default()
+        };
+        app.home.focus = Pane::Agents;
+        app.home.fold_ended = false;
+        // `cache` names only the needs-you item: on Agents the query
+        // matches nothing, moves nothing and says so, instead of
+        // jumping to an invisible Home row.
+        assert_eq!(press(&mut app, "/"), Vec::new());
+        for key in ["c", "a", "c", "h", "e"] {
+            assert_eq!(press(&mut app, key), Vec::new());
+        }
+        assert_eq!(app.selected.as_deref(), Some("agent-a9"));
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.prompt_line().as_deref(), Some("/cache (no matches)"));
+        assert_eq!(press(&mut app, "n"), Vec::new());
+        assert_eq!(app.selected.as_deref(), Some("agent-a9"));
+        assert_eq!(app.search.current, 0);
     }
 
     #[test]

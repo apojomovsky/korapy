@@ -211,7 +211,9 @@ since when:
   titles), then one counts line with the host cap and the per-role
   and per-project counts (`5 agents (of 6): 4 workers, 1 reviewer`
   `| proj-a 4, proj-b 1`); the cap reads only when the
-  snapshot carries it. Failed and lost agents count as rows;
+  snapshot carries it, and rows the server marks running-long
+  append `▲ 2 running long` (`^` under `--ascii`). Failed and
+  lost agents count as rows;
   ended agents fold under `za` exactly like on Home. The header
   counts what the snapshot sends today; per-role and per-project
   counts from the server (and its slot cap word) light up when
@@ -219,7 +221,9 @@ since when:
   itself.
 - **Columns.** `TICKET` (8, the short ref, cut from the left so the
   number survives), `PROJECT` (10, cut at the end), `ROLE` (8),
-  `STARTED BY` (11), `RUNNING` (7, right-aligned), `MODEL` (12,
+  `STARTED BY` (11), `RUNNING` (7, right-aligned, `▲ ` plus at
+  most five characters when the server marks the row long, `^ `
+  under `--ascii`), `MODEL` (12,
   the provider prefix stripped), `DOING` (flex, min 14, the last
   activity note, `·` when empty, `-` under `--ascii`), `TITLE`
   (flex, min 20). As the screen narrows the columns drop in this
@@ -244,10 +248,14 @@ since when:
   `started_at`, never the machine clock; no value is invented.
 - **Detail line.** The fixed foot of the table follows the
   selection: a live row names its doing, model and id
-  (`doing <activity>   model <model>   id <id>`); a lost, failed
+  (`doing <activity>   model <model>   id <id>`), led by
+  `why running long: <project> <roles> typically take <dur>`
+  when the server marks the row long (the typical time only
+  when the server sends it); a lost, failed
   or ended row names its status word and when it was last seen
   (`✕ failed, last seen 3d04`, `?` with no reading). The
-  running-long clause reads only when the server sends it.
+  running-long clause reads only when the server sends the
+  verdict, so it stays out on older schemas.
 - **Peek.** Below the table on wide, tall screens (120x40 and
   up) `p` opens the peek and pins follow to the selection,
   exactly like Home; under that the table owns every row. The
@@ -467,7 +475,9 @@ The never-derive rule, enforced there:
 - Every field the server sends arrives ready made and is only
   formatted: the per-agent status word `status` (new in T0,
   section 1.1; the only agent state word the TUI prints), `derived`,
-  `idle_s`, `doing`, `command` and `command_age_s` per agent,
+  `idle_s`, `doing`, `activity` (schema 13), the running-long
+  verdict `long` with its `typical_s` (schema 13),
+  `command` and `command_age_s` per agent,
   `state` (which may read `stale`, read but never printed: `stale`
   and `stalled` stay under the section 2.5 ban),
   `fleet_header.stale_s` when the snapshot stamps it (the
@@ -632,13 +642,13 @@ from the one key table in section 6, rule 3):
 | `j`, `k`, Down, Up | move the selection by one row; counts work (`5j`) |
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
-| `Tab`, `Shift-Tab`, `h`, `l` | move pane focus (Needs you, Running now, Peek, Limits) |
+| `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
 | `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view, and an Agents-screen row opens it too (`Esc` there returns to Agents) |
 | `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds; on the Agents screen, yank the ticket reference the row shows |
 | `Esc` | close overlays, the agent view and the detail view; never quits |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`); on the Agents screen, open the peek below the table (120x40 and up) and pin follow |
 | `za` | fold or unfold the ended rows |
-| `gn`, `ga`, `gp` | jump to Needs you, Running now, Peek (`n` stays `next match` as in vim) |
+| `gn`, `ga`, `gp` | on Home, jump to Needs you, Running now, Peek (`n` stays `next match` as in vim); quiet on the Agents screen, which keeps the one focus |
 | `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match |
 | `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:agents`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
 | `r` | refetch the snapshot and the peek now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |

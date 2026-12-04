@@ -127,7 +127,7 @@ rows name the keys that act on a ticket:
 | --- | --- |
 | `Enter` on a needs-you item | open what the row names: jump to its agent row first (`Enter open`), open the detail view for an item with no agent row (`Enter details`), park on Limits for a limit item (`Enter limits`); where Enter does nothing the hint bar names no Enter |
 | the detail view | shows the full title, the ticket ref, the ticket URL the server sends (only `http(s)`, never a built forge URL) above the dashboard URL (under the polled address), the why and do lines in full, the label that put a decision here, its age, and `gh issue view <number> -R <repo>`; `Enter` stays quiet there, `Esc` returns |
-| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds |
+| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds; on the Agents screen, yank the ticket reference the row shows |
 
 ## Release
 

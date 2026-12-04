@@ -1958,7 +1958,7 @@ mod tests {
     /// Stored under `tests/screens/` beside the Home matrix; the
     /// author reads each stored screen against the maintainer's
     /// table (ticket, project, role, started-by, running, title).
-    fn agents_screen(width: u16, height: u16, ascii: bool, name: &str) {
+    fn agents_screen(width: u16, height: u16, ascii: bool, nocolor: bool, name: &str) {
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
         app.footer = Some(Footer::Ok {
@@ -2046,17 +2046,28 @@ mod tests {
                 "{name}: the dead row keeps its mark, got {out:?}"
             );
         }
+        if nocolor {
+            assert!(
+                !out.contains('\u{1b}'),
+                "{name}: no colour codes reach a nocolor screen, got {out:?}"
+            );
+        }
         check_screen(name, &out);
     }
 
-    /// The Agents matrix: 80x24 and 120x40, in unicode and ASCII.
-    /// The author reads each stored screen.
+    /// The Agents matrix: 80x24 and 120x40, in unicode, ASCII and
+    /// `NO_COLOR` (which matches its unicode twin by construction:
+    /// the text buffer carries no colour, so the nocolor run pins
+    /// the same cells plus the absence of escape bytes). The author
+    /// reads each stored screen.
     #[test]
     fn agents_screens_pin_the_table() {
-        agents_screen(80, 24, false, "agents-80x24-unicode.txt");
-        agents_screen(80, 24, true, "agents-80x24-ascii.txt");
-        agents_screen(120, 40, false, "agents-120x40-unicode.txt");
-        agents_screen(120, 40, true, "agents-120x40-ascii.txt");
+        agents_screen(80, 24, false, false, "agents-80x24-unicode.txt");
+        agents_screen(80, 24, true, false, "agents-80x24-ascii.txt");
+        agents_screen(120, 40, false, false, "agents-120x40-unicode.txt");
+        agents_screen(120, 40, true, false, "agents-120x40-ascii.txt");
+        agents_screen(80, 24, false, true, "agents-80x24-nocolor.txt");
+        agents_screen(120, 40, false, true, "agents-120x40-nocolor.txt");
     }
 
     /// A down app: the fixture snapshot with the last-good age, so

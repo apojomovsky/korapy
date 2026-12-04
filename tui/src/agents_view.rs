@@ -183,6 +183,13 @@ pub struct AgentLine {
     pub last_seen: Option<f64>,
     /// The `RUNNING` word, `?` with no reading.
     pub running: String,
+    /// The server's running-long verdict for this row (schema 13):
+    /// true marks the `RUNNING` cell and the detail clause, and the
+    /// TUI never derives it itself.
+    pub long: bool,
+    /// The typical run time in seconds for this project's role
+    /// (schema 13), when the server sends one.
+    pub typical_s: Option<f64>,
     /// The short model word.
     pub model: String,
     /// The last activity note (may be empty): the server's
@@ -231,6 +238,8 @@ pub fn build_lines(snapshot: &Snapshot) -> Vec<AgentLine> {
                 started_at: row.started_at.filter(|stamp| stamp.is_finite()),
                 last_seen: row.last_seen.filter(|stamp| stamp.is_finite()),
                 running: format_running(row.started_at, now),
+                long: row.long.unwrap_or(false),
+                typical_s: row.typical_s.filter(|stamp| stamp.is_finite()),
                 model: short_model(row.model.as_deref()),
                 doing: crate::render::clean(
                     row.activity
@@ -252,7 +261,9 @@ pub fn build_lines(snapshot: &Snapshot) -> Vec<AgentLine> {
 /// together here; the caller partitions them after, so a sort never
 /// mixes a dead row above a live one. The sort is stable: ties keep
 /// snapshot order, reversed or not, since the reverse flips the
-/// comparison, never the stability.
+/// comparison, never the stability. Rows with no reading (`?`) pin
+/// last in both directions: the screen never invents a run time to
+/// sort them by.
 pub fn sort_lines(lines: &mut [AgentLine], sort: SortKey, reverse: bool) {
     let flip: fn(std::cmp::Ordering) -> std::cmp::Ordering = if reverse {
         std::cmp::Ordering::reverse
@@ -261,12 +272,11 @@ pub fn sort_lines(lines: &mut [AgentLine], sort: SortKey, reverse: bool) {
     };
     match sort {
         SortKey::Running => {
-            lines.sort_by(|a, b| {
-                flip(
-                    b.running_secs
-                        .unwrap_or(0)
-                        .cmp(&a.running_secs.unwrap_or(0)),
-                )
+            lines.sort_by(|a, b| match (a.running_secs, b.running_secs) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, _) => std::cmp::Ordering::Greater,
+                (_, None) => std::cmp::Ordering::Less,
+                (Some(x), Some(y)) => flip(y.cmp(&x)),
             });
         }
         SortKey::Ticket => {
@@ -445,8 +455,10 @@ fn role_part(role: &str, count: usize) -> String {
 /// The header counts line: `9 agents (of 10): 7 workers, 2 reviewers
 /// | proj-a 7, proj-b 2`. Roles lead sorted by count then name,
 /// projects follow the same order. `0 agents` names no parts; the
-/// host cap reads only when the snapshot carries it.
-pub fn header_line(snapshot: &Snapshot) -> String {
+/// host cap reads only when the snapshot carries it. Rows the server
+/// marks running-long append `▲ 2 running long` (`^` under
+/// `--ascii`); with no long row the line carries no such clause.
+pub fn header_line(snapshot: &Snapshot, ascii: bool) -> String {
     let lines = build_lines(snapshot);
     let total = lines.len();
     let mut out = if total == 1 {
@@ -486,6 +498,11 @@ pub fn header_line(snapshot: &Snapshot) -> String {
             .collect::<Vec<_>>()
             .join(", "),
     );
+    let longs = lines.iter().filter(|line| line.long).count();
+    if longs > 0 {
+        let mark = if ascii { "^" } else { "▲" };
+        out.push_str(&format!(" | {mark} {longs} running long"));
+    }
     out
 }
 
@@ -590,18 +607,40 @@ impl ColumnId {
         }
     }
 
+    /// The long-runner mark for one row: the design's `▲` (`^`
+    /// under `--ascii`, the warning glyph's pair) when the server
+    /// sends the verdict, else no mark. The mark plus at most five
+    /// duration characters fits the fixed `RUNNING` column.
+    fn long_mark(line: &AgentLine, ascii: bool) -> &'static str {
+        if !line.long {
+            return "";
+        }
+        // The warning glyph's pair, pinned beside it by the test
+        // below, so the mark never drifts from the table.
+        debug_assert_eq!(
+            glyphs::glyph("warning").map(|g| (g.unicode, g.ascii)),
+            Some(('▲', '^'))
+        );
+        if ascii {
+            "^ "
+        } else {
+            "▲ "
+        }
+    }
+
     /// The cell text of one row for this column. Dead and ended rows
     /// carry the glyph and word Home uses in front of the title, so
     /// the mark is never cut away with a narrowed ticket. A row with
     /// no doing reads the empty marker (`·`, `-` under `--ascii`),
-    /// never a blank the eye skips.
+    /// never a blank the eye skips. A running-long row prefixes its
+    /// run time with the long mark, never a derived verdict.
     fn cell(self, line: &AgentLine, ascii: bool) -> String {
         match self {
             ColumnId::Ticket => line.ticket.clone(),
             ColumnId::Project => line.project.clone(),
             ColumnId::Role => line.role.clone(),
             ColumnId::StartedBy => line.started_by.to_string(),
-            ColumnId::Running => line.running.clone(),
+            ColumnId::Running => format!("{}{}", Self::long_mark(line, ascii), line.running),
             ColumnId::Model => line.model.clone(),
             ColumnId::Doing => {
                 if line.doing.is_empty() {
@@ -734,6 +773,14 @@ fn window_blocks(
         .collect()
 }
 
+/// The agent rows in a window: divider blocks carry no agent id, so
+/// the `N more` overflow count names hidden agents, never dividers
+/// (a short terminal hiding two groups reports the hidden rows, not
+/// the hidden rules).
+fn agent_row_count(blocks: &[RowBlock]) -> usize {
+    blocks.iter().filter(|block| !block.id.is_empty()).count()
+}
+
 /// The folded-ended label for the bottom border: the ended glyph and
 /// word Home uses, the folded count and the unfold key.
 fn folded_label(hidden: usize, ascii: bool) -> String {
@@ -772,10 +819,13 @@ fn divider_text(status: &str, count: usize, ascii: bool) -> String {
 
 /// The fixed detail line at the foot of the table, for the selected
 /// row. A live row names what it is doing, its model and its id; a
-/// lost, failed or ended row names its status word and when it was
-/// last seen (from the snapshot's own clock, `?` with no reading).
-/// The running-long clause reads only when the server sends it, so
-/// it stays out until that schema lands.
+/// live row the server marks running-long leads with why
+/// (`why running long: <project> <roles> typically take <dur>`,
+/// the typical time only when the server sends one). A lost, failed
+/// or ended row names its status word and when it was last seen
+/// (from the snapshot's own clock, `?` with no reading). The
+/// running-long clause reads only when the server sends the
+/// verdict, so it stays out on older schemas.
 pub fn detail_line(selected: Option<&AgentLine>, now: Option<f64>, ascii: bool) -> Option<String> {
     let line = selected?;
     if line.live {
@@ -784,10 +834,28 @@ pub fn detail_line(selected: Option<&AgentLine>, now: Option<f64>, ascii: bool) 
         } else {
             line.doing.clone()
         };
-        Some(format!(
+        let mut out = String::new();
+        if line.long {
+            out.push_str("why running long");
+            if let Some(typical) = line.typical_s.filter(|t| t.is_finite() && *t >= 0.0) {
+                let roles = if line.role.contains(' ') {
+                    line.role.clone()
+                } else {
+                    format!("{}s", line.role)
+                };
+                out.push_str(&format!(
+                    ": {} {roles} typically take {}",
+                    line.project,
+                    format_running_secs(typical as u64)
+                ));
+            }
+            out.push_str("   ");
+        }
+        out.push_str(&format!(
             "doing {}   model {}   id {}",
             doing, line.model, line.id
-        ))
+        ));
+        Some(out)
     } else {
         let seen = match (line_status_seen(line), now) {
             (Some(seen_at), Some(now)) if seen_at.is_finite() && now.is_finite() => {
@@ -915,7 +983,7 @@ pub fn agents_frame(
     };
     let agents_ok = matches!(&doc.agents, Some(Section::Data(_)));
     let counts = if agents_ok {
-        header_line(doc)
+        header_line(doc, ascii)
     } else {
         words::AGENTS_FAILED.to_string()
     };
@@ -982,7 +1050,7 @@ pub fn agents_frame(
         }
         let cursor = selected.and_then(|id| blocks.iter().position(|b| b.id == id));
         let shown = window_blocks(&blocks, cursor, cap, 2);
-        let more = blocks.len().saturating_sub(shown.len());
+        let more = agent_row_count(&blocks).saturating_sub(agent_row_count(&shown));
         let mut selected_at = None;
         for block in &shown {
             if !block.id.is_empty()
@@ -1064,7 +1132,7 @@ pub fn agents_frame(
     }
     let cursor = selected.and_then(|id| blocks.iter().position(|b| b.id == id));
     let shown = window_blocks(&blocks, cursor, cap, 1);
-    let more = blocks.len().saturating_sub(shown.len());
+    let more = agent_row_count(&blocks).saturating_sub(agent_row_count(&shown));
     let mut selected_at = None;
     for block in &shown {
         if !block.id.is_empty()
@@ -1167,7 +1235,7 @@ pub fn agents_plain_lines(
         lines.push(words::AGENTS_FAILED.to_string());
         return lines;
     }
-    lines.push(header_line(doc));
+    lines.push(header_line(doc, ascii));
     let (rows, _) = visible_lines(doc, sort, reverse, false);
     let cols = shown_columns(usize::MAX, &rows);
     lines.push(
@@ -1456,6 +1524,61 @@ mod tests {
     }
 
     #[test]
+    fn rows_without_a_reading_pin_last_in_both_directions() {
+        let mut unknown = full_row(
+            "agent-?", "proj-a", "repo-a", 9, "worker", "running", 100.0, "No stamp",
+        );
+        unknown.started_at = None;
+        let doc = doc_with(
+            vec![
+                unknown,
+                full_row(
+                    "agent-a", "proj-a", "repo-a", 1, "worker", "running", 100.0, "Short",
+                ),
+                full_row(
+                    "agent-c", "proj-a", "repo-a", 3, "worker", "running", 50.0, "Long",
+                ),
+            ],
+            1000.0,
+        );
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        let ids: Vec<&str> = rows.iter().map(|line| line.id.as_str()).collect();
+        assert_eq!(ids, vec!["agent-c", "agent-a", "agent-?"]);
+        assert_eq!(rows[2].running, "?");
+        let (rows, _) = visible_lines(&doc, SortKey::Running, true, true);
+        let ids: Vec<&str> = rows.iter().map(|line| line.id.as_str()).collect();
+        // Reversed still pins the unread row last: the screen invents
+        // no run time to head the table with.
+        assert_eq!(ids, vec!["agent-a", "agent-c", "agent-?"]);
+    }
+
+    #[test]
+    fn the_long_mark_mirrors_the_warning_glyph_pair() {
+        assert_eq!(
+            crate::glyphs::glyph("warning").map(|g| (g.unicode, g.ascii)),
+            Some(('▲', '^')),
+            "the long mark never drifts from the table"
+        );
+        let mut long = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        long.long = Some(true);
+        let doc = doc_with(vec![long], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(ColumnId::Running.cell(&rows[0], false), "▲ 15m");
+        assert_eq!(ColumnId::Running.cell(&rows[0], true), "^ 15m");
+        let plain = doc_with(
+            vec![full_row(
+                "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+            )],
+            1000.0,
+        );
+        let (rows, _) = visible_lines(&plain, SortKey::Running, false, true);
+        assert_eq!(ColumnId::Running.cell(&rows[0], false), "15m");
+        assert_eq!(ColumnId::Running.cell(&rows[0], true), "15m");
+    }
+
+    #[test]
     fn ticket_project_and_role_sorts_keep_snapshot_order_on_ties() {
         let doc = doc_with(
             vec![
@@ -1576,7 +1699,7 @@ mod tests {
             1000.0,
         );
         assert_eq!(
-            header_line(&doc),
+            header_line(&doc, false),
             "3 agents: 2 workers, 1 reviewer | proj-a 2, proj-b 1"
         );
         assert_eq!(host_cap(&doc), None);
@@ -1591,14 +1714,49 @@ mod tests {
             1000.0,
         );
         doc.capacity = Some(Section::Data(serde_json::json!({"total_cap": 10})));
-        assert_eq!(header_line(&doc), "1 agent (of 10): 1 worker | proj-a 1");
+        assert_eq!(
+            header_line(&doc, false),
+            "1 agent (of 10): 1 worker | proj-a 1"
+        );
         assert_eq!(host_cap(&doc), Some(10));
+    }
+
+    #[test]
+    fn the_header_counts_running_long_only_when_the_server_sends_it() {
+        let mut long = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        long.long = Some(true);
+        let doc = doc_with(
+            vec![
+                long,
+                full_row(
+                    "agent-2", "proj-a", "repo-a", 2, "worker", "running", 100.0, "B",
+                ),
+            ],
+            1000.0,
+        );
+        assert_eq!(
+            header_line(&doc, false),
+            "2 agents: 2 workers | proj-a 2 | ▲ 1 running long"
+        );
+        assert_eq!(
+            header_line(&doc, true),
+            "2 agents: 2 workers | proj-a 2 | ^ 1 running long"
+        );
+        let plain = doc_with(
+            vec![full_row(
+                "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+            )],
+            1000.0,
+        );
+        assert_eq!(header_line(&plain, false), "1 agent: 1 worker | proj-a 1");
     }
 
     #[test]
     fn the_header_reads_zero_and_two_hundred_agents() {
         let empty = doc_with(Vec::new(), 1000.0);
-        assert_eq!(header_line(&empty), "0 agents");
+        assert_eq!(header_line(&empty, false), "0 agents");
         let many: Vec<AgentRow> = (0..200)
             .map(|n| {
                 full_row(
@@ -1614,7 +1772,10 @@ mod tests {
             })
             .collect();
         let big = doc_with(many, 1000.0);
-        assert_eq!(header_line(&big), "200 agents: 200 workers | proj-a 200");
+        assert_eq!(
+            header_line(&big, false),
+            "200 agents: 200 workers | proj-a 200"
+        );
         let (rows, _) = visible_lines(&big, SortKey::Running, false, true);
         assert_eq!(rows.len(), 200);
     }
@@ -1779,6 +1940,49 @@ mod tests {
             frame.lines[at + 1].contains("A title"),
             "the title follows on its own line, got {:?}",
             frame.lines[at + 1]
+        );
+    }
+
+    #[test]
+    fn narrow_overflow_counts_hidden_agents_not_dividers() {
+        let doc = doc_with(
+            vec![
+                full_row(
+                    "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+                ),
+                full_row(
+                    "agent-2", "proj-a", "repo-a", 2, "worker", "running", 200.0, "B",
+                ),
+                full_row(
+                    "agent-3", "proj-a", "repo-a", 3, "worker", "failed", 300.0, "C",
+                ),
+                full_row(
+                    "agent-4", "proj-a", "repo-a", 4, "worker", "failed", 400.0, "D",
+                ),
+            ],
+            1000.0,
+        );
+        let frame = agents_frame(
+            SortKey::Running,
+            false,
+            true,
+            Some(&doc),
+            Some("agent-1"),
+            0,
+            crate::render::Outage::Live { read_s: None },
+            40,
+            12,
+            1,
+            false,
+            false,
+            "hint".to_string(),
+            "",
+            &[],
+        );
+        assert!(
+            frame.lines.iter().any(|line| line == "2 more"),
+            "two hidden agents read as 2 more, got {:?}",
+            frame.lines
         );
     }
 
@@ -2052,6 +2256,45 @@ mod tests {
             Some("✕ failed, last seen ?".to_string())
         );
         assert_eq!(detail_line(None, Some(1000.0), false), None);
+    }
+
+    #[test]
+    fn the_detail_line_leads_long_rows_with_why() {
+        let mut long = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        long.long = Some(true);
+        long.typical_s = Some(34.0 * 60.0);
+        let doc = doc_with(vec![long], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(
+            detail_line(Some(&rows[0]), Some(1000.0), false),
+            Some(
+                "why running long: proj-a workers typically take 34m   doing working   model m1   id agent-1"
+                    .to_string()
+            )
+        );
+        let mut bare = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        bare.long = Some(true);
+        let doc = doc_with(vec![bare], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(
+            detail_line(Some(&rows[0]), Some(1000.0), false),
+            Some("why running long   doing working   model m1   id agent-1".to_string())
+        );
+        let plain = doc_with(
+            vec![full_row(
+                "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+            )],
+            1000.0,
+        );
+        let (rows, _) = visible_lines(&plain, SortKey::Running, false, true);
+        assert_eq!(
+            detail_line(Some(&rows[0]), Some(1000.0), false),
+            Some("doing working   model m1   id agent-1".to_string())
+        );
     }
 
     #[test]
