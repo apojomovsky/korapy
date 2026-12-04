@@ -6,10 +6,13 @@ UNITTEST = python -m unittest discover -t . -s tests
 # MATRIX=1 runs the full interpreter matrix (CI); the local default is the
 # pinned interpreter only, so one green proof per tree is cheap to mint.
 MATRIX ?= 0
-# Only a run carrying the agent marker takes a test-lane slot, so
-# concurrent agents queue instead of running the suite on top of each
-# other; a person's run builds now, with no queue and no wait limit.
-LANE_TESTS = $(if $(KORAPY_AGENT),korapy lane run --name tests --)
+# The lane is opt-in: LANE=1 queues this invocation on the shared test
+# lane, LANE=0 forces no lane, and unset the agent overlay's
+# KORAPY_LANE=1 decides (every agent unit exports it, a person's shell
+# never does). The make variable wins over the environment.
+LANE ?=
+export LANE
+LANE_TESTS = $(if $(filter 1,$(LANE)),korapy lane run --name tests --,$(if $(LANE),,$(if $(filter 1,$(KORAPY_LANE)),korapy lane run --name tests --)))
 
 help: ## List the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | expand -t 16
@@ -137,7 +140,7 @@ TUI_BUILD_CONTEXTS = --build-context fixture=docs/assets --build-context words=s
 TUI_PRUNE_PRE = prev=$$(docker image inspect korapy-tui:local --format "{{.Id}}" 2>/dev/null || true)
 TUI_PRUNE_POST = new=$$(docker image inspect korapy-tui:local --format "{{.Id}}" 2>/dev/null || true); if [ "$$code" = "0" ] && [ -n "$$prev" ] && [ -n "$$new" ] && [ "$$prev" != "$$new" ]; then docker image rm "$$prev" >/dev/null 2>&1 || echo "tui: leaving previous image $$prev in place"; fi
 
-tui: ## Build the TUI binary natively with cargo when available (DOCKER=1 forces the Docker build), queueing on the test lane for agent runs only.
+tui: ## Build the TUI natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), with no lane queue unless LANE=1 opts in.
 	uv run --locked $(LANE_TESTS) python -m korapy.tuibuild
 
 tui-check: ## The Rust gate: fmt, clippy as errors, tests, the image test stage when Docker is available, and the pty smoke test

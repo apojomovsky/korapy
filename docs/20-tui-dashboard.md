@@ -721,8 +721,8 @@ real pull), `tui/.dockerignore`, the Makefile targets and
 test's copy-ignore; the build context is `tui/` with the fixture
 plus the web words and home files brought in as named build
 contexts; the Rust build runs with at most two jobs and a
-BuildKit cache mount for the registry only, under the host test
-lane for agent runs and with no lane queue for a person's run;
+BuildKit cache mount for the registry only, through the host test
+lane when the lane switch is set and with no lane queue by default;
 the crate target dir is deliberately not cached, so a build can
 never reuse compiled artifacts (or test binaries) from another
 worktree's sources: every image build compiles its own COPY'd
@@ -752,7 +752,7 @@ the `make tui` Docker fallback and the `make tui-check` image stage record
 the image ID the tag pointed to before the build and remove that ID after
 the retag, because one
 build would otherwise leave a 2 GB toolchain layer set behind on the host.
-A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), and only runs carrying the agent marker queue on the shared test lane.
+A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), with no lane queue unless `LANE=1` opts in.
 The reference-copy rule
 (section 9) stays an explicit review check; never copy any
 private project's code or text.
@@ -786,8 +786,8 @@ Gating, stated plainly so a reviewer can hold the line:
   TUI ticket's acceptance. In order it runs `cargo fmt --check`,
   clippy with warnings as errors, and the host test suite (all
   offline and locked), then the image's own test stage
-  (`docker buildx build --target build`, under the host test
-  lane) so the container suite gates TUI work. Without Docker on
+  (`docker buildx build --target build`, through the host test
+  lane when the lane switch is set) so the container suite gates TUI work. Without Docker on
   the host the image stage prints a skip note and the gate passes
   on the host suite; with Docker installed but its daemon
   unreachable the image stage fails. The gate ends with the pty

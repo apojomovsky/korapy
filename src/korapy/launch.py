@@ -32,7 +32,7 @@ import sys
 import time
 from dataclasses import dataclass, replace
 
-from korapy import accounts, admission, board, disk, host_ledger, models, paths, profiles
+from korapy import accounts, admission, board, disk, host_ledger, lane, models, paths, profiles
 from korapy import projects, prompts, quota, quota_ledger, registry, resources, runtimes
 from korapy import pushenv, settings, units, worktrees
 from korapy.runtimes import muse
@@ -45,8 +45,8 @@ REGISTERED_NOTE = "(registered agent, counts until its heartbeat goes stale)"
 AGENT_ID_VAR = "KORAPY_AGENT_ID"
 
 #: The marker every agent unit carries so host commands can tell an agent
-#: run from a person's: `make tui` and the other lane commands take a test
-#: lane slot only when this is set. Documented in `docs/configuration.md`.
+#: run from a person's: the agent's identity beside the lane opt-in
+#: (`korapy.lane.LANE_VAR`). Documented in `docs/configuration.md`.
 AGENT_VAR = "KORAPY_AGENT"
 
 #: The registered project name (else the unit prefix) of the agent run.
@@ -668,15 +668,17 @@ def _env(adapter, session, unit, extra=None):
 
 
 def _marker_extra(tgt, number):
-    """The agent marker entries for one ticket's unit environment.
+    """The agent marker plus the lane opt-in for one ticket's unit environment.
 
-    The one place the marker is resolved: the registered project name,
-    else the unit prefix, with the ticket. Both `launch` and `resume`
-    merge these in, so every agent run carries them.
+    The one place the overlay is resolved: the registered project name,
+    else the unit prefix, with the ticket, plus `KORAPY_LANE=1` so the
+    run queues on the shared test lane. Both `launch` and `resume`
+    merge these in, so every agent run carries them whatever its role;
+    a person's shell never sets either, so it runs at once.
     """
     project = projects.for_root(tgt.root)
     name = project.name if project is not None else tgt.prefix
-    return agent_marker(name, tgt.repo, number)
+    return {**agent_marker(name, tgt.repo, number), lane.LANE_VAR: "1"}
 
 
 def _push_extra(tgt, *, git, ssh_probe=None, gh_login=None):

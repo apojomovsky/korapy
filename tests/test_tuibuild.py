@@ -1,12 +1,13 @@
-"""`make tui` builds now for a person and queues for an agent.
+"""`make tui` builds now for a person and queues only on the lane switch.
 
 A person who runs `make tui` wants the tool built, with no queue and no
-timeout, while an agent run takes a lane slot like every other suite. The
-launch overlay marks every agent run (`KORAPY_AGENT=1` with the project and
-the ticket), the Makefile takes the lane only for marked runs, and the build
-itself compiles natively with cargo when it is on PATH (DOCKER=1 or no cargo
-falls back to the Docker build). No test here calls a real cargo, a real
-docker, the network or the real state dirs: `cargo` and `docker` are fakes on
+timeout, while a run with `LANE=1` (or `KORAPY_LANE=1` in the
+environment) takes a lane slot like every other suite. The launch
+overlay exports the switch for every agent run, the Makefile queues
+only when it is set, and the build itself compiles natively with
+cargo when it is on PATH (DOCKER=1 or no cargo falls back to the
+Docker build). No test here calls a real cargo, a real docker, the
+network or the real state dirs: `cargo` and `docker` are fakes on
 a temp PATH, the runner is an injected seam, and the file copies land in a
 temp tree.
 """
@@ -32,8 +33,14 @@ VERSION_LINE = "korapy-tui 0.1.0 (api 1 schema 12)"
 #: The one sentence docs/20 and tui/README.md say about the new build.
 PERSON_SENTENCE = (
     "A person's `make tui` builds natively with cargo when it is on PATH "
-    "(DOCKER=1 forces the Docker build), and only runs carrying the agent "
-    "marker queue on the shared test lane."
+    "(DOCKER=1 forces the Docker build), with no lane queue unless "
+    "`LANE=1` opts in."
+)
+
+#: The one sentence docs/configuration.md states the lane rule with.
+LANE_SENTENCE = (
+    "a command queues on the lane only when the lane switch is set "
+    "(`LANE=1`, or `KORAPY_LANE=1` in the environment)."
 )
 
 
@@ -107,6 +114,12 @@ class PlanTest(unittest.TestCase):
 
     def test_docker_forces_docker_with_cargo_present(self):
         self.assertEqual(tuibuild.plan({"DOCKER": "1"}, self.which({"cargo"})), "docker")
+
+    def test_docker_zero_builds_natively(self):
+        self.assertEqual(tuibuild.plan({"DOCKER": "0"}, self.which({"cargo"})), "native")
+
+    def test_an_empty_docker_builds_natively(self):
+        self.assertEqual(tuibuild.plan({"DOCKER": ""}, self.which({"cargo"})), "native")
 
     def test_cargo_absent_falls_back_to_docker(self):
         self.assertEqual(tuibuild.plan({}, self.which(set())), "docker")
@@ -419,7 +432,7 @@ class NoModuleLaneTest(unittest.TestCase):
 
 
 class MakeLaneTest(unittest.TestCase):
-    """Only a run carrying the agent marker takes a lane slot."""
+    """Only a run with the lane switch set takes a lane slot."""
 
     def makefile(self):
         return MAKEFILE.read_text(encoding="utf-8")
@@ -436,10 +449,23 @@ class MakeLaneTest(unittest.TestCase):
         assert match is not None, "Makefile has no %s target" % target
         return match.group(1)
 
-    def test_the_lane_wrap_is_conditional_on_the_agent_marker(self):
+    def dry_env(self, **overrides):
+        env = {
+            k: v for k, v in os.environ.items() if k not in ("LANE", "KORAPY_LANE", "KORAPY_AGENT")
+        }
+        env.update(overrides)
+        return env
+
+    def test_the_lane_wrap_reads_the_switch_not_the_marker(self):
         definition = self.lane_definition()
-        self.assertIn("KORAPY_AGENT", definition)
         self.assertIn("korapy lane run --name tests --", definition)
+        self.assertIn("LANE", definition)
+        self.assertIn("KORAPY_LANE", definition)
+        self.assertNotIn("KORAPY_AGENT", definition)
+
+    def test_the_make_variable_wins_over_the_environment(self):
+        definition = self.lane_definition()
+        self.assertIn("$(filter 1,$(LANE))", definition)
 
     def test_no_recipe_hardcodes_the_lane(self):
         for line in self.makefile().splitlines():
@@ -458,13 +484,12 @@ class MakeLaneTest(unittest.TestCase):
         self.assertIn("python -m korapy.tuibuild", self.recipe("tui"))
 
     def test_dry_run_takes_no_lane_slot_for_a_person(self):
-        env = {k: v for k, v in os.environ.items() if k != "KORAPY_AGENT"}
         for target in ("test", "tui", "tui-check"):
             with self.subTest(target=target):
                 done = subprocess.run(
                     ["make", "-n", target],
                     cwd=str(ROOT),
-                    env=env,
+                    env=self.dry_env(),
                     capture_output=True,
                     text=True,
                     timeout=60,
@@ -472,20 +497,55 @@ class MakeLaneTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 0)
                 self.assertNotIn("lane run", done.stdout)
 
-    def test_dry_run_takes_a_lane_slot_for_an_agent(self):
-        env = dict(os.environ, KORAPY_AGENT="1")
+    def test_dry_run_takes_a_lane_slot_with_the_environment_switch(self):
         for target in ("test", "tui", "tui-check"):
             with self.subTest(target=target):
                 done = subprocess.run(
                     ["make", "-n", target],
                     cwd=str(ROOT),
-                    env=env,
+                    env=self.dry_env(KORAPY_LANE="1"),
                     capture_output=True,
                     text=True,
                     timeout=60,
                 )
                 self.assertEqual(done.returncode, 0)
                 self.assertIn("lane run", done.stdout)
+
+    def test_dry_run_takes_a_lane_slot_with_the_make_variable(self):
+        done = subprocess.run(
+            ["make", "-n", "tui", "LANE=1"],
+            cwd=str(ROOT),
+            env=self.dry_env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("lane run", done.stdout)
+
+    def test_lane_zero_forces_no_lane(self):
+        done = subprocess.run(
+            ["make", "-n", "tui", "LANE=0"],
+            cwd=str(ROOT),
+            env=self.dry_env(KORAPY_LANE="1"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(done.returncode, 0)
+        self.assertNotIn("lane run", done.stdout)
+
+    def test_the_agent_marker_alone_takes_no_lane_slot(self):
+        done = subprocess.run(
+            ["make", "-n", "tui"],
+            cwd=str(ROOT),
+            env=self.dry_env(KORAPY_AGENT="1"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(done.returncode, 0)
+        self.assertNotIn("lane run", done.stdout)
 
 
 class ContextAgreementTest(unittest.TestCase):
@@ -504,13 +564,19 @@ class BuildDocsTest(unittest.TestCase):
 
     def test_the_lane_section_documents_the_marker_and_the_rule(self):
         text = CONFIG_DOC.read_text(encoding="utf-8").replace("\n", " ")
+        self.assertIn("KORAPY_LANE=1", text)
         self.assertIn("KORAPY_AGENT=1", text)
         self.assertIn("KORAPY_PROJECT", text)
         self.assertIn("KORAPY_TICKET", text)
-        self.assertEqual(
-            text.count("takes a lane slot only when `KORAPY_AGENT` is set"),
-            1,
-        )
+        self.assertEqual(text.count(LANE_SENTENCE), 1)
+
+    def test_the_lane_section_lists_every_covered_target(self):
+        text = CONFIG_DOC.read_text(encoding="utf-8").replace("\n", " ")
+        for target in ("make test", "make test-pinned", "make test-matrix", "make tui"):
+            with self.subTest(target=target):
+                self.assertIn(target, text)
+        self.assertIn("make tui-check", text)
+        self.assertIn("make pre-pr-check", text)
 
     def test_the_design_doc_says_it_in_one_sentence(self):
         self.assertIn(PERSON_SENTENCE, DESIGN_DOC.read_text(encoding="utf-8"))

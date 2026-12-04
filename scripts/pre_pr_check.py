@@ -31,7 +31,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from korapy import checkstamp
+from korapy import checkstamp, lane
 
 # korapy's own takeoff gates against its own master, whatever base a
 # caller's $BASE_REF names for the diff tools: a PR here always targets it.
@@ -127,22 +127,24 @@ def tree_hash(cwd):
 # agreement test in tests/test_checkstamp.py fails when the two drift apart.
 SUITE_ARGV = ("python", "-m", "unittest", "discover", "-t", ".", "-s", "tests")
 
-#: The test-lane wrap an agent run puts around every suite run: one of the
-#: lane's slots, released on exit, so concurrent agents share the host
-#: instead of running the suite on top of each other. A person's run
-#: skips it. The agreement test in tests/test_pre_pr_check.py fails when
-#: this drifts from the Makefile's conditional `LANE_TESTS`.
+#: The test-lane wrap a lane run puts around every suite run when the
+#: lane switch opts in: one of the lane's slots, released on exit, so
+#: concurrent agents share the host instead of running the suite on
+#: top of each other. Without the switch the suite runs at once. The
+#: agreement test in tests/test_pre_pr_check.py fails when this drifts
+#: from the Makefile's conditional `LANE_TESTS`.
 LANE_ARGV = ("korapy", "lane", "run", "--name", "tests", "--")
 
 
 def run_suite(cwd, env=None):
-    """Run the suite, through the test lane for an agent run only.
+    """Run the suite, through the test lane only when the switch opts in.
 
-    Only a run carrying the agent marker queues: a person's run builds
-    now instead of waiting behind agent suites. Tests fake the seam.
+    Only a run with `LANE=1` (or `KORAPY_LANE=1` in the environment)
+    queues: a person's run builds now instead of waiting behind agent
+    suites. Tests fake the seam.
     """
     resolved = env if env is not None else os.environ
-    if resolved.get("KORAPY_AGENT"):
+    if lane.use_lane(resolved):
         argv = ["uv", "run", "--locked", *LANE_ARGV, "uv", "run", "--locked", *SUITE_ARGV]
     else:
         argv = ["uv", "run", "--locked", *SUITE_ARGV]

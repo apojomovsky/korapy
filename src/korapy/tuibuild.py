@@ -5,7 +5,7 @@ on PATH (`DOCKER=1` or no cargo falls back to the Docker build), prints
 what it is doing with the elapsed time, copies the binary to
 `tui/target/korapy-tui` atomically, and prints the built-for pair the
 binary reports. A person's run never queues: the Makefile takes a lane
-slot only for runs carrying the agent marker, so this module never
+slot only for runs with the lane switch set, so this module never
 touches the lane itself.
 
 Pure core, thin seams: `plan` and `needs_fetch` are pure decisions over
@@ -81,8 +81,8 @@ def live_which(name: str) -> str | None:
 
 
 def want_docker(env: Mapping[str, str]) -> bool:
-    """Whether the Docker build is forced: `DOCKER` set to anything."""
-    return bool(env.get("DOCKER", ""))
+    """Whether the Docker build is forced: only `DOCKER=1` forces it."""
+    return env.get("DOCKER") == "1"
 
 
 def plan(env: Mapping[str, str], which: Callable[[str], str | None]) -> str:

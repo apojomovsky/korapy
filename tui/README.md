@@ -67,7 +67,7 @@ Flags:
 
 ## Build
 
-A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), and only runs carrying the agent marker queue on the shared test lane.
+A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), with no lane queue unless `LANE=1` opts in.
 
 With cargo on PATH the build compiles natively, prints progress and
 the elapsed time, and installs `tui/target/korapy-tui` atomically.
@@ -102,7 +102,7 @@ make tui-check
 That runs, in order: `cargo fmt --check`, clippy with warnings
 as errors, and the test suite (all offline and locked), then the
 image's own test stage (`docker buildx build --target build`,
-under the host test lane for agent runs) so the container suite
+through the host test lane when the lane switch is set) so the container suite
 gates TUI work.
 Without Docker on the host, the image stage prints a skip note
 and the gate passes on the host suite; with Docker installed but

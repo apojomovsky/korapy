@@ -69,10 +69,10 @@ class TuiReleaseExport(unittest.TestCase):
 
 
 class TuiLane(unittest.TestCase):
-    """Only agent runs queue on the host test lane, never a person's build."""
+    """Only a run with the lane switch set queues, never a person's build."""
 
     def test_make_tui_queues_for_agents_only(self):
-        """`make tui` takes the lane only through the agent-gated wrap."""
+        """`make tui` takes the lane only through the switch-gated wrap."""
         text = MAKEFILE.read_text(encoding="utf-8")
         match = re.search(r"^tui:.*\n((?:\t.*\n)+)", text, re.MULTILINE)
         self.assertIsNotNone(match)
