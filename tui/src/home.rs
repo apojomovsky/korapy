@@ -10,8 +10,9 @@
 
 use crate::app::Effect;
 use crate::keys::{help_text, hint_text, Action};
-use crate::layout::{breakpoint, Areas, Breakpoint, Pane};
+use crate::layout::{Breakpoint, Pane, breakpoint};
 use crate::model::{AgentRow, NeedsYouItem, Section, Snapshot};
+use crate::table::{Align, Cut};
 use crate::theme::Tone;
 use crate::words;
 
@@ -285,15 +286,18 @@ fn need_head(item: &NeedsYouItem, now: Option<f64>, ascii: bool) -> String {
 
 /// The Needs-you pane rows over the snapshot's own items, each
 /// with its tone: heads carry `you`, why/do detail the dimmer text
-/// tier, failures `err`. The frame windows rows and tones together,
-/// so windowing can never part a row from its colour.
+/// tier, failures `err`. Rows never carry a mark: the frame windows
+/// rows and tones together (so windowing can never part a row from
+/// its colour) and the draw path reverses the cursor row instead.
+/// Returns the rows with the cursor row's display index, shown only
+/// while the pane holds focus.
 fn needs_body(
     state: &HomeState,
     snapshot: &Snapshot,
     now: Option<f64>,
     ascii: bool,
     compact: bool,
-) -> Vec<(String, Tone)> {
+) -> (Vec<(String, Tone)>, Option<usize>) {
     let items = needs_items(snapshot);
     let mut rows = vec![(
         format!("{} ({})", words::NEEDS_YOU_TITLE, items.len()),
@@ -301,7 +305,7 @@ fn needs_body(
     )];
     if snapshot.needs_you.is_none() || snapshot.section_is_error("needs_you") {
         rows.push((words::LIST_FAILED.to_string(), Tone::Err));
-        return rows;
+        return (rows, None);
     }
     if items.is_empty() {
         let rest = match &snapshot.needs_you {
@@ -323,15 +327,14 @@ fn needs_body(
             line.push_str(&rest);
         }
         rows.push((line, Tone::You));
-        return rows;
+        return (rows, None);
     }
+    let mut cursor = None;
     for (index, item) in items.iter().enumerate() {
-        let mark = if state.focus == Pane::NeedsYou && index == state.need_cursor {
-            "> "
-        } else {
-            "  "
-        };
-        rows.push((format!("{mark}{}", need_head(item, now, ascii)), Tone::You));
+        if state.focus == Pane::NeedsYou && index == state.need_cursor {
+            cursor = Some(rows.len());
+        }
+        rows.push((need_head(item, now, ascii), Tone::You));
         // Compact detail belongs to the cursor item of the focused
         // pane: an unfocused pane compacts to heads only, so a
         // second item's why line never crowds a small screen.
@@ -347,16 +350,16 @@ fn needs_body(
             rows.push((format!("    {}{task}", words::DO_LABEL), Tone::Dim));
         }
     }
-    rows
+    (rows, cursor)
 }
 
 /// The Needs-you pane lines over the snapshot's own items. The
 /// buffer renderer T5 draws calls this; `home_lines` below is the
-/// same content with the rest of the Home screen around it. The
-/// cursor mark shows only while the pane holds focus, so focus is
-/// never read from a stray mark. When `compact` holds, only the
-/// cursor item keeps its why/do lines; the frame sets it when the
-/// full detail would overflow the visible rows.
+/// same content with the rest of the Home screen around it. Rows
+/// never carry a mark; the cursor index selects the reverse bar.
+/// When `compact` holds, only the cursor item keeps its why/do
+/// lines; the frame sets it when the full detail would overflow the
+/// visible rows.
 pub fn home_needs_block(
     state: &HomeState,
     snapshot: &Snapshot,
@@ -365,6 +368,7 @@ pub fn home_needs_block(
     compact: bool,
 ) -> Vec<String> {
     needs_body(state, snapshot, now, ascii, compact)
+        .0
         .into_iter()
         .map(|(line, _)| line)
         .collect()
@@ -373,31 +377,35 @@ pub fn home_needs_block(
 /// One Running-now row: glyph plus status word, ticket ref, role and
 /// run time, every part cleaned. A worker and a reviewer on one
 /// ticket are two rows because each carries its own role.
-fn agent_line(row: &AgentRow, now: Option<f64>, ascii: bool, mark: &str) -> String {
+fn agent_line(row: &AgentRow, now: Option<f64>, ascii: bool) -> String {
     let cell = crate::glyphs::cell(row_status(row), ascii);
     let reference = crate::render::clean(&ticket_ref(row));
     let role = crate::render::clean(row.role.as_deref().unwrap_or(words::ROLE_NOT_RECORDED));
     let run = format_duration(row.started_at, now);
-    format!("{mark} {cell} {reference} {role} {run}")
+    format!("{cell} {reference} {role} {run}")
 }
 
 /// One Running-now row over two lines for narrow terminals.
-fn agent_lines_narrow(row: &AgentRow, now: Option<f64>, ascii: bool, mark: &str) -> Vec<String> {
+fn agent_lines_narrow(row: &AgentRow, now: Option<f64>, ascii: bool) -> Vec<String> {
     let cell = crate::glyphs::cell(row_status(row), ascii);
     let reference = crate::render::clean(&ticket_ref(row));
     let role = crate::render::clean(row.role.as_deref().unwrap_or(words::ROLE_NOT_RECORDED));
     let run = format_duration(row.started_at, now);
     vec![
-        format!("{mark} {cell} {reference}"),
+        format!("{cell} {reference}"),
         format!("    {role} {run}"),
     ]
 }
 
 /// The Running-now pane rows in snapshot order, each with its
 /// tone: the status word's hue (running accent, quiet warn, lost
-/// and failed err, ended idle), the folded line idle. The frame
-/// windows rows and tones together, so windowing can never part a
-/// row from its colour.
+/// and failed err, ended idle), the folded line idle. Rows never
+/// carry a mark: the frame windows rows and tones together (so
+/// windowing can never part a row from its colour) and the draw path
+/// reverses the selected row instead. Returns the rows with the
+/// selected row's display index, kept while either list-adjacent pane
+/// holds focus: Esc returns focus to Running now but the open peek
+/// still follows the same row.
 fn agents_body(
     state: &HomeState,
     snapshot: &Snapshot,
@@ -405,53 +413,50 @@ fn agents_body(
     now: Option<f64>,
     ascii: bool,
     narrow: bool,
-) -> Vec<(String, Tone)> {
+) -> (Vec<(String, Tone)>, Option<usize>) {
     if snapshot.agents.is_none() || snapshot.section_is_error("agents") {
-        return vec![
-            (words::AGENTS_TITLE.to_string(), Tone::Text),
-            (words::AGENTS_FAILED.to_string(), Tone::Err),
-        ];
+        return (
+            vec![
+                (words::AGENTS_TITLE.to_string(), Tone::Text),
+                (words::AGENTS_FAILED.to_string(), Tone::Err),
+            ],
+            None,
+        );
     }
     let rows = agent_rows(snapshot, state.fold_ended);
     let mut out = vec![(
         format!("{} ({})", words::AGENTS_TITLE, rows.len()),
         Tone::Text,
     )];
+    let mut cursor = None;
     for row in &rows {
-        // The selection mark stays on the selected row while either
-        // list-adjacent pane holds focus: Esc returns focus to Running
-        // now but the open peek still follows the same row, so the
-        // mark must survive the Peek focus too.
-        let mark = if matches!(state.focus, Pane::Agents | Pane::Peek)
+        if matches!(state.focus, Pane::Agents | Pane::Peek)
             && selected.is_some_and(|id| Some(id) == row.id.as_deref())
         {
-            ">"
-        } else {
-            " "
-        };
+            cursor = Some(out.len());
+        }
         let tone = crate::theme::tone_for_status(row_status(row));
         if narrow {
             out.extend(
-                agent_lines_narrow(row, now, ascii, mark)
+                agent_lines_narrow(row, now, ascii)
                     .into_iter()
                     .map(|line| (line, tone)),
             );
         } else {
-            out.push((agent_line(row, now, ascii, mark), tone));
+            out.push((agent_line(row, now, ascii), tone));
         }
     }
     let hidden = ended_count(snapshot);
     if state.fold_ended && hidden > 0 {
         out.push((words::ended_line(hidden), Tone::Idle));
     }
-    out
+    (out, cursor)
 }
 
 /// The Running-now pane lines in snapshot order. The buffer
 /// renderer T5 draws calls this; `home_lines` below is the same
-/// content with the rest of the Home screen around it. The selected
-/// mark shows only while the pane holds focus, so focus is never
-/// read from a stray mark.
+/// content with the rest of the Home screen around it. Rows never
+/// carry a mark; the cursor index selects the reverse bar.
 pub fn home_agents_block(
     state: &HomeState,
     snapshot: &Snapshot,
@@ -461,6 +466,7 @@ pub fn home_agents_block(
     narrow: bool,
 ) -> Vec<String> {
     agents_body(state, snapshot, selected, now, ascii, narrow)
+        .0
         .into_iter()
         .map(|(line, _)| line)
         .collect()
@@ -805,12 +811,8 @@ fn pane_draws(
     match pane {
         Pane::NeedsYou => !frame.needs_title.is_empty(),
         Pane::Agents => !frame.agents_title.is_empty(),
-        Pane::Limits => {
-            !frame.limits_title.is_empty()
-                && frame.limits_rule.is_some()
-                && !frame.limits_rows.is_empty()
-        }
-        Pane::Peek => !frame.peek_title.is_empty() && frame.peek_rule.is_some(),
+        Pane::Limits => !frame.limits_title.is_empty(),
+        Pane::Peek => !frame.peek_title.is_empty(),
     }
 }
 
@@ -924,6 +926,23 @@ fn edge(
     }
 }
 
+/// Whether the peek pane would draw with peek focus: the pane is
+/// open and the frame draws it at the mirrored size, so `p` and
+/// `gp` never park focus where no pane shows.
+pub fn peek_focus_draws(
+    state: &HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    peek: &[String],
+) -> bool {
+    if peek.is_empty() {
+        return false;
+    }
+    let mut probe = state.clone();
+    probe.focus = Pane::Peek;
+    pane_draws(Pane::Peek, &probe, snapshot, selected, peek)
+}
+
 /// Handle one Home-group action. Counts arrive as signed steps from
 /// the app layer (`5j` is down five, `5k` up five); every other
 /// action spends the pending count by resolving alone. The focus
@@ -963,11 +982,12 @@ pub fn on_action(
         }
         Action::JumpNeeds => state.focus = Pane::NeedsYou,
         Action::JumpAgents => state.focus = Pane::Agents,
-        // The `gp` jump moves focus to the peek pane while it is
-        // open and stays quiet otherwise, so focus never parks
-        // where no pane shows.
+        // The `gp` jump moves focus to the peek pane while it
+        // draws and stays quiet otherwise, so focus never parks
+        // where no pane shows (below 120 columns the pane draws no
+        // poll and takes no focus).
         Action::JumpPeek => {
-            if !peek.is_empty() {
+            if peek_focus_draws(state, snapshot, selected.as_deref(), peek) {
                 state.focus = Pane::Peek;
             }
         }
@@ -977,197 +997,150 @@ pub fn on_action(
     Vec::new()
 }
 
-/// The heavy rule marking the focused pane's title: a full-width
-/// run under the title, never colour alone. ASCII mirrors it with
-/// `=`. Shared with the peek block the draw path lays out.
-pub(crate) fn focus_rule(width: usize, ascii: bool) -> String {
-    let mark = if ascii { '=' } else { '\u{2501}' };
-    std::iter::repeat_n(mark, width).collect()
+/// How one Home body line draws: titles bold when hot, the one heavy
+/// rule accent, the selected row reversed, everything else its tone.
+/// `draw_home` maps these; `flatten` keeps the text, so the plain
+/// print shares the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineRole {
+    /// A table title (inside its top border).
+    Title,
+    /// The underline below a header: heavy (accent) when hot.
+    Rule,
+    /// The column-name header row.
+    Header,
+    /// A body row.
+    Row,
+    /// The fixed detail line at a focused foot.
+    Detail,
+    /// A top or bottom border.
+    Border,
 }
 
-/// One laid-out Home screen: the header rows (title, verdict, chips
-/// and data problems), the two pane blocks with their focus rules,
-/// the hint bar, and the side-by-side geometry. Rows are already
-/// windowed to the visible height: the cursor row is always inside
-/// the window, and the header and hint rows stay fixed while the
-/// cursor moves. `draw_home` renders this; `home_lines` flattens it
-/// for the text screens, so both paths show the same rows.
+/// Which table one body line belongs to: the block readers filter on
+/// this, so the pair sides stay addressable after the join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableTag {
+    Needs,
+    Agents,
+    Limits,
+    Peek,
+}
+
+/// One half of a Home body line: a full-width line carries one half,
+/// a pair-joined line carries the left and right halves (the shared
+/// junction column belongs to the join, so the right half drops its
+/// left edge when drawn).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HomeFrame {
-    /// Title, verdict, chips and data-problem lines.
-    pub header: Vec<String>,
-    /// The tone per header line, aligned with `header`.
-    pub header_tones: Vec<Tone>,
-    /// The Needs-you title line.
-    pub needs_title: String,
-    /// The heavy rule under the title, when the pane holds focus.
-    pub needs_rule: Option<String>,
-    /// The visible Needs-you rows (scrolled to the cursor).
-    pub needs_rows: Vec<String>,
-    /// The tone per Needs-you row, aligned with `needs_rows`.
-    pub needs_tones: Vec<Tone>,
-    /// The Running-now title line.
-    pub agents_title: String,
-    /// The heavy rule under the title, when the pane holds focus.
-    pub agents_rule: Option<String>,
-    /// The visible Running-now rows (scrolled to the selection).
-    pub agents_rows: Vec<String>,
-    /// The Limits title line (empty while the pane shows no rows).
-    pub limits_title: String,
-    /// The heavy rule under the title, when the pane holds focus.
-    pub limits_rule: Option<String>,
-    /// The visible Limits rows, from the top (the pane holds no
-    /// cursor, so it never scrolls to one).
-    pub limits_rows: Vec<String>,
-    /// The tone per Running-now row, aligned with `agents_rows`.
-    pub agents_tones: Vec<Tone>,
-    /// The active `/` query, threaded from the app state so the draw
-    /// path styles every matched span. Empty while no query is kept;
-    /// the text flattening below carries no style, so plain output
-    /// stays clean.
-    pub highlight: String,
-    /// The hint bar for the focused pane.
-    pub hint: String,
-    /// Which pane holds focus.
-    pub focus: Pane,
-    /// Whether the panes sit side by side (100 columns and over).
-    pub side_by_side: bool,
-    /// The left column width in side-by-side mode.
+pub struct BodyHalf {
+    /// The rendered text (with its own edges).
+    pub text: String,
+    /// The base tone; titles and rules resolve theirs from `hot`.
+    pub tone: Tone,
+    /// How the draw path styles this half.
+    pub role: LineRole,
+    /// Whether the half belongs to the focused table.
+    pub hot: bool,
+    /// Whether the reverse selection bar covers this half.
+    pub selected: bool,
+    /// Which table this half belongs to.
+    pub table: TableTag,
+}
+
+/// One Home body line: one half, or two for a pair-joined line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyLine {
+    /// The halves left to right.
+    pub halves: Vec<BodyHalf>,
+    /// The left table's outer width (pair-joined lines only).
     pub left_width: usize,
-    /// The peek pane title (empty while the pane is hidden).
-    pub peek_title: String,
-    /// The heavy rule under the peek title, when the pane holds focus.
-    pub peek_rule: Option<String>,
-    /// The visible peek rows under the title.
-    pub peek_rows: Vec<String>,
 }
 
-impl HomeFrame {
-    /// The Needs-you block: title, rule and rows.
-    pub fn needs_block(&self) -> Vec<String> {
-        let mut block = vec![self.needs_title.clone()];
-        if let Some(rule) = &self.needs_rule {
-            block.push(rule.clone());
+impl BodyLine {
+    /// A full-width line.
+    pub fn full(half: BodyHalf) -> Self {
+        BodyLine {
+            halves: vec![half],
+            left_width: 0,
         }
-        block.extend(self.needs_rows.iter().cloned());
-        block
     }
 
-    /// The Running-now block: title, rule and rows.
-    pub fn agents_block(&self) -> Vec<String> {
-        let mut block = vec![self.agents_title.clone()];
-        if let Some(rule) = &self.agents_rule {
-            block.push(rule.clone());
+    /// A pair-joined line sharing one border column.
+    pub fn pair(left: BodyHalf, right: BodyHalf, left_width: usize) -> Self {
+        BodyLine {
+            halves: vec![left, right],
+            left_width,
         }
-        block.extend(self.agents_rows.iter().cloned());
-        block
     }
 
-    /// The peek block: title, rule and rows. Empty while the pane is
-    /// hidden, so a closed pane costs no rows.
-    pub fn peek_block(&self) -> Vec<String> {
-        if self.peek_title.is_empty() {
-            return Vec::new();
+    /// The flattened text: the single half, or the two halves joined
+    /// on their shared junction column.
+    pub fn text(&self) -> String {
+        match self.halves.as_slice() {
+            [half] => half.text.clone(),
+            [left, right] => crate::table::pair_row(&left.text, &right.text),
+            _ => String::new(),
         }
-        let mut block = vec![self.peek_title.clone()];
-        if let Some(rule) = &self.peek_rule {
-            block.push(rule.clone());
-        }
-        block.extend(self.peek_rows.iter().cloned());
-        block
-    }
-
-    /// The Limits block: title, rule and rows. An empty title means
-    /// the pane shows no rows at this size, so the block stays out.
-    pub fn limits_block(&self) -> Vec<String> {
-        if self.limits_title.is_empty() {
-            return Vec::new();
-        }
-        let mut block = vec![self.limits_title.clone()];
-        if let Some(rule) = &self.limits_rule {
-            block.push(rule.clone());
-        }
-        block.extend(self.limits_rows.iter().cloned());
-        block
-    }
-
-    /// Flatten the frame to full-width screen lines: the header, the
-    /// panes (Needs you beside Running now, the peek block and
-    /// Limits full width below, or all stacked with minimum
-    /// heights), and the fixed bottom hint row. Empty blocks stay
-    /// out, so the help overlay is the help text plus the hint bar
-    /// only.
-    pub fn flatten(&self) -> Vec<String> {
-        let mut lines = self.body_lines();
-        lines.push(self.hint.clone());
-        lines
-    }
-
-    /// The flattened frame without the hint bar: the `--plain`
-    /// print shares the one frame assembly but names no keys.
-    pub fn flatten_without_hint(&self) -> Vec<String> {
-        self.body_lines()
-    }
-
-    /// The header and the panes without the hint row: the one body
-    /// both flattenings share, so the plain print can never drift
-    /// from the screen.
-    fn body_lines(&self) -> Vec<String> {
-        let mut lines = self.header.clone();
-        if self.side_by_side {
-            let left = self.needs_block();
-            let right = self.agents_block();
-            let rows = left.len().max(right.len());
-            for index in 0..rows {
-                let l = left.get(index).map(String::as_str).unwrap_or("");
-                let r = right.get(index).map(String::as_str).unwrap_or("");
-                let mut line = pad_to(l, self.left_width);
-                line.push(' ');
-                line.push_str(r);
-                lines.push(line);
-            }
-            lines.extend(self.peek_block());
-            lines.extend(self.limits_block());
-        } else {
-            if !self.needs_title.is_empty() {
-                lines.extend(self.needs_block());
-            }
-            if !self.agents_title.is_empty() {
-                lines.extend(self.agents_block());
-            }
-            lines.extend(self.peek_block());
-            lines.extend(self.limits_block());
-        }
-        lines
     }
 }
 
-/// Pad a line with spaces to a column width (never cuts: the
-/// renderer truncates to the real width with its marker). Widths
-/// count display columns through [`crate::table::pad_to`], so wide
-/// glyphs never push the right-hand pane out of alignment.
-fn pad_to(line: &str, width: usize) -> String {
-    crate::table::pad_to(line, width)
+/// One table's laid-out content: the windowed body halves with their
+/// tones, the fixed detail half and the bottom-border labels. The
+/// assembler adds the top border, header and underline around these.
+pub struct SideTable {
+    /// The table title (with its count), empty while hidden.
+    pub title: String,
+    /// The fitted column widths.
+    pub widths: Vec<usize>,
+    /// The header row of column names (empty for the peek pane).
+    pub header: BodyHalf,
+    /// Whether the underline below the header is heavy (focused).
+    pub heavy: bool,
+    /// The windowed body halves.
+    pub rows: Vec<BodyHalf>,
+    /// The display index of the selected row, for the reverse bar.
+    pub selected: Option<usize>,
+    /// The fixed detail half at the foot, when the side holds focus.
+    pub detail: Option<BodyHalf>,
+    /// The bottom-border labels (fold, scroll counts).
+    pub bottom_labels: Vec<String>,
 }
 
-/// The window of rows keeping the cursor line visible: from the top
+/// Fit one row's cells and join them as a ledger body row: cells
+/// align on whitespace with no column rules, so the screen stays
+/// calm while the header names the columns.
+fn ledger_row(cells: &[String], spec: &crate::ledger::Spec, cuts: &[Cut], ascii: bool) -> String {
+    let refs: Vec<&str> = cells.iter().map(String::as_str).collect();
+    crate::table::body_row(&refs, &spec.widths, &spec.aligns, cuts, ascii)
+}
+
+/// One spanned row: a single cell across the inner width (the table
+/// width minus both borders and the edge padding).
+fn span_row(line: &str, outer: usize, ascii: bool) -> String {
+    let inner = outer.saturating_sub(4);
+    crate::table::body_row(&[line], &[inner], &[Align::Left], &[Cut::Right], ascii)
+}
+
+/// The window of rows keeping the cursor row visible: from the top
 /// while the cursor fits, then sliding so the cursor stays visible.
-/// `cursor` is the display-line index of the cursor (the `>` mark),
-/// or `None` with no mark to keep. Rows span `row_lines` display
-/// lines (two on narrow terminals): the cap snaps to whole rows and
-/// the window never splits a row, so a half row never reaches the
-/// screen. Rows and their tones window as one tuple, so a row never
-/// parts from its colour.
-fn window<T: Clone>(rows: &[T], cursor: Option<usize>, cap: usize, row_lines: usize) -> Vec<T> {
+/// Returns the visible rows with the row counts hidden above and
+/// below, so the bottom border can name them and no row is dropped
+/// silently. `row_lines` is the display lines per row (two on narrow
+/// terminals): the cap snaps to whole rows and the window never
+/// splits a row.
+fn window<T: Clone>(
+    rows: &[T],
+    cursor: Option<usize>,
+    cap: usize,
+    row_lines: usize,
+) -> (Vec<T>, usize, usize) {
     let row_lines = row_lines.max(1);
     let cap = (cap / row_lines).max(1) * row_lines;
     if rows.len() <= cap {
-        return rows.to_vec();
+        return (rows.to_vec(), 0, 0);
     }
     let first = match cursor {
         Some(at) => {
-            // The cursor occupies a whole row: keep its last line
-            // visible, then snap back to a row start.
             let mut first = (at + row_lines).saturating_sub(cap);
             first -= first % row_lines;
             while first + cap <= at {
@@ -1177,56 +1150,814 @@ fn window<T: Clone>(rows: &[T], cursor: Option<usize>, cap: usize, row_lines: us
         }
         None => 0,
     };
-    rows.iter().skip(first).take(cap).cloned().collect()
+    let shown = rows.iter().skip(first).take(cap).cloned().collect();
+    let above = first / row_lines;
+    let below = (rows.len() - first - cap.min(rows.len() - first)) / row_lines;
+    (shown, above, below)
 }
 
-/// The display-line index of the cursor mark, when the pane shows
-/// one. Only a focused pane carries a mark, so an unfocused pane
-/// always windows from the top.
-fn cursor_line(rows: &[String]) -> Option<usize> {
-    rows.iter().position(|line| line.starts_with('>'))
+/// The bottom-border scroll label: the rows windowed out below, or
+/// above when nothing hides below. Empty when the window shows every
+/// row, so a fitting table keeps a plain border.
+fn scroll_label(above: usize, below: usize) -> String {
+    if below > 0 {
+        words::more_below(below)
+    } else if above > 0 {
+        words::more_above(above)
+    } else {
+        String::new()
+    }
 }
-
-/// Window the Limits rows into the leftover body rows: no leftover
-/// rows means no pane, one shows the title only, and the focus rule
-/// joins the title from two up. The rows fill the rest from the top
-/// (the pane holds no cursor, so it never scrolls to one).
-fn limits_window(
-    content: Vec<String>,
-    focused: bool,
-    total: usize,
+/// The title row: the host plus the as-of freshness, with the loop
+/// chip right-aligned when it fits. Down, the host stays beside the
+/// down sentence; before the first read the tried address rides
+/// along. Every part is cleaned sent text or words.
+fn title_row(
+    snapshot: Option<&Snapshot>,
+    age_s: u64,
+    down: bool,
+    cold: Option<(&str, u64)>,
     width: usize,
     ascii: bool,
-) -> (String, Option<String>, Vec<String>) {
-    if total == 0 {
-        return (String::new(), None, Vec::new());
+) -> (String, Tone) {
+    let left = title_line(snapshot, age_s, down, cold);
+    let tone = if down { Tone::Err } else { Tone::Text };
+    let Some(doc) = snapshot else {
+        return (left, tone);
+    };
+    let Some(chip) = loop_chip(doc) else {
+        return (left, tone);
+    };
+    // The loop glyph beside the loop words: running reads its dot,
+    // paused its held bars (the chip line below carries the limits
+    // chips with their own glyphs).
+    let key = if chip == words::LOOP_PAUSED {
+        "held"
+    } else {
+        "running"
+    };
+    let mark = match crate::glyphs::glyph(key) {
+        Some(glyph) if ascii => glyph.ascii,
+        Some(glyph) => glyph.unicode,
+        None => return (left, tone),
+    };
+    let chip = format!("{mark} {chip}");
+    let gap = width.saturating_sub(
+        crate::table::display_width(&left) + crate::table::display_width(&chip),
+    );
+    if gap >= 2 {
+        let mut line = left;
+        line.extend(std::iter::repeat_n(' ', gap));
+        line.push_str(&chip);
+        (line, tone)
+    } else {
+        (format!("{left}  {chip}"), tone)
     }
-    let rule = (focused && total >= 2).then(|| focus_rule(width, ascii));
-    let rule_h = usize::from(rule.is_some());
-    let rows = content
-        .into_iter()
-        .take(total.saturating_sub(1 + rule_h))
-        .collect();
-    (words::LIMITS_TITLE.to_string(), rule, rows)
 }
-/// Split windowed rows back into lines and their tones: the text
-/// path flattens the lines, the draw path styles them.
-fn split_rows(rows: Vec<(String, Tone)>) -> (Vec<String>, Vec<Tone>) {
-    rows.into_iter().unzip()
+
+/// The verdict line: the needs-you diamond beside the server's
+/// sentence verbatim, or the no-reading wording with no sentence.
+fn verdict_row(snapshot: Option<&Snapshot>, ascii: bool) -> (String, Tone) {
+    let sentence = verdict_line(snapshot);
+    if snapshot.is_none() {
+        return (sentence, Tone::Text);
+    }
+    let mark = match crate::glyphs::glyph("needs-you") {
+        Some(glyph) if ascii => glyph.ascii,
+        Some(glyph) => glyph.unicode,
+        None => return (sentence, Tone::Text),
+    };
+    (format!("{mark} {sentence}"), Tone::You)
+}
+
+/// The tone glyph key per limits chip tone: `ok` reads its check,
+/// `warn` its triangle, `held` its bars. Any other tone stays off
+/// the screen, like the unknown chip text.
+fn chip_mark(tone: &str) -> Option<&'static str> {
+    match tone {
+        "ok" => Some("ok"),
+        "warn" => Some("warning"),
+        "held" => Some("held"),
+        _ => None,
+    }
+}
+
+/// The chip line: every `limits.verdict[]` chip the server sent, each
+/// beside its tone glyph, in document order. The loop chip rides the
+/// title row, so the screen names each chip once. Chips carry no
+/// counts the server did not send.
+fn chips_row(snapshot: &Snapshot, ascii: bool) -> Option<String> {
+    let limits = snapshot.limits.as_ref()?;
+    let mut chips = Vec::new();
+    for chip in &limits.verdict {
+        let key = chip_mark(chip.tone.as_deref().unwrap_or(""))?;
+        let text = crate::render::clean(chip.text.as_deref().unwrap_or(""));
+        if text.is_empty() {
+            continue;
+        }
+        let mark = match crate::glyphs::glyph(key) {
+            Some(glyph) if ascii => glyph.ascii,
+            Some(glyph) => glyph.unicode,
+            None => continue,
+        };
+        chips.push(format!("{mark} {text}"));
+    }
+    if chips.is_empty() {
+        return None;
+    }
+    Some(chips.join("   "))
+}
+
+/// The header rows: the title row, the verdict, the chip line, the
+/// pipeline strip and the data-problem lines. Before the first read
+/// the cold title reads in the error tone with the tunnel hint below
+/// it and the list-fallback lines stay out.
+fn header_rows(
+    snapshot: Option<&Snapshot>,
+    age_s: u64,
+    down: bool,
+    cold: Option<(&str, u64)>,
+    width: usize,
+    ascii: bool,
+) -> Vec<(String, Tone)> {
+    let title_tone = if down { Tone::Err } else { Tone::Text };
+    let mut header = vec![title_row(snapshot, age_s, down, cold, width, ascii)];
+    let Some(doc) = snapshot else {
+        if down && cold.is_some() {
+            header.push((words::TUNNEL_HINT.to_string(), Tone::Text));
+        } else {
+            header.push((words::VERDICT_UNAVAILABLE.to_string(), Tone::Text));
+        }
+        return header;
+    };
+    header.push(verdict_row(Some(doc), ascii));
+    if let Some(chips) = chips_row(doc, ascii) {
+        header.push((chips, Tone::Text));
+    }
+    header.push((crate::ledger::pipeline_strip(doc, width, ascii), Tone::Text));
+    for problem in data_problems(doc) {
+        header.push((problem, Tone::Err));
+    }
+    let _ = title_tone;
+    header
+}
+
+/// One unwindowed Needs-you body row: the fitted cells and its tone.
+struct NeedRow {
+    cells: Vec<String>,
+    cuts: Vec<Cut>,
+    tone: Tone,
+}
+
+/// The unwindowed Needs-you content: body rows with their tones, the
+/// cursor index, the fixed detail text and the cursor ref (with
+/// whether the fitted cell cuts it, so the detail line can carry the
+/// full ref). An empty list reads its calm line; an unreadable
+/// section its failure line. No row carries a mark: the draw path
+/// reverses the cursor row instead.
+fn needs_content(
+    snapshot: Option<&Snapshot>,
+    state: &HomeState,
+    now: Option<f64>,
+    ascii: bool,
+    wide: bool,
+) -> (Vec<NeedRow>, usize, Option<String>, String) {
+    let Some(doc) = snapshot else {
+        return (
+            vec![NeedRow {
+                cells: vec![
+                    String::new(),
+                    String::new(),
+                    words::LIST_FAILED.to_string(),
+                    String::new(),
+                ],
+                cuts: vec![Cut::Right, Cut::Right, Cut::Right, Cut::Right],
+                tone: Tone::Err,
+            }],
+            0,
+            None,
+            String::new(),
+        );
+    };
+    if doc.needs_you.is_none() || doc.section_is_error("needs_you") {
+        return (
+            vec![NeedRow {
+                cells: vec![
+                    String::new(),
+                    String::new(),
+                    words::LIST_FAILED.to_string(),
+                    String::new(),
+                ],
+                cuts: vec![Cut::Right, Cut::Right, Cut::Right, Cut::Right],
+                tone: Tone::Err,
+            }],
+            0,
+            None,
+            String::new(),
+        );
+    }
+    let items = needs_items(doc);
+    if items.is_empty() {
+        let rest = needs_verdict_rest(doc);
+        let _ = wide;
+        let mut line = words::NOTHING_NEEDS_YOU.to_string();
+        if !rest.is_empty() {
+            line.push(' ');
+            line.push_str(&rest);
+        }
+        return (
+            vec![NeedRow {
+                cells: vec![String::new(), String::new(), line, String::new()],
+                cuts: vec![Cut::Right, Cut::Right, Cut::Right, Cut::Right],
+                tone: Tone::You,
+            }],
+            0,
+            None,
+            String::new(),
+        );
+    }
+    let cursor = state.need_cursor.min(items.len().saturating_sub(1));
+    let mut rows = Vec::with_capacity(items.len());
+    for item in &items {
+        rows.push(NeedRow {
+            cells: crate::ledger::needs_row_cells(item, now, ascii, wide),
+            cuts: crate::ledger::needs_row_cuts(item, wide),
+            tone: Tone::You,
+        });
+    }
+    // The NEXT STEP column only draws at 120 columns; the detail
+    // line carries the `do` below that, so no `do` is ever lost.
+    let detail = crate::ledger::needs_detail(items[cursor]);
+    let (full_ref, _) = crate::ledger::needs_ref_cell(items[cursor]);
+    (rows, cursor, detail, full_ref)
+}
+
+/// The verdict rest past its `Nothing needs you.` lead, for the
+/// empty-list row.
+fn needs_verdict_rest(doc: &Snapshot) -> String {
+    match &doc.needs_you {
+        Some(Section::Data(needs)) => needs
+            .verdict
+            .sentence
+            .as_deref()
+            .map(|sentence| crate::render::clean(words::verdict_rest(sentence)).trim().to_string())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// One unwindowed Running-now body row: the fitted cells and its
+/// tone. Ended rows stay rows here; the fold happens at windowing,
+/// where the fold count moves to the bottom border.
+struct RunRow {
+    cells: Vec<String>,
+    cuts: Vec<Cut>,
+    tone: Tone,
+}
+
+/// The unwindowed Running-now content: body rows with their status
+/// tones and the selected index. An empty fleet lists the next starts
+/// the plan section names under a `Next starts` head, so an empty
+/// fleet still tells the operator what comes next. An unreadable
+/// section reads its failure line.
+fn running_content(
+    snapshot: Option<&Snapshot>,
+    state_fold_ended: bool,
+    selected: Option<&str>,
+    now: Option<f64>,
+    ascii: bool,
+    wide: bool,
+) -> (Vec<RunRow>, Option<usize>) {
+    let Some(doc) = snapshot else {
+        return (
+            vec![RunRow {
+                cells: vec![
+                    String::new(),
+                    words::AGENTS_FAILED.to_string(),
+                    String::new(),
+                    String::new(),
+                ],
+                cuts: vec![Cut::Right, Cut::Right, Cut::Right, Cut::Right],
+                tone: Tone::Err,
+            }],
+            None,
+        );
+    };
+    if doc.agents.is_none() || doc.section_is_error("agents") {
+        return (
+            vec![RunRow {
+                cells: vec![
+                    String::new(),
+                    words::AGENTS_FAILED.to_string(),
+                    String::new(),
+                    String::new(),
+                ],
+                cuts: vec![Cut::Right, Cut::Right, Cut::Right, Cut::Right],
+                tone: Tone::Err,
+            }],
+            None,
+        );
+    }
+    let rows = agent_rows(doc, state_fold_ended);
+    if rows.is_empty() {
+        let cuts = if wide {
+            vec![Cut::Right; 5]
+        } else {
+            vec![Cut::Right; 4]
+        };
+        let mut cells = vec![
+            String::new(),
+            words::NEXT_STARTS.to_string(),
+            String::new(),
+            String::new(),
+        ];
+        if wide {
+            cells.insert(3, String::new());
+        }
+        let mut out = vec![RunRow {
+            cells,
+            cuts: cuts.clone(),
+            tone: Tone::Text,
+        }];
+        for entry in next_starts_entries(doc) {
+            let mut cells = vec![String::new(), entry, String::new(), String::new()];
+            if wide {
+                cells.insert(3, String::new());
+            }
+            out.push(RunRow {
+                cells,
+                cuts: cuts.clone(),
+                tone: Tone::Idle,
+            });
+        }
+        return (out, None);
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut selected_idx = None;
+    for row in &rows {
+        if selected.is_some_and(|id| Some(id) == row.id.as_deref()) && selected_idx.is_none() {
+            selected_idx = Some(out.len());
+        }
+        out.push(RunRow {
+            cells: crate::ledger::running_row_cells(row, now, ascii, wide),
+            cuts: crate::ledger::running_row_cuts(row, wide),
+            tone: crate::theme::tone_for_status(row_status(row)),
+        });
+    }
+    (out, selected_idx)
+}
+
+/// The empty-fleet next-start entries from `plan.next`: the ticket
+/// (or the planned `what`) with what it waits on, every part cleaned
+/// sent text. Nothing when the plan names no entries.
+fn next_starts_entries(doc: &Snapshot) -> Vec<String> {
+    let Some(plan) = doc.plan.as_ref() else {
+        return Vec::new();
+    };
+    let entries = match &plan.next {
+        Some(crate::model::ListOrUnknown::Items(entries)) => entries,
+        _ => return Vec::new(),
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let what = crate::render::clean(
+                entry.ticket.as_deref().or(entry.what.as_deref()).unwrap_or(""),
+            );
+            let waits = crate::render::clean(entry.waits.as_deref().unwrap_or(""));
+            if what.is_empty() && waits.is_empty() {
+                return None;
+            }
+            if waits.is_empty() {
+                Some(what)
+            } else if what.is_empty() {
+                Some(waits)
+            } else {
+                Some(format!("{what}: {waits}"))
+            }
+        })
+        .collect()
+}
+/// Distribute content rows over tables in priority order: each table
+/// keeps its floor first (with its chrome), then the remaining rows
+/// go to wants in order. A table below its chrome hides (its title
+/// stays empty, so the focus probe skips it). Chrome is 4 per ledger
+/// table (top, header, rule, bottom) and 2 for the peek pane (top,
+/// rule). Detail lines ride inside the content caps.
+fn share(body: usize, wants: &[(usize, usize, usize)]) -> Vec<usize> {
+    // Every table keeps its floor first (with its chrome), then the
+    // remaining rows go to wants in order. A table below its chrome
+    // still assembles chrome-only with its hidden count named, so no
+    // row is ever dropped silently.
+    let mut caps = vec![0; wants.len()];
+    let mut rem = body;
+    for (i, &(_, floor, chrome)) in wants.iter().enumerate() {
+        let take = (floor + chrome).min(rem);
+        caps[i] = take.saturating_sub(chrome);
+        rem -= take;
+    }
+    for (i, &(want, _, _)) in wants.iter().enumerate() {
+        if rem == 0 {
+            break;
+        }
+        let give = want.saturating_sub(caps[i]).min(rem);
+        caps[i] += give;
+        rem -= give;
+    }
+    caps
+}
+
+/// Split a pair-joined border line into its halves: the left half
+/// keeps the shared junction column, the right half starts past it,
+/// so the halves concatenate back to the line. Widths count display
+/// columns, so a wide label never moves the junction.
+fn split_pair(line: &str, left_outer: usize) -> (String, String) {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if UnicodeWidthStr::width(line) <= left_outer {
+        return (line.to_string(), String::new());
+    }
+    let mut left = String::new();
+    let mut taken = 0usize;
+    let mut chars = line.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if taken + w > left_outer {
+            break;
+        }
+        left.push(ch);
+        taken += w;
+        chars.next();
+    }
+    let mut right: String = chars.collect();
+    // The junction column belongs to the left half.
+    if taken == left_outer && !right.is_empty() {
+        let mut rest = right.chars();
+        rest.next();
+        right = rest.collect();
+    }
+    (left, right)
+}
+
+/// Assemble one full-width table: top border, header, underline, body
+/// rows, the detail line and the bottom border.
+#[allow(clippy::too_many_arguments)]
+fn assemble_table(
+    title: &str,
+    widths: &[usize],
+    header: String,
+    heavy: bool,
+    hot: bool,
+    tag: TableTag,
+    rows: Vec<(String, Tone, bool)>,
+    detail: Option<(String, Tone)>,
+    bottom_labels: &[String],
+    outer: usize,
+    ascii: bool,
+) -> Vec<BodyLine> {
+    use crate::table::{bottom_border, top_border, underline};
+    let mut lines = Vec::new();
+    let push = |lines: &mut Vec<BodyLine>,
+                text: String,
+                tone: Tone,
+                role: LineRole,
+                selected: bool| {
+        lines.push(BodyLine::full(BodyHalf {
+            text,
+            tone,
+            role,
+            hot,
+            selected,
+            table: tag,
+        }));
+    };
+    push(
+        &mut lines,
+        top_border(title, widths, ascii),
+        Tone::Text,
+        LineRole::Title,
+        false,
+    );
+    if !header.is_empty() {
+        push(&mut lines, header, Tone::Text, LineRole::Header, false);
+    }
+    push(
+        &mut lines,
+        underline(widths, heavy, ascii),
+        Tone::Text,
+        LineRole::Rule,
+        false,
+    );
+    for (text, tone, selected) in rows {
+        push(&mut lines, text, tone, LineRole::Row, selected);
+    }
+    if let Some((text, tone)) = detail {
+        push(&mut lines, text, tone, LineRole::Detail, false);
+    }
+    let labels: Vec<&str> = bottom_labels.iter().map(String::as_str).collect();
+    push(
+        &mut lines,
+        bottom_border(&labels, widths, ascii),
+        Tone::Text,
+        LineRole::Border,
+        false,
+    );
+    let _ = outer;
+    lines
+}
+
+/// Assemble the pair: the shared top border, the joined header, the
+/// per-side underline, the joined body rows, the detail line and the
+/// shared bottom border. Shorter sides pad with blank halves, so
+/// every joined line is exactly `left + right - 1` columns.
+#[allow(clippy::too_many_arguments)]
+fn assemble_pair(
+    left_title: &str,
+    left_widths: &[usize],
+    left_header: &str,
+    left_heavy: bool,
+    left_hot: bool,
+    left_rows: Vec<(String, Tone, bool)>,
+    left_detail: Option<(String, Tone)>,
+    left_labels: &[String],
+    right_title: &str,
+    right_widths: &[usize],
+    right_header: &str,
+    right_heavy: bool,
+    right_hot: bool,
+    right_rows: Vec<(String, Tone, bool)>,
+    right_detail: Option<(String, Tone)>,
+    right_labels: &[String],
+    left_outer: usize,
+    ascii: bool,
+) -> Vec<BodyLine> {
+    use crate::table::{pair_bottom, pair_top, pair_underline};
+    let mut lines = Vec::new();
+    let halves = |text: String,
+                  tone: Tone,
+                  role: LineRole,
+                  hot: bool,
+                  selected: bool,
+                  table: TableTag| {
+        BodyHalf {
+            text,
+            tone,
+            role,
+            hot,
+            selected,
+            table,
+        }
+    };
+    // The shared top border, split on the junction column.
+    let top = pair_top(
+        left_title,
+        left_widths,
+        right_title,
+        right_widths,
+        true,
+        ascii,
+    );
+    let (top_left, top_right) = split_pair(&top, left_outer);
+    lines.push(BodyLine {
+        halves: vec![
+            halves(top_left, Tone::Text, LineRole::Title, left_hot, false, TableTag::Agents),
+            halves(
+                top_right,
+                Tone::Text,
+                LineRole::Title,
+                right_hot,
+                false,
+                TableTag::Limits,
+            ),
+        ],
+        left_width: left_outer,
+    });
+    // The joined header row.
+    lines.push(BodyLine::pair(
+        halves(
+            left_header.to_string(),
+            Tone::Text,
+            LineRole::Header,
+            left_hot,
+            false,
+            TableTag::Agents,
+        ),
+        halves(
+            right_header.to_string(),
+            Tone::Text,
+            LineRole::Header,
+            right_hot,
+            false,
+            TableTag::Limits,
+        ),
+        left_outer,
+    ));
+    // The per-side underline, split on the junction column.
+    let rule = pair_underline(left_widths, right_widths, left_heavy, right_heavy, ascii);
+    let (rule_left, rule_right) = split_pair(&rule, left_outer);
+    lines.push(BodyLine {
+        halves: vec![
+            halves(rule_left, Tone::Text, LineRole::Rule, left_hot, false, TableTag::Agents),
+            halves(
+                rule_right,
+                Tone::Text,
+                LineRole::Rule,
+                right_hot,
+                false,
+                TableTag::Limits,
+            ),
+        ],
+        left_width: left_outer,
+    });
+    // The joined body rows, padded with blank halves.
+    let blank_left = blank_row(left_widths, ascii);
+    let blank_right = blank_row(right_widths, ascii);
+    let height = left_rows.len().max(right_rows.len());
+    for index in 0..height {
+        let (text, tone, selected) = left_rows
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| (blank_left.clone(), Tone::Text, false));
+        let left = halves(text, tone, LineRole::Row, left_hot, selected, TableTag::Agents);
+        let (text, tone, selected) = right_rows
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| (blank_right.clone(), Tone::Text, false));
+        let right = halves(text, tone, LineRole::Row, right_hot, selected, TableTag::Limits);
+        lines.push(BodyLine::pair(left, right, left_outer));
+    }
+    // The detail line on the focused side, blank on the other.
+    match (left_detail, right_detail) {
+        (Some((text, tone)), None) => lines.push(BodyLine::pair(
+            halves(text, tone, LineRole::Detail, left_hot, false, TableTag::Agents),
+            halves(blank_right.clone(), Tone::Text, LineRole::Row, right_hot, false, TableTag::Limits),
+            left_outer,
+        )),
+        (None, Some((text, tone))) => lines.push(BodyLine::pair(
+            halves(blank_left.clone(), Tone::Text, LineRole::Row, left_hot, false, TableTag::Agents),
+            halves(text, tone, LineRole::Detail, right_hot, false, TableTag::Limits),
+            left_outer,
+        )),
+        _ => {}
+    }
+    // The shared bottom border, split on the junction column.
+    let bottom = pair_bottom(
+        &left_labels.iter().map(String::as_str).collect::<Vec<_>>(),
+        left_widths,
+        &right_labels.iter().map(String::as_str).collect::<Vec<_>>(),
+        right_widths,
+        ascii,
+    );
+    let (bottom_left, bottom_right) = split_pair(&bottom, left_outer);
+    lines.push(BodyLine {
+        halves: vec![
+            halves(bottom_left, Tone::Text, LineRole::Border, false, false, TableTag::Agents),
+            halves(bottom_right, Tone::Text, LineRole::Border, false, false, TableTag::Limits),
+        ],
+        left_width: left_outer,
+    });
+    lines
+}
+
+/// One blank body half: empty cells with both edges, for padding the
+/// shorter pair side.
+fn blank_row(widths: &[usize], ascii: bool) -> String {
+    let cells: Vec<String> = widths.iter().map(|_| String::new()).collect();
+    let refs: Vec<&str> = cells.iter().map(String::as_str).collect();
+    let aligns = vec![Align::Left; widths.len()];
+    let cuts = vec![Cut::Right; widths.len()];
+    crate::table::body_row(&refs, widths, &aligns, &cuts, ascii)
+}
+/// One laid-out Home screen: the header rows (title, verdict, chips,
+/// the pipeline strip, data problems), the ledger tables with their
+/// focus rules, the hint bar, and the focus. Rows are already
+/// windowed to the visible height: the cursor row is always inside
+/// the window, and the header and hint rows stay fixed while the
+/// cursor moves. `draw_home` renders this; `home_lines` flattens it
+/// for the text screens, so both paths show the same rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeFrame {
+    /// Title, verdict, chips, the pipeline strip, data-problem lines.
+    pub header: Vec<String>,
+    /// The tone per header line, aligned with `header`.
+    pub header_tones: Vec<Tone>,
+    /// Every table line in draw order.
+    pub body: Vec<BodyLine>,
+    /// The hint bar for the focused pane.
+    pub hint: String,
+    /// Which pane holds focus.
+    pub focus: Pane,
+    /// The active `/` query, threading the draw-path highlight.
+    pub highlight: String,
+    /// The Needs-you title (empty while hidden).
+    pub needs_title: String,
+    /// The Running-now title (empty while hidden).
+    pub agents_title: String,
+    /// The Limits title (empty while hidden).
+    pub limits_title: String,
+    /// The peek pane title (empty while hidden).
+    pub peek_title: String,
+    /// Whether each table carries the heavy underline.
+    pub needs_heavy: bool,
+    /// Whether each table carries the heavy underline.
+    pub agents_heavy: bool,
+    /// Whether each table carries the heavy underline.
+    pub limits_heavy: bool,
+    /// Whether each table carries the heavy underline.
+    pub peek_heavy: bool,
+}
+
+impl HomeFrame {
+    /// The Needs-you table texts in draw order.
+    pub fn needs_block(&self) -> Vec<String> {
+        self.table_texts(TableTag::Needs)
+    }
+
+    /// The Running-now table texts in draw order (left halves of
+    /// pair-joined lines).
+    pub fn agents_block(&self) -> Vec<String> {
+        self.table_halves(TableTag::Agents, true)
+    }
+
+    /// The Limits table texts in draw order (right halves of
+    /// pair-joined lines).
+    pub fn limits_block(&self) -> Vec<String> {
+        self.table_halves(TableTag::Limits, false)
+    }
+
+    /// The peek pane texts in draw order.
+    pub fn peek_block(&self) -> Vec<String> {
+        self.table_texts(TableTag::Peek)
+    }
+
+    /// Every body line flattened to its screen text.
+    fn table_texts(&self, table: TableTag) -> Vec<String> {
+        self.body
+            .iter()
+            .filter(|line| line.halves.iter().any(|half| half.table == table))
+            .map(|line| line.text())
+            .collect()
+    }
+
+    /// One side of the pair-joined lines: the left halves (Running
+    /// now) or the right halves (Limits), each with its own edges.
+    fn table_halves(&self, table: TableTag, left: bool) -> Vec<String> {
+        self.body
+            .iter()
+            .filter_map(|line| {
+                if line.halves.len() == 2 {
+                    let half = if left { &line.halves[0] } else { &line.halves[1] };
+                    if half.table == table {
+                        return Some(half.text.clone());
+                    }
+                    return None;
+                }
+                let half = &line.halves[0];
+                if half.table == table {
+                    Some(half.text.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Flatten the frame to full-width screen lines: the header, the
+    /// tables and the fixed bottom hint row. Empty blocks stay out,
+    /// so the help overlay is the help text plus the hint bar only.
+    pub fn flatten(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.header.clone();
+        lines.extend(self.body.iter().map(|line| line.text()));
+        lines.push(self.hint.clone());
+        lines
+    }
+
+    /// The flattened frame without the hint bar: the `--plain`
+    /// print shares the one frame assembly but names no keys.
+    pub fn flatten_without_hint(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.header.clone();
+        lines.extend(self.body.iter().map(|line| line.text()));
+        lines
+    }
+}
+
+/// The heavy rule marking the focused pane: a full-width run under
+/// the title, never colour alone. The ledger tables draw this as
+/// their heavy underline; the narrow panes (no borders) draw it bare.
+/// ASCII mirrors it with `=`.
+pub(crate) fn focus_rule(width: usize, ascii: bool) -> String {
+    let mark = if ascii { '=' } else { '\u{2501}' };
+    std::iter::repeat_n(mark, width).collect()
 }
 
 /// Lay out the Home screen at a size. Panes share the rows between
-/// the fixed header and the fixed hint bar: side by side from 100
-/// columns up (each column gets the full body height), stacked below
-/// that. The lists size first at their natural height (compacted as
-/// T2 built when the full detail would overflow); the open peek pane
-/// takes only what is left (the whole body on narrow terminals while
-/// focused), so the lists keep their rows and scroll under the
-/// cursor; Limits reads full width below from the rows nobody else
-/// fills. Detail that would overflow compacts first (only the
-/// cursor item keeps its why/do lines) and scrolls after that. The
-/// `peek` lines arrive already width-cut (empty while the pane is
-/// hidden); the frame only windows them to the rows left.
+/// the fixed header and the fixed hint bar: the Needs-you table on
+/// top, Running now and Limits sharing one border row below it (side
+/// by side from 80 columns up, stacked below that), and the peek pane
+/// below the pair at 120 columns and up. Content rows window into
+/// their caps with the cursor kept visible; the fixed detail line
+/// rides with the focused table's cap, and the bottom borders name
+/// the fold and the scroll counts. Below 60 columns the panes keep
+/// their narrow rows (the narrow-width ticket owns those tiers).
 #[allow(clippy::too_many_arguments)]
 pub fn home_frame(
     state: &HomeState,
@@ -1241,10 +1972,9 @@ pub fn home_frame(
     peek: &[String],
     highlight: &str,
 ) -> HomeFrame {
-    let wide = breakpoint(width, height) == Breakpoint::Wide;
-    // Side by side splits 60/40 for Needs you: its why lines stop
-    // cutting at the column edge on wide screens.
-    let left_width = (width as usize) * 3 / 5;
+    let width_u16 = width;
+    let width = width as usize;
+    let wide = crate::ledger::wide_columns(width);
     // The Enter verb follows the selected row: what Enter does on
     // Needs you depends on the cursor item's target, and on Running
     // now on whether a row is selected at all. A quiet row passes
@@ -1265,438 +1995,866 @@ pub fn home_frame(
         }
         Pane::Peek | Pane::Limits => None,
     };
-    let hint = hint_text(state.focus, width, enter_word);
-    // The header rows and their tones stay aligned through every
-    // push below, so the text path and the draw path show the same
-    // rows. Down, the title reads in the error tone beside the
-    // unchanged panes: the last good data stays visible, marked.
-    // Before the first read the cold title reads in the error tone
-    // too, with the tunnel hint below it and no list-fallback
-    // lines: those name a different, wrong failure for this state.
-    let title_tone = if down { Tone::Err } else { Tone::Text };
-    let mut header = vec![(title_line(snapshot, age_s, down, cold), title_tone)];
-    let empty_peek = || (String::new(), None, Vec::new());
-    let Some(doc) = snapshot else {
-        if state.show_help {
-            for line in help_text().lines() {
-                header.push((line.to_string(), Tone::Text));
-            }
-            let (header, header_tones) = split_rows(header);
-            let (peek_title, peek_rule, peek_rows) = empty_peek();
-            return HomeFrame {
-                header,
-                header_tones,
-                needs_title: String::new(),
-                needs_rule: None,
-                needs_rows: Vec::new(),
-                needs_tones: Vec::new(),
-                agents_title: String::new(),
-                agents_rule: None,
-                agents_rows: Vec::new(),
-                limits_title: String::new(),
-                limits_rule: None,
-                limits_rows: Vec::new(),
-                agents_tones: Vec::new(),
-                highlight: String::new(),
-                hint,
-                focus: state.focus,
-                side_by_side: false,
-                left_width,
-                peek_title,
-                peek_rule,
-                peek_rows,
-            };
-        }
-        if down && cold.is_some() {
-            header.push((words::TUNNEL_HINT.to_string(), Tone::Text));
-            let (header, header_tones) = split_rows(header);
-            let (peek_title, peek_rule, peek_rows) = empty_peek();
-            return HomeFrame {
-                header,
-                header_tones,
-                needs_title: String::new(),
-                needs_rule: None,
-                needs_rows: Vec::new(),
-                needs_tones: Vec::new(),
-                agents_title: String::new(),
-                agents_rule: None,
-                agents_rows: Vec::new(),
-                limits_title: String::new(),
-                limits_rule: None,
-                limits_rows: Vec::new(),
-                agents_tones: Vec::new(),
-                highlight: String::new(),
-                hint,
-                focus: state.focus,
-                side_by_side: false,
-                left_width,
-                peek_title,
-                peek_rule,
-                peek_rows,
-            };
-        }
-        header.push((words::VERDICT_UNAVAILABLE.to_string(), Tone::Text));
-        let (header, header_tones) = split_rows(header);
-        let (peek_title, peek_rule, peek_rows) = empty_peek();
-        return HomeFrame {
-            header,
-            header_tones,
-            needs_title: words::NEEDS_YOU_TITLE.to_string(),
-            needs_rule: None,
-            needs_rows: vec![words::LIST_FAILED.to_string()],
-            needs_tones: vec![Tone::Err],
-            agents_title: words::AGENTS_TITLE.to_string(),
-            agents_rule: None,
-            agents_rows: vec![words::AGENTS_FAILED.to_string()],
-            limits_title: String::new(),
-            limits_rule: None,
-            limits_rows: Vec::new(),
-            agents_tones: vec![Tone::Err],
-            highlight: String::new(),
-            hint,
-            focus: state.focus,
-            side_by_side: wide,
-            left_width,
-            peek_title,
-            peek_rule,
-            peek_rows,
-        };
+    let hint = hint_text(state.focus, width_u16, enter_word);
+    let (header, header_tones): (Vec<String>, Vec<Tone>) =
+        header_rows(snapshot, age_s, down, cold, width, ascii)
+            .into_iter()
+            .unzip();
+    let mut frame = HomeFrame {
+        header,
+        header_tones,
+        body: Vec::new(),
+        hint,
+        focus: state.focus,
+        highlight: highlight.to_string(),
+        needs_title: String::new(),
+        agents_title: String::new(),
+        limits_title: String::new(),
+        peek_title: String::new(),
+        needs_heavy: false,
+        agents_heavy: false,
+        limits_heavy: false,
+        peek_heavy: false,
     };
     if state.show_help {
         for line in help_text().lines() {
-            header.push((line.to_string(), Tone::Text));
+            frame.header.push(line.to_string());
+            frame.header_tones.push(Tone::Text);
         }
-        let (header, header_tones) = split_rows(header);
-        let (peek_title, peek_rule, peek_rows) = empty_peek();
-        return HomeFrame {
-            header,
-            header_tones,
-            needs_title: String::new(),
-            needs_rule: None,
-            needs_rows: Vec::new(),
-            needs_tones: Vec::new(),
-            agents_title: String::new(),
-            agents_rule: None,
-            agents_rows: Vec::new(),
-            limits_title: String::new(),
-            limits_rule: None,
-            limits_rows: Vec::new(),
-            agents_tones: Vec::new(),
-            highlight: String::new(),
-            hint,
-            focus: state.focus,
-            side_by_side: false,
-            left_width,
-            peek_title,
-            peek_rule,
-            peek_rows,
+        return frame;
+    }
+    if snapshot.is_none() && down && cold.is_some() {
+        return frame;
+    }
+    if width < 60 {
+        narrow_frame(&mut frame, state, snapshot, selected, ascii, width, height);
+        return frame;
+    }
+    ledger_frame(&mut frame, state, snapshot, selected, ascii, width, height, peek, wide);
+    frame
+}
+/// The ledger Home: the Needs-you table on top, Running now and
+/// Limits sharing one border row below it (side by side from 80
+/// columns up, stacked below that), and the peek pane below the pair
+/// at 120 columns and up. Content rows window into their caps with
+/// the cursor kept visible; the fixed detail line rides with the
+/// focused table's cap, and the bottom borders name the fold and the
+/// scroll counts.
+#[allow(clippy::too_many_arguments)]
+fn ledger_frame(
+    frame: &mut HomeFrame,
+    state: &HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    ascii: bool,
+    width: usize,
+    height: u16,
+    peek: &[String],
+    wide: bool,
+) {
+    let now = snapshot
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .and_then(|header| header.now);
+    let side = width >= 80;
+    let focused = state.focus;
+    let body = (height as usize).saturating_sub(frame.header.len() + 1);
+
+    // --- Needs content (unwindowed) ---
+    let (need_rows, cursor, detail_text, ref_full) =
+        needs_content(snapshot, state, now, ascii, wide);
+    let spec_n = crate::ledger::needs_spec(width);
+    let need_fitted: Vec<(String, Tone)> = need_rows
+        .iter()
+        .map(|row| (ledger_row(&row.cells, &spec_n, &row.cuts, ascii), row.tone))
+        .collect();
+    // The fitted cursor ref: when the table cuts it, the detail line
+    // carries the full ref.
+    let ref_cut = {
+        let cut = if words::ticket_parts(&crate::render::clean(&ref_full)).is_some() {
+            Cut::Left
+        } else {
+            Cut::Right
         };
-    }
-    let now = doc.fleet_header.as_ref().and_then(|h| h.now);
-    header.push((verdict_line(Some(doc)), Tone::Text));
-    if let Some(chips) = chip_line(doc) {
-        header.push((chips, Tone::Text));
-    }
-    for problem in data_problems(doc) {
-        header.push((problem, Tone::Err));
-    }
-    let narrow = breakpoint(width, height) == Breakpoint::Narrow;
-    let body = (height as usize).saturating_sub(header.len() + 1);
-    // The stacked minimum heights: four rows for Needs you, four
-    // for Running now (each counting its title, its focused rule
-    // and its rows, so a narrow row never splits). The row priority
-    // is the lists first (every row), then the hint bar (already
-    // fixed above the body), then the open peek (what the user just
-    // asked to open), then Limits, which collapses to its title plus
-    // at most its first meter row while the peek is open (a lone
-    // spare row never survives the list minimums, so a title alone
-    // reaches no size) and is never drawn at the expense of a list
-    // row or the peek minimum. While Limits holds focus it still needs its
-    // title, its rule and at least one row to take focus: Tab only
-    // parks where all three can show.
-    const NEEDS_MIN: usize = 4;
-    const AGENTS_MIN: usize = 4;
-    // One pane block is its title, its focus rule (the focused
-    // pane only: an unfocused title carries no rule) and its rows.
-    let needs_rule_h = usize::from(state.focus == Pane::NeedsYou);
-    let agents_rule_h = usize::from(state.focus == Pane::Agents);
-    let block_h = |len: usize, rule_h: usize| len + 1 + rule_h;
-    let full_needs: Vec<(String, Tone)> = {
-        let mut block = needs_body(state, doc, now, ascii, false);
-        block.drain(..).skip(1).collect()
+        let cut_width = spec_n.widths.get(1).copied().unwrap_or(0);
+        !ref_full.is_empty()
+            && crate::table::truncate(&ref_full, cut_width, cut, ascii) != ref_full
     };
-    let compact_needs: Vec<(String, Tone)> = {
-        let mut block = needs_body(state, doc, now, ascii, true);
-        block.drain(..).skip(1).collect()
-    };
-    let agents_rows: Vec<(String, Tone)> = {
-        let mut block = agents_body(state, doc, selected, now, ascii, narrow);
-        block.drain(..).skip(1).collect()
-    };
-    // The lists size first at their natural height (compacted as T2
-    // built when the full detail would overflow), and the open peek
-    // pane takes only what is left. On narrow terminals the focused
-    // peek takes the whole body (the one `Areas` fullscreen rule).
-    // The focused rule rides inside the peek share, so the marker and
-    // body lines never lose their last row to it. A focused peek is
-    // always drawn, so focus never parks on an invisible rule.
-    let fullscreen = Areas::layout(width, height, state.focus).peek_fullscreen && !peek.is_empty();
-    let peek_rule_h = usize::from(state.focus == Pane::Peek && !peek.is_empty());
-    // The natural lists height: the taller column side by side, the
-    // stacked sum below that. Overflow reads past the body so the
-    // fallback below (the old minimums) owns that case alone.
-    let lists_natural = if wide {
-        let full_col =
-            block_h(full_needs.len(), needs_rule_h).max(block_h(agents_rows.len(), agents_rule_h));
-        let compact_col = block_h(compact_needs.len(), needs_rule_h)
-            .max(block_h(agents_rows.len(), agents_rule_h));
-        if full_col <= body {
-            full_col
-        } else if compact_col <= body {
-            compact_col
-        } else {
-            body.saturating_add(1)
+    let detail_n = if focused == Pane::NeedsYou {
+        match detail_text {
+            Some(text) => {
+                let text = if ref_cut {
+                    format!("{ref_full}  {text}")
+                } else {
+                    text
+                };
+                Some((span_row(&text, width, ascii), Tone::Dim))
+            }
+            None => None,
         }
     } else {
-        let full_h =
-            block_h(full_needs.len(), needs_rule_h) + block_h(agents_rows.len(), agents_rule_h);
-        let compact_h =
-            block_h(compact_needs.len(), needs_rule_h) + block_h(agents_rows.len(), agents_rule_h);
-        if full_h <= body {
-            full_h
-        } else if compact_h <= body {
-            compact_h
-        } else {
-            body.saturating_add(1)
-        }
+        None
     };
-    // The open peek pane keeps a minimum of its title, its focus
-    // rule and one body line once drawn, so an exact-fit body never
-    // sizes it to zero rows while it still polls. When the lists
-    // leave less than that, the old minimums own the frame instead
-    // and the lists scroll under the cursor.
-    const PEEK_MIN_BASE: usize = 2;
-    let peek_min = PEEK_MIN_BASE + peek_rule_h;
-    let peek_h = if peek.is_empty() {
-        0
-    } else if fullscreen {
-        (peek.len() + peek_rule_h).min(body)
-    } else if lists_natural + peek_min <= body {
-        (peek.len() + peek_rule_h).min(body.saturating_sub(lists_natural))
-    } else {
-        // Overflow: the lists alone (compacted) already fill the
-        // body, so the peek takes only the rows the lists do not
-        // need, never fewer than its minimum, capped at its
-        // natural length. Only when even the minimum does not fit
-        // alongside the natural lists do the lists scroll, losing
-        // as few rows as possible. The minimum keeps a drawn pane
-        // whenever the body holds one, so the open pane never
-        // vanishes while it still polls.
-        let peek_natural = peek.len() + peek_rule_h;
-        let leftover = body.saturating_sub(lists_natural);
-        peek_natural.min(peek_min.max(leftover)).min(body)
-    };
-    // The lists hide entirely when nothing is left (the focused
-    // peek owns the body) instead of crowding one row in.
-    let lists_body = body.saturating_sub(peek_h);
-    let (peek_title, peek_rule, peek_rows) = if peek_h == 0 {
-        (String::new(), None, Vec::new())
-    } else {
-        let rule_h = usize::from(state.focus == Pane::Peek);
-        let rows = peek
-            .iter()
-            .skip(1)
-            .take(peek_h.saturating_sub(1 + rule_h))
-            .cloned()
-            .collect();
-        (
-            peek[0].clone(),
-            (state.focus == Pane::Peek).then(|| focus_rule(width as usize, ascii)),
-            rows,
-        )
-    };
-    let needs_title = format!("{} ({})", words::NEEDS_YOU_TITLE, needs_items(doc).len());
-    let agents_title = format!(
-        "{} ({})",
-        words::AGENTS_TITLE,
-        agent_rows(doc, state.fold_ended).len()
-    );
-    // Window one pane's rows into a row cap, keeping the cursor
-    // visible. The title and the focus rule ride above the window.
-    // Agent rows span two display lines on narrow terminals, so the
-    // window snaps to whole rows there. Rows and tones window as one
-    // tuple, so a row never parts from its colour.
-    //
-    //
-    // The lists keep the whole region the peek pane leaves while it
-    // is open: Limits is sized afterwards from whatever rows the
-    // lists leave unused, never by shrinking the lists first. With
-    // the pane closed the old reserve keeps Limits visible exactly
-    // as the no-peek layout does; with a long peek open Limits
-    // collapses to its title (or hides) instead of dropping a list
-    // row.
-    let reserve = if peek_h == 0 {
-        let limits_min = if state.focus == Pane::Limits { 3 } else { 2 };
-        if lists_body >= NEEDS_MIN + AGENTS_MIN + limits_min {
-            limits_min
-        } else if lists_body > NEEDS_MIN + AGENTS_MIN {
-            1
+    let d_n = usize::from(detail_n.is_some());
+
+    // --- Running content (unwindowed, folded) ---
+    let pair_left = (width * 11) / 20;
+    let run_outer = if side { pair_left } else { width };
+    let spec_r = crate::ledger::running_spec(run_outer, wide);
+    let (run_rows, run_selected) =
+        running_content(snapshot, state.fold_ended, selected, now, ascii, wide);
+    let run_fitted: Vec<(String, Tone)> = run_rows
+        .iter()
+        .map(|row| (ledger_row(&row.cells, &spec_r, &row.cuts, ascii), row.tone))
+        .collect();
+    let hidden_ended = snapshot.map(|doc| {
+        if state.fold_ended {
+            ended_count(doc)
         } else {
             0
         }
+    }).unwrap_or(0);
+    let fold_label = if hidden_ended > 0 {
+        words::ended_fold_label(hidden_ended, ascii)
     } else {
-        0
+        String::new()
     };
-    let row_lines: usize = if narrow { 2 } else { 1 };
-    let fit = |rows: &[(String, Tone)], cap: usize, row_lines: usize| {
-        let strings: Vec<String> = rows.iter().map(|(line, _)| line.clone()).collect();
-        window(rows, cursor_line(&strings), cap, row_lines)
-    };
-    // The lists lay out in the rows the peek pane leaves after the
-    // natural-first sizing above: nothing left hides the lists
-    // entirely (the focused peek owns the body).
-    let hide_lists = lists_body == 0;
-    let (needs_title, needs_rows, needs_tones, agents_title, agents_rows, agents_tones) =
-        if hide_lists {
-            (
-                String::new(),
-                Vec::new(),
-                Vec::new(),
-                String::new(),
-                Vec::new(),
-                Vec::new(),
-            )
-        } else if wide {
-            let col = lists_body.saturating_sub(reserve);
-            let mut needs_rows = full_needs;
-            if block_h(needs_rows.len(), needs_rule_h) > col {
-                needs_rows = compact_needs;
+
+    // --- Limits content (unwindowed) ---
+    let lim_outer = if side { width - pair_left + 1 } else { width };
+    let spec_l = crate::ledger::limits_spec(lim_outer, wide);
+    let lim_unfitted: Vec<crate::limits::LimitRow> = snapshot
+        .map(|doc| crate::limits::table_rows(doc, ascii, wide))
+        .unwrap_or_default();
+    let lim_fitted: Vec<(String, Tone)> = lim_unfitted
+        .iter()
+        .map(|row| {
+            use crate::limits::LimitSpan;
+            match row.span {
+                LimitSpan::Cells => {
+                    let mut cells =
+                        vec![row.name.clone(), row.reading.clone()];
+                    let mut cuts = vec![Cut::Right, Cut::Right];
+                    if wide {
+                        cells.push(row.note.clone());
+                        cuts.push(Cut::Right);
+                    }
+                    (ledger_row(&cells, &spec_l, &cuts, ascii), Tone::Text)
+                }
+                LimitSpan::ReadingNote => {
+                    let merged_width = spec_l.widths[1] + 3 + spec_l.widths[2];
+                    let merged = crate::table::truncate(
+                        &format!("{}   {}", row.reading, row.note),
+                        merged_width,
+                        Cut::Right,
+                        ascii,
+                    );
+                    let merged = crate::table::pad_to(&merged, merged_width);
+                    let cells = vec![row.name.clone(), merged];
+                    let widths = vec![spec_l.widths[0], merged_width];
+                    let aligns = vec![Align::Left, Align::Left];
+                    let cuts = vec![Cut::Right, Cut::Right];
+                    (
+                        crate::table::body_row(
+                            &cells.iter().map(String::as_str).collect::<Vec<_>>(),
+                            &widths,
+                            &aligns,
+                            &cuts,
+                            ascii,
+                        ),
+                        Tone::Text,
+                    )
+                }
+                LimitSpan::All => (span_row(&row.reading, lim_outer, ascii), Tone::Text),
             }
-            let cap = col.saturating_sub(1 + needs_rule_h);
-            let (needs_rows, needs_tones) = split_rows(fit(&needs_rows, cap, 1));
-            let cap = col.saturating_sub(1 + agents_rule_h);
-            let (agents_rows, agents_tones) = split_rows(fit(&agents_rows, cap, row_lines));
-            (
-                needs_title,
-                needs_rows,
-                needs_tones,
-                agents_title,
-                agents_rows,
-                agents_tones,
-            )
-        } else {
-            let full_h =
-                block_h(full_needs.len(), needs_rule_h) + block_h(agents_rows.len(), agents_rule_h);
-            let compact_h = block_h(compact_needs.len(), needs_rule_h)
-                + block_h(agents_rows.len(), agents_rule_h);
-            // The Needs-you cap in stacked mode: everything when it
-            // fits, the compact detail when that fits, else the minimum
-            // share.
-            let split = lists_body.saturating_sub(reserve);
-            let needs_cap = if full_h <= split {
-                block_h(full_needs.len(), needs_rule_h)
-            } else if compact_h <= split {
-                block_h(compact_needs.len(), needs_rule_h)
-            } else {
-                NEEDS_MIN.max(split.saturating_sub(AGENTS_MIN))
-            };
-            let chosen = if full_h <= lists_body {
-                &full_needs
-            } else {
-                &compact_needs
-            };
-            let (needs_rows, needs_tones) =
-                split_rows(fit(chosen, needs_cap.saturating_sub(1 + needs_rule_h), 1));
-            // Running now takes the region minus what Needs you actually
-            // fills after windowing, so unused needs rows hand down to
-            // the agents instead of blanking above the hint bar.
-            let needs_actual = 1 + needs_rule_h + needs_rows.len();
-            let agents_cap = split.saturating_sub(needs_actual);
-            let (agents_rows, agents_tones) = split_rows(fit(
-                &agents_rows,
-                agents_cap.saturating_sub(1 + agents_rule_h),
-                row_lines,
-            ));
-            (
-                needs_title,
-                needs_rows,
-                needs_tones,
-                agents_title,
-                agents_rows,
-                agents_tones,
-            )
-        };
-    // Limits reads the rows the lists leave unused in their region,
-    // so the lists keep their rows and Limits reads the few rows
-    // under them. Nothing left hides it, like the lists above.
-    let lists_used = if hide_lists {
-        0
-    } else if wide {
-        (1 + needs_rule_h + needs_rows.len()).max(1 + agents_rule_h + agents_rows.len())
+        })
+        .collect();
+    let detail_l = if focused == Pane::Limits {
+        snapshot
+            .map(crate::limits::detail_sentences)
+            .filter(|sentences| !sentences.is_empty())
+            .map(|sentences| (span_row(&sentences.join("  "), lim_outer, ascii), Tone::Dim))
     } else {
-        1 + needs_rule_h + needs_rows.len() + 1 + agents_rule_h + agents_rows.len()
+        None
     };
-    let (limits_title, limits_rule, limits_rows) = limits_window(
-        crate::limits::home_limits_block(doc, ascii),
-        state.focus == Pane::Limits,
-        lists_body.saturating_sub(lists_used),
-        width as usize,
-        ascii,
-    );
-    let right_width = (width as usize).saturating_sub(left_width + 1);
-    let (header, header_tones) = split_rows(header);
-    HomeFrame {
-        header,
-        header_tones,
-        needs_title,
-        needs_rule: if hide_lists {
-            None
-        } else if state.focus == Pane::NeedsYou {
-            Some(if wide {
-                focus_rule(left_width, ascii)
-            } else {
-                focus_rule(width as usize, ascii)
-            })
-        } else {
-            None
-        },
-        needs_rows,
-        needs_tones,
-        agents_title,
-        agents_rule: if hide_lists {
-            None
-        } else if state.focus == Pane::Agents {
-            Some(if wide {
-                focus_rule(right_width, ascii)
-            } else {
-                focus_rule(width as usize, ascii)
-            })
-        } else {
-            None
-        },
-        agents_rows,
-        limits_title,
-        limits_rule,
-        limits_rows,
-        agents_tones,
-        highlight: highlight.to_string(),
-        hint,
-        focus: state.focus,
-        side_by_side: wide && !hide_lists,
-        left_width,
-        peek_title,
-        peek_rule,
-        peek_rows,
+    let d_p = usize::from(detail_l.is_some());
+
+    // --- Peek content ---
+    let peek_drawn = !peek.is_empty() && crate::ledger::peek_draws(width);
+    let (peek_title_text, peek_rows) = if peek_drawn {
+        (peek[0].clone(), peek[1..].to_vec())
+    } else {
+        (String::new(), Vec::new())
+    };
+
+    // --- Titles and counts ---
+    let needs_count = snapshot.map(|doc| needs_items(doc).len()).unwrap_or(0);
+    let agents_count = snapshot
+        .map(|doc| agent_rows(doc, state.fold_ended).len())
+        .unwrap_or(0);
+    frame.needs_title = format!("{} ({needs_count})", words::NEEDS_YOU_TITLE);
+    frame.agents_title = format!("{} ({agents_count})", words::AGENTS_TITLE);
+    frame.limits_title = words::LIMITS_TITLE.to_string();
+    frame.peek_title = peek_title_text;
+    frame.needs_heavy = focused == Pane::NeedsYou;
+    frame.agents_heavy = focused == Pane::Agents;
+    frame.limits_heavy = focused == Pane::Limits;
+    frame.peek_heavy = focused == Pane::Peek && peek_drawn;
+
+    // --- Sizing cascade: the focused table first, then visual order ---
+    let n_full = need_fitted.len();
+    let r_full = run_fitted.len();
+    let l_full = lim_fitted.len();
+    let k_full = peek_rows.len();
+    // Allocation order: the focused table first, then visual order.
+    // 0 = needs, 1 = pair (or running when stacked), 2 = peek (or
+    // limits when stacked).
+    let focused_index = match focused {
+        Pane::NeedsYou => 0,
+        Pane::Agents | Pane::Limits => 1,
+        Pane::Peek => 2,
+    };
+    if side {
+        // 0 = needs, 1 = pair, 2 = peek.
+        let d_pair = if focused == Pane::Limits { d_p } else { 0 };
+        let wants = vec![
+            (n_full + d_n, 2usize, 4usize),
+            (r_full.max(l_full) + d_pair, 1usize, 4usize),
+            (
+                k_full,
+                if focused == Pane::Peek && peek_drawn { 1 } else { 0 },
+                if peek_drawn { 2 } else { 0 },
+            ),
+        ];
+        // Focused table first.
+        let mut alloc_order = vec![focused_index.min(2)];
+        for index in 0..3 {
+            if index != alloc_order[0] {
+                alloc_order.push(index);
+            }
+        }
+        let ordered: Vec<(usize, usize, usize)> =
+            alloc_order.iter().map(|&i| wants[i]).collect();
+        let caps = share(body, &ordered);
+        let mut cap_of = [0usize; 3];
+        for (pos, &index) in alloc_order.iter().enumerate() {
+            cap_of[index] = caps[pos];
+        }
+        let (n_cap, p_cap, k_cap) = (cap_of[0], cap_of[1], cap_of[2]);
+        assemble_pair_tables(
+            frame, state, ascii, width, pair_left,
+            &spec_n, need_fitted, cursor, detail_n, d_n, n_cap,
+            &spec_r, run_fitted, run_selected, fold_label,
+            &spec_l, lim_fitted, detail_l, d_p, p_cap,
+            peek_drawn, k_cap, &peek_rows,
+        );
+    } else {
+        // Stacked: needs, running, limits; peek never draws below 120.
+        let mut wants = vec![
+            (n_full + d_n, 2usize, 4usize),
+            (r_full, 1usize, 4usize),
+            (l_full + d_p, 0usize, 4usize),
+        ];
+        let focus_pos = match focused {
+            Pane::NeedsYou => 0,
+            Pane::Agents => 1,
+            _ => 2,
+        };
+        let mut alloc_order = vec![focus_pos];
+        for index in 0..3 {
+            if index != alloc_order[0] {
+                alloc_order.push(index);
+            }
+        }
+        let ordered: Vec<(usize, usize, usize)> =
+            alloc_order.iter().map(|&i| wants[i]).collect();
+        let caps = share(body, &ordered);
+        let mut cap_of = [0usize; 3];
+        for (pos, &index) in alloc_order.iter().enumerate() {
+            cap_of[index] = caps[pos];
+        }
+        assemble_stacked_tables(
+            frame, state, ascii, width, wide,
+            &spec_n, need_fitted, cursor, detail_n, d_n, cap_of[0],
+            &spec_r, run_fitted, run_selected, fold_label, cap_of[1],
+            &spec_l, lim_fitted, detail_l, d_p, cap_of[2],
+        );
     }
 }
 
-/// The Home screen lines at a size: title, verdict, chips,
-/// data-problem lines, Needs-you, Running-now, Limits and the hint
-/// bar. The help overlay replaces the panes while open. The bar and the
-/// overlay both come from the one key table, so they can never
-/// disagree. Panes sit side by side from 100 columns up and stack
-/// below that; the header rows and the hint bar stay fixed while a
-/// pane scrolls under its cursor.
+/// Assemble the side-by-side pair tables into the frame body.
+#[allow(clippy::too_many_arguments)]
+fn assemble_pair_tables(
+    frame: &mut HomeFrame,
+    state: &HomeState,
+    ascii: bool,
+    width: usize,
+    pair_left: usize,
+    spec_n: &crate::ledger::Spec,
+    need_fitted: Vec<(String, Tone)>,
+    cursor: usize,
+    detail_n: Option<(String, Tone)>,
+    d_n: usize,
+    n_cap: usize,
+    spec_r: &crate::ledger::Spec,
+    run_fitted: Vec<(String, Tone)>,
+    run_selected: Option<usize>,
+    fold_label: String,
+    spec_l: &crate::ledger::Spec,
+    lim_fitted: Vec<(String, Tone)>,
+    detail_l: Option<(String, Tone)>,
+    d_p: usize,
+    p_cap: usize,
+    peek_drawn: bool,
+    k_cap: usize,
+    peek_rows: &[String],
+) {
+    use crate::table::header_row;
+    let focused = state.focus;
+    // Needs table (full width).
+    let (need_rows, above_n, below_n) = window(
+        &need_fitted,
+        Some(cursor).filter(|_| !need_fitted.is_empty()),
+        n_cap.saturating_sub(d_n),
+        1,
+    );
+    let need_selected = if focused == Pane::NeedsYou {
+        run_selected_index(&need_rows, &need_fitted, cursor)
+    } else {
+        None
+    };
+    let need_detail = if d_n > 0 { detail_n } else { None };
+    let need_labels = vec![scroll_label(above_n, below_n)];
+    let need_header = header_row(
+        &spec_n.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
+        &spec_n.widths,
+        &spec_n.aligns,
+        ascii,
+    );
+    frame.body.extend(assemble_table(
+        &frame.needs_title,
+        &spec_n.widths,
+        need_header,
+        focused == Pane::NeedsYou,
+        focused == Pane::NeedsYou,
+        TableTag::Needs,
+        need_rows.into_iter().map(|(text, tone)| (text, tone, false)).collect::<Vec<_>>()
+            .into_iter()
+            .enumerate()
+            .map(|(index, (text, tone, _))| (text, tone, need_selected == Some(index)))
+            .collect(),
+        need_detail,
+        &need_labels,
+        width,
+        ascii,
+    ));
+    // Pair content caps: both sides share the cap.
+    let rows_cap = p_cap.saturating_sub(if focused == Pane::Limits && d_p > 0 { 1 } else { 0 });
+    let (run_rows, above_r, below_r) = window(
+        &run_fitted,
+        run_selected.filter(|_| !run_fitted.is_empty()),
+        rows_cap,
+        1,
+    );
+    let (lim_rows, above_l, below_l) = window(&lim_fitted, None, rows_cap, 1);
+    let run_selected_idx = if focused == Pane::Agents || focused == Pane::Peek {
+        run_selected_index(&run_rows, &run_fitted, run_selected.unwrap_or(usize::MAX))
+    } else {
+        None
+    };
+    let left_header = header_row(
+        &spec_r.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
+        &spec_r.widths,
+        &spec_r.aligns,
+        ascii,
+    );
+    let right_header = header_row(
+        &spec_l.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
+        &spec_l.widths,
+        &spec_l.aligns,
+        ascii,
+    );
+    let left_detail = None;
+    let right_detail = if focused == Pane::Limits { detail_l } else { None };
+    let mut left_labels = vec![String::new(); spec_r.widths.len().min(2)];
+    if !fold_label.is_empty() {
+        left_labels[0] = fold_label;
+    }
+    let scroll_r = scroll_label(above_r, below_r);
+    if !scroll_r.is_empty() {
+        if left_labels.len() > 1 {
+            left_labels[1] = scroll_r;
+        } else {
+            left_labels[0] = scroll_r;
+        }
+    }
+    let right_labels = vec![scroll_label(above_l, below_l)];
+    let left: Vec<(String, Tone, bool)> = run_rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, (text, tone))| (text, tone, run_selected_idx == Some(index)))
+        .collect();
+    let right: Vec<(String, Tone, bool)> = lim_rows
+        .into_iter()
+        .map(|(text, tone)| (text, tone, false))
+        .collect();
+    frame.body.extend(assemble_pair(
+        &frame.agents_title,
+        &spec_r.widths,
+        &left_header,
+        focused == Pane::Agents,
+        focused == Pane::Agents,
+        left,
+        left_detail,
+        &left_labels,
+        &frame.limits_title,
+        &spec_l.widths,
+        &right_header,
+        focused == Pane::Limits,
+        focused == Pane::Limits,
+        right,
+        right_detail,
+        &right_labels,
+        pair_left,
+        ascii,
+    ));
+    // Peek pane below the pair.
+    if peek_drawn {
+        let (rows, _, _) = window(peek_rows, None, k_cap, 1);
+        push_peek_table(frame, rows, focused == Pane::Peek, width, ascii);
+    }
+}
+
+/// Assemble the stacked tables into the frame body.
+#[allow(clippy::too_many_arguments)]
+fn assemble_stacked_tables(
+    frame: &mut HomeFrame,
+    state: &HomeState,
+    ascii: bool,
+    width: usize,
+    wide: bool,
+    spec_n: &crate::ledger::Spec,
+    need_fitted: Vec<(String, Tone)>,
+    cursor: usize,
+    detail_n: Option<(String, Tone)>,
+    d_n: usize,
+    n_cap: usize,
+    spec_r: &crate::ledger::Spec,
+    run_fitted: Vec<(String, Tone)>,
+    run_selected: Option<usize>,
+    fold_label: String,
+    r_cap: usize,
+    spec_l: &crate::ledger::Spec,
+    lim_fitted: Vec<(String, Tone)>,
+    detail_l: Option<(String, Tone)>,
+    d_p: usize,
+    l_cap: usize,
+) {
+    use crate::table::header_row;
+    let focused = state.focus;
+    let (need_rows, above_n, below_n) = window(
+        &need_fitted,
+        Some(cursor).filter(|_| !need_fitted.is_empty()),
+        n_cap.saturating_sub(d_n),
+        1,
+    );
+    let need_selected = if focused == Pane::NeedsYou {
+        run_selected_index(&need_rows, &need_fitted, cursor)
+    } else {
+        None
+    };
+    let need_header = header_row(
+        &spec_n.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
+        &spec_n.widths,
+        &spec_n.aligns,
+        ascii,
+    );
+    frame.body.extend(assemble_table(
+        &frame.needs_title,
+        &spec_n.widths,
+        need_header,
+        focused == Pane::NeedsYou,
+        focused == Pane::NeedsYou,
+        TableTag::Needs,
+        need_rows.into_iter().enumerate().map(|(index, (text, tone))| (text, tone, need_selected == Some(index))).collect::<Vec<_>>(),
+        if d_n > 0 { detail_n } else { None },
+        &[scroll_label(above_n, below_n)],
+        width,
+        ascii,
+    ));
+    let (run_rows, above_r, below_r) =
+        window(&run_fitted, run_selected.filter(|_| !run_fitted.is_empty()), r_cap, 1);
+    let run_selected_idx = if focused == Pane::Agents || focused == Pane::Peek {
+        run_selected_index(&run_rows, &run_fitted, run_selected.unwrap_or(usize::MAX))
+    } else {
+        None
+    };
+    let run_header = header_row(
+        &spec_r.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
+        &spec_r.widths,
+        &spec_r.aligns,
+        ascii,
+    );
+    let mut run_labels = vec![fold_label, scroll_label(above_r, below_r)];
+    run_labels.retain(|label| !label.is_empty());
+    frame.body.extend(assemble_table(
+        &frame.agents_title,
+        &spec_r.widths,
+        run_header,
+        focused == Pane::Agents,
+        focused == Pane::Agents,
+        TableTag::Agents,
+        run_rows.into_iter().enumerate().map(|(index, (text, tone))| (text, tone, run_selected_idx == Some(index))).collect(),
+        None,
+        &run_labels,
+        width,
+        ascii,
+    ));
+    let rows_cap = l_cap.saturating_sub(if focused == Pane::Limits && d_p > 0 { 1 } else { 0 });
+    let (lim_rows, above_l, below_l) = window(&lim_fitted, None, rows_cap, 1);
+    let lim_header = header_row(
+        &spec_l.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
+        &spec_l.widths,
+        &spec_l.aligns,
+        ascii,
+    );
+    frame.body.extend(assemble_table(
+        &frame.limits_title,
+        &spec_l.widths,
+        lim_header,
+        focused == Pane::Limits,
+        focused == Pane::Limits,
+        TableTag::Limits,
+        lim_rows.into_iter().map(|(text, tone)| (text, tone, false)).collect(),
+        if focused == Pane::Limits { detail_l } else { None },
+        &[scroll_label(above_l, below_l)],
+        width,
+        ascii,
+    ));
+}
+
+/// Map a full-list cursor position onto the windowed rows: the
+/// display index of the cursor row inside the window, or `None` when
+/// the window hides it (only at absurd heights, where the bottom
+/// border still names the hidden count).
+fn run_selected_index(
+    shown: &[(String, Tone)],
+    full: &[(String, Tone)],
+    cursor: usize,
+) -> Option<usize> {
+    if cursor == usize::MAX || full.is_empty() {
+        return None;
+    }
+    let target = full.get(cursor)?;
+    shown.iter().position(|row| row == target)
+}
+
+/// Push the peek pane: the top border with its title, the underline
+/// and the windowed rows. No bottom border: the hint bar is the
+/// visual foot.
+fn push_peek_table(
+    frame: &mut HomeFrame,
+    rows: Vec<String>,
+    hot: bool,
+    width: usize,
+    ascii: bool,
+) {
+    use crate::table::{top_border, underline};
+    let outer = width;
+    let widths = vec![outer.saturating_sub(4)];
+    let title = frame.peek_title.clone();
+    frame.body.push(BodyLine::full(BodyHalf {
+        text: top_border(&title, &widths, ascii),
+        tone: Tone::Text,
+        role: LineRole::Title,
+        hot,
+        selected: false,
+        table: TableTag::Peek,
+    }));
+    frame.body.push(BodyLine::full(BodyHalf {
+        text: underline(&widths, hot, ascii),
+        tone: Tone::Text,
+        role: LineRole::Rule,
+        hot,
+        selected: false,
+        table: TableTag::Peek,
+    }));
+    for row in rows {
+        frame.body.push(BodyLine::full(BodyHalf {
+            text: row,
+            tone: Tone::Text,
+            role: LineRole::Row,
+            hot,
+            selected: false,
+            table: TableTag::Peek,
+        }));
+    }
+}
+/// Split the builder title row from its body rows, shifting the
+/// cursor display index past the removed title.
+fn split_title(
+    rows: Vec<(String, Tone)>,
+    cursor: Option<usize>,
+) -> (String, Vec<(String, Tone)>, Option<usize>) {
+    let mut rows = rows;
+    if rows.is_empty() {
+        return (String::new(), rows, None);
+    }
+    let title = rows.remove(0).0;
+    let cursor = cursor
+        .and_then(|c| c.checked_sub(1))
+        .filter(|c| *c < rows.len());
+    (title, rows, cursor)
+}
+
+/// Map a full-list cursor onto the windowed rows: the display index
+/// of the cursor row inside the window, or `None` outside focus or
+/// the window.
+fn selected_in(
+    shown: &[(String, Tone)],
+    full: &[(String, Tone)],
+    cursor: Option<usize>,
+    focused: bool,
+) -> Option<usize> {
+    if !focused {
+        return None;
+    }
+    let cursor = cursor?;
+    run_selected_index(shown, full, cursor)
+}
+
+/// The narrow Home (below 60 columns): the unboxed Needs-you and
+/// Running-now rows the narrow-width ticket owns, the Limits ledger
+/// table below them, and no peek pane. Rows never carry a mark: the
+/// draw path reverses the cursor row instead.
+#[allow(clippy::too_many_arguments)]
+fn narrow_frame(
+    frame: &mut HomeFrame,
+    state: &HomeState,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    ascii: bool,
+    width: usize,
+    height: u16,
+) {
+    let now = snapshot
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .and_then(|header| header.now);
+    let body = (height as usize).saturating_sub(frame.header.len() + 1);
+    let focused = state.focus;
+    let Some(doc) = snapshot else {
+        // Before the first read the narrow panes read their failure
+        // rows, like the ledger tables do.
+        push_narrow_block(
+            frame,
+            TableTag::Needs,
+            &format!("{}", words::NEEDS_YOU_TITLE),
+            focused == Pane::NeedsYou,
+            vec![(words::LIST_FAILED.to_string(), Tone::Err)],
+            None,
+            width,
+            ascii,
+        );
+        push_narrow_block(
+            frame,
+            TableTag::Agents,
+            &format!("{}", words::AGENTS_TITLE),
+            focused == Pane::Agents,
+            vec![(words::AGENTS_FAILED.to_string(), Tone::Err)],
+            None,
+            width,
+            ascii,
+        );
+        return;
+    };
+    // Needs-you keeps every head line; detail compacts to the cursor
+    // item when the full detail would overflow the visible rows.
+    let (full, full_cursor) = needs_body(state, doc, now, ascii, false);
+    let (compact, compact_cursor) = needs_body(state, doc, now, ascii, true);
+    let (need_rows, need_cursor) = if full.len() <= body {
+        (full, full_cursor)
+    } else {
+        (compact, compact_cursor)
+    };
+    let (need_title, need_rows, need_cursor) = split_title(need_rows, need_cursor);
+    let (agent_rows, agent_cursor) = agents_body(state, doc, selected, now, ascii, true);
+    let (agent_title, agent_rows, agent_cursor) = split_title(agent_rows, agent_cursor);
+    // The Limits ledger table below the lists.
+    let spec_l = crate::ledger::limits_spec(width, false);
+    let lim_unfitted = crate::limits::table_rows(doc, ascii, false);
+    let lim_fitted: Vec<(String, Tone)> = lim_unfitted
+        .iter()
+        .map(|row| {
+            use crate::limits::LimitSpan;
+            match row.span {
+                LimitSpan::All => (span_row(&row.reading, width, ascii), Tone::Text),
+                _ => {
+                    let cells = vec![row.name.clone(), row.reading.clone()];
+                    let cuts = vec![Cut::Right, Cut::Right];
+                    (ledger_row(&cells, &spec_l, &cuts, ascii), Tone::Text)
+                }
+            }
+        })
+        .collect();
+    let lim_detail = if focused == Pane::Limits {
+        narrow_lim_detail(doc, width, ascii)
+    } else {
+        None
+    };
+    // Sizing cascade: needs, running, limits.
+    let d_l = usize::from(lim_detail.is_some());
+    let wants = vec![
+        (need_rows.len(), 2usize, 2usize),
+        (agent_rows.len(), 2usize, 2usize),
+        (lim_fitted.len() + d_l, 0usize, 4usize),
+    ];
+    let mut alloc_order = vec![match focused {
+        Pane::NeedsYou => 0,
+        Pane::Agents => 1,
+        _ => 2,
+    }];
+    for index in 0..3 {
+        if index != alloc_order[0] {
+            alloc_order.push(index);
+        }
+    }
+    let ordered: Vec<(usize, usize, usize)> = alloc_order.iter().map(|&i| wants[i]).collect();
+    let caps = share(body, &ordered);
+    let mut cap_of = [0usize; 3];
+    for (pos, &index) in alloc_order.iter().enumerate() {
+        cap_of[index] = caps[pos];
+    }
+    let (need_shown, above_n, below_n) = window(&need_rows, need_cursor, cap_of[0], 1);
+    let _ = (above_n, below_n);
+    let need_sel = selected_in(&need_shown, &need_rows, need_cursor, focused == Pane::NeedsYou);
+    push_narrow_block(
+        frame,
+        TableTag::Needs,
+        &need_title,
+        focused == Pane::NeedsYou,
+        need_shown,
+        need_sel,
+        width,
+        ascii,
+    );
+    let (agent_shown, above_a, below_a) = window(&agent_rows, agent_cursor, cap_of[1], 2);
+    let _ = (above_a, below_a);
+    let agent_sel = selected_in(&agent_shown, &agent_rows, agent_cursor, focused == Pane::Agents);
+    push_narrow_block(
+        frame,
+        TableTag::Agents,
+        &agent_title,
+        focused == Pane::Agents,
+        agent_shown,
+        agent_sel,
+        width,
+        ascii,
+    );
+    // Limits takes the rest, windowed from the top.
+    let lim_cap = cap_of[2].saturating_sub(d_l);
+    let (lim_shown, _, _) = window(&lim_fitted, None, lim_cap, 1);
+    if cap_of[2] >= 4 || !lim_shown.is_empty() || d_l > 0 {
+        frame.limits_title = words::LIMITS_TITLE.to_string();
+        frame.limits_heavy = focused == Pane::Limits;
+        let hot = focused == Pane::Limits;
+        let header = crate::table::header_row(
+            &spec_l.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
+            &spec_l.widths,
+            &spec_l.aligns,
+            ascii,
+        );
+        frame.body.extend(assemble_table(
+            &words::LIMITS_TITLE.to_string(),
+            &spec_l.widths,
+            header,
+            hot,
+            hot,
+            TableTag::Limits,
+            lim_shown.into_iter().map(|(text, tone)| (text, tone, false)).collect(),
+            if d_l > 0 { lim_detail } else { None },
+            &[String::new()],
+            width,
+            ascii,
+        ));
+    }
+}
+
+/// The Limits detail line for the narrow pane: the `so_what`
+/// sentences, so the focused foot still names them.
+fn narrow_lim_detail(doc: &Snapshot, width: usize, ascii: bool) -> Option<(String, Tone)> {
+    let sentences = crate::limits::detail_sentences(doc);
+    if sentences.is_empty() {
+        return None;
+    }
+    Some((span_row(&sentences.join("  "), width, ascii), Tone::Dim))
+}
+
+/// Push one narrow unboxed block: the title, the heavy rule while
+/// focused, and the rows.
+#[allow(clippy::too_many_arguments)]
+fn push_narrow_block(
+    frame: &mut HomeFrame,
+    tag: TableTag,
+    title: &str,
+    hot: bool,
+    rows: Vec<(String, Tone)>,
+    selected: Option<usize>,
+    width: usize,
+    ascii: bool,
+) {
+    frame.body.push(BodyLine::full(BodyHalf {
+        text: title.to_string(),
+        tone: Tone::Text,
+        role: LineRole::Title,
+        hot,
+        selected: false,
+        table: tag,
+    }));
+    if hot {
+        frame.body.push(BodyLine::full(BodyHalf {
+            text: focus_rule(width, ascii),
+            tone: Tone::Text,
+            role: LineRole::Rule,
+            hot,
+            selected: false,
+            table: tag,
+        }));
+    }
+    for (index, (text, tone)) in rows.into_iter().enumerate() {
+        frame.body.push(BodyLine::full(BodyHalf {
+            text,
+            tone,
+            role: LineRole::Row,
+            hot,
+            selected: selected == Some(index),
+            table: tag,
+        }));
+    }
+    match tag {
+        TableTag::Needs => {
+            frame.needs_title = title.to_string();
+            frame.needs_heavy = hot;
+        }
+        TableTag::Agents => {
+            frame.agents_title = title.to_string();
+            frame.agents_heavy = hot;
+        }
+        TableTag::Limits => {
+            frame.limits_title = title.to_string();
+            frame.limits_heavy = hot;
+        }
+        TableTag::Peek => {
+            frame.peek_title = title.to_string();
+            frame.peek_heavy = hot;
+        }
+    }
+}
+
+/// The Home screen lines at a size: title, verdict, chips, the
+/// pipeline strip, data-problem lines, the ledger tables and the
+/// hint bar. The help overlay replaces the panes while open. Panes
+/// sit side by side from 80 columns up and stack below that; the
+/// header rows and the hint bar stay fixed while a pane scrolls under
+/// its cursor.
 #[allow(clippy::too_many_arguments)]
 pub fn home_lines(
     state: &HomeState,
@@ -1737,20 +2895,11 @@ pub fn home_plain_lines(
     ascii: bool,
 ) -> Vec<String> {
     home_frame(
-        state,
-        snapshot,
-        selected,
-        age_s,
-        down,
-        cold,
-        80,
-        u16::MAX,
-        ascii,
-        &[],
-        "",
+        state, snapshot, selected, age_s, down, cold, 80, u16::MAX, ascii, &[], "",
     )
     .flatten_without_hint()
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -1890,7 +3039,7 @@ mod tests {
             frame.header
         );
         assert!(
-            !frame.needs_rows.is_empty() && !frame.agents_rows.is_empty(),
+            !frame.needs_block().is_empty() && !frame.agents_block().is_empty(),
             "the panes keep their rows, got {frame:?}"
         );
         let live = home_frame(
@@ -1958,8 +3107,9 @@ mod tests {
             "the body says what to do, got {:?}",
             frame.header
         );
-        let body =
-            frame.header.join("\n") + &frame.needs_rows.join("\n") + &frame.agents_rows.join("\n");
+        let body = frame.header.join("\n")
+            + &frame.needs_block().join("\n")
+            + &frame.agents_block().join("\n");
         assert!(
             !body.contains(words::LIST_FAILED),
             "no list-failed line, got {body:?}"
@@ -2471,11 +3621,13 @@ mod tests {
     }
 
     #[test]
-    fn tab_skips_a_limits_pane_that_draws_no_block() {
+    fn an_overflowing_pair_names_its_hidden_rows_and_keeps_one_rule() {
         // The N1 mirror: an overflowing snapshot at a small size
-        // leaves the body no rows for Limits (the wide columns fill
-        // it), so Tab must skip it instead of parking focus where no
-        // rule can show.
+        // leaves the pair few rows, so the bottom border names the
+        // hidden counts and Tab still parks exactly one heavy rule.
+        // The ledger tables never hide while a snapshot reads: even
+        // a chrome-only table names its hidden rows instead of
+        // dropping them silently.
         let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
             .expect("fixture reads");
         let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
@@ -2493,7 +3645,7 @@ mod tests {
         // Resize; the Tab probe reads the same mirror.
         state.view_width = 100;
         state.view_height = 10;
-        let hidden = home_frame(
+        let frame = home_frame(
             &state,
             Some(&doc),
             None,
@@ -2507,35 +3659,21 @@ mod tests {
             "",
         );
         assert!(
-            hidden.limits_title.is_empty(),
-            "limits really draws nothing here, got {:?}",
-            hidden.limits_title
+            !frame.limits_title.is_empty(),
+            "limits keeps its title under overflow, got {:?}",
+            frame.limits_title
         );
-        let mut selected = None;
-        state.focus = Pane::Agents;
-        on_action(
-            &mut state,
-            &mut selected,
-            Some(&doc),
-            Action::FocusNext,
-            &[],
+        let pair = frame.agents_block().join("\n") + &frame.limits_block().join("\n");
+        assert!(
+            pair.contains("more below"),
+            "the pair names its hidden rows, got {pair:?}"
         );
-        assert_eq!(state.focus, Pane::NeedsYou, "Tab skips the hidden Limits");
-        on_action(
-            &mut state,
-            &mut selected,
-            Some(&doc),
-            Action::FocusPrev,
-            &[],
-        );
-        assert_eq!(state.focus, Pane::Agents, "Shift-Tab skips it back");
-        // And the framed screen still carries exactly one focus rule.
-        for pane in [Pane::NeedsYou, Pane::Agents] {
+        for pane in [Pane::NeedsYou, Pane::Agents, Pane::Limits] {
             state.focus = pane;
             let frame = home_frame(
                 &state,
                 Some(&doc),
-                selected.as_deref(),
+                selected_none(),
                 0,
                 false,
                 None,
@@ -2545,11 +3683,15 @@ mod tests {
                 &[],
                 "",
             );
-            let rules = usize::from(frame.needs_rule.is_some())
-                + usize::from(frame.agents_rule.is_some())
-                + usize::from(frame.limits_rule.is_some());
+            let rules = usize::from(frame.needs_heavy)
+                + usize::from(frame.agents_heavy)
+                + usize::from(frame.limits_heavy);
             assert_eq!(rules, 1, "{pane:?} still marks one rule");
         }
+    }
+
+    fn selected_none() -> Option<&'static str> {
+        None
     }
 
     #[test]

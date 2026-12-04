@@ -171,6 +171,60 @@ pub fn count_text(value: f64) -> Option<String> {
 pub fn starts_line(today: &str, max: &str) -> String {
     format!("{today} of {max} starts today")
 }
+/// The ledger column heads (design 1.1 and 5): the Needs-you,
+/// Running-now and Limits tables name their columns in upper case.
+/// No screen builds these from pieces; a renamed column lands here.
+pub const HEAD_KIND: &str = "KIND";
+pub const HEAD_REF: &str = "REF";
+pub const HEAD_TITLE: &str = "TITLE";
+pub const HEAD_AGE: &str = "AGE";
+pub const HEAD_NEXT_STEP: &str = "NEXT STEP";
+pub const HEAD_STATUS: &str = "STATUS";
+pub const HEAD_ROLE: &str = "ROLE";
+pub const HEAD_DOING: &str = "DOING";
+pub const HEAD_NAME: &str = "NAME";
+pub const HEAD_READING: &str = "READING";
+pub const HEAD_NOTE: &str = "NOTE";
+/// The empty-age cell: a middle dot (`-` in ASCII, section 4), so an
+/// item with no stamp reads as no age, never a guessed one.
+pub const EMPTY_AGE: &str = "·";
+/// The ledger detail-line labels (design 1.1): `why` and `do` mark
+/// the fixed foot-of-table line. The one-screen detail view keeps
+/// its colon labels; the ledger line reads without them, as the
+/// section 5 mockups show.
+pub const DETAIL_WHY: &str = "why ";
+pub const DETAIL_DO: &str = "do ";
+/// The decision options label for the Needs-you detail line: the
+/// parsed Options block the server sends (new in #1402) reads here,
+/// where the Decision detail ticket builds on it.
+pub const OPTIONS_LABEL: &str = "options: ";
+/// The recommended-option mark inside the detail-line options.
+pub const RECOMMENDED: &str = "recommended";
+/// The pipeline-strip separators between the server-sent counts
+/// (`|` in ASCII, section 4).
+pub fn strip_sep(ascii: bool) -> &'static str {
+    if ascii { " | " } else { " │ " }
+}
+/// The `za` fold hint inside the bottom-border fold label.
+pub const ZA_TO_UNFOLD: &str = "za to unfold";
+/// The bottom-border fold label: the ended glyph beside the folded
+/// count plus the unfold key (`-` in ASCII, section 4).
+pub fn ended_fold_label(count: usize, ascii: bool) -> String {
+    let mark = if ascii { '-' } else { '\u{25cb}' };
+    format!("{mark} {}, {ZA_TO_UNFOLD}", ended_line(count))
+}
+/// The bottom-border scroll counts: rows windowed out below or above
+/// the visible window, so no row is dropped silently.
+pub fn more_below(count: usize) -> String {
+    format!("{count} more below")
+}
+/// The bottom-border scroll count for rows windowed out above.
+pub fn more_above(count: usize) -> String {
+    format!("{count} more above")
+}
+/// The empty-fleet next-start list head in Running now (design 1.1):
+/// an empty fleet still names what comes next from `plan.next`.
+pub const NEXT_STARTS: &str = "Next starts";
 /// The Limits card labels, one per metered card (T4 owns the lines).
 pub const CARD_PROVIDER: &str = "provider";
 /// The Limits card labels, one per metered card (T4 owns the lines).
@@ -557,7 +611,28 @@ mod tests {
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
             LIMITS_TITLE,
+            NEEDS_YOU_TITLE,
+            AGENTS_TITLE,
+            PEEK_TITLE,
             PIPELINE_LABEL,
+            HEAD_KIND,
+            HEAD_REF,
+            HEAD_TITLE,
+            HEAD_AGE,
+            HEAD_NEXT_STEP,
+            HEAD_STATUS,
+            HEAD_ROLE,
+            HEAD_DOING,
+            HEAD_NAME,
+            HEAD_READING,
+            HEAD_NOTE,
+            EMPTY_AGE,
+            DETAIL_WHY,
+            DETAIL_DO,
+            OPTIONS_LABEL,
+            RECOMMENDED,
+            ZA_TO_UNFOLD,
+            NEXT_STARTS,
             NOT_REPORTED,
             DATA_PROBLEM,
             OLD_DATA,
@@ -627,6 +702,14 @@ mod tests {
             yanked_line("#/t/repo-a/38"),
             DETAIL_TICKET_URL_LABEL.to_string(),
             yanked_line("https://example.com/repo-a/38"),
+            ended_fold_label(1, false),
+            ended_fold_label(2, true),
+            more_below(1),
+            more_above(2),
+            format!(
+                "{DETAIL_WHY}gone{DETAIL_DO}resume{OPTIONS_LABEL}1) x ({RECOMMENDED})"
+            ),
+            NEXT_STARTS.to_string(),
         ];
         for line in lines {
             for banned in BANNED {
@@ -721,6 +804,16 @@ mod tests {
         ] {
             assert_eq!(ticket_url(bad), None, "{bad:?} reads as no ticket URL");
         }
+    }
+
+    #[test]
+    fn ledger_labels_fold_scroll_and_separate() {
+        assert_eq!(ended_fold_label(1, false), "\u{25cb} 1 ended, za to unfold");
+        assert_eq!(ended_fold_label(2, true), "- 2 ended, za to unfold");
+        assert_eq!(more_below(1), "1 more below");
+        assert_eq!(more_above(2), "2 more above");
+        assert_eq!(strip_sep(false), " \u{2502} ");
+        assert_eq!(strip_sep(true), " | ");
     }
 
     #[test]

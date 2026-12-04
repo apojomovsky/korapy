@@ -345,6 +345,15 @@ pub fn ask_for(app: &App) -> Option<PeekTarget> {
     if !app.peek.open {
         return None;
     }
+    // The Home peek pane draws only at 120 columns and up: below
+    // that it draws no poll while focus and selection keep working
+    // on the tables. The agent view keeps its own full-screen pane
+    // at every width.
+    if app.screen == crate::app::Screen::Home
+        && !crate::ledger::peek_draws(app.home.view_width)
+    {
+        return None;
+    }
     resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek)
 }
 

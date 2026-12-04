@@ -1,0 +1,642 @@
+//! Ledger: the ruled Home tables on the table helper.
+//!
+//! #1404 rebuilds Home on `crate::table`: the Needs-you ledger
+//! table, the Running-now and Limits tables sharing one border row,
+//! the verdict and chip lines and the pipeline strip above, and the
+//! fixed why/do detail line at the foot of the focused table. This
+//! module is the pure row layer: column specs sized by
+//! `table::fit_columns`, cell builders over the typed snapshot, the
+//! pipeline strip, and the detail lines. `home` owns the frame
+//! assembly (windowing, focus, borders) and the draw path styles the
+//! lines returned here. Every cell formats only what the server
+//! sent, cleaned through `render::clean`; every screen word comes
+//! from `words`, and no banned word reaches a line.
+
+use crate::model::{AgentRow, DecisionOption, NeedsYouItem, Section, Snapshot};
+use crate::table::{Align, Column, Cut, Size};
+use crate::{glyphs, words};
+
+/// Whether the wide columns draw: `NEXT STEP` on Needs you, `DOING`
+/// on Running now, `NOTE` on Limits. Section 5 adds them at 120
+/// columns; below that the tables read the same rows narrower.
+pub fn wide_columns(width: usize) -> bool {
+    width >= 120
+}
+
+/// Whether the peek pane draws at a width: below the tables at 120
+/// columns and up (section 5). At 80x24 it is not drawn and draws no
+/// poll, while focus and selection keep working on the tables.
+pub fn peek_draws(width: usize) -> bool {
+    width >= 120
+}
+
+/// One fitted column set: headers, aligns, cuts and the fitted
+/// widths, so the frame renders borders and rows from one spec.
+pub struct Spec {
+    /// The header words, one per column.
+    pub headers: Vec<&'static str>,
+    /// Which side each cell pads on.
+    pub aligns: Vec<Align>,
+    /// Which end each cell cut keeps.
+    pub cuts: Vec<Cut>,
+    /// The fitted content widths, adding up with the `3n + 1`
+    /// overhead to exactly the outer width.
+    pub widths: Vec<usize>,
+}
+
+/// Fit a column list into an outer table width (borders included).
+fn fit(headers: Vec<&'static str>, cols: Vec<Column>, outer: usize) -> Spec {
+    let aligns = cols.iter().map(|c| c.align).collect();
+    let cuts = cols.iter().map(|c| c.cut).collect();
+    let widths = crate::table::fit_columns(&cols, outer);
+    Spec {
+        headers,
+        aligns,
+        cuts,
+        widths,
+    }
+}
+
+/// The Needs-you columns for an outer table width: `KIND`, `REF`,
+/// `TITLE`, `AGE`, plus `NEXT STEP` at 120 columns. The title column
+/// keeps its width longest (highest shrink); refs drop first.
+pub fn needs_spec(outer: usize) -> Spec {
+    let wide = wide_columns(outer);
+    let mut headers = vec![
+        words::HEAD_KIND,
+        words::HEAD_REF,
+        words::HEAD_TITLE,
+        words::HEAD_AGE,
+    ];
+    let mut cols = vec![
+        Column {
+            header: words::HEAD_KIND.to_string(),
+            size: Size::Fixed(15),
+            align: Align::Left,
+            cut: Cut::Right,
+            shrink: 2,
+        },
+        Column {
+            header: words::HEAD_REF.to_string(),
+            size: Size::Min(10),
+            align: Align::Left,
+            cut: Cut::Left,
+            shrink: 0,
+        },
+        Column {
+            header: words::HEAD_TITLE.to_string(),
+            size: Size::Flex {
+                min: if wide { 12 } else { 8 },
+                weight: 2,
+            },
+            align: Align::Left,
+            cut: Cut::Right,
+            shrink: 4,
+        },
+        Column {
+            header: words::HEAD_AGE.to_string(),
+            size: Size::Min(5),
+            align: Align::Right,
+            cut: Cut::Right,
+            shrink: 1,
+        },
+    ];
+    if wide {
+        headers.push(words::HEAD_NEXT_STEP);
+        cols.push(Column {
+            header: words::HEAD_NEXT_STEP.to_string(),
+            size: Size::Flex { min: 12, weight: 1 },
+            align: Align::Left,
+            cut: Cut::Right,
+            shrink: 3,
+        });
+    }
+    fit(headers, cols, outer)
+}
+
+/// The Running-now columns for an outer table width: `STATUS`,
+/// `REF`, `ROLE`, `AGE`, plus `DOING` at 120 columns. The doing
+/// column keeps its width longest; refs drop first. `wide` comes
+/// from the full terminal width (the pair sides alone cannot name
+/// it).
+pub fn running_spec(outer: usize, wide: bool) -> Spec {
+    let mut headers = vec![
+        words::HEAD_STATUS,
+        words::HEAD_REF,
+        words::HEAD_ROLE,
+        words::HEAD_AGE,
+    ];
+    let mut cols = vec![
+        Column {
+            header: words::HEAD_STATUS.to_string(),
+            size: Size::Min(9),
+            align: Align::Left,
+            cut: Cut::Right,
+            shrink: 2,
+        },
+        Column {
+            header: words::HEAD_REF.to_string(),
+            size: Size::Min(9),
+            align: Align::Left,
+            cut: Cut::Left,
+            shrink: 0,
+        },
+        Column {
+            header: words::HEAD_ROLE.to_string(),
+            size: Size::Min(8),
+            align: Align::Left,
+            cut: Cut::Right,
+            shrink: 3,
+        },
+        Column {
+            header: words::HEAD_AGE.to_string(),
+            size: Size::Min(5),
+            align: Align::Right,
+            cut: Cut::Right,
+            shrink: 1,
+        },
+    ];
+    if wide {
+        headers.insert(3, words::HEAD_DOING);
+        cols.insert(
+            3,
+            Column {
+                header: words::HEAD_DOING.to_string(),
+                size: Size::Flex { min: 10, weight: 1 },
+                align: Align::Left,
+                cut: Cut::Right,
+                shrink: 4,
+            },
+        );
+    }
+    fit(headers, cols, outer)
+}
+
+/// The Limits columns for an outer table width: `NAME`, `READING`,
+/// plus `NOTE` at 120 columns. The reading column takes the spare;
+/// the note drops first. `wide` comes from the full terminal width.
+pub fn limits_spec(outer: usize, wide: bool) -> Spec {
+    let mut headers = vec![words::HEAD_NAME, words::HEAD_READING];
+    let mut cols = vec![
+        Column {
+            header: words::HEAD_NAME.to_string(),
+            size: Size::Min(12),
+            align: Align::Left,
+            cut: Cut::Right,
+            shrink: 1,
+        },
+        Column {
+            header: words::HEAD_READING.to_string(),
+            size: Size::Flex {
+                min: if wide { 12 } else { 10 },
+                weight: 1,
+            },
+            align: Align::Left,
+            cut: Cut::Right,
+            shrink: 2,
+        },
+    ];
+    if wide {
+        headers.push(words::HEAD_NOTE);
+        cols.push(Column {
+            header: words::HEAD_NOTE.to_string(),
+            size: Size::Min(8),
+            align: Align::Left,
+            cut: Cut::Right,
+            shrink: 0,
+        });
+    }
+    fit(headers, cols, outer)
+}
+
+/// The kind glyph key per needs-you kind: decisions carry the
+/// needs-you diamond, losses and failures their cross, stuck and
+/// doctor findings the warning triangle, held limits the held bars.
+/// Unknown kinds keep the diamond beside their raw text, so no new
+/// server kind vanishes silently and no word is invented.
+fn kind_glyph_key(kind: &str) -> &'static str {
+    match kind {
+        "decision" => "needs-you",
+        "agent-lost" => "lost",
+        "agent-failed" => "failed",
+        "stuck" => "warning",
+        "ci-failed" => "failed",
+        "limit-blocked" => "held",
+        "doctor" => "warning",
+        _ => "needs-you",
+    }
+}
+
+/// The `KIND` cell for one item: the kind glyph beside the kind title
+/// word. An unknown kind renders under its own cleaned text, never an
+/// invented word and never a control byte.
+pub fn needs_kind_cell(item: &NeedsYouItem, ascii: bool) -> String {
+    let kind = crate::render::clean(item.kind.as_deref().unwrap_or(""));
+    let title = crate::render::clean(words::kind_title(&kind));
+    let mark = match glyphs::glyph(kind_glyph_key(&kind)) {
+        Some(glyph) if ascii => glyph.ascii,
+        Some(glyph) => glyph.unicode,
+        None => return title,
+    };
+    if title.is_empty() {
+        mark.to_string()
+    } else {
+        format!("{mark} {title}")
+    }
+}
+
+/// The `REF` cell and the cut it needs: ticket refs (`repo#N`)
+/// shorten from the left so the number, the part the operator jumps
+/// on, always survives; every other ref (a doctor tool name) shortens
+/// from the right so its distinctive prefix survives.
+pub fn needs_ref_cell(item: &NeedsYouItem) -> (String, Cut) {
+    let reference = crate::render::clean(item.ref_.as_deref().unwrap_or(""));
+    let cut = if words::ticket_parts(&reference).is_some() {
+        Cut::Left
+    } else {
+        Cut::Right
+    };
+    (reference, cut)
+}
+
+/// The compact age cell: the run time without its `ago`, or the
+/// empty-age dot with no reading. Every part is server text, cleaned.
+pub fn age_cell(stamp: Option<f64>, now: Option<f64>, ascii: bool) -> String {
+    let age = crate::home::format_duration(stamp, now);
+    if age == words::NOT_REPORTED {
+        if ascii {
+            crate::table::to_ascii(words::EMPTY_AGE)
+        } else {
+            words::EMPTY_AGE.to_string()
+        }
+    } else {
+        age
+    }
+}
+
+/// The Needs-you row cells for one item: `KIND`, `REF`, `TITLE`,
+/// `AGE`, plus `NEXT STEP` at 120 columns. The caller fits the cells
+/// through the spec, so overlong cells cut with the shared marker.
+pub fn needs_row_cells(
+    item: &NeedsYouItem,
+    now: Option<f64>,
+    ascii: bool,
+    wide: bool,
+) -> Vec<String> {
+    let mut cells = vec![
+        needs_kind_cell(item, ascii),
+        needs_ref_cell(item).0,
+        crate::render::clean(item.title.as_deref().unwrap_or("")),
+        age_cell(item.since, now, ascii),
+    ];
+    if wide {
+        cells.push(crate::render::clean(item.do_.as_deref().unwrap_or("")));
+    }
+    cells
+}
+
+/// The per-row `REF` cuts for one item: ticket refs cut left, every
+/// other ref cuts right (see [`needs_ref_cell`]).
+pub fn needs_row_cuts(item: &NeedsYouItem, wide: bool) -> Vec<Cut> {
+    let mut cuts = vec![Cut::Right, needs_ref_cell(item).1, Cut::Right, Cut::Right];
+    if wide {
+        cuts.push(Cut::Right);
+    }
+    cuts
+}
+
+/// The `STATUS` cell for one agent row: the glyph beside the
+/// server-sent status word. An unknown word renders as its own
+/// cleaned text, never with a borrowed glyph.
+pub fn status_cell(status: &str, ascii: bool) -> String {
+    glyphs::cell(&crate::render::clean(status), ascii)
+}
+
+/// The Running-now row cells for one row: `STATUS`, `REF`, `ROLE`,
+/// `AGE`, plus `DOING` at 120 columns. A worker and a reviewer on one
+/// ticket stay two rows because each carries its own cells.
+pub fn running_row_cells(
+    row: &AgentRow,
+    now: Option<f64>,
+    ascii: bool,
+    wide: bool,
+) -> Vec<String> {
+    let reference = crate::render::clean(&crate::home::ticket_ref(row));
+    let role = crate::render::clean(row.role.as_deref().unwrap_or(words::ROLE_NOT_RECORDED));
+    let mut cells = vec![
+        status_cell(crate::home::row_status(row), ascii),
+        reference,
+        role,
+        age_cell(row.started_at, now, ascii),
+    ];
+    if wide {
+        cells.insert(
+            3,
+            crate::render::clean(row.doing.as_deref().unwrap_or("")),
+        );
+    }
+    cells
+}
+
+/// The per-row cuts for one agent row: ticket refs cut left so the
+/// number survives, every other cell cuts right.
+pub fn running_row_cuts(row: &AgentRow, wide: bool) -> Vec<Cut> {
+    let ref_cut = if words::ticket_parts(&crate::render::clean(&crate::home::ticket_ref(row)))
+        .is_some()
+    {
+        Cut::Left
+    } else {
+        Cut::Right
+    };
+    let mut cuts = vec![Cut::Right, ref_cut, Cut::Right, Cut::Right];
+    if wide {
+        cuts.insert(3, Cut::Right);
+    }
+    cuts
+}
+
+/// The one-line options text for a decision item: the sent numbers
+/// with their sent words, the recommended one marked. Empty when the
+/// server sent no options, so label-sourced decisions read no options
+/// line.
+fn options_text(options: &[DecisionOption]) -> Option<String> {
+    if options.is_empty() {
+        return None;
+    }
+    let mut items = Vec::with_capacity(options.len());
+    for option in options {
+        let number = option
+            .number
+            .map(|n| format!("{n}) "))
+            .unwrap_or_default();
+        let text = crate::render::clean(option.text.as_deref().unwrap_or(""));
+        let recommended = if option.recommended == Some(true) {
+            format!(" ({})", words::RECOMMENDED)
+        } else {
+            String::new()
+        };
+        items.push(format!("{number}{text}{recommended}"));
+    }
+    Some(format!("{}{}", words::OPTIONS_LABEL, items.join("; ")))
+}
+
+/// The fixed detail line for one needs-you item: the selected row's
+/// `why` and `do`, and for a Decision the ticket detail and the
+/// parsed options the server sends. Nothing when the item carries
+/// neither, so an empty line never pads the table foot.
+pub fn needs_detail(item: &NeedsYouItem) -> Option<String> {
+    let mut parts = Vec::new();
+    let why = crate::render::clean(item.why.as_deref().unwrap_or(""));
+    if !why.is_empty() {
+        parts.push(format!("{}{}", words::DETAIL_WHY, why));
+    }
+    let task = crate::render::clean(item.do_.as_deref().unwrap_or(""));
+    if !task.is_empty() {
+        parts.push(format!("{}{}", words::DETAIL_DO, task));
+    }
+    if item.kind.as_deref() == Some("decision") {
+        if let Some(options) = options_text(&item.options) {
+            parts.push(options);
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("  "))
+}
+
+/// The pipeline strip: the server-sent stage counts in pipeline
+/// order, plus `merged` and the starts-today line where they fit (at
+/// 120 columns). The TUI never tallies ticket stages itself: it reads
+/// the one pipeline-counts object the snapshot carries. A missing,
+/// errored or partial section reads as the no-reading value, never as
+/// guessed counts.
+pub fn pipeline_strip(snapshot: &Snapshot, width: usize, ascii: bool) -> String {
+    let not_reported = format!("{}: {}", words::PIPELINE_LABEL, words::NOT_REPORTED);
+    let total = match snapshot.pipeline.as_ref() {
+        Some(Section::Data(value)) => value.get("total"),
+        _ => None,
+    };
+    let Some(total) = total.and_then(|total| total.as_object()) else {
+        return not_reported;
+    };
+    let wide = wide_columns(width);
+    let mut stages: Vec<&str> = words::STAGES[..6].to_vec();
+    if wide {
+        stages.push(words::STAGES[6]);
+    }
+    let mut parts = Vec::with_capacity(stages.len() + 1);
+    for stage in stages {
+        match total.get(stage).and_then(|value| value.as_u64()) {
+            Some(count) => parts.push(format!("{stage} {count}")),
+            None => return not_reported,
+        }
+    }
+    if wide {
+        match crate::limits::starts_line(snapshot) {
+            Some(starts) => parts.push(starts),
+            None => return not_reported,
+        }
+    }
+    format!(
+        "{}: {}",
+        words::PIPELINE_LABEL,
+        parts.join(words::strip_sep(ascii))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    fn fixture_doc() -> Snapshot {
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        serde_json::from_str(&text).expect("fixture deserializes")
+    }
+
+    #[test]
+    fn wide_columns_and_peek_draw_only_at_120() {
+        assert!(!wide_columns(80));
+        assert!(!wide_columns(119));
+        assert!(wide_columns(120));
+        assert!(!peek_draws(80));
+        assert!(!peek_draws(119));
+        assert!(peek_draws(120));
+    }
+
+    #[test]
+    fn the_strip_reads_the_server_counts_at_80() {
+        let doc = fixture_doc();
+        assert_eq!(
+            pipeline_strip(&doc, 80, false),
+            "pipeline: queued 2 \u{2502} blocked 1 \u{2502} working 2 \u{2502} in review 1 \u{2502} fixing 1 \u{2502} shipping 1"
+        );
+    }
+
+    #[test]
+    fn the_strip_adds_merged_and_starts_at_120() {
+        let doc = fixture_doc();
+        assert_eq!(
+            pipeline_strip(&doc, 120, false),
+            "pipeline: queued 2 \u{2502} blocked 1 \u{2502} working 2 \u{2502} in review 1 \u{2502} fixing 1 \u{2502} shipping 1 \u{2502} merged 1 \u{2502} 4 of 50 starts today"
+        );
+    }
+
+    #[test]
+    fn the_strip_uses_ascii_bars_under_ascii() {
+        let doc = fixture_doc();
+        assert_eq!(
+            pipeline_strip(&doc, 80, true),
+            "pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1"
+        );
+    }
+
+    #[test]
+    fn the_strip_reads_no_reading_without_server_counts() {
+        let doc = fixture_doc();
+        let mut missing = doc.clone();
+        missing.pipeline = None;
+        assert_eq!(
+            pipeline_strip(&missing, 80, false),
+            "pipeline: not reported"
+        );
+        let mut errored = doc.clone();
+        errored.pipeline = Some(Section::Error {
+            error: Some("boom".to_string()),
+        });
+        assert_eq!(
+            pipeline_strip(&errored, 80, false),
+            "pipeline: not reported"
+        );
+        let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
+            .expect("fixture reads");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
+        value["pipeline"]["total"].as_object_mut().unwrap().remove("queued");
+        let partial: Snapshot = serde_json::from_value(value).expect("mutated fixture parses");
+        assert_eq!(
+            pipeline_strip(&partial, 80, false),
+            "pipeline: not reported"
+        );
+    }
+
+    #[test]
+    fn needs_specs_name_the_ledger_columns() {
+        let narrow = needs_spec(80);
+        assert_eq!(narrow.headers, vec!["KIND", "REF", "TITLE", "AGE"]);
+        assert_eq!(narrow.widths.iter().sum::<usize>() + 3 * 4 + 1, 80);
+        let wide = needs_spec(120);
+        assert_eq!(
+            wide.headers,
+            vec!["KIND", "REF", "TITLE", "AGE", "NEXT STEP"]
+        );
+        assert_eq!(wide.widths.iter().sum::<usize>() + 3 * 5 + 1, 120);
+    }
+
+    #[test]
+    fn running_specs_share_one_border_row_with_limits() {
+        let left = running_spec(44, false);
+        assert_eq!(left.headers, vec!["STATUS", "REF", "ROLE", "AGE"]);
+        assert_eq!(left.widths.iter().sum::<usize>() + 3 * 4 + 1, 44);
+        let right = limits_spec(37, false);
+        assert_eq!(right.headers, vec!["NAME", "READING"]);
+        assert_eq!(right.widths.iter().sum::<usize>() + 3 * 2 + 1, 37);
+        assert_eq!(44 + 37 - 1, 80, "the pair shares one border column");
+        let wide_left = running_spec(64, true);
+        assert_eq!(
+            wide_left.headers,
+            vec!["STATUS", "REF", "ROLE", "DOING", "AGE"]
+        );
+        let wide_right = limits_spec(57, true);
+        assert_eq!(wide_right.headers, vec!["NAME", "READING", "NOTE"]);
+        assert_eq!(64 + 57 - 1, 120, "the pair shares one border column");
+    }
+
+    #[test]
+    fn kind_cells_pair_the_mockup_glyph_with_the_kind_word() {
+        let doc = fixture_doc();
+        let items = crate::home::needs_items(&doc);
+        let cells: Vec<String> = items
+            .iter()
+            .map(|item| needs_kind_cell(item, false))
+            .collect();
+        assert_eq!(
+            cells,
+            vec![
+                "\u{25c6} Decision",
+                "\u{2715} Agent lost",
+                "\u{2715} Agent failed",
+                "\u{25b2} Stuck",
+                "\u{2715} CI failed",
+                "\u{2016} Limit blocked",
+                "\u{25b2} Doctor",
+            ]
+        );
+        let ascii: Vec<String> = items
+            .iter()
+            .map(|item| needs_kind_cell(item, true))
+            .collect();
+        assert_eq!(
+            ascii,
+            vec![
+                "! Decision",
+                "x Agent lost",
+                "x Agent failed",
+                "^ Stuck",
+                "x CI failed",
+                "= Limit blocked",
+                "^ Doctor",
+            ]
+        );
+    }
+
+    #[test]
+    fn refs_cut_from_the_end_they_jump_on() {
+        let doc = fixture_doc();
+        let items = crate::home::needs_items(&doc);
+        let (ticket, ticket_cut) = needs_ref_cell(items[0]);
+        assert_eq!(ticket, "repo-a#38");
+        assert_eq!(ticket_cut, Cut::Left);
+        let (tool, tool_cut) = needs_ref_cell(items[6]);
+        assert_eq!(tool, "deps:example-tool");
+        assert_eq!(tool_cut, Cut::Right);
+    }
+
+    #[test]
+    fn the_detail_line_carries_why_do_and_decision_options() {
+        let doc = fixture_doc();
+        let items = crate::home::needs_items(&doc);
+        let decision = needs_detail(items[0]).expect("decision has a detail line");
+        assert!(
+            decision.starts_with("why An Options block asks for a decision: 3 options, one recommended.  do Answer on the ticket.  options: "),
+            "why, do and options in order, got {decision:?}"
+        );
+        assert!(
+            decision.contains("1) cache on disk")
+                && decision.contains("2) cache in memory (recommended)")
+                && decision.contains("3) no cache"),
+            "every sent option with its number, got {decision:?}"
+        );
+        let lost = needs_detail(items[1]).expect("lost has a detail line");
+        assert_eq!(
+            lost,
+            "why The process is gone and no exit was recorded.  do Resume it, or release the claim."
+        );
+    }
+
+    #[test]
+    fn status_cells_pair_glyph_and_sent_word() {
+        assert_eq!(status_cell("running", false), "\u{25cf} running");
+        assert_eq!(status_cell("lost", false), "\u{2715} lost");
+        assert_eq!(status_cell("running", true), "* running");
+        assert_eq!(status_cell("whatever", false), "whatever");
+    }
+}

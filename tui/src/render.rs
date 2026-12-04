@@ -16,7 +16,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Terminal;
 
 use crate::app::{App, Footer};
-use crate::layout::{breakpoint, Breakpoint, Pane};
+use crate::layout::{Breakpoint, breakpoint};
 use crate::model::Snapshot;
 use crate::theme::{self, Theme, Tone};
 use crate::words;
@@ -666,13 +666,22 @@ pub fn draw_home<B: Backend>(
         let title_focused = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
         let title_rest = palette.style(Tone::Text);
         let rule = palette.style(Tone::Accent);
-        // A marked row carries the selection: the accent, never
-        // colour alone beside the `>` mark.
-        let row_style = |line: &str, tone: Tone| {
-            if line.starts_with('>') {
-                palette.style(Tone::Accent)
+        // One half line's style from its role: focused titles bold,
+        // the heavy rule accent, the selected row reversed, all
+        // surviving NO_COLOR as attributes beside glyphs and words.
+        let half_style = |half: &crate::home::BodyHalf| {
+            let base = match half.role {
+                crate::home::LineRole::Title if half.hot => title_focused,
+                crate::home::LineRole::Title => title_rest,
+                crate::home::LineRole::Rule if half.hot => rule,
+                crate::home::LineRole::Rule => text,
+                crate::home::LineRole::Header => text,
+                _ => palette.style(half.tone),
+            };
+            if half.selected {
+                base.add_modifier(Modifier::REVERSED)
             } else {
-                palette.style(tone)
+                base
             }
         };
         let mut y = 0u16;
@@ -694,176 +703,56 @@ pub fn draw_home<B: Backend>(
             );
             y += 1;
         }
-        if fr.side_by_side {
-            let left = fr.needs_block();
-            let right = fr.agents_block();
-            let rows = left.len().max(right.len());
-            let right_x = (fr.left_width as u16) + 1;
-            let right_w = width.saturating_sub(right_x);
-            for index in 0..rows {
-                if y + reserved >= height {
-                    break;
-                }
-                let l = left.get(index).map(String::as_str).unwrap_or("");
-                let r = right.get(index).map(String::as_str).unwrap_or("");
-                // The title rides at block index 0 with its rule at
-                // index 1 while focused: row tones start below the
-                // rule then, and directly below the title otherwise.
-                // An unfocused title keeps the text tier.
-                let needs_off = if fr.focus == Pane::NeedsYou { 2 } else { 1 };
-                let ls = if index == 0 {
-                    if fr.focus == Pane::NeedsYou {
-                        title_focused
-                    } else {
-                        title_rest
-                    }
-                } else if index == 1 && fr.focus == Pane::NeedsYou {
-                    rule
-                } else {
-                    row_style(
-                        l,
-                        fr.needs_tones
-                            .get(index.saturating_sub(needs_off))
-                            .copied()
-                            .unwrap_or(Tone::Text),
-                    )
-                };
-                let agents_off = if fr.focus == Pane::Agents { 2 } else { 1 };
-                let rs = if index == 0 {
-                    if fr.focus == Pane::Agents {
-                        title_focused
-                    } else {
-                        title_rest
-                    }
-                } else if index == 1 && fr.focus == Pane::Agents {
-                    rule
-                } else {
-                    row_style(
-                        r,
-                        fr.agents_tones
-                            .get(index.saturating_sub(agents_off))
-                            .copied()
-                            .unwrap_or(Tone::Text),
-                    )
-                };
-                put_row(
-                    buffer,
-                    0,
-                    y,
-                    l,
-                    fr.left_width as u16,
-                    ls,
-                    &fr.highlight,
-                    ascii,
-                    height,
-                );
-                put_row(
-                    buffer,
-                    right_x,
-                    y,
-                    r,
-                    right_w,
-                    rs,
-                    &fr.highlight,
-                    ascii,
-                    height,
-                );
-                y += 1;
+        for body in &fr.body {
+            if y + reserved >= height {
+                break;
             }
-            for (index, line) in fr.limits_block().iter().enumerate() {
-                if y + 1 >= height {
-                    break;
-                }
-                let style = if index == 0 {
-                    if fr.focus == Pane::Limits {
-                        title_focused
-                    } else {
-                        title_rest
-                    }
-                } else if index == 1 && fr.focus == Pane::Limits {
-                    rule
-                } else {
-                    text
-                };
-                put_row(
-                    buffer,
-                    0,
-                    y,
-                    line,
-                    width,
-                    style,
-                    &fr.highlight,
-                    ascii,
-                    height,
-                );
-                y += 1;
-            }
-        } else {
-            for (block, tones, pane) in [
-                (fr.needs_block(), fr.needs_tones.clone(), Pane::NeedsYou),
-                (fr.agents_block(), fr.agents_tones.clone(), Pane::Agents),
-                (
-                    fr.limits_block(),
-                    vec![Tone::Text; fr.limits_block().len()],
-                    Pane::Limits,
-                ),
-            ] {
-                if block.is_empty() || (block.len() == 1 && block[0].is_empty()) {
-                    continue;
-                }
-                for (index, line) in block.iter().enumerate() {
-                    if y + reserved >= height {
-                        break;
-                    }
-                    // Row tones start below the focus rule while
-                    // focused, directly below the title otherwise.
-                    let off = if fr.focus == pane { 2 } else { 1 };
-                    let tone = tones
-                        .get(index.saturating_sub(off))
-                        .copied()
-                        .unwrap_or(Tone::Text);
-                    let style = if index == 0 && fr.focus == pane {
-                        title_focused
-                    } else if index == 1 && fr.focus == pane {
-                        rule
-                    } else if index == 0 {
-                        title_rest
-                    } else {
-                        row_style(line, tone)
-                    };
+            match body.halves.as_slice() {
+                [half] => {
                     put_row(
                         buffer,
                         0,
                         y,
-                        line,
+                        &half.text,
                         width,
-                        style,
+                        half_style(half),
                         &fr.highlight,
                         ascii,
                         height,
                     );
-                    y += 1;
                 }
-            }
-        }
-        // The open peek pane under the lists, with the same
-        // bold-title heavy-rule focus marking as the list panes.
-        let peeked = fr.peek_block();
-        if !(peeked.is_empty() || (peeked.len() == 1 && peeked[0].is_empty())) {
-            for (index, line) in peeked.iter().enumerate() {
-                if y + 1 >= height {
-                    break;
+                [left, right] => {
+                    let left_width = body.left_width as u16;
+                    put_row(
+                        buffer,
+                        0,
+                        y,
+                        &left.text,
+                        left_width,
+                        half_style(left),
+                        &fr.highlight,
+                        ascii,
+                        height,
+                    );
+                    // The shared junction column belongs to the left
+                    // half, so the right half drops its left edge.
+                    let right_text: String = right.text.chars().skip(1).collect();
+                    let right_width = width.saturating_sub(left_width + 1);
+                    put_row(
+                        buffer,
+                        left_width + 1,
+                        y,
+                        &right_text,
+                        right_width,
+                        half_style(right),
+                        &fr.highlight,
+                        ascii,
+                        height,
+                    );
                 }
-                let style = if index == 0 && fr.focus == Pane::Peek {
-                    title_focused
-                } else if index == 0 {
-                    title_rest
-                } else {
-                    text
-                };
-                put(buffer, 0, y, line, width, style, ascii, height);
-                y += 1;
+                _ => {}
             }
+            y += 1;
         }
         if height > 0 {
             // The candidates stack upward from the prompt: the first

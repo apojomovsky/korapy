@@ -883,7 +883,14 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 Vec::new()
             } else {
                 app.peek.open = true;
-                app.home.focus = crate::layout::Pane::Peek;
+                if crate::home::peek_focus_draws(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    &peek_probe_lines(app),
+                ) {
+                    app.home.focus = crate::layout::Pane::Peek;
+                }
                 let current = match (&app.snapshot, &app.selected) {
                     (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
                     _ => None,
@@ -892,10 +899,17 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             }
         }
         Some(Action::JumpPeek) => {
-            // `gp` sets focus to Peek while the pane is open and
+            // `gp` sets focus to Peek while the pane draws and
             // stays quiet otherwise, so focus never parks where no
             // pane shows.
-            if app.peek.open && app.screen == Screen::Home {
+            if app.screen == Screen::Home
+                && crate::home::peek_focus_draws(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    &peek_probe_lines(app),
+                )
+            {
                 app.home.focus = crate::layout::Pane::Peek;
             }
             Vec::new()
@@ -2298,10 +2312,10 @@ mod tests {
                     &peek,
                     "",
                 );
-                let rules = usize::from(frame.needs_rule.is_some())
-                    + usize::from(frame.agents_rule.is_some())
-                    + usize::from(frame.limits_rule.is_some())
-                    + usize::from(frame.peek_rule.is_some());
+                let rules = usize::from(frame.needs_heavy)
+                    + usize::from(frame.agents_heavy)
+                    + usize::from(frame.limits_heavy)
+                    + usize::from(frame.peek_heavy);
                 assert_eq!(
                     rules, 1,
                     "{width}x{height} after {key:?}: one rule, focus {:?} open {}, got {frame:?}",
