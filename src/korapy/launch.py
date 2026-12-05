@@ -33,7 +33,16 @@ import time
 from dataclasses import dataclass, replace
 
 from korapy import accounts, admission, board, disk, host_ledger, lane, models, paths, profiles
-from korapy import projects, prompts, quota, quota_ledger, registry, resources, runtimes
+from korapy import (
+    projects,
+    prompts,
+    quota,
+    quota_ledger,
+    registry,
+    resources,
+    reviewrecord,
+    runtimes,
+)
 from korapy import pushenv, settings, units, worktrees
 from korapy.runtimes import muse
 from korapy.runtimes import tail as runtime_tail
@@ -923,7 +932,9 @@ def _close_previous(tgt, number, list_fn, now_fn=None):
         started = found.get("started_at") if found is not None else None
         recorded = found.get("max_time_s") if found is not None else None
         if isinstance(recorded, bool) or not isinstance(recorded, (int, float)) or recorded < 1:
-            _, recorded = max_time_for(tgt.resolved, reviewer=(roles[unit] == "reviewer"))
+            _, recorded = max_time_for(
+                tgt.resolved, reviewer=(roles[unit] == reviewrecord.REVIEWER_ROLE)
+            )
         try:
             registry.done(unit, outcome=_close_outcome(started, recorded, now))
         except registry.RegistryError:
@@ -1088,7 +1099,7 @@ def launch(
         _check_text(prompt, "prompt")
     role = _check_role(role)
     started_by = _check_started_by(started_by)
-    reviewer = role == "reviewer"
+    reviewer = role == reviewrecord.REVIEWER_ROLE
     session_role = prompts.DEFAULT_ROLE if role is None else role
     model = _check_model(model)
     if title is not None and not isinstance(title, str):
@@ -1669,14 +1680,16 @@ def resume(
             tgt.prefix, tgt.repo, number, max(_next_unit_gen(_leaves(tgt, number)), 1)
         )
         try:
-            limit_text, limit_s = max_time_for(tgt.resolved, reviewer=(recorded == "reviewer"))
+            limit_text, limit_s = max_time_for(
+                tgt.resolved, reviewer=(recorded == reviewrecord.REVIEWER_ROLE)
+            )
             command = adapter.argv(
                 session,
                 message,
                 model=model,
                 resume=handle,
                 max_time=limit_text,
-                reviewer=(recorded == "reviewer"),
+                reviewer=(recorded == reviewrecord.REVIEWER_ROLE),
             )
             env = _env(
                 adapter,

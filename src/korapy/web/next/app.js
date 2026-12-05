@@ -17,6 +17,7 @@ import {
   formatSpan,
   renderUnknownPane,
   rowStatus,
+  stampAgo,
   stopPeek,
   ticketRefOf,
   updateAgentPane,
@@ -38,7 +39,6 @@ import {
 } from "../api.js";
 import {
   canonicalJson,
-  formatAge as formatStampAge,
   formatBytes,
   formatClock as formatLimitClock,
   formatCountdown,
@@ -1818,11 +1818,7 @@ function providerResetNote(window, nowMs) {
   return "Resets " + formatLimitClock(resetsAt) + " local, " + line + ".";
 }
 
-// Two duration wordings coexist by decision. Pane durations (running
-// for, last output age) and the shell freshness line use the shared
-// agent.js formatSpan in seconds words; stamped readings here (quota
-// reads, pass times, ticket ages) use fmt.js formatAge. Each side is
-// pinned by its own tests; unifying them would rewrite limits copy.
+// Stamped readings share the pane age words through agent.js stampAgo.
 function providerReadNote(info, tightest, nowMs) {
   if (info.stale) {
     if (info.stale_reason === "reader failed") {
@@ -1834,13 +1830,13 @@ function providerReadNote(info, tightest, nowMs) {
       return "No reading recorded. Run korapy quota refresh.";
     }
     const then = tightest === null ? "" : " (" + Math.round(tightest) + "% then)";
-    return "Read " + formatStampAge(readAt, nowMs) + then + ". The reading is too old to trust. Run korapy quota refresh.";
+    return "Read " + stampAgo(readAt, nowMs) + then + ". The reading is too old to trust. Run korapy quota refresh.";
   }
   const readAt = parseEpoch(info.read_at);
   if (typeof readAt !== "number") {
     return "No reading recorded.";
   }
-  return "Read " + formatStampAge(readAt, nowMs) + ".";
+  return "Read " + stampAgo(readAt, nowMs) + ".";
 }
 
 function providerRow(name, windowId, info, window, tightest, lowPct, nowMs) {
@@ -2234,7 +2230,7 @@ function renderHeldCard(holds, drive, nowMs) {
     if (typeof lastPass === "number") {
       const exit = drive.last_exit;
       const outcome = exit === 0 ? "finished cleanly" : "exit " + String(exit);
-      text = "last pass " + formatStampAge(lastPass, nowMs) + ", " + outcome;
+      text = "last pass " + stampAgo(lastPass, nowMs) + ", " + outcome;
     }
   }
   const body = textEl("span", text);
@@ -2267,7 +2263,7 @@ function renderHeldCard(holds, drive, nowMs) {
       parts.push("by " + ticket.by);
     }
     if (typeof ticket.since === "number" && Number.isFinite(ticket.since)) {
-      parts.push(formatStampAge(ticket.since * 1000, nowMs));
+      parts.push(stampAgo(ticket.since * 1000, nowMs));
     }
     const detail = textEl("span", parts.length > 0 ? parts.join(", ") : "hold label");
     detail.className = "row__text";
@@ -2715,7 +2711,7 @@ function renderLogInto(section, route) {
     section.appendChild(logShippedCard(logState.shipped));
   }
   if (focusKey !== null && focusKey !== undefined) {
-    const again = section.querySelector('[data-log-focus="' + focusKey + '"]');
+    const again = section.querySelector('[data-log-focus="' + CSS.escape(focusKey) + '"]');
     if (again !== null) {
       again.focus({ preventScroll: true });
     }
@@ -2943,7 +2939,7 @@ function focusAgentRow() {
   }
   const id = pendingAgentFocus;
   pendingAgentFocus = null;
-  const row = document.querySelector('[data-agent-id="' + id + '"]');
+  const row = document.querySelector('[data-agent-id="' + CSS.escape(id) + '"]');
   if (row instanceof HTMLElement) {
     row.focus();
   }

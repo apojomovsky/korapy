@@ -1154,6 +1154,48 @@ class NoteFailureTest(unittest.TestCase):
         self.assertEqual(self.note(now=2200.0), 1)
         self.assertIsNone(starve.load_state(self.state))
 
+    def test_a_fresh_start_after_a_stale_failure_end_stays_quiet(self):
+        # Pass A failed (exit 3); pass C started after it and still
+        # holds the lock when pass B loses the race (exit 2 writes no
+        # pass_end) and the hook fires. The loop proved itself alive,
+        # so the hook records nothing instead of re-announcing A.
+        write_journal(
+            self.journal,
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {"event": "pass_end", "at": 1100.0, "exit": 3},
+                {"event": "pass_start", "at": 1200.0},
+            ],
+        )
+        self.assertEqual(self.note(now=1300.0), 1)
+        self.assertEqual(self.sent, [])
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_a_fresh_start_keeps_a_prior_failure_episode(self):
+        # Same race, but A's episode is still on disk: the quiet hook
+        # neither re-notifies nor clears what a running pass has not
+        # yet superseded.
+        write_journal(
+            self.journal,
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {"event": "pass_end", "at": 1100.0, "exit": 3},
+            ],
+        )
+        self.assertEqual(self.note(now=1150.0), 0)
+        before = starve.load_state(self.state)
+        write_journal(
+            self.journal,
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {"event": "pass_end", "at": 1100.0, "exit": 3},
+                {"event": "pass_start", "at": 1200.0},
+            ],
+        )
+        self.assertEqual(self.note(now=1300.0), 1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(starve.load_state(self.state), before)
+
     def test_a_stale_dangling_start_reads_as_a_death(self):
         write_journal(self.journal, [{"event": "pass_start", "at": 1000.0}])
         self.assertEqual(self.note(now=1000.0 + drive.SERVICE_TIMEOUT_START_SEC + 1), 0)

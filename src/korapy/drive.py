@@ -128,6 +128,7 @@ FAIL_SERVICE_NAME = drivestate.FAIL_SERVICE_NAME
 TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
 timer_state = drivestate.timer_state
 production_repo_maps = repomaps.production_repo_maps
+resolved_entries = repomaps.resolved_entries
 is_project_maps = repomaps.is_project_maps
 tracker_key = repomaps.tracker_key
 project_tracker_key = repomaps.project_tracker_key
@@ -1243,8 +1244,10 @@ def fail_service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
     it only ever runs after a pass failed. It reads the last pass end
     from the journal and records a failed-pass episode through the
     same announce path as a starved fleet; a pass end of 0 or 1 (or no
-    newer pass end at all) exits 1 with nothing recorded. No `[Install]`
-    section: nothing ever enables it, only the failure hook starts it.
+    newer pass end at all) exits 1 with nothing recorded, as does a
+    lock-contended pass (exit 2 writes no pass end) whose holder still
+    runs. No `[Install]` section: nothing ever enables it, only the
+    failure hook starts it.
     """
     return (
         "[Unit]\n"
@@ -1362,7 +1365,7 @@ def _default_live(registered, *, mapping=None, git=None):
     reads its own from the project roots through `git` (the origin
     seam, defaulting to the real runner).
     """
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     return {
         (project, *project_tracker_key(project, (repo, number), mapping))
         for project, repo, number in launch.admission_state(
@@ -2076,8 +2079,9 @@ def pulls_index_for(tracker_factory):
     the cutoff is the older of the oldest live claim start and the
     horizon behind the pass (the horizon alone when nothing is
     claimed, never past the hard maximum), so a merge newer than a
-    live claim always lists instead of starting a fresh round on
-    landed work. A repo with no tracker reads as no linked
+    live claim lists instead of starting a fresh round on landed
+    work, except merges older than the hard maximum. A repo with no
+    tracker reads as no linked
     pulls; a tracker failure
     propagates, and the pass map marks the repo's tickets unreadable
     instead of starting blind.
@@ -2144,8 +2148,9 @@ def pulls_check_needed(row, *, hold_label) -> bool:
 #: How far back the merged-pull listing pages with no older live
 #: claim behind the tickets, in days. The cutoff reads as the older
 #: of the oldest live claim start and this horizon behind the pass's
-#: ``now``, so a merge newer than a live claim always lists even
-#: when the claim is older than the horizon.
+#: ``now``, so a merge newer than a live claim lists even when the
+#: claim is older than the horizon, except merges older than the
+#: hard maximum.
 MERGED_SINCE_HORIZON_DAYS = 30
 
 #: How far back the merged-pull listing ever pages, in days. A stale
@@ -2159,9 +2164,10 @@ def merged_since_for(repo, numbers, claims_by_key, *, now: float) -> float:
 
     The cutoff reads as the older of the oldest live claim start
     behind the tickets and the horizon behind the pass, so a merge
-    newer than a live claim always lists (a merge older than every
-    live claim, which the merged-pull scope could never fire on,
-    costs no pages); a repo with no live claim falls back to the
+    newer than a live claim lists (except merges older than the hard
+    maximum; a merge older than every live claim, which the
+    merged-pull scope could never fire on, costs no pages); a repo
+    with no live claim falls back to the
     horizon behind the pass, so an unclaimed ticket whose pull
     merged recently still lists that merge instead of starting a
     fresh round on landed work. The cutoff never reaches past the
@@ -2949,7 +2955,9 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
     does not load, contributes no claim: the project, repo and quota
     rows already carry those failures. `resolved` maps each registered
     root to its already-resolved entries (every root in `registered`
-    must have one); with none, the builder resolves its own.
+    must have one; a root with no entry is the problem string naming
+    it, never a bare KeyError; with none, the builder resolves its
+    own.
     """
     claims = []
     for project in registered:
@@ -2962,7 +2970,10 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
             if problem is not None or entries is None:
                 return None
         else:
-            entries = resolved[project.root]
+            try:
+                entries = repomaps.resolved_entries(resolved, project.root)
+            except settings.SettingsError as err:
+                return str(err)
         for name, (tracker_repo, _ops) in entries.items():
             try:
                 label = settings.load(root=project.root, repo=name)["board.hold_label"]
@@ -3860,7 +3871,9 @@ def production_operators(registered, git, *, resolved=None):
     registered root to its already-resolved `{name: (tracker repo,
     operators)}` entries: with it the pass shares its one resolution
     instead of resolving again (every root in `registered` must have
-    an entry); with none, the builder resolves its own. Returns
+    an entry; a root with no entry is `(None, problem)` naming it,
+    never a bare KeyError; with none, the builder resolves its own.
+    Returns
     (mapping, None), or (None, problem) on the first configuration
     error: a root that does not resolve, or two projects mapping one
     tracker repo with different operator lists (judged through the
@@ -3883,7 +3896,10 @@ def production_operators(registered, git, *, resolved=None):
             if problem is not None:
                 return None, problem
         else:
-            entries = resolved[project.root]
+            try:
+                entries = repomaps.resolved_entries(resolved, project.root)
+            except settings.SettingsError as err:
+                return None, str(err)
         for name, (tracker_repo, ops) in entries.items():
             claims.append((project.name, name, tracker_repo, ops))
             if tracker_repo not in mapping:
@@ -3910,7 +3926,7 @@ def production_plan_inputs(*, now, git=None):
     (None reads the host default). Reads only: no sync, no lock, no
     tracker contact.
     """
-    run = syncli._git if git is None else git
+    run = syncli.git if git is None else git
     try:
         registered = projects.load_all()
     except projects.ProjectsError as problem:
@@ -5504,7 +5520,7 @@ def production_finished_for(
     the entry never recorded one); the missing-record check fires
     only on `ok`.
     """
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     found: dict = {}
     for entry, state in registry.visible(now, cfg, path):
         if state != registry.FINISHED:
@@ -6023,14 +6039,9 @@ def driven_repos(project, *, resolved=None, git=None):
     against a guess. A root with no entries drives nothing.
     """
     if resolved is not None:
-        try:
-            entries = resolved[project.root]
-        except KeyError:
-            raise settings.SettingsError(
-                f"{project.root}: no resolved [[repo]] entries for this root"
-            ) from None
+        entries = repomaps.resolved_entries(resolved, project.root)
         return frozenset(tracker for _name, (tracker, _ops) in entries.items())
-    runner = syncli._git if git is None else git
+    runner = syncli.git if git is None else git
     return frozenset(syncli.root_short_map(project.root, runner).values())
 
 
@@ -6086,7 +6097,7 @@ def production_stuck_inputs(registered, *, now, path=None, git=None, mapping=Non
     settings.
     """
     cfg = registry.config()
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     states = {}
     tickets = {}
     for entry, state in registry.visible(now, cfg, path):
@@ -6134,7 +6145,7 @@ def production_stuck_project(registered, repo, *, mapping=None, git=None):
     reads, no subprocess when every entry names its tracker repo
     explicitly.
     """
-    runner = syncli._git if git is None else git
+    runner = syncli.git if git is None else git
     mapping = _resolved_maps(registered, mapping, runner)
     try:
         short = reviewrecord.local_repo(repo, _local_pairs(mapping))
@@ -6166,7 +6177,7 @@ def production_stopper(registered, *, mapping=None, git=None):
     resolves its own. `git` names the origin-lookup seam; None is the
     real runner.
     """
-    runner = syncli._git if git is None else git
+    runner = syncli.git if git is None else git
     listings = lambda prefix: units.list_units(prefix, run=units.default_run)
 
     def stop_unit(repo, number):
@@ -7468,7 +7479,7 @@ def production_orphan_inputs(registered, *, now, path=None, git=None, mapping=No
     listing fails.
     """
     cfg = registry.config()
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     present = {
         entry["id"]
         for entry, state in registry.visible(now, cfg, path)
@@ -8381,6 +8392,8 @@ def reclaim_sweep(
     live,
     list_worktrees,
     worktrees_setting,
+    entries_fn=None,
+    live_fn=None,
     env=None,
     gc_plan=None,
     pr_index_fn=None,
@@ -8414,10 +8427,19 @@ def reclaim_sweep(
     note, and the git runner); all three or none, else the sweep
     refuses: with none the worktree phase is skipped, like a checkout
     with no ticket rules. An image rule with no listing seams refuses
-    loudly through `hygiene.plan`. A root whose rules are unusable is
-    skipped with a note; other roots still sweep. Roots sharing ground
-    across different ops roots are all skipped: one tree never sweeps
-    under two owners.
+    loudly through `hygiene.plan`. Each due root's worktrees are
+    re-listed just before `hygiene.apply` with freshly resolved live
+    tags, so a reappeared worktree is kept with its fresh reason.
+    `entries_fn` and `live_fn` are the optional apply-time readers for
+    the other two snapshots: when set, the sweep re-reads both after
+    planning and just before `hygiene.apply`, so a reopened entry or
+    a unit started since the plan is kept too; without them the plan
+    snapshot stands (the `drive reclaim` verb's single pass). A
+    re-read that finds the registry unreadable keeps every due row:
+    nothing is proven.
+    A root whose rules are unusable is skipped with a note; other
+    roots still sweep. Roots sharing ground across different ops
+    roots are all skipped: one tree never sweeps under two owners.
     """
     if max_paths <= 0:
         return ReclaimOutcome([], [], (), False)
@@ -8570,6 +8592,12 @@ def reclaim_sweep(
     if not removed and not ordered:
         return ReclaimOutcome([], kept, tuple(notes), True)
     wanted = set(ordered)
+    apply_entries = entries_fn() if entries_fn is not None else entries
+    apply_live = live_fn() if live_fn is not None else live
+    if apply_entries is None:
+        for row in ordered:
+            kept.append((row.path, "registry unreadable at apply"))
+        return ReclaimOutcome(removed, kept, tuple(notes), True)
     remove = make_remove(
         [
             hroot
@@ -8578,10 +8606,16 @@ def reclaim_sweep(
         ]
         + wt_roots_all
     )
-    for root, rules, hroots, rows, listing, pairs in planned:
+    for root, rules, hroots, rows, _listing, _pairs in planned:
         due = [row for row in rows if row in wanted]
         if not due:
             continue
+        listing = list_worktrees(root, worktrees_setting)
+        pairs = (
+            None
+            if listing.failed
+            else [pair for pair in listing.pairs if os.path.realpath(pair[0]) not in gone]
+        )
         live_tags = hygiene.root_live_tags(
             root,
             rules,
@@ -8595,8 +8629,8 @@ def reclaim_sweep(
             roots=hroots,
             now=now,
             scan=scan,
-            entries=entries,
-            live=live,
+            entries=apply_entries,
+            live=apply_live,
             worktrees=pairs,
             mains=list(listing.mains),
             remove=remove,
@@ -8642,7 +8676,9 @@ def _maybe_reclaim(
     deleted). The registry entries and live set are read lazily
     through `entries_fn` and `live_fn`, only once the sweep is due, so
     a skipped pass costs no host reads; an unreadable registry (None)
-    skips the sweep, since nothing is proven. A finished ticket sweeps
+    skips the sweep, since nothing is proven, and the sweep re-reads
+    both just before applying, so an entry reopened or a unit started
+    mid-sweep is kept. A finished ticket sweeps
     at once; otherwise the stamp in `state_path` gates the period,
     defaulting to `reclaim.every_s` (with no stamp the sweep runs
     once, then the stamp gates the period). The listing and tag
@@ -8695,6 +8731,8 @@ def _maybe_reclaim(
             live=live_fn(),
             list_worktrees=list_worktrees,
             worktrees_setting=worktrees_setting,
+            entries_fn=entries_fn,
+            live_fn=live_fn,
             env=env,
             gc_plan=gc_plan,
             pr_index_fn=pr_index_fn,
@@ -11310,10 +11348,15 @@ def cmd_note_failure(
     fleet (a stale pass start older than the pass start timeout with no
     newer pass end reads as a death with no exit); 0 or 1 clears a
     failed-pass episode and stays quiet, like any other pass end with
-    nothing new. Returns 0 when an episode was recorded, 1 when there
-    was nothing to do, 4 when the journal or the notify state cannot be
-    read. `send` (None prints the text to stderr) and `now` are the
-    test seams; production resolves the journal, the state file and the
+    nothing new. A lock-contended pass (exit 2) writes no pass end, so
+    when the hook fires for one while the lock holder still runs (a
+    pass start newer than the last end, still inside the start
+    timeout), the hook stays quiet without touching the episode
+    instead of re-announcing a stale failure end. Returns 0 when an
+    episode was recorded, 1 when there was nothing to do, 4 when the
+    journal or the notify state cannot be read. `send` (None prints
+    the text to stderr) and `now` are the test seams; production
+    resolves the journal, the state file and the
     `starvation.renotify` window from the host.
     """
     _ = args
@@ -11338,7 +11381,12 @@ def cmd_note_failure(
             renotify_s = starve.DEFAULT_RENOTIFY_S
     outcome = None
     if end is not None:
-        outcome = ("failed", end) if end["exit"] not in (0, 1) else ("quiet", end)
+        if end["exit"] not in (0, 1):
+            if dangling is not None and moment - dangling <= drivestate.SERVICE_TIMEOUT_START_SEC:
+                return NO
+            outcome = ("failed", end)
+        else:
+            outcome = ("quiet", end)
     elif dangling is not None and moment - dangling > drivestate.SERVICE_TIMEOUT_START_SEC:
         outcome = ("died", {"at": dangling, "exit": None})
     if outcome is None:
