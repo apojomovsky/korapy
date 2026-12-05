@@ -1644,7 +1644,12 @@ def _two_alias_data(
     except Exception as err:
         _note(1, False)
         raise iface.TrackerError(f"board unreachable: {err}") from err
-    assert isinstance(body, dict)  # `attempt` returns a dict or raises.
+    # `attempt` returns a dict or raises, so this branch is unreachable
+    # today; it stays to fail closed (an `assert` would vanish under
+    # `python -O`) if that ever changes, keeping the one logged line.
+    if not isinstance(body, dict):
+        _note(1, False)
+        raise iface.TrackerError(f"unusable board answer: {body!r}")
     # The attempt already decided the body's error entries; the caller
     # decides a missing board from the data, with its own message.
     data = body.get("data")
