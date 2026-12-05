@@ -13,10 +13,12 @@ S5 adds the background snapshot build, the generation counter with
 `ETag`/`304`, the `Age` and staleness headers, the 503 warming answer,
 and the request counters in `/v1/health`.
 S6 adds `/v1/timeline`: one ticket's twelve progress steps with real
-times from `timeline.build`, folded journal events, and per-round
-review rows; the created-time, pull and check reads pace through the
-tracker and forge and cache (created forever, checks per head SHA),
-everything else reads local files.
+times from `timeline.build_timeline`, code-folded journal events, and
+per-round review rows; the created-time, pull-discovery and check
+reads pace through the tracker and forge and cache (created forever,
+pulls per ticket, checks per head SHA) with a background refresh, so
+a cold view answers from local files with `partial` true instead of
+blocking, and everything else reads local files.
 Every endpoint reads local files through injected readers, so the API
 can never disagree with the CLI. No `gh`, no network, no service
 control in this module, except the timeline's own paced and cached
@@ -324,24 +326,20 @@ def read_tail(repo: str, number: int, last: int) -> str:
     """The ticket's rendered activity lines, through `launch.tail`.
 
     The production tail reader: `?repo=` reads through
-    `timeline.resolve_repo`, the one route-repo resolver the
+    `timeline.resolve_route_repo`, the one route-repo resolver the
     timeline and peek routes share, so either the short entry name
     or the snapshot's tracker spelling reaches the owning project's
     checkout; a spelling no project owns falls back to the
     checkout-relative target, the `korapy tail` rule. The quota pool
     is empty on purpose, so a read never touches the quota ledger
     and the read-only promise holds. Raises `launch.LaunchError`
-    when the ticket has nothing to show and
-    `settings.SettingsError` when the repo names no known target.
-    The tail handler maps both to a 404.
+    when the ticket has nothing to show, `settings.SettingsError`
+    when the repo names no known target, and `timeline.RepoUnknown`
+    when no checkout knows it either. The tail handler maps all three
+    to a 404.
     """
-    try:
-        owner, short, _tracker = timeline.resolve_repo(repo)
-    except timeline.RepoUnknown:
-        root, wanted = settings.find_root(os.getcwd()), repo
-    else:
-        root, wanted = owner.root, short
-    tgt = launch.target(root, wanted)
+    root, short, _tracker = timeline.resolve_route_repo(repo)
+    tgt = launch.target(root, short)
     out = io.StringIO()
     launch.tail(tgt, number, last=last, out=out, pool_fn=lambda: [])
     return out.getvalue()
@@ -351,10 +349,10 @@ def read_peek(repo: str, number: int, last: int, role: str | None = None) -> dic
     """The ticket's peek document, through the one peek reader.
 
     The production peek reader: `?repo=` reads through
-    `timeline.resolve_repo`, the one route-repo resolver the
+    `timeline.resolve_route_repo`, the one route-repo resolver the
     timeline and tail routes share, so either the short entry name
     or the snapshot's tracker spelling reaches the ticket's session
-    files; a spelling no project owns reads as given, the
+    files; a spelling no checkout knows reads as given, the
     `not-available` miss. `peek.peek_for_ticket` reads the session
     files, bounded on bytes and lines, with no quota-ledger touch
     (the peek never calls `launch.tail`). A missing or unreadable
@@ -364,7 +362,7 @@ def read_peek(repo: str, number: int, last: int, role: str | None = None) -> dic
     from korapy import peek
 
     try:
-        _owner, short, _tracker = timeline.resolve_repo(repo)
+        _root, short, _tracker = timeline.resolve_route_repo(repo)
     except timeline.RepoUnknown:
         wanted = repo
     else:
@@ -867,6 +865,9 @@ class _State:
         self.timeline_fn = timeline_fn
         self.timeline_created: dict = {}
         self.timeline_checks: dict = {}
+        self.timeline_pulls: dict = {}
+        self.timeline_refreshing: set = set()
+        self.timeline_threads: list = []
         self.activity_fixture = dict(activity_fixture) if activity_fixture is not None else None
         self.max_streams = max_streams
         self.live_streams = 0
@@ -977,19 +978,89 @@ class _State:
         """The production timeline bundle for one ticket, caches shared.
 
         The injected `timeline_fn` wins when set (tests); otherwise
-        the bundle assembles live with this server's created-time and
-        check-rollup caches, so repeated polls cost no new GitHub
-        reads while a head stays put.
+        the bundle assembles from local sources plus this server's
+        created-time, pull-discovery and check-rollup caches, so a
+        cold first view answers instantly with the forge-fed steps
+        unknown (`partial` true) instead of blocking on the tracker
+        and forge seams. A partial answer triggers one background
+        refresh that fills the caches for the next poll.
         """
         if self.timeline_fn is not None:
             return self.timeline_fn(repo, number)
-        return timeline.assemble_bundle(
+        bundle = timeline.assemble_bundle(
             repo,
             number,
             now=self.clock(),
             created_cache=self.timeline_created,
             checks_cache=self.timeline_checks,
+            pulls_cache=self.timeline_pulls,
+            wait_for_forge=False,
         )
+        if bundle.get("partial"):
+            self.refresh_timeline(repo, number)
+        return bundle
+
+    def refresh_timeline(self, repo: str, number: int) -> None:
+        """Fill one ticket's forge-fed caches in the background.
+
+        Single-flight per ticket: concurrent cold polls share the one
+        refresh instead of stacking GitHub reads. The key is the
+        resolved tracker spelling (the caches' own key), so polls
+        under different spellings of the same ticket share the one
+        refresh too. Returns at once; the request already answered
+        from the caches. A refresh that finds nothing (or fails)
+        leaves at most a short negative in the caches, so the next
+        poll answers from it and only a later poll retries.
+        """
+        try:
+            _root, _short, tracker_repo = timeline.resolve_route_repo(repo)
+        except timeline.RepoUnknown:
+            tracker_repo = repo
+        key = (tracker_repo, number)
+        with self.lock:
+            if key in self.timeline_refreshing:
+                return
+            self.timeline_refreshing.add(key)
+            self.timeline_threads = [t for t in self.timeline_threads if t.is_alive()]
+            thread = threading.Thread(
+                target=self._refresh_timeline, args=(repo, number, key), daemon=True
+            )
+            self.timeline_threads.append(thread)
+        thread.start()
+
+    def _refresh_timeline(self, repo: str, number: int, key) -> None:
+        """One blocking timeline assembly, for the caches only."""
+        try:
+            timeline.assemble_bundle(
+                repo,
+                number,
+                now=self.clock(),
+                created_cache=self.timeline_created,
+                checks_cache=self.timeline_checks,
+                pulls_cache=self.timeline_pulls,
+                wait_for_forge=True,
+            )
+        except (timeline.RepoUnknown, timeline.TicketUnknown):
+            pass
+        except Exception as exc:  # noqa: BLE001 - a refresh never fails a request
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+        finally:
+            with self.lock:
+                self.timeline_refreshing.discard(key)
+
+    def join_timeline_threads(self, timeout: float = 10.0) -> None:
+        """Wait for in-flight timeline refreshes, pruning the list.
+
+        Tests drain the background refresh before their seam fakes go
+        away; production never calls this (daemons die with the
+        process).
+        """
+        with self.lock:
+            threads = [t for t in self.timeline_threads if t.is_alive()]
+        for thread in threads:
+            thread.join(timeout=max(0.0, timeout))
+        with self.lock:
+            self.timeline_threads = [t for t in self.timeline_threads if t.is_alive()]
 
     def _serve_doc(self) -> tuple:
         """The snapshot for this request: the last good build, instantly.
@@ -1415,7 +1486,7 @@ class _Handler(BaseHTTPRequestHandler):
         reader = self.server_state.tail_fn or read_tail
         try:
             text = reader(repo, number, limit)
-        except (launch.LaunchError, settings.SettingsError):
+        except (launch.LaunchError, settings.SettingsError, timeline.RepoUnknown):
             self._send_json(404, {"error": "not found"})
         except Exception as exc:  # noqa: BLE001 - a request never drops the connection
             print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
@@ -1530,7 +1601,9 @@ class _Handler(BaseHTTPRequestHandler):
         board route's pattern, never a silent 404. A source outage
         with a local trace degrades the steps to unknown instead of
         failing, while an outage with no local trace at all answers
-        the generic 500 body the same way.
+        the generic 500 body the same way. A cold cache answers from
+        local sources with the forge-fed steps `unknown` and `partial`
+        true while one background refresh fills the caches.
         """
         query = self._query()
         repo = query.get("repo") or None

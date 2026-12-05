@@ -205,7 +205,7 @@ the snapshot only summarizes:
   maximum (default 200 lines, see section 6). This is activity lines
   only, the same output `korapy tail` prints. `?repo=` takes the
   short entry name or the snapshot's tracker spelling, through the
-  one route-repo resolver (`timeline.resolve_repo`) the peek and
+  one route-repo resolver (`timeline.resolve_route_repo`) the peek and
   timeline routes share.
 - `GET /v1/peek?repo=&number=&role=&last=`: the selected agent's
   peek document via the one bounded reader in `peek`: at most 50
@@ -213,34 +213,181 @@ the snapshot only summarizes:
   each line with its entry's timestamp carrying the local offset
   and its tool call or text shortened to one capped line. `?repo=`
   takes the short entry name or the snapshot's tracker spelling,
-  through the one route-repo resolver (`timeline.resolve_repo`)
+  through the one route-repo resolver (`timeline.resolve_route_repo`)
   the tail and timeline routes share. A missing or unreadable
   session answers 200 with `state: not-available`
   (the pane states the miss, never an empty pane); in fixture mode
   the route answers the fixture file's `peek` entry instead.
 - `GET /v1/timeline?repo=&number=`: one ticket's progress timeline
-  (`timeline.build`): `{schema, ref, title, as_of, steps, events,
-  truncated}` with the twelve fixed steps (`filed`, `ready`,
-  `taken`, `worker`, `pull`, `review`, `fixes`, `ui_review`,
-  `checks`, `approved`, `merged`, `closed`), each carrying `state`
+  (`timeline.build_timeline`): `{schema, ref, title, as_of, steps,
+  events, truncated, partial}` with the twelve fixed steps
+  (`filed`, `ready`, `taken`, `worker`, `pull`, `review`, `fixes`,
+  `ui_review`, `checks`, `approved`, `merged`, `closed`), each
+  carrying `key` (the step identifier: `key`, never `step`), `state`
   (`done`, `now`, `waiting`, `failed`, `skipped`, `na`, `unknown`,
   `next`), `at` (absent when unknown), `approx`, `until`, a capped
   `detail`, and `count` where it counts rounds; the `fixes` step is
   followed by one sub-row per review round with its own time and
   finding count. `events` folds the ticket's drive-journal entries
   (at most 40 after repeats fold, newest kept, `truncated` when rows
-  drop) plus one row per review record. `?repo=` takes the short
-  entry name or the snapshot's tracker spelling, through the one
-  route-repo resolver (`timeline.resolve_repo`) the tail and peek
-  routes share. Missing `?repo=` or
+  drop) plus one row per review record; waits fold by code
+  (`wait: hold`), starts read as `started`, and no event repeats a
+  raw journal sentence. `?repo=` takes the short entry name or the
+  snapshot's tracker spelling, through the one route-repo resolver
+  (`timeline.resolve_route_repo`) the tail and peek routes share; a
+  spelling no project owns falls back to the checkout at the working
+  directory, the tail route's rule. Missing `?repo=` or
   `?number=`, a non-integer number, or a number below 1 is a `400`;
   an unknown repo is `404` `unknown repo` and a ticket no source
   knows is `404` `unknown ticket`; a settings or launch failure is
   the generic `500` body with the cause on stderr, never a silent
-  `404`. Agent ids render as `worker N` and `reviewer rN`; no
-  session path, claim host, absolute path or user name ever reaches
-  the wire. Every string goes through the shared external-text
-  cleaner, capped, for a reply of about 6 KiB at most.
+  `404`. `partial` is true while the forge-fed parts (created time,
+  pull discovery, checks) are still filling in the background: a
+  cold first view answers instantly from local sources with those
+  steps `unknown` instead of blocking, and the next poll answers
+  warm. Agent ids render as `worker N` and `reviewer rN`; no unit
+  name, session path, claim host, absolute path or user name ever
+  reaches the wire. Every string goes through the shared
+  external-text cleaner, capped at a word boundary with an ellipsis,
+  for a reply of about 6 KiB at most.
+
+#### Timeline golden example
+
+A warm in-review ticket (`partial: false`), exactly as
+`timeline.build_timeline` answers it; a test asserts the builder
+still matches this shape:
+
+```json
+{
+  "as_of": 1700002500.0,
+  "events": [
+    {
+      "at": 1700000100.0,
+      "count": 1,
+      "first_at": 1700000100.0,
+      "kind": "start",
+      "text": "started"
+    },
+    {
+      "at": 1700000500.0,
+      "count": 1,
+      "first_at": 1700000500.0,
+      "kind": "release",
+      "text": "claim released"
+    },
+    {
+      "at": 1700000900.0,
+      "count": 1,
+      "first_at": 1700000900.0,
+      "kind": "review",
+      "text": "block by reviewer r1, 2 findings"
+    },
+    {
+      "at": 1700001200.0,
+      "count": 1,
+      "first_at": 1700001200.0,
+      "kind": "review",
+      "text": "block by reviewer r2, 1 finding"
+    }
+  ],
+  "partial": false,
+  "ref": "app#7",
+  "schema": 1,
+  "steps": [
+    {
+      "at": 1700000000.0,
+      "detail": "open",
+      "key": "filed",
+      "state": "done",
+      "until": 1700000100.0
+    },
+    {
+      "approx": true,
+      "at": 1700000100.0,
+      "detail": "no wait",
+      "key": "ready",
+      "state": "done",
+      "until": 1700000100.0
+    },
+    {
+      "at": 1700000100.0,
+      "detail": "claimed by worker 1",
+      "key": "taken",
+      "state": "done",
+      "until": 1700000100.0
+    },
+    {
+      "at": 1700000100.0,
+      "detail": "worker 1 finished (ok)",
+      "key": "worker",
+      "state": "done",
+      "until": 1700000500.0
+    },
+    {
+      "at": 1700000600.0,
+      "detail": "pull 12 open",
+      "key": "pull",
+      "state": "done",
+      "until": 1700000900.0
+    },
+    {
+      "at": 1700000900.0,
+      "detail": "block by reviewer r2, 1 finding",
+      "key": "review",
+      "state": "now"
+    },
+    {
+      "at": 1700000900.0,
+      "count": 2,
+      "detail": "2 review rounds, 2 wanted fixes",
+      "key": "fixes",
+      "state": "now"
+    },
+    {
+      "at": 1700000900.0,
+      "detail": "round 1 of 2: block by reviewer r1, 2 findings",
+      "key": "fixes",
+      "state": "failed"
+    },
+    {
+      "at": 1700001200.0,
+      "detail": "round 2 of 2: block by reviewer r2, 1 finding",
+      "key": "fixes",
+      "state": "failed"
+    },
+    {
+      "detail": "not required",
+      "key": "ui_review",
+      "state": "na"
+    },
+    {
+      "approx": true,
+      "at": 1700002500.0,
+      "detail": "2 pending",
+      "key": "checks",
+      "state": "now"
+    },
+    {
+      "at": 1700001200.0,
+      "detail": "changes wanted by reviewer r2",
+      "key": "approved",
+      "state": "now"
+    },
+    {
+      "detail": "not merged yet",
+      "key": "merged",
+      "state": "next"
+    },
+    {
+      "detail": "open",
+      "key": "closed",
+      "state": "waiting"
+    }
+  ],
+  "title": "Fix the thing",
+  "truncated": false
+}
+```
 - `GET /v1/stream?topics=&cursor=`: Server-Sent Events (section 2)
   over the journal, the event queue, and a snapshot generation
   counter. The `events` and `journal` topics follow one project
@@ -570,17 +717,21 @@ design in `08-hub-multihost.md`.
   created time, the linked pull, and the head check rollup live
   nowhere local, so the route paces each through the tracker and
   forge seams on the agent class (the verbs' rule) and then caches
-  them: the created time forever per ticket, the check rollup for 60
+  them: the created time forever per ticket, the pull discovery for
+  60 seconds per ticket (`PULLS_TTL_S`), the check rollup for 60
   seconds per head SHA (`CHECKS_TTL_S`, the read cache's PR-state
   TTL). A dashboard that polls one open ticket forever costs no new
-  GitHub read once the caches land; a first view costs at most one
-  tracker read and one pull read plus one capped pulls listing when
-  the board missed the pull. A dashboard that polls forever cannot
-  pace-limit the fleet. The `github` section is the one place budget
-  numbers appear, and it still makes no call: it reads the cache file
-  the seam maintains (`github-budget.json` in the state dir, resolved
-  through `paths`), which holds only the numbers, never a token,
-  login or header.
+  GitHub read once the caches land; a cold first view costs no
+  GitHub read at all when any local source already knows the ticket,
+  answering from local sources with the forge-fed steps `unknown`
+  and `partial: true` while one background refresh fills the caches
+  for the next poll (when no local source knows it, one tracker read
+  tells a missing ticket from an unfetched one). A dashboard that
+  polls forever cannot pace-limit the fleet. The `github` section is
+  the one place budget numbers appear, and it still makes no call: it
+  reads the cache file the seam maintains (`github-budget.json` in
+  the state dir, resolved through `paths`), which holds only the
+  numbers, never a token, login or header.
 - Cost bounds: a snapshot is local file reads plus one SQLite query
   set; `tail` is capped at a server side maximum (`serve.tail_max`,
   default 200 lines: a larger `last` is clamped, not refused);
@@ -590,9 +741,10 @@ design in `08-hub-multihost.md`.
   `BOARD_LIMIT_MAX`, `JOURNAL_LIMIT_DEFAULT`, `JOURNAL_LIMIT_MAX`),
   not as settings. `timeline` answers at most twelve steps plus one
   sub-row per review round and at most 40 folded events with capped
-  strings (about 6 KiB at most); its only GitHub costs are the paced,
-  cached created-time, pull-discovery, and head check reads, bounded
-  per poll as the budget paragraph above says. The
+  strings (about 6 KiB at most), plus `partial` while cold; its only
+  GitHub costs are the paced, cached created-time, pull-discovery,
+  and head check reads, filled by one background refresh per cold
+  ticket and bounded per poll as the budget paragraph above says. The
   stream emits at most one event per store change per
   poll interval. Disk usage reuses `shutil.disk_usage` (no tree
   walk): the API reports filesystem free space, never the reclaim
@@ -648,13 +800,16 @@ takes injected views):
   review with two fix rounds, a merged ticket, a held ticket, a never
   started ticket, and a closed-not-merged ticket; repeats fold with
   counts, a missing journal reads empty, a 5,000-row journal stays
-  small, and a privacy scan finds no session path, claim host, agent
-  id, absolute path, or user name in the payload. The route answers
-  `400` for a missing or bad number and the usual `404` for an
-  unknown repo or a ticket no source knows; the tracker and forge
-  seams are fakes, so no test spends a GitHub call, and the
-  production readers degrade to unknown instead of failing. The
-  import-closure tests still pass unchanged, and `serve.py` itself
+  small, and a privacy scan finds no unit name, session path, claim
+  host, agent id, absolute path, or user name in the payload. The
+  route answers `400` for a missing or bad number and the usual
+  `404` for an unknown repo or a ticket no source knows; the tracker
+  and forge seams are fakes, so no test spends a GitHub call, and
+  the production readers degrade to unknown instead of failing; a
+  slow-forge fake proves the cold view answers `partial` without
+  touching it, and the docs carry a golden example the builder test
+  pins. The import-closure tests still pass unchanged, and `serve.py`
+  itself
   still names no tracker, forge, or `gh` seam.
 - Board freshness: `max_age` honored, `fetched_at` and confidence
   visible; one test pins rows near the `max_age` boundary and asserts
@@ -749,7 +904,7 @@ matters: each ticket builds on the previous one's tests.
   review record; a README Commands row for `korapy serve` (a new
   user-visible verb, so README freshness applies), with the reason
   recorded in the PR body.
-- S7: ticket timeline. Add `GET /v1/timeline` from `timeline.build`
+- S7: ticket timeline. Add `GET /v1/timeline` from `timeline.build_timeline`
   over plain data with fakes for the tracker, registry, review
   records, journal and pull info, plus the paced, cached production
   readers and the created/opened stamps on the tracker and forge

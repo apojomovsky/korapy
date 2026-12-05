@@ -7,7 +7,7 @@ bundle assembly behind ``GET /v1/timeline``.
 
 ``build_timeline`` takes one bundle of plain data (tests fake every
 source) and answers ``{schema, ref, title, as_of, steps, events,
-truncated}``. Every field says where it comes from:
+truncated, partial}``. Every field says where it comes from:
 
 * ``filed`` from the tracker's created time (``TrackerItem.created_at``;
   unknown when the tracker never surfaced one);
@@ -36,11 +36,14 @@ truncated}``. Every field says where it comes from:
 What korapy cannot know is ``unknown``, never invented: a missing
 created time, a missing pull read, checks never read, records never
 written. Twelve steps in the fixed ``STEPS`` order; at most
-``MAX_EVENTS`` folded events (the same skip repeated forty times is
-one event with a count); every string through the shared
-external-text cleaner, capped, with agent ids rendered as ``worker
-N`` and ``reviewer rN`` and no session path, claim host, absolute
-path or user name ever emitted.
+``MAX_EVENTS`` folded events (waits fold by code, reviews never
+fold); every string through the shared external-text cleaner,
+capped, with agent ids rendered as ``worker N`` and ``reviewer rN``
+and no unit name, session path, claim host, absolute path or user
+name ever emitted. ``partial`` is true while a cold cache is still
+filling the forge-fed parts (created time, pull discovery, checks)
+in the background, so a first view answers instantly with those
+steps unknown instead of blocking.
 """
 
 import os
@@ -89,6 +92,11 @@ STATES = ("done", "now", "waiting", "failed", "skipped", "na", "unknown", "next"
 
 #: At most this many characters in any step detail or event text.
 DETAIL_MAX = 120
+
+#: The marker ending a capped string: the cut backs up to the last
+#: word boundary inside the limit, so a capped detail never ends
+#: mid-word without saying it was cut.
+ELLIPSIS = "..."
 
 #: At most this many characters in the reply title.
 TITLE_MAX = 200
@@ -146,10 +154,10 @@ _NOT_FOUND_RE = re.compile(r"\(HTTP 404\)", re.IGNORECASE)
 def resolve_repo(repo):
     """The ``(project, short repo, tracker repo)`` owning repo ``repo``.
 
-    The one route-repo resolver behind ``GET /v1/timeline``,
-    ``/v1/tail`` and ``/v1/peek``: every route reads the ``?repo=``
-    spelling through here, so the three can never disagree on which
-    project owns a ticket. The owner lookup runs through
+    The one repo-map rule behind ``GET /v1/timeline``, ``/v1/tail``
+    and ``/v1/peek``: `resolve_route_repo` reads every route's
+    ``?repo=`` spelling through here, so the three can never disagree
+    on which project owns a ticket. The owner lookup runs through
     `repomaps.production_repo_maps`, the one tracker-map resolver
     the snapshot's title join reads, so the routes and the snapshot
     can never attribute a ticket to different projects. Both
@@ -227,10 +235,20 @@ def _clean(text, limit=DETAIL_MAX):
     Every timeline string goes through the shared external-text
     cleaner, so control and override bytes never reach the dashboard;
     newlines fold to spaces and the result caps at ``limit`` so one
-    hostile journal reason cannot blow the size bound.
+    hostile journal reason cannot blow the size bound. A capped
+    result backs up to the last word boundary inside the limit and
+    ends with the ellipsis, so it never ends mid-word without saying
+    it was cut.
     """
     cleaned = needsyou.clean_text(text)
-    return " ".join(cleaned.split())[:limit]
+    single = " ".join(cleaned.split())
+    if len(single) <= limit:
+        return single
+    head = single[: limit - len(ELLIPSIS)]
+    space = head.rfind(" ")
+    if space > 0:
+        head = head[:space]
+    return head + ELLIPSIS
 
 
 def _findings_text(count):
@@ -285,20 +303,6 @@ def _named(table, agent, fallback):
     return fallback
 
 
-def _scrub_ids(text, table):
-    """``text`` with every mapped agent id replaced. Pure.
-
-    Reviewer release lines name their holder; the substitution keeps
-    the story (who handed off to whom, by display name) while the raw
-    id never reaches the wire. Longest ids first, so a short id that
-    prefixes a longer one never corrupts its replacement.
-    """
-    for agent in sorted(table, key=len, reverse=True):
-        if agent and agent in text:
-            text = text.replace(agent, table[agent])
-    return text
-
-
 def _rounds(records, threshold):
     """``(rounds, fix_rounds)``: every record is a review round. Pure.
 
@@ -328,23 +332,28 @@ def _step(key, state, detail="", at=None, approx=False, until=None, count=None):
 
 
 def _event_text(entry, table):
-    """Display text for one journal entry: never a raw id. Pure.
+    """Display text for one journal entry: never raw prose. Pure.
 
-    Skip and waiting rows carry the drive's own reason words; release,
+    Skip and waiting rows read as their wait code, start rows as
+    ``started``: the drive's own reason sentences name unit names,
+    paths and holders ("started <unit>", launch errors, stuck notes),
+    so echoing them would leak all three to the wire. Release,
     restart, resume and give-up rows are rebuilt from their structured
     fields (cause, outcome) so the holder id the event names never
-    reaches the wire. Mapped ids still hiding inside a reason read as
-    their display name.
+    reaches the wire. Anything unlisted reads as its event name, so a
+    new pass event never vanishes, but its payload never does.
     """
     event = entry.get("event")
-    reason = entry.get("reason")
-    if event in ("skip", "waiting", "start"):
-        if isinstance(reason, str) and reason.strip():
-            return _clean(_scrub_ids(reason, table))
+    if event in ("skip", "waiting"):
+        code = entry.get("code")
+        if isinstance(code, str) and code.strip():
+            return _clean(f"wait: {code.strip()}")
+        return "wait"
+    if event == "start":
         kind = entry.get("kind")
-        if isinstance(kind, str) and kind.strip():
+        if isinstance(kind, str) and kind.strip() and kind.strip() != "start":
             return _clean(f"started ({kind.strip()})")
-        return _clean(str(event or "event"))
+        return "started"
     if event == "release":
         cause = entry.get("cause")
         return _clean(f"claim released ({cause})" if cause else "claim released")
@@ -355,11 +364,6 @@ def _event_text(entry, table):
         return _clean(f"worker resumed after {outcome}" if outcome else "worker resumed")
     if event == "give_up":
         return "gave up, claim released"
-    if isinstance(reason, str) and reason.strip():
-        return _clean(_scrub_ids(reason, table))
-    text = entry.get("text")
-    if isinstance(text, str) and text.strip():
-        return _clean(_scrub_ids(text, table))
     return _clean(str(event or "event"))
 
 
@@ -520,10 +524,11 @@ def build_timeline(bundle, now):
     time and holder, the ticket's drive-journal entries, its registry
     entries, its review records, the linked pull (or ``{}`` for none,
     ``None`` when unread), the check rollup (or ``None``), the resume
-    budget and backoff, the fix-round threshold, and whether the
-    project requires UI review. ``now`` is epoch seconds. A malformed
-    bundle raises ``ValueError``; every source-shaped gap reads as
-    ``unknown``, never invented.
+    budget and backoff, the fix-round threshold, whether the project
+    requires UI review, and ``partial`` (true while the forge-fed
+    parts are still filling in the background). ``now`` is epoch
+    seconds. A malformed bundle raises ``ValueError``; every
+    source-shaped gap reads as ``unknown``, never invented.
     """
     if not isinstance(bundle, dict):
         raise ValueError("timeline bundle must be a dict")
@@ -814,9 +819,19 @@ def build_timeline(bundle, now):
 
     if checks_state == "passing":
         steps.append(_step("checks", "done", "passing"))
-    elif checks_state == "pending":
+    elif checks_state == "pending" and not (pull_merged or closed):
         detail = f"{pending} pending" if pending is not None else "pending"
         steps.append(_step("checks", "now", detail, at=now, approx=True))
+    elif checks_state == "pending":
+        # The pull already landed (or the ticket closed): no more check
+        # runs are coming, so a stale pending rollup reads as done at
+        # the merge time, or unknown when the merge time is missing,
+        # never as now at the request time.
+        detail = f"{pending} pending" if pending is not None else "pending"
+        if pull_merged_at is not None:
+            steps.append(_step("checks", "done", detail, at=pull_merged_at))
+        else:
+            steps.append(_step("checks", "unknown", detail))
     elif checks_state == "failing":
         steps.append(_step("checks", "failed", "failing"))
     elif pull_open:
@@ -890,6 +905,7 @@ def build_timeline(bundle, now):
         "steps": steps,
         "events": events,
         "truncated": truncated,
+        "partial": bool(bundle.get("partial", False)),
     }
 
 
@@ -907,26 +923,38 @@ def _first_wanted_at(rounds, wanted):
     return None
 
 
-def production_resolve(repo):
-    """``(short repo, tracker repo)`` for a timeline repo, or ``RepoUnknown``.
+def resolve_route_repo(repo):
+    """``(root, short repo, tracker repo)`` for a route ``?repo=``.
 
-    Either spelling resolves: the short entry name or the tracker
-    repo from the snapshot's tracker-spelled rows. The owning
-    project resolves first through the registered projects' repo
-    maps, the same maps the tickets section reads, so the installed
-    service (whose working directory is outside any checkout)
-    answers for every repo the snapshot lists; then a single
-    `launch.target` validates the short entry in the owning root, so
-    a known repo with a broken clone or configuration propagates for
-    the route's 500 instead of reading as the next project's miss.
-    The tracker spelling comes from the owning project's own map, so
-    two projects naming the same short name never collapse onto one
-    repo the way a flattened map would; an ambiguous short for
-    different tracker repos itself reads as unknown.
+    The one spelling rule behind the timeline, tail and peek routes:
+    registered spellings (the short entry name or the snapshot's
+    tracker spelling) resolve through `resolve_repo`, the one repo-map
+    rule, then validate in the owning root, so a known repo with a
+    broken clone propagates for the route's 500 instead of reading as
+    the next project's miss. A spelling no project owns falls back to
+    the checkout at the working directory, the tail route's rule, so a
+    checkout-relative spelling reaches the same document there and
+    here; when that checkout is missing or broken the spelling reads
+    as unknown. The tracker spelling is the wanted spelling there, so
+    journal and board keys still match for projects whose tracker
+    spelling is the entry name.
     """
-    owner, short_repo, tracker_repo = resolve_repo(repo)
+    try:
+        owner, short_repo, tracker_repo = resolve_repo(repo)
+    except RepoUnknown:
+        try:
+            root = settings.find_root(os.getcwd())
+        except Exception:
+            raise RepoUnknown(f"unknown timeline repo {repo!r}") from None
+        if root is None:
+            raise RepoUnknown(f"unknown timeline repo {repo!r}") from None
+        try:
+            launch.target(root, repo)
+        except Exception:
+            raise RepoUnknown(f"unknown timeline repo {repo!r}") from None
+        return root, repo, repo
     launch.target(owner.root, short_repo)
-    return short_repo, tracker_repo
+    return owner.root, short_repo, tracker_repo
 
 
 def _read_jsonl_rows(path):
@@ -1026,17 +1054,22 @@ def production_journal(tracker_repo, number):
     return [entry for entry in entries if entry.get("ticket") == ref]
 
 
-def production_registry(tracker_repo, number):
+def production_registry(short_repo, tracker_repo, number):
     """The ticket's registry entries, oldest start first.
 
-    Each entry carries the agent id (for the display-name mapping),
-    role, start, end and outcome. An unreadable registry reads as no
-    entries: the worker step then reads unknown, never invented.
+    Registry rows name the short entry (never a tracker's reference
+    syntax), while the timeline looks the ticket up by tracker repo,
+    so the read unions both spellings: a running worker finds its
+    step however the ticket was spelled. Each entry carries the agent
+    id (for the display-name mapping), role, start, end and outcome.
+    An unreadable registry reads as no entries: the worker step then
+    reads unknown, never invented.
     """
     try:
         found = registry.load_all()
     except Exception:  # noqa: BLE001 - a broken registry degrades the step, never the route
         return []
+    spellings = {short_repo, tracker_repo}
     entries = []
     for entry in found or ():
         if not isinstance(entry, dict):
@@ -1044,7 +1077,7 @@ def production_registry(tracker_repo, number):
         ticket = entry.get("ticket")
         if not isinstance(ticket, dict):
             continue
-        if ticket.get("repo") != tracker_repo or ticket.get("number") != number:
+        if ticket.get("repo") not in spellings or ticket.get("number") != number:
             continue
         entries.append(
             {
@@ -1101,7 +1134,7 @@ def production_limits(short_repo):
     """The resume budget, backoff and fix threshold for one repo (either spelling).
 
     The drive's own settings keys, read from the owning project's
-    root (the same owner `production_resolve` validates), with the
+    root (the same owner `resolve_route_repo` validates), with the
     registry defaults when the settings cannot be read: the timeline
     never refuses for a configuration it does not need to enforce,
     and the installed service reads the owning project's settings
@@ -1184,16 +1217,9 @@ def production_pulls(tracker_repo, number, stored, *, strict=False):
     merge time; a miss reads as None and the pull step reads unknown,
     while an outage with ``strict`` propagates like the tracker read.
     """
-    for row in stored or ():
-        if not isinstance(row, dict):
-            continue
-        if row.get("state") == "open":
-            return {"number": row.get("number"), "state": "open", "merged_at": None}
-    for row in stored or ():
-        if not isinstance(row, dict):
-            continue
-        if row.get("state") == "merged":
-            return {"number": row.get("number"), "state": "merged", "merged_at": None}
+    found = _stored_pull(stored)
+    if found is not None:
+        return found
     try:
         index = trackers.production_tracker().pulls_index(
             tracker_repo, PULLS_MAX_CALLS, merged_since=0.0
@@ -1275,6 +1301,70 @@ def _remember_checks(checks_cache, key, sha, opened_at, state, pending, now):
         pass
 
 
+#: Seconds a pull-discovery answer is served without a new listing:
+#: the same cadence as the check rollup, so one background refresh
+#: paces both.
+PULLS_TTL_S = 60
+
+#: At most this many per-ticket pull discoveries stay cached: one
+#: entry per recently viewed ticket, so a host serving many tickets
+#: cannot grow the server.
+PULLS_CACHE_MAX = 1000
+
+#: Seconds an inconclusive pull discovery (an incomplete listing, a
+#: failed read) is served without a new listing: short, so a ticket
+#: whose index is struggling stops relisting on every poll but still
+#: retries soon.
+PULLS_NEGATIVE_TTL_S = 10
+
+
+def _stored_pull(stored):
+    """The board's stored open pull, else its stored merged one, else None. Pure.
+
+    The one stored-pull scan behind the pulls seam: the board's
+    stored rows name the open pull with no GitHub call, which covers
+    the common case, and the merged one carries the ticket when the
+    pull already landed.
+    """
+    for row in stored or ():
+        if not isinstance(row, dict):
+            continue
+        if row.get("state") == "open":
+            return {"number": row.get("number"), "state": "open", "merged_at": None}
+    for row in stored or ():
+        if not isinstance(row, dict):
+            continue
+        if row.get("state") == "merged":
+            return {"number": row.get("number"), "state": "merged", "merged_at": None}
+    return None
+
+
+def _remember_pulls(pulls_cache, key, discovery, now):
+    """Cache one ticket's pull discovery, bounded. Pure except for the store.
+
+    The discovery is the raw read (a dict, or None when the listing
+    was inconclusive): the reader applies the full TTL to a dict and
+    the short negative TTL to None.
+    """
+    try:
+        pulls_cache[key] = (discovery, now)
+        while len(pulls_cache) > PULLS_CACHE_MAX:
+            pulls_cache.pop(next(iter(pulls_cache)))
+    except Exception:  # noqa: BLE001 - a hostile cache mapping never fails the read
+        pass
+
+
+def _default_resolve(repo):
+    """``(short repo, tracker repo)`` for a route ``?repo=``, or ``RepoUnknown``.
+
+    The one spelling rule behind the timeline, tail and peek routes
+    through `resolve_route_repo`: either spelling resolves, with the
+    tail route's checkout fallback for a spelling no project owns.
+    """
+    _root, short_repo, tracker_repo = resolve_route_repo(repo)
+    return short_repo, tracker_repo
+
+
 def assemble_bundle(
     repo,
     number,
@@ -1291,29 +1381,40 @@ def assemble_bundle(
     limits=None,
     created_cache=None,
     checks_cache=None,
+    pulls_cache=None,
+    wait_for_forge=True,
 ):
     """The pure builder's bundle for one ticket, from live readers.
 
     Every source is an injectable seam defaulting to the production
     reader: ``resolve`` maps the repo spelling, ``store`` reads the
     board row, pulls and claim, ``journal`` the ticket's drive-journal
-    entries, ``registry`` its agent entries, ``records`` its review
+    entries, ``registry`` its agent entries (taking both repo
+    spellings, short and tracker, and unioning them, since registry
+    rows file under the short entry), ``records`` its review
     records, ``tracker`` the live item (created time, cached forever),
     ``pulls`` the linked pull, ``forge`` the single pull read (head
     and check rollup, cached per head SHA; a failing read serves the
     cached rollup), and ``limits`` the resume
-    budget, backoff and fix threshold. Unknown repos raise
-    ``RepoUnknown`` and tickets no source knows raise
-    ``TicketUnknown``; a source failure degrades its fields to
-    unknown, never the whole bundle, except the board-missed ticket
-    whose tracker and pulls reads fail, which propagates for the
-    route's 500.
+    budget, backoff and fix threshold. ``pulls_cache`` remembers one
+    ticket's pull discovery; ``wait_for_forge`` answers from the
+    caches without a new network read and reports ``partial`` while a
+    background refresh is still filling them, so a cold first view
+    answers instantly instead of blocking on the tracker and forge
+    seams. Unknown repos raise ``RepoUnknown`` and tickets no source
+    knows raise ``TicketUnknown``; a source failure degrades its
+    fields to unknown, never the whole bundle, except the board-missed
+    ticket whose tracker and pulls reads fail, which propagates for
+    the route's 500.
     """
     if created_cache is None:
         created_cache = {}
     if checks_cache is None:
         checks_cache = {}
-    short_repo, tracker_repo = (resolve or production_resolve)(repo)
+    if pulls_cache is None:
+        pulls_cache = {}
+    skipped = set()
+    short_repo, tracker_repo = (resolve or _default_resolve)(repo)
     stored = (store or production_store)(tracker_repo, number)
     if not isinstance(stored, dict):
         stored = {}
@@ -1321,6 +1422,47 @@ def assemble_bundle(
     if not isinstance(issue, dict):
         issue = None
     strict = issue is None
+    stored_pulls = stored.get("pulls")
+    if pulls is None:
+
+        def pulls(reader_repo, reader_number, reader_stored):
+            return production_pulls(reader_repo, reader_number, reader_stored, strict=strict)
+
+    pull = None
+    raw_pull = None
+    if wait_for_forge:
+        raw_pull = pulls(tracker_repo, number, stored_pulls)
+        pull = _valid_pull(raw_pull)
+        if not stored_pulls:
+            # An inconclusive read (an incomplete listing, a failed
+            # read) caches as a short negative: the next polls answer
+            # from it instead of relisting on every poll, then retry.
+            _remember_pulls(pulls_cache, (tracker_repo, number), raw_pull, now)
+    else:
+        pull = _valid_pull(_stored_pull(stored_pulls))
+        if pull is None:
+            try:
+                discovered = pulls_cache.get((tracker_repo, number))
+            except Exception:  # noqa: BLE001 - a hostile cache mapping reads as a miss
+                discovered = None
+            fresh_pull = (
+                isinstance(discovered, tuple)
+                and len(discovered) == 2
+                and isinstance(discovered[1], (int, float))
+                and now - discovered[1]
+                < (PULLS_TTL_S if isinstance(discovered[0], dict) else PULLS_NEGATIVE_TTL_S)
+            )
+            if fresh_pull:
+                remembered = discovered[0]
+                pull = _valid_pull(remembered)
+                raw_pull = remembered if isinstance(remembered, dict) else None
+            else:
+                skipped.add("pulls")
+                raw_pull = None
+    agents = (registry or production_registry)(short_repo, tracker_repo, number)
+    rounds = (records or production_records)(short_repo, number)
+    entries = (journal or production_journal)(tracker_repo, number)
+    local_known = any([issue, entries, agents, rounds, pull])
     tracked = None
     try:
         cached = created_cache.get((tracker_repo, number))
@@ -1328,7 +1470,7 @@ def assemble_bundle(
         cached = None
     if isinstance(cached, (int, float)) and not isinstance(cached, bool):
         tracked = {"title": None, "state": None, "created_at": cached or None}
-    else:
+    elif wait_for_forge or not local_known:
         if tracker is None:
 
             def tracker(reader_repo, reader_number):
@@ -1346,17 +1488,8 @@ def assemble_bundle(
                     created_cache[(tracker_repo, number)] = created
                 except Exception:  # noqa: BLE001 - a hostile cache mapping never fails the read
                     pass
-    stored_pulls = stored.get("pulls")
-    if pulls is None:
-
-        def pulls(reader_repo, reader_number, reader_stored):
-            return production_pulls(reader_repo, reader_number, reader_stored, strict=strict)
-
-    raw_pull = pulls(tracker_repo, number, stored_pulls)
-    pull = _valid_pull(raw_pull)
-    agents = (registry or production_registry)(tracker_repo, number)
-    rounds = (records or production_records)(short_repo, number)
-    entries = (journal or production_journal)(tracker_repo, number)
+    else:
+        skipped.add("tracker")
     if not any([issue, tracked, entries, agents, rounds, pull]):
         raise TicketUnknown(f"no source knows {tracker_repo}#{number}")
     limits_fn = limits or production_limits
@@ -1382,13 +1515,15 @@ def assemble_bundle(
             and now - entry[4] < CHECKS_TTL_S
         )
         forged = None
-        if not fresh:
+        if not fresh and wait_for_forge:
             try:
                 forged = (forge or production_forge)(tracker_repo, pull["number"])
             except Exception:  # noqa: BLE001 - a failed read serves the cached rollup
                 forged = None
             if not isinstance(forged, dict):
                 forged = None
+        elif not fresh:
+            skipped.add("forge")
         if forged is not None:
             head = forged.get("head_sha")
             opened = _epoch(forged.get("opened_at"))
@@ -1436,7 +1571,9 @@ def assemble_bundle(
         claim_at = _epoch(claim.get("claimed_at")) or None
         agent = claim.get("agent")
         claim_agent = agent if isinstance(agent, str) and agent else None
+    partial = bool(skipped)
     return {
+        "partial": partial,
         "ticket": {
             "repo": short_repo,
             "tracker_repo": tracker_repo,
