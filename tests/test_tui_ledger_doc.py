@@ -25,6 +25,18 @@ FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 BORDER_OPENERS = ("┌", "│", "├", "└", "+", "|")
 
 
+def is_ruled_strip_line(line):
+    """An unboxed ruled line of the Pipeline strip: keys on `review`.
+
+    Low 1448: keying on `queued` let a renamed `review` stage with
+    no `queued` token escape the pin, so the selector keys on
+    `review` instead. Boxed table rows may mention review, and
+    prose may wrap the stage list, so only unboxed ruled lines
+    count.
+    """
+    return "review" in line and ("│" in line or "|" in line) and not line.startswith(BORDER_OPENERS)
+
+
 def display_width(line):
     """Display columns: wide and fullwidth count 2, the rest 1.
 
@@ -191,18 +203,37 @@ class LedgerDocContent(unittest.TestCase):
         ruled line instead of on `queued`.
         """
         self.assertIn('"in review"', WORDS.read_text(encoding="utf-8"))
-        strip = [
-            line
-            for line in self.text.splitlines()
-            if "review" in line
-            and ("│" in line or "|" in line)
-            and not line.startswith(BORDER_OPENERS)
-        ]
+        strip = [line for line in self.text.splitlines() if is_ruled_strip_line(line)]
         self.assertTrue(strip)
         for line in strip:
             with self.subTest(line=line[:24]):
                 self.assertIn("in review", line)
                 self.assertIsNone(re.search(r"(?<!in )review \d", line))
+
+    def test_the_strip_selector_catches_a_renamed_review_without_queued(self):
+        """Low 1448: the pin keys on `review`, never on `queued`.
+
+        A ruled strip line reading `working 1 │ review 2 │ fixing 0`
+        renames the `in review` stage with no `queued` token. The
+        selector must still select it, and the stage-word rule must
+        still reject it; a `queued`-keyed selector let it escape.
+        Boxed table rows mentioning review never count.
+        """
+        evil = "working 1 │ review 2 │ fixing 0"
+        self.assertTrue(is_ruled_strip_line(evil))
+        self.assertNotIn("in review", evil)
+        self.assertIsNotNone(re.search(r"(?<!in )review \d", evil))
+        boxed = next(
+            (
+                line
+                for line in self.text.splitlines()
+                if line.startswith(BORDER_OPENERS) and "review" in line
+            ),
+            None,
+        )
+        self.assertIsNotNone(boxed)
+        self.assertFalse(is_ruled_strip_line(boxed))
+        self.assertFalse(is_ruled_strip_line("the stages print in review order"))
 
     def test_the_status_word_names_its_key(self):
         """Low 1431/1: the never-derive rule names the `status` key.
@@ -290,14 +321,7 @@ class LedgerDocContent(unittest.TestCase):
         blocks = ledger_blocks(DOC.read_text(encoding="utf-8"))
         wide = [lines for _info, lines in blocks if max(map(display_width, lines)) == 120]
         self.assertTrue(wide)
-        strip = [
-            line
-            for lines in wide
-            for line in lines
-            if "review" in line
-            and ("│" in line or "|" in line)
-            and not line.startswith(BORDER_OPENERS)
-        ]
+        strip = [line for lines in wide for line in lines if is_ruled_strip_line(line)]
         self.assertTrue(strip)
         for line in strip:
             with self.subTest(line=line[:24]):
