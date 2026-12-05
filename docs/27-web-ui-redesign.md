@@ -683,6 +683,10 @@ and are useful to the TUI and the CLI as well.
 | T14 (#861) | `feat(web): visual QA pass against the mockups` | T8 to T12 | 4, 5 |
 | T15 (#856) | `feat(web): switch to the new UI and delete the old one` | T8 to T14 | 8 |
 
+T14 is the visual QA pass (#861) and T15 is the switch (#856): #875
+renumbered the two rows into dependency order, so the switch depends
+on the QA pass.
+
 The focus band (G5) has no ticket here: it waits for the focus
 feature's own design, and T10 leaves the band hidden until a `focus`
 section exists.
