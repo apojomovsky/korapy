@@ -2543,9 +2543,10 @@ mod tests {
     fn the_agents_screen_opens_sorts_yanks_and_returns() {
         // `a` opens the table from Home and does nothing on it;
         // `:agents` does the same. `s` cycles the sort and `S`
-        // reverses it, `y` yanks the ticket reference (never a URL:
-        // agent rows carry no ticket URL), `za` folds the ended
-        // rows, and `q` (and `Esc`) go back Home, never quitting.
+        // reverses it, `y` yanks the ticket URL and `Y` the ticket
+        // reference (one meaning per key, as on Home), `za` folds
+        // the ended rows, and `q` (and `Esc`) go back Home, never
+        // quitting.
         use crate::agents_view::SortKey;
         use crate::layout::Pane;
         let mut app = app_with_snapshot();

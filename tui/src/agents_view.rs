@@ -180,7 +180,8 @@ pub struct AgentsState {
 /// the stamps are floats, compared field by field in tests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentLine {
-    /// The agent id (selection keys on this, never a row index).
+    /// The agent id, cleaned at build like every other cell
+    /// (selection keys on this, never a row index).
     pub id: String,
     /// The ticket ref, or `no ticket` with no reading.
     pub ticket: String,
@@ -236,7 +237,7 @@ pub fn build_lines(snapshot: &Snapshot) -> Vec<AgentLine> {
         .map(|row| {
             let status = crate::home::row_status(row).to_string();
             AgentLine {
-                id: row.id.clone().unwrap_or_default(),
+                id: crate::render::clean(&row.id.clone().unwrap_or_default()),
                 ticket: crate::render::clean(&crate::home::ticket_ref(row)),
                 project: row
                     .project
@@ -499,7 +500,10 @@ fn summary_roles(snapshot: &Snapshot) -> Option<(u64, Vec<(String, u64)>)> {
     let by_role = value.get("by_role")?.as_object()?;
     let mut parts: Vec<(String, u64)> = by_role
         .iter()
-        .filter_map(|(role, count)| tally_count(count).map(|count| (role.clone(), count)))
+        .filter_map(|(role, count)| {
+            tally_count(count).map(|count| (crate::render::clean(role), count))
+        })
+        .filter(|(role, _)| !role.is_empty())
         .collect();
     parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     Some((parts.iter().map(|(_, count)| count).sum(), parts))
@@ -520,7 +524,10 @@ fn capacity_projects(snapshot: &Snapshot) -> Vec<(String, u64)> {
     };
     let mut parts: Vec<(String, u64)> = by_project
         .iter()
-        .filter_map(|(project, count)| tally_count(count).map(|count| (project.clone(), count)))
+        .filter_map(|(project, count)| {
+            tally_count(count).map(|count| (crate::render::clean(project), count))
+        })
+        .filter(|(project, _)| !project.is_empty())
         .collect();
     parts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     parts
@@ -1664,6 +1671,50 @@ mod tests {
         })));
         doc.capacity = Some(Section::Data(serde_json::json!({"total_cap": 6})));
         assert_eq!(header_line(&doc, false), "2 of 6 slots | 2 workers");
+    }
+
+    #[test]
+    fn the_header_cleans_hostile_tally_words() {
+        // Tally keys are server-sent words: an escape, a newline or
+        // a bidi control in a role or project key is cleaned before
+        // it reaches the header (and `--plain agents`), never
+        // printed raw.
+        let mut doc = doc_with(Vec::new(), 1000.0);
+        doc.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"work\u{202E}er": 2, "ok": 1},
+        })));
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 6,
+            "by_project": {"pro\nject": 2, "o\x1bk": 1},
+        })));
+        let header = header_line(&doc, false);
+        assert_eq!(header, "3 of 6 slots | 2 workers, 1 ok | project 2, ok 1");
+        assert!(!header.chars().any(|c| c.is_control()));
+    }
+
+    #[test]
+    fn a_hostile_agent_id_is_cleaned_at_build() {
+        // The id prints raw in the detail line: a newline or escape
+        // in a server-sent id is cleaned at build, so the detail
+        // stays one row and the frame math holds.
+        let hostile = full_row(
+            "agent-\n1\x1b[2J",
+            "proj-a",
+            "repo-a",
+            1,
+            "worker",
+            "running",
+            100.0,
+            "A",
+        );
+        let doc = doc_with(vec![hostile], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "agent-1[2J");
+        assert!(!rows[0].id.chars().any(|c| c.is_control()));
+        let detail = detail_line(Some(&rows[0]), Some(1000.0), false).unwrap();
+        assert!(!detail.contains('\n'));
+        assert!(!detail.chars().any(|c| c.is_control()));
     }
 
     #[test]
