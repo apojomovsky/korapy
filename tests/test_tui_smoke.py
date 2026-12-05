@@ -184,8 +184,8 @@ class TuiSmoke(unittest.TestCase):
         server.daemon_threads = True
         runner = threading.Thread(target=server.serve_forever, daemon=True)
         runner.start()
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         return server.server_address[1]
 
     def _serve_on(self, port):
@@ -194,8 +194,8 @@ class TuiSmoke(unittest.TestCase):
         server.daemon_threads = True
         runner = threading.Thread(target=server.serve_forever, daemon=True)
         runner.start()
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         return server
 
     def _spawn_tui(self, port, poll_s=None, extra_env=None, extra_argv=()):
@@ -711,8 +711,8 @@ class TuiSmoke(unittest.TestCase):
         port = server.server_address[1]
         runner = threading.Thread(target=server.serve_forever, daemon=True)
         runner.start()
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
 
         def snapshot_count():
             with RefetchStubHandler.log_lock:
@@ -891,8 +891,8 @@ class TuiSmoke(unittest.TestCase):
         server.daemon_threads = True
         runner = threading.Thread(target=server.serve_forever, daemon=True)
         runner.start()
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         port = server.server_address[1]
         addr = f"127.0.0.1:{port}"
 
@@ -972,8 +972,8 @@ class TuiSmoke(unittest.TestCase):
         server.daemon_threads = True
         runner = threading.Thread(target=server.serve_forever, daemon=True)
         runner.start()
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         port = server.server_address[1]
         addr = f"127.0.0.1:{port}"
 
