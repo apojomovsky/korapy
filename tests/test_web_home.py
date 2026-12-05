@@ -280,6 +280,91 @@ class HomeSourceDiscipline(unittest.TestCase):
             text,
         )
 
+    def test_needs_you_kind_titles_are_pinned(self):
+        words = resources.files("korapy").joinpath("web/next/words.js").read_bytes().decode("utf-8")
+        match = re.search(r"NEEDS_YOU_KINDS\s*=\s*\{(.*?)\};", words, re.S)
+        self.assertIsNotNone(match, "NEEDS_YOU_KINDS")
+        assert match is not None
+        keys = re.findall(r'"([^"]+)"\s*:', match.group(1))
+        self.assertEqual(keys, list(needsyou.KINDS))
+
+        def kind_title(kind):
+            titled = []
+            for index, part in enumerate(kind.split("-")):
+                if part == "ci":
+                    titled.append("CI")
+                elif index == 0:
+                    titled.append(part[:1].upper() + part[1:])
+                else:
+                    titled.append(part)
+            return " ".join(titled)
+
+        # Every rendered kind title is pinned: a reworded helper or a
+        # new kind silently breaks the words-only criterion otherwise.
+        self.assertEqual(
+            {key: kind_title(key) for key in keys},
+            {
+                "decision": "Decision",
+                "agent-lost": "Agent lost",
+                "agent-failed": "Agent failed",
+                "stuck": "Stuck",
+                "ci-failed": "CI failed",
+                "limit-blocked": "Limit blocked",
+                "doctor": "Doctor",
+            },
+        )
+        text = self.text()
+        self.assertIn("kindTitle(item.kind)", text)
+        body = js_body(text, "function kindTitle(")
+        self.assertIn('"ci"', body)
+        self.assertIn('"CI"', body)
+        self.assertIn("charAt(0).toUpperCase()", body)
+
+    def test_tile_note_words_are_pinned(self):
+        text = self.text()
+        body = js_body(text, "function tileNote(")
+        literals = re.findall(r'return\s+"([^"]*)"', body)
+        # Every invented note word is pinned here: a new word or a
+        # reworded one fails instead of slipping past the suite. The
+        # merged age delegates to formatAge, so it pins no word.
+        self.assertEqual(
+            sorted(set(literals)),
+            sorted(["", "waiting", "by #", "round ", "pull #"]),
+        )
+        self.assertIn("formatAge(", body)
+
+    def test_pipeline_stage_names_are_pinned(self):
+        words = resources.files("korapy").joinpath("web/next/words.js").read_bytes().decode("utf-8")
+        match = re.search(r"STAGES\s*=\s*\[(.*?)\];", words, re.S)
+        self.assertIsNotNone(match, "STAGES")
+        assert match is not None
+        stages = re.findall(r'"([^"]+)"', match.group(1))
+        self.assertTrue(stages)
+
+        def stage_name(stage):
+            if stage == "merged":
+                return "Merged today"
+            return stage[:1].upper() + stage[1:]
+
+        # The pipeline head words are pinned per stage: a reworded
+        # stage name breaks the words-only criterion otherwise.
+        self.assertEqual(
+            [stage_name(stage) for stage in stages],
+            ["Queued", "Blocked", "Working", "In review", "Fixing", "Shipping", "Merged today"],
+        )
+        text = self.text()
+        body = js_body(text, "function stageName(")
+        self.assertIn('"Merged today"', body)
+
+    def test_ended_count_is_text_not_a_link(self):
+        text = self.text()
+        body = js_body(text, "function runningSection(")
+        # The folded ended line is text, never a link: no ended
+        # section exists, so a self-anchor lands back on itself.
+        self.assertNotIn('"#ended"', body)
+        self.assertIn("ended today", body)
+        self.assertIn('setAttribute("id", "ended")', body)
+
     def test_pipeline_counts_come_from_the_pipeline_section(self):
         text = self.text()
         # The server computes the counts once; the tiles read the
@@ -484,6 +569,19 @@ class SnapshotPollCaching(unittest.TestCase):
     def test_warming_never_marks_the_shell_offline(self):
         shell = self.shell()
         self.assertIn("warming", shell)
+
+    def test_home_refresh_is_keyed_on_the_minute(self):
+        shell = self.shell()
+        body = js_body(shell, "function refreshHomeView()")
+        # Ages render from the snapshot now while the print strips it:
+        # without the minute bucket an idle fleet freezes its ages.
+        self.assertIn("homeKey()", body)
+        self.assertIn("homePrint", body)
+        keyed = js_body(shell, "function homeKey()")
+        self.assertIn("fingerprint(state.doc)", keyed)
+        self.assertIn("snapshotNowS", keyed)
+        self.assertIn("Math.floor", keyed)
+        self.assertIn("/ 60", keyed)
 
 
 if __name__ == "__main__":
