@@ -821,8 +821,7 @@ class DocsIndex(unittest.TestCase):
         self.assertEqual(missing, [])
 
     def test_numbered_doc_prefixes_are_unique(self):
-        numbered = sorted(path.name for path in DOCS_DIR.glob("[0-9][0-9]-*.md") if path.is_file())
-        prefixes = [name[:2] for name in numbered]
+        prefixes = [path.name[:2] for path in numbered_design_docs()]
         duplicated = sorted({prefix for prefix in prefixes if prefixes.count(prefix) > 1})
         self.assertEqual(duplicated, [])
 
