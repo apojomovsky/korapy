@@ -346,6 +346,7 @@ No highlights recorded yet.
 - guide: state the fresh-starts-only day-cap rule ([#1059](../../issues/1059))
 - architecture: keep the #739 pointer in AR-17 evidence ([#1166](../../issues/1166))
 - 21: recount totals after master merge ([#1217](../../issues/1217))
+- 27: record the T14/T15 renumber in dependency order ([#1491](../../issues/1491))
 - 1526: close review lows from #992 on focus design doc ([#1526](../../issues/1526))
 - 1035: scope remote-tip resolver claim to drive.py in docs/17 ([#1573](../../issues/1573))
 - guide: close review lows from #1133 on the load-gate wording Refs #1462.
@@ -375,6 +376,7 @@ No highlights recorded yet.
 - fix review lows on conflict-free flow ([#1024](../../issues/1024))
 - fix round-4 review lows on conflict-free flow ([#1028](../../issues/1028))
 - fix round-6 review findings on replay scope and merge guard ([#1041](../../issues/1041))
+- scope the integrator stash pops to stashed paths ([#1496](../../issues/1496))
 
 #### 29
 
@@ -402,7 +404,7 @@ No highlights recorded yet.
 - use absolute theme script path in ui-redesign headers ([#894](../../issues/894))
 - cite the alias-removal follow-up in the redesign spec Refs #1251.
 
-- 68 test, build, chore and ci commits.
+- 69 test, build, chore and ci commits.
 <!-- changelog:generated:end -->
 
 ## [0.1.0] - 2026-11-30
