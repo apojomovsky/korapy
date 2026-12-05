@@ -970,6 +970,7 @@ fn draw_agents(
         hint,
         &app.search.query,
         &peek,
+        app.is_saved,
     );
     // A saved copy marks the Agents frame after assembly, like Home
     // does: the header names the copy and its age, and a failed or
@@ -2978,6 +2979,14 @@ mod tests {
                 out.contains("Agents"),
                 "{width}x{height}: the table still draws under the saved title, got {out:?}"
             );
+            let table = out
+                .lines()
+                .find(|line| line.contains("Agents ("))
+                .unwrap_or_else(|| panic!("{width}x{height}: the table title draws, got {out:?}"));
+            assert!(
+                table.contains("(saved)"),
+                "{width}x{height}: the table title carries the saved mark, got {table:?}"
+            );
         }
     }
 
@@ -3038,6 +3047,10 @@ mod tests {
         assert!(
             !out.contains("saved copy"),
             "no saved label reaches a live Agents screen, got {out:?}"
+        );
+        assert!(
+            !out.contains("(saved)"),
+            "no saved mark reaches a live Agents screen, got {out:?}"
         );
     }
 
