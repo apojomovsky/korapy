@@ -171,6 +171,13 @@ class ReleaseOrphansTest(unittest.TestCase):
         assert found is not None
         self.assertEqual(found.agent, made.agent)
 
+    def test_a_failed_repo_with_rows_but_no_claims_stays_silent(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        released, logged = self.recover(store, sync_failed_repos=frozenset({"app"}))
+        self.assertEqual(released, 0)
+        self.assertEqual(logged, "")
+
     def test_a_verified_repo_still_releases_while_another_repo_is_refused(self):
         store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
         self.addCleanup(store.close)
