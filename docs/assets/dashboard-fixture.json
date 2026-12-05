@@ -19,7 +19,7 @@
    "role": "worker",
    "profile": "default",
    "model": "m1",
-   "title": "Fix the board sync retry",
+   "title": "Sync the board twice",
    "state": "stale",
    "derived": "stalled",
    "idle_s": 1000,
