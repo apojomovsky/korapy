@@ -202,7 +202,14 @@ a decision here, its age, and the one command that answers it
 carries the `Summary`, `Log` and `Peek` tabs (`Tab` switches;
 `Log` reads `no log yet`); `Enter` inside an agent popup, or
 inside a Decision popup that merged an agent row, opens the
-full-screen agent view, which complements the popup. A limit item,
+full-screen agent view, which complements the popup. The box hugs
+the visible tab (each tab sizes from its own content, so a short
+tab never pads a blank gap); a pure agent popup whose row leaves
+the snapshot reads `this agent is no longer listed` and toasts it
+once, staying open like the Needs-you gone path; a Peek tab with
+no session text reads the one unavailable line instead of a
+doubled header; and a finished agent's peek title reads `ended`,
+never the follow word (the full agent view reads the same). A limit item,
 which names no ticket of its own, parks focus on the Limits pane
 that shows its sentence instead. `Esc` steps back (confirm, help,
 closed) and never quits; `q` closes the popup, backs out one level
@@ -227,7 +234,8 @@ since when:
   with ` | `). The TUI counts
   nothing itself: roles read `agents_summary.by_role`, projects
   read `capacity.by_project` (the only server-sent per-project
-  tally; `agents_summary` carries roles and statuses, never
+  tally; `agents_summary` carries roles, statuses and the
+  running-long tally, never
   projects), the leading total sums the role counts, and the slots
   read `capacity.total_cap`. A part the snapshot does not carry
   is left out: no cap reads `3 agents | ...`, and no summary
@@ -235,15 +243,19 @@ since when:
   The summary covers only rows whose state is not finished, so
   its total can sit below the rows the table lists (failed rows
   show, ended rows fold but count); the header reports the
-  server's accounting either way. Rows the server marks
-  running-long append `▲ 2 running long` (`^` under `--ascii`).
+  server's accounting either way. The `long` tally counts running
+  and quiet rows only, so a live row the server marks
+  running-long appends `▲ 2 running long` (`^` under `--ascii`);
+  an ended, failed or lost row never joins it. A snapshot from a
+  server without the tally falls back to counting live rows the
+  server marks running-long.
   Failed and lost agents are rows too;
   ended agents fold under `za` exactly like on Home.
 - **Columns.** `TICKET` (8, the short ref, cut from the left so the
   number survives), `PROJECT` (10, cut at the end), `ROLE` (8),
   `STARTED BY` (11), `RUNNING` (7, right-aligned, `▲ ` plus at
-  most five characters when the server marks the row long, `^ `
-  under `--ascii`), `MODEL` (12,
+  most five characters for a live row the server marks long,
+  `^ ` under `--ascii`), `MODEL` (12,
   the provider prefix stripped), `DOING` (flex, min 14, the last
   activity note, `·` when empty, `-` under `--ascii`), `TITLE`
   (flex, min 20). As the screen narrows the columns drop in this
@@ -276,12 +288,13 @@ since when:
   selection: a live row names its doing, model and id
   (`doing <activity>   model <model>   id <id>`), led by
   `why running long: <project> <roles> typically take <dur>`
-  when the server marks the row long (the typical time only
+  for a live row the server marks long (the typical time only
   when the server sends it); a lost, failed
   or ended row names its status word and when it was last seen
   (`✕ failed, last seen 3d04`, `?` with no reading). The
-  running-long clause reads only when the server sends the
-  verdict, so it stays out on older schemas.
+  running-long clause reads only for a live row the server marks
+  long, so it stays out on older schemas and off ended, failed
+  and lost rows.
 - **Peek.** Below the table on wide, tall screens (120x40 and
   up) `p` opens the peek and pins follow to the selection,
   exactly like Home; under that the table owns every row. The
@@ -676,6 +689,7 @@ TUI-only words, used nowhere on the web: `following` (a peek
 pinned to the selected row and scrolled to the tail),
 `scrolled, N above` (a pinned peek parked off the live tail),
 `paused, G to follow` (peek held while the selection moves),
+`ended` (a finished agent's peek: never followed, never held),
 and `terminal too small` (section 5).
 
 Meters are neutral and change tone only from a state the server

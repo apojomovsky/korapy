@@ -675,11 +675,18 @@ pub fn peek_activity_title(activity: &str, following: bool) -> String {
         if following { FOLLOWING } else { PEEK_HELD }
     )
 }
+/// The follow word for a finished agent (ended, failed, lost):
+/// the peek session is over, so the title says `ended` instead of
+/// the following or held word. A finished agent is never followed.
+pub const PEEK_ENDED: &str = "ended";
 
 /// The peek pane title for a target: `Peek: repo-a#41 worker
 /// running model-x (following)` or the paused word (T3). The status
 /// word and the model come from the snapshot row and ride along so
-/// the title names what the pane shows.
+/// the title names what the pane shows. A finished agent reads
+/// `ended` and drops the following state entirely: neither
+/// `following` nor `paused, G to follow` reads for an agent that
+/// will never write again (ticket 1775).
 pub fn peek_title(
     label: &str,
     following: bool,
@@ -693,10 +700,14 @@ pub fn peek_title(
             title.push_str(fact);
         }
     }
-    title.push_str(&format!(
-        " ({})",
-        if following { FOLLOWING } else { PEEK_HELD }
-    ));
+    let word = if matches!(status, Some("ended" | "failed" | "lost")) {
+        PEEK_ENDED
+    } else if following {
+        FOLLOWING
+    } else {
+        PEEK_HELD
+    };
+    title.push_str(&format!(" ({word})"));
     title
 }
 
@@ -705,8 +716,8 @@ pub fn peek_title(
 /// suffix reads as the scrolled word with the rows hidden above,
 /// so `following` shows at the fresh top and with the tail visible
 /// while `paused, G to follow` shows only while the pane holds its
-/// target off the selection. Any other title (held, failure, no
-/// ticket) passes through untouched.
+/// target off the selection. Any other title (held, ended,
+/// failure, no ticket) passes through untouched.
 pub fn peek_scrolled_title(title: &str, above: usize) -> String {
     let suffix = format!(" ({FOLLOWING})");
     match title.strip_suffix(&suffix) {
@@ -1372,6 +1383,20 @@ mod tests {
             peek_title("repo-a#41", false, None, None),
             "Peek: repo-a#41 (paused, G to follow)"
         );
+        assert_eq!(PEEK_ENDED, "ended");
+        // A finished agent is never followed: the title says
+        // `ended` and drops the following state entirely, whether
+        // the pane tracks or holds (ticket 1775).
+        for finished in ["ended", "failed", "lost"] {
+            assert_eq!(
+                peek_title("repo-a#40 worker", true, Some(finished), Some("model-x")),
+                format!("Peek: repo-a#40 worker {finished} model-x (ended)")
+            );
+            assert_eq!(
+                peek_title("repo-a#40 worker", false, Some(finished), None),
+                format!("Peek: repo-a#40 worker {finished} (ended)")
+            );
+        }
         assert_eq!(PEEK_NO_TICKET, "Peek: no ticket, no peek");
         assert_eq!(UNKNOWN_AGENT, "this agent is no longer listed");
         assert_eq!(PEEK_TRUNCATED, "Older lines are in the session file.");

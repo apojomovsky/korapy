@@ -69,8 +69,10 @@ print a raw command line; terminal screens parse the new per-agent
 fields and carry them for the coming Agents screen, which renders
 them in a follow-up, so Running now keeps its current columns until
 then), `agents_summary` (the
-role and status counts as one object: `by_role` plus `by_status`, each
-a name-to-count map over the listed rows, computed once by
+role, status and running-long counts as one object: `by_role` plus
+`by_status`, each
+a name-to-count map over the listed rows, plus `long` over the
+running and quiet rows the server marked long, computed once by
 `dashboard.agents_summary` over the agent rows; the web card reads
 that field instead of counting rows (terminal screens follow in the
 Agents screen), and it mirrors the agents error

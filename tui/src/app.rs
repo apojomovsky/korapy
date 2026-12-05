@@ -2397,6 +2397,25 @@ impl App {
                     ticks_left: popup::TOAST_ERR_TICKS,
                 });
             }
+            // A pure agent popup names no needs-you item, so the
+            // gone check above never fires for it: when its row
+            // leaves the snapshot the popup reads the unknown-agent
+            // line and toasts it once, like the Needs-you path. It
+            // never closes itself (ticket 1775).
+            if pop.need_id.is_none()
+                && pop
+                    .agent_id
+                    .as_deref()
+                    .is_some_and(|id| crate::peek::row_for_id(self.snapshot.as_ref(), id).is_none())
+                && !pop.gone_announced
+            {
+                pop.gone_announced = true;
+                self.toast = Some(popup::Toast {
+                    message: crate::words::UNKNOWN_AGENT.to_string(),
+                    error: true,
+                    ticks_left: popup::TOAST_ERR_TICKS,
+                });
+            }
         }
     }
 
@@ -3019,6 +3038,76 @@ mod tests {
         assert!(app.popup.is_some());
         assert!(app.toast.is_some());
         let _ = first;
+    }
+
+    #[test]
+    fn popup_agent_gone_stays_open_and_toasts_once() {
+        // Ticket 1775 item 1: a pure agent popup names no needs-you
+        // item, so when its row leaves the snapshot the popup would
+        // read as an empty titled box. It reads the unknown-agent
+        // line and toasts it once instead, like the Needs-you path,
+        // and never closes itself.
+        use crate::client::SnapshotFetch;
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some("agent-x".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        });
+        app.selected = Some("agent-x".to_string());
+        app.home.focus = Pane::Agents;
+        let _ = press(&mut app, "Enter");
+        assert_eq!(
+            app.popup
+                .as_ref()
+                .and_then(|pop| pop.agent_id.clone())
+                .as_deref(),
+            Some("agent-x"),
+            "Enter opens the pure agent popup"
+        );
+        assert!(app.popup.as_ref().is_some_and(|pop| pop.need_id.is_none()));
+        update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(crate::model::Snapshot {
+                    agents: Some(Section::Data(Vec::new())),
+                    ..Default::default()
+                }),
+                etag: None,
+                read_s: 0,
+            })),
+        );
+        assert!(app.popup.is_some(), "the popup never closes itself");
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(crate::words::UNKNOWN_AGENT)
+        );
+        update(
+            &mut app,
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(crate::model::Snapshot {
+                    agents: Some(Section::Data(Vec::new())),
+                    ..Default::default()
+                }),
+                etag: None,
+                read_s: 0,
+            })),
+        );
+        // A later fetch never re-fires the gone toast: the popup
+        // still stays open with the same toast.
+        assert!(app.popup.is_some());
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(crate::words::UNKNOWN_AGENT)
+        );
     }
 
     #[test]

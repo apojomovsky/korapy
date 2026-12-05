@@ -1120,8 +1120,10 @@ fn title_line(state: &PeekState, snapshot: Option<&Snapshot>, width: usize, asci
 }
 
 /// The pane title line with an explicit follow word instead of the
-/// state's: the popup Peek of a finished agent reads held, never
-/// following for an agent that will never write again.
+/// state's: the popup Peek passes its own pin so the title tracks
+/// the popup, not the Home pane. A finished agent reads `ended`
+/// there through [`crate::words::peek_title`], never following for
+/// an agent that will never write again.
 fn title_line_following(
     state: &PeekState,
     snapshot: Option<&Snapshot>,
@@ -1165,8 +1167,10 @@ pub fn render(
 }
 
 /// The pane text with an explicit follow word instead of the
-/// state's: the popup Peek of a finished agent passes held, so it
-/// never reads following for an agent that will never write again.
+/// state's: the popup Peek passes its own pin so the title tracks
+/// the popup, not the Home pane. A finished agent reads `ended`
+/// there through [`crate::words::peek_title`], never following for
+/// an agent that will never write again.
 pub fn render_following(
     state: &PeekState,
     snapshot: Option<&Snapshot>,
@@ -1540,6 +1544,37 @@ mod tests {
     #[test]
     fn peek_follows_the_selection_by_default() {
         assert!(PeekState::default().following);
+    }
+
+    #[test]
+    fn a_finished_agent_reads_ended_never_following() {
+        // Ticket 1775: a finished agent is never followed, so its
+        // title says `ended` and drops the following state, whether
+        // the pane tracks or holds.
+        for finished in ["ended", "failed", "lost"] {
+            let mut row = agent_row("agent-a0", "repo-a", 40, "worker");
+            row.status = Some(finished.to_string());
+            row.model = Some("model-x".to_string());
+            let snapshot = snapshot_with(vec![row]);
+            let row = row_for_id(Some(&snapshot), "agent-a0");
+            let target = PeekTarget {
+                id: "agent-a0".to_string(),
+                repo: "repo-a".to_string(),
+                number: 40,
+                role: Some("worker".to_string()),
+            };
+            for following in [true, false] {
+                let title = title_for(Some(&target), following, row);
+                assert!(
+                    title.ends_with(" (ended)"),
+                    "following={following}: a {finished} agent reads ended, got {title:?}"
+                );
+                assert!(
+                    !title.contains("following") && !title.contains("paused"),
+                    "following={following}: no follow word survives, got {title:?}"
+                );
+            }
+        }
     }
 
     #[test]

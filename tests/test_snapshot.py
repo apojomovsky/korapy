@@ -292,6 +292,7 @@ class FullDocument(unittest.TestCase):
                 "agents_summary": {
                     "by_role": {"unknown": 2},
                     "by_status": {"running": 1, "lost": 1},
+                    "long": 0,
                 },
                 "quota": {
                     "now": T0,
@@ -736,6 +737,48 @@ class SchemaThirteenFields(unittest.TestCase):
         self.assertIsNone(row["typical_s"])
         self.assertFalse(row["long"])
 
+    def test_only_live_rows_ever_read_long(self):
+        history = [
+            (self.ended(f"old-{i}", 3600.0, ended_at=T0 - 3600 + i), "finished") for i in range(12)
+        ]
+        ended = dict(
+            entry("e1", state="finished", role="worker"),
+            started_at=T0 - 8000,
+            last_seen=T0 - 5,
+            ended_at=T0 - 5,
+        )
+        failed = dict(
+            entry("f1", state="finished", role="worker"),
+            started_at=T0 - 8000,
+            last_seen=T0 - 5,
+            ended_at=T0 - 5,
+            outcome="failed",
+        )
+        lost = dict(
+            entry("s1", role="worker", age=700),
+            started_at=T0 - 8000,
+            last_seen=T0 - 700,
+        )
+        live = dict(entry("w1", role="worker"), started_at=T0 - 8000, last_seen=T0 - 10)
+        doc = doc_of(
+            registry_view=view(
+                *history,
+                (ended, "finished"),
+                (failed, "finished"),
+                (lost, "stale"),
+                (live, "live"),
+            )
+        )
+        by_id = {row["id"]: row for row in doc["agents"]}
+        self.assertEqual(by_id["e1"]["status"], "ended")
+        self.assertEqual(by_id["f1"]["status"], "failed")
+        self.assertEqual(by_id["s1"]["status"], "lost")
+        self.assertTrue(by_id["w1"]["long"])
+        self.assertFalse(by_id["e1"]["long"])
+        self.assertFalse(by_id["f1"]["long"])
+        self.assertFalse(by_id["s1"]["long"])
+        self.assertEqual(doc["agents_summary"]["long"], 1)
+
     def test_summary_counts_roles_and_statuses_once(self):
         doc = doc_of(
             registry_view=view(
@@ -750,6 +793,7 @@ class SchemaThirteenFields(unittest.TestCase):
             {
                 "by_role": {"worker": 2, "reviewer": 1},
                 "by_status": {"running": 2, "lost": 1},
+                "long": 0,
             },
         )
 
