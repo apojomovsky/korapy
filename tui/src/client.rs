@@ -171,7 +171,7 @@ impl Client {
         // the call already spent.
         let started = std::time::Instant::now();
         let slow = |e: std::io::Error| ClientError::Slow {
-            elapsed_s: started.elapsed().as_secs(),
+            elapsed_s: ceil_secs(started.elapsed()),
             detail: e.to_string(),
         };
         let mut addrs = self
@@ -646,6 +646,10 @@ mod tests {
             .with_timeouts(Duration::from_secs(3), Duration::from_millis(300));
         match client.snapshot(None).unwrap_err() {
             ClientError::Slow { elapsed_s, .. } => {
+                assert!(
+                    elapsed_s >= 1,
+                    "a sub-second stall still names 1 s, never 0 s"
+                );
                 assert!(elapsed_s < 10, "the slow read names its elapsed time");
             }
             other => panic!("a stalled read is slow, never unreachable, got {other:?}"),
