@@ -323,15 +323,25 @@ def token_file_warning(path: str) -> str | None:
 def read_tail(repo: str, number: int, last: int) -> str:
     """The ticket's rendered activity lines, through `launch.tail`.
 
-    The production tail reader: resolves the repo target and returns the
-    same text `korapy tail` prints. The quota pool is empty on purpose, so
-    a read never touches the quota ledger and the read-only promise holds.
-    Raises `launch.LaunchError` when the ticket has nothing to show and
-    `settings.SettingsError` when the repo names no known target. The
-    tail handler maps both to a 404.
+    The production tail reader: `?repo=` reads through
+    `timeline.resolve_repo`, the one route-repo resolver the
+    timeline and peek routes share, so either the short entry name
+    or the snapshot's tracker spelling reaches the owning project's
+    checkout; a spelling no project owns falls back to the
+    checkout-relative target, the `korapy tail` rule. The quota pool
+    is empty on purpose, so a read never touches the quota ledger
+    and the read-only promise holds. Raises `launch.LaunchError`
+    when the ticket has nothing to show and
+    `settings.SettingsError` when the repo names no known target.
+    The tail handler maps both to a 404.
     """
-    root = settings.find_root(os.getcwd())
-    tgt = launch.target(root, repo)
+    try:
+        owner, short, _tracker = timeline.resolve_repo(repo)
+    except timeline.RepoUnknown:
+        root, wanted = settings.find_root(os.getcwd()), repo
+    else:
+        root, wanted = owner.root, short
+    tgt = launch.target(root, wanted)
     out = io.StringIO()
     launch.tail(tgt, number, last=last, out=out, pool_fn=lambda: [])
     return out.getvalue()
@@ -340,15 +350,26 @@ def read_tail(repo: str, number: int, last: int) -> str:
 def read_peek(repo: str, number: int, last: int, role: str | None = None) -> dict:
     """The ticket's peek document, through the one peek reader.
 
-    The production peek reader: `peek.peek_for_ticket` over the
-    session files, bounded on bytes and lines, with no quota-ledger
-    touch (the peek never calls `launch.tail`). A missing or
-    unreadable session reads `not-available` inside the document,
-    never an exception, so the handler answers it as a 200.
+    The production peek reader: `?repo=` reads through
+    `timeline.resolve_repo`, the one route-repo resolver the
+    timeline and tail routes share, so either the short entry name
+    or the snapshot's tracker spelling reaches the ticket's session
+    files; a spelling no project owns reads as given, the
+    `not-available` miss. `peek.peek_for_ticket` reads the session
+    files, bounded on bytes and lines, with no quota-ledger touch
+    (the peek never calls `launch.tail`). A missing or unreadable
+    session reads `not-available` inside the document, never an
+    exception, so the handler answers it as a 200.
     """
     from korapy import peek
 
-    return peek.peek_for_ticket(repo, number, role, last=last)
+    try:
+        _owner, short, _tracker = timeline.resolve_repo(repo)
+    except timeline.RepoUnknown:
+        wanted = repo
+    else:
+        wanted = short
+    return peek.peek_for_ticket(wanted, number, role, last=last)
 
 
 def read_project_events(project: str) -> list:
@@ -1485,15 +1506,19 @@ class _Handler(BaseHTTPRequestHandler):
     def _serve_timeline(self) -> None:
         """One ticket's progress timeline: steps with real times, folded events.
 
-        `?repo=` names the ticket's repo (the tail and peek spelling)
+        `?repo=` names the ticket's repo (the short entry name or the
+        snapshot's tracker spelling, the tail and peek spelling too)
         and `?number=` the ticket; both are required and the number
         must be a positive integer, the tail route's rule, so the
         caller knows its request is not what it asked. An unknown repo
-        or a ticket no source knows answers the usual 404 shape; a
-        source outage with a local trace degrades the steps to
-        unknown instead of failing, while an outage with no local
-        trace at all answers the generic 500 body with the detail on
-        stderr, the board route's pattern.
+        answers 404 `unknown repo` and a ticket no source knows
+        answers 404 `unknown ticket`, so the caller can tell a bad
+        name from a missing ticket; a settings or launch failure
+        answers the generic 500 body with the cause on stderr, the
+        board route's pattern, never a silent 404. A source outage
+        with a local trace degrades the steps to unknown instead of
+        failing, while an outage with no local trace at all answers
+        the generic 500 body the same way.
         """
         query = self._query()
         repo = query.get("repo") or None
@@ -1512,11 +1537,15 @@ class _Handler(BaseHTTPRequestHandler):
         now = self.server_state.clock()
         try:
             bundle = self.server_state.timeline_bundle(repo, number)
-        except (timeline.RepoUnknown, timeline.TicketUnknown):
-            self._send_json(404, {"error": "not found"})
+        except timeline.RepoUnknown:
+            self._send_json(404, {"error": "unknown repo"})
             return
-        except (launch.LaunchError, settings.SettingsError):
-            self._send_json(404, {"error": "not found"})
+        except timeline.TicketUnknown:
+            self._send_json(404, {"error": "unknown ticket"})
+            return
+        except (launch.LaunchError, settings.SettingsError) as exc:
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+            self._send_json(500, {"error": "timeline unavailable"})
             return
         except Exception as exc:  # noqa: BLE001 - a request never drops the connection
             print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)

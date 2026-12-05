@@ -9,10 +9,15 @@
 //! state instead. Unknown fields are ignored; missing fields read
 //! as absent and render as the no-reading wording.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// A section that may arrive as the server's bare failure body.
+///
+/// The wire shape is the bare body either way (a ready document or
+/// exactly `{"error": ...}`), so `Serialize` emits exactly what the
+/// custom `Deserialize` below accepts: the saved copy round-trips a
+/// snapshot through `serde_json::to_value` with no wrapper.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Section<T> {
     /// The ready shape.
@@ -49,8 +54,28 @@ where
     }
 }
 
+impl<T> Serialize for Section<T>
+where
+    T: Serialize,
+{
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Section::Data(inner) => inner.serialize(serializer),
+            Section::Error { error } => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("error", error)?;
+                map.end()
+            }
+        }
+    }
+}
+
 /// An integer-or-`unknown` age (`dashboard.agent_state` sends both).
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum IdleS {
     /// Seconds since the last output.
@@ -61,7 +86,7 @@ pub enum IdleS {
 
 /// A list that may read as the string `unknown` when its panel state
 /// is unknown (the `attention` and `plan` unknown shapes).
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum ListOrUnknown<T> {
     /// The ready list.
@@ -205,7 +230,7 @@ where
 }
 
 /// The fleet header: host, the snapshot's own `now`, and counts.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct FleetHeader {
     #[serde(default)]
     pub host: Option<String>,
@@ -226,7 +251,7 @@ pub struct FleetHeader {
 }
 
 /// One agent row in snapshot order.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct AgentRow {
     #[serde(default)]
     pub id: Option<String>,
@@ -291,7 +316,7 @@ pub struct AgentRow {
 }
 
 /// The needs-you verdict: counts and one plain sentence.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Verdict {
     #[serde(default)]
     pub sentence: Option<String>,
@@ -304,7 +329,7 @@ pub struct Verdict {
 }
 
 /// One decision option from the server's Options-block parse.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct DecisionOption {
     #[serde(default)]
     pub number: Option<i64>,
@@ -315,7 +340,7 @@ pub struct DecisionOption {
 }
 
 /// One needs-you item in the order sent.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct NeedsYouItem {
     #[serde(default)]
     pub kind: Option<String>,
@@ -351,7 +376,7 @@ pub struct NeedsYouItem {
 }
 
 /// The `needs_you` section: items plus the verdict.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct NeedsYou {
     #[serde(default)]
     pub items: Vec<NeedsYouItem>,
@@ -360,7 +385,7 @@ pub struct NeedsYou {
 }
 
 /// One limits verdict chip.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct VerdictChip {
     #[serde(default)]
     pub tone: Option<String>,
@@ -373,7 +398,7 @@ pub struct VerdictChip {
 /// meter the Limits pane draws reads the tick back from here. Other
 /// cards send no denominator, so they read as `None` and render
 /// their sentence only, never an invented number.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct LimitCard {
     #[serde(default)]
     pub so_what: Option<String>,
@@ -384,7 +409,7 @@ pub struct LimitCard {
 /// One provider window's used share: the sent percent behind the
 /// provider meter. A missing or unreadable share reads as no
 /// reading, never a guessed zero.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct QuotaWindow {
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub used_pct: Option<f64>,
@@ -395,7 +420,7 @@ pub struct QuotaWindow {
 /// `exhausted` name a tone); the TUI keeps no threshold of its own.
 /// `stale` marks a reading too old to trust (the web's `old data`
 /// mark); a missing flag reads as fresh.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct QuotaProvider {
     #[serde(default)]
     pub state: Option<String>,
@@ -407,14 +432,14 @@ pub struct QuotaProvider {
 
 /// The `quota` section: providers keyed by name in sorted order, so
 /// the provider meters render deterministically.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Quota {
     #[serde(default)]
     pub providers: BTreeMap<String, QuotaProvider>,
 }
 
 /// The `limits` panel: verdict chips plus one sentence per card.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Limits {
     #[serde(default)]
     pub verdict: Vec<VerdictChip>,
@@ -429,7 +454,7 @@ pub struct Limits {
 }
 
 /// The loop record inside `holds`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct LoopState {
     #[serde(default, deserialize_with = "de_bool_or_unknown")]
     pub paused: Option<bool>,
@@ -444,7 +469,7 @@ pub struct LoopState {
 }
 
 /// The `holds` panel.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Holds {
     #[serde(default, rename = "loop")]
     pub loop_state: LoopState,
@@ -455,7 +480,7 @@ pub struct Holds {
 }
 
 /// One planned start inside `plan.next`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct PlanNext {
     #[serde(default)]
     pub what: Option<String>,
@@ -468,7 +493,7 @@ pub struct PlanNext {
 }
 
 /// The `plan` panel: `ready` lists, or `unknown` strings.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Plan {
     #[serde(default)]
     pub state: Option<String>,
@@ -492,7 +517,7 @@ where
 }
 
 /// The `attention` panel: ready lists, or `unknown` strings.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Attention {
     #[serde(default)]
     pub state: Option<String>,
@@ -513,7 +538,7 @@ pub struct Attention {
 }
 
 /// The whole snapshot: every section Home formats.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Snapshot {
     #[serde(default)]
     pub schema_version: u32,
@@ -617,14 +642,14 @@ impl Snapshot {
 }
 
 /// The version document from `GET /v1/version`.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct VersionDoc {
     pub api: u32,
     pub schema_version: u32,
 }
 
 /// One peek line: the local-offset stamp and one capped line.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct PeekLine {
     #[serde(default)]
     pub at: String,
@@ -633,7 +658,7 @@ pub struct PeekLine {
 }
 
 /// The peek document from `GET /v1/peek`.
-#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct PeekDoc {
     #[serde(default)]
     pub state: String,
@@ -644,7 +669,7 @@ pub struct PeekDoc {
 }
 
 /// The peek route wraps the body under `peek`.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct PeekResponse {
     pub peek: PeekDoc,
 }
@@ -920,5 +945,56 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(missing.peek.state, "not-available");
+    }
+
+    #[test]
+    fn a_section_serializes_as_the_bare_body_it_deserializes_from() {
+        // The saved copy round-trips a snapshot through
+        // `serde_json::to_value`: the ready shape must emit the bare
+        // document (never a wrapper), and the error shape the bare
+        // `{"error": ...}` body, so the copy reads back as live data.
+        let rows = vec![AgentRow {
+            id: Some("agent-a9".to_string()),
+            ..Default::default()
+        }];
+        let data: Section<Vec<AgentRow>> = Section::Data(rows);
+        let value = serde_json::to_value(&data).unwrap();
+        assert!(
+            value.is_array(),
+            "the ready shape serializes bare, got {value}"
+        );
+        assert_eq!(
+            serde_json::from_value::<Section<Vec<AgentRow>>>(value).unwrap(),
+            data,
+            "the ready shape reads back as the same section"
+        );
+        let named: Section<Vec<AgentRow>> = Section::Error {
+            error: Some("boom".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&named).unwrap(),
+            serde_json::json!({"error": "boom"}),
+            "the named error serializes bare"
+        );
+        let unnamed: Section<Vec<AgentRow>> = Section::Error { error: None };
+        let back: Section<Vec<AgentRow>> =
+            serde_json::from_value(serde_json::to_value(&unnamed).unwrap())
+                .expect("the unnamed error reads back");
+        assert_eq!(back, Section::Error { error: None });
+    }
+
+    #[test]
+    fn a_snapshot_value_round_trips_through_the_saved_copy_shape() {
+        // The ticket's failing scenario: a copy the TUI writes must
+        // read back, so the fixture goes `Snapshot` to `Value` to
+        // `Snapshot` and lands identical, error sections included.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fixture_text()).expect("fixture parses");
+        value["drive"] = serde_json::json!({"error": "boom"});
+        let doc: Snapshot = serde_json::from_value(value).expect("fixture deserializes");
+        let back: Snapshot =
+            serde_json::from_value(serde_json::to_value(&doc).expect("snapshot serializes"))
+                .expect("the written shape reads back as a snapshot");
+        assert_eq!(back, doc, "the saved body reads back as the same snapshot");
     }
 }

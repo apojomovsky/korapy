@@ -42,6 +42,7 @@ import http.server
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -57,6 +58,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "tui" / "target" / "korapy-tui"
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
+CONSTANTS = ROOT / "tui" / "src" / "constants.rs"
+
+
+def built_pair():
+    """The API and schema pair the TUI binary was built against.
+
+    Read from `tui/src/constants.rs` (the same file
+    `tests/test_tui_contract.py` pins to the server), so a version
+    bump cannot rot a literal here.
+    """
+    text = CONSTANTS.read_text(encoding="utf-8")
+    api = re.search(r"BUILT_API_VERSION\s*:\s*u\w+\s*=\s*(\d+)", text)
+    schema = re.search(r"BUILT_SCHEMA_VERSION\s*:\s*u\w+\s*=\s*(\d+)", text)
+    assert api is not None, "BUILT_API_VERSION missing in constants.rs"
+    assert schema is not None, "BUILT_SCHEMA_VERSION missing in constants.rs"
+    return int(api.group(1)), int(schema.group(1))
+
 
 ENTER_ALTERNATE = b"\x1b[?1049h"
 LEAVE_ALTERNATE = b"\x1b[?1049l"
@@ -69,12 +87,19 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
 
     server_version = "stub"
     snapshot_body = FIXTURE.read_bytes()
-    # The version route reports the schema of the fixture snapshot it
-    # serves: a stale literal would warn for the whole run and pin
-    # the warm-outage case on its warning footer.
-    version_body = (
-        f'{{"api":1,"schema_version":{json.loads(snapshot_body)["schema_version"]}}}'
-    ).encode()
+
+    def _fresh_snapshot(self):
+        # A live server builds the snapshot now; the fixture's build
+        # time is its last edit, weeks back. Serve it with a current
+        # `now` so the TUI stamps an honest, readable copy instead of
+        # one the next start must ignore as older than 7 days.
+        doc = json.loads(self.snapshot_body)
+        header = doc.get("fleet_header")
+        if isinstance(header, dict):
+            header["now"] = time.time()
+        return json.dumps(doc).encode()
+
+    version_body = b'{"api":%d,"schema_version":%d}' % built_pair()
     peek_body = (
         b'{"peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}}'
     )
@@ -96,7 +121,7 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         if self.path == "/v1/version":
             self._send_json(self.version_body)
         elif self.path == "/v1/snapshot":
-            self._send_json(self.snapshot_body)
+            self._send_json(self._fresh_snapshot())
         elif self.path.startswith("/v1/peek"):
             self._send_json(self.peek_body)
         else:
@@ -157,6 +182,46 @@ def read_until_redrawn_digit(master, digit, timeout_s=20.0):
     return read_until(master, needle, timeout_s=timeout_s)
 
 
+def gap_pattern(text):
+    """A regex matching ``text`` with SGR/cursor-move gaps tolerated.
+
+    The diff painter only repaints changed cells, so a sentence can
+    reach the screen split anywhere: a same-styled cell skipped
+    (even a space, when a cursor jump lands past it), a run boundary
+    crossed mid-word. The pattern allows gap sequences between every
+    two content bytes and lets spaces go missing, the way the detail
+    command pattern below tolerates per-cell SGR.
+    """
+    gap = rb"(?:\x1b\[[0-9;:?]*[ -/]*[@-~])*"
+    sep = rb"(?: |\x1b\[[0-9;:?]*[ -/]*[@-~])*"
+
+    def word_pattern(word):
+        return gap.join(re.escape(bytes([byte])) for byte in word)
+
+    return re.compile(sep.join(word_pattern(word) for word in text.split(b" ")))
+
+
+def read_until_pattern(master, pattern, timeout_s=20.0):
+    """Read until the regex ``pattern`` matches the bytes seen so far."""
+    seen = b""
+    deadline = time.monotonic() + timeout_s
+    while not pattern.search(seen):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"timed out waiting for {pattern.pattern!r}; saw {seen[-200:]!r}")
+        ready, _, _ = select.select([master], [], [], remaining)
+        if not ready:
+            raise AssertionError(f"timed out waiting for {pattern.pattern!r}; saw {seen[-200:]!r}")
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:
+            raise AssertionError(f"pty closed before {pattern.pattern!r}; saw {seen[-200:]!r}")
+        if not chunk:
+            raise AssertionError(f"pty EOF before {pattern.pattern!r}; saw {seen[-200:]!r}")
+        seen += chunk
+    return seen
+
+
 @unittest.skipUnless(
     BINARY.is_file(), f"{BINARY} missing: run `make tui` first, smoke test skipped"
 )
@@ -180,18 +245,18 @@ class TuiSmoke(unittest.TestCase):
         self.addCleanup(server.server_close)
         return server
 
-    def _spawn_tui(self, port, poll_s=None, env_extra=None):
+    def _spawn_tui(self, port, poll_s=None, extra_env=None, extra_argv=()):
         """Spawn the binary on an 80x24 pty against the stub server.
 
         The outside-tmux route is pinned here, so any inherited
         ``TMUX`` (from a suite run inside tmux) is dropped: the
-        tmux route has its own private-server case below. ``env_extra``
-        overrides the colour environment per case (a ``None`` value
-        scrubs the key): the query cases pass ``COLORTERM=truecolor``
-        with ``NO_COLOR`` and ``COLORFGBG`` scrubbed so the suite's
-        own terminal never leaks into the detection. A missing
-        ``env_extra`` keeps the inherited colour environment exactly,
-        as the older cases do.
+        tmux route has its own private-server case below. ``extra_env``
+        overrides the environment per case (a ``None`` value scrubs
+        the key): the query cases pass ``COLORTERM=truecolor`` with
+        ``NO_COLOR`` and ``COLORFGBG`` scrubbed so the suite's own
+        terminal never leaks into the detection, and the saved-copy
+        cases point ``KORAPY_CACHE`` at a scratch dir. ``extra_argv``
+        appends flags such as ``--poll-s``.
         """
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
@@ -199,13 +264,13 @@ class TuiSmoke(unittest.TestCase):
         env = dict(os.environ, TERM="xterm-256color")
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
-        if env_extra:
-            for key, value in env_extra.items():
+        if extra_env:
+            for key, value in extra_env.items():
                 if value is None:
                     env.pop(key, None)
                 else:
                     env[key] = value
-        argv = [str(BINARY), "--addr", f"127.0.0.1:{port}"]
+        argv = [str(BINARY), "--addr", f"127.0.0.1:{port}", *extra_argv]
         if poll_s is not None:
             argv += ["--poll-s", str(poll_s)]
         try:
@@ -784,7 +849,7 @@ class TuiSmoke(unittest.TestCase):
         """
         port = self._stub_port()
         query_env = {"NO_COLOR": None, "COLORTERM": "truecolor", "COLORFGBG": None}
-        proc, master = self._spawn_tui(port, env_extra=query_env)
+        proc, master = self._spawn_tui(port, extra_env=query_env)
         try:
             seen = read_until(master, OSC11_QUERY, timeout_s=10)
             # A light terminal answers: white, closed with BEL.
@@ -828,7 +893,7 @@ class TuiSmoke(unittest.TestCase):
         """
         port = self._stub_port()
         query_env = {"NO_COLOR": None, "COLORTERM": "truecolor", "COLORFGBG": None}
-        proc, master = self._spawn_tui(port, env_extra=query_env)
+        proc, master = self._spawn_tui(port, extra_env=query_env)
         try:
             started = time.monotonic()
             seen = read_until(master, OSC11_QUERY, timeout_s=10)
@@ -867,23 +932,62 @@ class TuiSmoke(unittest.TestCase):
         """A ``j`` typed inside the query window moves exactly once.
 
         The mid-query byte is stashed, never eaten and never doubled:
-        the reverse selection bar paints at row 9 (the lost agent),
-        never at row 8 (an eaten keypress leaves the first row
-        selected) or row 10 (a doubled one moves two rows down). The
-        waiting frames paint no bar at any of these rows, so the whole
-        capture decides.
+        a saved copy on disk gives the loop rows before the first
+        live poll answers, so the replayed key moves the selection
+        onto the second row (the lost agent) and the reverse bar
+        paints at row 9, never at row 8 (an eaten keypress leaves
+        the first row selected) or row 10 (a doubled one moves two
+        rows down). The waiting frames paint no bar at any of these
+        rows, so the whole capture decides.
         """
+        import shutil
+        import tempfile
+
+        from korapy import paths
+
         port = self._stub_port()
-        query_env = {"NO_COLOR": None, "COLORTERM": "truecolor", "COLORFGBG": None}
-        proc, master = self._spawn_tui(port, env_extra=query_env)
+        addr = f"127.0.0.1:{port}"
+        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
+        self.addCleanup(shutil.rmtree, cache, True)
+        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
+        os.makedirs(os.path.dirname(saved))
+        os.chmod(os.path.dirname(saved), 0o700)
+        body = json.loads(FIXTURE.read_bytes())
+        api, schema = built_pair()
+        with open(saved, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "api": api,
+                    "schema_version": schema,
+                    "built_at": int(time.time()),
+                    "body": body,
+                },
+                handle,
+            )
+        os.chmod(saved, 0o600)
+        query_env = {
+            "NO_COLOR": None,
+            "COLORTERM": "truecolor",
+            "COLORFGBG": None,
+            "KORAPY_CACHE": cache,
+        }
+        proc, master = self._spawn_tui(port, extra_env=query_env)
         try:
             seen = read_until(master, OSC11_QUERY, timeout_s=10)
             # No reply follows: the window times out and the byte
             # rides into the event loop ahead of every live key.
             os.write(master, b"j")
             seen += read_until(master, ENTER_ALTERNATE, timeout_s=10)
-            if b"data as of" not in seen:
-                seen += read_until(master, b"data as of", timeout_s=30)
+            # The readiness marker is the verdict sentence, not the
+            # as-of line: the diff painter only repaints changed
+            # cells, so the as-of line can arrive split (no contiguous
+            # `data as of`), while the verdict replaces the waiting
+            # sentence wholesale.
+            seen += read_until_pattern(
+                master,
+                gap_pattern(b"7 things need you"),
+                timeout_s=30,
+            )
             seen = self._drain(master, seen)
             self.assertIn(
                 b"\x1b[9;1H\x1b[7m",
@@ -944,6 +1048,252 @@ class TuiSmoke(unittest.TestCase):
                     lflag & termios.ECHO and lflag & termios.ICANON,
                     f"raw mode is off after signal {signum}: echo and canonical mode are back",
                 )
+
+    def test_second_start_reads_the_copy_the_first_start_wrote(self):
+        """A copy the TUI writes reads back on the next start.
+
+        No planted file: the first start polls live against the stub
+        and writes the copy itself; the second start renders `saved
+        copy` within one second. This is the write/read round trip
+        through the real binary: a body the writer wraps so the
+        reader rejects it (never read back) fails here.
+        """
+        from korapy import paths
+
+        port = self._stub_port()
+        addr = f"127.0.0.1:{port}"
+
+        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
+        self.addCleanup(shutil.rmtree, cache, True)
+        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
+
+        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
+        try:
+            read_until(master, ENTER_ALTERNATE)
+            read_until(master, b"data as of", timeout_s=30)
+            deadline = time.monotonic() + 10
+            while not os.path.isfile(saved) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(
+                os.path.isfile(saved),
+                "the first live start writes the saved copy",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            self.assertEqual(code, 0, "the first start quits cleanly")
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        started = time.monotonic()
+        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
+        try:
+            seen = read_until(master, ENTER_ALTERNATE, timeout_s=20)
+            if b"saved copy" not in seen:
+                seen += read_until(master, b"saved copy", timeout_s=10)
+            elapsed = time.monotonic() - started
+            self.assertLess(
+                elapsed,
+                1.0,
+                f"the second start renders the written copy in under one second, took {elapsed:.2f}s",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "the second start quits cleanly")
+
+    def test_keys_work_while_the_first_request_pends(self):
+        """Keys, not the first request, own the event loop at start.
+
+        The stub sleeps 8 s before answering a snapshot while a valid
+        saved copy is planted, so the first request outlasts the 5 s
+        read timeout. `Tab` then `?` go out at once: the help overlay
+        must paint before the slow sentence does. A loop blocked on
+        the first poll would hold both keys until the timeout, so the
+        slow sentence would land first. Input rides one channel in
+        order, so the help overlay proves the earlier `Tab` folded
+        too.
+        """
+        import json
+        import shutil
+        import tempfile
+
+        from korapy import paths
+
+        class SlowSnapshotStub(StubHandler):
+            def do_GET(self):
+                if self.path == "/v1/snapshot":
+                    time.sleep(8)
+                super().do_GET()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowSnapshotStub)
+        server.daemon_threads = True
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        addr = f"127.0.0.1:{port}"
+
+        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
+        self.addCleanup(shutil.rmtree, cache, True)
+        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
+        os.makedirs(os.path.dirname(saved))
+        os.chmod(os.path.dirname(saved), 0o700)
+        body = json.loads(FIXTURE.read_bytes())
+        api, schema = built_pair()
+        with open(saved, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "api": api,
+                    "schema_version": schema,
+                    "built_at": int(time.time()),
+                    "body": body,
+                },
+                handle,
+            )
+        os.chmod(saved, 0o600)
+
+        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
+        try:
+            seen = read_until(master, ENTER_ALTERNATE, timeout_s=20)
+            if b"saved copy" not in seen:
+                seen += read_until(master, b"saved copy", timeout_s=10)
+            os.write(master, b"\t?")
+            pressed = time.monotonic()
+            # The help line can reach the screen split anywhere
+            # (the diff painter only repaints changed cells), so the
+            # needle tolerates SGR/cursor-move gaps instead of
+            # requiring the contiguous phrase.
+            seen += read_until_pattern(
+                master,
+                gap_pattern(b"every version 1 key"),
+                timeout_s=10,
+            )
+            reacted = time.monotonic() - pressed
+            self.assertLess(
+                reacted,
+                0.3,
+                f"keys act while the first request pends, took {reacted:.2f}s",
+            )
+            self.assertNotIn(
+                b"Server slow",
+                seen,
+                "the help overlay paints before the pending request times out",
+            )
+            os.write(master, b"\x1b")
+            time.sleep(0.5)
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q still quits after the help overlay")
+
+    def test_saved_copy_starts_instantly_while_the_server_builds(self):
+        """The saved copy renders at once, labelled with its age.
+
+        The stub sleeps 8 s before answering a snapshot (a large
+        board still building, past the 5 s read timeout), but a
+        valid saved copy for this address renders in under one
+        second with `saved copy`. The timed-out first request adds
+        the slow sentence beside the saved line while the copy stays
+        on screen: no live answer replaces it, and the copy never
+        passes for live data.
+        """
+        import json
+        import shutil
+        import tempfile
+
+        from korapy import paths
+
+        class SlowSnapshotStub(StubHandler):
+            def do_GET(self):
+                if self.path == "/v1/snapshot":
+                    time.sleep(8)
+                super().do_GET()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowSnapshotStub)
+        server.daemon_threads = True
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        addr = f"127.0.0.1:{port}"
+
+        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
+        self.addCleanup(shutil.rmtree, cache, True)
+        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
+        os.makedirs(os.path.dirname(saved))
+        os.chmod(os.path.dirname(saved), 0o700)
+        body = json.loads(FIXTURE.read_bytes())
+        api, schema = built_pair()
+        with open(saved, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "api": api,
+                    "schema_version": schema,
+                    "built_at": int(time.time()),
+                    "body": body,
+                },
+                handle,
+            )
+        os.chmod(saved, 0o600)
+
+        proc, master = self._spawn_tui(port, extra_env={"KORAPY_CACHE": cache})
+        try:
+            # The startup draw can ride in on the same pty read as
+            # the alternate-screen switch; keep those bytes, or the
+            # copy below waits for the next full redraw after the
+            # first request times out.
+            started = time.monotonic()
+            seen = read_until(master, ENTER_ALTERNATE, timeout_s=20)
+            if b"saved copy" not in seen:
+                seen += read_until(master, b"saved copy", timeout_s=10)
+            elapsed = time.monotonic() - started
+            self.assertLess(
+                elapsed,
+                1.0,
+                f"the saved copy renders in under one second, took {elapsed:.2f}s",
+            )
+            self.assertIn(
+                b"(saved)",
+                seen,
+                "every row carries the saved mark",
+            )
+            # The 8 s build outlasts the 5 s read timeout, so the
+            # first request times out: the slow sentence lands beside
+            # the saved line and the copy stays, with no live `data
+            # as of` header replacing it.
+            slow = read_until(master, b"Server slow", timeout_s=25)
+            rest = self._drain(master, b"")
+            self.assertIn(
+                b"saved copy",
+                slow + rest,
+                "the timed-out first request keeps the copy on screen",
+            )
+            self.assertNotIn(
+                b"data as of",
+                slow + rest,
+                "no live header replaces the copy while the server builds",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        self.assertEqual(code, 0, "q still quits while the copy shows")
 
 
 if __name__ == "__main__":

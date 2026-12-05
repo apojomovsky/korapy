@@ -472,7 +472,9 @@ rejected now. The shipped service kills a pass hung past 900 seconds
 pass start that old with no pass end. The shipped service also starts
 the failure reporter through `OnFailure=`, so a loop that keeps
 failing records a failed-pass episode even when the loop cannot
-report itself. Units installed before that reporter existed still
+report itself. A pass that only lost the single-instance race (exit
+2) stays quiet while the holder still runs instead of re-announcing
+the last failure. Units installed before that reporter existed still
 start passes but never report their failures: `korapy doctor` warns
 on the `drive-timer` row, and a reinstall fixes it. Passes
 never install the timer themselves; installing is an explicit operator

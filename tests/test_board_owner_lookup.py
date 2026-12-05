@@ -491,8 +491,8 @@ class DoctorResolvesUserOwnedBoardTest(unittest.TestCase):
 class TwoAliasCallerTagTest(unittest.TestCase):
     """The threaded caller tag reaches every two-alias read line.
 
-    ``_two_alias_data`` takes the same ``caller`` tag
-    ``graphql_with_reset_wait`` does (default ``"drive"``): the logged
+    ``_two_alias_data`` takes the ``caller`` tag every board read
+    threads (default ``"board"``): the logged
     line and the reset read share it, so per-caller attribution stays
     whole on the schema, title and provision two-alias reads.
     """

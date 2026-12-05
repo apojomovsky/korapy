@@ -128,6 +128,7 @@ FAIL_SERVICE_NAME = drivestate.FAIL_SERVICE_NAME
 TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
 timer_state = drivestate.timer_state
 production_repo_maps = repomaps.production_repo_maps
+resolved_entries = repomaps.resolved_entries
 is_project_maps = repomaps.is_project_maps
 tracker_key = repomaps.tracker_key
 project_tracker_key = repomaps.project_tracker_key
@@ -1243,8 +1244,10 @@ def fail_service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
     it only ever runs after a pass failed. It reads the last pass end
     from the journal and records a failed-pass episode through the
     same announce path as a starved fleet; a pass end of 0 or 1 (or no
-    newer pass end at all) exits 1 with nothing recorded. No `[Install]`
-    section: nothing ever enables it, only the failure hook starts it.
+    newer pass end at all) exits 1 with nothing recorded, as does a
+    lock-contended pass (exit 2 writes no pass end) whose holder still
+    runs. No `[Install]` section: nothing ever enables it, only the
+    failure hook starts it.
     """
     return (
         "[Unit]\n"
@@ -2949,7 +2952,9 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
     does not load, contributes no claim: the project, repo and quota
     rows already carry those failures. `resolved` maps each registered
     root to its already-resolved entries (every root in `registered`
-    must have one); with none, the builder resolves its own.
+    must have one; a root with no entry is the problem string naming
+    it, never a bare KeyError; with none, the builder resolves its
+    own.
     """
     claims = []
     for project in registered:
@@ -2962,7 +2967,10 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
             if problem is not None or entries is None:
                 return None
         else:
-            entries = resolved[project.root]
+            try:
+                entries = repomaps.resolved_entries(resolved, project.root)
+            except settings.SettingsError as err:
+                return str(err)
         for name, (tracker_repo, _ops) in entries.items():
             try:
                 label = settings.load(root=project.root, repo=name)["board.hold_label"]
@@ -3085,6 +3093,7 @@ def _gate_all(
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
+    sync_failed_repos=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -3171,6 +3180,12 @@ def _gate_all(
     lookups on its rows, and the main loop reports the conflict and
     skips the project, so no row is selected or gated under the
     shared fallback label. None reads as no disputes.
+    `sync_failed_repos` (None gates every row, as the plan pass
+    does: it syncs nothing) names the repos whose rows are
+    unverified this pass: permits still gate so a fresh row can prove
+    itself through the fail-closed claim path, but every skip verdict
+    for such a row carries an unverified marker, so no skip reads as
+    current for a row the pass refused to decide from.
     Nothing is written.
     """
     if driven is None:
@@ -3480,6 +3495,15 @@ def _gate_all(
         )
         if suffix:
             verdict = replace(verdict, reason=verdict.reason + suffix)
+        if verdict.verdict == "skip" and _repo_unverified(
+            (
+                candidate.request.repo
+                if candidate.request is not None
+                else (candidate.row.repo if candidate.row is not None else "")
+            ),
+            sync_failed_repos,
+        ):
+            verdict = replace(verdict, reason=f"{verdict.reason}; sync failed, row unverified")
         if verdict.code == admission.TOTAL_FULL:
             stop_starts = True
         gated_rows.append(verdict)
@@ -3844,7 +3868,9 @@ def production_operators(registered, git, *, resolved=None):
     registered root to its already-resolved `{name: (tracker repo,
     operators)}` entries: with it the pass shares its one resolution
     instead of resolving again (every root in `registered` must have
-    an entry); with none, the builder resolves its own. Returns
+    an entry; a root with no entry is `(None, problem)` naming it,
+    never a bare KeyError; with none, the builder resolves its own.
+    Returns
     (mapping, None), or (None, problem) on the first configuration
     error: a root that does not resolve, or two projects mapping one
     tracker repo with different operator lists (judged through the
@@ -3867,7 +3893,10 @@ def production_operators(registered, git, *, resolved=None):
             if problem is not None:
                 return None, problem
         else:
-            entries = resolved[project.root]
+            try:
+                entries = repomaps.resolved_entries(resolved, project.root)
+            except settings.SettingsError as err:
+                return None, str(err)
         for name, (tracker_repo, ops) in entries.items():
             claims.append((project.name, name, tracker_repo, ops))
             if tracker_repo not in mapping:
@@ -4086,10 +4115,9 @@ def sync_all(
     (None spends uncapped) stops the walk
     between repos once the pass spent its ``drive.rest_max_calls``
     budget: skipped repos keep their rows and their cursors, so the
-    rest carries to the next pass. A budget-skipped repo is not marked
-    failed, so the scans still decide from its kept rows that pass;
-    under chronic saturation those trailing repos age without bound
-    while the scans decide on them. ``driven`` (None walks every repo
+    rest carries to the next pass. A budget-skipped repo counts as
+    failed, so the scans refuse its kept rows that pass instead of
+    deciding from them. ``driven`` (None walks every repo
     with cached rows in name order, exactly as before) switches the
     walk to project mode: ``{project name: tracker repos it drives}``
     through the one ``driven_repos`` resolver, visited project by
@@ -4122,12 +4150,15 @@ def sync_all(
     store and refused kinds alike, printed but never counted toward an
     exit, like adopt and status errors). The tenth element names the
     repos whose feed or board step failed with a tracker outage, whose
-    feed or board read was refused, or that have no tracker at all: a
+    feed or board read was refused, that have no tracker at all, or
+    that the spent REST budget skipped: a
     failed repo keeps its rows and its
     cursor (that
     is `sync_repo`'s contract) and the pass moves on to the next repo,
-    so those rows are unverified this pass and the release and stuck
-    steps refuse them instead of deciding from them. A refused read
+    so those rows are unverified this pass: the release and stuck
+    steps refuse them instead of deciding from them, and the gate
+    marks their skips unverified instead of printing them as
+    current. A refused read
     still exits 1, never 3: the tracker answered. But a refused feed
     or board read verifies nothing, so its repo counts as failed; a
     listing that rejects every pass would otherwise age rows without
@@ -4182,8 +4213,9 @@ def sync_all(
     for project, _repo in targets:
         outstanding[project] = outstanding.get(project, 0) + 1
     skipped: set = set()
-    for project, repo in targets:
+    for index, (project, repo) in enumerate(targets):
         if rest_budget is not None and rest_budget.exhausted:
+            failed.update(other for _, other in targets[index:])
             break
         slice_budget = (project_budgets or {}).get(project)
         if project in skipped:
@@ -4424,32 +4456,36 @@ def _repo_unverified(repo, sync_failed_repos) -> bool:
     """Whether `repo`'s rows are unverified this pass.
 
     The one predicate every non-claim decision reads: a repo whose
-    sync step failed (a tracker outage, or no tracker to sync from)
-    keeps its old rows and its old cursor, so orphan release, stuck
-    handling and the finished-holder capture refuse those rows
-    instead of deciding from a world that may have changed. Fresh
-    claims need no check here: `refresh_row` already fails closed on
-    a stale row.
+    sync step failed (a tracker outage, a refused feed or board read,
+    no tracker to sync from, or a REST budget that ran out before its
+    turn) keeps its old rows and its old cursor, so orphan release,
+    stuck handling and the finished-holder capture refuse those rows
+    instead of deciding from a world that may have changed, while the
+    gate marks their skips unverified instead of printing them as
+    current. Fresh claims need no check here: `refresh_row` already
+    fails closed on a stale row.
     """
     return sync_failed_repos is not None and repo in sync_failed_repos
 
 
-def _refused_repos_with_rows(store, sync_failed_repos) -> list:
-    """Sorted failed repos still holding rows, for the refusal lines.
+def _refused_repos_with_claims(store, sync_failed_repos) -> list:
+    """Sorted failed repos still holding claims, for the refusal lines.
 
     One resolver for which unverified repos a step actually refused:
-    the intersection of the failed set with the repos holding rows.
-    The listing parses no row JSON, so one corrupt row cannot hide
-    the healthy repos; when even the listing fails, every failed repo
-    is reported so the step still fails visibly.
+    the intersection of the failed set with the repos holding decided
+    claims. A failed repo with rows but no claims has nothing kept,
+    so the step stays silent for it instead of printing a "claims
+    kept" line over nothing at stake. One statement reads the whole
+    claim table; when even that listing fails, every failed repo is
+    reported so the step still fails visibly.
     """
     if not sync_failed_repos:
         return []
     try:
-        present = set(store.repos())
+        held = {repo for (repo, _number) in store.claims_all()}
     except (board.StoreError, sqlite3.Error):
         return sorted(sync_failed_repos)
-    return sorted(set(sync_failed_repos) & present)
+    return sorted(set(sync_failed_repos) & held)
 
 
 def _orphan_claims(
@@ -4520,8 +4556,9 @@ def release_orphans(
     """Release every provably-dead claim, one logbook line each.
 
     Rows in `sync_failed_repos` are refused with one logbook line per
-    repo, claims kept: their repo's sync step failed, so the rows are
-    unverified this pass. Returns the released count. The scan runs first, through the
+    claim-holding repo, claims kept: their repo's sync step failed, so
+    the rows are unverified this pass. Returns the released count. The
+    scan runs first, through the
     shared retry policy; each found claim's agent and epoch then go
     straight from the scan into `Store.release`, which releases
     only on a matching agent plus epoch and raises `Claimed`
@@ -4551,7 +4588,7 @@ def release_orphans(
         finished=finished,
         sync_failed_repos=sync_failed_repos,
     )
-    for repo in _refused_repos_with_rows(store, sync_failed_repos):
+    for repo in _refused_repos_with_claims(store, sync_failed_repos):
         print(f"orphan recovery refused {repo}: sync failed, claims kept", file=out)
     released = 0
     for claim in orphans:
@@ -5307,7 +5344,7 @@ def _capture_finished_holders(
     Both passes read this capture: the launching pass before any
     reviewer takes over, the plan pass to show the verdicts the real
     pass would print. Rows in `sync_failed_repos` are refused with one
-    log line per repo, so the reviewer takeover waits for a later pass
+    log line per claim-holding repo, so the reviewer takeover waits for a later pass
     instead of deciding from unverified rows. A missing state map reads
     as nothing finished.
     A persistent store failure skips the capture with one log line and
@@ -5326,7 +5363,7 @@ def _capture_finished_holders(
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: finished holder capture skipped ({problem})", file=err)
         return {}
-    for repo in _refused_repos_with_rows(store, sync_failed_repos):
+    for repo in _refused_repos_with_claims(store, sync_failed_repos):
         print(f"korapy drive: finished holder capture refused {repo}: sync failed", file=err)
     return captured
 
@@ -5605,7 +5642,8 @@ def handle_stuck(
     with a dead unit releases through the eligibility re-check above.
     Rows in `sync_failed_repos` never enter the sweep: their repo's
     sync step failed, so the rows are unverified this pass and one
-    logbook line per repo reports the refusal with every claim kept.
+    logbook line per claim-holding repo reports the refusal with every
+    claim kept.
     In hub mode `hub_epoch_of` maps
     (repo, number) to the hub row's fencing epoch (None when the hub
     shows no row); a local epoch the hub superseded skips instead of
@@ -5649,7 +5687,7 @@ def handle_stuck(
     budgets = load_restarts(restarts_path) if restarts_path is not None else {}
     restarted = 0
     capped = False
-    for repo in _refused_repos_with_rows(store, sync_failed_repos):
+    for repo in _refused_repos_with_claims(store, sync_failed_repos):
         print(f"{repo}: sync failed, stuck handling refused, claim kept", file=out)
     for item in _stuck_rows(store, sync_failed_repos=sync_failed_repos):
         try:
@@ -5998,12 +6036,7 @@ def driven_repos(project, *, resolved=None, git=None):
     against a guess. A root with no entries drives nothing.
     """
     if resolved is not None:
-        try:
-            entries = resolved[project.root]
-        except KeyError:
-            raise settings.SettingsError(
-                f"{project.root}: no resolved [[repo]] entries for this root"
-            ) from None
+        entries = repomaps.resolved_entries(resolved, project.root)
         return frozenset(tracker for _name, (tracker, _ops) in entries.items())
     runner = syncli._git if git is None else git
     return frozenset(syncli.root_short_map(project.root, runner).values())
@@ -8356,6 +8389,8 @@ def reclaim_sweep(
     live,
     list_worktrees,
     worktrees_setting,
+    entries_fn=None,
+    live_fn=None,
     env=None,
     gc_plan=None,
     pr_index_fn=None,
@@ -8389,10 +8424,19 @@ def reclaim_sweep(
     note, and the git runner); all three or none, else the sweep
     refuses: with none the worktree phase is skipped, like a checkout
     with no ticket rules. An image rule with no listing seams refuses
-    loudly through `hygiene.plan`. A root whose rules are unusable is
-    skipped with a note; other roots still sweep. Roots sharing ground
-    across different ops roots are all skipped: one tree never sweeps
-    under two owners.
+    loudly through `hygiene.plan`. Each due root's worktrees are
+    re-listed just before `hygiene.apply` with freshly resolved live
+    tags, so a reappeared worktree is kept with its fresh reason.
+    `entries_fn` and `live_fn` are the optional apply-time readers for
+    the other two snapshots: when set, the sweep re-reads both after
+    planning and just before `hygiene.apply`, so a reopened entry or
+    a unit started since the plan is kept too; without them the plan
+    snapshot stands (the `drive reclaim` verb's single pass). A
+    re-read that finds the registry unreadable keeps every due row:
+    nothing is proven.
+    A root whose rules are unusable is skipped with a note; other
+    roots still sweep. Roots sharing ground across different ops
+    roots are all skipped: one tree never sweeps under two owners.
     """
     if max_paths <= 0:
         return ReclaimOutcome([], [], (), False)
@@ -8545,6 +8589,12 @@ def reclaim_sweep(
     if not removed and not ordered:
         return ReclaimOutcome([], kept, tuple(notes), True)
     wanted = set(ordered)
+    apply_entries = entries_fn() if entries_fn is not None else entries
+    apply_live = live_fn() if live_fn is not None else live
+    if apply_entries is None:
+        for row in ordered:
+            kept.append((row.path, "registry unreadable at apply"))
+        return ReclaimOutcome(removed, kept, tuple(notes), True)
     remove = make_remove(
         [
             hroot
@@ -8553,10 +8603,16 @@ def reclaim_sweep(
         ]
         + wt_roots_all
     )
-    for root, rules, hroots, rows, listing, pairs in planned:
+    for root, rules, hroots, rows, _listing, _pairs in planned:
         due = [row for row in rows if row in wanted]
         if not due:
             continue
+        listing = list_worktrees(root, worktrees_setting)
+        pairs = (
+            None
+            if listing.failed
+            else [pair for pair in listing.pairs if os.path.realpath(pair[0]) not in gone]
+        )
         live_tags = hygiene.root_live_tags(
             root,
             rules,
@@ -8570,8 +8626,8 @@ def reclaim_sweep(
             roots=hroots,
             now=now,
             scan=scan,
-            entries=entries,
-            live=live,
+            entries=apply_entries,
+            live=apply_live,
             worktrees=pairs,
             mains=list(listing.mains),
             remove=remove,
@@ -8617,7 +8673,9 @@ def _maybe_reclaim(
     deleted). The registry entries and live set are read lazily
     through `entries_fn` and `live_fn`, only once the sweep is due, so
     a skipped pass costs no host reads; an unreadable registry (None)
-    skips the sweep, since nothing is proven. A finished ticket sweeps
+    skips the sweep, since nothing is proven, and the sweep re-reads
+    both just before applying, so an entry reopened or a unit started
+    mid-sweep is kept. A finished ticket sweeps
     at once; otherwise the stamp in `state_path` gates the period,
     defaulting to `reclaim.every_s` (with no stamp the sweep runs
     once, then the stamp gates the period). The listing and tag
@@ -8670,6 +8728,8 @@ def _maybe_reclaim(
             live=live_fn(),
             list_worktrees=list_worktrees,
             worktrees_setting=worktrees_setting,
+            entries_fn=entries_fn,
+            live_fn=live_fn,
             env=env,
             gc_plan=gc_plan,
             pr_index_fn=pr_index_fn,
@@ -10516,6 +10576,7 @@ def _launching_pass_body(
             worker_resumes=worker_resumes,
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
+            sync_failed_repos=failed_repos,
         )
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
@@ -11284,10 +11345,15 @@ def cmd_note_failure(
     fleet (a stale pass start older than the pass start timeout with no
     newer pass end reads as a death with no exit); 0 or 1 clears a
     failed-pass episode and stays quiet, like any other pass end with
-    nothing new. Returns 0 when an episode was recorded, 1 when there
-    was nothing to do, 4 when the journal or the notify state cannot be
-    read. `send` (None prints the text to stderr) and `now` are the
-    test seams; production resolves the journal, the state file and the
+    nothing new. A lock-contended pass (exit 2) writes no pass end, so
+    when the hook fires for one while the lock holder still runs (a
+    pass start newer than the last end, still inside the start
+    timeout), the hook stays quiet without touching the episode
+    instead of re-announcing a stale failure end. Returns 0 when an
+    episode was recorded, 1 when there was nothing to do, 4 when the
+    journal or the notify state cannot be read. `send` (None prints
+    the text to stderr) and `now` are the test seams; production
+    resolves the journal, the state file and the
     `starvation.renotify` window from the host.
     """
     _ = args
@@ -11312,7 +11378,12 @@ def cmd_note_failure(
             renotify_s = starve.DEFAULT_RENOTIFY_S
     outcome = None
     if end is not None:
-        outcome = ("failed", end) if end["exit"] not in (0, 1) else ("quiet", end)
+        if end["exit"] not in (0, 1):
+            if dangling is not None and moment - dangling <= drivestate.SERVICE_TIMEOUT_START_SEC:
+                return NO
+            outcome = ("failed", end)
+        else:
+            outcome = ("quiet", end)
     elif dangling is not None and moment - dangling > drivestate.SERVICE_TIMEOUT_START_SEC:
         outcome = ("died", {"at": dangling, "exit": None})
     if outcome is None:

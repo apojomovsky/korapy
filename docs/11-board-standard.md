@@ -327,7 +327,8 @@ without a table, so neither can exist in the bootstrap states
 provisioning exists for. A small factory beside
 `trackers.production_trackers`, `production_board_provisioner(*, run=None, pacer=None)`,
 builds the provisioner the same way `build_tracker` wires board mode
-(the raw `gh` runner; GraphQL is paced through the shared bucket) and
+(the raw `gh` runner, whose reader paces its own GraphQL and per-item
+REST through the shared bucket) and
 is the one production wiring. `githubcli.cmd_setup` passes it into
 `setup_root` as an injected `provisioner_factory` seam, as part of the
 setup wiring restructure below; tests inject a fake. Mutations go through

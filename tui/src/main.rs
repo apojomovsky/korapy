@@ -35,6 +35,12 @@ struct Config {
     color: String,
     version: bool,
     help: bool,
+    /// `--no-saved-copy`: never read or write the saved copy (shared
+    /// machines). The `KORAPY_TUI_NO_SAVED_COPY=1` environment value
+    /// disables it the same way.
+    no_saved_copy: bool,
+    /// `--verbose`: one debug line per ignored saved copy.
+    verbose: bool,
 }
 
 /// The `--help` text: every version 1 flag, matching `tui/README.md`.
@@ -43,7 +49,7 @@ fn help_text() -> String {
         "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
         String::new(),
         "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]".to_string(),
-        "                   [--theme dark|light|auto] [--color auto|16|256|truecolor]".to_string(),
+        "                   [--theme dark|light|auto] [--no-saved-copy] [--verbose]".to_string(),
         "                   [--version] [--help]".to_string(),
         String::new(),
         "Flags:".to_string(),
@@ -67,11 +73,16 @@ fn help_text() -> String {
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
         "                    pick the theme (default auto)".to_string(),
-        "  --color auto|16|256|truecolor".to_string(),
-        "                    colour depth (default auto: 16 named colours,".to_string(),
-        "                    truecolor on COLORTERM=truecolor or 24bit)".to_string(),
+        "  --no-saved-copy   never read or write the saved copy".to_string(),
+        "  --verbose         one debug line per ignored saved copy".to_string(),
         "  --version         print the crate version and the built-for pair".to_string(),
         "  --help            print this help and exit".to_string(),
+        String::new(),
+        "Saved copies: after every good snapshot the TUI writes one saved".to_string(),
+        "copy per server address under the cache dir, and starts from the".to_string(),
+        "last one labelled with its age (`saved copy, 4m`) before the".to_string(),
+        "first request answers. `KORAPY_TUI_NO_SAVED_COPY=1` disables".to_string(),
+        "every saved-copy read and write (shared machines).".to_string(),
         String::new(),
     ]
     .join("\n")
@@ -101,6 +112,8 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         color: "auto".to_string(),
         version: false,
         help: false,
+        no_saved_copy: false,
+        verbose: false,
     };
     let mut i = 1;
     while i < argv.len() {
@@ -120,6 +133,8 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
             }
             "--plain" => config.plain = true,
             "--ascii" => config.ascii = true,
+            "--no-saved-copy" => config.no_saved_copy = true,
+            "--verbose" => config.verbose = true,
             "--theme" => {
                 i += 1;
                 let value = argv.get(i).ok_or("missing value for --theme")?;
@@ -326,6 +341,136 @@ fn note_version_seen(state: &mut VersionBackoff, done: Instant, fingerprint: &st
     state.next = done + Duration::from_secs(state.interval_s);
 }
 
+/// The saved-copy keeper: the flag, the environment opt-out and the
+/// last write time in one place. Nothing reads or writes the file
+/// when `--no-saved-copy` or `KORAPY_TUI_NO_SAVED_COPY=1` is set.
+struct Saver {
+    enabled: bool,
+    verbose: bool,
+    last: Option<Instant>,
+    env: korapy_tui::saved::Env,
+}
+
+impl Saver {
+    fn new(config: &Config) -> Saver {
+        let env = korapy_tui::saved::Env::live();
+        Saver {
+            enabled: !config.no_saved_copy && !korapy_tui::saved::disabled_from_env(&env),
+            verbose: config.verbose,
+            last: None,
+            env,
+        }
+    }
+
+    /// Load the valid saved copy for `addr`, if the keeper is enabled.
+    /// Every reject reads as no copy; proved-corrupt files are
+    /// already deleted by the load.
+    fn load(&self, addr: &str, now_epoch_s: u64) -> Option<(korapy_tui::model::Snapshot, u64)> {
+        if !self.enabled {
+            return None;
+        }
+        korapy_tui::saved::load(addr, &self.env, now_epoch_s, self.verbose).ok()
+    }
+
+    /// Write the saved copy for `addr` after a good snapshot, at most
+    /// once every ten seconds. A live snapshot only: the caller calls
+    /// this only for events that carried a good snapshot (see
+    /// `carried_good_snapshot`), and never while the screen shows the
+    /// saved copy, so a failed poll keeps the old build time instead
+    /// of re-dating hour-old data as fresh, and the copy never
+    /// rewrites itself. The stamp is the data's own age (see
+    /// `saved_built_at`), never the clock.
+    fn maybe_write(&mut self, addr: &str, app: &App) {
+        if !self.enabled || app.is_saved {
+            return;
+        }
+        let Some(snapshot) = app.snapshot.as_ref() else {
+            return;
+        };
+        let now = Instant::now();
+        if !korapy_tui::saved::should_write(self.last, now) {
+            return;
+        }
+        let Ok(body) = serde_json::to_value(snapshot) else {
+            return;
+        };
+        let built_at = saved_built_at(snapshot, unix_now());
+        match korapy_tui::saved::write(addr, &self.env, &body, built_at) {
+            Ok(()) => self.last = Some(now),
+            Err(e) if self.verbose => eprintln!("korapy-tui: saved copy write failed: {e}"),
+            Err(_) => {}
+        }
+    }
+}
+
+/// The build time a saved copy lands with: the snapshot's own `now`
+/// (the same basis the live header's data-as-of age uses), clamped
+/// to the clock so a server ahead of us never lands a future-dated
+/// copy; the clock when the snapshot names no time. The server keeps
+/// serving its last good build under the same ETag while rebuilds
+/// fail, so a `NotModified` (or a fresh fetch of an old build)
+/// counts as a good snapshot but must keep the data's age, not stamp
+/// the clock over it. Pure, so tests pin the stamp without the loop.
+fn saved_built_at(snapshot: &korapy_tui::model::Snapshot, clock: u64) -> u64 {
+    snapshot
+        .fleet_header
+        .as_ref()
+        .and_then(|header| header.now)
+        .map(|now| (now as u64).min(clock))
+        .unwrap_or(clock)
+}
+
+/// Whether an event carried a good snapshot: a fresh fetch, a 304
+/// proving the server still answers, or a startup probe whose first
+/// poll answered well. Only such events may refresh the saved copy:
+/// a failed poll keeps the old snapshot on screen through
+/// `note_unreachable`, and writing then would stamp the hour-old
+/// body with a fresh build time, so the next start would show
+/// `saved copy, just now` for hour-old data and the age label (the
+/// never-mistake-for-live mechanism) would lie. Pure, so the
+/// gating test shares it with the loop.
+fn carried_good_snapshot(event: &Event) -> bool {
+    match event {
+        Event::Fetched(Ok(SnapshotFetch::Fresh { .. }))
+        | Event::Fetched(Ok(SnapshotFetch::NotModified)) => true,
+        Event::Started { fetch, .. } => {
+            matches!(
+                fetch,
+                Some(Ok(SnapshotFetch::Fresh { .. } | SnapshotFetch::NotModified))
+            )
+        }
+        _ => false,
+    }
+}
+
+/// The startup probe: the blocking version check and the first
+/// snapshot poll, off the UI thread. Both answers post in one event
+/// in poll order, so the loop folds them exactly like a direct poll
+/// (a refusal, a 401 or a warning lands the same way, a down server
+/// keeps waiting until the first snapshot poll fails) and paints
+/// them in a single frame. A refused major skips the snapshot poll
+/// exactly like `run_plain` does, and the sticky guard in
+/// `note_fetch` and `update` drops every later snapshot answer, so
+/// refused fleet data is never rendered. Keys, resize and redraw
+/// work the whole time: nothing here ever runs on the event loop.
+fn spawn_startup(tx: Sender<Event>, client: Client) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let version = client.version().ok();
+        let refused = version.as_ref().is_some_and(|doc| {
+            matches!(
+                app::check_version(doc),
+                app::VersionCheck::ApiMismatch { .. }
+            )
+        });
+        let fetch = if refused {
+            None
+        } else {
+            Some(client.snapshot(None))
+        };
+        let _ = tx.send(Event::Started { version, fetch });
+    })
+}
+
 /// The fetch worker: owns the poll timer and feeds answers into the
 /// one channel. While no API refusal holds it polls `GET
 /// /v1/snapshot`; while one holds it polls `GET /v1/version` only
@@ -369,9 +514,9 @@ fn spawn_fetcher(
         // an early wake never costs an extra call.
         let mut peek_poll = korapy_tui::peek::PeekPoll::default();
         // The first snapshot poll rides step 0 of the shared
-        // backoff: the main loop already polled once directly, so
-        // the worker waits out one capped interval before its own
-        // first poll. The cap matters: with a slow interval the
+        // backoff: the startup probe already polled once directly,
+        // so the worker waits out one capped interval before its
+        // own first poll. The cap matters: with a slow interval the
         // header counts from the capped step, and the worker must
         // wait that same step, never the bare interval.
         let mut snapshot_due =
@@ -735,217 +880,13 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     (words::down_line(words::NEVER), 3)
 }
 
-/// Whether a keypress is already waiting on stdin: the OSC 11 query
-/// never runs then, so it can never eat a keypress in flight.
-fn poll_input_pending() -> bool {
-    crossterm::event::poll(Duration::ZERO).unwrap_or(false)
-}
-
-/// Ask the terminal for its background (`OSC 11 ; ? ST`).
-fn write_osc11_query() {
-    use std::io::Write;
-    let _ = write!(std::io::stdout(), "\x1b]11;?\x1b\\");
-    let _ = std::io::stdout().flush();
-}
-
-/// One buffered OSC 11 read: the reply text when the terminal sent
-/// a complete one, and the keypress bytes stashed for the event loop
-/// when a keypress landed mid-query instead.
-struct OscRead {
-    reply: Option<String>,
-    stashed: Vec<u8>,
-}
-
-/// Read the OSC 11 reply with a 100 ms budget over the injected
-/// input: one byte at a time, stopping at the completed reply, at
-/// the timeout, or at the first byte that cannot continue one (a
-/// mid-query keypress, decided by [`theme::osc11_continues`]). That
-/// byte and its same-burst tail are stashed, never appended: the
-/// query falls back to dark and the event loop still sees the
-/// keypress. `read_byte` reports instead of waiting (`Ok(None)`
-/// when nothing arrived yet, `Err` when the handle is dead), so the
-/// budget is kept by the loop; `sleep_tick` yields between empty
-/// reads and the tests inject a no-op for it.
-fn read_osc11_reply_with(
-    timeout: Duration,
-    read_byte: &mut dyn FnMut() -> std::io::Result<Option<u8>>,
-    sleep_tick: &dyn Fn(),
-) -> OscRead {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut out: Vec<u8> = Vec::new();
-    let mut stashed: Vec<u8> = Vec::new();
-    loop {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        match read_byte() {
-            Err(_) => break,
-            Ok(None) => {
-                sleep_tick();
-                continue;
-            }
-            Ok(Some(byte)) => {
-                if !theme::osc11_continues(&out, byte) {
-                    // A keypress, not a reply byte: a trailing ESC the read
-                    // already holds opened it (a genuine reply holds an ESC
-                    // only before its `\` close, which `byte` would have
-                    // continued), so both ride to the event loop and no reply
-                    // parses from the fragment.
-                    if out.last() == Some(&0x1b) {
-                        stashed.push(0x1b);
-                        out.pop();
-                    }
-                    stashed.push(byte);
-                    // The rest of the same keypress burst (an arrow's tail)
-                    // is already waiting when the burst arrived together:
-                    // only immediately-ready bytes join, capped, so a paste
-                    // can never stall startup. Anything later stays in the
-                    // tty buffer for the input thread.
-                    while stashed.len() < 8 {
-                        match read_byte() {
-                            Ok(Some(tail)) => stashed.push(tail),
-                            _ => break,
-                        }
-                    }
-                    out.clear();
-                    break;
-                }
-                out.push(byte);
-                let text = String::from_utf8_lossy(&out);
-                if text.contains('\x07') || text.contains("\x1b\\") {
-                    break;
-                }
-                if out.len() > 64 {
-                    break;
-                }
-            }
-        }
-    }
-    let reply = if out.is_empty() {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&out).into_owned())
-    };
-    OscRead { reply, stashed }
-}
-
-/// `O_NONBLOCK | O_NOCTTY` on Linux: the query handle reports
-/// instead of waiting, and opening it never acquires a controlling
-/// terminal. Both values are stable Linux constants (`std` exposes
-/// neither toggle). A unit test below pins the `O_NONBLOCK` bit
-/// against the `O_APPEND` typo that once left the handle blocking
-/// and hung every queried startup past its budget.
-const QUERY_FLAGS: i32 = 0o4000 | 0o400;
-
-/// Open the private tty handle for the OSC 11 read: fd 0's own
-/// device first (which works with or without a controlling
-/// terminal), falling back to `/dev/tty`.
-fn open_query_tty() -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut last = None;
-    for path in ["/proc/self/fd/0", "/dev/tty"] {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(QUERY_FLAGS)
-            .open(path)
-        {
-            Ok(opened) => return Ok(opened),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.expect("at least one path was tried"))
-}
-
-/// The production OSC 11 read: the bytes come off a private tty
-/// handle opened non-blocking, never through fd 0 and never through
-/// crossterm. `crossterm::event::poll` consumes what it sees into
-/// its own reader buffer, so pairing it with a raw `read(fd 0)`
-/// would strand the reply inside crossterm and block the raw read
-/// forever; and fd 0 itself cannot go non-blocking without
-/// disturbing the event loop that runs later. The private handle
-/// carries its own flags, closes with the read, and leaves fd 0
-/// exactly as found. A tty that cannot be opened at all skips the
-/// read, like a raw mode that cannot be held: the query falls back
-/// to dark.
-fn read_osc11_reply(timeout: Duration) -> OscRead {
-    let mut tty = match open_query_tty() {
-        Ok(tty) => tty,
-        Err(_) => {
-            return OscRead {
-                reply: None,
-                stashed: Vec::new(),
-            };
-        }
-    };
-    read_osc11_reply_with(
-        timeout,
-        &mut || {
-            use std::io::Read;
-            let mut byte = [0u8; 1];
-            match (&mut tty as &mut dyn Read).read(&mut byte) {
-                Ok(1) => Ok(Some(byte[0])),
-                Ok(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "the tty closed mid-query",
-                )),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-                Err(e) => Err(e),
-            }
-        },
-        &|| std::thread::sleep(Duration::from_millis(1)),
-    )
-}
-
-/// Resolve the startup colour once: the pure decision over the
-/// environment and the flags, then (only at truecolor or 256 with
-/// the theme still undecided) the OSC 11 background query before
-/// the event loop starts, then the final decision with the answer.
-/// The query runs only when both standard streams are terminals, so
-/// a pipe or a test run never waits on it. The query holds raw mode
-/// around the write and the read: in cooked mode the tty echoes the
-/// terminal's reply onto the main screen (caret notation on a pty)
-/// and canonical mode withholds reply bytes until a newline, so the
-/// read would time out and the leftover bytes would land in the
-/// event loop as keypresses (a `:` opening the command line). The
-/// guard drops on every path below, leaving the terminal exactly as
-/// found; a terminal that cannot enter raw mode skips the query and
-/// falls back to dark instead of risking a cooked read. Returns the
-/// decision, the stored `:theme auto` answer beside it, and any
-/// keypress bytes the query stashed (the interactive loop replays
-/// them first, so a key typed mid-query is never eaten; `--plain`
-/// drops them with the loop it never runs).
-fn startup_color(color_flag: &str, theme_flag: &str) -> (theme::ColorChoice, Theme, Vec<u8>) {
-    let env = theme::ColorEnv::from_std();
-    let first = theme::decide_color(&env, color_flag, theme_flag, theme::OscAnswer::Unknown);
-    let stashed = std::cell::RefCell::new(Vec::new());
-    let answer = if first.query_background
-        && std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-    {
-        match terminal::RawModeGuard::take() {
-            Ok(_raw) => {
-                theme::query_background_color(&poll_input_pending, &write_osc11_query, &|wait| {
-                    let read = read_osc11_reply(wait);
-                    stashed.borrow_mut().extend(read.stashed);
-                    read.reply
-                })
-            }
-            Err(_) => theme::OscAnswer::Unknown,
-        }
-    } else {
-        theme::OscAnswer::Unknown
-    };
-    let choice = theme::decide_color(&env, color_flag, theme_flag, answer);
-    let auto_theme = theme::decide_color(&env, color_flag, "auto", answer).theme;
-    (choice, auto_theme, stashed.into_inner())
-}
-
 fn run_plain(
     client: &Client,
     ascii: bool,
-    choice: &theme::ColorChoice,
+    theme: Theme,
     auto_theme: Theme,
     poll_s: u64,
+    saver: &mut Saver,
 ) -> i32 {
     // The startup triple resolves once here: the flag, the theme
     // and the colour depth all land in `App`, and the draw paths
@@ -994,6 +935,9 @@ fn run_plain(
     // (`note_fetch` keeps it); a schema that moved between the two
     // reads re-checks the version route now, like the loop does.
     run_plain_poll(client, &mut app);
+    // A good plain poll refreshes the saved copy for the next
+    // interactive start; `--plain` never reads it.
+    saver.maybe_write(client.addr(), &app);
     let (line, code) = plain_result(&app, ascii);
     println!("{line}");
     code
@@ -1026,16 +970,28 @@ fn main() {
             std::process::exit(4);
         }
     };
-    // The colour decision resolves once here (the flags, then the
-    // environment, then the OSC 11 background query only at
-    // truecolor or 256 with the theme still undecided), and the
-    // ASCII fallback with it. Nothing is persisted: every launch
-    // re-reads the flags and the environment, then the stored `App`
-    // facts carry the session. The panic hook and the signal watcher
-    // install before the colour query, not after it: the query holds
-    // raw mode for up to 100 ms, and a panic or a signal inside that
-    // window must still restore the terminal instead of leaving raw
-    // mode on.
+    // The `auto` answer resolves once from `COLORFGBG`; the flag
+    // maps purely over it, the colour depth resolves once too, and
+    // the ASCII fallback with it. Nothing is persisted: every
+    // launch re-reads the flag and the environment, then the
+    // stored `App` facts carry the session.
+    let auto_theme = theme::detect_auto();
+    let theme = theme::resolve_theme(&config.theme, auto_theme);
+    let depth = theme::detect_depth();
+    let auto_ascii = theme::auto_ascii();
+    let plain = config.plain || !std::io::stdout().is_terminal();
+    if plain {
+        let mut saver = Saver::new(&config);
+        std::process::exit(run_plain(
+            &client,
+            config.ascii,
+            theme,
+            auto_theme,
+            config.poll_s,
+            &mut saver,
+        ));
+    }
+
     terminal::install_panic_hook();
     // SIGTERM, SIGHUP and SIGINT kill without running `Drop`, so the
     // watcher restores the terminal first and the process exits with
@@ -1072,6 +1028,17 @@ fn main() {
         }
     };
 
+    // The terminal the loop draws: created before any network, so
+    // a saved copy renders at once even while the server is still
+    // building its first answer.
+    let mut terminal =
+        match ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())) {
+            Ok(terminal) => terminal,
+            Err(e) => {
+                eprintln!("korapy-tui: cannot take the terminal: {e}");
+                std::process::exit(3);
+            }
+        };
     let mut app = App {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
@@ -1095,25 +1062,30 @@ fn main() {
     if let Ok((width, height)) = crossterm::terminal::size() {
         let _ = app::update(&mut app, Event::Resize { width, height });
     }
-    // The startup version check runs here too (design 2.4): a
-    // refusal, a 401 or a warning lands in the footer, a down
-    // server keeps the waiting footer until the first snapshot
-    // poll fails, which flips it to the cold down state naming
-    // the tried address while the loop below retries.
-    // A refusal skips the snapshot poll exactly like `run_plain`
-    // does and keeps the refusal footer: the sticky guard in `note_fetch`
-    // and `update` drops every later snapshot answer, so refused
-    // fleet data is never rendered. The worker starts in version-only
-    // mode on this path and returns to snapshot polls once the server
-    // reports a compatible major again.
-    let startup = startup_version(&client, &mut app);
+    let mut saver = Saver::new(&config);
+    // Before the first request, a valid saved copy for this address
+    // renders at once with its age, so the start feels instant
+    // whatever the server does. The copy is the first full paint,
+    // so its words land contiguously; with no copy the first paint
+    // stays the first answer, exactly like a start with no copy on
+    // disk. Either way the loop below owns every later draw, so
+    // keys, resize and redraw all work while the first request is
+    // still pending.
+    if let Some((snapshot, built_at)) = saver.load(client.addr(), unix_now()) {
+        let now = unix_now();
+        app.apply_saved(snapshot, built_at, now);
+        let _ = render::draw_home(&mut terminal, &app, config.ascii);
+    }
     // The one ETag owner both poll paths share: the worker re-reads
     // it before every poll, and the main loop mirrors `App.etag`
     // into it after every event (see below).
     let etag_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // The one refusal owner the worker reads: while an API-major
-    // refusal holds, the worker polls the version route only.
-    let refused = Arc::new(AtomicBool::new(matches!(startup, Startup::Refused(_))));
+    // refusal holds, the worker polls the version route only. The
+    // startup probe sets it through the first version event, so the
+    // worker starts in snapshot mode and switches to version-only
+    // only once the refusal folds, exactly like a mid-run refusal.
+    let refused = Arc::new(AtomicBool::new(false));
     // T3: the one peek owner the worker reads. The main loop mirrors
     // the resolved ask into it after every event (see below); the
     // worker fetches only while it names a target, so an empty fleet
@@ -1125,34 +1097,6 @@ fn main() {
     // itself, so a silent server blocks the worker thread, never
     // the event loop and its ticker.
     let peek_refresh: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>> = Arc::new(Mutex::new(None));
-    match startup {
-        Startup::Refused(_) => {}
-        Startup::Go | Startup::Down | Startup::WrongToken => {
-            // The startup warning survives this poll (note_fetch
-            // keeps it at the same schema); a schema that moved
-            // between the two reads re-checks the version route now.
-            for effect in poll_once(&client, &mut app, None) {
-                if matches!(effect, Effect::FetchVersion)
-                    && recheck_version(&client, &mut app, &etag_slot, &refused).is_some()
-                {
-                    break;
-                }
-            }
-            *etag_slot.lock().unwrap() = app.etag.clone();
-        }
-    }
-    // The terminal the loop draws: every event below redraws
-    // through `draw_home`, the same path the snapshot screens pin.
-    let mut terminal =
-        match ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())) {
-            Ok(terminal) => terminal,
-            Err(e) => {
-                eprintln!("korapy-tui: cannot take the terminal: {e}");
-                std::process::exit(3);
-            }
-        };
-    let _ = render::draw_home(&mut terminal, &app, config.ascii);
-
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
     // A keypress typed during the OSC 11 background query never waits
     // in the tty: the reader stashed its bytes instead of eating them,
@@ -1188,6 +1132,10 @@ fn main() {
         Arc::clone(&snapshot_refetch),
     );
     let _input = spawn_input(tx.clone());
+    // The startup probe goes out now that the loop owns the screen:
+    // its version and snapshot answers arrive as events, so the
+    // first request never holds keys, resize or redraw.
+    let _startup = spawn_startup(tx.clone(), client.clone());
     // Whether the copy route starts at tmux: resolved once at
     // startup from the environment, like the theme and the ASCII
     // fallback, so the loop never re-reads it per copy. An empty
@@ -1209,7 +1157,17 @@ fn main() {
                 continue;
             }
         }
+        // Only an event that carried a good snapshot may refresh
+        // the copy: a failed poll keeps the old snapshot on screen,
+        // and writing then would re-date it as fresh (see
+        // `carried_good_snapshot`). The event moves into the step,
+        // so the check runs first. `r` refetches at once through the
+        // worker and replaces the copy on the good answer.
+        let good = carried_good_snapshot(&event);
         let pending = render::step(&mut app, event, &mut terminal, config.ascii);
+        if good {
+            saver.maybe_write(client.addr(), &app);
+        }
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, the
         // sticky refusal into the worker's mode flag, and the
@@ -1847,6 +1805,170 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_copy_flags_parse_and_default_to_a_live_start() {
+        // `--no-saved-copy` and `--verbose` parse; the default start
+        // keeps the saved copy enabled.
+        let argv = vec!["korapy-tui".to_string(), "--no-saved-copy".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert!(config.no_saved_copy);
+        assert!(!Saver::new(&config).enabled);
+        let argv = vec!["korapy-tui".to_string(), "--verbose".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert!(config.verbose);
+        assert!(Saver::new(&config).enabled);
+        let argv = vec!["korapy-tui".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert!(!config.no_saved_copy && !config.verbose);
+        assert!(Saver::new(&config).enabled);
+    }
+
+    #[test]
+    fn only_good_snapshots_may_refresh_the_saved_copy() {
+        // A failed poll keeps the old snapshot on screen through
+        // `note_unreachable`: the loop must not refresh the copy
+        // for it, or hour-old data would re-date as fresh and the
+        // next start would show `saved copy, just now`. Every other
+        // event (keys, ticks, failed polls, startup probes with no
+        // good first poll) skips the write too.
+        let fresh = || {
+            Event::Fetched(Ok(SnapshotFetch::Fresh {
+                snapshot: Box::new(korapy_tui::model::Snapshot::default()),
+                etag: None,
+                read_s: 0,
+            }))
+        };
+        assert!(carried_good_snapshot(&fresh()));
+        assert!(carried_good_snapshot(&Event::Fetched(Ok(
+            SnapshotFetch::NotModified
+        ))));
+        assert!(carried_good_snapshot(&Event::Started {
+            version: None,
+            fetch: Some(Ok(SnapshotFetch::NotModified)),
+        }));
+        assert!(!carried_good_snapshot(&Event::Fetched(Err(
+            ClientError::Down("refused".to_string())
+        ))));
+        assert!(!carried_good_snapshot(&Event::Fetched(Err(
+            ClientError::Slow {
+                elapsed_s: 6,
+                detail: "slow".to_string(),
+            }
+        ))));
+        assert!(!carried_good_snapshot(&Event::Fetched(Err(
+            ClientError::Warming
+        ))));
+        assert!(!carried_good_snapshot(&Event::Started {
+            version: None,
+            fetch: Some(Err(ClientError::Down("refused".to_string()))),
+        }));
+        assert!(!carried_good_snapshot(&Event::Started {
+            version: None,
+            fetch: None,
+        }));
+        assert!(!carried_good_snapshot(&Event::Tick { now_epoch_s: 0 }));
+    }
+
+    #[test]
+    fn the_saved_stamp_is_the_data_age_clamped_to_the_clock() {
+        // The stamp is a pure function of the snapshot's own `now`
+        // and the clock: old data keeps its age, a server ahead of
+        // the clock clamps (never a future-dated copy), and a
+        // snapshot with no time falls back to the clock.
+        let snap = |now: Option<f64>| korapy_tui::model::Snapshot {
+            fleet_header: Some(korapy_tui::model::FleetHeader {
+                now,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(saved_built_at(&snap(Some(900.0)), 1000), 900);
+        assert_eq!(
+            saved_built_at(&snap(Some(1200.0)), 1000),
+            1000,
+            "a server ahead of the clock never lands a future-dated copy"
+        );
+        assert_eq!(saved_built_at(&snap(None), 1000), 1000);
+        assert_eq!(
+            saved_built_at(&korapy_tui::model::Snapshot::default(), 1000),
+            1000
+        );
+    }
+
+    /// One test's saver environment: the cache override points at a
+    /// unique temp root, so parallel tests never share state.
+    fn saver_env(name: &str) -> (korapy_tui::saved::Env, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("korapy-saver-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let env = korapy_tui::saved::Env {
+            korapy_cache: Some(root.to_str().unwrap().to_string()),
+            xdg_cache_home: None,
+            home: None,
+            no_saved_copy: None,
+        };
+        (env, root)
+    }
+
+    #[test]
+    fn good_not_modified_and_errors_keep_the_data_age() {
+        // The data-honesty case: the server serves an hour-old build
+        // (its own `now` is old) while rebuilds fail under the same
+        // ETag. Driving the saver the way the loop does (write only
+        // when `carried_good_snapshot` holds) keeps the file's build
+        // time fixed across good, NotModified, error, error, so the
+        // next start reads `saved copy, 1h`, never `just now`.
+        let data_now = unix_now().saturating_sub(3600);
+        let addr = "127.0.0.1:8420";
+        let (env, root) = saver_env("data-age");
+        let mut app = App::default();
+        app.snapshot = Some(korapy_tui::model::Snapshot {
+            fleet_header: Some(korapy_tui::model::FleetHeader {
+                now: Some(data_now as f64),
+                host: Some("host-1".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut saver = Saver {
+            enabled: true,
+            verbose: false,
+            last: None,
+            env: env.clone(),
+        };
+        let built = || {
+            korapy_tui::saved::load(addr, &env, unix_now(), false)
+                .expect("the copy reads")
+                .1
+        };
+        // Good: the first good snapshot lands the copy stamped with
+        // the data's age, not the clock.
+        let good = Event::Fetched(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(korapy_tui::model::Snapshot::default()),
+            etag: None,
+            read_s: 0,
+        }));
+        assert!(carried_good_snapshot(&good));
+        saver.maybe_write(addr, &app);
+        assert_eq!(built(), data_now);
+        // NotModified: the server still answers, but the snapshot is
+        // the same hour-old build, so the build time must not move.
+        saver.last = None;
+        let not_modified = Event::Fetched(Ok(SnapshotFetch::NotModified));
+        assert!(carried_good_snapshot(&not_modified));
+        saver.maybe_write(addr, &app);
+        assert_eq!(built(), data_now, "a 304 must not re-date old data");
+        // Error, error: the loop calls no write for events that
+        // carried no good snapshot, so the file keeps the data age.
+        for event in [
+            Event::Fetched(Err(ClientError::Down("refused".to_string()))),
+            Event::Fetched(Err(ClientError::Warming)),
+        ] {
+            assert!(!carried_good_snapshot(&event));
+        }
+        assert_eq!(built(), data_now);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn version_flag_parses_and_unknown_flags_fail() {
         // T6: the release export. `--version` parses so `main`
         // prints the crate-plus-pair line and exits 0; an unknown
@@ -1876,7 +1998,8 @@ mod tests {
             "--plain",
             "--ascii",
             "--theme",
-            "--color",
+            "--no-saved-copy",
+            "--verbose",
             "--version",
             "--help",
         ] {
@@ -1897,7 +2020,8 @@ mod tests {
             "--plain",
             "--ascii",
             "--theme",
-            "--color",
+            "--no-saved-copy",
+            "--verbose",
             "--version",
             "--help",
         ] {
@@ -1979,23 +2103,20 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
         let client = Client::loopback(&addr).expect("loopback client");
-        let choice = theme::decide_color(
-            &theme::ColorEnv {
-                no_color: None,
-                colorterm: None,
-                colorfgbg: None,
-            },
-            "auto",
-            "auto",
-            theme::OscAnswer::Unknown,
-        );
+        let mut saver = Saver {
+            enabled: false,
+            verbose: false,
+            last: None,
+            env: korapy_tui::saved::Env::default(),
+        };
         assert_eq!(
             run_plain(
                 &client,
                 false,
                 &choice,
                 Theme::Dark,
-                constants::POLL_S_DEFAULT
+                constants::POLL_S_DEFAULT,
+                &mut saver,
             ),
             3
         );

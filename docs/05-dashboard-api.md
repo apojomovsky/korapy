@@ -201,13 +201,19 @@ the snapshot only summarizes:
 - `GET /v1/tail?repo=&number=&last=`: one ticket's rendered agent
   activity via `launch.tail`, plain text, bounded by a server side
   maximum (default 200 lines, see section 6). This is activity lines
-  only, the same output `korapy tail` prints.
+  only, the same output `korapy tail` prints. `?repo=` takes the
+  short entry name or the snapshot's tracker spelling, through the
+  one route-repo resolver (`timeline.resolve_repo`) the peek and
+  timeline routes share.
 - `GET /v1/peek?repo=&number=&role=&last=`: the selected agent's
   peek document via the one bounded reader in `peek`: at most 50
   lines and 32 KiB read from the end of the newest session file,
   each line with its entry's timestamp carrying the local offset
-  and its tool call or text shortened to one capped line. A missing
-  or unreadable session answers 200 with `state: not-available`
+  and its tool call or text shortened to one capped line. `?repo=`
+  takes the short entry name or the snapshot's tracker spelling,
+  through the one route-repo resolver (`timeline.resolve_repo`)
+  the tail and timeline routes share. A missing or unreadable
+  session answers 200 with `state: not-available`
   (the pane states the miss, never an empty pane); in fixture mode
   the route answers the fixture file's `peek` entry instead.
 - `GET /v1/timeline?repo=&number=`: one ticket's progress timeline
@@ -221,10 +227,15 @@ the snapshot only summarizes:
   followed by one sub-row per review round with its own time and
   finding count. `events` folds the ticket's drive-journal entries
   (at most 40 after repeats fold, newest kept, `truncated` when rows
-  drop) plus one row per review record. Missing `?repo=` or
+  drop) plus one row per review record. `?repo=` takes the short
+  entry name or the snapshot's tracker spelling, through the one
+  route-repo resolver (`timeline.resolve_repo`) the tail and peek
+  routes share. Missing `?repo=` or
   `?number=`, a non-integer number, or a number below 1 is a `400`;
-  an unknown repo or a ticket no source knows is the usual `404`
-  shape. Agent ids render as `worker N` and `reviewer rN`; no
+  an unknown repo is `404` `unknown repo` and a ticket no source
+  knows is `404` `unknown ticket`; a settings or launch failure is
+  the generic `500` body with the cause on stderr, never a silent
+  `404`. Agent ids render as `worker N` and `reviewer rN`; no
   session path, claim host, absolute path or user name ever reaches
   the wire. Every string goes through the shared external-text
   cleaner, capped, for a reply of about 6 KiB at most.

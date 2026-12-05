@@ -279,7 +279,15 @@ class NextAgentSourceDiscipline(unittest.TestCase):
         self.assertIn("pendingAgentFocus = agentOpenerId", app)
         focus = js_body(app, "function focusAgentRow()")
         self.assertIn("data-agent-id", focus)
+        self.assertIn("CSS.escape(id)", focus)
         self.assertIn(".focus()", focus)
+
+    def test_log_focus_restore_escapes_its_key(self):
+        from tests.test_web_next import function_body
+
+        body = function_body(next_text("app.js"), "renderLogInto")
+        self.assertIn("data-log-focus", body)
+        self.assertIn("CSS.escape(focusKey)", body)
 
     def test_opener_id_clears_on_miss_and_leave(self):
         app = next_text("app.js")
@@ -294,11 +302,26 @@ class NextAgentSourceDiscipline(unittest.TestCase):
         self.assertNotIn('"btn btn--sm"', body)
         self.assertNotIn("btn--sm btn--ghost", body)
 
-    def test_duration_wordings_coexist_by_decision(self):
+    def test_stamped_lines_share_the_pane_age_wording(self):
+        from tests.test_web_next import function_body
+
         app = next_text("app.js")
-        self.assertIn("formatSpan(state.ageS)", app)
-        self.assertIn("formatAge as formatStampAge", app)
-        self.assertIn("coexist by decision", app)
+        agent = next_text("agent.js")
+        # One wording resolver in the shell: the pane's age words.
+        # A stamped line quoting a second wording must fail here.
+        self.assertNotIn("formatStampAge", app)
+        self.assertNotIn("coexist by decision", app)
+        self.assertNotIn("function stampAgo(", app)
+        bridge = function_body(agent, "stampAgo")
+        self.assertIn("formatAgo(", bridge)
+        self.assertIn('"not reported"', bridge)
+        self.assertIn("Math.max(0,", bridge)
+        self.assertIn("stampAgo", app)
+        note = function_body(app, "providerReadNote")
+        self.assertIn("stampAgo(readAt, nowMs)", note)
+        self.assertIn("last pass ", app)
+        self.assertIn("stampAgo(lastPass, nowMs)", app)
+        self.assertIn("stampAgo(ticket.since * 1000, nowMs)", app)
 
     def test_refs_carry_no_dead_ticketed_field(self):
         self.assertNotIn("ticketed:", next_text("agent.js"))
