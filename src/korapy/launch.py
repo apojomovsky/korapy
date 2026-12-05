@@ -221,6 +221,10 @@ class HeldError(LaunchError):
     exit_code = 1
 
 
+class SessionChangedError(LaunchError):
+    """The pinned session is no longer the newest leaf: no resume (exit 4)."""
+
+
 @dataclass(frozen=True)
 class Budget:
     """The budget context one admit decided from: host, share and project.
@@ -312,7 +316,7 @@ def _check_pinned(session, expect_session, tgt, number, role):
     instead of resuming the wrong session.
     """
     if expect_session is not None and session != expect_session:
-        raise LaunchError(
+        raise SessionChangedError(
             f"#{number} of {tgt.repo} has no session to resume for role {role!r}: "
             "the reviewer session changed"
         )
@@ -1516,8 +1520,9 @@ def resume(
     stays read-only. `started_by` names who resumes the agent (`loop`,
     `coordinator`, default `hand`) and is recorded and exported like at
     launch; an invalid value refuses (exit 4).
-    Raises LaunchError when there is no session to resume, and HeldError
-    when the ticket is held for a human. `hold_reason_fn(tgt, number)`
+    Raises LaunchError when there is no session to resume, HeldError
+    when the ticket is held for a human, and SessionChangedError when
+    `expect_session` no longer matches the newest leaf. `hold_reason_fn(tgt, number)`
     returns the hold text, or None when the ticket is free to resume; it
     is required, and it runs before the spawn lock is taken or any
     worktree is touched.
