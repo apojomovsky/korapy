@@ -1,0 +1,24 @@
+host-1  data as of 19:42:16, 3 s old          ● Loop running, next pass in 3 min
+◆ 7 things need you (2 running, 1 waiting, 1 held).
+▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
+pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1
+┏━ Needs you (7) ━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┓
+│ KIND            │ REF        │ TITLE                                 │   AGE │
+┝━┏ ✕ Agent lost repo-a#41  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓━┥
+│ ┃Agent: agent-a9                                                           ┃ │
+│ ┃Since: 50m ago                                                            ┃ │
+│ ┃Role: worker                                                              ┃ │
+│ ┃Model: m1                                                                 ┃ │
+│ ┃Doing: waiting on checks                                                  ┃ │
+│ ┃Why: The process is gone and no exit was recorded.                        ┃ │
+│ ┃Do: Resume it, or release the claim.                                      ┃ │
+│ ┃Enter opens the full agent view                                           ┃ │
+├─┃Ticket URL: https://example.com/repo-a/41                                 ┃─┤
+│ ┃Dashboard: http://127.0.0.1:8420/#/a/agent-a9                             ┃ │
+├─┃                                                                          ┃─┤
+│ ┗ Enter choose  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━━┛ │
+│ ● running   repo-b#7    worker       20m │ ▲ provider-b   ████████╎░ 88% da… │
+│ ● running   repo-a#42   reviewer     30m │   provider     New starts use pr… │
+│ ✕ failed    repo-a#40   worker        1h │   github       Pacing is normal.  │
+└─ ○ 1 ended, za to unfold  +1 more ───────┴─ 3 more below ────────────────────┘
+q quit Tab panes j/k move Enter open y yank / search : command ? help

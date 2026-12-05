@@ -15,6 +15,8 @@ pub enum Mode {
     Agent,
     /// The one-screen needs-you detail view.
     Detail,
+    /// The modal Enter popup (ticket 1553).
+    Popup,
     /// The help overlay.
     Help,
     /// The `:` command line.
@@ -78,6 +80,8 @@ pub enum Action {
     Refetch,
     /// The help overlay.
     Help,
+    /// Pick a Decision option (`1`–`9` in the popup).
+    PickOption,
 }
 
 /// One row of the key table.
@@ -276,6 +280,96 @@ pub const KEY_TABLE: &[KeyBinding] = &[
         key: "?",
         help: "help",
         action: Action::Help,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "Enter",
+        help: "choose option / open agent view",
+        action: Action::Open,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "y",
+        help: "yank the ticket URL (never sends)",
+        action: Action::Yank,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "Esc",
+        help: "step back (confirm, help, closed)",
+        action: Action::Close,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "q",
+        help: "close the popup",
+        action: Action::BackOrQuit,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "r",
+        help: "refetch snapshot and peek",
+        action: Action::Refetch,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "?",
+        help: "help in place (Esc returns)",
+        action: Action::Help,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "Tab",
+        help: "next tab (Summary Log Peek)",
+        action: Action::FocusNext,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "Shift-Tab",
+        help: "previous tab",
+        action: Action::FocusPrev,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "j",
+        help: "move option / scroll down",
+        action: Action::MoveDown,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "k",
+        help: "move option / scroll up",
+        action: Action::MoveUp,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "Ctrl-d",
+        help: "scroll down",
+        action: Action::HalfDown,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "Ctrl-u",
+        help: "scroll up",
+        action: Action::HalfUp,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "g",
+        help: "top",
+        action: Action::FirstRow,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "G",
+        help: "bottom",
+        action: Action::LastRow,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "1-9",
+        help: "pick option",
+        action: Action::PickOption,
     },
 ];
 
@@ -635,7 +729,8 @@ pub fn help_text() -> String {
         String::from("Copy: `y` pipes the URL into `tmux load-buffer -w -` inside tmux\n");
     out.push_str(" (tmux 3.2 or newer, `set-clipboard` set), else an OSC 52 send\n");
     out.push_str(" (sent, unverified; `tmux did not answer` when wedged)\n");
-    out.push_str("Help: every version 1 key (Esc closes, never quits)\n");
+    out.push_str("A toast bottom-right names which step won.\n");
+    out.push_str("Help: every version 1 key (Esc steps back, never quits)\n");
     for binding in KEY_TABLE {
         out.push_str(&format!(" {:<10} {}\n", binding.key, binding.help));
     }

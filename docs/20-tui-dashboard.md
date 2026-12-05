@@ -182,27 +182,31 @@ the client.
 
 ### 1.2 The full-screen agent view
 
-`Enter` on an agent row opens the full-screen agent view for that
-agent id: the row's facts (status word, ticket, stage, run time),
-the doing line from the screen-safe `activity` phrase (never the
-raw `doing` command line), the pipeline counts for its ticket,
-and its peek text. `Enter` on
-a needs-you item jumps to its agent row first; an item with no
-agent row (a decision, a stuck or failed-checks ticket with no
-live row, a doctor finding) opens the one-screen detail view
-instead: the full title, the ticket URL the server sent (only an
-`http(s)` one, never a built forge URL) above the dashboard URL
-for the route the snapshot sent (under the polled server
-address), the why and do lines in full, the label that put a
-decision here, its age, and the one command that answers it
-(`gh issue view <number> -R <repo>`, which pastes). A limit item, which names no
-ticket of its own, parks focus on the Limits pane that shows its
-sentence instead. `Esc` closes overlays, the agent view and the
-detail view and never quits. `q` backs out one level and quits on
-Home; `Ctrl-C` always quits at once. The Tickets, Limits and Log
-full views stay later work (section 1.3): version 1 has Home, the
-agent view, the detail view, peek focus, search, the `:` line and
-help, and nothing else.
+`Enter` on an agent row opens the modal Enter popup over a dimmed
+Home for that agent id: the row's facts (status word, ticket,
+stage, run time), the doing line from the screen-safe `activity`
+phrase (never the raw `doing` command line), the pipeline counts
+for its ticket, and its peek text from one `/v1/peek` call when
+the popup opens. `Enter` on
+a needs-you item opens one popup with both merged when an agent
+row reads; an item with no agent row (a decision, a stuck or
+failed-checks ticket with no live row, a doctor finding) opens the
+popup instead: the full title, the ticket URL the server sent
+(only an `http(s)` one, never a built forge URL) above the
+dashboard URL for the route the snapshot sent (under the polled
+server address), the why and do lines in full, the label that put
+a decision here, its age, and the one command that answers it
+(`gh issue view <number> -R <repo>`, which pastes). The popup
+carries the `Summary`, `Log` and `Peek` tabs (`Tab` switches;
+`Log` reads `no log yet`); `Enter` inside an agent popup opens the
+full-screen agent view, which complements the popup. A limit item,
+which names no ticket of its own, parks focus on the Limits pane
+that shows its sentence instead. `Esc` steps back (confirm, help,
+closed) and never quits; `q` closes the popup, backs out one level
+elsewhere, and quits on Home; `Ctrl-C` always quits at once. The
+Tickets, Limits and Log full views stay later work (section 1.3):
+version 1 has Home, the Enter popup, the agent view, peek focus,
+search, the `:` line and help, and nothing else.
 
 ### 1.3 Later, each with its own ticket when a user asks
 
@@ -213,9 +217,9 @@ copying the peek lines through the terminal escape, the Tickets
 full view, the Limits full view, and the Log full view. (Copying
 the ticket URL, `y`, is in version 1: inside tmux it pipes the
 URL into `tmux load-buffer -w -`, else it writes the OSC 52
-sequence with no capability probe, and the prompt row flashes
-the outcome for ten seconds where the terminal refuses the
-sequence.) Sort and filter are display operations
+sequence with no capability probe, and a toast bottom-right names
+the outcome (success 2 s, error 4 s, replacing the old) where the
+terminal refuses the sequence.) Sort and filter are display operations
 over rows already received; when they land they must be labelled
 as a local view and must restore snapshot order on reset, so the
 default view never disagrees with the snapshot about urgency.
@@ -553,13 +557,13 @@ the built-for pair, the build time and the snapshot body as received.
 At start, before the first request, a valid copy for this address
 renders at once: the header shows `saved copy, <age>` in place of
 `data as of ...`, every pane title carries the `(saved)` mark, and
-the detail view names the saved age in its first line, so no row
+the Enter popup carries the saved mark with them, so no row
 passes for live state. The first live answer replaces the copy with
 no residue; a failed first request keeps it and adds the down
 sentence with the retry countdown (the slow sentence with the
 elapsed read when the build outlasts the read timeout), and the age
 keeps counting while
-the copy stays on screen. `Enter` on a Decision shows the detail,
+the copy stays on screen. `Enter` on a Decision shows the popup,
 `y` still yanks, the dashboard answer flow must refuse
 while the copy shows (issue #1596 tracks that wiring), and `r`
 refetches at once. A
@@ -584,16 +588,17 @@ from the one key table in section 6, rule 3):
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | move pane focus (Needs you, Running now, Peek, Limits) |
-| `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view |
-| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds |
-| `Esc` | close overlays, the agent view and the detail view; never quits |
+| `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside it opens the full-screen agent view |
+| `y` | yank the shown ticket's URL, never sending (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; a toast bottom-right names the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason), success 2 s and error 4 s, a new toast replacing the old |
+| `Esc` | step back (confirm line, help in place, closed popup), else close overlays and the agent view; never quits |
+| `q` | close the popup, back out one level elsewhere, quit on Home |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`) |
 | `za` | fold or unfold the ended rows |
 | `gn`, `ga`, `gp` | jump to Needs you, Running now, Peek (`n` stays `next match` as in vim) |
 | `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match |
 | `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
 | `r` | refetch the snapshot and the peek now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
-| `?` | help overlay, generated from the same key table as the hint bar |
+| `?` | heavy-boxed help popup over the dimmed Home (three columns at 120, two at 80, one under 60, with the glyph legend and the `colour: ...` detection line), generated from the same key table as the hint bar; `Esc` returns when opened inside the Enter popup |
 
 The full-width Needs-you hint bar omits `r refetch` for room at 80
 columns (the Enter verb and the yank pair stay instead); `r` still

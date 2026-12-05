@@ -26,6 +26,21 @@ Search and the command line:
   instead of staying silent. `Esc` drops the line. The hint bar
   lists `/` and `:` at 80 columns and up.
 
+`Enter` opens a modal popup over a dimmed Home (one focus: Home's
+heavy underline goes thin while it is open): a Decision shows its
+question with the numbered options and the recommended one
+pre-selected, a running agent shows its facts with the last peek
+lines, and anything else shows its why and do with the URL.
+`Tab` / `Shift-Tab` switch the `Summary`, `Log` (`no log yet`)
+and `Peek` tabs; `j` / `k` move the option or scroll, `1`–`9`
+pick an option, `Enter` chooses (on an agent it opens the full
+agent view), `y` yanks, `r` refetches, `?` shows help in place
+(`Esc` returns), `Esc` steps back (confirm, help, closed) and
+`q` closes. Outcomes (copies, refetches, peek misses) read as a
+toast bottom-right above the hint bar: success 2 s, error 4 s, a
+new toast replacing the old. `?` alone opens the same keys as a
+heavy-boxed help popup over the dimmed Home.
+
 ## Display
 
 - `--plain` (or a stdout that is not a tty) prints the Home view once
@@ -54,7 +69,7 @@ Search and the command line:
 
 ## Copying
 
-`y` on a needs-you row (or on its detail view) copies the shown
+`y` on a needs-you row (or in its Enter popup) copies the shown
 ticket URL: the server-sent ticket URL when one reads, else the
 dashboard URL under the polled address. Inside tmux (`$TMUX`
 set and non-empty) the URL is piped into `tmux load-buffer -w -`
@@ -68,12 +83,13 @@ off: unverified)`). When the tmux route fails
 the TUI still sends an OSC 52 sequence to the terminal (plain,
 then wrapped in tmux's DCS passthrough, which needs
 `allow-passthrough on`); outside tmux only the plain OSC 52
-send runs, and a send is never a verified copy. The prompt row
-says what happened (`copied through tmux`, `sent, unverified`,
-`tmux too old; sent, unverified`, `tmux did not answer; sent,
-unverified`, or `copy failed` with the reason: `tmux is too old:
-needs 3.2 or newer`, `no clipboard route`); the line stays for ten
-seconds and clears on the next key. Every status line fits in 80
+send runs, and a send is never a verified copy. A toast
+bottom-right says what happened (`copied through tmux`, `sent,
+unverified`, `tmux too old; sent, unverified`, `tmux did not
+answer; sent, unverified`, or `copy failed` with the reason:
+`tmux is too old: needs 3.2 or newer`, `no clipboard route`):
+success stays 2 s, failure 4 s, and the prompt row keeps the line
+until the next key. Every status line fits in 80
 columns with a normal URL; a longer URL truncates at the draw
 layer, never the verdict words. The same copying notes live in
 the `?` help overlay. The payload is exactly the shown URL,
@@ -120,8 +136,8 @@ of `data as of ...`, and every pane title carries the `(saved)` mark;
 the first live answer replaces it with no residue, while a failed
 first request keeps it and adds the down sentence with the retry
 countdown (the slow sentence with the elapsed read when the build
-outlasts the read timeout). `Enter` on a Decision shows the detail with the saved age
-in its first line and `y` still works; the dashboard answer
+outlasts the read timeout). `Enter` on a Decision shows the popup
+and `y` still works; the dashboard answer
 flow must refuse while the copy shows (issue #1596 tracks that wiring),
 and `r` refetches at once. Pass `--no-saved-copy` (or set `KORAPY_TUI_NO_SAVED_COPY=1`,
 for shared machines) and the TUI neither reads nor writes the file.
