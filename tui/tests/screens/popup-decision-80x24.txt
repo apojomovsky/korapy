@@ -2,9 +2,9 @@ host-1  data as of 19:42:16, 3 s old          ● Loop running, next pass in 3 m
 ◆ 7 things need you (2 running, 1 waiting, 1 held).
 ▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
 pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1
-┏━ Needs you (7) ━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┓
+┌─ Needs you (7) ─┬────────────┬───────────────────────────────────────┬───────┐
 │ ┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ │
-┝━┃Title: Choose a cache layout                                              ┃━┥
+├─┃Title: Choose a cache layout                                              ┃─┤
 │ ┃Project: proj-a                                                           ┃ │
 │ ┃Waiting: not reported                                                     ┃ │
 │ ┃Label: needs-decision                                                     ┃ │

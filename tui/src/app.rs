@@ -735,6 +735,7 @@ fn run_command(app: &mut App, raw: &str) -> Vec<Effect> {
         }
         Command::Help => {
             app.home.show_help = true;
+            app.home.help_scroll = 0;
             Vec::new()
         }
         Command::GoTo(query) => {
@@ -853,9 +854,12 @@ fn open_popup_for_need(app: &mut App, agent_id: Option<String>) -> Vec<Effect> {
     };
     // A decision with no agent row still keeps its identity for the
     // gone check and the yank; an agent row additionally keys peek.
+    // A stale standalone help overlay never rides under the popup:
+    // `?` inside the popup shows help in place of it instead.
     if agent_id.is_none() {
         pop.agent_id = None;
     }
+    app.home.show_help = false;
     app.popup = Some(pop);
     app.need_detail = Some(detail);
     peek_fetch_for_popup(app)
@@ -867,6 +871,9 @@ fn open_popup_for_agent(app: &mut App) -> Vec<Effect> {
     let Some(id) = id else {
         return Vec::new();
     };
+    // A stale standalone help overlay never rides under the
+    // popup: `?` inside the popup shows help in place of it instead.
+    app.home.show_help = false;
     app.popup = Some(popup::Popup {
         kind: popup::PopupKind::Agent,
         tab: popup::initial_tab(popup::PopupKind::Agent),
@@ -1479,6 +1486,9 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
         }
         Some(Action::Help) => {
             app.home.show_help = !app.home.show_help;
+            if app.home.show_help {
+                app.home.help_scroll = 0;
+            }
             Vec::new()
         }
         Some(Action::MoveUp) => {
@@ -1916,6 +1926,37 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             Vec::new()
         }
         None => Vec::new(),
+        Some(
+            scroll @ (Action::MoveUp
+            | Action::MoveDown
+            | Action::MoveCount(_)
+            | Action::FirstRow
+            | Action::LastRow
+            | Action::HalfDown
+            | Action::HalfUp),
+        ) if app.home.show_help => {
+            // The boxed help scrolls its key rows under the pinned
+            // legend tail while open, so the Home cursor never moves
+            // behind the overlay. `G` parks at the last row; the draw
+            // clamps every offset into the visible window.
+            let count = count.map(|n| n as usize).unwrap_or(1).max(1);
+            if matches!(scroll, Action::FirstRow) {
+                app.home.help_scroll = 0;
+            } else if matches!(scroll, Action::LastRow) {
+                app.home.help_scroll = usize::MAX / 2;
+            } else {
+                let delta = match scroll {
+                    Action::MoveUp => -(count as isize),
+                    Action::MoveDown => count as isize,
+                    Action::MoveCount(n) => n as isize,
+                    Action::HalfDown => (10 * count) as isize,
+                    Action::HalfUp => -((10 * count) as isize),
+                    _ => 0,
+                };
+                app.home.help_scroll = app.home.help_scroll.saturating_add_signed(delta);
+            }
+            Vec::new()
+        }
         Some(home_action @ (Action::MoveUp | Action::MoveDown)) => {
             // A count rides along into the motion with its direction:
             // `5j` reaches the Home slot as down five, `5k` as up
@@ -3091,6 +3132,37 @@ mod tests {
         assert!(app.popup.is_none(), "q closes");
         assert_eq!(app.home.focus, Pane::NeedsYou);
         assert_eq!(app.home.need_cursor, 0);
+    }
+
+    #[test]
+    fn help_overlay_scrolls_instead_of_moving_home() {
+        // `j` and `G` scroll the boxed help under its pinned legend
+        // while it is open: the Home cursor and focus sit exactly
+        // where they sat, and `q` closes with no residue.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.home.focus = Pane::NeedsYou;
+        app.home.show_help = true;
+        let cursor = app.home.need_cursor;
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.home.help_scroll, 1, "`j` scrolls one row");
+        assert_eq!(press(&mut app, "Ctrl-d"), Vec::new());
+        assert_eq!(app.home.help_scroll, 11, "`Ctrl-d` pages ten rows");
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(app.home.help_scroll, 10, "`k` scrolls back");
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(
+            app.home.help_scroll > 10,
+            "`G` parks at the last row, got {}",
+            app.home.help_scroll
+        );
+        assert_eq!(
+            app.home.need_cursor, cursor,
+            "Home never moves behind the help"
+        );
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "q"), Vec::new());
+        assert!(!app.home.show_help, "`q` closes the overlay");
     }
 
     #[test]

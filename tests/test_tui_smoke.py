@@ -483,11 +483,16 @@ class TuiSmoke(unittest.TestCase):
             # repaint while the 2 s toast is still alive.
             time.sleep(0.3)
             fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            seen = read_until(master, b"gh issue view 38 -R repo-a", timeout_s=10)
+            # The bounce repaint can split the toast word by word
+            # (the diff painter skips unchanged cells), so the needle
+            # tolerates gaps like the help text below.
+            seen = read_until_pattern(
+                master, gap_pattern(b"gh issue view 38 -R repo-a"), timeout_s=10
+            )
             seen = self._drain(master, seen)
-            self.assertIn(
-                b"gh issue view 38 -R repo-a",
+            self.assertRegex(
                 seen,
+                gap_pattern(b"gh issue view 38 -R repo-a"),
                 "Enter toasts the command that answers the ticket",
             )
             os.write(master, b"y")

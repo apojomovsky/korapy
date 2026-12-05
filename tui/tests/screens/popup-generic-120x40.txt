@@ -2,9 +2,9 @@ host-1  data as of 19:42:16, 3 s old                                            
 ◆ 7 things need you (2 running, 1 waiting, 1 held).
 ▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
 pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1 │ merged 1 │ 4 of 50 starts today
-┏━ Needs you (7) ━┳━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┌─ Needs you (7) ─┬────────────┬───────────────────────────────────────────────┬───────┬───────────────────────────────┐
 │ KIND            │ REF        │ TITLE                                         │   AGE │ NEXT STEP                     │
-┝━━━━━━━━━━━━━━━━━┷━━━━━━━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┷━━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┥
+├─────────────────┴────────────┴───────────────────────────────────────────────┴───────┴───────────────────────────────┤
 │ ◆ Decision        repo-a#38    Choose a cache layout                               ·   Answer on the ticket.         │
 │ ✕ Agent lost      repo-a#41    Sync the board twice                              16m   Resume it, or release the cl… │
 │ ✕ Agent failed    repo-a#40    Land the dashboard fix                             5m   Fix the cause and resume, or… │
@@ -14,7 +14,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ▲ Doctor          deps:exam…   deps:example-tool                                   ·   install example-tool, then r… │
 │ deps:example-tool  why example-tool is not installed  do install example-tool, then run `korapy doctor` again        │
 ├─ Running now (4) ─────┬──────────┬─────────────────────┬───────┬─ Limits ─────┬───────────────────────────┬──────────┤
-│ STATUS    ┏ ● Doctor deps:example-tool  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓│ NOTE     │
+│ STATUS    ┏ ▲ Doctor deps:example-tool  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓│ NOTE     │
 ├───────────┃Doctor deps:example-tool                                                                      ┃┴──────────┤
 │ ✕ lost    ┃Why: example-tool is not installed                                                            ┃  weekly   │
 │ ● running ┃Do: install example-tool, then run `korapy doctor` again                                      ┃  daily    │

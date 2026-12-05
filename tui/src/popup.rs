@@ -183,7 +183,8 @@ pub fn popup_title(kind_word: &str, reference: &str, ascii: bool) -> String {
 }
 
 /// The glyph for the popup title (glyph plus word, never alone).
-/// Decision `◆`, agent `●`, stuck/failed `✕`, warn `▲`.
+/// Decision `◆`, agent `●`, stuck/doctor `▲` like the Home ledger,
+/// failed/lost `✕`, held `▲`.
 pub fn popup_glyph(kind_word: &str, ascii: bool) -> String {
     let lowered = kind_word.to_lowercase();
     if lowered.contains("decision") {
@@ -192,13 +193,17 @@ pub fn popup_glyph(kind_word: &str, ascii: bool) -> String {
         } else {
             "◆".to_string()
         }
-    } else if lowered.contains("stuck") || lowered.contains("fail") || lowered.contains("lost") {
+    } else if lowered.contains("fail") || lowered.contains("lost") {
         if ascii {
             "x".to_string()
         } else {
             "✕".to_string()
         }
-    } else if lowered.contains("warn") || lowered.contains("limit") {
+    } else if lowered.contains("stuck")
+        || lowered.contains("doctor")
+        || lowered.contains("warn")
+        || lowered.contains("limit")
+    {
         if ascii {
             "^".to_string()
         } else {

@@ -735,7 +735,7 @@ from the one key table in section 6, rule 3):
 | `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match |
 | `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:agents`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
 | `r` | refetch the snapshot and the peek now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
-| `?` | heavy-boxed help popup over the dimmed Home (three columns at 120, two at 80, one under 60, with the glyph legend and the `colour: ...` detection line), generated from the same key table as the hint bar; `Esc` returns when opened inside the Enter popup |
+| `?` | heavy-boxed help popup over the dimmed Home (three columns at 120, two at 80, one under 60; key rows grouped per mode under warn heads with the prose wrapped full-width, scrollable with `j`/`k`/`g`/`G`/`Ctrl-d`/`Ctrl-u` under the pinned glyph legend and the `colour: ...` detection line), generated from the same key table as the hint bar; `Esc` returns when opened inside the Enter popup |
 
 The full-width Needs-you hint bar omits `r refetch` for room at 80
 columns (the Enter verb and the yank pair stay instead); `r` still

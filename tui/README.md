@@ -48,7 +48,7 @@ Search and the command line:
   lists `/` and `:` at 80 columns and up.
 
 `Enter` opens a modal popup over a dimmed Home (one focus: Home's
-heavy underline goes thin while it is open): a Decision shows its
+frame goes thin while it is open): a Decision shows its
 question with the numbered options and the recommended one
 pre-selected, a running agent shows its facts with the last peek
 lines, and anything else shows its why and do with the URL.
@@ -61,7 +61,9 @@ shows help in place (`Esc` returns), `Esc` steps back (help in
 place, closed) and `q` closes. Outcomes (copies, refetches, peek misses) read as a
 toast bottom-right above the hint bar: success 2 s, error 4 s, a
 new toast replacing the old. `?` alone opens the same keys as a
-heavy-boxed help popup over the dimmed Home.
+heavy-boxed help popup over the dimmed Home, grouped per mode with
+the key rows scrollable (`j`/`k` and the page keys) under the pinned
+legend.
 
 ## Display
 
