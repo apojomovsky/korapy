@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from typing import NamedTuple
 
 from korapy import ordering
+from korapy import prose
 from korapy import tracker as iface
 from korapy.github import gh
 
@@ -255,14 +256,14 @@ def check_r1(body, *, owner="") -> Finding | None:
         hits.append(f"host name (line {_line_no(body, match.start())})")
     # Handles read outside fenced blocks and inline code spans (one
     # line at a time, so the reported line numbers stay true): a
-    # decorator in pasted code is not a mention. `gh` owns the fence
-    # parsing (one fact, one place) through its public line reader;
-    # each outside line rides through its public outside-code reader
-    # for the inline-span strip.
-    for lineno, (line, outside) in enumerate(gh.split_outside_fences(body), start=1):
+    # decorator in pasted code is not a mention. `prose` owns the
+    # fence parsing (one fact, one place) through its public line
+    # reader; each outside line rides through its public
+    # outside-code reader for the inline-span strip.
+    for lineno, (line, outside) in enumerate(prose.split_outside_fences(body), start=1):
         if not outside:
             continue
-        text = gh.body_text_outside_code(line)
+        text = prose.body_text_outside_code(line)
         email_spans = [
             match.span() for match in _EMAIL_RE.finditer(text) if not _email_generic(match.group(0))
         ]
@@ -296,7 +297,7 @@ def bare_refs(body) -> tuple[int, ...]:
     return tuple(
         dict.fromkeys(
             int(match.group(1))
-            for match in _BARE_REF_RE.finditer(gh.body_text_outside_code(body or ""))
+            for match in _BARE_REF_RE.finditer(prose.body_text_outside_code(body or ""))
         )
     )
 
@@ -437,7 +438,7 @@ def r3_has_undeclared(body) -> bool:
 
 
 #: Acceptance: any line naming it, outside fenced code and inline code
-#: (read through `gh.body_text_outside_code`, like the marker scan).
+#: (read through `prose.body_text_outside_code`, like the marker scan).
 #: Markers: words that say the work is not done yet.
 _ACCEPT_RE = re.compile(r"(?i)\bacceptance\b")
 _MARKER_RE = re.compile(r"(?i)\b(todo|fixme|xxx|hack|tbd|wip)\b")
@@ -451,13 +452,13 @@ def check_r4(body) -> Finding | None:
     true): a pasted snippet is neither criteria nor unfinished work.
     """
     parts = []
-    if not _ACCEPT_RE.search(gh.body_text_outside_code(body or "")):
+    if not _ACCEPT_RE.search(prose.body_text_outside_code(body or "")):
         parts.append("no acceptance criteria found (add an '## Acceptance' section)")
     markers = []
-    for lineno, (line, outside) in enumerate(gh.split_outside_fences(body or ""), start=1):
+    for lineno, (line, outside) in enumerate(prose.split_outside_fences(body or ""), start=1):
         if not outside:
             continue
-        for match in _MARKER_RE.finditer(gh.body_text_outside_code(line)):
+        for match in _MARKER_RE.finditer(prose.body_text_outside_code(line)):
             markers.append(f"{match.group(1).upper()} (line {lineno})")
     if markers:
         parts.append("unfinished-work markers: " + "; ".join(dict.fromkeys(markers)))

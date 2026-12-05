@@ -145,6 +145,13 @@ def load_refusal(load_per_cpu, max_load_factor, *, described):
     unknown, which never blocks) and the checked factor in, so no
     reading here can go stale. A hot host refuses with the numbers, so
     `drive --plan` and the pass summary report it like any other gate.
+    An unreadable sensor stays fail-open even when it stays blind: a
+    dead reader must not stop the fleet, so a transient `/proc`
+    hiccup degrades to no backoff rather than a broken launch. This
+    matches the host-wide precedent (`pressure` readings and
+    saturation, the lane hot check, the quota gate's default): failing
+    closed past a threshold of consecutive unknown readings would need
+    cross-pass state the one-pass gate does not keep.
     """
     factor = check_load_factor(max_load_factor)
     if load_per_cpu is None:
