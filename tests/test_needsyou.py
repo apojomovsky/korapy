@@ -216,6 +216,11 @@ class ParseOptions(unittest.TestCase):
         self.assertEqual([option["recommended"] for option in options], [True, False, False])
         self.assertEqual(len(problems), 1)
 
+    def test_a_repeated_number_keeps_the_first_and_is_reported(self):
+        options, problems = needsyou.parse_options("Options:\n1. disk\n1. memory\n")
+        self.assertEqual([option["text"] for option in options], ["disk"])
+        self.assertEqual(problems, ["option 1 repeats an earlier number; ignored"])
+
     def test_crlf_line_endings_parse(self):
         options, problems = needsyou.parse_options(
             "Pick one.\r\n\r\nOptions:\r\n1. disk\r\n2. memory (recommended)\r\n"
