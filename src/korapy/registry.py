@@ -284,8 +284,9 @@ def _cpu_advanced(total, prev, now, stale_s=None):
     (``now`` past the previous stamp): same-stamp or future-stamp reads
     read as no advance, never busy. When ``stale_s`` is a positive
     number of seconds, the previous stamp must also be recent (``now``
-    minus the stamp within the window): a manager gap that leaves the
-    watermark unstamped never counts old burn as fresh advance.
+    minus the stamp strictly within the window, so a stamp exactly one
+    window old reads as stale, never busy): a manager gap that leaves
+    the watermark unstamped never counts old burn as fresh advance.
     """
     if total is None or prev is None:
         return False
@@ -306,7 +307,7 @@ def _cpu_advanced(total, prev, now, stale_s=None):
         and not isinstance(stale_s, bool)
         and isinstance(stale_s, (int, float))
         and stale_s > 0
-        and now - prev_at > stale_s
+        and now - prev_at >= stale_s
     ):
         return False
     return total - prev_cpu >= CPU_ADVANCE_S
@@ -321,7 +322,8 @@ def busy_command(procs, idle_s, prev=None, now=None, stale_s=None):
     the whole tree counts when its CPU time advanced ``CPU_ADVANCE_S``
     since ``prev`` (the previous sample as `prev_cpu_sample` returns,
     taken ``now``). When ``stale_s`` is a positive number of seconds,
-    the CPU sample must be recent (within the window), so one snapshot
+    the CPU sample must be recent (strictly within the window, so a
+    stamp exactly one window old reads as stale), so one snapshot
     after a manager gap never mistakes old burn for fresh work. The
     youngest busy descendant wins; its name is the full command line.
     Anything unreadable reads idle (None), never busy: busyness needs
