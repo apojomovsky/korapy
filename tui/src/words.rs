@@ -664,6 +664,18 @@ pub const UNKNOWN_AGENT: &str = "this agent is no longer listed";
 /// tail marker, shown instead of hiding the cut.
 pub const PEEK_TRUNCATED: &str = "Older lines are in the session file.";
 
+/// The agent view's peek pane title: `Peek: <activity> (following)`
+/// or the paused word. The agent header above already names the ref,
+/// role, status, model and stage, so the pane leads with the activity
+/// phrase instead of repeating them; a missing activity reads the
+/// empty dot, never the raw doing and never the role.
+pub fn peek_activity_title(activity: &str, following: bool) -> String {
+    format!(
+        "Peek: {activity} ({})",
+        if following { FOLLOWING } else { PEEK_HELD }
+    )
+}
+
 /// The peek pane title for a target: `Peek: repo-a#41 worker
 /// running model-x (following)` or the paused word (T3). The status
 /// word and the model come from the snapshot row and ride along so

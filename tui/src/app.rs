@@ -1203,6 +1203,19 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     dispatch(app, lookup(mode, key).or_else(|| lookup(Mode::Home, key)))
 }
 
+/// The laid-out peek body rows at the mirrored size: what the draw
+/// path windows, so scroll keys clamp into the same rows the screen
+/// shows. A hidden or empty peek reads zero.
+fn peek_body_len(app: &App) -> usize {
+    crate::peek::body_for(
+        &app.peek,
+        app.snapshot.as_ref(),
+        app.home.view_width.max(1),
+        app.ascii,
+    )
+    .len()
+}
+
 /// The peek body rows the current surface shows (title excluded):
 /// the agent view's rows under its header, else the Home frame's own
 /// number. Scroll keys never change the layout, so the pre-mutation
@@ -1215,7 +1228,7 @@ fn peek_visible_body(app: &App) -> usize {
     }
     let width = app.home.view_width.min(u16::MAX as usize) as u16;
     let height = app.home.view_height.min(u16::MAX as usize) as u16;
-    let peek = crate::render::peek_lines(app, width as usize, app.ascii);
+    let peek = crate::render::peek_rows(app, width as usize, app.ascii);
     let coloured = app.coloured();
     crate::home::home_frame_with_scroll(
         &app.home,
@@ -1234,15 +1247,16 @@ fn peek_visible_body(app: &App) -> usize {
     .peek_visible
 }
 
-/// The peek pane's current lines for the Home focus probe: the same
-/// text the frame lays out, so Tab skips exactly the panes the screen
-/// hides. Row counts never depend on the width or the glyph set, so
-/// the mirrored size and the stored glyph set do.
-fn peek_probe_lines(app: &App) -> Vec<String> {
+/// The peek pane's current rows for the Home focus probe: the same
+/// rows the frame lays out, so Tab skips exactly the panes the screen
+/// hides. Laid-out row counts depend on the width (wrapping and
+/// rules count), so the probe reads the mirrored size and the stored
+/// glyph set, like the frame does.
+fn peek_probe_lines(app: &App) -> Vec<Vec<crate::table::CellSeg>> {
     if !app.peek.open {
         return Vec::new();
     }
-    peek::render(
+    peek::render_full_rows(
         &app.peek,
         app.snapshot.as_ref(),
         app.home.view_width.max(1),
@@ -1355,7 +1369,14 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
                 (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
                 _ => None,
             };
-            peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref(), 0)
+            let body_len = peek_body_len(app);
+            peek::on_action(
+                &mut app.peek,
+                Action::PeekFollow,
+                current.as_ref(),
+                body_len,
+                0,
+            )
         }
         Some(Action::OpenAgents) => Vec::new(),
         Some(Action::CycleSort) => {
@@ -1511,7 +1532,8 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         // tail, and move the shown pane at once. The peek-focus arm
         // below re-applies the same tail, idempotently.
         let visible = peek_visible_body(app);
-        peek::goto_tail(&mut app.peek, visible);
+        let body_len = peek_body_len(app);
+        peek::goto_tail(&mut app.peek, body_len, visible);
     }
     // T3: movement keys scroll the peek pane while it holds focus
     // (design 1.1, key map section 3). A count rides along with its
@@ -1522,20 +1544,21 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // end and one `k` moves one line.
     if app.home.focus == Pane::Peek && action.is_some_and(peek::is_scroll_action) {
         let visible = peek_visible_body(app);
+        let body_len = peek_body_len(app);
         match (action.unwrap(), count) {
             (Action::MoveUp, Some(n)) => {
                 // A counted climb (`5k`) pauses like a plain `k`: the
                 // reader is leaving the live tail.
                 peek::pause_for_up_scroll(&mut app.peek);
-                peek::scroll_by(&mut app.peek, -(n as i64), visible);
+                peek::scroll_by(&mut app.peek, -(n as i64), body_len, visible);
                 return Vec::new();
             }
             (Action::MoveDown, Some(n)) => {
-                peek::scroll_by(&mut app.peek, n as i64, visible);
+                peek::scroll_by(&mut app.peek, n as i64, body_len, visible);
                 return Vec::new();
             }
             // Scroll motions never retarget: no re-follow comparison.
-            (other, _) => return peek::on_action(&mut app.peek, other, None, visible),
+            (other, _) => return peek::on_action(&mut app.peek, other, None, body_len, visible),
         }
     }
     // The Home focus probe sizes these lines; rendering them once per
@@ -1824,7 +1847,14 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                     (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
                     _ => None,
                 };
-                peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref(), 0)
+                let body_len = peek_body_len(app);
+                peek::on_action(
+                    &mut app.peek,
+                    Action::PeekFollow,
+                    current.as_ref(),
+                    body_len,
+                    0,
+                )
             }
         }
         Some(Action::JumpPeek) => {
@@ -4393,10 +4423,12 @@ mod tests {
             lines: vec![
                 PeekLine {
                     at: "t".to_string(),
+                    kind: String::new(),
                     text: "x".to_string(),
                 },
                 PeekLine {
                     at: "t".to_string(),
+                    kind: String::new(),
                     text: "y".to_string(),
                 },
             ],
@@ -4423,6 +4455,7 @@ mod tests {
             lines: (0..20)
                 .map(|i| PeekLine {
                     at: "t".to_string(),
+                    kind: String::new(),
                     text: format!("line {i}"),
                 })
                 .collect(),
@@ -4431,9 +4464,17 @@ mod tests {
         app.home.focus = Pane::Peek;
         assert_eq!(press(&mut app, "5"), Vec::new());
         assert_eq!(press(&mut app, "j"), Vec::new());
-        assert_eq!(app.peek.scroll, 5, "`5j` scrolls five lines");
+        assert_eq!(app.peek.scroll, 5, "`5j` scrolls five rows");
         assert_eq!(press(&mut app, "G"), Vec::new());
-        assert_eq!(app.peek.scroll, 19, "`G` is the bottom line");
+        // Twenty entries read thirty-nine laid-out rows with their
+        // rules; `G` parks on the last full window of them.
+        let body_len = peek_body_len(&app);
+        assert_eq!(body_len, 39, "twenty entries read thirty-nine rows");
+        assert_eq!(
+            app.peek.scroll,
+            body_len.saturating_sub(peek_visible_body(&app).max(1)),
+            "`G` is the bottom row"
+        );
         assert!(app.peek.following, "`G` follows again while scrolling");
     }
 
@@ -4452,6 +4493,7 @@ mod tests {
             lines: (0..20)
                 .map(|i| PeekLine {
                     at: "t".to_string(),
+                    kind: String::new(),
                     text: format!("line {i}"),
                 })
                 .collect(),
@@ -4463,7 +4505,21 @@ mod tests {
             app.peek.want_tail,
             "`G` parks a tail request away from Peek"
         );
-        assert_eq!(app.peek.scroll, 19, "`G` shows the tail at once");
+        // Twenty entries read thirty-nine laid-out rows with their
+        // rules; `G` parks on the last full window of them.
+        let body_len = crate::peek::body_for(
+            &app.peek,
+            app.snapshot.as_ref(),
+            app.home.view_width.max(1),
+            app.ascii,
+        )
+        .len();
+        assert_eq!(body_len, 39, "twenty entries read thirty-nine rows");
+        assert_eq!(
+            app.peek.scroll,
+            body_len.saturating_sub(peek_visible_body(&app).max(1)),
+            "`G` shows the tail at once"
+        );
         assert!(app.peek.following, "`G` follows again away from Peek");
     }
 
@@ -4478,6 +4534,7 @@ mod tests {
             lines: (0..20)
                 .map(|i| PeekLine {
                     at: "t".to_string(),
+                    kind: String::new(),
                     text: format!("line {i}"),
                 })
                 .collect(),
@@ -4636,6 +4693,7 @@ mod tests {
             state: "ready".to_string(),
             lines: vec![PeekLine {
                 at: "t".to_string(),
+                kind: String::new(),
                 text: "curve summary written".to_string(),
             }],
             truncated: false,
@@ -4664,6 +4722,7 @@ mod tests {
             state: "ready".to_string(),
             lines: vec![crate::model::PeekLine {
                 at: "t".to_string(),
+                kind: String::new(),
                 text: "kept".to_string(),
             }],
             truncated: false,
@@ -4713,6 +4772,7 @@ mod tests {
             lines: (0..20)
                 .map(|i| crate::model::PeekLine {
                     at: "t".to_string(),
+                    kind: String::new(),
                     text: format!("line {i}"),
                 })
                 .collect(),
@@ -4768,7 +4828,7 @@ mod tests {
             ] {
                 press(&mut app, key);
                 let peek = if app.peek.open {
-                    peek::render_full(&app.peek, app.snapshot.as_ref(), width as usize, false)
+                    peek::render_full_rows(&app.peek, app.snapshot.as_ref(), width as usize, false)
                 } else {
                     Vec::new()
                 };
@@ -4826,6 +4886,7 @@ mod tests {
                     state: "ready".to_string(),
                     lines: vec![PeekLine {
                         at: "t".to_string(),
+                        kind: String::new(),
                         text: "stale".to_string(),
                     }],
                     truncated: false,

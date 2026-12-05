@@ -93,8 +93,9 @@ class PeekFile(unittest.TestCase):
         target = self.path(omp_call(timestamp=1_800_000_000.0))
         got = peek.read_peek_file(target)
         self.assertEqual(len(got["lines"]), 1)
+        self.assertEqual(got["lines"][0]["kind"], "bash")
         self.assertLessEqual(len(got["lines"][0]["text"]), peek.LINE_WIDTH)
-        self.assertIn("Running the suite", got["lines"][0]["text"])
+        self.assertIn("make test", got["lines"][0]["text"])
 
     def test_line_cap_keeps_the_newest_and_marks_truncation(self):
         target = self.path(*[omp_line(f"line {n}") for n in range(10)])
@@ -172,11 +173,21 @@ class PeekFile(unittest.TestCase):
         got = peek.read_peek_file(os.path.join(self.dir, "gone.jsonl"))
         self.assertEqual(got, {"state": "not-available", "lines": [], "truncated": False})
 
-    def test_unreadable_entries_leave_no_lines_but_stay_ready(self):
+    def test_unreadable_entries_read_unknown_with_the_reason(self):
         target = self.path("not json", json.dumps({"type": "custom"}))
         got = peek.read_peek_file(target)
         self.assertEqual(got["state"], "ready")
-        self.assertEqual(got["lines"], [])
+        self.assertEqual(
+            [(row["kind"], row["text"]) for row in got["lines"]],
+            [("unknown", "not JSON"), ("unknown", "unknown record shape")],
+        )
+        for row in got["lines"]:
+            self.assertEqual(row["at"], peek.MISSING_STAMP)
+
+    def test_blank_lines_are_no_record_and_skip(self):
+        target = self.path("", "   ", omp_line("hello"))
+        got = peek.read_peek_file(target)
+        self.assertEqual([row["text"] for row in got["lines"]], ["hello"])
 
     def test_caps_are_hard_bounds(self):
         self.assertGreater(peek.MAX_LINES, 0)
@@ -208,7 +219,7 @@ class PeekFragments(unittest.TestCase):
             handle.write("".join(line + "\n" for line in lines) + tail_text)
         return target
 
-    def test_consecutive_fragments_join_into_one_unknown_line(self):
+    def test_consecutive_fragments_join_into_one_says_line(self):
         target = self.path(
             muse_line("run.output.delta", {"text": "Working"}),
             muse_line("run.output.delta", {"text": " on"}),
@@ -218,7 +229,8 @@ class PeekFragments(unittest.TestCase):
         self.assertEqual(got["state"], "ready")
         self.assertEqual(len(got["lines"]), 1)
         self.assertEqual(got["lines"][0]["text"], "Working on it.")
-        self.assertEqual(got["lines"][0]["at"], "unknown")
+        self.assertEqual(got["lines"][0]["kind"], "says")
+        self.assertEqual(got["lines"][0]["at"], peek.MISSING_STAMP)
 
     def test_a_rendered_line_between_fragments_starts_a_new_span(self):
         target = self.path(
@@ -285,6 +297,157 @@ class PeekFragments(unittest.TestCase):
         self.assertFalse(got["truncated"])
         self.assertLessEqual(len(got["lines"][0]["text"]), peek.LINE_WIDTH)
         self.assertTrue(got["lines"][0]["text"].startswith("word0 word1"))
+
+
+class PeekKinds(unittest.TestCase):
+    """Every peek line carries its kind (ticket 1771).
+
+    `says` for the agent's words, the tool's own name for a call,
+    `result` (or `error`) for a result, and `unknown` only for a
+    genuinely unparseable line, with the reason as its text. The
+    missing-stamp and unknown-kind words are pinned here: the TUI
+    matches them through the serve contract (see `tui/src/peek.rs`).
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(self._clean)
+
+    def _clean(self):
+        import shutil
+
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def path(self, *lines, tail_text=""):
+        target = os.path.join(self.dir, "session.jsonl")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("".join(line + "\n" for line in lines) + tail_text)
+        return target
+
+    def kinds(self):
+        from korapy.runtimes import tail
+
+        return {
+            "says": tail.SAYS,
+            "result": tail.RESULT,
+            "error": tail.ERROR,
+            "unknown": tail.UNKNOWN,
+        }
+
+    def test_kind_words_are_pinned(self):
+        self.assertEqual(
+            self.kinds(),
+            {"says": "says", "result": "result", "error": "error", "unknown": "unknown"},
+        )
+        self.assertEqual(peek.MISSING_STAMP, "unknown")
+        self.assertEqual(peek.UNKNOWN_KIND, "unknown")
+        self.assertEqual(peek.DEFAULT_KIND, "says")
+        self.assertGreater(peek.KIND_WIDTH, len("unknown"))
+
+    def test_a_stamped_fragment_span_carries_its_newest_stamp(self):
+        target = self.path(
+            muse_line(
+                "run.output.delta", {"text": "Working"}, timestamp="2026-11-07T19:40:00-03:00"
+            ),
+            muse_line(
+                "run.output.delta", {"text": " on it."}, timestamp="2026-11-07T19:40:01-03:00"
+            ),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(len(got["lines"]), 1)
+        self.assertEqual(got["lines"][0]["kind"], "says")
+        self.assertEqual(got["lines"][0]["at"], "2026-11-07T19:40:01-03:00")
+
+    def test_an_empty_delta_is_no_fragment_at_peek_level(self):
+        target = self.path(
+            muse_line("run.output.delta", {"text": "Working"}),
+            muse_line("run.output.delta", {"text": ""}),
+            muse_line("run.output.delta", {"text": " on it."}),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual([row["text"] for row in got["lines"]], ["Working on it."])
+
+    def test_a_failing_outcome_reads_error(self):
+        for outcome in ("error", "Failed", " FAILURE "):
+            with self.subTest(outcome=outcome):
+                target = self.path(
+                    muse_line(
+                        "tool.result",
+                        {
+                            "correlation_facts": {"outcome": outcome, "tool_name": "bash"},
+                            "text": "boom\n",
+                        },
+                    )
+                )
+                got = peek.read_peek_file(target)
+                self.assertEqual(
+                    [(row["kind"], row["text"]) for row in got["lines"]],
+                    [("error", "-> bash | " + outcome.strip()), ("error", "boom")],
+                )
+
+    def test_a_result_carries_its_output_lines_behind_the_summary(self):
+        target = self.path(
+            muse_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "read"},
+                    "text": "one\n\ntwo\n",
+                },
+            )
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(
+            [(row["kind"], row["text"]) for row in got["lines"]],
+            [("result", "-> read | success"), ("result", "one"), ("result", "two")],
+        )
+
+    def test_a_captured_stream_coalesces_with_kinds(self):
+        """Token-sized deltas, a tool call, a long result, a final message."""
+        words = "The cache layout is ready for review now".split()
+        deltas = [words[0]] + [" " + word for word in words[1:]]
+        target = self.path(
+            *[muse_line("run.output.delta", {"text": piece}) for piece in deltas],
+            json.dumps(
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "toolCall",
+                                "name": "bash",
+                                "intent": "Running the checks",
+                                "arguments": {"command": "make check " + "x" * 300},
+                            }
+                        ],
+                    },
+                }
+            ),
+            muse_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "bash"},
+                    "text": "\n".join(f"line {n} ok" for n in range(25)),
+                },
+            ),
+            *[muse_line("run.output.delta", {"text": piece}) for piece in ["Ship", " it."]],
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(got["state"], "ready")
+        rows = got["lines"]
+        self.assertEqual(rows[0]["kind"], "says")
+        self.assertEqual(rows[0]["text"], "The cache layout is ready for review now")
+        self.assertEqual(rows[1]["kind"], "bash")
+        self.assertIn("make check", rows[1]["text"])
+        self.assertLessEqual(len(rows[1]["text"]), peek.LINE_WIDTH)
+        self.assertEqual(rows[2]["kind"], "result")
+        self.assertEqual(rows[2]["text"], "-> bash | success")
+        self.assertEqual(
+            [row["kind"] for row in rows[3:28]], ["result"] * 25, "the long result stays lines"
+        )
+        self.assertEqual(rows[3]["text"], "line 0 ok")
+        self.assertEqual(rows[-1]["kind"], "says")
+        self.assertEqual(rows[-1]["text"], "Ship it.")
 
 
 class DoctorRecord(unittest.TestCase):
@@ -530,6 +693,30 @@ class PeekView(ServeCase):
         self.assertTrue(doc["peek"]["truncated"])
         self.assertLessEqual(len(doc["peek"]["lines"][0]["text"]), peek.LINE_WIDTH)
         self.assertLessEqual(len(doc["peek"]["lines"][0]["at"]), peek.STAMP_WIDTH)
+
+    def test_peek_passes_kinds_through_capped(self):
+        fake = FakePeek(
+            doc={
+                "state": "ready",
+                "lines": [
+                    {"at": "t", "kind": "says", "text": "hi"},
+                    {"at": "t", "kind": "bash", "text": "run it"},
+                    {"at": "t", "kind": "result", "text": "-> bash | success"},
+                    {"at": "t", "kind": "error", "text": "-> bash | failed"},
+                    {"at": "t", "text": "no kind reads says"},
+                    {"at": "t", "kind": "", "text": "blank kind reads says"},
+                    {"at": "t", "kind": "x" * 100, "text": "long kind is capped"},
+                ],
+                "truncated": False,
+            }
+        )
+        server, _ = self.start(fake)
+        status, doc = self.get_json(server, "/v1/peek?repo=app&number=7")
+        self.assertEqual(status, 200)
+        kinds = [row["kind"] for row in doc["peek"]["lines"]]
+        self.assertEqual(
+            kinds, ["says", "bash", "result", "error", "says", "says", "x" * peek.KIND_WIDTH]
+        )
 
     def test_peek_not_available_is_a_200_document(self):
         fake = FakePeek(doc={"state": "not-available", "lines": [], "truncated": False})

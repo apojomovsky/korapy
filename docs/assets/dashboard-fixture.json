@@ -588,10 +588,12 @@
    "lines": [
     {
      "at": "2026-11-07T19:40:16-03:00",
+     "kind": "bash",
      "text": "-> Running the suite | {\"command\": \"make test\"}"
     },
     {
      "at": "2026-11-07T19:41:16-03:00",
+     "kind": "says",
      "text": "Tests pass. Opening the PR."
     }
    ],

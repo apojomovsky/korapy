@@ -33,6 +33,26 @@ LINE_WIDTH = runtime_tail.WIDTH
 #: offset is far shorter, so anything longer is a corrupt stamp.
 STAMP_WIDTH = 64
 
+#: The stamp word for a line with no time, and the kind word for a
+#: genuinely unparseable record: two facts sharing one word. The
+#: stamp names no time (a fragment carries none, corruption none);
+#: the kind names no entry (the line is not a record the tail knows),
+#: and its text always says why. The TUI matches this word for the
+#: blank-time column, never for legitimate rows; the pin lives in
+#: `tests/test_peek.py::PeekKinds`.
+MISSING_STAMP = "unknown"
+UNKNOWN_KIND = runtime_tail.UNKNOWN
+
+#: Characters one peek kind keeps at most: kinds are the tail's own
+#: short words (`says`, `result`, `error`, `unknown`) or a tool name,
+#: so anything longer is a corrupt reader, never a tool.
+KIND_WIDTH = 32
+
+#: The kind for a reader row that names none (an older reader): the
+#: agent's words, the neutral text reading, never `unknown`, which is
+#: reserved for diagnosed corruption.
+DEFAULT_KIND = runtime_tail.SAYS
+
 #: Entry keys that carry the entry's own timestamp, in lookup order.
 _STAMP_KEYS = ("timestamp", "ts", "time", "at", "created_at")
 
@@ -45,15 +65,15 @@ def _not_available():
 
 
 def _stamp_of(entry):
-    """One entry's timestamp as a local-offset ISO stamp, or `"unknown"`.
+    """One entry's timestamp as a local-offset ISO stamp, or `MISSING_STAMP`.
 
     Numeric stamps (epoch seconds) convert through
     `dashboard.now_iso`, the one local-time stamp; string stamps pass
     through as recorded (they already carry their offset). Anything
-    else reads `unknown`: a peek never invents a time.
+    else reads the missing word: a peek never invents a time.
     """
     if not isinstance(entry, dict):
-        return "unknown"
+        return MISSING_STAMP
     value = None
     for key in _STAMP_KEYS:
         if entry.get(key) is not None:
@@ -65,41 +85,51 @@ def _stamp_of(entry):
                 value = entry["payload"].get(key)
                 break
     if isinstance(value, bool):
-        return "unknown"
+        return MISSING_STAMP
     if isinstance(value, (int, float)):
         try:
             return dashboard.now_iso(float(value))
         except (TypeError, ValueError, OverflowError, OSError):
-            return "unknown"
+            return MISSING_STAMP
     if isinstance(value, str) and value.strip():
         return value.strip()[:STAMP_WIDTH]
-    return "unknown"
+    return MISSING_STAMP
 
 
 def _entries(data, max_lines):
     """Peek lines from complete session bytes (pure).
 
     Only complete lines render (a line the agent is still writing
-    waits for its newline, the tail's own rule), each through the one
-    tail renderer so tool calls and results shorten identically, and
-    only the newest `max_lines` survive. Consecutive streamed text
-    fragments (muse `run.output.delta` records, which carry no
-    timestamp) join into one line per maximal run: showing each
-    fragment alone would flood the bounded peek with one `unknown`
-    line per fragment. A run ends at the next rendered line; skipped
-    records (roster noise, blank text) never split a run. The joined
-    line carries its newest fragment's stamp, the run's freshest time.
+    waits for its newline, the tail's own rule), each through the
+    tail's kind renderer so tool calls and results shorten identically,
+    and only the newest `max_lines` survive. Every line carries its
+    kind: `says` for the agent's words, the tool's own name for a tool
+    call, `result` (or `error` for a failing outcome) for a result with
+    its output lines behind the summary, and `unknown` only for a
+    genuinely unparseable line, with the reason as its text. Consecutive
+    streamed text fragments (muse `run.output.delta` records, which carry
+    no timestamp) join into one `says` line per maximal run: showing each
+    fragment alone would flood the bounded peek with one line per
+    fragment. A run ends at the next rendered line; skipped records
+    (roster noise, blank text) never split a run. The joined line carries
+    its newest fragment's stamp, the run's freshest time.
     """
     end = data.rfind(b"\n") + 1
     lines = []
     pending = []
-    pending_stamp = "unknown"
+    pending_stamp = MISSING_STAMP
 
     def flush():
         if not pending:
             return
         for text in runtime_tail.render_fragments(pending):
-            lines.append({"at": pending_stamp, "text": text.strip()[:LINE_WIDTH]})
+            lines.append(
+                {
+                    "at": pending_stamp,
+                    "kind": runtime_tail.SAYS,
+                    "text": text.strip()[:LINE_WIDTH],
+                }
+            )
         pending.clear()
 
     for raw in data[:end].splitlines():
@@ -113,13 +143,13 @@ def _entries(data, max_lines):
             pending_stamp = _stamp_of(entry)
             pending.append(fragment)
             continue
-        rendered = runtime_tail.render(text_line)
+        rendered = runtime_tail.render_kinds(text_line)
         if not rendered:
             continue
         flush()
         stamp = _stamp_of(entry)
-        for text in rendered:
-            lines.append({"at": stamp, "text": text.strip()[:LINE_WIDTH]})
+        for kind, text in rendered:
+            lines.append({"at": stamp, "kind": kind, "text": text.strip()[:LINE_WIDTH]})
     flush()
     truncated = len(lines) > max_lines
     if truncated:

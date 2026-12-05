@@ -1,11 +1,11 @@
 Peek: repo-a#41 worker running model-x (following)
-19:40:00 curve summary written
-19:40:01 review pass started
-19:40:02 waiting on the checks
-Older lines are in the session file.
-
-
-
+19:40:00 says     The cache layout is ready for review now
+────────────────────────────────────────────────────────────
+19:40:01 bash     {"command": "make check xxxxxxxxxxxxxxxxx…
+────────────────────────────────────────────────────────────
+19:40:02 result   -> bash | success +25 lines
+────────────────────────────────────────────────────────────
+19:40:03 says     Ship it.
 
 
 
