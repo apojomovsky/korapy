@@ -385,7 +385,9 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertEqual(len(scripts), 2)
         theme, app = scripts
         self.assertIn('src="/ui/next/theme.js"', theme)
-        self.assertNotIn("type=", theme)
+        self.assertIsNone(
+            re.search(r"\btype\s*=", theme, re.IGNORECASE), "the theme script must block: no type"
+        )
         # A deferred theme script runs after first paint, flashing
         # stored-dark users with the light theme it exists to prevent.
         self.assertIsNone(
@@ -404,9 +406,15 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertLess(text.find('<script src="/ui/next/theme.js"'), body_start)
         for match in re.finditer(r"<script\b[^>]*>(.*?)</script>", text, re.S):
             self.assertEqual(match.group(1).strip(), "")
-        self.assertNotIn("<style", text)
-        self.assertNotIn("style=", text)
-        self.assertIsNone(re.search(r"\son\w+\s*=", text))
+        self.assertIsNone(
+            re.search(r"<style", text, re.IGNORECASE), "no inline style element in the shell"
+        )
+        self.assertIsNone(
+            re.search(r"style=", text, re.IGNORECASE), "no inline style attribute in the shell"
+        )
+        self.assertIsNone(
+            re.search(r"\son\w+\s*=", text, re.IGNORECASE), "no inline handler in the shell"
+        )
 
     def test_stylesheets_load_before_the_theme_script(self):
         text = next_bytes("index.html").decode("utf-8")
