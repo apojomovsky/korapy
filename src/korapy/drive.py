@@ -29,7 +29,6 @@ import io
 import json
 import math
 import os
-import re
 import socket
 import sqlite3
 import sys
