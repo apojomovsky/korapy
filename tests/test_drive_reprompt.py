@@ -336,7 +336,7 @@ class RepromptStepTest(unittest.TestCase):
             make_leaf(self.root, gen=2, prompt=reviewer_prompt())
             current = prompts.newest_session(repo, number, "reviewer", root=self.root)
             if expect_session is not None and current != expect_session:
-                raise launch.LaunchError(
+                raise launch.SessionChangedError(
                     f"#{number} of {repo} has no session to resume for role "
                     "'reviewer': the reviewer session changed"
                 )
@@ -358,6 +358,21 @@ class RepromptStepTest(unittest.TestCase):
         self.assertEqual(outcomes, {(REPO, NUMBER): "refused: the reviewer session changed"})
         self.assertIn("changed", out.getvalue())
         self.assertTrue(os.path.isfile(os.path.join(leaf, drive.REPROMPT_MARK)))
+
+    def test_a_resume_error_naming_the_phrase_is_not_a_session_change(self):
+        from korapy import launch
+
+        make_leaf(self.root, prompt=reviewer_prompt())
+        resume = FakeResume()
+        # A hold or adapter error that happens to name the phrase must
+        # not misclassify as a session change: only the dedicated
+        # refusal reads that way.
+        resume.error = launch.LaunchError("resume refused: the reviewer session changed?")
+        outcomes, out = step(self.missing, resume, FakeRemote([SHA_A, SHA_A, SHA_A]), self.root)
+        self.assertEqual(len(resume.calls), 1)
+        [outcome] = outcomes.values()
+        self.assertTrue(outcome.startswith("refused: resume refused"), outcome)
+        self.assertIn("resume refused", out)
 
     def test_a_non_utf8_units_log_at_planning_refuses_as_unknown_session(self):
         leaf = make_leaf(self.root, prompt=None)

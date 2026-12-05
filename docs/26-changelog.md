@@ -70,14 +70,17 @@ no host or owner names.
 
 ## Noise folding
 
-One ticket appears once. Merge commits, `Revert "..."` wrappers and
+One ticket appears once. Merge commits, `Revert "..."` wrappers,
+Unreleased-regen commits (`regenerate Unreleased ...`) and
 review-findings follow-ups fold into their ticket's entry and never
 list on their own; the ticket's most descriptive breaking commit
 represents it when the ticket has one, else its most descriptive
 commit. A ticket with only review-flavored commits still appears
-once (its work is real), while a ticket with only merge commits or
-only `Revert "..."` wrappers lists nothing (neither carries a
-reader-facing change of its own).
+once (its work is real), while a ticket with only merge commits,
+only `Revert "..."` wrappers, or only regen commits lists nothing
+(none carries a reader-facing change of its own). Folding regens
+keeps the generator convergent: committing a regen never
+invalidates the file it just wrote.
 
 ## Ranges and determinism
 
