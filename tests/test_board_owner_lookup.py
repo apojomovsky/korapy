@@ -23,6 +23,7 @@ from korapy import tracker as iface
 from korapy.github import board as boardreader
 from korapy.github import gh
 from korapy.github import ghshim
+from korapy.github import retry as github_retry
 from tests.test_board_doctor import titles_payload
 from tests.test_board_fields import FakePacer
 from tests.test_board_provision import (
@@ -472,6 +473,26 @@ class TwoAliasCallLogTest(unittest.TestCase):
 
         with self.assertRaisesRegex(iface.TrackerError, "unusable board answer"):
             boardreader._two_alias_data(query, {"owner": LOGIN}, run, FakePacer())
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "board")
+        self.assertEqual(rec["shape"], "organization+user")
+        self.assertEqual(rec["exit"], 1)
+        self.assertFalse(rec["throttled"])
+
+    def test_non_dict_wait_result_logs_one_failing_line(self):
+        before = self._record_count()
+        query = (
+            "query BoardSchemaByNumber($owner: String!) { "
+            "user(login: $owner) { id } "
+            "organization(login: $owner) { id } }"
+        )
+
+        def run(args, **kwargs):
+            raise AssertionError("the wait result is stubbed, so run must not be called")
+
+        with mock.patch.object(github_retry, "run_with_reset_wait", return_value=["x"]):
+            with self.assertRaisesRegex(iface.TrackerError, "unusable board answer"):
+                boardreader._two_alias_data(query, {"owner": LOGIN}, run, FakePacer())
         (rec,) = self._new_records(before)
         self.assertEqual(rec["caller"], "board")
         self.assertEqual(rec["shape"], "organization+user")

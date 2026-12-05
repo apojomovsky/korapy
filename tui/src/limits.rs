@@ -13,7 +13,6 @@
 //! sentence only, never an invented number.
 
 use crate::app::Effect;
-use crate::constants::MISSED_DIM_AFTER;
 use crate::keys::Action;
 use crate::model::{Section, Snapshot};
 use crate::render::clean;
@@ -27,12 +26,6 @@ pub struct LimitsState {}
 /// Handle one limits-group action: none exists in version 1.
 pub fn on_action(_state: &mut LimitsState, _action: Action) -> Vec<Effect> {
     Vec::new()
-}
-
-/// Whether the panes render dimmed: after three missed polls the
-/// panes dim but nothing blanks, so data stays on screen.
-pub fn is_dimmed(missed: u32) -> bool {
-    missed >= MISSED_DIM_AFTER
 }
 
 /// The `{"error"}` text of one named section, when it failed to
@@ -114,11 +107,16 @@ fn meter_tone(state: Option<&str>) -> Option<&str> {
 /// unicode fills `█` over `░` with the `╎` tick, ASCII fills `#`
 /// over `.` with the `:` tick (section 4). Bar math is rendering,
 /// not derivation: the percent and the tick both arrive ready made,
-/// and the bar only draws them.
+/// and the bar only draws them. A tick at or below zero reads as no
+/// tick (like none sent), so a zero allowance never hides inside
+/// the fill over cell 1.
 fn meter_bar(pct: f64, tick: Option<f64>, ascii: bool) -> String {
     let width = METER_WIDTH as f64;
     let fill = (pct / 100.0 * width).round().clamp(0.0, width) as usize;
-    let tick_at = tick.map(|line| (line / 100.0 * width).round().clamp(1.0, width) as usize);
+    let tick_at = tick
+        .filter(|line| line.is_finite())
+        .map(|line| (line / 100.0 * width).round().clamp(0.0, width) as usize)
+        .filter(|at| *at != 0);
     let mut cells = String::new();
     for cell in 1..=METER_WIDTH {
         if tick_at == Some(cell) {
@@ -456,12 +454,6 @@ mod tests {
         let mut state = LimitsState {};
         assert_eq!(on_action(&mut state, Action::Refetch), Vec::new());
     }
-
-    #[test]
-    fn panes_stay_readable_but_dimmed_after_three_missed_polls() {
-        assert!(!is_dimmed(2), "two missed polls stay bright");
-        assert!(is_dimmed(3), "three missed polls dim the panes");
-    }
 }
 
 #[cfg(test)]
@@ -720,6 +712,16 @@ mod t4_tests {
                 .any(|row| row.note == "daily" && row.name.ends_with("provider-a")),
             "the window rides the note at 120, got {wide:?}"
         );
+    }
+
+    #[test]
+    fn a_zero_tick_draws_no_tick_mark() {
+        // Review low from #1177: a server `low_pct` of `0.0` must not
+        // draw the tick over cell 1; 0 reads as no tick, like none
+        // sent, instead of hiding inside the fill.
+        assert_eq!(meter_bar(50.0, Some(0.0), false), "█████░░░░░");
+        assert_eq!(meter_bar(50.0, Some(0.0), true), "#####.....");
+        assert_eq!(meter_bar(50.0, Some(-5.0), false), "█████░░░░░");
     }
 
     #[test]

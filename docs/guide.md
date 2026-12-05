@@ -734,10 +734,11 @@ unchanged. `make check` runs the suite once on the pinned interpreter
 (the full matrix stays in CI with `make check MATRIX=1`), and one green
 proof per tree is written once and reused by the takeoff ritual, the
 push gate and the ship, so a ticket pays for the suite once per tree.
-No fresh agent starts while the one-minute load per cpu sits above
-`admission.max_load_factor` (default 1.2); `korapy doctor` carries a
-`test-lane` row saying whether the host can carry a higher agent
-count.
+The drive pass refuses fresh starts while the one-minute load per cpu
+sits above `admission.max_load_factor` (default 1.2); the launch
+re-check enforces caps without re-reading load. `korapy doctor`
+carries a `test-lane` row saying whether the host can carry a higher
+agent count.
 
 A renamed tracker repository keeps its issues, so plain reads keep
 working through the forge redirect; but the board store keys every
