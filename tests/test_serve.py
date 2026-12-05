@@ -810,13 +810,16 @@ class MisdirectedTest(ServeCase):
                 self.assertEqual(status, 421, target)
                 self.assertEqual(json.loads(body), {"error": "misdirected"})
 
-    def test_foreign_host_is_421_on_post(self):
+    def test_foreign_host_is_421_on_post_put_delete_patch_head(self):
         server, _ = self.start_peek_server()
-        for target in ("/v1/peek?repo=demo&number=1", "/v1/snapshot"):
-            with self.subTest(target=target):
-                status, body = self.fetch_raw(server, "POST", target, host="attacker.example:8420")
-                self.assertEqual(status, 421, target)
-                self.assertEqual(json.loads(body), {"error": "misdirected"})
+        for method in ("POST", "PUT", "DELETE", "PATCH", "HEAD"):
+            for target in ("/v1/peek?repo=demo&number=1", "/v1/snapshot"):
+                with self.subTest(method=method, target=target):
+                    status, body = self.fetch_raw(
+                        server, method, target, host="attacker.example:8420"
+                    )
+                    self.assertEqual(status, 421, target)
+                    self.assertEqual(json.loads(body), {"error": "misdirected"})
 
     def test_missing_host_is_421_on_get_and_options(self):
         server, _ = self.start_peek_server()
@@ -1577,6 +1580,86 @@ class ProductionTailWiring(unittest.TestCase):
             tail.side_effect = fake
             self.assertEqual(serve.read_tail("app", 7, 3), "line one\n")
         target.assert_called_once()
+
+    def test_production_tail_resolves_the_tracker_spelling_in_the_owning_root(self):
+        owner = projects.Project(name="demo", unit_prefix="demo", root="/ops/demo")
+        with (
+            mock.patch.object(
+                serve.timeline,
+                "resolve_repo",
+                return_value=(owner, "app", "acme/app"),
+            ) as resolve,
+            mock.patch.object(launch, "target") as target,
+            mock.patch.object(launch, "tail") as tail,
+        ):
+            target.return_value = mock.sentinel.tgt
+
+            def fake(tgt, number, **kwargs):
+                self.assertIs(tgt, mock.sentinel.tgt)
+                kwargs["out"].write("line one\n")
+
+            tail.side_effect = fake
+            self.assertEqual(serve.read_tail("acme/app", 7, 3), "line one\n")
+        resolve.assert_called_once_with("acme/app")
+        target.assert_called_once_with("/ops/demo", "app")
+
+    def test_production_tail_falls_back_to_the_checkout_root_for_unknown_spellings(self):
+        with (
+            mock.patch.object(
+                serve.timeline,
+                "resolve_repo",
+                side_effect=serve.timeline.RepoUnknown("nope"),
+            ) as resolve,
+            mock.patch.object(serve.settings, "find_root", return_value="/ops/here") as find_root,
+            mock.patch.object(launch, "target") as target,
+            mock.patch.object(launch, "tail") as tail,
+        ):
+            target.return_value = mock.sentinel.tgt
+
+            def fake(tgt, number, **kwargs):
+                self.assertIs(tgt, mock.sentinel.tgt)
+                kwargs["out"].write("line one\n")
+
+            tail.side_effect = fake
+            self.assertEqual(serve.read_tail("app", 7, 3), "line one\n")
+        resolve.assert_called_once_with("app")
+        find_root.assert_called_once()
+        target.assert_called_once_with("/ops/here", "app")
+
+
+class ProductionPeekWiring(unittest.TestCase):
+    def test_production_peek_resolves_the_tracker_spelling_to_the_short_entry(self):
+        from korapy import peek as peek_module
+
+        owner = projects.Project(name="demo", unit_prefix="demo", root="/ops/demo")
+        doc = {"state": "ready", "lines": [], "truncated": False}
+        with (
+            mock.patch.object(
+                serve.timeline,
+                "resolve_repo",
+                return_value=(owner, "app", "acme/app"),
+            ) as resolve,
+            mock.patch.object(peek_module, "peek_for_ticket", return_value=doc) as reader,
+        ):
+            self.assertIs(serve.read_peek("acme/app", 7, 5, role=None), doc)
+        resolve.assert_called_once_with("acme/app")
+        reader.assert_called_once_with("app", 7, None, last=5)
+
+    def test_production_peek_reads_unknown_spellings_as_given(self):
+        from korapy import peek as peek_module
+
+        doc = {"state": "not-available", "lines": [], "truncated": False}
+        with (
+            mock.patch.object(
+                serve.timeline,
+                "resolve_repo",
+                side_effect=serve.timeline.RepoUnknown("nope"),
+            ) as resolve,
+            mock.patch.object(peek_module, "peek_for_ticket", return_value=doc) as reader,
+        ):
+            self.assertIs(serve.read_peek("acme/app", 7, 5, role=None), doc)
+        resolve.assert_called_once_with("acme/app")
+        reader.assert_called_once_with("acme/app", 7, None, last=5)
 
 
 class TailCapSingleSource(unittest.TestCase):
