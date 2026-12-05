@@ -41,11 +41,6 @@ pub struct HomeState {
     /// beside the palette and stored: the help overlay shows what
     /// was detected, and `:theme` switches never rewrite it.
     pub help_color: String,
-    /// Whether the frame may use colour-gated marks (the `★`
-    /// recommended marker): true unless the depth is `NO_COLOR`.
-    /// Resolved once at startup beside the palette and stored, so
-    /// the frame assembly never reads the palette itself.
-    pub coloured: bool,
 }
 
 impl Default for HomeState {
@@ -58,10 +53,6 @@ impl Default for HomeState {
             view_width: 80,
             show_help: false,
             help_color: String::new(),
-            // Matches the default palette (16 colours): colour-gated
-            // marks read. Tests pinning `NO_COLOR` set both this and
-            // a `None` depth explicitly.
-            coloured: true,
         }
     }
 }
@@ -796,6 +787,7 @@ fn pane_draws(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     peek: &[String],
+    coloured: bool,
 ) -> bool {
     let mut probe = state.clone();
     probe.focus = pane;
@@ -811,6 +803,7 @@ fn pane_draws(
         false,
         peek,
         "",
+        coloured,
     );
     // Limits takes focus only where it can show its title, its
     // rule and a row: a collapsed Limits (title only, or nothing)
@@ -838,8 +831,9 @@ pub fn limits_takes_focus(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     peek: &[String],
+    coloured: bool,
 ) -> bool {
-    pane_draws(Pane::Limits, state, snapshot, selected, peek)
+    pane_draws(Pane::Limits, state, snapshot, selected, peek, coloured)
 }
 
 /// Move focus to the nearest drawn pane when a resize strands it
@@ -853,14 +847,15 @@ pub fn ensure_focus_visible(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     peek: &[String],
+    coloured: bool,
 ) {
-    if pane_draws(state.focus, state, snapshot, selected, peek) {
+    if pane_draws(state.focus, state, snapshot, selected, peek, coloured) {
         return;
     }
     let open = !peek.is_empty();
     let mut candidate = focus_next(state.focus, open);
     for _ in 0..4 {
-        if pane_draws(candidate, state, snapshot, selected, peek) {
+        if pane_draws(candidate, state, snapshot, selected, peek, coloured) {
             state.focus = candidate;
             return;
         }
@@ -878,17 +873,18 @@ fn advance_focus(
     snapshot: Option<&Snapshot>,
     peek: &[String],
     step: fn(Pane, bool) -> Pane,
+    coloured: bool,
 ) -> Pane {
     let open = !peek.is_empty();
     let first = step(state.focus, open);
     let mut candidate = first;
     for _ in 0..3 {
-        if pane_draws(candidate, state, snapshot, selected, peek) {
+        if pane_draws(candidate, state, snapshot, selected, peek, coloured) {
             return candidate;
         }
         candidate = step(candidate, open);
     }
-    if pane_draws(candidate, state, snapshot, selected, peek) {
+    if pane_draws(candidate, state, snapshot, selected, peek, coloured) {
         candidate
     } else {
         first
@@ -974,13 +970,14 @@ pub fn peek_focus_draws(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     peek: &[String],
+    coloured: bool,
 ) -> bool {
     if peek.is_empty() {
         return false;
     }
     let mut probe = state.clone();
     probe.focus = Pane::Peek;
-    pane_draws(Pane::Peek, &probe, snapshot, selected, peek)
+    pane_draws(Pane::Peek, &probe, snapshot, selected, peek, coloured)
 }
 
 /// Handle one Home-group action. Counts arrive as signed steps from
@@ -995,6 +992,7 @@ pub fn on_action(
     snapshot: Option<&Snapshot>,
     action: Action,
     peek: &[String],
+    coloured: bool,
 ) -> Vec<Effect> {
     match action {
         Action::MoveUp => step(state, selected, snapshot, -1),
@@ -1015,10 +1013,24 @@ pub fn on_action(
             ensure_selection(state, selected, snapshot);
         }
         Action::FocusNext => {
-            state.focus = advance_focus(state, selected.as_deref(), snapshot, peek, focus_next);
+            state.focus = advance_focus(
+                state,
+                selected.as_deref(),
+                snapshot,
+                peek,
+                focus_next,
+                coloured,
+            );
         }
         Action::FocusPrev => {
-            state.focus = advance_focus(state, selected.as_deref(), snapshot, peek, focus_prev);
+            state.focus = advance_focus(
+                state,
+                selected.as_deref(),
+                snapshot,
+                peek,
+                focus_prev,
+                coloured,
+            );
         }
         Action::JumpNeeds => state.focus = Pane::NeedsYou,
         Action::JumpAgents => state.focus = Pane::Agents,
@@ -1027,7 +1039,7 @@ pub fn on_action(
         // where no pane shows (below 120 columns the pane draws no
         // poll and takes no focus).
         Action::JumpPeek => {
-            if peek_focus_draws(state, snapshot, selected.as_deref(), peek) {
+            if peek_focus_draws(state, snapshot, selected.as_deref(), peek, coloured) {
                 state.focus = Pane::Peek;
             }
         }
@@ -1465,6 +1477,7 @@ fn needs_content(
     now: Option<f64>,
     ascii: bool,
     wide: bool,
+    coloured: bool,
 ) -> (
     Vec<NeedRow>,
     usize,
@@ -1534,7 +1547,7 @@ fn needs_content(
     }
     // The NEXT STEP column only draws at 120 columns; the detail
     // line carries the `do` below that, so no `do` is ever lost.
-    let detail = crate::ledger::needs_detail(items[cursor], ascii, state.coloured);
+    let detail = crate::ledger::needs_detail(items[cursor], ascii, coloured);
     let (full_ref, _) = crate::ledger::needs_ref_cell(items[cursor]);
     (rows, cursor, detail, full_ref)
 }
@@ -2561,6 +2574,9 @@ pub(crate) fn focus_rule(width: usize, ascii: bool) -> String {
 /// the fold and the scroll counts. Below 60 columns the panes keep
 /// their narrow rows (the narrow-width ticket owns those tiers).
 #[allow(clippy::too_many_arguments)]
+/// Whether colour-gated marks may read (the `★` recommended
+/// marker): true at every depth but `NO_COLOR`, derived from the
+/// stored palette by the caller.
 pub fn home_frame(
     state: &HomeState,
     snapshot: Option<&Snapshot>,
@@ -2572,9 +2588,11 @@ pub fn home_frame(
     ascii: bool,
     peek: &[String],
     highlight: &str,
+    coloured: bool,
 ) -> HomeFrame {
     home_frame_with_scroll(
         state, snapshot, selected, age_s, outage, width, height, ascii, peek, 0, highlight,
+        coloured,
     )
 }
 
@@ -2596,6 +2614,7 @@ pub fn home_frame_with_scroll(
     peek: &[String],
     peek_scroll: usize,
     highlight: &str,
+    coloured: bool,
 ) -> HomeFrame {
     let width_u16 = width;
     let width = width as usize;
@@ -2672,6 +2691,7 @@ pub fn home_frame_with_scroll(
         peek,
         peek_scroll,
         wide,
+        coloured,
     );
     frame
 }
@@ -2694,6 +2714,7 @@ fn ledger_frame(
     peek: &[String],
     peek_scroll: usize,
     wide: bool,
+    coloured: bool,
 ) {
     let now = snapshot
         .and_then(|doc| doc.fleet_header.as_ref())
@@ -2704,7 +2725,7 @@ fn ledger_frame(
 
     // --- Needs content (unwindowed) ---
     let (need_rows, cursor, detail_text, ref_full) =
-        needs_content(snapshot, state, now, ascii, wide);
+        needs_content(snapshot, state, now, ascii, wide, coloured);
     let spec_n = crate::ledger::needs_spec(width);
     let need_fitted: Vec<FittedRow> = need_rows
         .iter()
@@ -4018,9 +4039,11 @@ pub fn home_lines(
     ascii: bool,
     peek: &[String],
     highlight: &str,
+    coloured: bool,
 ) -> Vec<String> {
     home_lines_with_scroll(
         state, snapshot, selected, age_s, outage, width, height, ascii, peek, 0, highlight,
+        coloured,
     )
 }
 
@@ -4040,6 +4063,7 @@ pub fn home_lines_with_scroll(
     peek: &[String],
     peek_scroll: usize,
     highlight: &str,
+    coloured: bool,
 ) -> Vec<String> {
     if breakpoint(width, height) == Breakpoint::TooSmall {
         return vec![words::too_small_line(width, height)];
@@ -4059,6 +4083,7 @@ pub fn home_lines_with_scroll(
         peek,
         peek_scroll,
         highlight,
+        coloured,
     )
     .flatten()
 }
@@ -4074,8 +4099,11 @@ pub fn home_plain_lines(
     age_s: u64,
     outage: crate::render::Outage<'_>,
     ascii: bool,
+    coloured: bool,
 ) -> Vec<String> {
-    home_plain_lines_at_width(state, snapshot, selected, age_s, outage, 80, ascii)
+    home_plain_lines_at_width(
+        state, snapshot, selected, age_s, outage, 80, ascii, coloured,
+    )
 }
 
 /// The `--plain` assembly at one width: the sweep compares the tall
@@ -4090,6 +4118,7 @@ pub fn home_plain_lines_at_width(
     outage: crate::render::Outage<'_>,
     width: u16,
     ascii: bool,
+    coloured: bool,
 ) -> Vec<String> {
     home_frame(
         state,
@@ -4102,6 +4131,7 @@ pub fn home_plain_lines_at_width(
         ascii,
         &[],
         "",
+        coloured,
     )
     .flatten_without_hint()
 }
@@ -4310,6 +4340,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             frame.header[0].text,
@@ -4348,6 +4379,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(live.header[0].tone, Tone::Dim);
         assert!(
@@ -4381,6 +4413,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             frame.header[0].text,
@@ -4428,6 +4461,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(
             !live.header[0].text.contains(words::CANNOT_REACH_AT),
@@ -4457,6 +4491,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let header = frame.header_text();
         assert!(
@@ -4490,6 +4525,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(
             !frame.header_text().contains("colour:"),
@@ -4518,6 +4554,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let header = frame.header_text();
         assert_eq!(
@@ -4553,6 +4590,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let header = frame.header_text();
         assert_eq!(
@@ -4709,23 +4747,58 @@ mod tests {
         let doc = fixture_doc();
         let mut state = state_on_agents();
         let mut selected = Some("agent-a9".to_string());
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-b2"));
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveUp, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveUp,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-a9"));
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveUp, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveUp,
+            &[],
+            true,
+        );
         assert_eq!(
             selected.as_deref(),
             Some("agent-a9"),
             "motions clamp at the first row"
         );
-        on_action(&mut state, &mut selected, Some(&doc), Action::LastRow, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::LastRow,
+            &[],
+            true,
+        );
         assert_eq!(
             selected.as_deref(),
             Some("agent-a8"),
             "ended rows stay folded"
         );
-        on_action(&mut state, &mut selected, Some(&doc), Action::FirstRow, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FirstRow,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-a9"));
     }
 
@@ -4740,6 +4813,7 @@ mod tests {
             Some(&doc),
             Action::MoveCount(2),
             &[],
+            true,
         );
         assert_eq!(selected.as_deref(), Some("agent-a1"));
         on_action(
@@ -4748,16 +4822,31 @@ mod tests {
             Some(&doc),
             Action::MoveCount(-2),
             &[],
+            true,
         );
         assert_eq!(selected.as_deref(), Some("agent-a9"));
         state.view_height = 4;
-        on_action(&mut state, &mut selected, Some(&doc), Action::HalfDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::HalfDown,
+            &[],
+            true,
+        );
         assert_eq!(
             selected.as_deref(),
             Some("agent-a1"),
             "half of 4 rows is two"
         );
-        on_action(&mut state, &mut selected, Some(&doc), Action::HalfUp, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::HalfUp,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-a9"));
     }
 
@@ -4767,11 +4856,25 @@ mod tests {
         let mut state = HomeState::default();
         assert_eq!(state.focus, Pane::NeedsYou);
         let mut selected = Some("agent-a9".to_string());
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
         assert_eq!(state.need_cursor, 1, "needs-you moves on its pane");
         assert_eq!(selected.as_deref(), Some("agent-a9"), "agents stay put");
         state.focus = Pane::Peek;
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
         assert_eq!(state.need_cursor, 1, "peek scrolling belongs to T3");
     }
 
@@ -4796,6 +4899,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Agents);
         on_action(
@@ -4804,6 +4908,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Limits);
         on_action(
@@ -4812,6 +4917,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
         on_action(
@@ -4820,6 +4926,7 @@ mod tests {
             Some(&doc),
             Action::FocusPrev,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Limits);
         on_action(
@@ -4828,6 +4935,7 @@ mod tests {
             Some(&doc),
             Action::FocusPrev,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Agents, "`h` steps focus back");
         on_action(
@@ -4836,6 +4944,7 @@ mod tests {
             Some(&doc),
             Action::JumpNeeds,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
         on_action(
@@ -4844,6 +4953,7 @@ mod tests {
             Some(&doc),
             Action::JumpAgents,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Agents);
         // A closed pane hides from the focus order: `gp` stays
@@ -4854,6 +4964,7 @@ mod tests {
             Some(&doc),
             Action::JumpPeek,
             closed,
+            true,
         );
         assert_eq!(
             state.focus,
@@ -4866,6 +4977,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Limits);
         // Open, Tab cycles through the peek pane and `gp` lands it.
@@ -4881,6 +4993,7 @@ mod tests {
             Some(&doc),
             Action::JumpPeek,
             &peek_open,
+            true,
         );
         assert_eq!(state.focus, Pane::Peek, "`gp` jumps to the open pane");
         on_action(
@@ -4889,6 +5002,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             &peek_open,
+            true,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
         on_action(
@@ -4897,6 +5011,7 @@ mod tests {
             Some(&doc),
             Action::FocusPrev,
             &peek_open,
+            true,
         );
         assert_eq!(state.focus, Pane::Peek);
         on_action(
@@ -4905,6 +5020,7 @@ mod tests {
             Some(&doc),
             Action::FocusPrev,
             &peek_open,
+            true,
         );
         assert_eq!(state.focus, Pane::Limits);
         // Even from an undrawn pane Tab recovers to a drawn one.
@@ -4915,6 +5031,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
     }
@@ -4949,7 +5066,7 @@ mod tests {
                     Action::JumpPeek,
                     Action::FocusNext,
                 ] {
-                    on_action(&mut state, &mut selected, Some(&doc), action, peek);
+                    on_action(&mut state, &mut selected, Some(&doc), action, peek, true);
                     let frame = home_frame(
                         &state,
                         Some(&doc),
@@ -4961,6 +5078,7 @@ mod tests {
                         false,
                         peek,
                         "",
+                        true,
                     );
                     let rules = usize::from(frame.needs_heavy)
                         + usize::from(frame.agents_heavy)
@@ -5010,6 +5128,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             frame.flatten().len(),
@@ -5041,6 +5160,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             let rules = usize::from(frame.needs_heavy)
                 + usize::from(frame.agents_heavy)
@@ -5694,6 +5814,7 @@ mod tests {
             &peek,
             peek_scroll,
             "",
+            true,
         );
         let tag = format!(
             "{name} {width}x{height} {focus:?} cursor={need_cursor} selected={selected:?} \
@@ -5782,6 +5903,7 @@ mod tests {
                                 false,
                                 &[],
                                 "",
+                                true,
                             );
                             let tag = format!("{name} {width}x{height} {focus:?}");
                             assert!(
@@ -5960,6 +6082,7 @@ mod tests {
                             &[],
                             0,
                             "",
+                            true,
                         );
                         let live = frame.flatten();
                         // A fitting frame shows every row with no
@@ -5988,6 +6111,7 @@ mod tests {
                             crate::render::Outage::Live { read_s: None },
                             width,
                             ascii,
+                            true,
                         );
                         assert_eq!(
                             plain,
@@ -6112,6 +6236,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             let text = frame.flatten().join("\n");
             assert!(
@@ -6144,6 +6269,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             frame.agents_title, "Running now (0)",
@@ -6169,6 +6295,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             frame.agents_title, "Running now",
@@ -6194,6 +6321,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             frame.needs_title, "Needs you",
@@ -6230,6 +6358,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             let header = frame.header_text();
             assert_eq!(
@@ -6283,6 +6412,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert_eq!(
@@ -6307,10 +6437,10 @@ mod tests {
         state.view_width = 80;
         state.view_height = 24;
         state.focus = Pane::NeedsYou;
-        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[]);
+        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[], true);
         assert_eq!(state.focus, Pane::NeedsYou, "a drawn focus stays");
         state.focus = Pane::Peek;
-        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[]);
+        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[], true);
         assert_eq!(
             state.focus,
             Pane::NeedsYou,
@@ -6329,23 +6459,23 @@ mod tests {
         state.view_width = 80;
         state.view_height = 24;
         assert!(
-            limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[]),
+            limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
             "the fixture draws Limits at 80x24"
         );
         state.view_width = 60;
         state.view_height = 20;
         assert!(
-            limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[]),
+            limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
             "60x20 keeps the Limits title, rule and a meter row"
         );
         state.view_width = 40;
         state.view_height = 12;
         assert!(
-            !limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[]),
+            !limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
             "40x12 leaves Limits a title only"
         );
         assert!(
-            !limits_takes_focus(&state, None, None, &[]),
+            !limits_takes_focus(&state, None, None, &[], true),
             "no snapshot draws no Limits"
         );
     }
@@ -6364,6 +6494,7 @@ mod tests {
             Some(&doc),
             Action::FoldEnded,
             &[],
+            true,
         );
         let open = home_agents_block(&state, &doc, None, fixture_now(&doc), false, false);
         assert!(open.join("\n").contains("ended repo-a#40"), "got {open:?}");
@@ -6874,7 +7005,14 @@ mod tests {
         let mut state = state_on_agents();
         state.fold_ended = false;
         let mut selected = Some("agent-same".to_string());
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-same"));
         assert_eq!(
             need_enter_target(Some(&doc), 0, false),
@@ -6888,7 +7026,14 @@ mod tests {
         let doc = fixture_doc();
         let mut state = HomeState::default();
         let mut selected = None;
-        on_action(&mut state, &mut selected, Some(&doc), Action::Help, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::Help,
+            &[],
+            true,
+        );
         assert!(state.show_help);
         let shown = home_lines(
             &state,
@@ -6901,12 +7046,20 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(shown.contains("every version 1 key"), "got {shown:?}");
         assert!(shown.contains("refetch"), "got {shown:?}");
         assert!(shown.contains(&hint_bar(state.focus, Some(words::DETAILS_WORD))));
-        on_action(&mut state, &mut selected, Some(&doc), Action::Help, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::Help,
+            &[],
+            true,
+        );
         assert!(!state.show_help);
     }
 
@@ -7058,6 +7211,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let header = frame.header_text();
         assert_eq!(
@@ -7144,6 +7298,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let needs = frame.needs_block().join("\n");
         assert!(
@@ -7231,6 +7386,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert_eq!(
@@ -7409,6 +7565,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             let text = shown.join("\n");
             assert!(
@@ -7450,6 +7607,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             let selected = table_selected(&frame, TableTag::Agents);
             assert_eq!(
@@ -7483,6 +7641,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(
@@ -7500,6 +7659,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(frame.needs_heavy);
         assert!(!frame.agents_heavy);
@@ -7535,6 +7695,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(frame.agents_heavy);
         assert!(!frame.needs_heavy);
@@ -7549,6 +7710,7 @@ mod tests {
             true,
             &[],
             "",
+            true,
         );
         assert!(
             table_rule(&ascii, TableTag::Agents).contains('='),
@@ -7566,6 +7728,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(
@@ -7606,6 +7769,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(
@@ -7627,6 +7791,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let top_selected = table_selected(&top_frame, TableTag::Needs);
         assert_eq!(
@@ -7635,7 +7800,14 @@ mod tests {
             "cursor 0 selects one row, got {top_selected:?}"
         );
         for _ in 0..6 {
-            on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+            on_action(
+                &mut state,
+                &mut selected,
+                Some(&doc),
+                Action::MoveDown,
+                &[],
+                true,
+            );
         }
         assert_eq!(state.need_cursor, 6);
         let scrolled = home_lines(
@@ -7649,6 +7821,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(
@@ -7670,6 +7843,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let scrolled_selected = table_selected(&scrolled_frame, TableTag::Needs);
         assert_eq!(
@@ -7720,6 +7894,7 @@ mod tests {
                         &peek,
                         scroll,
                         "",
+                        true,
                     )
                 };
                 let head = build(0);
@@ -7829,6 +8004,7 @@ mod tests {
                 &peek,
                 scroll,
                 "",
+                true,
             )
         };
         let head = build(0);
@@ -7880,6 +8056,7 @@ mod tests {
             &peek,
             0,
             "",
+            true,
         );
         assert!(
             !frame.peek_title.is_empty(),
@@ -7933,6 +8110,7 @@ mod tests {
                 &peek,
                 0,
                 "",
+                true,
             );
             let tag = format!("120x40 ascii={ascii}");
             // The pair draws with no bottom border of its own: the
@@ -8006,6 +8184,7 @@ mod tests {
                 false,
                 lines,
                 "",
+                true,
             );
             eprintln!("N {width}x{height} {focus:?} fold={fold} {peek}: flat={} needs={} agents={} limits={} peek={} rules={}{}{}{} titles=[{:?}][{:?}][{:?}][{:?}]",
                 frame.flatten().len(),
@@ -8039,6 +8218,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(
             frame.body.iter().any(|line| line.halves.len() == 2),
@@ -8106,6 +8286,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(small.flatten().len(), 20, "no blank row at 60x20");
         assert_eq!(
@@ -8160,6 +8341,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(
@@ -8172,7 +8354,14 @@ mod tests {
         );
         // The window never splits a row: moving the selection down
         // brings the next whole row into view.
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-b2"));
         let scrolled = home_lines(
             &state,
@@ -8185,6 +8374,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(scrolled.contains("repo-b#7"), "got {scrolled:?}");
@@ -8208,6 +8398,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             shown,
@@ -8234,6 +8425,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(
             !frame.needs_title.is_empty(),
@@ -8363,6 +8555,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(shown.contains("pickoption"), "got {shown:?}");
@@ -8454,6 +8647,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         for banned in words::BANNED {
@@ -8500,6 +8694,7 @@ mod tests {
                             false,
                             lines,
                             "",
+                            true,
                         );
                         let tag = format!("{width}x{height} fold={fold} {kind} open={open}");
                         let needs = frame.needs_block().join("\n");
@@ -8569,6 +8764,7 @@ mod tests {
                     false,
                     peek,
                     "",
+                    true,
                 );
                 let tag = format!("60x20 fold={fold} {kind} open");
                 assert_eq!(
@@ -8662,6 +8858,7 @@ mod tests {
             false,
             &peek,
             "",
+            true,
         );
         assert!(
             table_content_rows(&frame, TableTag::Limits).is_empty(),
@@ -8682,6 +8879,7 @@ mod tests {
                 false,
                 &peek,
                 "",
+                true,
             );
             let rules = usize::from(frame.needs_heavy)
                 + usize::from(frame.agents_heavy)
@@ -8696,6 +8894,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             &peek,
+            true,
         );
         assert_eq!(
             state.focus,
@@ -8709,6 +8908,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             &peek,
+            true,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
         one_rule(&state);
@@ -8718,6 +8918,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             &peek,
+            true,
         );
         assert_eq!(state.focus, Pane::Agents);
         one_rule(&state);
@@ -8751,6 +8952,7 @@ mod tests {
                 false,
                 lines,
                 "",
+                true,
             );
             assert_eq!(
                 frame.flatten().len(),
@@ -8870,6 +9072,7 @@ mod tests {
                     false,
                     &peek,
                     "",
+                    true,
                 );
                 let rules = usize::from(frame.needs_heavy)
                     + usize::from(frame.agents_heavy)
@@ -8924,6 +9127,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             assert!(
                 frame.peek_title.is_empty() && table_rows(&frame, TableTag::Peek).is_empty(),

@@ -1111,7 +1111,6 @@ fn run_plain(
         palette: theme::Palette::resolve(choice.theme, choice.depth),
         home: korapy_tui::home::HomeState {
             help_color: theme::color_summary(choice),
-            coloured: choice.depth != theme::ColorDepth::None,
             ..Default::default()
         },
         ..Default::default()
@@ -1248,7 +1247,6 @@ fn main() {
         palette: theme::Palette::resolve(choice.theme, choice.depth),
         home: korapy_tui::home::HomeState {
             help_color: theme::color_summary(&choice),
-            coloured: choice.depth != theme::ColorDepth::None,
             ..Default::default()
         },
         ..Default::default()

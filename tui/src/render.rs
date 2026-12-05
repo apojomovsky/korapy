@@ -821,6 +821,7 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         age_s,
         outage,
         ascii,
+        app.coloured(),
     );
     match &app.footer {
         // Live reads name no sentence; an outage rides in the title
@@ -1038,6 +1039,7 @@ pub fn draw_home<B: Backend>(
         let peek = peek_lines(app, width as usize, ascii);
         // The peek rows arrive unscrolled, so the pane's offset
         // rides alongside while the frame windows the rows it shows.
+        let coloured = app.coloured();
         let mut fr = crate::home::home_frame_with_scroll(
             &app.home,
             snapshot,
@@ -1050,6 +1052,7 @@ pub fn draw_home<B: Backend>(
             &peek,
             app.peek.scroll,
             &app.search.query,
+            coloured,
         );
         // A saved copy marks the frame after assembly: the header
         // names the copy and its age, and every pane title carries
@@ -1923,7 +1926,6 @@ mod tests {
             // reaches the buffer, so words and glyphs carry the
             // screen alone.
             app.palette = Palette::resolve(Theme::Dark, ColorDepth::None);
-            app.home.coloured = false;
         }
         // Needs-you focus keeps every advertised key live: Enter
         // jumps from Needs you and opens the agent view on Running
@@ -1950,6 +1952,7 @@ mod tests {
             ascii,
             &[],
             "",
+            !nocolor,
         );
         let mut shown: Vec<String> = lines
             .iter()
@@ -2068,6 +2071,7 @@ mod tests {
                     ascii,
                     &[],
                     "",
+                    true,
                 );
                 let body = &lines[..lines.len() - 1];
                 let mut expected = Vec::new();
@@ -2109,6 +2113,7 @@ mod tests {
                     ascii,
                     &[],
                     "",
+                    true,
                 );
                 let plain = plain_lines(&app, ascii);
                 assert_eq!(
@@ -2341,7 +2346,6 @@ mod tests {
             // The nocolor matrix really drops colour, like the live
             // one.
             app.palette = Palette::resolve(Theme::Dark, ColorDepth::None);
-            app.home.coloured = false;
         }
         let mut terminal = backend(width, height);
         draw_home(&mut terminal, &app, ascii).unwrap();
@@ -2357,6 +2361,7 @@ mod tests {
             ascii,
             &[],
             "",
+            !nocolor,
         )
         .join("\n");
         assert!(
@@ -2452,6 +2457,7 @@ mod tests {
             ascii,
             &[],
             "",
+            true,
         )
         .join("\n");
         let sentence =
@@ -3093,6 +3099,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             lines,
@@ -3277,6 +3284,7 @@ mod tests {
             false,
             &[],
             &app.search.query,
+            true,
         );
         assert_eq!(framed.highlight, "worker");
         let without = crate::home::home_lines(
@@ -3290,6 +3298,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let with = crate::home::home_lines(
             &app.home,
@@ -3302,6 +3311,7 @@ mod tests {
             false,
             &[],
             "worker",
+            true,
         );
         assert_eq!(without, with, "highlight is style-only in the text path");
         let mut terminal = backend(80, 24);
