@@ -434,13 +434,14 @@ pub fn ticket_parts(reference: &str) -> Option<(&str, u64)> {
 
 /// The one command that answers a ticket: `gh issue view` with the
 /// number and `-R` repo, so the line works when pasted (a bare
-/// `owner/repo#N` is not valid `gh` syntax). The ref rides through
+/// `owner/repo#N` is not valid `gh` syntax). `None` when the ref
+/// names no ticket: a doctor finding names a tool, not a ticket,
+/// and formatting a command around it would paste a failure, so
+/// the caller shows no Answer line instead. The ref rides through
 /// `render::clean` at the call site, never raw.
-pub fn answer_command(reference: &str) -> String {
-    match ticket_parts(reference) {
-        Some((repo, number)) => format!("gh issue view {number} -R {repo}"),
-        None => format!("gh issue view {reference}"),
-    }
+pub fn answer_command(reference: &str) -> Option<String> {
+    let (repo, number) = ticket_parts(reference)?;
+    Some(format!("gh issue view {number} -R {repo}"))
 }
 
 /// The gate for a server-sent ticket URL: only `http://` and
@@ -878,7 +879,7 @@ mod tests {
             goto_candidate_line("repo-a#41", "agent-a9"),
             NEED_GONE.to_string(),
             NOTHING_TO_YANK.to_string(),
-            answer_command("repo-a#38"),
+            answer_command("repo-a#38").expect("the fixture ref answers"),
             sent_line("#/t/repo-a/38"),
             copied_line(COPIED_THROUGH_TMUX, "#/t/repo-a/38"),
             DETAIL_TICKET_URL_LABEL.to_string(),
@@ -989,7 +990,10 @@ mod tests {
 
     #[test]
     fn the_answer_command_and_copy_lines_carry_the_url() {
-        assert_eq!(answer_command("repo-a#38"), "gh issue view 38 -R repo-a");
+        assert_eq!(
+            answer_command("repo-a#38").expect("the fixture ref answers"),
+            "gh issue view 38 -R repo-a"
+        );
         assert_eq!(
             sent_line("#/t/repo-a/38"),
             "sent, unverified: #/t/repo-a/38"
@@ -1036,13 +1040,28 @@ mod tests {
         // the ref on the last `#`: a hyphenated repo and a nested
         // owner both paste as `view <N> -R <repo>`.
         assert_eq!(
-            answer_command("my-org/my-repo#12"),
+            answer_command("my-org/my-repo#12").expect("a hyphenated repo answers"),
             "gh issue view 12 -R my-org/my-repo"
         );
         assert_eq!(
-            answer_command("org/team/repo#7"),
+            answer_command("org/team/repo#7").expect("a nested owner answers"),
             "gh issue view 7 -R org/team/repo"
         );
+    }
+
+    #[test]
+    fn the_answer_command_refuses_a_non_ticket_ref() {
+        // `gh issue view` rejects a bare `owner/repo#N`, and a
+        // doctor ref names a tool rather than a ticket: the one
+        // caller gates on the returned `Option`, so a non-ticket
+        // ref answers nothing instead of a pasted failure.
+        for reference in ["deps:example-tool", "", "repo-a#", "repo-a#x", "#38"] {
+            assert_eq!(
+                answer_command(reference),
+                None,
+                "no command answers {reference:?}"
+            );
+        }
     }
 
     #[test]
