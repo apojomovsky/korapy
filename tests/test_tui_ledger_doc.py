@@ -223,6 +223,41 @@ class LedgerDocContent(unittest.TestCase):
                 self.assertIn("in review", line)
                 self.assertIsNone(re.search(r"(?<!in )review \d", line))
 
+    def test_the_strip_selector_catches_a_renamed_review_without_queued(self):
+        """Low 1448/1451: the pin keys on any STAGES word, never `queued`.
+
+        A strip line reading `working 1 │ review 2 │ fixing 0`
+        renames the `in review` stage with no `queued` token; a
+        reflowed strip can also wrap so the first ruled line reads
+        `queued 2 │ blocked 1 │ working 2` with no `review` token,
+        and a rename can read `working 1 review 2` with no rule
+        character. The selector must still select each, and the
+        stage-word rule must still reject the renamed one; a
+        `queued`-keyed selector let the first escape, and the old
+        `review` + pipe pin let the other two escape. Boxed table
+        rows mentioning review never count.
+        """
+        for evil in (
+            "working 1 │ review 2 │ fixing 0",
+            "queued 2 │ blocked 1 │ working 2",
+            "working 1 review 2",
+        ):
+            with self.subTest(evil=evil):
+                self.assertEqual(pipeline_strip_lines([evil]), [evil])
+        renamed = "working 1 │ review 2 │ fixing 0"
+        self.assertNotIn("in review", renamed)
+        self.assertIsNotNone(re.search(r"(?<!in )review \d", renamed))
+        boxed = next(
+            (
+                line
+                for line in self.text.splitlines()
+                if line.startswith(BORDER_OPENERS) and "review" in line
+            ),
+            None,
+        )
+        self.assertIsNotNone(boxed)
+        self.assertEqual(pipeline_strip_lines([boxed]), [])
+
     def test_the_status_word_names_its_key(self):
         """Low 1431/1: the never-derive rule names the `status` key.
 
