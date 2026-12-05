@@ -880,8 +880,14 @@ class LimitsViewSource(unittest.TestCase):
         imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./fmt\.js"', app)
         self.assertTrue(imports, "app.js imports from ../fmt.js")
         names = " ".join(imports)
-        for helper in ("formatBytes", "formatAge", "formatCountdown", "formatClock"):
+        for helper in ("formatBytes", "formatCountdown", "formatClock"):
             self.assertIn(helper, names, helper)
+        # Stamped ages read through the pane's age words, never a
+        # second wording: one age resolver in the shell.
+        self.assertNotIn("formatAge", names)
+        agent = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', app)
+        self.assertTrue(agent, "app.js imports from ./agent.js")
+        self.assertIn("formatAgo", " ".join(agent))
 
     def test_poll_rerender_never_steals_focus(self):
         app = next_text("app.js")
