@@ -1720,10 +1720,13 @@ a.tcard:hover { border-color: var(--border-strong); color: var(--text); text-dec
 .palette__input::placeholder { color: var(--text-3); }
 
 /* The input itself stays borderless: the field draws the focus ring
-   around it, so a keyboard user opening the palette sees where they are. */
+   around it, so a keyboard user opening the palette sees where they are.
+   The ring draws inset: the field is a flush child of `.palette`, which
+   sets `overflow: hidden`, so an outward offset would clip on the
+   top/left/right and degrade to a bottom line. */
 .palette__field:focus-within {
   outline: 2px solid var(--focus);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 .palette__group {
