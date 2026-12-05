@@ -368,7 +368,8 @@ impl Saver {
     /// `carried_good_snapshot`), and never while the screen shows the
     /// saved copy, so a failed poll keeps the old build time instead
     /// of re-dating hour-old data as fresh, and the copy never
-    /// rewrites itself.
+    /// rewrites itself. The stamp is the data's own age (see
+    /// `saved_built_at`), never the clock.
     fn maybe_write(&mut self, addr: &str, app: &App) {
         if !self.enabled || app.is_saved {
             return;
@@ -383,12 +384,30 @@ impl Saver {
         let Ok(body) = serde_json::to_value(snapshot) else {
             return;
         };
-        match korapy_tui::saved::write(addr, &self.env, &body, unix_now()) {
+        let built_at = saved_built_at(snapshot, unix_now());
+        match korapy_tui::saved::write(addr, &self.env, &body, built_at) {
             Ok(()) => self.last = Some(now),
             Err(e) if self.verbose => eprintln!("korapy-tui: saved copy write failed: {e}"),
             Err(_) => {}
         }
     }
+}
+
+/// The build time a saved copy lands with: the snapshot's own `now`
+/// (the same basis the live header's data-as-of age uses), clamped
+/// to the clock so a server ahead of us never lands a future-dated
+/// copy; the clock when the snapshot names no time. The server keeps
+/// serving its last good build under the same ETag while rebuilds
+/// fail, so a `NotModified` (or a fresh fetch of an old build)
+/// counts as a good snapshot but must keep the data's age, not stamp
+/// the clock over it. Pure, so tests pin the stamp without the loop.
+fn saved_built_at(snapshot: &korapy_tui::model::Snapshot, clock: u64) -> u64 {
+    snapshot
+        .fleet_header
+        .as_ref()
+        .and_then(|header| header.now)
+        .map(|now| (now as u64).min(clock))
+        .unwrap_or(clock)
 }
 
 /// Whether an event carried a good snapshot: a fresh fetch, a 304
@@ -1589,6 +1608,106 @@ mod tests {
             fetch: None,
         }));
         assert!(!carried_good_snapshot(&Event::Tick { now_epoch_s: 0 }));
+    }
+
+    #[test]
+    fn the_saved_stamp_is_the_data_age_clamped_to_the_clock() {
+        // The stamp is a pure function of the snapshot's own `now`
+        // and the clock: old data keeps its age, a server ahead of
+        // the clock clamps (never a future-dated copy), and a
+        // snapshot with no time falls back to the clock.
+        let snap = |now: Option<f64>| korapy_tui::model::Snapshot {
+            fleet_header: Some(korapy_tui::model::FleetHeader {
+                now,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(saved_built_at(&snap(Some(900.0)), 1000), 900);
+        assert_eq!(
+            saved_built_at(&snap(Some(1200.0)), 1000),
+            1000,
+            "a server ahead of the clock never lands a future-dated copy"
+        );
+        assert_eq!(saved_built_at(&snap(None), 1000), 1000);
+        assert_eq!(
+            saved_built_at(&korapy_tui::model::Snapshot::default(), 1000),
+            1000
+        );
+    }
+
+    /// One test's saver environment: the cache override points at a
+    /// unique temp root, so parallel tests never share state.
+    fn saver_env(name: &str) -> (korapy_tui::saved::Env, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("korapy-saver-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let env = korapy_tui::saved::Env {
+            korapy_cache: Some(root.to_str().unwrap().to_string()),
+            xdg_cache_home: None,
+            home: None,
+            no_saved_copy: None,
+        };
+        (env, root)
+    }
+
+    #[test]
+    fn good_not_modified_and_errors_keep_the_data_age() {
+        // The data-honesty case: the server serves an hour-old build
+        // (its own `now` is old) while rebuilds fail under the same
+        // ETag. Driving the saver the way the loop does (write only
+        // when `carried_good_snapshot` holds) keeps the file's build
+        // time fixed across good, NotModified, error, error, so the
+        // next start reads `saved copy, 1h`, never `just now`.
+        let data_now = unix_now().saturating_sub(3600);
+        let addr = "127.0.0.1:8420";
+        let (env, root) = saver_env("data-age");
+        let mut app = App::default();
+        app.snapshot = Some(korapy_tui::model::Snapshot {
+            fleet_header: Some(korapy_tui::model::FleetHeader {
+                now: Some(data_now as f64),
+                host: Some("host-1".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut saver = Saver {
+            enabled: true,
+            verbose: false,
+            last: None,
+            env: env.clone(),
+        };
+        let built = || {
+            korapy_tui::saved::load(addr, &env, unix_now(), false)
+                .expect("the copy reads")
+                .1
+        };
+        // Good: the first good snapshot lands the copy stamped with
+        // the data's age, not the clock.
+        let good = Event::Fetched(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(korapy_tui::model::Snapshot::default()),
+            etag: None,
+            read_s: 0,
+        }));
+        assert!(carried_good_snapshot(&good));
+        saver.maybe_write(addr, &app);
+        assert_eq!(built(), data_now);
+        // NotModified: the server still answers, but the snapshot is
+        // the same hour-old build, so the build time must not move.
+        saver.last = None;
+        let not_modified = Event::Fetched(Ok(SnapshotFetch::NotModified));
+        assert!(carried_good_snapshot(&not_modified));
+        saver.maybe_write(addr, &app);
+        assert_eq!(built(), data_now, "a 304 must not re-date old data");
+        // Error, error: the loop calls no write for events that
+        // carried no good snapshot, so the file keeps the data age.
+        for event in [
+            Event::Fetched(Err(ClientError::Down("refused".to_string()))),
+            Event::Fetched(Err(ClientError::Warming)),
+        ] {
+            assert!(!carried_good_snapshot(&event));
+        }
+        assert_eq!(built(), data_now);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

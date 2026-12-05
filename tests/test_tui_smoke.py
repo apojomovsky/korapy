@@ -80,6 +80,18 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
 
     server_version = "stub"
     snapshot_body = FIXTURE.read_bytes()
+
+    def _fresh_snapshot(self):
+        # A live server builds the snapshot now; the fixture's build
+        # time is its last edit, weeks back. Serve it with a current
+        # `now` so the TUI stamps an honest, readable copy instead of
+        # one the next start must ignore as older than 7 days.
+        doc = json.loads(self.snapshot_body)
+        header = doc.get("fleet_header")
+        if isinstance(header, dict):
+            header["now"] = time.time()
+        return json.dumps(doc).encode()
+
     version_body = b'{"api":%d,"schema_version":%d}' % built_pair()
     peek_body = (
         b'{"peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}}'
@@ -102,7 +114,7 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         if self.path == "/v1/version":
             self._send_json(self.version_body)
         elif self.path == "/v1/snapshot":
-            self._send_json(self.snapshot_body)
+            self._send_json(self._fresh_snapshot())
         elif self.path.startswith("/v1/peek"):
             self._send_json(self.peek_body)
         else:

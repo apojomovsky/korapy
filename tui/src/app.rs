@@ -2207,6 +2207,74 @@ mod tests {
     }
 
     #[test]
+    fn an_hour_old_snapshot_restarts_labelled_1h() {
+        // The restart path: the copy the writer stamped an hour
+        // back loads the way startup loads it, applies, and the
+        // header reads `saved copy, 1h` (the data's age, never
+        // `just now`).
+        let built_at: u64 = 1_700_000_000;
+        let now = built_at + 3600;
+        let snapshot = Snapshot {
+            fleet_header: Some(crate::model::FleetHeader {
+                now: Some(built_at as f64),
+                host: Some("host-1".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let body = serde_json::to_value(&snapshot).expect("snapshot serializes");
+        let root = std::env::temp_dir().join(format!("korapy-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let env = crate::saved::Env {
+            korapy_cache: Some(root.to_str().unwrap().to_string()),
+            ..crate::saved::Env::default()
+        };
+        crate::saved::write("127.0.0.1:8420", &env, &body, built_at).expect("write lands");
+        let (back, at) =
+            crate::saved::load("127.0.0.1:8420", &env, now, false).expect("the copy loads");
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.apply_saved(back, at, now);
+        assert!(app.is_saved);
+        assert_eq!(crate::render::saved_title(&app), "host-1  saved copy, 1h");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn yank_still_copies_on_a_saved_screen() {
+        // `y` works while the screen shows the saved copy: the
+        // ticket requires it, so a future liveness gate must not
+        // swallow it.
+        use crate::model::Section;
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.apply_saved(
+            Snapshot {
+                needs_you: Some(Section::Data(crate::model::NeedsYou {
+                    items: vec![crate::model::NeedsYouItem {
+                        kind: Some("decision".to_string()),
+                        ref_: Some("repo-a#38".to_string()),
+                        link: Some("#/t/repo-a/38".to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            900,
+            960,
+        );
+        assert!(app.is_saved, "the screen reads saved");
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
+            )],
+            "`y` copies on a saved screen exactly like on a live one"
+        );
+    }
+
+    #[test]
     fn the_startup_event_folds_both_answers_in_poll_order() {
         // The probe's one event carries the version check and the
         // first snapshot poll: a saved copy on screen is replaced by
