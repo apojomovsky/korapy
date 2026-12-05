@@ -23,11 +23,11 @@ from collections.abc import Sequence
 
 from korapy import eligibility, tracker
 
-#: Standalone title word that holds a ticket for a human. The match is a
+#: Standalone title word that holds a ticket for the maintainer. The match is a
 #: whole word and case sensitive: a title such as "cutover (HOLD for
 #: approval)" is held, while "holding pattern" is not.
 HOLD_TITLE_WORD = "HOLD"
-"""Standalone title word that holds a ticket for a human; matched whole-word."""
+"""Standalone title word that holds a ticket for the maintainer; matched whole-word."""
 
 _HOLD_TITLE_RE = re.compile(r"\b" + re.escape(HOLD_TITLE_WORD) + r"\b")
 
@@ -64,7 +64,7 @@ def _selectable(
     selected, so the policy agrees with the gate, which refuses the
     same label. An empty `hold_label` reads as the default, failing
     closed: the hold never opts out through this parameter. The
-    human-owned labels always hold too, whatever the configured hold
+    people-owned labels always hold too, whatever the configured hold
     label is: a row carrying `needs-decision`, `needs-hardware` or
     `needs-triage` is never selected. Dependency blocks do not withdraw
     here: a row carrying `blocked_by` refs is still requested, and the

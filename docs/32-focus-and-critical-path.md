@@ -183,7 +183,7 @@ or T3; the path shows the cross-repo edge as what would unblock it
 Cycles fail closed and out loud. A dependency cycle on the path is
 reported as `focus-cycle` naming its members, and none of the members
 is promoted above the rest: a loop in the graph is a planning defect
-for a human, never a scheduling input.
+for the maintainer, never a scheduling input.
 
 Missing information is never read as independence. A `blocked_by` ref
 that resolves to no row, or to a row the store has not synced, is
@@ -299,7 +299,7 @@ PROPOSED, all read-only and all in the same words:
   surface the ticket's "`korapy status`" visibility means.
 - The notifier (doc 24) is the single outbound
   channel: it reports a focus that cannot advance (the path is blocked
-  on a human decision or on quota), once per blocked set, silent until
+  on a maintainer decision or on quota), once per blocked set, silent until
   the set changes, the same notify-once rule as the doc 29 park states.
 
 ## 6. Questions, each with a recommended default

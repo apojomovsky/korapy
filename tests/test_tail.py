@@ -307,6 +307,169 @@ class ShowMuse(unittest.TestCase):
         )
 
 
+class StreamFragments(unittest.TestCase):
+    """Streamed text fragments: the peek fold's building blocks.
+
+    `run.output.delta` records carry fragments of the visible reply,
+    not complete lines; the peek joins consecutive ones into a single
+    line instead of showing each fragment alone.
+    """
+
+    def test_delta_fragment_text_is_verbatim(self):
+        line = mline("run.output.delta", {"text": " on"})
+        self.assertEqual(tail.fragment_text(json.loads(line)), " on")
+
+    def test_whitespace_only_fragments_count_they_join_words(self):
+        line = mline("run.output.delta", {"text": " "})
+        self.assertEqual(tail.fragment_text(json.loads(line)), " ")
+
+    def test_empty_and_non_string_delta_text_is_no_fragment(self):
+        for text in ("", 5, None, ["x"]):
+            with self.subTest(text=text):
+                line = mline("run.output.delta", {"text": text})
+                self.assertIsNone(tail.fragment_text(json.loads(line)))
+
+    def test_only_delta_records_are_fragments(self):
+        for payload_type in ("run.lifecycle.started", "run.terminal.completed", "tool.result"):
+            with self.subTest(payload_type=payload_type):
+                line = mline(payload_type, {"text": "hi", "prompt": "hi"})
+                self.assertIsNone(tail.fragment_text(json.loads(line)))
+
+    def test_non_records_are_no_fragment(self):
+        for entry in (None, [], "hi", {"payload_type": None}, {"payload": {"text": "hi"}}):
+            with self.subTest(entry=entry):
+                self.assertIsNone(tail.fragment_text(entry))
+
+    def test_hostile_fragment_text_passes_through_for_the_tui_scrub(self):
+        # A fragment carries its text verbatim through the one-line
+        # shortening: the home-path and control scrub is the TUI
+        # `render::clean` pass every external string takes (pinned in
+        # `tui/src/peek.rs`), not a second Python scrubber.
+        line = mline("run.output.delta", {"text": "see\tx"})
+        kinds = tail.render_kinds(line)
+        self.assertEqual(kinds, [(tail.SAYS, "see x")])
+
+    def test_render_fragments_joins_into_one_line(self):
+        self.assertEqual(
+            tail.render_fragments(["Working", " on", " it."]),
+            ["   Working on it."],
+        )
+
+    def test_render_fragments_collapses_whitespace_and_caps(self):
+        self.assertEqual(tail.render_fragments(["a\n", " ", " b"]), ["   a b"])
+        self.assertLessEqual(len(tail.render_fragments(["y" * 500])[0]), 3 + tail.WIDTH)
+
+    def test_render_fragments_without_text_renders_nothing(self):
+        self.assertEqual(tail.render_fragments([]), [])
+        self.assertEqual(tail.render_fragments(["  ", "\n"]), [])
+
+
+class RenderKinds(unittest.TestCase):
+    """Structured peek rows: every line carries its kind (ticket 1771)."""
+
+    def test_muse_text_reads_says(self):
+        for payload_type, key in (
+            ("run.lifecycle.started", "prompt"),
+            ("run.terminal.completed", "text"),
+        ):
+            with self.subTest(payload_type=payload_type):
+                line = mline(payload_type, {key: "hello"})
+                self.assertEqual(tail.render_kinds(line), [(tail.SAYS, "hello")])
+
+    def test_tool_result_head_summarizes_and_output_follows(self):
+        line = mline(
+            "tool.result",
+            {
+                "correlation_facts": {"outcome": "success", "tool_name": "read"},
+                "text": "one\n\ntwo\n",
+            },
+        )
+        self.assertEqual(
+            tail.render_kinds(line),
+            [
+                (tail.RESULT, "-> read | success"),
+                (tail.RESULT, "one"),
+                (tail.RESULT, "two"),
+            ],
+        )
+
+    def test_tool_result_without_output_is_the_summary_alone(self):
+        line = mline(
+            "tool.result", {"correlation_facts": {"outcome": "success", "tool_name": "read"}}
+        )
+        self.assertEqual(tail.render_kinds(line), [(tail.RESULT, "-> read | success")])
+
+    def test_failing_outcomes_read_error(self):
+        for outcome in ("error", "Failed", " FAILURE "):
+            with self.subTest(outcome=outcome):
+                line = mline(
+                    "tool.result",
+                    {"correlation_facts": {"outcome": outcome, "tool_name": "bash"}},
+                )
+                self.assertEqual(tail.render_kinds(line)[0][0], tail.ERROR)
+        for outcome in ("success", "unknown", None, 5):
+            with self.subTest(outcome=outcome):
+                line = mline(
+                    "tool.result",
+                    {"correlation_facts": {"outcome": outcome, "tool_name": "bash"}},
+                )
+                kinds = tail.render_kinds(line)
+                self.assertTrue(kinds)
+                self.assertEqual(kinds[0][0], tail.RESULT)
+
+    def test_result_without_facts_is_not_a_result_yet(self):
+        line = mline("tool.result", {"text": "orphan output"})
+        self.assertEqual(tail.render_kinds(line), [])
+
+    def test_omp_call_reads_the_tool_name_with_args_as_target(self):
+        row = {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "toolCall",
+                        "name": "bash",
+                        "intent": "Running the suite",
+                        "arguments": {"command": "make test"},
+                    }
+                ],
+            },
+        }
+        kinds = tail.render_kinds(json.dumps(row))
+        self.assertEqual(len(kinds), 1)
+        self.assertEqual(kinds[0][0], "bash")
+        self.assertIn("make test", kinds[0][1])
+        self.assertNotIn("Running the suite", kinds[0][1])
+
+    def test_omp_nameless_call_reads_tool(self):
+        row = {
+            "type": "message",
+            "message": {"role": "assistant", "content": [{"type": "toolCall"}]},
+        }
+        kinds = tail.render_kinds(json.dumps(row))
+        self.assertEqual([kind for kind, _ in kinds], ["tool"])
+
+    def test_unparseable_lines_read_unknown_with_the_reason(self):
+        self.assertEqual(tail.render_kinds("not json"), [(tail.UNKNOWN, "not JSON")])
+        self.assertEqual(tail.render_kinds("   \n"), [])
+        self.assertEqual(tail.render_kinds(json.dumps([1])), [(tail.UNKNOWN, "not a record")])
+        self.assertEqual(
+            tail.render_kinds(json.dumps({"type": "custom"})),
+            [(tail.UNKNOWN, "unknown record shape")],
+        )
+
+    def test_valid_but_uninteresting_lines_skip(self):
+        lines = [
+            mline("task.lifecycle.status", {"event": {"message": "noise"}}),
+            mline("run.output.delta", {"payload": "odd"}),
+            json.dumps({"type": "message", "message": {"role": "user", "content": []}}),
+        ]
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertEqual(tail.render_kinds(line), [])
+
+
 class NonStringText(unittest.TestCase):
     """A text field that is not a string is no text: it renders as nothing, never a crash."""
 

@@ -119,7 +119,7 @@ paused/frozen loop with its reason and start, the open tickets wearing
 the hold label with null `by`, `since` and `reason` the store does not
 record, and the claim-held area locks: open-pull holders need a tracker
 read, so the pass-time lock stays wider than this list), and
-`needs_you` (one item per thing only the human can resolve, across
+`needs_you` (one item per thing only the maintainer can resolve, across
 every registered project, plus the `verdict` with the counts and the
 one plain sentence: see below), `projects` (per-project tracker
 `mode` for the Tickets swim lanes), and `limits` (the Limits view's
@@ -445,7 +445,7 @@ than today live only in the log.
 
 ### The needs-you section
 
-One item per thing only the human can resolve, across every registered
+One item per thing only the maintainer can resolve, across every registered
 project (no `--project` needed: the section reads every project the
 host drives), sorted by kind, then project and ref. Each item carries
 `kind` (one of `decision`, `agent-lost`, `agent-failed`, `stuck`,
@@ -478,7 +478,7 @@ The kinds, each from local evidence only, never a GitHub call:
   callers that pass them, though the snapshot stays offline and
   reads the body only)
   or the needs-decision label. The loop will not
-  start it; only the human's answer moves it.
+  start it; only the maintainer's answer moves it.
 - `agent-lost`: a stale registry entry (the process is gone, no exit
   recorded). The `why` adds that the ticket is still claimed, so
   nothing else picks it up, when the store holds a claim for it.

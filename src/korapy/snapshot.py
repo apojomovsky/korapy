@@ -42,7 +42,7 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: The `github` request-budget section joined version 6 additively
 #: (no bump): the last recorded rate-limit reading per bucket plus
 #: the pacer cooldown.
-#: Version 7 adds the `needs_you` section: what needs the human across
+#: Version 7 adds the `needs_you` section: what needs the maintainer across
 #: every registered project, plus the one-sentence verdict.
 #: Version 7 adds the `held_attention` rows to `attention`: the open
 #: held tickets carrying priority `high` and the tickets idle past

@@ -264,7 +264,7 @@ from the pool exactly like a project share and expire under the same
 `gone_s` bound; an expired foreign claim is ignored with a doctor warn row,
 never held against the pool. The claim is advisory and self-reported:
 korapy cannot verify it, so it trusts the declarer and shows the numbers in
-the doctor row for a human to audit. The write channel is an open decision
+the doctor row for the maintainer to audit. The write channel is an open decision
 (section 10, O5).
 
 ## 5. Settings

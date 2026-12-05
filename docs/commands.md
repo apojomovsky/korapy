@@ -89,7 +89,7 @@ verbs is [`guide.md`](guide.md); every setting they read is listed in
 | `korapy gc [--repo PATH] [--apply] [--json]` | plan-only hygiene audit: landed, superseded and merged branches print as `git branch -d`; worktree cleanup and prune need `--apply`, branches are never deleted. Paths under hygiene-managed roots are kept with a hygiene reason instead of planned, so the plan agrees with `korapy disk`. `merged-pr` comes from the forge's PR index for the clone's origin repo, empty with a note when the forge is unreachable |
 | `korapy disk [--apply] [--json]` | disk pressure and the reclaim plan, largest first: stale `pr-*.md` drafts, finished tickets' session dirs, the `korapy gc` worktree rows, declared `[hygiene.*]` rule rows, and other large dirs (plan only; `--apply` removes only safe `pr-body`, `session` and hygiene rows after re-verifying each proof). A bad hygiene rule refuses with exit 4; every declared rule joins the plan, and `--apply` removes the safe hygiene rows after re-verifying each proof, never silently doing nothing. Pressure is `low` under 10% or 5 GiB free and `critical` under half of either (`disk.min_free_pct`, `disk.min_free_gb`); a critical disk refuses launches with exit 75 (see `korapy launch`). `korapy doctor` carries the same reading plus the hygiene row |
 | `korapy leakcheck [--base REF] [--body FILE] [--json] [--ops DIR]` | scan the commit messages, branch name, PR body and added diff lines in `<base>..HEAD` for private terms; exit 1 names each finding. Finding lines name the matched term, so keep this output on the ops side |
-| `korapy ticket lint [--repo R] [--json] FILE\|N` | lint a ticket draft file or an open issue against `docs/ticketing.md` (R1 privacy through R5 pickup); exit 0 clean, 1 findings, 3 tracker unreachable, 4 usage error; `--json` prints the findings document; a number needs `--repo owner/name` and is read through the tracker, a file also runs R2 only with `--repo`, and R5 only runs for a number |
+| `korapy ticket lint [--repo R] [--json] FILE\|N` | lint a ticket draft file or an open issue against `docs/ticketing.md` (R1 privacy through R6 terms); exit 0 clean, 1 findings, 3 tracker unreachable, 4 usage error; `--json` prints the findings document; a number needs `--repo owner/name` and is read through the tracker, a file also runs R2 only with `--repo`, and R5 only runs for a number |
 
 ## Review
 
@@ -122,7 +122,9 @@ the suite).
 only GET requests, never opens a browser, and quits from Home with
 `q`, except the `y` copy path named in section 2.1. `korapy-tui agents`
 opens the Agents screen instead of Home; with `--plain` it prints the
-Agents table and exits. The full key map
+Agents table and exits. `korapy-tui --plain peek` prints the
+selected agent's peek pane rows once (the same laid-out rows, no
+box) and exits. The full key map
 lives in the design doc's section 3; these
 rows name the keys that act on a ticket:
 
@@ -139,15 +141,17 @@ The flags are `--addr HOST:PORT` (default `127.0.0.1:8420`),
 `--version` and `--help`; the same list
 with defaults lives in [`tui/README.md`](../tui/README.md)'s Flags
 section, which `--help` also prints. `--plain` (or a non-tty stdout)
-prints Home once and exits: 0 with data or on the API-major refusal
-line, 3 when the server is unreachable or the token is wrong, 4 on a
-usage error.
+prints Home once and exits (the Agents table with `agents`, the
+selected agent's peek rows with `peek`): 0 with data or on the
+API-major refusal line, 3 when the server is unreachable or the token
+is wrong, 4 on a usage error.
 
 Startup flags: `korapy-tui --help` prints the full list. `--addr HOST:PORT`
 names the loopback server to poll (default `127.0.0.1:8420`; a non-loopback
 address is refused), `--poll-s SECS` sets the snapshot poll interval in
-seconds (default `5`), `--plain` prints Home once as plain lines and exits,
-`--ascii` uses the ASCII glyph set, `--theme dark|light|auto` picks the theme
+seconds (default `5`), `--plain` prints Home once as plain lines and exits
+(the Agents table with `agents`, the selected agent's peek rows with
+`peek`), `--ascii` uses the ASCII glyph set, `--theme dark|light|auto` picks the theme
 (default `auto`), `--color auto|16|256|truecolor` picks the colour depth
 (default `auto`), and `--version` prints the crate version and the built-for
 pair. Startup exits 0 on success (including `--help`, `--version`, and a

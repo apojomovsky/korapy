@@ -553,7 +553,7 @@ def pick(
 
     for ticket in ordered:
         if not config.enabled:
-            skip(ticket, "backfill disabled, held for a human")
+            skip(ticket, "backfill disabled, held for the maintainer")
             continue
         project = getattr(ticket, "project", "")
         have = slots.get(project, 0)

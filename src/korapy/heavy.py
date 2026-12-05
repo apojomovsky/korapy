@@ -82,7 +82,7 @@ SCHEMA_VERSION = 1
 PUBLIC_CODES = frozenset({0, 1, 2, 3, 4, 75})
 
 #: The ledger role takeoff's lane runs carry. The one place the name is
-#: defined: the human CLI reserves it, and takeoff's seam call uses it.
+#: defined: the maintainer CLI reserves it, and takeoff's seam call uses it.
 #: A hand row under this name would pollute the role-keyed estimates
 #: that size takeoff's weights.
 TAKEOFF_ROLE = "takeoff"

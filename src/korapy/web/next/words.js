@@ -43,11 +43,11 @@ export const PROJECT_MODES = {
 };
 
 export const NEEDS_YOU_KINDS = {
-  "decision": "a question only the human can resolve",
+  "decision": "a question only the maintainer can resolve",
   "agent-lost": "an agent is gone with no exit recorded",
   "agent-failed": "an agent exited with an error",
   "stuck": "a ticket waits past its usual time",
   "ci-failed": "checks report a failure",
   "limit-blocked": "a limit said no to a start",
-  "doctor": "a fleet check needs a human",
+  "doctor": "a fleet check needs the maintainer",
 };

@@ -22,6 +22,8 @@ like you.
 - Commit with Conventional Commits: a single subject line, at most three
   lines in total, no trailers. Never force push. Never skip hooks.
 - Push and open a pull request only when the project's rules say so.
+- In tickets, comments, commit messages, and PR bodies, call the
+  person the maintainer, never the human.
 
 End with a short summary: what you changed, what you ran, and what is
 left undone.

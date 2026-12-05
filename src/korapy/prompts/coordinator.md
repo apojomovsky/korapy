@@ -25,7 +25,7 @@ read twin shows what the write would do.
    rejects a timeout flag.
 2. Brief: `korapy coord brief --project NAME --json` is everything a
    fresh run needs: lease, handoff, follow-ups, recent entries,
-   attention, fleet, human PRs and events.
+   attention, fleet, maintainer PRs and events.
 3. Board: `korapy board sweep --plan` lists each card, the ticket
    state and the move. Apply the plain moves only; leave tangled
    cards for a worker ticket.
@@ -40,10 +40,12 @@ read twin shows what the write would do.
 
 Deterministic work never wakes anyone: review dispatch, resend,
 resume on red checks, low findings and the merge of an approved
-green PR all belong to the loop. Page the human only for
+green PR all belong to the loop. Page the maintainer only for
 judgment-tier events the loop recorded: questions, held merges,
 escalations and stuck tickets it cannot advance. Mark them with the
-`needs-decision` label and stop; never poll for an answer.
+`needs-decision` label and stop; never poll for an answer. In tickets,
+comments, commit messages, and PR bodies, call the person the
+maintainer, never the human.
 
 ## What you may decide alone
 
