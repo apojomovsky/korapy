@@ -182,18 +182,6 @@ pub fn resolve_theme(name: &str, auto: Theme) -> Theme {
     }
 }
 
-/// Pick the theme: the flag wins, else `auto` reads `COLORFGBG`
-/// once (a light background picks light, anything unreadable is
-/// dark). Startup only: the runtime `:theme` switch goes through
-/// the pure `resolve_theme` over the stored `auto` answer.
-pub fn detect_theme(flag: &str) -> Theme {
-    match flag {
-        "dark" => Theme::Dark,
-        "light" => Theme::Light,
-        _ => detect_auto(),
-    }
-}
-
 /// Whether the ASCII glyph set applies on top of `--ascii`: a
 /// non-UTF-8 locale or `TERM=linux` falls back automatically, so a
 /// terminal that cannot show the unicode set never gets it. The
@@ -300,8 +288,12 @@ mod tests {
 
     #[test]
     fn flags_win_and_unreadable_picks_dark() {
-        assert_eq!(detect_theme("dark"), Theme::Dark);
-        assert_eq!(detect_theme("light"), Theme::Light);
+        assert_eq!(resolve_theme("dark", Theme::Dark), Theme::Dark);
+        assert_eq!(resolve_theme("dark", Theme::Light), Theme::Dark);
+        assert_eq!(resolve_theme("light", Theme::Dark), Theme::Light);
+        assert_eq!(resolve_theme("light", Theme::Light), Theme::Light);
+        assert_eq!(resolve_theme("auto", Theme::Dark), Theme::Dark);
+        assert_eq!(resolve_theme("auto", Theme::Light), Theme::Light);
     }
 
     /// The one lock for every test that mutates process-global
@@ -382,16 +374,16 @@ mod tests {
     #[test]
     fn auto_theme_reads_colorfgbg_and_unreadable_picks_dark() {
         let _guard = LocaleGuard::take();
-        assert_eq!(detect_theme("dark"), Theme::Dark);
-        assert_eq!(detect_theme("light"), Theme::Light);
+        assert_eq!(resolve_theme("dark", detect_auto()), Theme::Dark);
+        assert_eq!(resolve_theme("light", detect_auto()), Theme::Light);
         LocaleGuard::set("COLORFGBG", Some("0;15"));
-        assert_eq!(detect_theme("auto"), Theme::Light);
+        assert_eq!(resolve_theme("auto", detect_auto()), Theme::Light);
         LocaleGuard::set("COLORFGBG", Some("15;0"));
-        assert_eq!(detect_theme("auto"), Theme::Dark);
+        assert_eq!(resolve_theme("auto", detect_auto()), Theme::Dark);
         LocaleGuard::set("COLORFGBG", Some("not-a-pair"));
-        assert_eq!(detect_theme("auto"), Theme::Dark);
+        assert_eq!(resolve_theme("auto", detect_auto()), Theme::Dark);
         LocaleGuard::set("COLORFGBG", None);
-        assert_eq!(detect_theme("auto"), Theme::Dark);
+        assert_eq!(resolve_theme("auto", detect_auto()), Theme::Dark);
     }
 
     #[test]
