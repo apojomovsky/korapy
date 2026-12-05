@@ -246,22 +246,45 @@ def resolve_config(resolved=None, root=None) -> BackfillConfig:
     """The one resolver for the backfill configuration of one project.
 
     The same layers in the same order for every caller: the host
-    config first, then the given project's ops root (`settings.load`
-    with `root`), so the ops root's shared tables win over the host
-    and the pass, the plan preview, `why` and `doctor` all read what
-    the pass would act on. `root=None` reads the host layer only.
-    `resolved` is an already-loaded settings object for those layers
-    (None loads it here, positionally or by keyword); a `[[repo]]`
-    entry setting one of the keys raises BackfillError, since the
-    pass resolves per project and never reads the repo layer. Raises
-    BackfillError naming the bad value; a broken settings file
-    raises settings.SettingsError from the load.
+    config first, then the given project's ops root, so the ops
+    root's shared tables win over the host and the pass, the plan
+    preview, `why` and `doctor` all read what the pass would act on.
+    `root=None` reads the host layer only. `resolved` is an
+    already-loaded settings object for those layers (None resolves it
+    here, positionally or by keyword); a `[[repo]]` entry setting one
+    of the keys raises BackfillError, since the pass resolves per
+    project and never reads the repo layer. With a root the host and
+    project tables are read once and every layer resolves from that
+    one snapshot, so one pass never mixes tables from a concurrent
+    edit. Raises BackfillError naming the bad value; a broken
+    settings file raises settings.SettingsError and an unusable path
+    state raises paths.PathError.
     """
-    if resolved is None:
-        resolved = settings.load(root=root)
     if root is not None:
-        for name in settings.repo_names(root):
-            _reject_repo_layer(settings.load(root=root, repo=name), f"[[repo]] {name!r}")
+        host_table = settings.read_host()
+        project_table = settings.read_project(root)
+        project_name = os.path.join(root, settings.PROJECT_FILE)
+        host_name = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)
+        for name in settings.entry_names(project_table, project_name):
+            _reject_repo_layer(
+                settings.resolve(
+                    host=host_table,
+                    project=project_table,
+                    repo=name,
+                    host_name=host_name,
+                    project_name=project_name,
+                ),
+                f"[[repo]] {name!r}",
+            )
+        if resolved is None:
+            resolved = settings.resolve(
+                host=host_table,
+                project=project_table,
+                host_name=host_name,
+                project_name=project_name,
+            )
+    elif resolved is None:
+        resolved = settings.load(root=None)
     _reject_repo_layer(resolved, "settings")
     try:
         mapping = {key: resolved[key] for key in BACKFILL_KEYS}
@@ -787,22 +810,34 @@ def summary_event(found, *, free_slots, proceeding=None, config, used_today, rel
     }
 
 
-def release_comment_text(free, proceeding) -> str:
-    """The comment a release posts: the room with its free slots. Pure."""
+def release_comment_text(free, proceeding, released_here=0) -> str:
+    """The comment a release posts: the room net of earlier releases. Pure.
+
+    `released_here` counts this pass's earlier releases for the same
+    project, each taking one slot, so the second release in a pass
+    names the room left after the first. A bad reading releases
+    nothing extra: it counts none.
+    """
     try:
         count = int(free)
     except (TypeError, ValueError):
         count = 0
     taken = _taken_slots(proceeding)
-    return RELEASE_COMMENT.format(room=max(0, count - taken), free=max(0, count), proceeding=taken)
+    already = _taken_slots(released_here)
+    return RELEASE_COMMENT.format(
+        room=max(0, count - taken - already), free=max(0, count), proceeding=taken
+    )
 
 
-def release(tracker, repo, number, *, hold_label, free_slots, proceeding) -> str:
+def release(tracker, repo, number, *, hold_label, free_slots, proceeding, released_here=0) -> str:
     """Release one held ticket through the tracker: comment, then unhold. Impure.
 
     Posts the rule comment (once: a re-run that finds its own
     comment skips the post) and removes the hold label through the
-    tracker interface. A ticket that no longer carries the hold
+    tracker interface. The comment names the release room net of
+    `released_here`, this pass's earlier releases for the same
+    project, so the second release in a pass does not restate the
+    first one's room. A ticket that no longer carries the hold
     reads `"already-released"` and writes nothing, so a re-run
     converges. Tracker failures raise for the caller, which warns
     and continues with the next ticket.
@@ -812,7 +847,7 @@ def release(tracker, repo, number, *, hold_label, free_slots, proceeding) -> str
     labels = getattr(item, "labels", None) or ()
     if label not in labels:
         return "already-released"
-    marker = release_comment_text(free_slots, proceeding)
+    marker = release_comment_text(free_slots, proceeding, released_here=released_here)
     bodies = tracker.comments(repo, number)
     if marker not in (tuple(bodies) if bodies is not None else ()):
         tracker.comment(repo, number, marker)
