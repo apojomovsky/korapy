@@ -13,6 +13,11 @@ Offline: a real HTTP server on a loopback ephemeral port serves the
 committed fixture (`fixture_build` plus `fixture_activity`); source
 reads cover the packaged `korapy/web/next/` files. No `gh`, no
 network beyond loopback, no real state dirs.
+
+Source-string pins stand in for rendered behavior until the
+DOM-level harness lands (tracked follow-up #1480): a pinned string
+still passes with the wiring deleted, so string presence is never
+proof the view renders it.
 """
 
 import http.client
@@ -256,6 +261,7 @@ class AmbiguousNumber(TicketsLoopback):
             self.assertTrue(row["title"], row)
 
     def test_candidates_link_to_the_full_ref(self):
+        # String presence, not the rendered link; the harness is #1480.
         app = next_text("app.js")
         self.assertIn("ticketHash(row.repo, row.number)", app)
         self.assertIn('linkEl(row.repo + "#" + row.number', app)
@@ -392,10 +398,12 @@ class TicketsSource(unittest.TestCase):
         self.assertIn('" merged today"', app)
 
     def test_failed_timeline_retries_on_the_next_poll(self):
+        # String presence, not the rendered retry; the harness is #1480.
         app = next_text("app.js")
         self.assertIn('state.activity.status === "failed"', app)
 
     def test_timeline_refetches_while_the_detail_stays_open(self):
+        # String presence, not the rendered refetch; the harness is #1480.
         app = next_text("app.js")
         self.assertIn('state.activity.status === "ready"', app)
 
@@ -403,6 +411,24 @@ class TicketsSource(unittest.TestCase):
         app = next_text("app.js")
         self.assertIn("timelineSeq", app)
         self.assertIn("state.activity.seq !== seq", app)
+
+    def test_timeline_generation_comment_names_the_revisit_race(self):
+        app = next_text("app.js")
+        lines = app.splitlines()
+        anchor = next(index for index, line in enumerate(lines) if line == "let timelineSeq = 0;")
+        start = anchor
+        while start > 0:
+            stripped = lines[start - 1].strip()
+            if stripped != "" and not stripped.startswith("//"):
+                break
+            start -= 1
+        comment = "\n".join(lines[start:anchor])
+        self.assertIn("revisit", comment)
+        self.assertNotIn("polls reset", comment)
+
+    def test_source_pins_point_at_the_dom_harness_follow_up(self):
+        own = Path(__file__).read_text(encoding="utf-8")
+        self.assertIn("#1480", own)
 
     def test_unknown_stages_keep_a_visible_notice(self):
         app = next_text("app.js")
