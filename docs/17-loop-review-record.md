@@ -270,14 +270,14 @@ launch guarantee). No test touches the network, a real
 session dir, or a live unit; the suite guard keeps it
 honest.
 
-## 7. Tickets filed on approval
+## 7. Tickets to file on approval
 
 One to implement this design (prompt reorder, mark,
-`needs_reprompt`, plan wiring, tests); one for the sandbox
-`ruff` spawn failure seen in the same run, against the
-runtime, not the loop; one to route the takeoff review HEAD
-check through `mergeup.resolve_commit` or record why not
-(filed as #997, implemented).
+`needs_reprompt`, plan wiring, tests) (to file); one for the
+sandbox `ruff` spawn failure seen in the same run, against
+the runtime, not the loop (to file); one to route the
+takeoff review HEAD check through `mergeup.resolve_commit`
+or record why not (filed as #997, implemented).
 
 ## 8. Provenance: only a drive-started reviewer session counts
 
