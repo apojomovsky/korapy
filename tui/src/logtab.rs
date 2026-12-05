@@ -1,0 +1,1784 @@
+//! The Log tab ladder: one ticket's progress as clear steps.
+//!
+//! Ticket 1568, step 1 (the TUI half): the ladder derives only from
+//! the snapshot (the ticket row plus the agent rows), so every time
+//! the snapshot cannot give reads `?`. When the timeline endpoint
+//! answers, the same ladder maps from its steps and events instead,
+//! with the recent-events list below. No state is ever carried by
+//! colour alone: every state pairs its glyph with its word, and the
+//! banned screen words (the claim word included, so the taken step
+//! reads `taken by a worker`) never reach a line.
+
+use crate::model::Snapshot;
+
+/// One step state: the timeline's eight words, each with its glyph,
+/// its ASCII mirror and its tone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepState {
+    Done,
+    Now,
+    Waiting,
+    Failed,
+    Skipped,
+    Na,
+    Unknown,
+    Next,
+}
+
+impl StepState {
+    /// The server word for this state.
+    pub fn word(self) -> &'static str {
+        match self {
+            StepState::Done => "done",
+            StepState::Now => "now",
+            StepState::Waiting => "waiting",
+            StepState::Failed => "failed",
+            StepState::Skipped => "skipped",
+            StepState::Na => "n/a",
+            StepState::Unknown => "unknown",
+            StepState::Next => "next",
+        }
+    }
+
+    /// The unicode glyph for this state.
+    pub fn glyph(self) -> char {
+        match self {
+            StepState::Done => '✓',
+            StepState::Now => '●',
+            StepState::Waiting => '▲',
+            StepState::Failed => '✕',
+            StepState::Skipped => '–',
+            StepState::Na => '·',
+            StepState::Unknown => '?',
+            StepState::Next => '○',
+        }
+    }
+
+    /// The ASCII mirror for this state (`--ascii`).
+    pub fn ascii(self) -> char {
+        match self {
+            StepState::Done => 'v',
+            StepState::Now => '>',
+            StepState::Waiting => '^',
+            StepState::Failed => 'x',
+            StepState::Skipped => '-',
+            StepState::Na => '.',
+            StepState::Unknown => '?',
+            StepState::Next => 'o',
+        }
+    }
+
+    /// The tone for this state: ok for done, accent bold for now,
+    /// warn for waiting, err for failed, idle for skipped and next,
+    /// text-3 (faint) for n/a and unknown.
+    pub fn tone(self) -> crate::theme::Tone {
+        use crate::theme::Tone;
+        match self {
+            StepState::Done => Tone::Ok,
+            StepState::Now => Tone::Accent,
+            StepState::Waiting => Tone::Warn,
+            StepState::Failed => Tone::Err,
+            StepState::Skipped => Tone::Idle,
+            StepState::Na => Tone::Faint,
+            StepState::Unknown => Tone::Faint,
+            StepState::Next => Tone::Idle,
+        }
+    }
+
+    /// Whether the now step reads bold in its tone.
+    pub fn bold(self) -> bool {
+        self == StepState::Now
+    }
+
+    /// Parse a server state word; anything else reads unknown, never
+    /// invented.
+    pub fn parse(word: &str) -> StepState {
+        match word {
+            "done" => StepState::Done,
+            "now" => StepState::Now,
+            "waiting" => StepState::Waiting,
+            "failed" => StepState::Failed,
+            "skipped" => StepState::Skipped,
+            "na" => StepState::Na,
+            "unknown" => StepState::Unknown,
+            "next" => StepState::Next,
+            _ => StepState::Unknown,
+        }
+    }
+}
+
+/// One state cell: glyph plus word, never the glyph alone.
+pub fn state_cell(state: StepState, ascii: bool) -> String {
+    let mark = if ascii { state.ascii() } else { state.glyph() };
+    format!("{mark} {}", state.word())
+}
+
+/// The display name for a step id.
+pub fn step_name(id: &str) -> &'static str {
+    match id {
+        "filed" => "Filed",
+        "ready" => "Ready",
+        "taken" => "Taken by a worker",
+        "worker" => "Worker running",
+        "pull" => "Pull request",
+        "review" => "Code review",
+        "fixes" => "Fix rounds",
+        "ui_review" => "UI review",
+        "checks" => "Checks green",
+        "approved" => "Approved",
+        "merged" => "Merged",
+        "closed" => "Closed",
+        _ => "Unknown step",
+    }
+}
+
+/// One agent row as the ladder reads it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentFact {
+    pub role: String,
+    pub started_at: Option<f64>,
+    pub status: String,
+    pub activity: String,
+    pub started_by: String,
+}
+
+/// One ticket as the ladder reads it: the ticket row plus its hold
+/// and agent rows. UI review stays hidden: the snapshot names no
+/// project requirement for it, so step 1 can never show it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TicketFacts {
+    pub title: String,
+    pub project: String,
+    pub repo: String,
+    pub number: u64,
+    pub stage: String,
+    pub round: u64,
+    pub round_known: bool,
+    pub pull: Option<u64>,
+    pub since: Option<f64>,
+    pub wait: String,
+    pub blocked_by: Vec<u64>,
+    pub hold_reason: String,
+    pub tz_offset_s: Option<i64>,
+    pub agents: Vec<AgentFact>,
+}
+
+/// One ladder row: the display strings are computed at build time
+/// from the snapshot's own clock, so a down server freezes them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    /// The server step id (`filed`, `ready`, ...).
+    pub id: &'static str,
+    /// The display name (`Taken by a worker`, ...).
+    pub name: &'static str,
+    pub state: StepState,
+    /// The clock text (`~19:40:00`) or `?`.
+    pub when: String,
+    /// The duration text (`41m`) or `?`.
+    pub for_dur: String,
+    pub detail: String,
+    /// The `fix rounds` sub-rows (`round N of M ...`); only the
+    /// timeline names per-round rows, so step 1 leaves this empty.
+    pub sub: Vec<Step>,
+}
+
+impl Step {
+    /// The WHEN column text.
+    pub fn when_text(&self) -> &str {
+        &self.when
+    }
+
+    /// The FOR column text.
+    pub fn for_text(&self) -> &str {
+        &self.for_dur
+    }
+}
+
+/// The clock text for an epoch: `HH:MM:SS` in the snapshot's offset
+/// (UTC when none reads), `?` with no stamp. Snapshot times are
+/// poll-time readings, so step 1 marks every time approximate.
+pub fn clock_text(at: Option<f64>, tz_offset_s: Option<i64>) -> String {
+    let Some(at) = at else {
+        return "?".to_string();
+    };
+    if !at.is_finite() {
+        return "?".to_string();
+    }
+    let shifted = at as i64 + tz_offset_s.unwrap_or(0);
+    let day = shifted.rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+}
+
+/// The timeline fetch target: one ticket's repo and number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineTarget {
+    pub repo: String,
+    pub number: u64,
+}
+
+/// Reword the server's claim vocabulary for the screen: the Log
+/// tab says `taken by a worker`, never the claim word. Covers every
+/// phrasing `timeline.build_timeline` emits today (`claimed by X`,
+/// `claimed`, `not claimed yet`, `claim released`, `gave up, claim
+/// released`); anything else passes through, and the banned-word
+/// test pins the full list so a new server phrasing fails loudly
+/// instead of reaching the screen.
+pub fn reword_claimed(text: &str) -> String {
+    if text == "claimed" {
+        return "taken by a worker".to_string();
+    }
+    if text == "not claimed yet" {
+        return "no worker yet".to_string();
+    }
+    if let Some(rest) = text.strip_prefix("claimed by ") {
+        return format!("taken by a worker, started by {rest}");
+    }
+    text.replace("gave up, claim released", "gave up, worker released")
+        .replace("claim released", "worker released")
+}
+
+/// Parse a `repo#number` reference; anything else reads `None`.
+pub fn parse_ref(text: &str) -> Option<(String, u64)> {
+    let (repo, number) = text.split_once('#')?;
+    if repo.is_empty() || repo.contains(char::is_whitespace) {
+        return None;
+    }
+    let number: u64 = number.parse().ok()?;
+    if number == 0 {
+        return None;
+    }
+    Some((repo.to_string(), number))
+}
+
+fn str_field(value: &serde_json::Value, name: &str) -> String {
+    value
+        .get(name)
+        .and_then(|field| field.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn opt_u64(value: &serde_json::Value, name: &str) -> Option<u64> {
+    value.get(name).and_then(|field| {
+        if field.is_null() {
+            None
+        } else {
+            field.as_u64()
+        }
+    })
+}
+
+fn opt_f64(value: &serde_json::Value, name: &str) -> Option<f64> {
+    value.get(name).and_then(|field| {
+        if field.is_null() {
+            None
+        } else {
+            field.as_f64()
+        }
+    })
+}
+
+/// The ticket facts for one `repo#number` from the snapshot: the
+/// ticket row, its hold row and its agent rows. `None` when the
+/// snapshot names no such ticket.
+pub fn facts_from_snapshot(snapshot: &Snapshot, repo: &str, number: u64) -> Option<TicketFacts> {
+    let tickets = match snapshot.tickets.as_ref()? {
+        crate::model::Section::Data(value) => value.as_array()?.clone(),
+        crate::model::Section::Error { .. } => return None,
+    };
+    let row = tickets.iter().find(|ticket| {
+        ticket.get("repo").and_then(|value| value.as_str()) == Some(repo)
+            && ticket.get("number").and_then(|value| value.as_u64()) == Some(number)
+    })?;
+    let wanted = format!("{repo}#{number}");
+    let hold_reason = snapshot
+        .holds
+        .as_ref()
+        .and_then(|holds| {
+            holds.tickets.iter().find(|held| {
+                held.get("ref").and_then(|value| value.as_str()) == Some(wanted.as_str())
+            })
+        })
+        .map(|held| {
+            let reason = str_field(held, "reason");
+            if reason.is_empty() {
+                "held".to_string()
+            } else {
+                reason
+            }
+        })
+        .unwrap_or_default();
+    let agents = match snapshot.agents.as_ref() {
+        Some(crate::model::Section::Data(rows)) => rows
+            .iter()
+            .filter(|row| row.repo.as_deref() == Some(repo) && row.number == Some(number))
+            .map(|row| AgentFact {
+                role: row.role.clone().unwrap_or_default(),
+                started_at: row.started_at,
+                status: row.status.clone().unwrap_or_default(),
+                activity: row.activity.clone().unwrap_or_default(),
+                started_by: row.started_by.clone().unwrap_or_default(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let round = row.get("round").and_then(|value| value.as_u64());
+    Some(TicketFacts {
+        title: str_field(row, "title"),
+        project: str_field(row, "project"),
+        repo: repo.to_string(),
+        number,
+        stage: str_field(row, "stage"),
+        round: round.unwrap_or(0),
+        round_known: round.is_some(),
+        pull: opt_u64(row, "pull"),
+        since: opt_f64(row, "since"),
+        wait: str_field(row, "wait"),
+        blocked_by: row
+            .get("blocked_by")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(|item| item.as_u64()).collect())
+            .unwrap_or_default(),
+        hold_reason,
+        tz_offset_s: snapshot
+            .fleet_header
+            .as_ref()
+            .and_then(|header| header.tz_offset_s),
+        agents,
+    })
+}
+
+fn worker_of(facts: &TicketFacts) -> Option<&AgentFact> {
+    facts
+        .agents
+        .iter()
+        .filter(|agent| agent.role == "worker")
+        .max_by(|left, right| {
+            left.started_at
+                .unwrap_or(f64::NEG_INFINITY)
+                .total_cmp(&right.started_at.unwrap_or(f64::NEG_INFINITY))
+        })
+}
+
+/// The ladder from snapshot facts (step 1). Every gap reads
+/// `unknown` with `?`: the snapshot never names review rounds,
+/// check results, approvals, merges or closes.
+pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
+    let tz = facts.tz_offset_s;
+    let when_of = |at: Option<f64>| match at {
+        Some(_) => format!("~{}", clock_text(at, tz)),
+        None => "?".to_string(),
+    };
+    let for_open = |at: Option<f64>| match at {
+        Some(_) => crate::agents_view::format_running(at, Some(now)),
+        None => "?".to_string(),
+    };
+    let worker = worker_of(facts);
+    let taken = worker.and_then(|agent| agent.started_at).is_some();
+    let past_queue = !matches!(facts.stage.as_str(), "queued" | "blocked" | "");
+    let has_pull = facts.pull.is_some();
+    let past_review = matches!(facts.stage.as_str(), "fixing" | "shipping" | "merged");
+    let in_review = facts.stage == "in review";
+    let done_stage = facts.stage == "merged";
+
+    let mut steps = Vec::new();
+    // Filed: done while the tracker filed time reads.
+    match facts.since {
+        Some(_) => steps.push(Step {
+            id: "filed",
+            name: step_name("filed"),
+            state: StepState::Done,
+            when: when_of(facts.since),
+            for_dur: for_open(facts.since),
+            detail: "open".to_string(),
+            sub: Vec::new(),
+        }),
+        None => steps.push(Step {
+            id: "filed",
+            name: step_name("filed"),
+            state: StepState::Unknown,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "filed time not recorded".to_string(),
+            sub: Vec::new(),
+        }),
+    }
+    // Ready: done once the ticket left the queue; waiting names the
+    // wait, the hold or the blockers.
+    let mut ready_reason = String::new();
+    if !facts.wait.is_empty() {
+        ready_reason = facts.wait.clone();
+    } else if !facts.hold_reason.is_empty() {
+        ready_reason = format!("held: {}", facts.hold_reason);
+    } else if !facts.blocked_by.is_empty() {
+        let blockers: Vec<String> = facts
+            .blocked_by
+            .iter()
+            .map(|number| format!("#{number}"))
+            .collect();
+        ready_reason = format!("blocked by {}", blockers.join(", "));
+    }
+    if taken || (past_queue && has_pull) || (past_queue && facts.stage != "working") {
+        steps.push(Step {
+            id: "ready",
+            name: step_name("ready"),
+            state: StepState::Done,
+            when: when_of(facts.since),
+            for_dur: for_open(facts.since),
+            detail: if ready_reason.is_empty() {
+                "no wait".to_string()
+            } else {
+                format!("first wait: {ready_reason}")
+            },
+            sub: Vec::new(),
+        });
+    } else if !ready_reason.is_empty() || matches!(facts.stage.as_str(), "queued" | "blocked") {
+        let detail = if ready_reason.is_empty() {
+            "waiting".to_string()
+        } else {
+            format!("waiting: {ready_reason}")
+        };
+        steps.push(Step {
+            id: "ready",
+            name: step_name("ready"),
+            state: StepState::Waiting,
+            when: when_of(facts.since),
+            for_dur: for_open(facts.since),
+            detail,
+            sub: Vec::new(),
+        });
+    } else {
+        steps.push(Step {
+            id: "ready",
+            name: step_name("ready"),
+            state: StepState::Unknown,
+            when: when_of(facts.since),
+            for_dur: "?".to_string(),
+            detail: "not seen yet".to_string(),
+            sub: Vec::new(),
+        });
+    }
+    // Taken by a worker: done once a worker row started. The started
+    // word names the starter the server sent (`started by <who>`);
+    // the claim word never reaches the screen.
+    match worker.and_then(|agent| agent.started_at) {
+        Some(_) => {
+            let starter = worker
+                .map(|agent| agent.started_by.clone())
+                .unwrap_or_default();
+            let detail = if starter.is_empty() {
+                "taken by a worker".to_string()
+            } else {
+                format!("taken by a worker, started by {starter}")
+            };
+            steps.push(Step {
+                id: "taken",
+                name: step_name("taken"),
+                state: StepState::Done,
+                when: when_of(worker.and_then(|agent| agent.started_at)),
+                for_dur: for_open(worker.and_then(|agent| agent.started_at)),
+                detail,
+                sub: Vec::new(),
+            });
+        }
+        None => steps.push(Step {
+            id: "taken",
+            name: step_name("taken"),
+            state: if done_stage {
+                StepState::Skipped
+            } else {
+                StepState::Waiting
+            },
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no worker yet".to_string(),
+            sub: Vec::new(),
+        }),
+    }
+    // Worker running: the live row's state and activity.
+    match worker {
+        Some(agent) => {
+            let by = if agent.started_by.is_empty() {
+                String::new()
+            } else {
+                format!(", started by {}", agent.started_by)
+            };
+            let doing = crate::render::clean(&agent.activity);
+            let doing = if doing.is_empty() {
+                "·".to_string()
+            } else {
+                doing
+            };
+            match agent.status.as_str() {
+                "running" | "quiet" => steps.push(Step {
+                    id: "worker",
+                    name: step_name("worker"),
+                    state: StepState::Now,
+                    when: when_of(agent.started_at),
+                    for_dur: for_open(agent.started_at),
+                    detail: format!("{doing}{by}"),
+                    sub: Vec::new(),
+                }),
+                "failed" | "lost" => steps.push(Step {
+                    id: "worker",
+                    name: step_name("worker"),
+                    state: StepState::Failed,
+                    when: when_of(agent.started_at),
+                    for_dur: "?".to_string(),
+                    detail: format!("worker {} ({doing}){by}", agent.status),
+                    sub: Vec::new(),
+                }),
+                _ => steps.push(Step {
+                    id: "worker",
+                    name: step_name("worker"),
+                    state: StepState::Done,
+                    when: when_of(agent.started_at),
+                    for_dur: "?".to_string(),
+                    detail: format!("worker {} ({doing}){by}", agent.status),
+                    sub: Vec::new(),
+                }),
+            }
+        }
+        None => steps.push(Step {
+            id: "worker",
+            name: step_name("worker"),
+            state: if done_stage {
+                StepState::Skipped
+            } else {
+                StepState::Waiting
+            },
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no worker yet".to_string(),
+            sub: Vec::new(),
+        }),
+    }
+    // Pull request: done while a pull number reads.
+    match facts.pull {
+        Some(number) => steps.push(Step {
+            id: "pull",
+            name: step_name("pull"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: format!("pull {number}"),
+            sub: Vec::new(),
+        }),
+        None => steps.push(Step {
+            id: "pull",
+            name: step_name("pull"),
+            state: if past_queue || past_review || done_stage {
+                StepState::Waiting
+            } else {
+                StepState::Unknown
+            },
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no pull yet".to_string(),
+            sub: Vec::new(),
+        }),
+    }
+    // Code review: now while in review, done past it.
+    if in_review {
+        steps.push(Step {
+            id: "review",
+            name: step_name("review"),
+            state: StepState::Now,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "waiting for review".to_string(),
+            sub: Vec::new(),
+        });
+    } else if past_review || done_stage {
+        steps.push(Step {
+            id: "review",
+            name: step_name("review"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "reviewed".to_string(),
+            sub: Vec::new(),
+        });
+    } else if has_pull {
+        steps.push(Step {
+            id: "review",
+            name: step_name("review"),
+            state: StepState::Waiting,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "waiting for review".to_string(),
+            sub: Vec::new(),
+        });
+    } else {
+        steps.push(Step {
+            id: "review",
+            name: step_name("review"),
+            state: StepState::Unknown,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no review yet".to_string(),
+            sub: Vec::new(),
+        });
+    }
+    // Fix rounds: the round count the ticket row names; per-round
+    // rows need the timeline, so step 1 names only the count.
+    if facts.stage == "fixing" {
+        steps.push(Step {
+            id: "fixes",
+            name: step_name("fixes"),
+            state: StepState::Now,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: round_detail(facts),
+            sub: Vec::new(),
+        });
+    } else if past_review || done_stage {
+        steps.push(Step {
+            id: "fixes",
+            name: step_name("fixes"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: round_detail(facts),
+            sub: Vec::new(),
+        });
+    } else if in_review && facts.round_known && facts.round > 0 {
+        steps.push(Step {
+            id: "fixes",
+            name: step_name("fixes"),
+            state: StepState::Now,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: round_detail(facts),
+            sub: Vec::new(),
+        });
+    } else if has_pull {
+        steps.push(Step {
+            id: "fixes",
+            name: step_name("fixes"),
+            state: StepState::Waiting,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no review rounds yet".to_string(),
+            sub: Vec::new(),
+        });
+    } else {
+        steps.push(Step {
+            id: "fixes",
+            name: step_name("fixes"),
+            state: StepState::Unknown,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no fix rounds yet".to_string(),
+            sub: Vec::new(),
+        });
+    }
+    // Checks green: the activity names checks while a worker waits
+    // on them; the rollup itself needs the timeline.
+    let checks_wait = worker
+        .map(|agent| agent.activity.to_lowercase().contains("check"))
+        .unwrap_or(false);
+    if done_stage {
+        steps.push(Step {
+            id: "checks",
+            name: step_name("checks"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "passing".to_string(),
+            sub: Vec::new(),
+        });
+    } else if checks_wait {
+        let doing = worker
+            .map(|agent| crate::render::clean(&agent.activity))
+            .unwrap_or_default();
+        steps.push(Step {
+            id: "checks",
+            name: step_name("checks"),
+            state: StepState::Now,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: doing,
+            sub: Vec::new(),
+        });
+    } else if has_pull {
+        steps.push(Step {
+            id: "checks",
+            name: step_name("checks"),
+            state: StepState::Waiting,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "not read yet".to_string(),
+            sub: Vec::new(),
+        });
+    } else {
+        steps.push(Step {
+            id: "checks",
+            name: step_name("checks"),
+            state: StepState::Unknown,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no pull yet".to_string(),
+            sub: Vec::new(),
+        });
+    }
+    // Approved: done past review; the approver needs the timeline.
+    if done_stage || facts.stage == "shipping" {
+        steps.push(Step {
+            id: "approved",
+            name: step_name("approved"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "approved".to_string(),
+            sub: Vec::new(),
+        });
+    } else if has_pull {
+        steps.push(Step {
+            id: "approved",
+            name: step_name("approved"),
+            state: StepState::Waiting,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "not approved yet".to_string(),
+            sub: Vec::new(),
+        });
+    } else {
+        steps.push(Step {
+            id: "approved",
+            name: step_name("approved"),
+            state: StepState::Unknown,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no pull yet".to_string(),
+            sub: Vec::new(),
+        });
+    }
+    // Merged: done on the merged stage.
+    if done_stage {
+        let detail = match facts.pull {
+            Some(number) => format!("pull {number} merged"),
+            None => "merged".to_string(),
+        };
+        steps.push(Step {
+            id: "merged",
+            name: step_name("merged"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail,
+            sub: Vec::new(),
+        });
+    } else if has_pull {
+        steps.push(Step {
+            id: "merged",
+            name: step_name("merged"),
+            state: StepState::Waiting,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "not merged yet".to_string(),
+            sub: Vec::new(),
+        });
+    } else {
+        steps.push(Step {
+            id: "merged",
+            name: step_name("merged"),
+            state: StepState::Unknown,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no pull yet".to_string(),
+            sub: Vec::new(),
+        });
+    }
+    // Closed: the snapshot never names the close, so step 1 reads
+    // unknown (a merged ticket still shows its merged step done).
+    steps.push(Step {
+        id: "closed",
+        name: step_name("closed"),
+        state: StepState::Unknown,
+        when: "?".to_string(),
+        for_dur: "?".to_string(),
+        detail: "open".to_string(),
+        sub: Vec::new(),
+    });
+    // The first waiting step is the next one: an open ticket always
+    // names where it stands. The same promotion the server applies
+    // (`build_timeline` turns its first waiting row into next), so
+    // the step-1 ladder and the timeline ladder name the same step
+    // and the tab can switch sources without reordering states.
+    if !done_stage {
+        for step in &mut steps {
+            if step.state == StepState::Waiting {
+                step.state = StepState::Next;
+                break;
+            }
+        }
+    }
+    steps
+}
+
+fn round_detail(facts: &TicketFacts) -> String {
+    if facts.round_known && facts.round > 0 {
+        format!("round {}", facts.round)
+    } else {
+        "no fix rounds yet".to_string()
+    }
+}
+
+/// The ladder from a timeline document: the server steps in order,
+/// with the fix-round rows folded under their step and the UI
+/// review step hidden unless the project requires it. Times render
+/// in the snapshot's offset, like the step-1 ladder, so the two
+/// sources never disagree on the clock.
+pub fn ladder_from_timeline(
+    doc: &crate::model::TimelineDoc,
+    tz_offset_s: Option<i64>,
+) -> Vec<Step> {
+    let mut steps: Vec<Step> = Vec::new();
+    for row in &doc.steps {
+        if row.step == "ui_review" && row.state == "na" {
+            continue;
+        }
+        // Unknown ids join no fixed step: keep them out rather than
+        // misfile them under a known one. A new server step needs
+        // its own ladder row (and test), never a silent reuse.
+        let id: Option<&'static str> = match row.step.as_str() {
+            "filed" => Some("filed"),
+            "ready" => Some("ready"),
+            "taken" => Some("taken"),
+            "worker" => Some("worker"),
+            "pull" => Some("pull"),
+            "review" => Some("review"),
+            "fixes" => Some("fixes"),
+            "ui_review" => Some("ui_review"),
+            "checks" => Some("checks"),
+            "approved" => Some("approved"),
+            "merged" => Some("merged"),
+            "closed" => Some("closed"),
+            _ => None,
+        };
+        let Some(id) = id else {
+            continue;
+        };
+        let name = step_name(&row.step);
+        let step = Step {
+            id,
+            name,
+            state: StepState::parse(&row.state),
+            when: match row.at {
+                Some(_) => {
+                    let clock = clock_text(row.at, tz_offset_s);
+                    if row.approx {
+                        format!("~{clock}")
+                    } else {
+                        clock
+                    }
+                }
+                None => "?".to_string(),
+            },
+            for_dur: match (row.at, row.until) {
+                (Some(at), Some(until)) => {
+                    crate::agents_view::format_running(Some(at), Some(until))
+                }
+                (Some(at), None) if row.state == "now" => {
+                    crate::agents_view::format_running(Some(at), Some(doc.as_of))
+                }
+                _ => "?".to_string(),
+            },
+            detail: reword_claimed(&crate::render::clean(&row.detail)),
+            sub: Vec::new(),
+        };
+        if row.step == "fixes" {
+            if let Some(main) = steps.iter_mut().find(|step| step.id == "fixes") {
+                main.sub.push(step);
+                continue;
+            }
+        }
+        steps.push(step);
+    }
+    steps
+}
+
+/// The current step: the first now, failed, waiting or next row
+/// in ladder order, like the server's first-waiting promotion, so
+/// the step-1 ladder and the timeline ladder name the same step.
+pub fn now_step(steps: &[Step]) -> Option<&Step> {
+    steps
+        .iter()
+        .find(|step| {
+            matches!(
+                step.state,
+                StepState::Now | StepState::Failed | StepState::Waiting | StepState::Next
+            )
+        })
+        .or_else(|| {
+            steps
+                .iter()
+                .rev()
+                .find(|step| step.state == StepState::Done)
+        })
+}
+
+/// The `Now <state>: <step>, <reason>` line.
+pub fn now_line(steps: &[Step]) -> String {
+    match now_step(steps) {
+        Some(step) => format!("Now {}: {}, {}", step.state.word(), step.name, step.detail),
+        None => "Now unknown: no steps".to_string(),
+    }
+}
+
+/// The header: title, project, round, pull number, time since filed
+/// and the `data as of` age.
+pub fn header_lines(facts: &TicketFacts, now: f64, age_s: u64) -> Vec<String> {
+    let mut lines = Vec::new();
+    let title = crate::render::clean(&facts.title);
+    lines.push(format!("{} ({}#{})", title, facts.repo, facts.number));
+    let mut meta = format!("project {}", facts.project);
+    if facts.round_known {
+        meta.push_str(&format!("  round {}", facts.round));
+    }
+    match facts.pull {
+        Some(number) => meta.push_str(&format!("  pull {number}")),
+        None => meta.push_str("  pull ?"),
+    }
+    let since = match facts.since {
+        Some(since) => crate::agents_view::format_running(Some(since), Some(now)),
+        None => "?".to_string(),
+    };
+    meta.push_str(&format!("  filed {since} ago"));
+    lines.push(meta);
+    lines.push(format!("data as of {}", crate::words::age_old(age_s)));
+    lines
+}
+
+/// The header from a timeline document.
+pub fn timeline_header_lines(
+    doc: &crate::model::TimelineDoc,
+    project: &str,
+    round: Option<u64>,
+    pull: Option<u64>,
+    since: Option<f64>,
+    now: f64,
+    age_s: u64,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let title = crate::render::clean(&doc.title);
+    lines.push(format!("{} ({})", title, crate::render::clean(&doc.ref_)));
+    let mut meta = format!("project {}", crate::render::clean(project));
+    match round {
+        Some(round) => meta.push_str(&format!("  round {round}")),
+        None => meta.push_str("  round ?"),
+    }
+    match pull {
+        Some(number) => meta.push_str(&format!("  pull {number}")),
+        None => meta.push_str("  pull ?"),
+    }
+    let filed = match since {
+        Some(since) => crate::agents_view::format_running(Some(since), Some(now)),
+        None => "?".to_string(),
+    };
+    meta.push_str(&format!("  filed {filed} ago"));
+    lines.push(meta);
+    lines.push(format!("data as of {}", crate::words::age_old(age_s)));
+    lines
+}
+
+/// The recent-events list below the ladder; repeats arrive folded
+/// (`x3`), so one row per event.
+pub fn render_events(
+    doc: &crate::model::TimelineDoc,
+    _width: usize,
+    _ascii: bool,
+    tz_offset_s: Option<i64>,
+) -> Vec<String> {
+    let mut lines = vec!["Recent events (repeats folded)".to_string()];
+    if doc.events.is_empty() {
+        lines.push("no events".to_string());
+        return lines;
+    }
+    for event in &doc.events {
+        let when = clock_text(event.at, tz_offset_s);
+        let count = match event.count {
+            Some(count) if count > 1 => format!(" x{count}"),
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "{when} {} {}{count}",
+            crate::render::clean(&event.kind),
+            reword_claimed(&crate::render::clean(&event.text))
+        ));
+    }
+    if doc.truncated {
+        lines.push("truncated".to_string());
+    }
+    lines
+}
+
+/// One ladder line: the text plus the state spans the box
+/// paints (the glyph-plus-word cells, bold on the now step).
+/// Every line fits `width`: detail text the columns cannot hold
+/// folds onto continuation rows, so the box never rewraps (and
+/// never cuts) a ladder row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LadderLine {
+    pub text: String,
+    pub spans: Vec<crate::table::ToneSpan>,
+}
+
+/// The ladder as box lines: the five-column table at 60 columns and
+/// up, two lines per step below (when and for on the first line, the
+/// state cell and detail on the second). Text is never cut: detail
+/// the columns cannot hold folds onto continuation rows.
+pub fn render_ladder(
+    steps: &[Step],
+    _now: f64,
+    _age_s: u64,
+    width: usize,
+    ascii: bool,
+) -> Vec<String> {
+    ladder_lines(steps, width, ascii)
+        .into_iter()
+        .map(|line| line.text)
+        .collect()
+}
+
+/// The ladder lines with their state spans, each fitting `width`.
+/// The five-column table reads at 60 columns and up; below that
+/// each step takes two lines (when and for beside the step name,
+/// the state cell and detail on the second line).
+pub fn ladder_lines(steps: &[Step], width: usize, ascii: bool) -> Vec<LadderLine> {
+    if width < 60 {
+        return ladder_lines_narrow(steps, ascii);
+    }
+    let state_cells: Vec<String> = steps
+        .iter()
+        .map(|step| state_cell(step.state, ascii))
+        .collect();
+    let state_w = state_cells
+        .iter()
+        .map(|cell| crate::table::display_width(cell))
+        .max()
+        .unwrap_or(5)
+        .max(crate::table::display_width("STATE"));
+    let step_w = steps
+        .iter()
+        .map(|step| crate::table::display_width(step.name))
+        .max()
+        .unwrap_or(4)
+        .max(crate::table::display_width("STEP"));
+    let when_w = steps
+        .iter()
+        .map(|step| crate::table::display_width(&step.when))
+        .max()
+        .unwrap_or(4)
+        .max(crate::table::display_width("WHEN"));
+    let for_w = steps
+        .iter()
+        .map(|step| crate::table::display_width(&step.for_dur))
+        .max()
+        .unwrap_or(3)
+        .max(crate::table::display_width("FOR"));
+    let fixed_w = state_w + step_w + when_w + for_w + 4;
+    let detail_w = width.saturating_sub(fixed_w).max(10);
+    let pad = |text: &str, want: usize| {
+        let w = crate::table::display_width(text);
+        format!("{text}{}", " ".repeat(want.saturating_sub(w)))
+    };
+    let blank = format!(
+        "{} {} {} {} ",
+        " ".repeat(state_w),
+        " ".repeat(step_w),
+        " ".repeat(when_w),
+        " ".repeat(for_w),
+    );
+    let mut lines = vec![LadderLine {
+        text: format!(
+            "{} {} {} {} DETAIL",
+            pad("STATE", state_w),
+            pad("STEP", step_w),
+            pad("WHEN", when_w),
+            pad("FOR", for_w),
+        ),
+        spans: Vec::new(),
+    }];
+    let push_row = |cell: &str,
+                    state: StepState,
+                    name: &str,
+                    when: &str,
+                    for_dur: &str,
+                    detail: &str,
+                    lines: &mut Vec<LadderLine>| {
+        let cell_w = crate::table::display_width(cell);
+        let head = format!(
+            "{} {} {} {} ",
+            pad(cell, state_w),
+            pad(name, step_w),
+            pad(when, when_w),
+            pad(for_dur, for_w),
+        );
+        let mut chunks = fold_detail(detail, detail_w);
+        let first = chunks.drain(..1);
+        let first = first.into_iter().next().unwrap_or_default();
+        lines.push(LadderLine {
+            text: format!("{head}{first}"),
+            spans: vec![crate::table::ToneSpan {
+                start: 0,
+                end: cell_w,
+                tone: state.tone(),
+                bold: state.bold(),
+            }],
+        });
+        for chunk in chunks {
+            lines.push(LadderLine {
+                text: format!("{blank}{chunk}"),
+                spans: Vec::new(),
+            });
+        }
+    };
+    for (step, cell) in steps.iter().zip(state_cells.iter()) {
+        let detail = crate::render::clean(&step.detail);
+        push_row(
+            cell,
+            step.state,
+            step.name,
+            &step.when,
+            &step.for_dur,
+            &detail,
+            &mut lines,
+        );
+        for sub in &step.sub {
+            let mark = if ascii { "L" } else { "└" };
+            let detail = format!("{mark} {}", crate::render::clean(&sub.detail));
+            push_row(
+                &state_cell(sub.state, ascii),
+                sub.state,
+                "",
+                &sub.when,
+                &sub.for_dur,
+                &detail,
+                &mut lines,
+            );
+        }
+    }
+    lines
+}
+
+/// Fold detail text to the detail width, word by word; a word
+/// longer than the width hard-splits, so a long URL still fits.
+fn fold_detail(detail: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut chunks = vec![String::new()];
+    for word in detail.split(' ').filter(|word| !word.is_empty()) {
+        if crate::table::display_width(word) > width {
+            let mut rest = word;
+            while crate::table::display_width(rest) > width {
+                let mut cut = String::new();
+                let mut used = 0usize;
+                for ch in rest.chars() {
+                    let cell = crate::table::display_width(&ch.to_string()).max(1);
+                    if !cut.is_empty() && used + cell > width {
+                        break;
+                    }
+                    cut.push(ch);
+                    used += cell;
+                }
+                if cut.is_empty() {
+                    break;
+                }
+                if !chunks.last().expect("a chunk reads").is_empty() {
+                    chunks.push(String::new());
+                }
+                chunks.last_mut().expect("a chunk reads").push_str(&cut);
+                chunks.push(String::new());
+                rest = &rest[cut.len()..];
+            }
+            if rest.is_empty() {
+                continue;
+            }
+            if !chunks.last().expect("a chunk reads").is_empty() {
+                chunks.push(String::new());
+            }
+            chunks.last_mut().expect("a chunk reads").push_str(rest);
+            continue;
+        }
+        let last = chunks.last_mut().expect("a chunk reads");
+        let add = crate::table::display_width(word) + usize::from(!last.is_empty());
+        if crate::table::display_width(last.as_str()) + add > width {
+            chunks.push(word.to_string());
+        } else {
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(word);
+        }
+    }
+    if chunks.len() == 1 && chunks[0].is_empty() && detail.trim().is_empty() {
+        return vec![String::new()];
+    }
+    while chunks.len() > 1 && chunks.last().is_some_and(|chunk| chunk.is_empty()) {
+        chunks.pop();
+    }
+    chunks
+}
+
+fn ladder_lines_narrow(steps: &[Step], ascii: bool) -> Vec<LadderLine> {
+    let mut lines = vec![LadderLine {
+        text: "STATE STEP WHEN FOR DETAIL".to_string(),
+        spans: Vec::new(),
+    }];
+    for step in steps {
+        lines.push(LadderLine {
+            text: format!("{}  {}  {}", step.name, step.when, step.for_dur),
+            spans: Vec::new(),
+        });
+        let cell = state_cell(step.state, ascii);
+        let cell_w = crate::table::display_width(&cell);
+        lines.push(LadderLine {
+            text: format!("{cell}  {}", step.detail),
+            spans: vec![crate::table::ToneSpan {
+                start: 0,
+                end: cell_w,
+                tone: step.state.tone(),
+                bold: step.state.bold(),
+            }],
+        });
+        for sub in &step.sub {
+            let mark = if ascii { "L" } else { "└" };
+            lines.push(LadderLine {
+                text: format!("{mark} {}  {}", sub.when, sub.for_dur),
+                spans: Vec::new(),
+            });
+            let cell = state_cell(sub.state, ascii);
+            let cell_w = crate::table::display_width(&cell);
+            lines.push(LadderLine {
+                text: format!("{cell}  {}", sub.detail),
+                spans: vec![crate::table::ToneSpan {
+                    start: 0,
+                    end: cell_w,
+                    tone: sub.state.tone(),
+                    bold: sub.state.bold(),
+                }],
+            });
+        }
+    }
+    lines
+}
+
+/// The plain form: header, the now line and the table with no box
+/// and no cut text, for pasting into a chat.
+pub fn plain_log_lines(
+    facts: &TicketFacts,
+    steps: &[Step],
+    events: Option<&crate::model::TimelineDoc>,
+    now: f64,
+    age_s: u64,
+    ascii: bool,
+) -> Vec<String> {
+    let mut lines = header_lines(facts, now, age_s);
+    lines.push(now_line(steps));
+    lines.extend(render_ladder(steps, now, age_s, usize::MAX, ascii));
+    if let Some(doc) = events {
+        lines.extend(render_events(doc, usize::MAX, ascii, facts.tz_offset_s));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running_facts() -> TicketFacts {
+        TicketFacts {
+            title: "Review the dashboard patch".to_string(),
+            project: "proj-a".to_string(),
+            repo: "repo-a".to_string(),
+            number: 42,
+            stage: "working".to_string(),
+            round: 1,
+            round_known: true,
+            pull: None,
+            since: Some(1_794_091_336.0),
+            wait: String::new(),
+            blocked_by: vec![],
+            hold_reason: String::new(),
+            tz_offset_s: Some(0),
+            agents: vec![AgentFact {
+                role: "worker".to_string(),
+                started_at: Some(1_794_091_336.0),
+                status: "running".to_string(),
+                activity: "running the checks".to_string(),
+                started_by: "loop".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn ladder_lists_the_eleven_snapshot_steps_in_order() {
+        let steps = ladder_from_facts(&running_facts(), 1_794_091_436.0);
+        let ids: Vec<&str> = steps.iter().map(|step| step.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "filed", "ready", "taken", "worker", "pull", "review", "fixes", "checks",
+                "approved", "merged", "closed",
+            ],
+            "step 1 hides UI review: the snapshot names no requirement"
+        );
+        let names: Vec<&str> = steps.iter().map(|step| step.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Filed",
+                "Ready",
+                "Taken by a worker",
+                "Worker running",
+                "Pull request",
+                "Code review",
+                "Fix rounds",
+                "Checks green",
+                "Approved",
+                "Merged",
+                "Closed",
+            ]
+        );
+    }
+
+    #[test]
+    fn running_shape_marks_worker_now_and_pull_unknown() {
+        let steps = ladder_from_facts(&running_facts(), 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("filed").state, StepState::Done);
+        assert_eq!(by_id("taken").state, StepState::Done);
+        assert_eq!(by_id("worker").state, StepState::Now);
+        assert!(by_id("worker").detail.contains("running the checks"));
+        // No pull reads yet: the first upcoming step, like the
+        // server's first-waiting promotion.
+        assert_eq!(by_id("pull").state, StepState::Next);
+        assert_eq!(by_id("pull").when_text(), "?");
+        let now = now_step(&steps).unwrap();
+        assert_eq!(now.id, "worker");
+    }
+
+    #[test]
+    fn review_shape_with_two_rounds_waits_on_review() {
+        let mut facts = running_facts();
+        facts.stage = "in review".to_string();
+        facts.round = 2;
+        facts.pull = Some(91);
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("pull").state, StepState::Done);
+        assert!(by_id("pull").detail.contains("91"));
+        assert_eq!(by_id("review").state, StepState::Now);
+        assert_eq!(by_id("fixes").state, StepState::Now);
+        assert!(
+            by_id("fixes").detail.contains("round 2"),
+            "got {:?}",
+            by_id("fixes").detail
+        );
+        assert!(
+            by_id("fixes").sub.is_empty(),
+            "step 1 has no per-round rows: the snapshot names none"
+        );
+    }
+
+    #[test]
+    fn merged_shape_closes_the_ladder() {
+        let mut facts = running_facts();
+        facts.stage = "merged".to_string();
+        facts.round = 2;
+        facts.pull = Some(88);
+        facts.agents.clear();
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("merged").state, StepState::Done);
+        assert_eq!(by_id("approved").state, StepState::Done);
+        assert_eq!(by_id("checks").state, StepState::Done);
+        assert_eq!(by_id("closed").state, StepState::Unknown);
+    }
+
+    #[test]
+    fn red_branch_shape_waits_with_the_reason() {
+        let mut facts = running_facts();
+        facts.stage = "blocked".to_string();
+        facts.agents.clear();
+        facts.wait = "default branch red".to_string();
+        facts.blocked_by = vec![7];
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        // The blocked step is the next one (the server promotion);
+        // the detail still names the reason with its warn state.
+        assert_eq!(by_id("ready").state, StepState::Next);
+        assert!(by_id("ready").detail.contains("default branch red"));
+        assert_eq!(by_id("taken").state, StepState::Waiting);
+        let now = now_step(&steps).unwrap();
+        assert_eq!(now.id, "ready");
+        assert!(now_line(&steps).contains("Ready"));
+    }
+
+    #[test]
+    fn missing_times_read_unknown() {
+        let mut facts = running_facts();
+        facts.since = None;
+        facts.agents.clear();
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("filed").state, StepState::Unknown);
+        assert_eq!(by_id("filed").when_text(), "?");
+        assert_eq!(by_id("filed").for_text(), "?");
+        assert_eq!(by_id("worker").state, StepState::Waiting);
+    }
+
+    #[test]
+    fn every_state_pairs_glyph_and_word_in_both_sets() {
+        let cases = [
+            (StepState::Done, "✓", 'v', "done"),
+            (StepState::Now, "●", '>', "now"),
+            (StepState::Waiting, "▲", '^', "waiting"),
+            (StepState::Failed, "✕", 'x', "failed"),
+            (StepState::Skipped, "–", '-', "skipped"),
+            (StepState::Na, "·", '.', "n/a"),
+            (StepState::Unknown, "?", '?', "unknown"),
+            (StepState::Next, "○", 'o', "next"),
+        ];
+        for (state, glyph, ascii, word) in cases {
+            assert_eq!(state_cell(state, false), format!("{glyph} {word}"));
+            assert_eq!(state_cell(state, true), format!("{ascii} {word}"));
+        }
+    }
+
+    #[test]
+    fn no_ladder_line_carries_a_banned_word() {
+        let shapes = vec![
+            running_facts(),
+            {
+                let mut facts = running_facts();
+                facts.stage = "in review".to_string();
+                facts.round = 2;
+                facts.pull = Some(91);
+                facts
+            },
+            {
+                let mut facts = running_facts();
+                facts.stage = "merged".to_string();
+                facts.pull = Some(88);
+                facts.agents.clear();
+                facts
+            },
+            {
+                let mut facts = running_facts();
+                facts.stage = "blocked".to_string();
+                facts.agents.clear();
+                facts.wait = "default branch red".to_string();
+                facts
+            },
+        ];
+        for facts in &shapes {
+            let steps = ladder_from_facts(facts, 1_794_091_436.0);
+            let lines = render_ladder(&steps, 1_794_091_436.0, 3, 94, false);
+            let header = header_lines(facts, 1_794_091_436.0, 3);
+            let now_text = now_line(&steps);
+            for line in lines.iter().chain(header.iter()).chain([&now_text]) {
+                for banned in crate::words::BANNED {
+                    assert!(
+                        !line.to_lowercase().contains(banned),
+                        "banned {banned:?} in {line:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_table_names_all_five_columns() {
+        let steps = ladder_from_facts(&running_facts(), 1_794_091_436.0);
+        let lines = render_ladder(&steps, 1_794_091_436.0, 3, 94, false);
+        assert!(
+            lines[0].contains("STATE")
+                && lines[0].contains("STEP")
+                && lines[0].contains("WHEN")
+                && lines[0].contains("FOR")
+                && lines[0].contains("DETAIL"),
+            "got {:?}",
+            lines[0]
+        );
+        assert!(lines.iter().any(|line| line.contains("Taken by a worker")));
+    }
+
+    #[test]
+    fn ladder_width_rules_at_five_widths() {
+        // The table reads at 60 columns and up with one row per
+        // step where the detail fits; below 60 each step takes two
+        // lines (when and for beside the name, the state cell and
+        // detail on the second line).
+        let steps = ladder_from_facts(&running_facts(), 1_794_091_436.0);
+        for width in [120, 94] {
+            let lines = render_ladder(&steps, 1_794_091_436.0, 3, width, false);
+            assert!(lines[0].contains("STATE"), "the table heads at {width}");
+            assert_eq!(lines.len(), steps.len() + 1, "one row per step at {width}");
+            for line in &lines {
+                assert!(
+                    crate::table::display_width(line) <= width,
+                    "no row overflows at {width}, got {line:?}"
+                );
+            }
+        }
+        for width in [84, 74, 60] {
+            let lines = render_ladder(&steps, 1_794_091_436.0, 3, width, false);
+            assert!(lines[0].contains("STATE"), "the table heads at {width}");
+            for line in &lines {
+                assert!(
+                    crate::table::display_width(line) <= width,
+                    "no row overflows at {width}, got {line:?}"
+                );
+            }
+        }
+        for width in [59, 58, 40] {
+            let lines = render_ladder(&steps, 1_794_091_436.0, 3, width, false);
+            assert_eq!(
+                lines.len(),
+                steps.len() * 2 + 1,
+                "two rows per step at {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_width_wraps_each_step_over_two_lines() {
+        let steps = ladder_from_facts(&running_facts(), 1_794_091_436.0);
+        let lines = render_ladder(&steps, 1_794_091_436.0, 3, 58, false);
+        let rows: Vec<&String> = lines.iter().skip(1).collect();
+        assert_eq!(rows.len(), steps.len() * 2);
+        assert!(rows[1].contains("done") || rows[1].contains("now"));
+    }
+
+    #[test]
+    fn timeline_steps_map_with_sub_rows_and_events() {
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#42".to_string(),
+            title: "Review the dashboard patch".to_string(),
+            as_of: 1_794_091_436.0,
+            steps: vec![
+                crate::model::TimelineStep {
+                    step: "filed".to_string(),
+                    state: "done".to_string(),
+                    detail: "open".to_string(),
+                    at: Some(1_794_086_336.0),
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+                crate::model::TimelineStep {
+                    step: "fixes".to_string(),
+                    state: "now".to_string(),
+                    detail: "2 rounds".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: Some(2),
+                },
+                crate::model::TimelineStep {
+                    step: "fixes".to_string(),
+                    state: "failed".to_string(),
+                    detail: "round 1 of 2: 3 findings".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+                crate::model::TimelineStep {
+                    step: "ui_review".to_string(),
+                    state: "unknown".to_string(),
+                    detail: "required, no record kind yet".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+            ],
+            events: vec![crate::model::TimelineEvent {
+                at: Some(1_794_091_336.0),
+                kind: "wait".to_string(),
+                text: "day cap reached x3".to_string(),
+                count: Some(3),
+            }],
+            truncated: false,
+        };
+        let steps = ladder_from_timeline(&doc, Some(0));
+        assert!(steps.iter().any(|step| step.id == "ui_review"));
+        let fixes = steps.iter().find(|step| step.id == "fixes").unwrap();
+        assert_eq!(fixes.sub.len(), 1);
+        assert!(fixes.sub[0].detail.contains("round 1 of 2"));
+        let lines = render_ladder(&steps, 1_794_091_436.0, 3, 94, false);
+        assert!(lines.iter().any(|line| line.contains("└ round 1 of 2")));
+        let events = render_events(&doc, 94, false, Some(0));
+        assert!(events[0].contains("Recent events"));
+        assert!(events
+            .iter()
+            .any(|line| line.contains("day cap reached x3")));
+    }
+
+    #[test]
+    fn timeline_without_ui_requirement_hides_the_step() {
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#42".to_string(),
+            title: String::new(),
+            as_of: 1_794_091_436.0,
+            steps: vec![crate::model::TimelineStep {
+                step: "ui_review".to_string(),
+                state: "na".to_string(),
+                detail: "not required".to_string(),
+                at: None,
+                until: None,
+                approx: false,
+                count: None,
+            }],
+            events: vec![],
+            truncated: false,
+        };
+        let steps = ladder_from_timeline(&doc, Some(0));
+        assert!(steps.iter().all(|step| step.id != "ui_review"));
+    }
+
+    #[test]
+    fn claimed_server_phrasings_reword_to_taken() {
+        assert_eq!(reword_claimed("claimed"), "taken by a worker");
+        assert_eq!(reword_claimed("not claimed yet"), "no worker yet");
+        assert_eq!(
+            reword_claimed("claimed by worker 1"),
+            "taken by a worker, started by worker 1"
+        );
+        assert_eq!(
+            reword_claimed("claimed by worker 1, released"),
+            "taken by a worker, started by worker 1, released"
+        );
+        assert_eq!(reword_claimed("claim released"), "worker released");
+        assert_eq!(
+            reword_claimed("claim released (timeout)"),
+            "worker released (timeout)"
+        );
+        assert_eq!(
+            reword_claimed("gave up, claim released"),
+            "gave up, worker released"
+        );
+    }
+
+    #[test]
+    fn timeline_server_phrasings_carry_no_banned_word() {
+        // Every claim phrasing `build_timeline` emits, through the
+        // timeline ladder and the events list.
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#42".to_string(),
+            title: "Review the dashboard patch".to_string(),
+            as_of: 1_794_091_436.0,
+            steps: vec![
+                crate::model::TimelineStep {
+                    step: "taken".to_string(),
+                    state: "done".to_string(),
+                    detail: "claimed by worker 1, released".to_string(),
+                    at: Some(1_794_086_336.0),
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+                crate::model::TimelineStep {
+                    step: "worker".to_string(),
+                    state: "waiting".to_string(),
+                    detail: "not claimed yet".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+            ],
+            events: vec![
+                crate::model::TimelineEvent {
+                    at: Some(1_794_091_336.0),
+                    kind: "release".to_string(),
+                    text: "claim released (timeout)".to_string(),
+                    count: None,
+                },
+                crate::model::TimelineEvent {
+                    at: Some(1_794_091_336.0),
+                    kind: "give-up".to_string(),
+                    text: "gave up, claim released".to_string(),
+                    count: None,
+                },
+            ],
+            truncated: false,
+        };
+        let steps = ladder_from_timeline(&doc, Some(0));
+        let lines = render_ladder(&steps, 1_794_091_436.0, 3, 94, false);
+        let events = render_events(&doc, 94, false, Some(0));
+        assert!(lines.iter().any(|line| line.contains("taken by a worker")));
+        for line in lines.iter().chain(events.iter()) {
+            for banned in crate::words::BANNED {
+                assert!(
+                    !line.to_lowercase().contains(banned),
+                    "banned {banned:?} in {line:?}"
+                );
+            }
+            assert!(
+                !line.to_lowercase().contains("claim"),
+                "claim word in {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ref_parsing_names_repo_and_number() {
+        assert_eq!(parse_ref("repo-a#42"), Some(("repo-a".to_string(), 42)));
+        assert_eq!(parse_ref("repo-a42"), None);
+        assert_eq!(parse_ref("repo-a#0"), None);
+        assert_eq!(parse_ref("#42"), None);
+    }
+
+    #[test]
+    fn approximate_times_carry_the_tilde() {
+        let steps = ladder_from_facts(&running_facts(), 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert!(
+            by_id("filed").when_text().starts_with('~'),
+            "snapshot times are approximate, got {:?}",
+            by_id("filed").when_text()
+        );
+    }
+
+    #[test]
+    fn header_names_title_project_round_pull_and_age() {
+        let mut facts = running_facts();
+        facts.pull = Some(91);
+        let header = header_lines(&facts, 1_794_091_436.0, 3);
+        let joined = header.join("\n");
+        assert!(joined.contains("Review the dashboard patch"), "{joined:?}");
+        assert!(joined.contains("proj-a"), "{joined:?}");
+        assert!(joined.contains("round 1"), "{joined:?}");
+        assert!(joined.contains("pull 91"), "{joined:?}");
+        assert!(joined.contains("data as of"), "{joined:?}");
+    }
+
+    #[test]
+    fn facts_come_only_from_snapshot_rows() {
+        let doc: Snapshot = serde_json::from_str(&fixture_text()).expect("fixture deserializes");
+        let facts = facts_from_snapshot(&doc, "repo-a", 42).expect("ticket 42 reads");
+        assert_eq!(facts.title, "Review the dashboard patch");
+        assert_eq!(facts.stage, "in review");
+        assert_eq!(facts.round, 2);
+        assert_eq!(facts.pull, Some(91));
+        assert!(!facts.agents.is_empty());
+        assert!(facts_from_snapshot(&doc, "repo-a", 404).is_none());
+    }
+
+    fn fixture_text() -> String {
+        std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("docs/assets/dashboard-fixture.json"),
+        )
+        .expect("fixture reads")
+    }
+}

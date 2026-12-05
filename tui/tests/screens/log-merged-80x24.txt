@@ -1,0 +1,24 @@
+host-1  data as of 22:43:56, 3 s old
+◆ The verdict is unavailable.
+pipeline: not reported
+┌─┏ ▲ Stuck repo-a#40  Summary [Log] Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓─┐
+│ ┃Land the dashboard fix (repo-a#40)                                        ┃ │
+├─┃project proj-a round 2 pull 88 filed 5h33 ago                             ┃─┤
+│ ┃data as of 3 s old                                                        ┃ │
+│ ┃Now done: Merged, pull 88 merged                                          ┃ │
+├─┃STATE STEP WHEN FOR DETAIL                                                ┃─┤
+│ ┃✓ done Filed ~17:10:36 5h33 open                                          ┃ │
+├─┃✓ done Ready ~17:10:36 5h33 no wait                                       ┃─┤
+│ ┃– skipped Taken by a worker ? ? no worker yet                             ┃ │
+│ ┃– skipped Worker running ? ? no worker yet                                ┃ │
+│ ┃✓ done Pull request ? ? pull 88                                           ┃ │
+│ ┃✓ done Code review ? ? reviewed                                           ┃ │
+└─┃✓ done Fix rounds ? ? round 2                                             ┃─┘
+  ┃✓ done Checks green ? ? passing                                           ┃
+  ┃✓ done Approved ? ? approved                                              ┃
+  ┃✓ done Merged ? ? pull 88 merged                                          ┃
+  ┃? unknown Closed ? ? open                                                 ┃
+  ┗ Enter choose  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+
+
+q quit Tab panes a j/k move Enter details y yank / search : command ? help

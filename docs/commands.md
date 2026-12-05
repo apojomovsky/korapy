@@ -122,15 +122,16 @@ the suite).
 only GET requests, never opens a browser, and quits from Home with
 `q`, except the `y` copy path named in section 2.1. `korapy-tui agents`
 opens the Agents screen instead of Home; with `--plain` it prints the
-Agents table and exits. The full key map
+Agents table and exits. `korapy-tui --plain log <ref>` prints one
+ticket's Log ladder and exits. The full key map
 lives in the design doc's section 3; these
 rows name the keys that act on a ticket:
 
 | Key | What it does |
 | --- | --- |
-| `Enter` on a needs-you item | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision opens on `Summary` with the wrapped question, the pinned options (the recommended one pre-selected and marked) and an `Other` line; a stuck, failed or doctor item shows its why and do; the ticket URL the server sends (only `http(s)`, never a built forge URL) pins above the dashboard URL under the polled address; `Enter` on an option toasts the `gh issue view <number> -R <repo>` answer command instead of a confirm line, `Enter` in an agent popup opens the full agent view; a limit item parks on Limits (`Enter limits`) instead; where Enter does nothing the hint bar names no Enter; `Esc` steps back, `q` closes |
-| the popup tabs and `y` | `Tab` cycles `Summary`, `Log` (`no log yet`) and `Peek` (the popup agent's peek only, else `peek unavailable`); `j`/`k` move the option or scroll, `1`–`9` pick, `r` refetches the snapshot and the peek lines; `y` always yanks the shown URL and never sends (inside tmux through `tmux load-buffer -w -` on a worker thread, else through an OSC 52 send; on an agent row, the row's ticket route under the polled address); a toast bottom-right names the outcome (`copied ticket URL, 42 chars`, `copy sent, terminal did not answer`, `copy failed: <reason>`): success reads 2 s with an accent border, error 4 s with an err border, and a new toast replaces the old; a ticketless row flashes instead of copying |
-| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; a missing ref flashes like a missing URL |
+| `Enter` on a needs-you item | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision opens on `Summary` with the wrapped question, the pinned options (the recommended one pre-selected and marked) and an `Other` line; a stuck, failed or doctor item shows its why and do; the ticket URL the server sends (only `http(s)`, never a built forge URL) pins above the dashboard URL under the polled address; `Enter` on an option toasts the `gh issue view <number> -R <repo>` answer command instead of a confirm line, `Enter` in an agent popup opens the full agent view; a limit item parks on Limits (`Enter limits`) instead; where Enter does nothing the hint bar names no Enter; `Esc` steps back, `q` closes; `Enter` on an Agents screen row opens the popup for the row |
+| the popup tabs, `L`, and `y` | `Tab` cycles `Summary`, `Log` and `Peek` (the popup agent's peek only, else `peek unavailable`); `L` opens the same popup straight on `Log` (or jumps to `Log` inside it); `j`/`k`/`g`/`G`/`Ctrl-d`/`Ctrl-u` move the option or scroll; `1`–`9` pick; `r` refetches the snapshot, the peek and the timeline; `y` always yanks the shown URL and never sends (inside tmux through `tmux load-buffer -w -` on a worker thread, else through an OSC 52 send; on an agent row, the row's ticket route under the polled address); `Y` yanks the shown reference; a toast bottom-right names the outcome (`copied ticket URL, 42 chars`, `copy sent, terminal did not answer`, `copy failed: <reason>`): success reads 2 s with an accent border, error 4 s with an err border, and a new toast replaces the old; a ticketless row flashes instead of copying |
+| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; in the popup, the shown ref; a missing ref flashes like a missing URL |
 
 The flags are `--addr HOST:PORT` (default `127.0.0.1:8420`),
 `--poll-s SECS` (default 5), `--connect-timeout-s SECS` (default 3),
@@ -141,7 +142,9 @@ with defaults lives in [`tui/README.md`](../tui/README.md)'s Flags
 section, which `--help` also prints. `--plain` (or a non-tty stdout)
 prints Home once and exits: 0 with data or on the API-major refusal
 line, 3 when the server is unreachable or the token is wrong, 4 on a
-usage error.
+usage error. `--plain log <ref>` prints the ticket's ladder instead:
+0 with lines, 1 when the snapshot names no such ticket, 3 when the
+server is unreachable, 4 on a bad ref.
 
 Startup flags: `korapy-tui --help` prints the full list. `--addr HOST:PORT`
 names the loopback server to poll (default `127.0.0.1:8420`; a non-loopback

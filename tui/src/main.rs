@@ -22,15 +22,18 @@ use korapy_tui::terminal::{self, TerminalGuard};
 use korapy_tui::theme::{self, Theme};
 use korapy_tui::words;
 
-/// What `--plain` prints: the Home view, or the Agents table with
-/// `korapy-tui --plain agents`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// What `--plain` prints: the Home view, the Agents table with
+/// `korapy-tui --plain agents`, or one ticket's Log ladder with
+/// `korapy-tui --plain log <ref>`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum PlainView {
     /// The Home view once as plain lines.
     #[default]
     Home,
     /// The Agents table once as plain lines.
     Agents,
+    /// One ticket's Log ladder once as plain lines.
+    Log(String),
 }
 
 /// Startup configuration from the version 1 flags.
@@ -60,7 +63,7 @@ fn help_text() -> String {
     [
         "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
         String::new(),
-        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents]"
+        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref>]"
             .to_string(),
         "                   [--theme dark|light|auto] [--color auto|16|256|truecolor]".to_string(),
         "                   [--no-saved-copy] [--verbose] [--version] [--help]".to_string(),
@@ -83,9 +86,12 @@ fn help_text() -> String {
             korapy_tui::client::READ_TIMEOUT_S
         ),
         "  --plain           print once as plain lines and exit (Home, or the".to_string(),
-        "                    agents table with `agents`)".to_string(),
+        "                    agents table with `agents`, or one ticket's Log".to_string(),
+        "                    ladder with `log <ref>`)".to_string(),
         "  agents            open the Agents screen instead of Home (with".to_string(),
         "                    `--plain`, print its table and exit)".to_string(),
+        "  log <ref>         print one ticket's Log ladder and exit (with".to_string(),
+        "                    `--plain`; `repo#number`, e.g. `log repo-a#41`)".to_string(),
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
         "                    pick the theme (default auto)".to_string(),
@@ -174,9 +180,23 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
             "--version" => config.version = true,
             "--help" => config.help = true,
             "agents" => config.plain_view = PlainView::Agents,
+            "log" => {
+                i += 1;
+                let raw = argv
+                    .get(i)
+                    .ok_or("missing value for log (want repo#number)")?;
+                if korapy_tui::logtab::parse_ref(raw).is_none() {
+                    return Err(format!("log wants repo#number, got {raw:?}"));
+                }
+                config.plain_view = PlainView::Log(raw.clone());
+            }
             other => return Err(format!("unknown flag {other:?}")),
         }
         i += 1;
+    }
+    // The ladder has no interactive starter: `log` only prints.
+    if matches!(config.plain_view, PlainView::Log(_)) && !config.plain {
+        return Err("log needs --plain".to_string());
     }
     Ok(config)
 }
@@ -213,7 +233,10 @@ fn recheck_version(
             // a version fetch, and deeper re-checks wait for the next
             // worker poll. A yank never arises here either: only a
             // keypress emits it, and the loop below performs those.
-            Effect::FetchPeek { .. } | Effect::FetchVersion | Effect::Yank(_) => {}
+            Effect::FetchPeek { .. }
+            | Effect::FetchVersion
+            | Effect::FetchTimeline { .. }
+            | Effect::Yank(_) => {}
         }
     }
     *etag_slot.lock().unwrap() = app.etag.clone();
@@ -506,13 +529,16 @@ fn spawn_startup(tx: Sender<Event>, client: Client) -> thread::JoinHandle<()> {
 /// a stale tag. The refusal flag has one owner too: the main loop
 /// mirrors `App`'s sticky footer into it after every event. When the
 /// main loop drops the wake sender, the worker exits with it.
-/// The worker's peek inputs: the mirrored ask slot, the explicit
-/// refresh parking slot, and the wake channel the main loop pings
-/// when either changes.
-struct PeekInputs {
+/// The worker's fetch inputs: the mirrored peek ask slot, the
+/// explicit peek-refresh parking slot, the Log tab's timeline
+/// parking slot, the manual-refetch flag, and the wake channel the
+/// main loop pings when either slot changes.
+struct FetchInputs {
     slot: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>>,
     refresh: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>>,
     wake: Receiver<()>,
+    refetch: Arc<AtomicBool>,
+    timeline_refresh: Arc<Mutex<Option<korapy_tui::logtab::TimelineTarget>>>,
 }
 
 fn spawn_fetcher(
@@ -521,8 +547,7 @@ fn spawn_fetcher(
     poll_s: u64,
     etag_slot: Arc<Mutex<Option<String>>>,
     refused: Arc<AtomicBool>,
-    peek: PeekInputs,
-    refetch: Arc<AtomicBool>,
+    fetch: FetchInputs,
 ) -> thread::JoinHandle<()> {
     use std::sync::mpsc::RecvTimeoutError;
     thread::spawn(move || {
@@ -566,7 +591,7 @@ fn spawn_fetcher(
             // timeout bounds every other re-evaluation to the debounce
             // slice. When the main loop drops the wake sender, the
             // worker exits with it.
-            match peek.wake.recv_timeout(korapy_tui::peek::DEBOUNCE) {
+            match fetch.wake.recv_timeout(korapy_tui::peek::DEBOUNCE) {
                 Ok(()) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -581,7 +606,7 @@ fn spawn_fetcher(
             // pass consumes it, so the next snapshot poll (or the
             // version re-check while refused) goes out at once
             // instead of waiting out the interval.
-            let forced = refetch.swap(false, Ordering::SeqCst);
+            let forced = fetch.refetch.swap(false, Ordering::SeqCst);
             if refused.load(Ordering::SeqCst) {
                 wait_s = poll_s;
                 snapshot_due = cycle_start + Duration::from_secs(wait_s);
@@ -615,7 +640,7 @@ fn spawn_fetcher(
             // event loop and its ticker. The explicit fetch counts
             // toward the refresh cadence, so it never fires
             // back-to-back with the worker's own refresh.
-            if let Some(target) = peek.refresh.lock().unwrap().take() {
+            if let Some(target) = fetch.refresh.lock().unwrap().take() {
                 let result = client.peek(&target.repo, target.number, target.role.as_deref(), None);
                 // Re-check the ask after the fetch: a selection that
                 // moved mid-fetch leaves the poll state alone, so the
@@ -624,7 +649,7 @@ fn spawn_fetcher(
                 // target counts toward the refresh cadence, stamped
                 // from its completion so a slow server still leaves an
                 // idle gap before the next refresh.
-                let current = peek.slot.lock().unwrap().clone();
+                let current = fetch.slot.lock().unwrap().clone();
                 if current.as_ref() == Some(&target) {
                     korapy_tui::peek::note_fetched(
                         &mut peek_poll,
@@ -636,7 +661,25 @@ fn spawn_fetcher(
                     return;
                 }
             }
-            let ask = peek.slot.lock().unwrap().clone();
+            // The Log tab's parked timeline target drains here, next
+            // to the peek refresh: one fetch per park, folded back
+            // through `TimelineFetched`. The pure core paces parks
+            // (generation change, 10 s cadence), so the worker never
+            // refetches on its own.
+            if let Some(target) = fetch.timeline_refresh.lock().unwrap().take() {
+                let result = client.timeline(&target.repo, target.number);
+                if tx
+                    .send(Event::TimelineFetched {
+                        repo: target.repo,
+                        number: target.number,
+                        result,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let ask = fetch.slot.lock().unwrap().clone();
             if let Some(target) =
                 korapy_tui::peek::peek_due(&mut peek_poll, ask, std::time::Instant::now())
             {
@@ -884,9 +927,18 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
         return (footer_line(app), 0);
     }
     if app.snapshot.is_some() {
-        let lines = match view {
+        let lines = match &view {
             PlainView::Home => render::plain_lines(app, ascii),
             PlainView::Agents => render::plain_agents_lines(app, ascii),
+            // The Log ladder fetches its timeline in `run_plain_log`
+            // (this path has no client): 0 with the fallback ladder,
+            // 1 with the unknown-ticket line, like the live path.
+            PlainView::Log(ref_) => match render::plain_log_lines(app, ascii, ref_, None) {
+                Some(lines) => return (lines.join("\n"), 0),
+                None => {
+                    return (korapy_tui::popup::NO_LOG_YET.to_string(), 1);
+                }
+            },
         };
         return (lines.join("\n"), 0);
     }
@@ -1167,9 +1219,51 @@ fn run_plain(
     // A good plain poll refreshes the saved copy for the next
     // interactive start; `--plain` never reads it.
     saver.maybe_write(client.addr(), &app);
+    if let PlainView::Log(ref_) = &view {
+        return run_plain_log(client, &app, ascii, ref_);
+    }
     let (line, code) = plain_result(&app, ascii, view);
     println!("{line}");
     code
+}
+
+/// `--plain log <ref>`: one ticket's ladder once as plain lines,
+/// with the timeline folded in while it answers. Step-1 snapshot
+/// data with the older-data note when the timeline fetch fails;
+/// `no log yet` with exit 1 when the snapshot names no such ticket,
+/// exit 3 when the server is unreachable, exit 4 on a bad ref.
+fn run_plain_log(client: &Client, app: &App, ascii: bool, ref_: &str) -> i32 {
+    let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
+    if matches!(app.footer, Some(Footer::ApiMismatch { .. })) {
+        println!("{}", footer_line(app));
+        return 0;
+    }
+    if app.snapshot.is_none() {
+        let (line, code) = plain_result(app, ascii, PlainView::Home);
+        println!("{line}");
+        return code;
+    }
+    let (repo, number) = match korapy_tui::logtab::parse_ref(ref_) {
+        Some(pair) => pair,
+        None => {
+            eprintln!("korapy-tui: log wants repo#number, got {ref_:?}");
+            return 4;
+        }
+    };
+    // One blocking fetch: `--plain` prints once and exits, so no
+    // worker paces this. A miss or a failure falls back to step 1
+    // with the older-data note, never to invented steps.
+    let timeline = client.timeline(&repo, number).ok().flatten();
+    match render::plain_log_lines(app, ascii, ref_, timeline.as_ref()) {
+        Some(lines) => {
+            println!("{}", lines.join("\n"));
+            0
+        }
+        None => {
+            println!("{}", korapy_tui::popup::NO_LOG_YET);
+            1
+        }
+    }
 }
 
 fn main() {
@@ -1321,6 +1415,12 @@ fn main() {
     // itself, so a silent server blocks the worker thread, never
     // the event loop and its ticker.
     let peek_refresh: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>> = Arc::new(Mutex::new(None));
+    // The Log tab's timeline parking slot the worker drains. The
+    // main loop only parks the target here and never fetches
+    // itself, so a silent server blocks the worker thread, never
+    // the event loop and its ticker.
+    let timeline_refresh: Arc<Mutex<Option<korapy_tui::logtab::TimelineTarget>>> =
+        Arc::new(Mutex::new(None));
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
     // A keypress typed during the OSC 11 background query never waits
     // in the tty: the reader stashed its bytes instead of eating them,
@@ -1348,12 +1448,13 @@ fn main() {
         config.poll_s,
         Arc::clone(&etag_slot),
         Arc::clone(&refused),
-        PeekInputs {
+        FetchInputs {
             slot: Arc::clone(&peek_slot),
             refresh: Arc::clone(&peek_refresh),
             wake: wake_rx,
+            refetch: Arc::clone(&snapshot_refetch),
+            timeline_refresh: Arc::clone(&timeline_refresh),
         },
-        Arc::clone(&snapshot_refetch),
     );
     let _input = spawn_input(tx.clone());
     // The startup probe goes out now that the loop owns the screen:
@@ -1457,6 +1558,18 @@ fn main() {
                     });
                     // Wake the worker so the parked refresh is picked
                     // up at once instead of waiting out the slice.
+                    let _ = wake_tx.send(());
+                }
+                // The Log tab's timeline fetch parks its target for
+                // the worker, like the peek refresh: the fetch
+                // happens off the event loop and the answer folds
+                // back through `TimelineFetched`, so a silent server
+                // never freezes the input and ticker.
+                Effect::FetchTimeline { repo, number } => {
+                    *timeline_refresh.lock().unwrap() = Some(korapy_tui::logtab::TimelineTarget {
+                        repo: repo.clone(),
+                        number: *number,
+                    });
                     let _ = wake_tx.send(());
                 }
                 // `y` copies the shown URL through the one
@@ -2117,6 +2230,147 @@ mod tests {
         let config = parse_args(&argv).unwrap();
         assert!(!config.plain);
         assert_eq!(config.plain_view, PlainView::Agents);
+    }
+
+    #[test]
+    fn plain_log_takes_a_repo_number_ref() {
+        // `--plain log <ref>` prints one ticket's ladder; a bad ref
+        // or a missing value is a usage error, and a bare `log`
+        // without `--plain` is one too (the ladder has no
+        // interactive starter).
+        let argv = vec![
+            "korapy-tui".to_string(),
+            "--plain".to_string(),
+            "log".to_string(),
+            "repo-a#41".to_string(),
+        ];
+        let config = parse_args(&argv).unwrap();
+        assert!(config.plain);
+        assert_eq!(config.plain_view, PlainView::Log("repo-a#41".to_string()));
+        let argv = vec![
+            "korapy-tui".to_string(),
+            "log".to_string(),
+            "repo-a#41".to_string(),
+            "--plain".to_string(),
+        ];
+        let config = parse_args(&argv).unwrap();
+        assert_eq!(config.plain_view, PlainView::Log("repo-a#41".to_string()));
+        for argv in [
+            vec![
+                "korapy-tui".to_string(),
+                "--plain".to_string(),
+                "log".to_string(),
+            ],
+            vec![
+                "korapy-tui".to_string(),
+                "--plain".to_string(),
+                "log".to_string(),
+                "repo-a".to_string(),
+            ],
+            vec![
+                "korapy-tui".to_string(),
+                "--plain".to_string(),
+                "log".to_string(),
+                "repo-a#0".to_string(),
+            ],
+            vec![
+                "korapy-tui".to_string(),
+                "log".to_string(),
+                "repo-a#41".to_string(),
+            ],
+        ] {
+            assert!(parse_args(&argv).is_err(), "rejects {argv:?}");
+        }
+    }
+
+    #[test]
+    fn plain_log_prints_the_ladder_with_the_now_step_bold() {
+        // `--plain log <ref>` prints the header, the now line and
+        // the table with no box and no cut text; the now step reads
+        // bold (plain carries no colour), and a missing timeline
+        // reads the older-data note. Exit 0 with data.
+        use korapy_tui::model::{AgentRow, FleetHeader, Section, Snapshot};
+        let snapshot = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(10_000.0),
+                ..Default::default()
+            }),
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some("agent-a9".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                started_at: Some(9_900.0),
+                activity: Some("running the checks".to_string()),
+                started_by: Some("loop".to_string()),
+                ..Default::default()
+            }])),
+            tickets: Some(Section::Data(serde_json::json!([{
+                "repo": "repo-a",
+                "number": 41,
+                "title": "Sync the board twice",
+                "project": "proj-a",
+                "stage": "working",
+                "round": 1,
+                "blocked_by": [],
+                "pull": null,
+                "since": 9_900.0,
+                "wait": null,
+            }]))),
+            ..Default::default()
+        };
+        let app = App {
+            snapshot: Some(snapshot),
+            footer: Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            }),
+            ..Default::default()
+        };
+        let view = PlainView::Log("repo-a#41".to_string());
+        let (text, code) = plain_result(&app, false, view);
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("Sync the board twice (repo-a#41)"),
+            "the header names title and ref, got {text:?}"
+        );
+        assert!(
+            text.contains("Now now: Worker running, running the checks, started by loop"),
+            "the now line names the step, got {text:?}"
+        );
+        assert!(
+            text.contains("STATE") && text.contains("DETAIL"),
+            "the table heads print, got {text:?}"
+        );
+        assert!(
+            text.contains("Taken by a worker"),
+            "the ladder prints, got {text:?}"
+        );
+        assert!(
+            text.contains("older data (timeline unavailable)"),
+            "a missing timeline reads the note, got {text:?}"
+        );
+        assert!(
+            text.contains("\u{1b}[1m"),
+            "the now step reads bold, got {text:?}"
+        );
+        assert!(
+            !text.contains("claim"),
+            "the claim word never reaches plain, got {text:?}"
+        );
+        let ascii = plain_result(&app, true, PlainView::Log("repo-a#41".to_string()));
+        assert!(
+            ascii.0.contains("> now"),
+            "ascii maps the now glyph, got {:?}",
+            ascii.0
+        );
+        assert_eq!(
+            plain_result(&app, false, PlainView::Log("repo-a#404".to_string())),
+            (korapy_tui::popup::NO_LOG_YET.to_string(), 1),
+            "an unknown ticket reads no log yet with exit 1, like the live path"
+        );
     }
 
     #[test]
@@ -3054,12 +3308,13 @@ mod tests {
             60,
             Arc::new(Mutex::new(None)),
             Arc::new(AtomicBool::new(false)),
-            PeekInputs {
+            FetchInputs {
                 slot: Arc::new(Mutex::new(None)),
                 refresh: Arc::new(Mutex::new(None)),
                 wake: wake_rx,
+                refetch: Arc::clone(&refetch),
+                timeline_refresh: Arc::new(Mutex::new(None)),
             },
-            Arc::clone(&refetch),
         );
         // The long interval sends nothing on its own: the debounce
         // wakes fire, but the snapshot deadline lies ahead.
@@ -3154,12 +3409,13 @@ mod tests {
             60,
             Arc::new(Mutex::new(None)),
             Arc::new(AtomicBool::new(true)),
-            PeekInputs {
+            FetchInputs {
                 slot: Arc::new(Mutex::new(None)),
                 refresh: Arc::new(Mutex::new(None)),
                 wake: wake_rx,
+                refetch: Arc::clone(&refetch),
+                timeline_refresh: Arc::new(Mutex::new(None)),
             },
-            Arc::clone(&refetch),
         );
         // The refused worker re-checks at once on its first pass,
         // then backs off: the debounce wakes after it stay quiet

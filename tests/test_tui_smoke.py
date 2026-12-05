@@ -573,7 +573,10 @@ class TuiSmoke(unittest.TestCase):
         # Agent popups open on the Summary tab; Tab reaches Log.
         seen = wait_for("Agent: agent-a9", timeout_s=15)
         tmux_run("send-keys", "-t", "popup", "Tab")
-        wait_for("no log yet", timeout_s=15)
+        # The stub answers no timeline, so the Log tab reads the
+        # snapshot ladder with the older-data note.
+        seen = wait_for("Taken by a worker", timeout_s=15)
+        self.assertIn("older data", seen)
         tmux_run("send-keys", "-t", "popup", "Tab")
         tmux_run("send-keys", "-t", "popup", "Tab")
         seen = wait_for("Agent: agent-a9", timeout_s=15)
@@ -601,6 +604,134 @@ class TuiSmoke(unittest.TestCase):
             seen,
             "no popup box reads after Esc",
         )
+
+    def test_plain_log_prints_the_ladder_and_falls_back(self):
+        """`--plain log <ref>` prints the ladder without a box.
+
+        Against the plain stub (no `/v1/timeline` route) the
+        print falls back to the snapshot ladder with the
+        older-data note, exit 0; a bad ref exits 4 and an
+        unknown ticket exits 1.
+        """
+        port = self._stub_port()
+
+        def plain(*argv):
+            return subprocess.run(
+                [str(BINARY), "--addr", f"127.0.0.1:{port}", *argv],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        run = plain("--plain", "log", "repo-a#42")
+        self.assertEqual(run.returncode, 0, f"plain log exits 0: {run.stderr}")
+        self.assertIn("Review the dashboard patch (repo-a#42)", run.stdout)
+        self.assertIn("STATE", run.stdout)
+        self.assertIn("Taken by a worker", run.stdout)
+        self.assertIn("older data", run.stdout)
+        self.assertIn("\x1b[1m", run.stdout, "the now step reads bold")
+        self.assertNotIn("claim", run.stdout.lower())
+        bad = plain("--plain", "log", "repo-a")
+        self.assertEqual(bad.returncode, 4)
+        missing = plain("--plain", "log", "repo-a#404")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("no log yet", missing.stdout)
+
+    def test_plain_log_maps_the_timeline_steps_and_events(self):
+        """A served timeline answers the Log print with its steps.
+
+        The stub serves one canned timeline document: the print
+        maps its steps (with the fix-round sub-rows), folds the
+        repeats in the recent events, hides the unrequired UI
+        review step, and names no older data.
+        """
+        doc = {
+            "schema": 1,
+            "ref": "repo-a#42",
+            "title": "Review the dashboard patch",
+            "as_of": time.time(),
+            "steps": [
+                {"step": "filed", "state": "done", "detail": "open"},
+                {"step": "ready", "state": "done", "detail": "no wait"},
+                {
+                    "step": "taken",
+                    "state": "done",
+                    "detail": "claimed by worker 1",
+                },
+                {
+                    "step": "worker",
+                    "state": "now",
+                    "detail": "worker 1 running",
+                },
+                {
+                    "step": "pull",
+                    "state": "done",
+                    "detail": "pull 91 open",
+                },
+                {
+                    "step": "review",
+                    "state": "now",
+                    "detail": "waiting for review",
+                },
+                {"step": "fixes", "state": "now", "detail": "2 rounds"},
+                {
+                    "step": "fixes",
+                    "state": "failed",
+                    "detail": "round 1 of 2: 3 findings",
+                },
+                {
+                    "step": "ui_review",
+                    "state": "na",
+                    "detail": "not required",
+                },
+                {
+                    "step": "checks",
+                    "state": "waiting",
+                    "detail": "not read yet",
+                },
+                {"step": "merged", "state": "waiting", "detail": "open"},
+                {"step": "closed", "state": "waiting", "detail": "open"},
+            ],
+            "events": [
+                {
+                    "at": time.time(),
+                    "kind": "wait",
+                    "text": "day cap reached",
+                    "count": 3,
+                },
+            ],
+            "truncated": False,
+        }
+
+        class TimelineStubHandler(StubHandler):
+            timeline_body = json.dumps(doc).encode()
+
+            def do_GET(self):  # noqa: A002 - stdlib override keeps the name
+                if self.path.startswith("/v1/timeline"):
+                    self._send_json(self.timeline_body)
+                else:
+                    super().do_GET()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TimelineStubHandler)
+        server.daemon_threads = True
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        run = subprocess.run(
+            [str(BINARY), "--addr", f"127.0.0.1:{port}", "--plain", "log", "repo-a#42"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(run.returncode, 0, f"plain log exits 0: {run.stderr}")
+        self.assertIn("round 1 of 2", run.stdout)
+        self.assertIn("Recent events", run.stdout)
+        self.assertIn("day cap reached x3", run.stdout)
+        self.assertNotIn("UI review", run.stdout)
+        self.assertNotIn("older data", run.stdout)
+        self.assertNotIn("claim", run.stdout.lower())
 
     def test_enter_on_a_stuck_item_shows_why_and_do(self):
         """Enter on a Stuck item opens its popup with why and do.

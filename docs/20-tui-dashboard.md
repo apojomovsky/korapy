@@ -199,17 +199,45 @@ dashboard URL for the route the snapshot sent (under the polled
 server address), the why and do lines in full, the label that put
 a decision here, its age, and the one command that answers it
 (`gh issue view <number> -R <repo>`, which pastes). The popup
-carries the `Summary`, `Log` and `Peek` tabs (`Tab` switches;
-`Log` reads `no log yet`); `Enter` inside an agent popup, or
+carries the `Summary`, `Log` and `Peek` tabs (`Tab` switches, `L`
+jumps straight to `Log`); `Enter` on a Needs you or Running now
+row, an Agents screen row or a search result opens it, `L` on any
+of those opens it on `Log`; `Enter` inside an agent popup, or
 inside a Decision popup that merged an agent row, opens the
-full-screen agent view, which complements the popup. A limit item,
-which names no ticket of its own, parks focus on the Limits pane
-that shows its sentence instead. `Esc` steps back (confirm, help,
-closed) and never quits; `q` closes the popup, backs out one level
-elsewhere, and quits on Home; `Ctrl-C` always quits at once. The
-Tickets, Limits and Log full views stay later work (section 1.4):
-version 1 has Home, the Enter popup, the agent view, peek focus,
-search, the `:` line, help, the Agents screen, and nothing else.
+full-screen agent view, which complements the popup. The `Log`
+tab shows the ticket's progress as twelve steps (`Filed`,
+`Ready`, `Taken by a worker`, `Worker running`, `Pull request`,
+`Code review`, `Fix rounds`, `UI review`, `Checks green`,
+`Approved`, `Merged`, `Closed`) with `STATE`, `STEP`, `WHEN`,
+`FOR` and `DETAIL` columns, a `Now <state>: <step>, <reason>`
+line above them, and the header (title, project, round, pull
+number, time since filed, the `data as of` age). Every state
+pairs its glyph with its word (`✓` done, `●` now, `▲` waiting
+with the reason, `✕` failed, `–` skipped, `·` n/a, `?` unknown,
+`○` next; `--ascii` maps them to `v`, `>`, `^`, `x`, `-`, `.`,
+`?`, `o`); an approximate time carries `~`. Step 1 derives the
+ladder only from the snapshot (the ticket row plus the agent
+rows), so every gap reads `?` and the UI review step stays
+hidden; when `GET /v1/timeline` answers, the tab maps its steps
+instead with the `Recent events (repeats folded)` list below,
+and a failed fetch falls back to step 1 with an `older data`
+note. The tab refetches when the snapshot generation changes
+and at most every 10 s while open; a saved copy reads
+`saved copy, 4m`, and a down server reads
+`server down, showing 14:05:31` with frozen durations. `j` `k`
+`g` `G` `Ctrl-d` `Ctrl-u` scroll, `y` copies the URL and `Y` the
+reference, `Esc` goes back one level and `q` closes. A limit
+item, which names no ticket of its own, parks focus on the
+Limits pane that shows its sentence instead. `Esc` steps back
+(confirm, help, closed) and never quits; `q` closes the popup,
+backs out one level elsewhere, and quits on Home; `Ctrl-C`
+always quits at once. The Tickets and Limits full views stay
+later work (section 1.4): version 1 has Home, the Enter popup,
+the agent view, peek focus, search, the `:` line, help, the
+Agents screen, and nothing else. `korapy-tui --plain log <ref>`
+prints the same ladder without a box and without cutting text
+(a header line, the `now:` line and the table), with the now
+step bold; `NO_COLOR` keeps every glyph and word.
 
 ### 1.3 The Agents screen: one table of every agent
 
@@ -374,6 +402,7 @@ exactly these routes, all GET, all read-only:
 | `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 13 after T0) and compares with the pair it was built for |
 | `GET /v1/snapshot` | every poll (default 5 s, section 2.2) | the one document Home formats |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; `last` at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
+| `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (a newer snapshot generation, at most every 10 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
 
 The one exception to read-only is the copy key. `y` runs
 `tmux` (only inside tmux, only on `y`): first `tmux load-buffer
@@ -724,9 +753,10 @@ from the one key table in section 6, rule 3):
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
-| `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside it (or inside a Decision popup that merged an agent row) opens the full-screen agent view; an Agents-screen row opens the full-screen agent view directly (`Esc` there returns to Agents) |
+| `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside it (or inside a Decision popup that merged an agent row) opens the full-screen agent view; an Agents-screen row opens the popup for the row (`Esc` closes it, `Enter` inside opens the agent view) |
+| `L` | open the same popup straight on its Log tab (on a Needs you or Running now row, an Agents screen row or a search result; inside the popup, jump to the Log tab) |
 | `y` | yank the shown ticket's URL, never sending (the ticket URL the server sends, else the dashboard URL under the polled address; on an agent row, the row's ticket route under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; a toast bottom-right names the outcome (`copied ticket URL, 42 chars`, `copy sent, terminal did not answer`, `copy failed: <reason>`), success 2 s and error 4 s, a new toast replacing the old; a ticketless row flashes instead of copying |
-| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; a missing ref flashes like a missing URL |
+| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; in the popup, the shown ref; a missing ref flashes like a missing URL |
 | `Esc` | step back (help in place, then the closed popup), else close overlays and the agent view; never quits |
 | `q` | close the popup, back out one level elsewhere, quit on Home |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`); on the Agents screen, open the peek below the table (120x40 and up) and pin follow |
@@ -734,7 +764,7 @@ from the one key table in section 6, rule 3):
 | `gn`, `ga`, `gp` | on Home, jump to Needs you, Running now, Peek (`n` stays `next match` as in vim); quiet on the Agents screen, which keeps the one focus |
 | `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match |
 | `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:agents`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
-| `r` | refetch the snapshot and the peek now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
+| `r` | refetch the snapshot, the peek and the timeline now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
 | `?` | heavy-boxed help popup over the dimmed Home (three columns at 120, two at 80, one under 60; key rows grouped per mode under warn heads with the prose wrapped full-width, scrollable with `j`/`k`/`g`/`G`/`Ctrl-d`/`Ctrl-u` under the pinned glyph legend and the `colour: ...` detection line), generated from the same key table as the hint bar; `Esc` returns when opened inside the Enter popup |
 
 The full-width Needs-you hint bar omits `r refetch` for room at 80

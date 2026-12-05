@@ -1,0 +1,24 @@
+host-1  data as of 22:43:56, 3 s old
+◆ The verdict is unavailable.
+pi┏ ● running repo-a#42  Summary [Log] Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┌─┃Review the dashboard patch (repo-a#42)                                    ┃─┐
+│ ┃project proj-a round 2 pull 91 filed 1h23 ago                             ┃ │
+├─┃data as of 3 s old                                                        ┃─┤
+│ ┃Now now: Code review, waiting for review                                  ┃ │
+│ ┃STATE STEP WHEN FOR DETAIL                                                ┃ │
+├─┃✓ done Filed ~21:20:36 1h23 open                                          ┃─┤
+│ ┃✓ done Ready ~21:20:36 1h23 no wait                                       ┃ │
+├─┃✓ done Taken by a worker ~21:20:36 1h23 taken by a worker, started by     ┃─┤
+│ ┃loop                                                                      ┃ │
+│ ┃✓ done Worker running ~21:20:36 ? worker ended (waiting on                ┃ │
+│ ┃checks), started by loop                                                  ┃ │
+│ ┃✓ done Pull request ? ? pull 91                                           ┃ │
+└─┃● now Code review ? ? waiting for review                                  ┃─┘
+  ┃● now Fix rounds ? ? round 2                                              ┃
+  ┃● now Checks green ? ? waiting on checks                                  ┃
+  ┃○ next Approved ? ? not approved yet                                      ┃
+  ┃▲ waiting Merged ? ? not merged yet                                       ┃
+  ┃? unknown Closed ? ? open                                                 ┃
+  ┗ Enter open agent  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━┛
+
+q quit Tab panes a j/k move Enter open y yank / search : command ? help

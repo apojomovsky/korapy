@@ -18,7 +18,9 @@ The Agents screen:
   with a divider and a count per group. Rows sort by running time
   longest first; `s` cycles the sort, `S` reverses it, and the
   bottom border names the sort. `Esc` and `q` go back Home, never
-  quitting. `Enter` opens the per-agent view for the row, `p`
+  quitting. `Enter` opens the popup for the row (`Enter` inside
+  opens the per-agent view), `L` opens the popup straight on its
+  Log tab, `p`
   opens the peek below the table (120x40 and up) and pins follow,
   `y` yanks the row's ticket URL and `Y` yanks its reference
   (`repo#n`), `za` folds the ended rows, and
@@ -52,13 +54,19 @@ frame goes thin while it is open): a Decision shows its
 question with the numbered options and the recommended one
 pre-selected, a running agent shows its facts with the last peek
 lines, and anything else shows its why and do with the URL.
-`Tab` / `Shift-Tab` switch the `Summary`, `Log` (`no log yet`)
-and `Peek` tabs; `j` / `k` move the option or scroll, `1`–`9`
+`Tab` / `Shift-Tab` switch the `Summary`, `Log`
+and `Peek` tabs (`L` jumps straight to `Log`); `j` / `k` / `g` /
+`G` / `Ctrl-d` / `Ctrl-u` move the option or scroll, `1`–`9`
 pick an option, `Enter` chooses (toasting the answer command on a Decision,
 opening the full agent view on an agent or a Decision with a live
-agent row), `y` yanks, `r` refetches, `?`
+agent row), `y` yanks the URL and `Y` the reference, `r`
+refetches (snapshot, peek and timeline), `?`
 shows help in place (`Esc` returns), `Esc` steps back (help in
-place, closed) and `q` closes. Outcomes (copies, refetches, peek misses) read as a
+place, closed) and `q` closes. The `Log` tab shows the ticket's
+progress as twelve steps with `STATE`, `STEP`, `WHEN`, `FOR` and
+`DETAIL` columns (from the snapshot until `GET /v1/timeline`
+answers, with an `older data` note when the fetch fails).
+Outcomes (copies, refetches, peek misses) read as a
 toast bottom-right above the hint bar: success 2 s, error 4 s, a
 new toast replacing the old. `?` alone opens the same keys as a
 heavy-boxed help popup over the dimmed Home, grouped per mode with
@@ -71,6 +79,9 @@ legend.
   as plain lines, with no hint bar, and exits: 0 with data, 3 when
   the server is unreachable. `--plain agents` prints the Agents
   table instead, with lowercase heads and uncut values.
+  `--plain log <ref>` prints one ticket's Log ladder (a header
+  line, the `now:` line and the table) with the now step bold, 1
+  when the snapshot names no such ticket, 4 on a bad ref.
 - `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
   `TERM=linux` falls back to it automatically. The fallback resolves
   once at startup, alongside the theme and the colour depth.
@@ -136,7 +147,7 @@ Every flag, as `korapy-tui --help` prints:
 ```text
 korapy-tui: the read-only terminal dashboard for `korapy serve`
 
-Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents]
+Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref>]
                    [--theme dark|light|auto] [--color auto|16|256|truecolor]
                    [--no-saved-copy] [--verbose] [--version] [--help]
 
@@ -146,9 +157,12 @@ Flags:
   --connect-timeout-s SECS  connect timeout in seconds (default 3)
   --read-timeout-s SECS    read timeout in seconds (default 5)
   --plain           print once as plain lines and exit (Home, or the
-                    agents table with `agents`)
+                    agents table with `agents`, or one ticket's Log
+                    ladder with `log <ref>`)
   agents            open the Agents screen instead of Home (with
                     `--plain`, print its table and exit)
+  log <ref>         print one ticket's Log ladder and exit (with
+                    `--plain`; `repo#number`, e.g. `log repo-a#41`)
   --ascii           use the ASCII glyph set
   --theme dark|light|auto
                     pick the theme (default auto)

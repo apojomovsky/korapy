@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use crate::model::{PeekDoc, PeekResponse, Snapshot, VersionDoc};
+use crate::model::{PeekDoc, PeekResponse, Snapshot, TimelineDoc, VersionDoc};
 
 /// The body cap: the largest reply the client will read.
 pub const BODY_CAP: usize = 512 * 1024;
@@ -323,6 +323,30 @@ impl Client {
             401 => Err(ClientError::Unauthorized),
             421 => Err(ClientError::Misdirected),
             _ => Err(ClientError::Down(format!("peek answered {status}"))),
+        }
+    }
+
+    /// `GET /v1/timeline` for one ticket: its twelve progress steps
+    /// with real times and the folded events. A 404 (an unknown repo
+    /// or a ticket no source knows) reads as a miss, like the
+    /// peek's `not-available`: the Log tab falls back to the
+    /// snapshot ladder with the older-data note instead of failing.
+    pub fn timeline(&self, repo: &str, number: u64) -> Result<Option<TimelineDoc>, ClientError> {
+        let path = format!(
+            "/v1/timeline?repo={}&number={number}",
+            Self::encode_query(repo)
+        );
+        let (status, _, body) = self.get(&path, None)?;
+        match status {
+            200 => {
+                let doc: TimelineDoc =
+                    serde_json::from_slice(&body).map_err(|e| ClientError::Down(e.to_string()))?;
+                Ok(Some(doc))
+            }
+            404 => Ok(None),
+            401 => Err(ClientError::Unauthorized),
+            421 => Err(ClientError::Misdirected),
+            _ => Err(ClientError::Down(format!("timeline answered {status}"))),
         }
     }
 }
