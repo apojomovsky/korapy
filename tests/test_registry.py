@@ -501,6 +501,66 @@ class CliTest(unittest.TestCase):
     def test_an_empty_registry_lists_nothing(self):
         self.assertEqual(self.run_cli("list")[:2], (0, "no registered agents\n"))
 
+    def test_register_with_a_role_records_it(self):
+        code, out, _ = self.run_cli("register", "w1", "--runtime", "omp", "--role", "reviewer")
+        self.assertEqual((code, out), (0, "registered w1\n"))
+        with open(os.path.join(self.dir, "w1.json"), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["role"], "reviewer")
+
+    def test_register_without_a_role_leaves_it_unknown(self):
+        code, _, _ = self.run_cli("register", "w1", "--runtime", "omp")
+        self.assertEqual(code, 0)
+        with open(os.path.join(self.dir, "w1.json"), encoding="utf-8") as handle:
+            self.assertIsNone(json.load(handle)["role"])
+
+    def test_register_with_a_bad_role_is_a_usage_error(self):
+        code, _, _ = self.run_cli("register", "w1", "--runtime", "omp", "--role", "auditor")
+        self.assertEqual(code, 4)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "w1.json")))
+
+    def test_reregister_without_a_role_keeps_it_from_the_cli(self):
+        self.assertEqual(
+            self.run_cli("register", "w1", "--runtime", "omp", "--role", "worker")[0], 0
+        )
+        code, _, _ = self.run_cli("register", "w1", "--runtime", "omp")
+        self.assertEqual(code, 0)
+        with open(os.path.join(self.dir, "w1.json"), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["role"], "worker")
+
+    def test_cli_roles_reach_the_snapshot_summary(self):
+        import time
+
+        from korapy import snapshot
+
+        self.assertEqual(
+            self.run_cli("register", "w1", "--runtime", "omp", "--role", "worker")[0], 0
+        )
+        self.assertEqual(
+            self.run_cli("register", "r1", "--runtime", "omp", "--role", "reviewer")[0],
+            0,
+        )
+        view = reg.visible(time.time(), CFG, path=self.dir, alive=alive)
+        doc = snapshot.build(
+            time.time(),
+            HOST,
+            view,
+            {},
+            {
+                "admission.total_cap": 4,
+                "admission.repo_cap": 1,
+                "registry.count_toward_cap": True,
+            },
+            usage_fn=lambda path: (1000, 400, 600),
+            drive_view={},
+            resources_view={},
+            tickets_view=[],
+        )
+        self.assertEqual(doc["agents_summary"]["by_role"], {"worker": 1, "reviewer": 1})
+        self.assertEqual(
+            {row["id"]: row["role"] for row in doc["agents"]},
+            {"w1": "worker", "r1": "reviewer"},
+        )
+
 
 class BusyCommandTest(unittest.TestCase):
     """Ticket 1089: the busy-command predicate over a unit's process tree."""
