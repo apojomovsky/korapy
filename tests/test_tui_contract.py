@@ -7,6 +7,7 @@ constants to the server's own versions (`serve.API_VERSION` and
 fails here first.
 """
 
+import os
 import re
 import shlex
 import unittest
@@ -167,7 +168,7 @@ HOST_ONLY_READS: dict[str, str] = {}
 #: `", "` joins display words (the header counts), `"  "` joins the
 #: bottom-border labels, `" | "` joins the header count clauses;
 #: none reads a path.
-KNOWN_FORMAT_JOINS = {" ", "  ", "   ", ". ", "; ", "\\n", ", ", " | "}
+KNOWN_FORMAT_JOINS = {" ", "  ", "   ", ". ", "; ", "\\n", ", ", " | ", "/"}
 
 JOIN_ARG = re.compile(r'\.join\("([^"]+)"\)')
 REPO_PATH_LITERAL = re.compile(r'"((?:src|docs)/[^"\s]+)"')
@@ -598,6 +599,135 @@ class TuiBuiltFor(unittest.TestCase):
         self.assertIsNotNone(match, "NEEDS_DECISION_LABEL missing in words.rs")
         assert match is not None
         self.assertEqual(match.group(1), tracker.NEEDS_DECISION)
+
+
+class TuiSavedCopy(unittest.TestCase):
+    """One fact, one place: the saved-copy location lives in `paths`.
+
+    The Rust copy (`tui/src/saved.rs`) mirrors the resolver
+    (`KORAPY_CACHE`, `XDG_CACHE_HOME`, the `korapy` suffix) and the
+    file shape; a rename on either side fails here instead of
+    splitting the copies across two directories.
+    """
+
+    def _rust_const(self, name):
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        match = re.search(rf'pub const {name}\s*:\s*[^=]+=\s*"([^"]+)"', text)
+        self.assertIsNotNone(match, f"{name} missing in saved.rs")
+        assert match is not None
+        return match.group(1)
+
+    def test_the_rust_copy_lives_under_the_python_cache_dir(self):
+        from korapy import paths
+
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        for var in ("KORAPY_CACHE", "XDG_CACHE_HOME"):
+            self.assertIn(f'"{var}"', text, f"saved.rs no longer resolves {var}")
+        self.assertIn('korapy"', text, "saved.rs no longer carries the korapy suffix")
+        self.assertEqual(self._rust_const("SUBDIR"), paths.TUI_SAVED_COPY_DIRNAME)
+        self.assertEqual(self._rust_const("PREFIX"), paths.TUI_SAVED_COPY_PREFIX)
+        self.assertEqual(self._rust_const("NO_SAVED_COPY_ENV"), "KORAPY_TUI_NO_SAVED_COPY")
+
+    def test_the_rust_and_python_file_names_agree(self):
+        from korapy import paths
+
+        env = {"KORAPY_CACHE": "/o/cache"}
+        for addr in ("127.0.0.1:8420", "[::1]:8420", "localhost:8420"):
+            expected = paths.tui_saved_copy_path(addr, env)
+            self.assertTrue(
+                expected.startswith(paths.tui_saved_copy_dir(env) + "/"),
+                f"{addr} escapes the saved-copy dir: {expected}",
+            )
+            self.assertTrue(expected.endswith(".json"))
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        self.assertIn("5 * 1024 * 1024", text, "the 5 MB cap moved")
+        self.assertIn("7 * 24 * 3600", text, "the 7-day ignore moved")
+        self.assertIn("WRITE_THROTTLE_S: u64 = 10", text, "the 10 s throttle moved")
+
+    def test_both_resolvers_build_byte_identical_paths(self):
+        from korapy import paths
+
+        cases = (
+            (
+                {"KORAPY_CACHE": "/o/cache"},
+                "127.0.0.1:8420",
+                "/o/cache/tui/snapshot-127.0.0.1_8420.json",
+            ),
+            (
+                {"XDG_CACHE_HOME": "/x/cache"},
+                "[::1]:8420",
+                "/x/cache/korapy/tui/snapshot-___1__8420.json",
+            ),
+            (
+                {},
+                "localhost:8420",
+                "/h/me/.cache/korapy/tui/snapshot-localhost_8420.json",
+            ),
+            (
+                {"KORAPY_CACHE": "/a/b/../c"},
+                "127.0.0.1:8420",
+                "/a/c/tui/snapshot-127.0.0.1_8420.json",
+            ),
+            (
+                {"XDG_CACHE_HOME": "~/c"},
+                "localhost:8420",
+                "/h/me/.cache/korapy/tui/snapshot-localhost_8420.json",
+            ),
+        )
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = "/h/me"
+        try:
+            for env, addr, expected in cases:
+                self.assertEqual(
+                    paths.tui_saved_copy_path(addr, dict(env)),
+                    expected,
+                    f"python moved for {addr} under {env}",
+                )
+        finally:
+            if old_home is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old_home
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        for expected in (case[2] for case in cases):
+            self.assertIn(expected, text, f"rust no longer builds {expected}; see saved.rs")
+
+    def test_a_relative_override_is_an_error_not_a_fallback(self):
+        from korapy import paths
+
+        with self.assertRaises(paths.PathError):
+            paths.tui_saved_copy_path("127.0.0.1:8420", {"KORAPY_CACHE": "relative/dir"})
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        self.assertIn("override_refused", text, "rust must refuse the override, not fall through")
+
+    def test_home_unset_is_a_pinned_difference(self):
+        """With HOME unset the two sides deliberately disagree, fail-safe.
+
+        Python expands the `~/.cache` default through the passwd
+        fallback, so it still resolves a dir; the Rust copy resolves
+        to no base and skips the copy entirely. Either direction is
+        safe (never a relative surprise), and this test pins the
+        difference so a future edit cannot silently reunite them.
+        """
+        from korapy import paths
+
+        old_home = os.environ.pop("HOME", None)
+        try:
+            resolved = paths.tui_saved_copy_path("127.0.0.1:8420", {})
+            self.assertTrue(
+                os.path.isabs(resolved),
+                f"python must still resolve without HOME: {resolved}",
+            )
+            self.assertTrue(resolved.endswith(".json"))
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+        text = (ROOT / "tui" / "src" / "saved.rs").read_text(encoding="utf-8")
+        self.assertIn(
+            "No HOME means no base",
+            text,
+            "rust must pin skipping the copy without HOME",
+        )
 
 
 if __name__ == "__main__":

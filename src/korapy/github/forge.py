@@ -202,9 +202,10 @@ def _check_runs_green(payload, label):
     other conclusion (a failure is a failure, even beside runs still
     in flight); None reads as at least one run still running
     (``status`` anything but ``completed``) with no completed red.
-    An empty run list reads as True for the page: the caller
-    (``_branch_runs_green``) maps zero runs across all pages to
-    unknown (None), never green, so a branch with no checks at all
+    An empty run list reads as True for the page (vacuously green):
+    the caller (``_branch_runs_green``) maps zero runs across all
+    pages to None, leaving the verdict to the combined status, so
+    only a head with no status signal either reads as unknown and
     never pauses the gate. Anything but a list of objects with a
     string ``status`` (and, when completed, a string ``conclusion``)
     is an unusable answer (``ForgeError``), never a guess.
