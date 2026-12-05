@@ -1554,22 +1554,36 @@ function restoreHomeFocus(holder, key) {
   }
 }
 
+// The home rebuild key: the volatile-stripped print plus the minute
+// the snapshot now falls in. Ages render from the snapshot now, so
+// an idle fleet re-renders at most once a minute instead of freezing
+// its ages until the next content change.
+function homeKey() {
+  const print = fingerprint(state.doc);
+  if (print === null) {
+    return null;
+  }
+  const nowS = state.snapshotNowS;
+  const minute =
+    typeof nowS === "number" && Number.isFinite(nowS) ? Math.floor(nowS / 60) : "none";
+  return print + "|" + String(minute);
+}
+
 function renderHomeView() {
   const holder = document.getElementById("view");
   const key = homeFocusKey(holder);
   renderHome(holder, state.doc, state.snapshotNowS);
-  state.homePrint = fingerprint(state.doc);
+  state.homePrint = homeKey();
   restoreHomeFocus(holder, key);
 }
 
 function refreshHomeView() {
   const holder = document.getElementById("view");
-  const print = fingerprint(state.doc);
-  // An unchanged print skips the rebuild, so ages on a quiet fleet
-  // freeze until the next content change. That is accepted: touching
-  // them in place would rebuild the verdict live region this skip
-  // protects, while the freshness line above keeps ticking every
-  // second. Any real change or view switch re-renders.
+  const print = homeKey();
+  // An unchanged key skips the rebuild, so the verdict live region
+  // survives idle polls; the minute bucket re-renders at most once
+  // a minute so displayed ages keep advancing on a quiet fleet.
+  // Any real change or view switch re-renders.
   if (print !== null && print === state.homePrint) {
     return;
   }
