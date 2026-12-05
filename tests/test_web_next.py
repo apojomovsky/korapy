@@ -362,7 +362,7 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertIsNone(re.search(r"\.clear\s*\(", text), name)
             self.assertIsNone(re.search(r"localStorage\s*\[", text), name)
             code = re.sub(r"//[^\n]*", "", text)
-            code = re.sub(r"localStorage\.(?:getItem|setItem|removeItem)\s*\(", "", code)
+            code = re.sub(r"localStorage\.(?:getItem|setItem|removeItem)\(", "", code)
             self.assertNotIn("localStorage", code, name)
         self.assertEqual(found, {"korapy.theme"})
         self.assertEqual(
