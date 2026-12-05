@@ -810,13 +810,16 @@ class MisdirectedTest(ServeCase):
                 self.assertEqual(status, 421, target)
                 self.assertEqual(json.loads(body), {"error": "misdirected"})
 
-    def test_foreign_host_is_421_on_post(self):
+    def test_foreign_host_is_421_on_post_put_delete_patch_head(self):
         server, _ = self.start_peek_server()
-        for target in ("/v1/peek?repo=demo&number=1", "/v1/snapshot"):
-            with self.subTest(target=target):
-                status, body = self.fetch_raw(server, "POST", target, host="attacker.example:8420")
-                self.assertEqual(status, 421, target)
-                self.assertEqual(json.loads(body), {"error": "misdirected"})
+        for method in ("POST", "PUT", "DELETE", "PATCH", "HEAD"):
+            for target in ("/v1/peek?repo=demo&number=1", "/v1/snapshot"):
+                with self.subTest(method=method, target=target):
+                    status, body = self.fetch_raw(
+                        server, method, target, host="attacker.example:8420"
+                    )
+                    self.assertEqual(status, 421, target)
+                    self.assertEqual(json.loads(body), {"error": "misdirected"})
 
     def test_missing_host_is_421_on_get_and_options(self):
         server, _ = self.start_peek_server()
