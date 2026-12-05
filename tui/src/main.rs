@@ -49,8 +49,8 @@ fn help_text() -> String {
         "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
         String::new(),
         "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]".to_string(),
-        "                   [--theme dark|light|auto] [--no-saved-copy] [--verbose]".to_string(),
-        "                   [--version] [--help]".to_string(),
+        "                   [--theme dark|light|auto] [--color auto|16|256|truecolor]".to_string(),
+        "                   [--no-saved-copy] [--verbose] [--version] [--help]".to_string(),
         String::new(),
         "Flags:".to_string(),
         format!(
@@ -73,6 +73,9 @@ fn help_text() -> String {
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
         "                    pick the theme (default auto)".to_string(),
+        "  --color auto|16|256|truecolor".to_string(),
+        "                    colour depth (default auto: 16 named colours,".to_string(),
+        "                    truecolor on COLORTERM=truecolor or 24bit)".to_string(),
         "  --no-saved-copy   never read or write the saved copy".to_string(),
         "  --verbose         one debug line per ignored saved copy".to_string(),
         "  --version         print the crate version and the built-for pair".to_string(),
@@ -880,10 +883,214 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     (words::down_line(words::NEVER), 3)
 }
 
+/// Whether a keypress is already waiting on stdin: the OSC 11 query
+/// never runs then, so it can never eat a keypress in flight.
+fn poll_input_pending() -> bool {
+    crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+}
+
+/// Ask the terminal for its background (`OSC 11 ; ? ST`).
+fn write_osc11_query() {
+    use std::io::Write;
+    let _ = write!(std::io::stdout(), "\x1b]11;?\x1b\\");
+    let _ = std::io::stdout().flush();
+}
+
+/// One buffered OSC 11 read: the reply text when the terminal sent
+/// a complete one, and the keypress bytes stashed for the event loop
+/// when a keypress landed mid-query instead.
+struct OscRead {
+    reply: Option<String>,
+    stashed: Vec<u8>,
+}
+
+/// Read the OSC 11 reply with a 100 ms budget over the injected
+/// input: one byte at a time, stopping at the completed reply, at
+/// the timeout, or at the first byte that cannot continue one (a
+/// mid-query keypress, decided by [`theme::osc11_continues`]). That
+/// byte and its same-burst tail are stashed, never appended: the
+/// query falls back to dark and the event loop still sees the
+/// keypress. `read_byte` reports instead of waiting (`Ok(None)`
+/// when nothing arrived yet, `Err` when the handle is dead), so the
+/// budget is kept by the loop; `sleep_tick` yields between empty
+/// reads and the tests inject a no-op for it.
+fn read_osc11_reply_with(
+    timeout: Duration,
+    read_byte: &mut dyn FnMut() -> std::io::Result<Option<u8>>,
+    sleep_tick: &dyn Fn(),
+) -> OscRead {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut out: Vec<u8> = Vec::new();
+    let mut stashed: Vec<u8> = Vec::new();
+    loop {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        match read_byte() {
+            Err(_) => break,
+            Ok(None) => {
+                sleep_tick();
+                continue;
+            }
+            Ok(Some(byte)) => {
+                if !theme::osc11_continues(&out, byte) {
+                    // A keypress, not a reply byte: a trailing ESC the read
+                    // already holds opened it (a genuine reply holds an ESC
+                    // only before its `\` close, which `byte` would have
+                    // continued), so both ride to the event loop and no reply
+                    // parses from the fragment.
+                    if out.last() == Some(&0x1b) {
+                        stashed.push(0x1b);
+                        out.pop();
+                    }
+                    stashed.push(byte);
+                    // The rest of the same keypress burst (an arrow's tail)
+                    // is already waiting when the burst arrived together:
+                    // only immediately-ready bytes join, capped, so a paste
+                    // can never stall startup. Anything later stays in the
+                    // tty buffer for the input thread.
+                    while stashed.len() < 8 {
+                        match read_byte() {
+                            Ok(Some(tail)) => stashed.push(tail),
+                            _ => break,
+                        }
+                    }
+                    out.clear();
+                    break;
+                }
+                out.push(byte);
+                let text = String::from_utf8_lossy(&out);
+                if text.contains('\x07') || text.contains("\x1b\\") {
+                    break;
+                }
+                if out.len() > 64 {
+                    break;
+                }
+            }
+        }
+    }
+    let reply = if out.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&out).into_owned())
+    };
+    OscRead { reply, stashed }
+}
+
+/// `O_NONBLOCK | O_NOCTTY` on Linux: the query handle reports
+/// instead of waiting, and opening it never acquires a controlling
+/// terminal. Both values are stable Linux constants (`std` exposes
+/// neither toggle). A unit test below pins the `O_NONBLOCK` bit
+/// against the `O_APPEND` typo that once left the handle blocking
+/// and hung every queried startup past its budget.
+const QUERY_FLAGS: i32 = 0o4000 | 0o400;
+
+/// Open the private tty handle for the OSC 11 read: fd 0's own
+/// device first (which works with or without a controlling
+/// terminal), falling back to `/dev/tty`.
+fn open_query_tty() -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut last = None;
+    for path in ["/proc/self/fd/0", "/dev/tty"] {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(QUERY_FLAGS)
+            .open(path)
+        {
+            Ok(opened) => return Ok(opened),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("at least one path was tried"))
+}
+
+/// The production OSC 11 read: the bytes come off a private tty
+/// handle opened non-blocking, never through fd 0 and never through
+/// crossterm. `crossterm::event::poll` consumes what it sees into
+/// its own reader buffer, so pairing it with a raw `read(fd 0)`
+/// would strand the reply inside crossterm and block the raw read
+/// forever; and fd 0 itself cannot go non-blocking without
+/// disturbing the event loop that runs later. The private handle
+/// carries its own flags, closes with the read, and leaves fd 0
+/// exactly as found. A tty that cannot be opened at all skips the
+/// read, like a raw mode that cannot be held: the query falls back
+/// to dark.
+fn read_osc11_reply(timeout: Duration) -> OscRead {
+    let mut tty = match open_query_tty() {
+        Ok(tty) => tty,
+        Err(_) => {
+            return OscRead {
+                reply: None,
+                stashed: Vec::new(),
+            };
+        }
+    };
+    read_osc11_reply_with(
+        timeout,
+        &mut || {
+            use std::io::Read;
+            let mut byte = [0u8; 1];
+            match (&mut tty as &mut dyn Read).read(&mut byte) {
+                Ok(1) => Ok(Some(byte[0])),
+                Ok(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the tty closed mid-query",
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
+            }
+        },
+        &|| std::thread::sleep(Duration::from_millis(1)),
+    )
+}
+
+/// Resolve the startup colour once: the pure decision over the
+/// environment and the flags, then (only at truecolor or 256 with
+/// the theme still undecided) the OSC 11 background query before
+/// the event loop starts, then the final decision with the answer.
+/// The query runs only when both standard streams are terminals, so
+/// a pipe or a test run never waits on it. The query holds raw mode
+/// around the write and the read: in cooked mode the tty echoes the
+/// terminal's reply onto the main screen (caret notation on a pty)
+/// and canonical mode withholds reply bytes until a newline, so the
+/// read would time out and the leftover bytes would land in the
+/// event loop as keypresses (a `:` opening the command line). The
+/// guard drops on every path below, leaving the terminal exactly as
+/// found; a terminal that cannot enter raw mode skips the query and
+/// falls back to dark instead of risking a cooked read. Returns the
+/// decision, the stored `:theme auto` answer beside it, and any
+/// keypress bytes the query stashed (the interactive loop replays
+/// them first, so a key typed mid-query is never eaten; `--plain`
+/// drops them with the loop it never runs).
+fn startup_color(color_flag: &str, theme_flag: &str) -> (theme::ColorChoice, Theme, Vec<u8>) {
+    let env = theme::ColorEnv::from_std();
+    let first = theme::decide_color(&env, color_flag, theme_flag, theme::OscAnswer::Unknown);
+    let stashed = std::cell::RefCell::new(Vec::new());
+    let answer = if first.query_background
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        match terminal::RawModeGuard::take() {
+            Ok(_raw) => {
+                theme::query_background_color(&poll_input_pending, &write_osc11_query, &|wait| {
+                    let read = read_osc11_reply(wait);
+                    stashed.borrow_mut().extend(read.stashed);
+                    read.reply
+                })
+            }
+            Err(_) => theme::OscAnswer::Unknown,
+        }
+    } else {
+        theme::OscAnswer::Unknown
+    };
+    let choice = theme::decide_color(&env, color_flag, theme_flag, answer);
+    let auto_theme = theme::decide_color(&env, color_flag, "auto", answer).theme;
+    (choice, auto_theme, stashed.into_inner())
+}
 fn run_plain(
     client: &Client,
     ascii: bool,
-    theme: Theme,
+    choice: &theme::ColorChoice,
     auto_theme: Theme,
     poll_s: u64,
     saver: &mut Saver,
@@ -970,28 +1177,16 @@ fn main() {
             std::process::exit(4);
         }
     };
-    // The `auto` answer resolves once from `COLORFGBG`; the flag
-    // maps purely over it, the colour depth resolves once too, and
-    // the ASCII fallback with it. Nothing is persisted: every
-    // launch re-reads the flag and the environment, then the
-    // stored `App` facts carry the session.
-    let auto_theme = theme::detect_auto();
-    let theme = theme::resolve_theme(&config.theme, auto_theme);
-    let depth = theme::detect_depth();
-    let auto_ascii = theme::auto_ascii();
-    let plain = config.plain || !std::io::stdout().is_terminal();
-    if plain {
-        let mut saver = Saver::new(&config);
-        std::process::exit(run_plain(
-            &client,
-            config.ascii,
-            theme,
-            auto_theme,
-            config.poll_s,
-            &mut saver,
-        ));
-    }
-
+    // The colour decision resolves once here (the flags, then the
+    // environment, then the OSC 11 background query only at
+    // truecolor or 256 with the theme still undecided), and the
+    // ASCII fallback with it. Nothing is persisted: every launch
+    // re-reads the flags and the environment, then the stored `App`
+    // facts carry the session. The panic hook and the signal watcher
+    // install before the colour query, not after it: the query holds
+    // raw mode for up to 100 ms, and a panic or a signal inside that
+    // window must still restore the terminal instead of leaving raw
+    // mode on.
     terminal::install_panic_hook();
     // SIGTERM, SIGHUP and SIGINT kill without running `Drop`, so the
     // watcher restores the terminal first and the process exits with
@@ -1008,12 +1203,14 @@ fn main() {
     let auto_ascii = theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
+        let mut saver = Saver::new(&config);
         std::process::exit(run_plain(
             &client,
             config.ascii,
             &choice,
             auto_theme,
             config.poll_s,
+            &mut saver,
         ));
     }
 
@@ -2108,6 +2305,12 @@ mod tests {
             verbose: false,
             last: None,
             env: korapy_tui::saved::Env::default(),
+        };
+        let choice = theme::ColorChoice {
+            depth: theme::ColorDepth::None,
+            theme: Theme::Dark,
+            query_background: false,
+            reason: "test".to_string(),
         };
         assert_eq!(
             run_plain(

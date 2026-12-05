@@ -168,11 +168,17 @@ fn saved_outage_sentence(app: &App) -> Option<String> {
 /// its own cadence), so it carries no mark.
 pub(crate) fn mark_saved_frame(app: &App, frame: &mut crate::home::HomeFrame) {
     if !frame.header.is_empty() {
-        frame.header[0] = saved_title(app);
+        // The header carries its tone inside the line (not in a
+        // parallel array), so the saved title keeps the title's own
+        // tone and resets the rest, exactly what a fresh plain line
+        // would read as.
+        let tone = frame.header[0].tone;
+        frame.header[0] = crate::home::HeaderLine::plain(saved_title(app), tone);
     }
     if let Some(sentence) = saved_outage_sentence(app) {
-        frame.header.push(sentence);
-        frame.header_tones.push(Tone::Err);
+        frame
+            .header
+            .push(crate::home::HeaderLine::plain(sentence, Tone::Err));
     }
     // The titles the frame draws live in the body halves (a title
     // overlaid on its table border); the legacy title fields name
