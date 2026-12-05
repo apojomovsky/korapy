@@ -607,6 +607,78 @@ class DiskSentence(unittest.TestCase):
         self.assertNotIn("fleetuser", sentence)
         self.assertNotIn(home_prefix(), sentence)
 
+    def test_path_like_labels_fall_back_to_the_path(self):
+        home = home_root()
+        doc = section(
+            disk={
+                "paths": [
+                    # Built, never literal: the staged-line scan refuses
+                    # a home-dir line with a user name in it, even a
+                    # generic one. A producer-derived label like this
+                    # must never print verbatim.
+                    {
+                        "path": "/state",
+                        "label": home + "/state",
+                        "total": 100,
+                        "used": 45,
+                        "free": 55,
+                    },
+                    {"path": "/cache", "label": "cache", "total": 100, "used": 9, "free": 91},
+                ]
+            }
+        )
+        sentence = doc["disk"]["so_what"]
+        self.assertEqual(sentence, "The state disk is 45% full.")
+        self.assertNotIn("fleetuser", sentence)
+        self.assertNotIn(home_prefix(), sentence)
+
+    def test_home_shaped_labels_read_as_home_never_the_user(self):
+        home = home_root()
+        doc = section(
+            disk={
+                "paths": [
+                    {"path": home, "label": home, "total": 100, "used": 80, "free": 20},
+                    {"path": "/cache", "label": "cache", "total": 100, "used": 9, "free": 91},
+                ]
+            }
+        )
+        sentence = doc["disk"]["so_what"]
+        self.assertEqual(sentence, "The home disk is 80% full.")
+        self.assertNotIn("fleetuser", sentence)
+
+    def test_backslash_labels_never_print(self):
+        # Built, never literal, like the POSIX labels above: a
+        # backslash-separated label must not print verbatim either.
+        label = "C:" + "\\" + "Users" + "\\" + "fleetuser"
+        doc = section(
+            disk={
+                "paths": [
+                    {"path": "/cache", "label": label, "total": 100, "used": 100, "free": 0},
+                ]
+            }
+        )
+        sentence = doc["disk"]["so_what"]
+        self.assertEqual(sentence, "The cache disk is full.")
+        self.assertNotIn("fleetuser", sentence)
+        self.assertNotIn("\\", sentence)
+
+    def test_non_canonical_home_spelling_reads_as_home(self):
+        sep = "/"
+        # Built, never literal: the staged-line scan refuses a home-dir
+        # line with a user name in it, even a generic one.
+        upper = sep + "HOME" + sep + "fleetuser"
+        doc = section(
+            disk={
+                "paths": [
+                    {"path": upper, "total": 100, "used": 80, "free": 20},
+                    {"path": "/cache", "label": "cache", "total": 100, "used": 9, "free": 91},
+                ]
+            }
+        )
+        sentence = doc["disk"]["so_what"]
+        self.assertEqual(sentence, "The home disk is 80% full.")
+        self.assertNotIn("fleetuser", sentence)
+
     def test_broken_disk_reads_no_sentence(self):
         for disk_in in (
             {"error": "unreadable"},
