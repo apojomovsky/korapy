@@ -1,9 +1,9 @@
-"""Ticket 1417: a transient refusal never holds a ticket for a human.
+"""Ticket 1417: a transient refusal never holds a ticket for the maintainer.
 
 A restart or start refused for a transient admission reason (repo cap,
 host cap, cpu or memory share, the daily start cap, the GitHub pacer,
 the quota gate) keeps the claim, journals a wait and is retried on the
-next pass; only a permanent reason holds a ticket for a human. Fakes
+next pass; only a permanent reason holds a ticket for the maintainer. Fakes
 only: the store is temporary, the stop and relaunch seams are recording
 doubles, the tracker is an in-memory double. No `gh`, no systemd, no
 network, no real state dir.
@@ -75,8 +75,8 @@ class TransientNoteTest(unittest.TestCase):
 
     def test_ticket_level_skips_read_permanent(self):
         for code, reason in [
-            ("hold", "app#7 carries hold: held for a human, no resume"),
-            ("human", "app#7 carries needs-decision, waiting on a human, never started"),
+            ("hold", "app#7 carries hold: held for the maintainer, no resume"),
+            ("human", "app#7 carries needs-decision, waiting on the maintainer, never started"),
             ("blocked", "app#7: blocked by app#3, start refused"),
             ("area", "app#7: area `ci` held by app#9, start refused"),
             ("branch-green", "app#7: default branch is red, fresh start refused"),

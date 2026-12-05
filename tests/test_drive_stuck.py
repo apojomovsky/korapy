@@ -2908,7 +2908,7 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertEqual(stop.calls, [])
         self.assertEqual(launcher.calls, [])
         self.assertIn("app#7", text)
-        self.assertIn("held for a human", text)
+        self.assertIn("held for the maintainer", text)
         self.assertIn("not restarted", text)
         self.assertIn("claim released", text)
         self.assertIsNone(store.claim_of("app", 7))
@@ -3112,7 +3112,7 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertIsNone(store.claim_of("app", 7))
         self.assertEqual(drive.load_restarts(self.budget), {})
 
-    def test_a_ticket_waiting_on_a_human_is_released_never_restarted(self):
+    def test_a_ticket_waiting_on_the_maintainer_is_released_never_restarted(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -3123,7 +3123,7 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertEqual(stop.calls, [])
         self.assertEqual(launcher.calls, [])
         self.assertIn("app#7", text)
-        self.assertIn("waiting on a human", text)
+        self.assertIn("waiting on the maintainer", text)
         self.assertIn("not restarted", text)
         self.assertIn("claim released", text)
         self.assertIsNone(store.claim_of("app", 7))
@@ -3232,7 +3232,7 @@ class RestartEligibilityTest(unittest.TestCase):
         reason, keep = refusal
         self.assertFalse(keep)
         self.assertIn("app#7", reason)
-        self.assertIn("held for a human", reason)
+        self.assertIn("held for the maintainer", reason)
         self.assertIn("not restarted", reason)
 
     def test_an_externally_owned_row_is_released_never_restarted(self):
@@ -3324,7 +3324,7 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertEqual(stop.calls, [])
         self.assertEqual(launcher.calls, [])
         self.assertIn("app#7", text)
-        self.assertIn("held for a human", text)
+        self.assertIn("held for the maintainer", text)
         self.assertIn("claim released", text)
         self.assertNotIn("gave up", text)
         self.assertNotIn(NEEDS_DECISION, text)
@@ -3506,7 +3506,7 @@ class BasicInFlightTest(unittest.TestCase):
             restarts_path=self.budget,
         )
         self.assertEqual(code, 0)
-        self.assertIn("held for a human", out.getvalue())
+        self.assertIn("held for the maintainer", out.getvalue())
         self.assertIn("not restarted", out.getvalue())
         self.assertIn("live unit", out.getvalue())
         self.assertIn("claim kept", out.getvalue())
@@ -3538,7 +3538,7 @@ class BasicInFlightTest(unittest.TestCase):
             restarts_path=self.budget,
         )
         self.assertEqual(code, 0)
-        self.assertIn("held for a human", out.getvalue())
+        self.assertIn("held for the maintainer", out.getvalue())
         self.assertIn("not restarted", out.getvalue())
         self.assertIn("claim released", out.getvalue())
         self.assertEqual(stop.calls, [])

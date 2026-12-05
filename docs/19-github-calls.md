@@ -22,7 +22,7 @@ ship pipelines, ad hoc calls) bypasses the bucket and the shared
 cooldown. The token is also shared with other tools and fleets on
 the host, which the bucket cannot see. When the GraphQL budget
 runs out, a ship that already pushed and opened its PR fails at
-the merge step and needs a human to notice and re-run it.
+the merge step and needs the maintainer to notice and re-run it.
 
 This design adds, in order: a retry that sleeps until the reset
 time GitHub reports (section 1), forge and tracker verbs for what
@@ -75,7 +75,7 @@ giving up after 1800s`. A give-up is never a bare exit 1: exit 1
 keeps meaning a gate said no, and scripts branch on the
 difference. Success after a wait is exit 0, with the waited
 seconds on stderr, so a ship that rode out a limit reads as a
-slow success, not a failure a human must re-run.
+slow success, not a failure the maintainer must re-run.
 
 Safe to retry, because repeating the call converges:
 

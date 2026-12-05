@@ -59,7 +59,7 @@ Everything that reads tickets reads a local store instead of the tracker: agents
   - People win the fields they own on the tracker: title, body, labels, priority, closing, comments, their own assignments.
   - korapy wins the agent fields: the claim, in-flight status, the agent.
   - A queued write that a person has meanwhile overridden is dropped and logged.
-- **External items are read-only.** An item is external when its author is not an operator, or when it comes from a fork. External items are labelled for a human, and every write to them is refused, mirror included.
+- **External items are read-only.** An item is external when its author is not an operator, or when it comes from a fork. External items are labelled for the maintainer, and every write to them is refused, mirror included.
 - **The tracker can be down.** Claims, status and dashboards keep working, and only PR creation and merges wait.
 
 The tracker stays the durable record: losing the store costs one resync. The tracker adapter holds what is provider-specific (change probes, batched mutations, board fields). A project's own board fields are stored as `extra` fields.

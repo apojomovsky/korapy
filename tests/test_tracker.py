@@ -971,7 +971,7 @@ class EnsureLabelsTest(unittest.TestCase):
 
     def test_a_custom_hold_label_is_kept_when_present(self):
         api = LabelApi(
-            have={"paused": ("5319e7", "held for a human; resume refuses while present")}
+            have={"paused": ("5319e7", "held for the maintainer; resume refuses while present")}
         )
         report = ghtracker.GithubTracker(api).ensure_labels("acme/app", hold_label="paused")
         self.assertIn("paused", report.kept)

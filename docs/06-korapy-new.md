@@ -228,7 +228,7 @@ invent its own set: it bootstraps exactly the labels the rest of korapy reads:
 
 - `ready` (the dispatch label new projects opt into through `board.ready`);
 - `needs-triage`, `needs-decision` (the triage and decision flow);
-- `hold` (blocks `resume` until a human removes it; a project that sets
+- `hold` (blocks `resume` until the maintainer removes it; a project that sets
   `board.hold_label` bootstraps that label instead, under the same
   description and color);
 - `priority:urgent`, `priority:high`, `priority:normal`, `priority:low`,

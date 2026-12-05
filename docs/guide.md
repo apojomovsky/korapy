@@ -394,9 +394,9 @@ a flip). `--populate` adds the tracker repo's open issues missing from
 the board. Exit 1 means everything was already kept or something was
 refused; exit 3 means a repository failed.
 
-One label holds a ticket for a human: `board.hold_label` (default
+One label holds a ticket for the maintainer: `board.hold_label` (default
 `hold`). The basic policy never selects a held row, and `resume`
-refuses with exit 1 while the ticket carries it. A human removes the
+refuses with exit 1 while the ticket carries it. The maintainer removes the
 label when the ticket is workable again.
 
 ## The loop
@@ -805,7 +805,7 @@ the diff so it is reproducible rather than hand-picked:
 korapy budget --repo REPO
 ```
 
-A ticket waiting on a human carries `needs-decision`; the loop never
+A ticket waiting on the maintainer carries `needs-decision`; the loop never
 starts it until the maintainer answers. Answer with an `Options:` block
 on the ticket, then record the chosen answer so a later reader finds it
 without reading chat:
