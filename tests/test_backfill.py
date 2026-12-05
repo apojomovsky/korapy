@@ -670,6 +670,37 @@ class ReleaseTest(unittest.TestCase):
             "released by backfill with 0 release room (0 free slots minus 0 proceeding rows)",
         )
 
+    def test_release_comment_subtracts_earlier_releases_in_the_same_pass(self):
+        self.assertEqual(
+            backfill.release_comment_text(5, 2, released_here=1),
+            "released by backfill with 2 release room (5 free slots minus 2 proceeding rows)",
+        )
+        self.assertEqual(
+            backfill.release_comment_text(5, 2, released_here=2),
+            "released by backfill with 1 release room (5 free slots minus 2 proceeding rows)",
+        )
+        self.assertEqual(
+            backfill.release_comment_text(5, 2, released_here=9),
+            "released by backfill with 0 release room (5 free slots minus 2 proceeding rows)",
+        )
+
+    def test_release_posts_the_net_room_after_earlier_releases(self):
+        tracker = FakeTracker(items=[reading(number=7, labels=["hold", "priority:low"])])
+        outcome = backfill.release(
+            tracker,
+            "acme/app",
+            7,
+            hold_label="hold",
+            free_slots=5,
+            proceeding=2,
+            released_here=1,
+        )
+        self.assertEqual(outcome, "released")
+        self.assertEqual(
+            tracker.posted_comments[("acme/app", 7)],
+            ["released by backfill with 2 release room (5 free slots minus 2 proceeding rows)"],
+        )
+
     def test_rerun_without_the_hold_is_a_noop(self):
         tracker = FakeTracker(items=[reading(number=7, labels=["priority:low"])])
         outcome = backfill.release(
@@ -1137,6 +1168,80 @@ class RunBackfillTest(unittest.TestCase):
             self.assertEqual(
                 backfill.read_used(os.path.join(tmp, "backfill-day.json"), "2026-12-03"), 1
             )
+
+    def test_later_releases_name_the_room_net_of_earlier_releases(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
+            items = [bitem(n) for n in (7, 8, 9)]
+            tracker = FakeTracker(
+                items=[btracker(n, title=f"Finding {n}", body=f"body {n}") for n in (7, 8, 9)]
+            )
+            released, out, _, events = self.run_step(
+                tmp,
+                items=items,
+                gated=[bskip(verdict="start", code=""), bskip(8, verdict="start", code="")],
+                limits=blimits(total=10, ceiling=5),
+                tracker_factory=lambda repo: tracker,
+            )
+        self.assertEqual(released, 3)
+        self.assertIn("backfill: released acme/app#7 with 3 release room", out)
+        self.assertIn("backfill: released acme/app#8 with 2 release room", out)
+        self.assertIn("backfill: released acme/app#9 with 1 release room", out)
+        self.assertEqual(
+            tracker.posted_comments[("acme/app", 7)],
+            ["released by backfill with 3 release room (5 free slots minus 2 proceeding rows)"],
+        )
+        self.assertEqual(
+            tracker.posted_comments[("acme/app", 8)],
+            ["released by backfill with 2 release room (5 free slots minus 2 proceeding rows)"],
+        )
+        self.assertEqual(
+            tracker.posted_comments[("acme/app", 9)],
+            ["released by backfill with 1 release room (5 free slots minus 2 proceeding rows)"],
+        )
+        rooms = [entry["room"] for entry in events if entry.get("event") == "backfill-release"]
+        self.assertEqual(rooms, [3, 2, 1])
+
+    def test_projects_count_earlier_releases_independently(self):
+        other = lambda n: bitem(n, repo="acme/other", title=f"Finding {n}", body=f"body {n}")
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
+            items = [bitem(7), other(8), bitem(9), other(10)]
+            tracker = FakeTracker(
+                items=[
+                    btracker(7),
+                    btracker(8, repo="acme/other", title="Finding 8", body="body 8"),
+                    btracker(9),
+                    btracker(10, repo="acme/other", title="Finding 10", body="body 10"),
+                ]
+            )
+            limits = admission.Limits(
+                total=10,
+                projects={"acme": {"floor": 0, "ceiling": 5}, "other": {"floor": 0, "ceiling": 3}},
+            )
+            released, out, _, events = self.run_step(
+                tmp,
+                items=items,
+                gated=[bskip(verdict="start", code=""), bskip(8, verdict="start", code="")],
+                limits=limits,
+                driven={"acme": ["acme/app"], "other": ["acme/other"]},
+                branch_green={"acme/app": True, "acme/other": True},
+                tracker_factory=lambda repo: tracker,
+                config=config(max_per_pass=10),
+            )
+        self.assertEqual(released, 4)
+        self.assertIn("backfill: released acme/app#7 with 3 release room", out)
+        self.assertIn("backfill: released acme/other#8 with 3 release room", out)
+        self.assertIn("backfill: released acme/app#9 with 2 release room", out)
+        self.assertIn("backfill: released acme/other#10 with 2 release room", out)
+        self.assertEqual(
+            tracker.posted_comments[("acme/other", 8)],
+            ["released by backfill with 3 release room (3 free slots minus 0 proceeding rows)"],
+        )
+        self.assertEqual(
+            tracker.posted_comments[("acme/other", 10)],
+            ["released by backfill with 2 release room (3 free slots minus 0 proceeding rows)"],
+        )
+        rooms = [entry["room"] for entry in events if entry.get("event") == "backfill-release"]
+        self.assertEqual(rooms, [3, 3, 2, 2])
 
     def test_disabled_config_releases_nothing(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
@@ -1694,6 +1799,49 @@ class PlanPreviewTest(unittest.TestCase):
             [ticket.number for ticket in found.picked],
             [row["number"] for row in doc["would_release"]],
         )
+
+    def test_plan_preview_names_the_net_room_per_release(self):
+        from korapy import projects as projects_mod
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-plan-") as tmp:
+            store = stored_backfill(tmp, [bitem(n) for n in (7, 8, 9)])
+            out, err = io.StringIO(), io.StringIO()
+            gated = [bskip(verdict="start", code=""), bskip(8, verdict="start", code="")]
+            result = drive.plan_backfill_preview(
+                store=store,
+                out=out,
+                err=err,
+                now=1796236800.0,
+                gated=gated,
+                projects_fn=lambda: [
+                    projects_mod.Project(
+                        name="acme",
+                        unit_prefix="acme-agent-",
+                        root=os.path.join(tmp, "ops"),
+                        eligibility=None,
+                    )
+                ],
+                live=frozenset(),
+                limits=blimits(total=10, ceiling=5),
+                quotas={},
+                ledger={},
+                read_labels=lambda kind, repo, number: [],
+                hold_label="hold",
+                pool={},
+                repo_map=None,
+                driven={"acme": ["acme/app"]},
+                branch_green={"acme/app": True},
+                config=config(),
+                day_path=os.path.join(tmp, "backfill-day.json"),
+                today="2026-12-03",
+            )
+            store.close()
+        self.assertIsNotNone(result)
+        lines, _ = result
+        text = "\n".join(lines)
+        self.assertIn("would release acme/app#7 class low with 3 release room", text)
+        self.assertIn("would release acme/app#8 class low with 2 release room", text)
+        self.assertIn("would release acme/app#9 class low with 1 release room", text)
 
     def test_plan_with_disabled_backfill_shows_disabled_preview(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-plan-") as tmp:
