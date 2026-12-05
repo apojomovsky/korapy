@@ -921,8 +921,8 @@ fn popup_help_lines(app: &App, ascii: bool, term_w: usize) -> (Vec<HelpLine>, Ve
 
 /// The popup body (scrollable) and pinned footer lines, unwrapped.
 /// `term_w` sizes the in-place help columns for the drawn box;
-/// `tab` sizes the frame, so the caller can size every tab and keep
-/// the box still across `Tab` switches.
+/// `tab` sizes the frame, so the caller hugs the visible tab and the
+/// box never pads a short tab with blank rows (ticket 1775).
 fn popup_body(
     app: &App,
     ascii: bool,
@@ -946,6 +946,23 @@ fn popup_body(
     {
         return (plain(vec![popup::POPUP_GONE.to_string()]), Vec::new());
     }
+    // A pure agent popup names no needs-you item, so the gone check
+    // above never fires for it: when its row leaves the snapshot
+    // the popup would read as an empty titled box. It reads the
+    // unknown-agent line on every tab instead (ticket 1775). A
+    // merged popup still lists its item, so its Summary keeps the
+    // item content.
+    if pop.need_id.is_none()
+        && pop
+            .agent_id
+            .as_deref()
+            .is_some_and(|id| crate::peek::row_for_id(app.snapshot.as_ref(), id).is_none())
+    {
+        return (
+            plain(vec![crate::words::UNKNOWN_AGENT.to_string()]),
+            Vec::new(),
+        );
+    }
     match tab {
         popup::PopupTab::Log => (plain(vec![popup::NO_LOG_YET.to_string()]), Vec::new()),
         popup::PopupTab::Peek => {
@@ -960,21 +977,23 @@ fn popup_body(
             if !shown {
                 return (plain(vec!["peek unavailable".to_string()]), Vec::new());
             }
-            // A finished agent never writes again, so its Peek reads
-            // held instead of following.
-            let finished = pop
-                .agent_id
-                .as_deref()
-                .and_then(|id| crate::peek::row_for_id(app.snapshot.as_ref(), id))
-                .is_some_and(|row| {
-                    matches!(row.status.as_deref(), Some("ended" | "failed" | "lost"))
-                });
+            // No session text reads one line: the unavailable line
+            // already titles itself, so the title above it would
+            // double the header (ticket 1775).
+            let no_session = !app.peek.unknown
+                && !app.peek.miss
+                && app.peek.doc.as_ref().is_none_or(|doc| doc.lines.is_empty());
+            if no_session {
+                return (plain(crate::peek::body_for(&app.peek)), Vec::new());
+            }
+            // A finished agent reads `ended` through the shared
+            // peek title instead of the follow word (ticket 1775).
             let lines = crate::peek::render_following(
                 &app.peek,
                 app.snapshot.as_ref(),
                 app.home.view_width.max(1),
                 app.ascii,
-                app.peek.following && !finished,
+                app.peek.following,
             );
             if lines.is_empty() {
                 (plain(vec!["peek unavailable".to_string()]), Vec::new())
@@ -1797,8 +1816,10 @@ fn draw_popup_overlay(
     // instead of wrapping them. The width reads from the popup
     // module alone, the one place sizing the box.
     let wrap_w = popup::popup_width(width as usize).saturating_sub(2).max(1);
-    // The box height never jumps between tabs: size from the tallest
-    // tab's content, so `Tab` switches keep the frame still.
+    // The box hugs the visible tab: sizing from the tallest tab
+    // left a running agent's Summary swimming in a large blank gap
+    // (ticket 1775). `Tab` switches re-size the frame instead, never
+    // padding a short tab with blank rows.
     let height_for = |tab: popup::PopupTab| -> usize {
         let (body, pinned) = popup_body(app, ascii, width as usize, tab);
         let mut rows = 0usize;
@@ -1809,15 +1830,7 @@ fn draw_popup_overlay(
         }
         rows + pinned.len() + usize::from(!pinned.is_empty())
     };
-    let content_h = [
-        popup::PopupTab::Summary,
-        popup::PopupTab::Log,
-        popup::PopupTab::Peek,
-    ]
-    .into_iter()
-    .map(height_for)
-    .max()
-    .unwrap_or(8);
+    let content_h = height_for(pop.tab);
     let (body_lines, pinned) = popup_body(app, ascii, width as usize, pop.tab);
     // Wrap keeping the help key-row flags, so the spans land on the
     // wrapped rows. Non-help rows draw plain (the recommended option
@@ -4344,10 +4357,10 @@ mod tests {
 
     /// A finished agent's popup never claims it still runs: `Ran`
     /// reads start to last sight, the title glyphs the real status,
-    /// and the Peek tab reads held instead of following. A live row
-    /// keeps `Running`, the agent glyph and following.
+    /// and the Peek tab reads `ended` instead of the follow word. A
+    /// live row keeps `Running`, the agent glyph and following.
     #[test]
-    fn finished_agent_popup_reads_ran_and_held() {
+    fn finished_agent_popup_reads_ran_and_ended() {
         for (status, title, runtime) in [
             ("ended", "○ ended agent-b9", "Ran: 15m"),
             ("failed", "✕ failed agent-b9", "Ran: 15m"),
@@ -4378,8 +4391,9 @@ mod tests {
                 );
             }
         }
-        // The Peek tab of a finished agent reads held: the agent
-        // will never write again, so following would lie.
+        // The Peek tab of a finished agent reads ended: the agent
+        // will never write again, so following (and the held word)
+        // would lie (ticket 1775).
         let mut app = App::default();
         app.snapshot = Some(server_shaped_snapshot(
             "lost",
@@ -4404,18 +4418,30 @@ mod tests {
             number: 7,
             role: Some("worker".to_string()),
         });
+        app.peek.doc = Some(crate::model::PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![crate::model::PeekLine {
+                at: "19:40:00".to_string(),
+                text: "last line before exit".to_string(),
+            }],
+            truncated: false,
+        });
         let (body, _) = popup_body(&app, false, 120, popup::PopupTab::Peek);
         let first = body
             .first()
             .map(|line| line.text.clone())
             .unwrap_or_default();
         assert!(
-            first.contains("paused, G to follow"),
-            "a finished Peek reads held, got {first:?}"
+            first.contains("(ended)"),
+            "a finished Peek reads ended, got {first:?}"
         );
         assert!(
             !first.contains("(following)"),
             "a finished Peek never reads following, got {first:?}"
+        );
+        assert!(
+            !first.contains("paused"),
+            "the held word does not apply either, got {first:?}"
         );
     }
 
@@ -4569,10 +4595,12 @@ mod tests {
         );
     }
 
-    /// The popup box never jumps between tabs: Summary, Log and Peek
-    /// all draw the same frame height.
+    /// The popup box hugs the visible tab: each tab sizes from its
+    /// own content, so a short tab never pads a blank gap (ticket
+    /// 1775). The old tallest-tab frame, which left a running
+    /// agent's Summary swimming in blank rows, is gone.
     #[test]
-    fn popup_box_holds_still_across_tabs() {
+    fn popup_box_hugs_the_visible_tab() {
         use crate::layout::Pane;
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
@@ -4603,9 +4631,15 @@ mod tests {
             heights.push(box_h(&terminal));
             crate::app::update(&mut app, key("Tab"));
         }
+        // Summary carries the question and options; Log reads one
+        // line and Peek reads unavailable with no session planted.
         assert!(
-            heights.iter().all(|height| *height == heights[0]),
-            "every tab draws the same frame, got {heights:?}"
+            heights[0] > heights[1],
+            "the tall Summary stands above the one-line Log, got {heights:?}"
+        );
+        assert_eq!(
+            heights[1], heights[2],
+            "short tabs hug to the same small frame, got {heights:?}"
         );
     }
 
@@ -5115,6 +5149,230 @@ mod tests {
         assert!(
             !out.contains("home peek line"),
             "the other agent's peek never leaks in, got {out:?}"
+        );
+    }
+
+    /// Ticket 1775 item 5: the agent-a9 row read `Fix the board sync
+    /// retry` while fixture ticket 41 reads `Sync the board twice`;
+    /// the row and the ticket agree so the screens read right.
+    #[test]
+    fn the_fixture_agent_row_matches_its_ticket() {
+        use crate::model::Section;
+        let doc = fixture_snapshot();
+        let rows = match doc.agents.as_ref() {
+            Some(Section::Data(rows)) => rows,
+            _ => panic!("the fixture lists agents"),
+        };
+        let row = rows
+            .iter()
+            .find(|row| row.id.as_deref() == Some("agent-a9"))
+            .expect("the fixture names agent-a9");
+        let tickets = match doc.tickets.as_ref() {
+            Some(Section::Data(tickets)) => tickets.as_array().cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let ticket = tickets
+            .iter()
+            .find(|ticket| {
+                ticket.get("repo").and_then(|repo| repo.as_str()) == Some("repo-a")
+                    && ticket.get("number").and_then(|number| number.as_u64()) == Some(41)
+            })
+            .expect("the fixture names ticket repo-a#41");
+        assert_eq!(
+            row.title.as_deref().unwrap_or(""),
+            ticket
+                .get("title")
+                .and_then(|title| title.as_str())
+                .unwrap_or(""),
+            "the row title matches its ticket"
+        );
+    }
+
+    /// Ticket 1775 item 1: when the popup agent's row leaves the
+    /// snapshot, the pure agent popup reads the unknown-agent line
+    /// instead of an empty titled box, on every tab.
+    #[test]
+    fn the_vanished_agent_popup_reads_the_gone_line() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::Section;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.selected = Some("agent-b2".to_string());
+        app.home.focus = Pane::Agents;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|pop| pop.agent_id.as_deref() == Some("agent-b2")),
+            "Enter opens the pure agent popup"
+        );
+        // The refetch drops the row while the popup stays open.
+        if let Some(doc) = app.snapshot.as_mut() {
+            if let Some(Section::Data(rows)) = doc.agents.as_mut() {
+                rows.retain(|row| row.id.as_deref() != Some("agent-b2"));
+            }
+        }
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains(crate::words::UNKNOWN_AGENT),
+            "the vanished agent popup names the gone line, got {out:?}"
+        );
+    }
+
+    /// Ticket 1775 item 3: the Peek tab showed two header lines (the
+    /// title, then `(no session to peek)`). It reads one line: the
+    /// unavailable line already titles itself.
+    #[test]
+    fn the_peek_tab_without_a_session_reads_one_line() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.selected = Some("agent-b2".to_string());
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 1;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|pop| pop.agent_id.as_deref() == Some("agent-a9")),
+            "cursor 1 merges the agent row"
+        );
+        // The peek pane holds the popup agent's target with no
+        // session text: the old tab read the title plus the
+        // unavailable line.
+        app.peek.shown = Some(crate::peek::PeekTarget {
+            id: "agent-a9".to_string(),
+            repo: "repo-a".to_string(),
+            number: 41,
+            role: Some("worker".to_string()),
+        });
+        app.peek.doc = None;
+        app.peek.miss = false;
+        app.peek.unknown = false;
+        // The merged popup opens on `Summary`: two Tabs reach Peek.
+        for _ in 0..2 {
+            crate::app::update(
+                &mut app,
+                Event::Key {
+                    key: "Tab".to_string(),
+                },
+            );
+        }
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|pop| pop.tab == popup::PopupTab::Peek),
+            "two Tabs reach the Peek tab"
+        );
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("(no session to peek)"),
+            "the reason still reads, got {out:?}"
+        );
+        assert_eq!(
+            out.matches("Peek:").count(),
+            1,
+            "one header line, never a doubled title, got {out:?}"
+        );
+    }
+
+    /// Ticket 1775 item 4: a running agent's popup sized to the
+    /// tallest tab, so its Summary read with a large blank gap. The
+    /// box hugs the visible tab instead: with a long peek planted
+    /// (which would fill the screen under the old sizing), the
+    /// Summary box leaves the dimmed Home verdict visible above it.
+    #[test]
+    fn the_running_agent_popup_hugs_the_visible_tab() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.selected = Some("agent-b2".to_string());
+        app.home.focus = Pane::Agents;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|pop| pop.agent_id.as_deref() == Some("agent-b2")),
+            "Enter opens the pure agent popup"
+        );
+        // A long peek makes its tab the tallest by far: the old
+        // tallest-tab sizing filled the screen with it.
+        app.peek.shown = Some(crate::peek::PeekTarget {
+            id: "agent-b2".to_string(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: Some("worker".to_string()),
+        });
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..30)
+                .map(|n| PeekLine {
+                    at: format!("19:40:{n:02}"),
+                    text: format!("trace line {n}"),
+                })
+                .collect(),
+            truncated: false,
+        });
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in [
+            "Agent: agent-b2",
+            "Title: Run the board sync",
+            "Enter opens the full agent view",
+        ] {
+            assert!(
+                out.contains(marker),
+                "the Summary box keeps its content, got {out:?}"
+            );
+        }
+        assert!(
+            out.contains("7 things need you"),
+            "the hugging box leaves the dimmed verdict visible, got {out:?}"
         );
     }
 
@@ -5724,7 +5982,7 @@ mod tests {
             // The dead rows read err on their prefix only (the
             // dividers name the group without the row's title, so
             // the title pins the row).
-            let y = y_of("Fix the board");
+            let y = y_of("Sync the board twice");
             let row = out.lines().nth(y as usize).unwrap();
             assert_eq!(
                 buffer[(x_of(row, "✕"), y)].fg,
@@ -5732,7 +5990,7 @@ mod tests {
                 "{tag}: the lost prefix reads err"
             );
             assert_eq!(
-                buffer[(x_of(row, "Fix the board"), y)].fg,
+                buffer[(x_of(row, "Sync the board twice"), y)].fg,
                 Color::Reset,
                 "{tag}: the lost title stays neutral"
             );
@@ -5824,7 +6082,7 @@ mod tests {
                 agents_screen_at(Theme::Dark, ColorDepth::Ansi16, width, height, "agent-a9");
             let y = out
                 .lines()
-                .position(|row| row.contains("Fix the board"))
+                .position(|row| row.contains("Sync the board twice"))
                 .unwrap_or_else(|| panic!("{tag}: the lost row draws")) as u16;
             let row = out.lines().nth(y as usize).unwrap();
             let x = x_of(row, "✕");
@@ -6797,6 +7055,54 @@ mod tests {
     fn agent_screens_pin_the_header_and_full_size_peek() {
         agent_screen(80, 24, false, "agent-80x24-unicode.txt");
         agent_screen(80, 24, true, "agent-80x24-ascii.txt");
+    }
+
+    #[test]
+    fn the_ended_agent_view_reads_ended_never_following() {
+        // Ticket 1775 item 2: `Enter` on an ended agent opens the
+        // agent view whose peek title said `(following)`; a finished
+        // agent is never followed, so the header says `ended` and
+        // drops the following state (and the held word too).
+        use crate::app::Screen;
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.selected = Some("agent-a0".to_string());
+        app.screen = Screen::Agent;
+        app.peek.open = true;
+        app.peek.shown = Some(crate::peek::PeekTarget {
+            id: "agent-a0".to_string(),
+            repo: "repo-a".to_string(),
+            number: 40,
+            role: Some("worker".to_string()),
+        });
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![PeekLine {
+                at: "19:40:00".to_string(),
+                text: "last line before exit".to_string(),
+            }],
+            truncated: false,
+        });
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("(ended)"),
+            "the ended agent view says ended, got {out:?}"
+        );
+        assert!(
+            !out.contains("(following)"),
+            "no following state survives, got {out:?}"
+        );
+        assert!(
+            !out.contains("paused"),
+            "the held word does not apply either, got {out:?}"
+        );
     }
 
     #[test]
