@@ -648,11 +648,16 @@ pub struct VersionDoc {
     pub schema_version: u32,
 }
 
-/// One peek line: the local-offset stamp and one capped line.
+/// One peek line: the local-offset stamp, the entry kind (`says`,
+/// a tool name, `result`, `error`, or `unknown` for a diagnosed
+/// unparseable record) and one capped line. Older servers send no
+/// kind: it defaults to empty and the pane reads it as `says`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct PeekLine {
     #[serde(default)]
     pub at: String,
+    #[serde(default)]
+    pub kind: String,
     #[serde(default)]
     pub text: String,
 }

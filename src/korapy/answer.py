@@ -1,6 +1,6 @@
 """`korapy answer`: the maintainer's answer on a ticket awaiting decision.
 
-A ticket carrying `needs-decision` waits on a human; the loop never
+A ticket carrying `needs-decision` waits on the maintainer; the loop never
 starts it. The maintainer answers with the option number from the
 ticket's `Options:` block, with free text, or with both (an option
 plus a note). The verb posts one comment carrying the maintainer

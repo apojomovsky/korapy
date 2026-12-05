@@ -19,6 +19,7 @@ use crate::app::{App, Footer};
 use crate::layout::{breakpoint, Breakpoint};
 use crate::model::Snapshot;
 use crate::popup;
+use crate::table::CellSeg;
 use crate::theme::{self, Theme, Tone};
 use crate::words;
 
@@ -481,15 +482,14 @@ pub fn render_peek(app: &App, width: usize, ascii: bool) -> String {
     crate::peek::render(&app.peek, app.snapshot.as_ref(), width, ascii).join("\n")
 }
 
-/// The peek lines for one frame: the title plus the full unscrolled
-/// body split into rows, or nothing while the pane is closed. The
-/// frame windows the body to the rows left under the lists with the
-/// pane's offset alongside, where the visible height is known.
-pub(crate) fn peek_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
+/// The peek rows for one frame with their tone spans: the title plus
+/// the full unscrolled body, or nothing while the pane is closed.
+/// The Home frame paints these spans.
+pub(crate) fn peek_rows(app: &App, width: usize, ascii: bool) -> Vec<Vec<CellSeg>> {
     if !app.peek.open {
         return Vec::new();
     }
-    crate::peek::render_full(&app.peek, app.snapshot.as_ref(), width, ascii)
+    crate::peek::render_full_rows(&app.peek, app.snapshot.as_ref(), width, ascii)
 }
 
 /// Stub: the footer (T4 owns the chips and sentences).
@@ -601,20 +601,34 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
     // The peek windowed into the rows left: the title plus the body
     // window that fills the pane, so the end state shows a full box
     // instead of one tail line over blank rows. The rows already count
-    // columns, so the cell writer keeps them verbatim.
+    // columns, so the cell writer keeps them verbatim; the spans paint
+    // the time, kind and result tones over the text base.
     let body_h = agent_peek_visible(app, height as usize);
-    let lines = crate::peek::render_windowed(
+    let rows = crate::peek::render_windowed_rows(
         &app.peek,
         app.snapshot.as_ref(),
         width as usize,
         ascii,
         body_h,
     );
-    for line in lines.iter().take(body_h) {
+    let palette = app.palette;
+    let pick = |span: &crate::table::ToneSpan| palette.style(span.tone);
+    for row in rows.iter().take(body_h) {
         if y + 1 >= height {
             break;
         }
-        put(0, y, line, width, plain);
+        put_spans(
+            buffer,
+            0,
+            y,
+            &crate::peek::row_text(row),
+            width,
+            plain,
+            &crate::peek::measure_row(row),
+            &pick,
+            ascii,
+            height,
+        );
         y += 1;
     }
     if height > 0 {
@@ -1144,7 +1158,7 @@ fn popup_log(app: &App, ascii: bool, term_w: usize) -> (Vec<HelpLine>, Vec<HelpL
     // spaces and garble the table.
     let body = rows
         .into_iter()
-        .map(|(text, spans)| HelpLine::log_row(text, spans))
+        .map(|(text, spans)| HelpLine::spanned(text, spans))
         .collect();
     (body, Vec::new())
 }
@@ -1207,6 +1221,11 @@ fn popup_body(
             if !shown {
                 return (plain(vec!["peek unavailable".to_string()]), Vec::new());
             }
+            // The popup box is narrower than the terminal, so the tab
+            // lays out at its inner width (never the terminal: the box
+            // would truncate long lines with a mark instead of
+            // wrapping them).
+            let wrap_w = popup::popup_width(term_w).saturating_sub(2).max(1);
             // No session text reads one line: the unavailable line
             // already titles itself, so the title above it would
             // double the header (ticket 1775).
@@ -1214,21 +1233,49 @@ fn popup_body(
                 && !app.peek.miss
                 && app.peek.doc.as_ref().is_none_or(|doc| doc.lines.is_empty());
             if no_session {
-                return (plain(crate::peek::body_for(&app.peek)), Vec::new());
+                return (
+                    plain(crate::peek::body_for(
+                        &app.peek,
+                        app.snapshot.as_ref(),
+                        wrap_w,
+                        app.ascii,
+                    )),
+                    Vec::new(),
+                );
             }
-            // A finished agent reads `ended` through the shared
-            // peek title instead of the follow word (ticket 1775).
-            let lines = crate::peek::render_following(
+            // A finished agent never writes again, so its Peek reads
+            // held instead of following.
+            let finished = pop
+                .agent_id
+                .as_deref()
+                .and_then(|id| crate::peek::row_for_id(app.snapshot.as_ref(), id))
+                .is_some_and(|row| {
+                    matches!(row.status.as_deref(), Some("ended" | "failed" | "lost"))
+                });
+            // Entries unfold here: the full result text is one key
+            // away, never dumped into the stream.
+            let rows = crate::peek::render_following_rows(
                 &app.peek,
                 app.snapshot.as_ref(),
-                app.home.view_width.max(1),
+                wrap_w,
                 app.ascii,
-                app.peek.following,
+                app.peek.following && !finished,
+                false,
             );
-            if lines.is_empty() {
+            if rows.is_empty() {
                 (plain(vec!["peek unavailable".to_string()]), Vec::new())
             } else {
-                (plain(lines), Vec::new())
+                (
+                    rows.into_iter()
+                        .map(|row| {
+                            HelpLine::spanned(
+                                crate::peek::row_text(&row),
+                                crate::peek::measure_row(&row),
+                            )
+                        })
+                        .collect(),
+                    Vec::new(),
+                )
             }
         }
         popup::PopupTab::Summary => {
@@ -1552,16 +1599,20 @@ fn popup_url_lines(item: &crate::model::NeedsYouItem, addr: &str) -> Vec<String>
 /// One boxed-help content row: the text plus whether it names
 /// keys from the key table. Key rows read their keys accent bold;
 /// every other row reads plain except the warn heads, the legend
-/// glyphs and the dim colour line. The Log tab rows carry their own
-/// state spans (never colour alone: every state pairs its glyph
-/// with its word) and opt out of the word wrap, so the ladder
-/// columns keep their padding.
+/// glyphs and the dim colour line. Pre-laid-out rows (the Log tab
+/// ladder, the peek pane rows) carry their own spans (never colour
+/// alone: every state pairs its glyph with its word); they arrive
+/// fitted to the box inner width, so the word wrap is a no-op for
+/// them and their spans ride along.
 #[derive(Debug, Clone)]
 struct HelpLine {
     text: String,
     key_row: bool,
     spans: Vec<crate::table::ToneSpan>,
-    nowrap: bool,
+    /// A pre-laid-out row (a Log ladder row, a peek pane row): it
+    /// already fits the box inner width with its spans aligned, so
+    /// the word wrap skips it instead of collapsing its padding.
+    prelaid: bool,
 }
 
 impl HelpLine {
@@ -1571,7 +1622,7 @@ impl HelpLine {
             text,
             key_row: false,
             spans: Vec::new(),
-            nowrap: false,
+            prelaid: false,
         }
     }
 
@@ -1581,18 +1632,20 @@ impl HelpLine {
             text,
             key_row: true,
             spans: Vec::new(),
-            nowrap: false,
+            prelaid: false,
         }
     }
 
-    /// A pre-wrapped Log tab row with its state spans: the draw
-    /// path paints the spans as-is and never rewraps the text.
-    fn log_row(text: String, spans: Vec<crate::table::ToneSpan>) -> Self {
+    /// A pre-laid-out row with its pre-measured tone spans (a Log
+    /// ladder row, a peek pane row): the popup paints them like the
+    /// panes do. Both arrive laid out at the box inner width, so the
+    /// wrap passes them straight through with their spans.
+    fn spanned(text: String, spans: Vec<crate::table::ToneSpan>) -> Self {
         HelpLine {
             text,
             key_row: false,
             spans,
-            nowrap: true,
+            prelaid: true,
         }
     }
 }
@@ -2058,27 +2111,31 @@ fn popup_wrapped(app: &App, ascii: bool, width: usize) -> (Vec<HelpLine>, Vec<He
     let wrap_w = popup::popup_width(width).saturating_sub(2).max(1);
     let (body_lines, pinned) = popup_body(app, ascii, width, pop.tab);
     // Wrap keeping the help key-row flags, so the spans land on the
-    // wrapped rows. Non-help rows draw plain (the recommended option
-    // excepted), so their flags never reach the painter.
+    // wrapped rows. Pre-laid-out rows (Log, peek) arrive fitted to
+    // the box inner width, so their wrap is a no-op and their spans
+    // ride along; any other split row drops its spans and draws
+    // plain.
     let mut wrapped: Vec<HelpLine> = Vec::new();
     for line in &body_lines {
-        if line.nowrap {
-            // The Log tab rows arrive pre-wrapped to the inner
-            // width with their state spans aligned: never rewrap
-            // them, or the padding and the spans would drift apart.
+        if line.prelaid {
+            // Pre-laid-out rows (Log, peek) arrive fitted to the
+            // box inner width with their spans aligned: the word
+            // wrap would collapse their padding, so they pass
+            // straight through.
             wrapped.push(line.clone());
             continue;
         }
         let rows = wrap_detail_line(&line.text, wrap_w as u16, ascii);
         if rows.is_empty() {
             wrapped.push(HelpLine::prose(String::new()));
+            continue;
         }
         for row in rows {
             wrapped.push(HelpLine {
                 text: row,
                 key_row: line.key_row,
                 spans: Vec::new(),
-                nowrap: false,
+                prelaid: false,
             });
         }
     }
@@ -2135,13 +2192,23 @@ fn draw_popup_overlay(
         let (body, pinned) = popup_body(app, ascii, width as usize, tab);
         let mut rows = 0usize;
         for line in &body {
-            rows += wrap_detail_line(&line.text, wrap_w as u16, ascii)
-                .len()
-                .max(1);
+            // Pre-laid-out rows draw as one row (the wrap skips
+            // them), so they count one here too.
+            rows += if line.prelaid {
+                1
+            } else {
+                wrap_detail_line(&line.text, wrap_w as u16, ascii)
+                    .len()
+                    .max(1)
+            };
         }
         rows + pinned.len() + usize::from(!pinned.is_empty())
     };
     let content_h = height_for(pop.tab);
+    // The shared wrapped rows (the draw path and the scroll ceiling
+    // share `popup_wrapped`, so keys and paint never disagree):
+    // pre-laid-out Log and peek rows ride through with their spans,
+    // every other row wraps here.
     let (wrapped, pinned) = popup_wrapped(app, ascii, width as usize);
     // Visible body rows honour the scroll; the pinned footer never
     // scrolls and the more-lines marker reads above it. The rect is
@@ -2155,9 +2222,9 @@ fn draw_popup_overlay(
         buffer, x, y, w, h, &title, &tabs, &keys, border, body_style, ascii, false,
     );
     // Help rows paint their own spans (keys accent bold, heads warn,
-    // glyphs their tone); Log rows paint their state spans (the
-    // glyph-plus-word cells, bold on the now step); every other tab
-    // reads plain.
+    // glyphs their tone); Log and peek rows paint the spans they
+    // arrived with (the glyph-plus-word cells, bold on the now
+    // step); every other tab reads plain.
     let pick = |span: &crate::table::ToneSpan| {
         let mut style = palette.style(span.tone);
         if span.bold {
@@ -2494,6 +2561,24 @@ pub(crate) fn cold_info(app: &App) -> Option<(&str, u64)> {
     }
 }
 
+/// The `--plain peek` print: the selected agent's peek pane once as
+/// plain lines (the title plus the same laid-out rows the panes
+/// show, folded, with the truncation marker when the server cut the
+/// tail; no box, no hint bar: a one-shot print names no keys). With
+/// no snapshot at all the footer line stands alone, like the waiting
+/// screen does.
+pub fn plain_peek_lines(app: &App, ascii: bool) -> Vec<String> {
+    let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
+    let Some(snapshot) = app.snapshot.as_ref() else {
+        return vec![footer_line(app)];
+    };
+    let width = app.home.view_width.max(1);
+    crate::peek::render_full_rows(&app.peek, Some(snapshot), width, ascii)
+        .iter()
+        .map(|row| crate::peek::row_text(row))
+        .collect()
+}
+
 /// The `--plain agents` print: the Agents screen once as plain
 /// lines (the title words, the counts, the lowercase heads and one
 /// uncut row per agent; the footer sentence when the read is not
@@ -2781,8 +2866,8 @@ fn draw_agents(
     let hint = crate::keys::hint_text_agents(width, enter);
     // The peek draws below the table on wide, tall screens only
     // (120x40 and up): under that the table owns every row.
-    let peek: Vec<String> = if (width as usize) >= 120 && (height as usize) >= 40 {
-        peek_lines(app, width as usize, ascii)
+    let peek: Vec<Vec<CellSeg>> = if (width as usize) >= 120 && (height as usize) >= 40 {
+        peek_rows(app, width as usize, ascii)
     } else {
         Vec::new()
     };
@@ -3017,7 +3102,7 @@ pub fn draw_home<B: Backend>(
             );
             return;
         }
-        let peek = peek_lines(app, width as usize, ascii);
+        let peek = peek_rows(app, width as usize, ascii);
         // The peek rows arrive unscrolled, so the pane's offset
         // rides alongside while the frame windows the rows it shows.
         let coloured = app.coloured();
@@ -3740,13 +3825,14 @@ mod tests {
 
     /// The peek pane alone at the three spec widths (80, 120 and
     /// the 60-column full-screen fallback), in unicode and ASCII: the
-    /// committed screens for this ticket. The Home-composed screens
-    /// land with T2's layout in a follow-up after both tickets merge.
-    /// The pane carries no glyphs, so the ASCII screens match the
-    /// unicode bytes; the ascii-clean test below keeps that promise
-    /// pinned between reblesses.
+    /// committed screens for this ticket. The doc mirrors the serve
+    /// shape of the captured-stream scenario, so the screens read
+    /// against real data, not a tidy fixture. The pane carries no
+    /// glyphs, so the ASCII screens match the unicode bytes; the
+    /// ascii-clean test below keeps that promise pinned between
+    /// reblesses.
     fn peek_screen_app() -> App {
-        use crate::model::{PeekDoc, PeekLine};
+        use crate::model::PeekDoc;
         let mut app = App::default();
         app.snapshot = Some(Snapshot {
             agents: Some(crate::model::Section::Data(vec![crate::model::AgentRow {
@@ -3756,6 +3842,7 @@ mod tests {
                 role: Some("worker".to_string()),
                 status: Some("running".to_string()),
                 model: Some("model-x".to_string()),
+                activity: Some("running the board sync".to_string()),
                 ..Default::default()
             }])),
             ..Default::default()
@@ -3769,23 +3856,48 @@ mod tests {
         });
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
-            lines: vec![
-                PeekLine {
-                    at: "19:40:00".to_string(),
-                    text: "curve summary written".to_string(),
-                },
-                PeekLine {
-                    at: "19:40:01".to_string(),
-                    text: "review pass started".to_string(),
-                },
-                PeekLine {
-                    at: "19:40:02".to_string(),
-                    text: "waiting on the checks".to_string(),
-                },
-            ],
-            truncated: true,
+            lines: peek_screen_lines(),
+            truncated: false,
         });
         app
+    }
+
+    /// The screen fixture's peek lines: the serve shape of the
+    /// captured-stream scenario in
+    /// `tests/test_peek.py::PeekKinds` (one says paragraph, a tool
+    /// call with long arguments, a long result, a final message), so
+    /// both suites read against the same stream.
+    fn peek_screen_lines() -> Vec<crate::model::PeekLine> {
+        let mut lines = vec![
+            peek_line(
+                "2026-11-07T19:40:00-03:00",
+                "says",
+                "The cache layout is ready for review now",
+            ),
+            peek_line(
+                "2026-11-07T19:40:01-03:00",
+                "bash",
+                &format!("{{\"command\": \"make check {}\"", "x".repeat(300)),
+            ),
+            peek_line("2026-11-07T19:40:02-03:00", "result", "-> bash | success"),
+        ];
+        lines.extend((0..25).map(|n| {
+            peek_line(
+                "2026-11-07T19:40:02-03:00",
+                "result",
+                &format!("line {n} ok"),
+            )
+        }));
+        lines.push(peek_line("2026-11-07T19:40:03-03:00", "says", "Ship it."));
+        lines
+    }
+
+    fn peek_line(at: &str, kind: &str, text: &str) -> crate::model::PeekLine {
+        crate::model::PeekLine {
+            at: at.to_string(),
+            kind: kind.to_string(),
+            text: text.to_string(),
+        }
     }
 
     fn render_peek_screen(terminal: &mut Terminal<TestBackend>, app: &App, ascii: bool) {
@@ -3860,6 +3972,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn peek_paints_no_foreground_without_colour() {
+        // `NO_COLOR` at the buffer: the agent view draws the peek
+        // rows with a colourless palette, so no cell carries a
+        // foreground and the kind words carry the meaning alone.
+        use crate::theme::{ColorDepth, Palette, Theme};
+        use ratatui::style::Color;
+        let mut app = peek_screen_app();
+        app.screen = crate::app::Screen::Agent;
+        app.peek.open = true;
+        app.palette = Palette::resolve(Theme::Dark, ColorDepth::None);
+        for (width, height) in [(80u16, 24u16), (120, 40)] {
+            let mut terminal = backend(width, height);
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    draw_agent(frame, &app, false, area.width, area.height);
+                })
+                .unwrap();
+            for cell in terminal.backend().buffer().content() {
+                assert_eq!(
+                    cell.fg,
+                    Color::Reset,
+                    "no foreground reaches a nocolor peek cell, got {cell:?}"
+                );
+            }
+        }
+    }
+
     /// T1 pins these skeleton shapes: the 80x24 home, the 40x12
     /// boundary, and the too-small screen. The full Home matrix
     /// lives under `tests/screens/`, pinned by the test below.
@@ -3878,17 +4019,18 @@ mod tests {
             state: "ready".to_string(),
             lines: vec![PeekLine {
                 at: "19:40:02".to_string(),
+                kind: String::new(),
                 text: "curve summary written".to_string(),
             }],
             truncated: false,
         });
         let text = render_peek(&app, 80, false);
         assert!(
-            text.contains("Peek: repo-a#41 worker (following)"),
-            "the pane names its target and follow word, got {text:?}"
+            text.contains("Peek: \u{b7} (following)"),
+            "a shown document titles the activity phrase (the empty dot with no listed row), got {text:?}"
         );
         assert!(
-            text.contains("19:40:02 curve summary written"),
+            text.contains("19:40:02 says     curve summary written"),
             "the pane shows the fetched text, got {text:?}"
         );
         let empty = render_peek(&App::default(), 60, false);
@@ -5313,6 +5455,7 @@ mod tests {
             state: "ready".to_string(),
             lines: vec![crate::model::PeekLine {
                 at: "19:40:00".to_string(),
+                kind: String::new(),
                 text: "last line before exit".to_string(),
             }],
             truncated: false,
@@ -5981,6 +6124,7 @@ mod tests {
                 state: "ready".to_string(),
                 lines: vec![PeekLine {
                     at: String::new(),
+                    kind: String::new(),
                     text: text.to_string(),
                 }],
                 truncated: false,
@@ -6243,6 +6387,7 @@ mod tests {
             lines: (0..30)
                 .map(|n| PeekLine {
                     at: format!("19:40:{n:02}"),
+                    kind: String::new(),
                     text: format!("trace line {n}"),
                 })
                 .collect(),
@@ -7642,14 +7787,17 @@ mod tests {
             lines: vec![
                 PeekLine {
                     at: "19:40:00".to_string(),
+                    kind: String::new(),
                     text: "curve summary written".to_string(),
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
+                    kind: String::new(),
                     text: "review pass started".to_string(),
                 },
                 PeekLine {
                     at: "19:40:02".to_string(),
+                    kind: String::new(),
                     text: "waiting on the checks".to_string(),
                 },
             ],
@@ -7676,8 +7824,8 @@ mod tests {
         }
         if width >= 120 {
             for marker in [
-                "Peek: repo-b#7 worker running m1 (following)",
-                "19:40:00 curve summary written",
+                "Peek: running the board sync (following)",
+                "19:40:00 says     curve summary written",
                 "Older lines are in the session file.",
             ] {
                 let head = truncate_line(marker, width, ascii);
@@ -7738,6 +7886,7 @@ mod tests {
             lines: (0..40)
                 .map(|n| PeekLine {
                     at: format!("19:40:{n:02}"),
+                    kind: String::new(),
                     text: format!("tail line {n}"),
                 })
                 .collect(),
@@ -7757,7 +7906,7 @@ mod tests {
         }
         if width >= 120 {
             assert!(
-                out.contains("Peek: repo-b#7"),
+                out.contains("Peek: running the board sync"),
                 "{name}: the long peek draws at 120 columns, got {out:?}"
             );
         } else {
@@ -7836,6 +7985,7 @@ mod tests {
             state: "ready".to_string(),
             lines: vec![PeekLine {
                 at: "19:40:00".to_string(),
+                kind: String::new(),
                 text: "curve summary written".to_string(),
             }],
             truncated: true,
@@ -7911,10 +8061,12 @@ mod tests {
             lines: vec![
                 PeekLine {
                     at: "19:40:00".to_string(),
+                    kind: String::new(),
                     text: "curve summary written".to_string(),
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
+                    kind: String::new(),
                     text: "review pass started".to_string(),
                 },
             ],
@@ -7926,8 +8078,9 @@ mod tests {
         for marker in [
             "Agent repo-b#7 worker",
             "running, model m1, stage Working, round 1",
-            "Peek: repo-b#7 worker running m1 (following)",
-            "19:40:00 curve summary written",
+            "doing running the board sync",
+            "Peek: running the board sync (following)",
+            "19:40:00 says     curve summary written",
         ] {
             let head = truncate_line(marker, width, ascii);
             assert!(
@@ -7975,6 +8128,7 @@ mod tests {
             state: "ready".to_string(),
             lines: vec![PeekLine {
                 at: "19:40:00".to_string(),
+                kind: String::new(),
                 text: "last line before exit".to_string(),
             }],
             truncated: false,
@@ -8918,6 +9072,7 @@ mod tests {
                     state: "ready".to_string(),
                     lines: vec![PeekLine {
                         at: "19:40:00".to_string(),
+                        kind: String::new(),
                         text: "curve summary written".to_string(),
                     }],
                     truncated: false,
@@ -8928,11 +9083,11 @@ mod tests {
         );
         let out = rendered(&terminal);
         assert!(
-            out.contains("Peek: repo-b#7 worker running m1 (following)"),
+            out.contains("Peek: running the board sync (following)"),
             "the buffer shows the live pane, got {out:?}"
         );
         assert!(
-            out.contains("19:40:00 curve summary written"),
+            out.contains("19:40:00 says     curve summary written"),
             "the fetched text reaches the screen, got {out:?}"
         );
         assert!(

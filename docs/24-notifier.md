@@ -125,7 +125,7 @@ Adapters:
 PROPOSED: exactly two categories push. Everything else is pull: the
 on-demand digest and the dashboard (below) show it.
 
-(a) A decision needs a human: one message per `needs_decision` item
+(a) A decision needs the maintainer: one message per `needs_decision` item
 (the question rows of the shared list in section 5). The message
 carries the ticket ref, the question in one line, the numbered options
 taken from the ticket's own options, and the recommended one marked.

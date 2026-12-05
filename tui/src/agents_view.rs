@@ -1127,8 +1127,9 @@ pub(crate) fn next_starts_lines(snapshot: &Snapshot) -> Vec<String> {
 /// does not own (the prompt, the go-to candidates and the hint bar),
 /// so the body windows against the rows it really has; `--plain`
 /// passes no reservation and an unbounded height. `peek` carries the
-/// peek pane lines (empty while the pane is closed): they draw below
-/// the table on wide, tall screens only. `is_saved` marks the table
+/// peek pane rows with their tone spans (empty while the pane is
+/// closed): they draw below the table on wide, tall screens only.
+/// `is_saved` marks the table
 /// title with the saved mark, like every Home pane title carries on
 /// a saved copy, so the table never passes for live state; the mark
 /// rides the title into the border (which truncates a long title in
@@ -1149,7 +1150,7 @@ pub fn agents_frame(
     show_help: bool,
     hint: String,
     highlight: &str,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     is_saved: bool,
 ) -> AgentsFrame {
     let width_usize = width as usize;
@@ -1448,10 +1449,10 @@ pub fn agents_frame(
             + usize::from(detail.is_some())
             + 1;
         let leftover = cap.saturating_sub(used);
-        for peek_line in peek.iter().take(leftover) {
-            lines.push(peek_line.clone());
+        for peek_row in peek.iter().take(leftover) {
+            lines.push(crate::peek::row_text(peek_row));
             tones.push(Tone::Text);
-            spans.push(Vec::new());
+            spans.push(crate::peek::measure_row(peek_row));
         }
     }
     lines.push(hint);

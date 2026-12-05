@@ -33,8 +33,8 @@ call counts.
 Non-goals: changing what a review record means or who writes it
 (doc 17 stands); a second merge gate (the loop reuses
 `merge.run_merge`); a second reviewer path (handover per doc 04
-section 3 stands); judgment calls (section 4 names what stops for a
-human); touching the coordinator lease, journal and event queue,
+section 3 stands); judgment calls (section 4 names what stops for the
+maintainer); touching the coordinator lease, journal and event queue,
 which stay project-owned building blocks per `00-design.md` section
 2 item 11.
 
@@ -65,7 +65,7 @@ Stages, in pipeline order:
 | `verdict_ready` | an approving record exists; the loop waits for green checks |
 | `merging` | checks green; the loop holds the per-repo merger lock and merges |
 | `done` | merged (or closed); terminal, claim released |
-| `stuck` | the stuck sweep voted restart and the budget is spent, the fix-round limit fired, or a merge refused; waits for a human |
+| `stuck` | the stuck sweep voted restart and the budget is spent, the fix-round limit fired, or a merge refused; waits for the maintainer |
 | `needs_design` | design-first ticket; a design round runs before any worker round |
 
 PROPOSED: one pure function over plain data, for example
@@ -135,7 +135,7 @@ wraps each row's derive-plus-`advance` step in its own handler, so
 a refusal (or any row-local error) is caught per row, logged with
 the ticket, stage and event, keeps that row's stage, and the pass
 continues with the next row. A single poison row never aborts the
-pass. A human override anywhere is the `hold` label (section 2): a
+pass. A maintainer override anywhere is the `hold` label (section 2): a
 held row keeps its stage and takes no action until the label
 clears.
 
@@ -250,12 +250,12 @@ derive no event: the stage is kept and the next pass re-reads. A
 approved head, including a late block record tripping the record
 check) derives `merge refused` for that row in the same pass and
 moves `merging` to `stuck`, recorded as one journal line naming the
-cause; the `needs-decision` label routes it to a human, whose
+cause; the `needs-decision` label routes it to the maintainer, whose
 clearance returns the row via `sent_back` (section 1). A merged
 head moves the stage to `done` and
 releases the claim.
 
-A human override looks like a label. `hold` keeps the stage and
+A maintainer override looks like a label. `hold` keeps the stage and
 blocks every action (existing hold semantics: skips, resume
 refuses). `needs-decision` likewise blocks the pass and routes to
 the existing decision flow (`decision.py`): a decision entry plus
@@ -353,7 +353,7 @@ set wins and the pass logs.
 What it may decide alone: the type, priority and area from the
 project's declared vocabularies; dependency links as `Depends on`
 lines; splitting one report into several tickets; marking a ticket
-design-first. What stops for a human: anything the maintainers kept
+design-first. What stops for the maintainer: anything the maintainers kept
 for themselves per AGENTS.md (a public interface change, a new
 dependency, anything that spends maintainer-only approval), plus
 any `question` the agent records, which the loop turns into a
@@ -370,7 +370,7 @@ recorded design: a later pass that sees the same recorded design
 with the label already present takes `none` with no new write,
 so a retry files nothing twice. The existing decision
 flow approves it (a decision entry plus label removal); only then
-does the stage advance to `working`. Designs stay human-approved;
+does the stage advance to `working`. Designs stay maintainer-approved;
 the loop only moves the paper.
 
 ## 5. Filing across projects, and the boundaries

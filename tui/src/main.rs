@@ -23,8 +23,9 @@ use korapy_tui::theme::{self, Theme};
 use korapy_tui::words;
 
 /// What `--plain` prints: the Home view, the Agents table with
-/// `korapy-tui --plain agents`, or one ticket's Log ladder with
-/// `korapy-tui --plain log <ref>`.
+/// `korapy-tui --plain agents`, one ticket's Log ladder with
+/// `korapy-tui --plain log <ref>`, or the selected agent's peek with
+/// `korapy-tui --plain peek`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum PlainView {
     /// The Home view once as plain lines.
@@ -34,6 +35,9 @@ enum PlainView {
     Agents,
     /// One ticket's Log ladder once as plain lines.
     Log(String),
+    /// The selected agent's peek pane once as plain lines: the same
+    /// laid-out rows, no box.
+    Peek,
 }
 
 /// Startup configuration from the version 1 flags.
@@ -63,7 +67,7 @@ fn help_text() -> String {
     [
         "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
         String::new(),
-        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref>]"
+        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref> | peek]"
             .to_string(),
         "                   [--theme dark|light|auto] [--color auto|16|256|truecolor]".to_string(),
         "                   [--no-saved-copy] [--verbose] [--version] [--help]".to_string(),
@@ -85,13 +89,16 @@ fn help_text() -> String {
             "  --read-timeout-s SECS    read timeout in seconds (default {})",
             korapy_tui::client::READ_TIMEOUT_S
         ),
-        "  --plain           print once as plain lines and exit (Home, or the".to_string(),
-        "                    agents table with `agents`, or one ticket's Log".to_string(),
-        "                    ladder with `log <ref>`)".to_string(),
+        "  --plain           print once as plain lines and exit (Home, the".to_string(),
+        "                    agents table with `agents`, one ticket's Log".to_string(),
+        "                    ladder with `log <ref>`, the selected agent's".to_string(),
+        "                    peek with `peek`)".to_string(),
         "  agents            open the Agents screen instead of Home (with".to_string(),
         "                    `--plain`, print its table and exit)".to_string(),
         "  log <ref>         print one ticket's Log ladder and exit (with".to_string(),
         "                    `--plain`; `repo#number`, e.g. `log repo-a#41`)".to_string(),
+        "  peek              with `--plain`, print the selected agent's peek".to_string(),
+        "                    rows and exit (no interactive peek screen)".to_string(),
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
         "                    pick the theme (default auto)".to_string(),
@@ -190,6 +197,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
                 }
                 config.plain_view = PlainView::Log(raw.clone());
             }
+            "peek" => config.plain_view = PlainView::Peek,
             other => return Err(format!("unknown flag {other:?}")),
         }
         i += 1;
@@ -915,6 +923,26 @@ fn run_plain_poll(client: &Client, app: &mut App) {
     }
 }
 
+/// Fetch the selected agent's peek once for `--plain peek`: the
+/// plain path has no worker, so the one `/v1/peek` call for the
+/// resolved target happens here, folded through the same answer
+/// fold the worker uses, and a miss reads the pane's own miss
+/// words instead of an empty print.
+fn run_plain_peek(client: &Client, app: &mut App) {
+    use korapy_tui::peek;
+    let target = app.selected.as_deref().and_then(|id| {
+        app.snapshot
+            .as_ref()
+            .and_then(|doc| peek::parse_selected(doc, id))
+    });
+    let Some(target) = target else {
+        return;
+    };
+    let result = client.peek(&target.repo, target.number, target.role.as_deref(), None);
+    let current = peek::resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek);
+    peek::on_fetched(&mut app.peek, &target, result, current.as_ref());
+}
+
 /// The `--plain` print and exit code for a finished app state:
 /// the refusal line on an API mismatch (exit 0, like the startup
 /// refusal), the Home view (or the Agents table with `agents`) once
@@ -939,6 +967,7 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
                     return (korapy_tui::popup::NO_LOG_YET.to_string(), 1);
                 }
             },
+            PlainView::Peek => render::plain_peek_lines(app, ascii),
         };
         return (lines.join("\n"), 0);
     }
@@ -1216,6 +1245,9 @@ fn run_plain(
     // (`note_fetch` keeps it); a schema that moved between the two
     // reads re-checks the version route now, like the loop does.
     run_plain_poll(client, &mut app);
+    if view == PlainView::Peek {
+        run_plain_peek(client, &mut app);
+    }
     // A good plain poll refreshes the saved copy for the next
     // interactive start; `--plain` never reads it.
     saver.maybe_write(client.addr(), &app);
@@ -2378,6 +2410,194 @@ mod tests {
             plain_result(&app, false, PlainView::Log("repo-a#404".to_string())),
             (korapy_tui::popup::NO_LOG_YET.to_string(), 1),
             "an unknown ticket reads no log yet with exit 1, like the live path"
+        );
+    }
+
+    #[test]
+    fn plain_peek_selects_the_peek_pane() {
+        // `korapy-tui --plain peek` prints the selected agent's peek
+        // once; the bare positional parses (it only takes effect
+        // with `--plain`: there is no interactive peek screen).
+        let argv = vec![
+            "korapy-tui".to_string(),
+            "--plain".to_string(),
+            "peek".to_string(),
+        ];
+        let config = parse_args(&argv).unwrap();
+        assert!(config.plain);
+        assert_eq!(config.plain_view, PlainView::Peek);
+        let argv = vec!["korapy-tui".to_string(), "peek".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert!(!config.plain);
+        assert_eq!(config.plain_view, PlainView::Peek);
+    }
+
+    /// A fake server scripting the `--plain peek` path: startup
+    /// version, one snapshot poll with a listed agent, then the one
+    /// peek fetch for that agent. The peek carries a says line and a
+    /// folded result, like the ticket's captured stream.
+    fn fake_snapshot_then_peek() -> (String, thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let answer = if first.starts_with("GET /v1/version ") {
+                    response(
+                        "200 OK",
+                        &format!("{{\"api\":1,\"schema_version\":{built}}}"),
+                    )
+                } else if first.starts_with("GET /v1/peek") {
+                    response(
+                        "200 OK",
+                        "{\"peek\":{\"state\":\"ready\",\"lines\":[\
+                        {\"at\":\"2026-11-07T19:40:01-03:00\",\"kind\":\"bash\",\
+                        \"text\":\"{\\\"command\\\": \\\"make test\\\"}\"},\
+                        {\"at\":\"2026-11-07T19:40:02-03:00\",\"kind\":\"result\",\
+                        \"text\":\"-> bash | success\"},\
+                        {\"at\":\"2026-11-07T19:40:02-03:00\",\"kind\":\"result\",\
+                        \"text\":\"line 0 ok\"}],\"truncated\":false}}",
+                    )
+                } else {
+                    response(
+                        "200 OK",
+                        &format!(
+                            "{{\"schema_version\":{built},\"agents\":[{{\"id\":\"agent-a9\",\
+                            \"repo\":\"repo-a\",\"number\":41,\"role\":\"worker\",\
+                            \"status\":\"running\",\"model\":\"m1\"}}]}}"
+                        ),
+                    )
+                };
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn plain_peek_fetches_the_selected_agents_peek() {
+        // The real `--plain peek` path, not a hand-built `App`: the
+        // startup poll reclamps the selection, one peek fetch folds
+        // into the pane, and the print shows the same rows the panes
+        // show. A preset `App` would pass while the shipped path
+        // printed nothing.
+        let (addr, handle) = fake_snapshot_then_peek();
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            server_addr: client.addr().to_string(),
+            poll_s: constants::POLL_S_DEFAULT,
+            ..Default::default()
+        };
+        assert!(matches!(startup_version(&client, &mut app), Startup::Go));
+        run_plain_poll(&client, &mut app);
+        run_plain_peek(&client, &mut app);
+        let (text, code) = plain_result(&app, false, PlainView::Peek);
+        handle.join().unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("19:40:01 bash     {\"command\": \"make test\"}"),
+            "the tool call reaches the print, got {text:?}"
+        );
+        assert!(
+            text.contains("19:40:02 result   -> bash | success +1 line"),
+            "the folded result reaches the print, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn plain_peek_prints_the_same_rows_without_a_box() {
+        // The peek print over a synthetic snapshot: the target title
+        // plus the same laid-out rows the panes show (time and kind
+        // columns, the folded result, no box chrome), exit 0.
+        use korapy_tui::model::{AgentRow, PeekDoc, PeekLine, Section, Snapshot};
+        let snapshot = Snapshot {
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some("agent-a9".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                model: Some("model-x".to_string()),
+                activity: Some("running the board sync".to_string()),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        };
+        let line = |at: &str, kind: &str, text: &str| PeekLine {
+            at: at.to_string(),
+            kind: kind.to_string(),
+            text: text.to_string(),
+        };
+        let app = App {
+            snapshot: Some(snapshot),
+            selected: Some("agent-a9".to_string()),
+            footer: Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            }),
+            peek: korapy_tui::peek::PeekState {
+                open: true,
+                shown: Some(korapy_tui::peek::PeekTarget {
+                    id: "agent-a9".to_string(),
+                    repo: "repo-a".to_string(),
+                    number: 41,
+                    role: Some("worker".to_string()),
+                }),
+                doc: Some(PeekDoc {
+                    state: "ready".to_string(),
+                    lines: vec![
+                        line("2026-11-07T19:40:00-03:00", "says", "Working on it."),
+                        line(
+                            "2026-11-07T19:40:01-03:00",
+                            "bash",
+                            "{\"command\": \"make test\"}",
+                        ),
+                        line("2026-11-07T19:40:02-03:00", "result", "-> bash | success"),
+                        line("2026-11-07T19:40:02-03:00", "result", "line 0 ok"),
+                        line("2026-11-07T19:40:02-03:00", "result", "line 1 ok"),
+                    ],
+                    truncated: true,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (text, code) = plain_result(&app, false, PlainView::Peek);
+        assert_eq!(code, 0);
+        let rows: Vec<&str> = text.lines().collect();
+        assert_eq!(rows[0], "Peek: running the board sync (following)");
+        assert_eq!(rows[1], "19:40:00 says     Working on it.");
+        assert_eq!(rows[2], "\u{2500}".repeat(80));
+        assert_eq!(rows[3], "19:40:01 bash     {\"command\": \"make test\"}");
+        assert_eq!(rows[4], "\u{2500}".repeat(80));
+        assert_eq!(rows[5], "19:40:02 result   -> bash | success +2 lines");
+        assert_eq!(rows[6], "Older lines are in the session file.");
+        assert!(
+            !text.contains("┏") && !text.contains("┗"),
+            "no box chrome in plain, got {text:?}"
         );
     }
 

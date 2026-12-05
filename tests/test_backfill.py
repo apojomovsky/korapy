@@ -997,7 +997,7 @@ class SkipCategoryTest(unittest.TestCase):
 
     def test_buckets_pin_their_text(self):
         cases = {
-            "backfill disabled, held for a human": "disabled",
+            "backfill disabled, held for the maintainer": "disabled",
             "project acme has no room for a release: 5 free slots "
             "with 5 proceeding rows, backfill needs 1": "no-room",
             "project acme has 0 free slots, backfill needs 1": "no-free-slot",

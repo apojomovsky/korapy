@@ -151,7 +151,8 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         % (built_pair()[0], json.loads(snapshot_body)["schema_version"])
     ).encode()
     peek_body = (
-        b'{"peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}}'
+        b'{"peek": {"state": "ready", "lines": [{"at": "t", "kind": "says", "text": "x"}], '
+        b'"truncated": false}}'
     )
 
     def _send_json(self, data):

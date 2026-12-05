@@ -82,6 +82,8 @@ legend.
   `--plain log <ref>` prints one ticket's Log ladder (a header
   line, the `now:` line and the table) with the now step bold, 1
   when the snapshot names no such ticket, 4 on a bad ref.
+  `--plain peek` prints the selected agent's peek pane once, the
+  same laid-out rows with no box.
 - `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
   `TERM=linux` falls back to it automatically. The fallback resolves
   once at startup, alongside the theme and the colour depth.
@@ -147,7 +149,7 @@ Every flag, as `korapy-tui --help` prints:
 ```text
 korapy-tui: the read-only terminal dashboard for `korapy serve`
 
-Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref>]
+Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref> | peek]
                    [--theme dark|light|auto] [--color auto|16|256|truecolor]
                    [--no-saved-copy] [--verbose] [--version] [--help]
 
@@ -156,13 +158,16 @@ Flags:
   --poll-s SECS     snapshot poll interval in seconds (default 5)
   --connect-timeout-s SECS  connect timeout in seconds (default 3)
   --read-timeout-s SECS    read timeout in seconds (default 5)
-  --plain           print once as plain lines and exit (Home, or the
-                    agents table with `agents`, or one ticket's Log
-                    ladder with `log <ref>`)
+  --plain           print once as plain lines and exit (Home, the
+                    agents table with `agents`, one ticket's Log
+                    ladder with `log <ref>`, the selected agent's
+                    peek with `peek`)
   agents            open the Agents screen instead of Home (with
                     `--plain`, print its table and exit)
   log <ref>         print one ticket's Log ladder and exit (with
                     `--plain`; `repo#number`, e.g. `log repo-a#41`)
+  peek              with `--plain`, print the selected agent's peek
+                    rows and exit (no interactive peek screen)
   --ascii           use the ASCII glyph set
   --theme dark|light|auto
                     pick the theme (default auto)

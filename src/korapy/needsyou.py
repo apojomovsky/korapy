@@ -1,7 +1,7 @@
-"""What needs the human, and the one-sentence verdict, across projects.
+"""What needs the maintainer, and the one-sentence verdict, across projects.
 
 The server decides, the browser draws: `build_section` maps the
-snapshot's own rows to one item per thing only the human can resolve,
+snapshot's own rows to one item per thing only the maintainer can resolve,
 plus a `verdict` with counts and one plain sentence for the Home
 screen's loudest block. `gather` reads the board store for the decision
 signals (the needs-decision label, the Options block) across every
@@ -499,7 +499,7 @@ def _ci_failed_items(ticket_rows, failed_checks, live_tickets, repo_maps=None, u
 
     `failed_checks` maps `(tracker repo, number)` to the check failure
     time (or None when the time was not recorded). A shipping ticket
-    with a live agent on it is the loop's to watch, never the human's.
+    with a live agent on it is the loop's to watch, never the maintainer's.
     Ticket and agent spellings join through `repomaps.project_tracker_key`,
     so a short registry repo matches its tracker-spelled store row.
     """

@@ -12,7 +12,7 @@ use crate::app::Effect;
 use crate::keys::{help_text, hint_text_spans, Action};
 use crate::layout::{breakpoint, Breakpoint, Pane};
 use crate::model::{AgentRow, NeedsYouItem, Section, Snapshot};
-use crate::table::{Align, Cut, ToneSpan};
+use crate::table::{Align, CellSeg, Cut, ToneSpan};
 use crate::theme::Tone;
 use crate::words;
 
@@ -810,7 +810,7 @@ fn pane_draws(
     state: &HomeState,
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     coloured: bool,
 ) -> bool {
     let mut probe = state.clone();
@@ -857,7 +857,7 @@ pub fn limits_takes_focus(
     state: &HomeState,
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     coloured: bool,
 ) -> bool {
     pane_draws(Pane::Limits, state, snapshot, selected, peek, coloured)
@@ -873,7 +873,7 @@ pub fn ensure_focus_visible(
     state: &mut HomeState,
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     coloured: bool,
 ) {
     if pane_draws(state.focus, state, snapshot, selected, peek, coloured) {
@@ -898,7 +898,7 @@ fn advance_focus(
     state: &HomeState,
     selected: Option<&str>,
     snapshot: Option<&Snapshot>,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     step: fn(Pane, bool) -> Pane,
     coloured: bool,
 ) -> Pane {
@@ -996,7 +996,7 @@ pub fn peek_focus_draws(
     state: &HomeState,
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     coloured: bool,
 ) -> bool {
     if peek.is_empty() {
@@ -1018,7 +1018,7 @@ pub fn on_action(
     selected: &mut Option<String>,
     snapshot: Option<&Snapshot>,
     action: Action,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     coloured: bool,
 ) -> Vec<Effect> {
     match action {
@@ -2634,7 +2634,7 @@ pub fn home_frame(
     width: u16,
     height: u16,
     ascii: bool,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     highlight: &str,
     coloured: bool,
 ) -> HomeFrame {
@@ -2659,7 +2659,7 @@ pub fn home_frame_with_scroll(
     width: u16,
     height: u16,
     ascii: bool,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     peek_scroll: usize,
     highlight: &str,
     coloured: bool,
@@ -2759,7 +2759,7 @@ fn ledger_frame(
     ascii: bool,
     width: usize,
     height: u16,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     peek_scroll: usize,
     wide: bool,
     coloured: bool,
@@ -3000,7 +3000,7 @@ fn ledger_frame(
     // --- Peek content ---
     let peek_drawn = !peek.is_empty() && crate::ledger::peek_draws(width);
     let (peek_title_text, peek_rows) = if peek_drawn {
-        (peek[0].clone(), peek[1..].to_vec())
+        (crate::peek::row_text(&peek[0]), peek[1..].to_vec())
     } else {
         (String::new(), Vec::new())
     };
@@ -3211,7 +3211,7 @@ fn assemble_pair_tables(
     peek_drawn: bool,
     k_cap: usize,
     k_take: usize,
-    peek_rows: &[String],
+    peek_rows: &[Vec<CellSeg>],
     peek_scroll: usize,
 ) {
     use crate::table::header_row;
@@ -3355,7 +3355,7 @@ fn assemble_pair_tables(
         // still equals the whole document.
         let eff_scroll = crate::peek::clamp_visible(peek_scroll, peek_rows.len(), visible_k);
         let end = (eff_scroll + visible_k).min(peek_rows.len());
-        let rows: Vec<String> = peek_rows[eff_scroll..end].to_vec();
+        let rows: Vec<Vec<CellSeg>> = peek_rows[eff_scroll..end].to_vec();
         let below_k = peek_rows.len() - end;
         // `following` shows at the fresh top and with the tail
         // visible: the rewrite applies only once the offset leaves
@@ -3640,10 +3640,21 @@ fn run_selected_index(shown: &[FittedRow], full: &[FittedRow], cursor: usize) ->
 /// splits on reads `┴` on that row (`+` in ASCII), closing the pair
 /// above. Title text wins over the stamp, so a title reaching the
 /// split keeps its character.
+/// Whether one laid-out peek row is a separator rule: a single dim
+/// run of rule glyphs. Rules size to the box inner width (the layout
+/// builds them at the pane width), so the box rebuilds them instead
+/// of cutting them with a marker.
+fn is_rule_row(row: &[CellSeg]) -> bool {
+    row.len() == 1
+        && row[0].tone == Tone::Dim
+        && !row[0].text.is_empty()
+        && row[0].text.chars().all(|c| c == '\u{2500}' || c == '-')
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_peek_table(
     frame: &mut HomeFrame,
-    rows: Vec<String>,
+    rows: Vec<Vec<CellSeg>>,
     bottom_label: String,
     hot: bool,
     width: usize,
@@ -3653,7 +3664,6 @@ fn push_peek_table(
 ) {
     use crate::table::{
         body_row_spans, bottom_border, stamp_junction, top_border, top_border_attached, underline,
-        CellSeg,
     };
     let outer = width;
     let widths = vec![outer.saturating_sub(4)];
@@ -3706,8 +3716,16 @@ fn push_peek_table(
         table: TableTag::Peek,
     }));
     for row in rows {
+        // Rules span the box inner width exactly: rebuilding them
+        // here keeps the cut marker for real text, never for chrome.
+        let cells = if is_rule_row(&row) {
+            let glyph = if ascii { "-" } else { "\u{2500}" };
+            vec![CellSeg::plain(glyph.repeat(widths[0]), Tone::Dim)]
+        } else {
+            row
+        };
         let (text, spans) = body_row_spans(
-            &[vec![CellSeg::plain(row, Tone::Text)]],
+            &[cells],
             &widths,
             &[Align::Left],
             &[crate::table::Cut::Right],
@@ -4108,7 +4126,7 @@ pub fn home_lines(
     width: u16,
     height: u16,
     ascii: bool,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     highlight: &str,
     coloured: bool,
 ) -> Vec<String> {
@@ -4131,7 +4149,7 @@ pub fn home_lines_with_scroll(
     width: u16,
     height: u16,
     ascii: bool,
-    peek: &[String],
+    peek: &[Vec<CellSeg>],
     peek_scroll: usize,
     highlight: &str,
     coloured: bool,
@@ -4229,6 +4247,13 @@ mod tests {
 
     fn fixture_now(doc: &Snapshot) -> Option<f64> {
         doc.fleet_header.as_ref().and_then(|h| h.now)
+    }
+
+    /// One plain probe row standing in for a laid-out peek row: focus
+    /// and sweep tests size emptiness and counts, never tones, which
+    /// the frame tests pin.
+    fn prow(text: &str) -> Vec<CellSeg> {
+        vec![CellSeg::plain(text.to_string(), Tone::Text)]
     }
 
     fn state_on_agents() -> HomeState {
@@ -4956,11 +4981,19 @@ mod tests {
         // pane joins after Limits. Tab never parks focus where no
         // rule or cursor can show.
         let doc = fixture_doc();
+        // Focus probes size emptiness only: plain rows stand in for
+        // laid-out pane rows, which the frame tests pin.
         let peek_open = vec![
-            "Peek: repo-b#7 worker running (following)".to_string(),
-            "19:40:00 curve summary written".to_string(),
+            vec![CellSeg::plain(
+                "Peek: repo-b#7 worker running (following)".to_string(),
+                Tone::Text,
+            )],
+            vec![CellSeg::plain(
+                "19:40:00 curve summary written".to_string(),
+                Tone::Text,
+            )],
         ];
-        let closed: &[String] = &[];
+        let closed: &[Vec<CellSeg>] = &[];
         let mut state = HomeState::default();
         let mut selected = None;
         assert_eq!(state.focus, Pane::NeedsYou);
@@ -5118,8 +5151,14 @@ mod tests {
         // reads the same peek lines the probe sized.
         let doc = fixture_doc();
         let peek_open = vec![
-            "Peek: repo-b#7 worker running (following)".to_string(),
-            "19:40:00 curve summary written".to_string(),
+            vec![CellSeg::plain(
+                "Peek: repo-b#7 worker running (following)".to_string(),
+                Tone::Text,
+            )],
+            vec![CellSeg::plain(
+                "19:40:00 curve summary written".to_string(),
+                Tone::Text,
+            )],
         ];
         for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
             for open in [false, true] {
@@ -5127,7 +5166,7 @@ mod tests {
                 state.view_width = width as usize;
                 state.view_height = height as usize;
                 let mut selected = Some("agent-b2".to_string());
-                let peek: &[String] = if open { &peek_open } else { &[] };
+                let peek: &[Vec<CellSeg>] = if open { &peek_open } else { &[] };
                 for action in [
                     Action::FocusNext,
                     Action::JumpPeek,
@@ -5844,9 +5883,17 @@ mod tests {
 
     /// The sweep peek pane: a title plus thirty body lines, so the
     /// scrolled offsets 0 to end all draw distinctly.
-    fn sweep_peek() -> Vec<String> {
-        let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
-        peek.extend((0..30).map(|n| format!("19:40:{n:02} sweep tail line {n}")));
+    fn sweep_peek() -> Vec<Vec<CellSeg>> {
+        let mut peek = vec![vec![CellSeg::plain(
+            "Peek: repo-a#900 worker (following)".to_string(),
+            Tone::Text,
+        )]];
+        peek.extend((0..30).map(|n| {
+            vec![CellSeg::plain(
+                format!("19:40:{n:02} sweep tail line {n}"),
+                Tone::Text,
+            )]
+        }));
         peek
     }
 
@@ -5861,7 +5908,7 @@ mod tests {
         focus: Pane,
         need_cursor: usize,
         selected: Option<&str>,
-        peek_full: &[String],
+        peek_full: &[Vec<CellSeg>],
         peek_scroll: usize,
         width: usize,
         height: u16,
@@ -5875,7 +5922,7 @@ mod tests {
         // The rows arrive unscrolled the way the draw path assembles
         // them: the title rides first with the full body behind it,
         // the offset alongside naming the rows hidden above.
-        let peek: Vec<String> = peek_full.to_vec();
+        let peek: Vec<Vec<CellSeg>> = peek_full.to_vec();
         let peek_total = peek_full.len().saturating_sub(1);
         let state = HomeState {
             focus,
@@ -8034,8 +8081,8 @@ mod tests {
         // shows at the fresh top and with the tail visible.
         let doc = fixture_doc();
         for len in 1..=60usize {
-            let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
-            peek.extend((0..len).map(|n| format!("19:40:{n:02} tail line {n}")));
+            let mut peek = vec![prow("Peek: repo-a#900 worker (following)")];
+            peek.extend((0..len).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
             for height in [12u16, 24, 40] {
                 let state = HomeState {
                     focus: Pane::Peek,
@@ -8145,8 +8192,8 @@ mod tests {
         // tail: slicing with `min(len)` reads past the end and draws
         // an empty peek pane on Home until the next scroll key.
         let doc = fixture_doc();
-        let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
-        peek.extend((0..20).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut peek = vec![prow("Peek: repo-a#900 worker (following)")];
+        peek.extend((0..20).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
         let state = HomeState {
             focus: Pane::Peek,
             ..HomeState::default()
@@ -8198,8 +8245,8 @@ mod tests {
         // frame keeps `following` with a cut tail until the person
         // scrolls, never `scrolled` with zero above.
         let doc = fixture_doc();
-        let mut peek = vec!["Peek: repo-a#900 worker (following)".to_string()];
-        peek.extend((0..20).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut peek = vec![prow("Peek: repo-a#900 worker (following)")];
+        peek.extend((0..20).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
         let state = HomeState {
             focus: Pane::Peek,
             ..HomeState::default()
@@ -8248,8 +8295,8 @@ mod tests {
         // top. The split column reads `┴` (`+` in ASCII) on the
         // joining row, closing the pair above, in both glyph sets.
         let doc = fixture_doc();
-        let mut peek = vec!["Peek: repo-a#41 worker (following)".to_string()];
-        peek.extend((0..3).map(|n| format!("19:40:0{n} tail line {n}")));
+        let mut peek = vec![prow("Peek: repo-a#41 worker (following)")];
+        peek.extend((0..3).map(|n| prow(&format!("19:40:0{n} tail line {n}"))));
         for ascii in [false, true] {
             // `za` unfolds the ended agent first: no fold label, no
             // scroll counts, so the pair shares its bottom row.
@@ -8307,10 +8354,10 @@ mod tests {
     #[test]
     fn probe_numbers() {
         let doc = fixture_doc();
-        let mut long = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        long.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
-        let mut short = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        short.extend((0..3).map(|n| format!("19:40:0{n} tail line {n}")));
+        let mut long = vec![prow("Peek: repo-b#7 worker running (following)")];
+        long.extend((0..40).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
+        let mut short = vec![prow("Peek: repo-b#7 worker running (following)")];
+        short.extend((0..3).map(|n| prow(&format!("19:40:0{n} tail line {n}"))));
         for (width, height, focus, fold, peek) in [
             (80u16, 24u16, Pane::NeedsYou, true, "closed"),
             (80u16, 24u16, Pane::Agents, false, "long"),
@@ -8321,7 +8368,7 @@ mod tests {
             (120u16, 40u16, Pane::Agents, true, "long"),
             (100u16, 10u16, Pane::NeedsYou, true, "closed"),
         ] {
-            let lines: &[String] = match peek {
+            let lines: &[Vec<CellSeg>] = match peek {
                 "long" => &long,
                 "short" => &short,
                 _ => &[],
@@ -8829,10 +8876,10 @@ mod tests {
         // so the joined screen cannot prove every agent row fits.
         // The peek takes only what is left.
         let doc = fixture_doc();
-        let mut long = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        long.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
-        let mut short = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        short.extend((0..3).map(|n| format!("19:40:0{n} tail line {n}")));
+        let mut long = vec![prow("Peek: repo-b#7 worker running (following)")];
+        long.extend((0..40).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
+        let mut short = vec![prow("Peek: repo-b#7 worker running (following)")];
+        short.extend((0..3).map(|n| prow(&format!("19:40:0{n} tail line {n}"))));
         for (width, height) in [(80u16, 24u16), (120, 40)] {
             for fold in [false, true] {
                 for (kind, peek) in [("short", &short), ("long", &long)] {
@@ -8842,7 +8889,7 @@ mod tests {
                             fold_ended: fold,
                             ..HomeState::default()
                         };
-                        let lines: &[String] = if open { peek } else { &[] };
+                        let lines: &[Vec<CellSeg>] = if open { peek } else { &[] };
                         let frame = home_frame(
                             &state,
                             Some(&doc),
@@ -8902,10 +8949,10 @@ mod tests {
         // the ended count folds into the pair border; unfolded, the
         // live rows scroll under the cursor instead.
         let doc = fixture_doc();
-        let mut long = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        long.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
-        let mut short = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        short.extend((0..3).map(|n| format!("19:40:0{n} tail line {n}")));
+        let mut long = vec![prow("Peek: repo-b#7 worker running (following)")];
+        long.extend((0..40).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
+        let mut short = vec![prow("Peek: repo-b#7 worker running (following)")];
+        short.extend((0..3).map(|n| prow(&format!("19:40:0{n} tail line {n}"))));
         for fold in [false, true] {
             for (kind, peek) in [("short", &short), ("long", &long)] {
                 let state = HomeState {
@@ -8998,8 +9045,8 @@ mod tests {
         // folded-ended row too, so the folded line reads as hidden
         // beside the fold label that names its unfold key.
         let doc = fixture_doc();
-        let mut peek = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        peek.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut peek = vec![prow("Peek: repo-b#7 worker running (following)")];
+        peek.extend((0..40).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
         let state = HomeState {
             focus: Pane::Agents,
             ..HomeState::default()
@@ -9044,8 +9091,8 @@ mod tests {
         // width never draws. Exactly one focus rule rides the screen
         // after every key.
         let doc = fixture_doc();
-        let mut peek = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        peek.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut peek = vec![prow("Peek: repo-b#7 worker running (following)")];
+        peek.extend((0..40).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
         let mut state = HomeState {
             focus: Pane::Agents,
             view_width: 60,
@@ -9137,15 +9184,15 @@ mod tests {
         // read the same lists: every drawn pane keeps at least its
         // title and a row, and exactly one focus rule shows.
         let doc = fixture_doc();
-        let mut peek = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        peek.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut peek = vec![prow("Peek: repo-b#7 worker running (following)")];
+        peek.extend((0..40).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
         for open in [true, false] {
             let state = HomeState {
                 focus: Pane::Agents,
                 fold_ended: false,
                 ..HomeState::default()
             };
-            let lines: &[String] = if open { &peek } else { &[] };
+            let lines: &[Vec<CellSeg>] = if open { &peek } else { &[] };
             let frame = home_frame(
                 &state,
                 Some(&doc),
@@ -9226,6 +9273,7 @@ mod tests {
                 lines: (0..3)
                     .map(|n| PeekLine {
                         at: format!("19:40:0{n}"),
+                        kind: String::new(),
                         text: format!("tail line {n}"),
                     })
                     .collect(),
@@ -9260,7 +9308,7 @@ mod tests {
                 app.home.focus = *focus;
                 app.home.view_width = width as usize;
                 app.home.view_height = height as usize;
-                let peek = crate::peek::render_full(
+                let peek = crate::peek::render_full_rows(
                     &app.peek,
                     app.snapshot.as_ref(),
                     width as usize,
@@ -9359,11 +9407,11 @@ mod tests {
         // Limits always carries its rule, and a hidden Limits draws
         // nothing at all.
         let doc = fixture_doc();
-        let mut long = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        long.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
-        let mut short = vec!["Peek: repo-b#7 worker running (following)".to_string()];
-        short.extend((0..3).map(|n| format!("19:40:0{n} tail line {n}")));
-        let empty: Vec<String> = Vec::new();
+        let mut long = vec![prow("Peek: repo-b#7 worker running (following)")];
+        long.extend((0..40).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
+        let mut short = vec![prow("Peek: repo-b#7 worker running (following)")];
+        short.extend((0..3).map(|n| prow(&format!("19:40:0{n} tail line {n}"))));
+        let empty: Vec<Vec<CellSeg>> = Vec::new();
         for width in [40u16, 50, 60, 70, 79, 80, 99, 100, 119, 120] {
             for height in 12..=24u16 {
                 for focus in [Pane::NeedsYou, Pane::Agents, Pane::Limits, Pane::Peek] {

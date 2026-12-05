@@ -664,13 +664,32 @@ pub const UNKNOWN_AGENT: &str = "this agent is no longer listed";
 /// tail marker, shown instead of hiding the cut.
 pub const PEEK_TRUNCATED: &str = "Older lines are in the session file.";
 
+/// The agent view's peek pane title: `Peek: <activity> (following)`
+/// or the paused word. A finished agent reads `ended` instead of the
+/// follow word, like the shared peek title: it will never write
+/// again. The agent header above already names the ref, role, status,
+/// model and stage, so the pane leads with the activity phrase
+/// instead of repeating them; a missing activity reads the empty
+/// dot, never the raw doing and never the role.
+pub fn peek_activity_title(activity: &str, following: bool, ended: bool) -> String {
+    let word = if ended {
+        PEEK_ENDED
+    } else if following {
+        FOLLOWING
+    } else {
+        PEEK_HELD
+    };
+    format!("Peek: {activity} ({word})")
+}
 /// The follow word for a finished agent (ended, failed, lost):
 /// the peek session is over, so the title says `ended` instead of
 /// the following or held word. A finished agent is never followed.
 pub const PEEK_ENDED: &str = "ended";
 
-/// The peek pane title for a target: `Peek: repo-a#41 worker
-/// running model-x (following)` or the paused word (T3). The status
+/// The target-naming peek title: `Peek: repo-a#41 worker running
+/// model-x (following)` or the paused word. It names where a failed,
+/// missed or undocumented peek points; a shown document titles the
+/// activity phrase instead (see [`crate::peek`] title). The status
 /// word and the model come from the snapshot row and ride along so
 /// the title names what the pane shows. A finished agent reads
 /// `ended` and drops the following state entirely: neither

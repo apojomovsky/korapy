@@ -2120,7 +2120,7 @@ def check_backfill(view, journal_tail) -> list[Check]:
     """The `backfill` attention row: enabled or not, last pass, quiet streak.
 
     No view means no row. An error view fails naming it. A disabled
-    backfill reads ok (held tickets wait for a human). An enabled one
+    backfill reads ok (held tickets wait for the maintainer). An enabled one
     reads ok naming the last pass's release count and the daily bound
     with its count, and warns when the last `BACKFILL_QUIET_PASSES`
     summaries released nothing while the latest shows held tickets
@@ -2148,7 +2148,7 @@ def check_backfill(view, journal_tail) -> list[Check]:
             Check(
                 "backfill",
                 "ok",
-                "backfill disabled: held tickets wait for a human"
+                "backfill disabled: held tickets wait for the maintainer"
                 " (enable `drive.backfill.enabled` to release them into the release room)",
                 "",
             )

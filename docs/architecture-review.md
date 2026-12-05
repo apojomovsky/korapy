@@ -331,7 +331,7 @@ Source: A7. Evidence: VERIFIED `drive.py:finish`: decision events are buffered a
 
 ##### AR-19. A transient fork-lookup failure makes a pull request permanently external
 
-Source: A9. Evidence: VERIFIED `github/tracker.py:_from_fork`: any `TrackerError` or `ValueError` on `pulls/{n}` reads as a fork. VERIFIED `board.py`: external is "once set" and every writer refuses external rows. MEASURED: 0 such rows today. Scenario: a rate-limited feed (likely under AR-6) flags an operator's PR external for good; writes are refused until a human edits the database. Smallest fix: on an unreadable fork status, raise and keep the cursor so the item is re-read next pass; never persist a guess.
+Source: A9. Evidence: VERIFIED `github/tracker.py:_from_fork`: any `TrackerError` or `ValueError` on `pulls/{n}` reads as a fork. VERIFIED `board.py`: external is "once set" and every writer refuses external rows. MEASURED: 0 such rows today. Scenario: a rate-limited feed (likely under AR-6) flags an operator's PR external for good; writes are refused until the maintainer edits the database. Smallest fix: on an unreadable fork status, raise and keep the cursor so the item is re-read next pass; never persist a guess.
 
 ##### AR-20. Quota is gated per provider, but providers meter per model family
 

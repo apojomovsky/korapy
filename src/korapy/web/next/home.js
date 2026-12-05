@@ -66,7 +66,7 @@ function safeHash(href, fallback) {
 }
 
 // Presentation order for Running now: running work first, then quiet,
-// then the ones needing the human, failed last. Ended rows never reach
+// then the ones needing the maintainer, failed last. Ended rows never reach
 // the list; they fold into one line. The status word itself comes from
 // the server, read through the shared reader in the agent pane module.
 const STATUS_RANK = { running: 0, quiet: 1, lost: 2, failed: 3 };

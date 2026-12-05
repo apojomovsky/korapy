@@ -1,4 +1,4 @@
-"""The ticket lint: five earned rules over a ticket draft or issue.
+"""The ticket lint: six earned rules over a ticket draft or issue.
 
 Each rule traces to an incident in `docs/ticketing.md` (the boy-scout
 rule: an incident that exposes a gap ships its rule and its check
@@ -33,7 +33,7 @@ SCHEMA_VERSION = 1
 
 #: The lint rules, in report order. `docs/ticketing.md` carries one
 #: `## Rn` section per rule; the agreement test pins the two together.
-RULES = ("R1", "R2", "R3", "R4", "R5")
+RULES = ("R1", "R2", "R3", "R4", "R5", "R6")
 
 #: One short name per rule for the text and JSON reports.
 RULE_NAMES = {
@@ -42,6 +42,7 @@ RULE_NAMES = {
     "R3": "dependencies",
     "R4": "acceptance",
     "R5": "pickup",
+    "R6": "terms",
 }
 
 #: The issue types the loop picks up. Anything else (a question, a
@@ -498,6 +499,38 @@ def check_r5(*, labels=(), priority="", milestone=None) -> Finding | None:
     )
 
 
+#: The old term for the maintainer: the article `the` or `a` directly
+#: followed by the word `human`. A trailing `readable`, `view` or
+#: `factor` never counts (`human-readable` output and the printed
+#: `human view` name no person). Reads the text outside fenced code
+#: and inline code, the way the marker scan reads it, so quoting the
+#: term never flags it.
+_HUMAN_RE = re.compile(r"(?i)\b(the|a)\s+human\b(?![\s-]+(?:readable|view|factor)\b)")
+
+
+def check_r6(body) -> Finding | None:
+    """The R6 old-term finding, or None when the body names no person as human.
+
+    Every `the human` or `a human` is listed with its line number: the
+    person who owns the project is the maintainer, never the human.
+    """
+    hits = []
+    for lineno, (line, outside) in enumerate(prose.split_outside_fences(body or ""), start=1):
+        if not outside:
+            continue
+        for match in _HUMAN_RE.finditer(prose.body_text_outside_code(line)):
+            hits.append(f"`{match.group(0)}` (line {lineno})")
+    if not hits:
+        return None
+    return Finding(
+        "R6",
+        "old term for the maintainer: "
+        + "; ".join(dict.fromkeys(hits))
+        + "; write `the maintainer`",
+        "call the person the maintainer, never the human (see docs/ticketing.md R6)",
+    )
+
+
 def lint(
     body,
     *,
@@ -540,6 +573,10 @@ def lint(
             found.append(hit)
     if "R5" in selected:
         hit = check_r5(labels=labels, priority=priority, milestone=milestone)
+        if hit is not None:
+            found.append(hit)
+    if "R6" in selected:
+        hit = check_r6(text)
         if hit is not None:
             found.append(hit)
     return found
@@ -648,7 +685,7 @@ def cmd_lint(args: argparse.Namespace, *, tracker=None) -> int:
             return USAGE
         # A draft file carries no labels or milestone, so R5 has nothing
         # to read; R2 needs the repo to resolve against.
-        rules = ["R1", "R3", "R4"] + (["R2"] if repo else [])
+        rules = ["R1", "R3", "R4", "R6"] + (["R2"] if repo else [])
         if "R2" in rules and tracker is None:
             tracker = _production_tracker()
         try:

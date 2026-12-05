@@ -37,7 +37,7 @@
 | [`32-focus-and-critical-path.md`](32-focus-and-critical-path.md) | a declared top priority (focus) that shapes scheduling along the critical path and keeps milestones honest, and the tickets to build it |
 | [`architecture-review.md`](architecture-review.md) | the architecture review: 39 ranked findings across reliability, performance, security, operability, maintainability, tests and product, what must not change, a roadmap in waves, and the decisions it needs |
 | [`guide.md`](guide.md) | the operator's guide: running korapy on one host and driving a fleet with it |
-| [`ticketing.md`](ticketing.md) | the ticketing rules: five earned rules with their incidents, the supported dependency syntax, and the filing gate |
+| [`ticketing.md`](ticketing.md) | the ticketing rules: six earned rules with their incidents, the supported dependency syntax, and the filing gate |
 | [`adr/`](adr/) | decision records |
 
 Each numbered doc carries a `Status` line from a small vocabulary: `built` (the subject ships), `partly built` (what ships and what remains), `design` (no product code ships with that doc). `00-design.md` is the overview; per-slice build state lives on each numbered doc. `01-onboarding.md` records decisions (the R1 to R7 requirements and what each one settled) alongside the flow they shape. New decision records go in `adr/`.

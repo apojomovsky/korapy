@@ -382,6 +382,7 @@ pub fn strip_peek(mut doc: PeekDoc) -> PeekDoc {
     for line in &mut doc.lines {
         line.text = crate::render::clean(&line.text);
         line.at = crate::render::clean(&line.at);
+        line.kind = crate::render::clean(&line.kind);
     }
     doc
 }
@@ -534,7 +535,7 @@ mod tests {
 
     #[test]
     fn peek_strips_control_bytes() {
-        let body = "{\"peek\":{\"state\":\"ready\",\"lines\":[{\"at\":\"t\\u0007\",\"text\":\"a\\u001bb\\u0000c\"}],\"truncated\":false}}";
+        let body = "{\"peek\":{\"state\":\"ready\",\"lines\":[{\"at\":\"t\\u0007\",\"kind\":\"ba\\u001bsh\",\"text\":\"a\\u001bb\\u0000c\"}],\"truncated\":false}}";
         let (addr, handle) = fake_server(response(
             "200 OK",
             &[("Content-Type", "application/json")],
@@ -544,6 +545,7 @@ mod tests {
         let doc = client.peek("repo-a", 41, Some("worker"), None).unwrap();
         assert_eq!(doc.lines[0].text, "abc");
         assert!(!doc.lines[0].at.contains('\u{7}'));
+        assert_eq!(doc.lines[0].kind, "bash");
         handle.join().unwrap();
     }
 
