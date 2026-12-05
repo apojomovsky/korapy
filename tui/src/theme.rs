@@ -294,47 +294,6 @@ pub fn hex_to_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     Some((channel(0)?, channel(2)?, channel(4)?))
 }
 
-/// The 256-palette cube levels: the real palette steps, not a
-/// uniform split.
-const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-
-/// The pure nearest-match from a hex token to the 256 palette: the
-/// closest of the 6x6x6 cube and the 24-step grey ramp (232 to 255),
-/// compared by squared distance in RGB space. Returns `None` for a
-/// malformed token instead of guessing.
-pub fn nearest_256(hex: &str) -> Option<u8> {
-    let (r, g, b) = hex_to_rgb(hex)?;
-    let nearest_level = |c: u8| {
-        CUBE_LEVELS
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, &level)| level.abs_diff(c))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
-    };
-    let (cr, cg, cb) = (nearest_level(r), nearest_level(g), nearest_level(b));
-    let cube = (
-        16 + 36 * cr + 6 * cg + cb,
-        CUBE_LEVELS[cr],
-        CUBE_LEVELS[cg],
-        CUBE_LEVELS[cb],
-    );
-    // The grey ramp: 24 steps from 8 in tens.
-    let avg = (u16::from(r) + u16::from(g) + u16::from(b)) / 3;
-    let grey_step = ((i32::from(avg) - 8 + 5) / 10).clamp(0, 23) as usize;
-    let grey_level = 8 + 10 * grey_step as u8;
-    let grey = (232 + grey_step, grey_level, grey_level, grey_level);
-    let dist = |candidate: (usize, u8, u8, u8)| {
-        let (_, lr, lg, lb) = candidate;
-        let dr = i32::from(lr) - i32::from(r);
-        let dg = i32::from(lg) - i32::from(g);
-        let db = i32::from(lb) - i32::from(b);
-        dr * dr + dg * dg + db * db
-    };
-    let (index, _, _, _) = if dist(grey) < dist(cube) { grey } else { cube };
-    Some(index as u8)
-}
-
 /// The string environment the colour decision reads: `NO_COLOR`,
 /// `COLORTERM` and `COLORFGBG`. Tests build this directly; production
 /// reads it once through [`ColorEnv::from_std`].
@@ -515,6 +474,42 @@ pub fn query_background_color(
         Some(reply) => parse_osc11_reply(&reply),
         None => OscAnswer::Unknown,
     }
+}
+
+/// Whether `byte` can extend `prefix` toward a genuine OSC 11
+/// background reply: the exact `ESC ] 1 1 ;` header, then the colour
+/// (`rgb:`-style lead letters, hex runs, `:` and `/`), closed by BEL
+/// or `ESC \`. The reply reader stops at the first byte that cannot,
+/// so a keypress typed mid-query is stashed for the event loop
+/// instead of corrupting the reply read and being eaten by it. A
+/// `q` (or any letter outside the colour lead) after the header is
+/// such a byte; an `ESC` in content position only continues toward
+/// the `ESC \` close, decided by the byte after it.
+pub fn osc11_continues(prefix: &[u8], byte: u8) -> bool {
+    const HEADER: &[u8] = b"\x1b]11;";
+    if prefix.len() < HEADER.len() {
+        let mut full = prefix.to_vec();
+        full.push(byte);
+        return HEADER.starts_with(&full);
+    }
+    if prefix.last() == Some(&0x1b) {
+        return byte == b'\\';
+    }
+    matches!(
+        byte,
+        0x07 | 0x1b
+            | b'0'..=b'9'
+            | b'a'..=b'f'
+            | b'A'..=b'F'
+            | b':'
+            | b'/'
+            | b'r'
+            | b'g'
+            | b'i'
+            | b'R'
+            | b'G'
+            | b'I'
+    )
 }
 
 /// Parse an OSC 11 background reply (`ESC ] 11 ; rgb:RRRR/GGGG/BBBB`
@@ -926,6 +921,33 @@ mod tests {
     }
 
     #[test]
+    fn only_reply_bytes_continue_an_osc11_read() {
+        // The exact header builds byte by byte; anything else at
+        // any header position is a keypress, not a reply.
+        assert!(osc11_continues(b"", 0x1b));
+        assert!(!osc11_continues(b"", b'q'));
+        assert!(osc11_continues(b"\x1b", b']'));
+        assert!(!osc11_continues(b"\x1b", b'['));
+        assert!(osc11_continues(b"\x1b]1", b'1'));
+        assert!(!osc11_continues(b"\x1b]1", b'q'));
+        assert!(osc11_continues(b"\x1b]11", b';'));
+        // Past the header the colour lead, hex, `:` and `/` read;
+        // the review's `q` mid-query does not.
+        let head = b"\x1b]11;";
+        assert!(osc11_continues(head, b'r'));
+        assert!(osc11_continues(b"\x1b]11;rgb", b':'));
+        assert!(osc11_continues(b"\x1b]11;rgb:f", b'f'));
+        assert!(osc11_continues(b"\x1b]11;rgb:ff", b'/'));
+        assert!(!osc11_continues(b"\x1b]11;rgb:ff", b'q'));
+        // BEL and the `ESC \` close read; an `ESC` in content
+        // position only continues toward `\`, decided next byte.
+        assert!(osc11_continues(b"\x1b]11;rgb:ff/ff/ff", 0x07));
+        assert!(osc11_continues(b"\x1b]11;rgb:ff/ff/ff", 0x1b));
+        assert!(osc11_continues(b"\x1b]11;rgb:ff/ff/ff\x1b", b'\\'));
+        assert!(!osc11_continues(b"\x1b]11;rgb:ff/ff/ff\x1b", b'A'));
+    }
+
+    #[test]
     fn a_waiting_keypress_skips_the_query_instead_of_being_eaten() {
         use std::cell::Cell;
         // Input already pending: no write, no read, no answer.
@@ -1079,23 +1101,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn nearest_match_searches_the_cube_and_the_grey_ramp() {
-        assert_eq!(nearest_256("#000000"), Some(16));
-        assert_eq!(nearest_256("#ffffff"), Some(231));
-        assert_eq!(nearest_256("#ff0000"), Some(196));
-        // The grey ramp (232 to 255), which the old cube-only match
-        // never searched: the old text tokens land here now.
-        for grey in ["#8a8f98", "#b4b9c2", "#4a5059", "#6e7781", "#918e86"] {
-            let index = nearest_256(grey).expect("a grey matches");
-            assert!(
-                (232..=255).contains(&index),
-                "{grey} lands on the grey ramp, got {index}"
-            );
-        }
-        assert_eq!(nearest_256("nope"), None);
-        assert_eq!(nearest_256("#12345"), None);
     }
 }

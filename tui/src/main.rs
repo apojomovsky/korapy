@@ -554,6 +554,86 @@ fn decode_key(key: crossterm::event::KeyEvent) -> Option<String> {
     }
 }
 
+/// Decode bytes the OSC 11 reader stashed (a keypress typed while
+/// the background query was in flight) into the key-table strings
+/// the event loop folds. The byte twin of [`decode_key`]: single
+/// printables and the control bytes map one to one, `ESC [` and
+/// `ESC O` runs map to their key, and anything the version 1 table
+/// never names (Alt chords, function keys, `Left`) reads as no key,
+/// exactly like its twin. An unrecognised byte drops on its own, so
+/// one strange byte never swallows the keys behind it.
+fn stashed_keys(bytes: &[u8]) -> Vec<String> {
+    fn control(byte: u8) -> Option<String> {
+        match byte {
+            0x0d => Some("Enter".to_string()),
+            0x09 => Some("Tab".to_string()),
+            0x7f => Some("Backspace".to_string()),
+            0x03 => Some("Ctrl-C".to_string()),
+            0x04 => Some("Ctrl-d".to_string()),
+            0x15 => Some("Ctrl-u".to_string()),
+            0x20..=0x7e => Some((byte as char).to_string()),
+            _ => None,
+        }
+    }
+    fn utf8_len(lead: u8) -> usize {
+        if lead & 0x80 == 0 {
+            1
+        } else if lead & 0xe0 == 0xc0 {
+            2
+        } else if lead & 0xf0 == 0xe0 {
+            3
+        } else if lead & 0xf8 == 0xf0 {
+            4
+        } else {
+            1
+        }
+    }
+    let mut keys = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == 0x1b {
+            let rest = &bytes[at + 1..];
+            let run = rest
+                .first()
+                .is_some_and(|kind| *kind == b'[' || *kind == b'O');
+            let mut end = 1;
+            while run && end < rest.len() && end < 6 && !(0x40..=0x7e).contains(&rest[end]) {
+                end += 1;
+            }
+            if run && end < rest.len() {
+                match rest[end] {
+                    b'A' => keys.push("Up".to_string()),
+                    b'B' => keys.push("Down".to_string()),
+                    b'Z' => keys.push("Shift-Tab".to_string()),
+                    _ => {}
+                }
+                at += 1 + end + 1;
+            } else {
+                // A lone ESC, or a sequence cut short when the query
+                // stopped: the ESC still reads, and the live tail (or
+                // the next byte below) follows on its own.
+                keys.push("Esc".to_string());
+                at += 1;
+            }
+            continue;
+        }
+        let len = utf8_len(bytes[at]).min(bytes.len() - at);
+        match std::str::from_utf8(&bytes[at..at + len]) {
+            Ok(text) => {
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(one), None) if !one.is_control() => keys.push(one.to_string()),
+                    (Some(one), None) => keys.extend(control(one as u8)),
+                    _ => {}
+                }
+                at += len;
+            }
+            Err(_) => at += 1,
+        }
+    }
+    keys
+}
+
 /// The input thread: keypresses into the one channel. Raw mode (held
 /// by the terminal guard) turns `Ctrl-C` into a key event instead of
 /// a signal, so the core's `QuitNow` arm always quits at once.
@@ -668,47 +748,106 @@ fn write_osc11_query() {
     let _ = std::io::stdout().flush();
 }
 
-/// Read the OSC 11 reply with a 100 ms budget: one unbuffered byte
-/// per ready poll, stopping at the completed reply, at a byte that
-/// cannot start one, or at the timeout. `Stdin`'s own buffer would
-/// read ahead past the reply and eat a keypress meant for the event
-/// loop, so the bytes come straight off fd 0 instead.
-fn read_osc11_reply(timeout: Duration) -> Option<String> {
-    use std::os::unix::io::FromRawFd;
+/// One buffered OSC 11 read: the reply text when the terminal sent
+/// a complete one, and the keypress bytes stashed for the event loop
+/// when a keypress landed mid-query instead.
+struct OscRead {
+    reply: Option<String>,
+    stashed: Vec<u8>,
+}
+
+/// Read the OSC 11 reply with a 100 ms budget over the injected
+/// input: one unbuffered byte per ready poll, stopping at the
+/// completed reply, at the timeout, or at the first byte that cannot
+/// continue one (a mid-query keypress, decided by
+/// [`theme::osc11_continues`]). That byte and its same-burst tail are
+/// stashed, never appended: the query falls back to dark and the
+/// event loop still sees the keypress.
+fn read_osc11_reply_with(
+    timeout: Duration,
+    poll: &dyn Fn(Duration) -> bool,
+    read_byte: &dyn Fn() -> Option<u8>,
+) -> OscRead {
     let deadline = std::time::Instant::now() + timeout;
     let mut out: Vec<u8> = Vec::new();
+    let mut stashed: Vec<u8> = Vec::new();
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        if !crossterm::event::poll(remaining).unwrap_or(false) {
+        if !poll(remaining) {
             break;
         }
-        let mut byte = [0u8; 1];
-        let read = unsafe {
-            let mut fd = std::fs::File::from_raw_fd(0);
-            let read = std::io::Read::read(&mut fd, &mut byte).unwrap_or(0);
-            std::mem::forget(fd);
-            read
+        let Some(byte) = read_byte() else {
+            break;
         };
-        if read == 0 {
+        if !theme::osc11_continues(&out, byte) {
+            // A keypress, not a reply byte: a trailing ESC the read
+            // already holds opened it (a genuine reply holds an ESC
+            // only before its `\` close, which `byte` would have
+            // continued), so both ride to the event loop and no reply
+            // parses from the fragment.
+            if out.last() == Some(&0x1b) {
+                stashed.push(0x1b);
+                out.pop();
+            }
+            stashed.push(byte);
+            // The rest of the same keypress burst (an arrow's tail)
+            // is already waiting when the burst arrived together:
+            // only immediately-ready bytes join, capped, so a paste
+            // can never stall startup. Anything later stays in the
+            // tty buffer for the input thread.
+            while stashed.len() < 8 && poll(Duration::ZERO) {
+                match read_byte() {
+                    Some(tail) => stashed.push(tail),
+                    None => break,
+                }
+            }
+            out.clear();
             break;
         }
-        out.push(byte[0]);
+        out.push(byte);
         let text = String::from_utf8_lossy(&out);
         if text.contains('\x07') || text.contains("\x1b\\") {
             break;
         }
-        if out.len() > 64 || !text.starts_with('\x1b') {
+        if out.len() > 64 {
             break;
         }
     }
-    if out.is_empty() {
+    let reply = if out.is_empty() {
         None
     } else {
         Some(String::from_utf8_lossy(&out).into_owned())
-    }
+    };
+    OscRead { reply, stashed }
+}
+
+/// The production OSC 11 read: `Stdin`'s own buffer would read ahead
+/// past the reply and eat a keypress meant for the event loop, so
+/// the bytes come straight off fd 0 instead, polled through
+/// crossterm like the event loop polls them.
+fn read_osc11_reply(timeout: Duration) -> OscRead {
+    use std::os::unix::io::FromRawFd;
+    read_osc11_reply_with(
+        timeout,
+        &|wait| crossterm::event::poll(wait).unwrap_or(false),
+        &|| {
+            let mut byte = [0u8; 1];
+            let read = unsafe {
+                let mut fd = std::fs::File::from_raw_fd(0);
+                let read = std::io::Read::read(&mut fd, &mut byte).unwrap_or(0);
+                std::mem::forget(fd);
+                read
+            };
+            if read == 0 {
+                None
+            } else {
+                Some(byte[0])
+            }
+        },
+    )
 }
 
 /// Resolve the startup colour once: the pure decision over the
@@ -716,22 +855,30 @@ fn read_osc11_reply(timeout: Duration) -> Option<String> {
 /// the theme still undecided) the OSC 11 background query before
 /// the event loop starts, then the final decision with the answer.
 /// The query runs only when both standard streams are terminals, so
-/// a pipe or a test run never waits on it. Returns the decision and
-/// the stored `:theme auto` answer beside it.
-fn startup_color(color_flag: &str, theme_flag: &str) -> (theme::ColorChoice, Theme) {
+/// a pipe or a test run never waits on it. Returns the decision, the
+/// stored `:theme auto` answer beside it, and any keypress bytes the
+/// query stashed (the interactive loop replays them first, so a key
+/// typed mid-query is never eaten; `--plain` drops them with the
+/// loop it never runs).
+fn startup_color(color_flag: &str, theme_flag: &str) -> (theme::ColorChoice, Theme, Vec<u8>) {
     let env = theme::ColorEnv::from_std();
     let first = theme::decide_color(&env, color_flag, theme_flag, theme::OscAnswer::Unknown);
+    let stashed = std::cell::RefCell::new(Vec::new());
     let answer = if first.query_background
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
     {
-        theme::query_background_color(&poll_input_pending, &write_osc11_query, &read_osc11_reply)
+        theme::query_background_color(&poll_input_pending, &write_osc11_query, &|wait| {
+            let read = read_osc11_reply(wait);
+            stashed.borrow_mut().extend(read.stashed);
+            read.reply
+        })
     } else {
         theme::OscAnswer::Unknown
     };
     let choice = theme::decide_color(&env, color_flag, theme_flag, answer);
     let auto_theme = theme::decide_color(&env, color_flag, "auto", answer).theme;
-    (choice, auto_theme)
+    (choice, auto_theme, stashed.into_inner())
 }
 
 fn run_plain(
@@ -826,7 +973,7 @@ fn main() {
     // ASCII fallback with it. Nothing is persisted: every launch
     // re-reads the flags and the environment, then the stored `App`
     // facts carry the session.
-    let (choice, auto_theme) = startup_color(&config.color, &config.theme);
+    let (choice, auto_theme, stash) = startup_color(&config.color, &config.theme);
     let auto_ascii = theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
     if plain {
@@ -944,6 +1091,14 @@ fn main() {
     let _ = render::draw_home(&mut terminal, &app, config.ascii);
 
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
+    // A keypress typed during the OSC 11 background query never waits
+    // in the tty: the reader stashed its bytes instead of eating them,
+    // so they enter the event loop ahead of every live keypress.
+    for key in stashed_keys(&stash) {
+        if tx.send(Event::Key { key }).is_err() {
+            break;
+        }
+    }
     // T3: the worker's wake channel. The main loop pings it when the
     // peek ask changes or an explicit refresh parks, so the worker
     // re-evaluates at once; otherwise it sleeps on the receive with a
@@ -1151,6 +1306,98 @@ mod tests {
         assert_eq!(decode_key(key(Char('j'), KeyModifiers::ALT)), None);
         assert_eq!(decode_key(key(KeyCode::F(1), plain)), None);
         assert_eq!(decode_key(key(KeyCode::Left, plain)), None);
+    }
+
+    #[test]
+    fn stashed_bytes_decode_like_live_keys() {
+        // The byte twin of the key table above: printables and the
+        // control bytes map one to one, `ESC [` runs map to their
+        // key, and anything the table never names reads as no key.
+        for (bytes, want) in [
+            (b"q".as_slice(), vec!["q"]),
+            (b"j".as_slice(), vec!["j"]),
+            (b"\x1b".as_slice(), vec!["Esc"]),
+            (b"\r".as_slice(), vec!["Enter"]),
+            (b"\t".as_slice(), vec!["Tab"]),
+            (b"\x7f".as_slice(), vec!["Backspace"]),
+            (b"\x03".as_slice(), vec!["Ctrl-C"]),
+            (b"\x04".as_slice(), vec!["Ctrl-d"]),
+            (b"\x15".as_slice(), vec!["Ctrl-u"]),
+            (b"\x1b[A".as_slice(), vec!["Up"]),
+            (b"\x1b[B".as_slice(), vec!["Down"]),
+            (b"\x1b[Z".as_slice(), vec!["Shift-Tab"]),
+            (b"\x1b[D".as_slice(), vec![]),
+            (b"q\x1b[A".as_slice(), vec!["q", "Up"]),
+        ] {
+            assert_eq!(stashed_keys(bytes), want, "stashed {bytes:?} decodes");
+        }
+    }
+
+    /// Script the reader's two seams: `polls` answers each readiness
+    /// poll in order, `bytes` each byte read. The timeout never fires
+    /// (a long budget, scripted answers), so the script fully decides.
+    fn scripted_read(polls: Vec<bool>, bytes: Vec<u8>) -> OscRead {
+        use std::cell::RefCell;
+        let polls = RefCell::new(polls);
+        let bytes = RefCell::new(bytes);
+        read_osc11_reply_with(
+            Duration::from_secs(60),
+            &|_| polls.borrow_mut().remove(0),
+            &|| {
+                let mut held = bytes.borrow_mut();
+                if held.is_empty() {
+                    None
+                } else {
+                    Some(held.remove(0))
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn a_clean_reply_reads_whole_with_nothing_stashed() {
+        // A genuine burst (`ESC ] 1 1 ; rgb:...` closed by BEL)
+        // parses whole and stashes nothing.
+        let burst = b"\x1b]11;rgb:ffff/ffff/ffff\x07".to_vec();
+        let polls = vec![true; burst.len() + 1];
+        let read = scripted_read(polls, burst.clone());
+        assert_eq!(read.reply, Some(String::from_utf8(burst).unwrap()));
+        assert!(read.stashed.is_empty(), "a clean reply stashes nothing");
+        // The `ESC \` close reads the same way.
+        let burst = b"\x1b]11;rgb:0000/0000/0000\x1b\\".to_vec();
+        let polls = vec![true; burst.len() + 1];
+        let read = scripted_read(polls, burst.clone());
+        assert_eq!(read.reply, Some(String::from_utf8(burst).unwrap()));
+        assert!(read.stashed.is_empty(), "a clean reply stashes nothing");
+    }
+
+    #[test]
+    fn a_mid_query_keypress_is_stashed_not_eaten() {
+        // The review's failing case: `q` within the query window, no
+        // reply bytes at all. Nothing parses; the byte rides along.
+        let read = scripted_read(vec![true, false], vec![b'q']);
+        assert_eq!(read.reply, None);
+        assert_eq!(read.stashed, vec![b'q']);
+        assert_eq!(stashed_keys(&read.stashed), vec!["q"]);
+        // An arrow landing on an idle line: the burst reads whole
+        // through the zero-wait drain, and decodes to its key.
+        let read = scripted_read(vec![true, true, true, false], vec![0x1b, b'[', b'A']);
+        assert_eq!(read.reply, None);
+        assert_eq!(read.stashed, vec![0x1b, b'[', b'A']);
+        assert_eq!(stashed_keys(&read.stashed), vec!["Up"]);
+        // A keypress corrupting a partial reply: the reply fragment
+        // drops (no parse from it) and the keypress still rides.
+        let mut bytes = b"\x1b]11;rgb:ff".to_vec();
+        bytes.push(b'q');
+        let mut polls = vec![true; 12];
+        polls.push(false);
+        let read = scripted_read(polls, bytes);
+        assert_eq!(read.reply, None);
+        assert_eq!(read.stashed, vec![b'q']);
+        // A silent terminal: no poll ever fires, nothing stashes.
+        let read = scripted_read(vec![false], vec![]);
+        assert_eq!(read.reply, None);
+        assert!(read.stashed.is_empty());
     }
 
     /// A copy runner that blocks like a wedged tmux server: two

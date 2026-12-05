@@ -624,9 +624,9 @@ Semantic tokens (dark truecolor / 256, light truecolor / 256,
 16-colour mode never uses ANSI colours 0, 7, 8 or 15 (colour 8
 is the background on some themes, so text drawn in it vanishes);
 text is never forced to white. The 256 indices are fixed per tone
-above: the pure nearest-match function searches the 6x6x6 cube and
-the grey ramp (232 to 255), so no token lands on 231 (pure white)
-or a beige. The selection bar is the reverse of a neutral row with
+above, never derived at runtime: the grey tiers sit on the grey
+ramp (232 to 255), so no token lands on 231 (pure white) or a
+beige, pinned by tests. The selection bar is the reverse of a neutral row with
 the glyph cell keeping its hue; a search hit is warn reversed
 (reverse plus underline under `NO_COLOR`). A recommended option
 reads ok bold with `★` (the word "recommended" under `NO_COLOR`
