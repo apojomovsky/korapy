@@ -940,6 +940,20 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
         self.assertIsNone(green)
         self.assertEqual(len(calls), 3)
 
+    def test_empty_page_is_true_but_zero_total_defers_to_status(self):
+        """An empty check-runs page reads True; zero runs defer to status.
+
+        The page helper is vacuously green on an empty list, while the
+        gate maps zero runs across all pages to None: a posted success
+        still reads green, and only a head with no status signal either
+        reads as unknown (never pausing the gate).
+        """
+        self.assertTrue(ghforge._check_runs_green({"check_runs": []}, "acme/app"))
+        green, _ = self.run_branch(state="success", posted=1, runs=())
+        self.assertTrue(green)
+        unknown, _ = self.run_branch(state="pending", posted=0, runs=())
+        self.assertIsNone(unknown)
+
     def test_expected_without_statuses_defers_to_runs(self):
         green, _ = self.run_branch(state="expected", posted=0, runs=[("completed", "success")])
         self.assertTrue(green)
