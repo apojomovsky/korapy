@@ -955,9 +955,17 @@ fn round_detail(facts: &TicketFacts) -> String {
 /// review step hidden unless the project requires it. Times render
 /// in the snapshot's offset, like the step-1 ladder, so the two
 /// sources never disagree on the clock.
+///
+/// `agents` are the snapshot's agent rows for the same ticket: the
+/// server matches its agents under another repo spelling, so when
+/// the timeline says `unknown` for the worker or review step the
+/// snapshot rows fill it in (a running worker makes `Worker
+/// running` current, a running reviewer makes `Code review`
+/// current) instead of hiding a live row behind `?`.
 pub fn ladder_from_timeline(
     doc: &crate::model::TimelineDoc,
     tz_offset_s: Option<i64>,
+    agents: &[AgentFact],
 ) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     for row in &doc.steps {
@@ -1021,27 +1029,164 @@ pub fn ladder_from_timeline(
         }
         steps.push(step);
     }
+    fill_unknown_from_agents(&mut steps, agents, doc.as_of, tz_offset_s);
+    normalise_timeline(&mut steps);
     steps
+}
+
+/// The latest snapshot agent row in a role, like the step-1
+/// worker pick: the newest start wins.
+fn latest_agent_role<'a>(agents: &'a [AgentFact], role: &str) -> Option<&'a AgentFact> {
+    agents
+        .iter()
+        .filter(|agent| agent.role == role)
+        .max_by(|left, right| {
+            left.started_at
+                .unwrap_or(f64::NEG_INFINITY)
+                .total_cmp(&right.started_at.unwrap_or(f64::NEG_INFINITY))
+        })
+}
+
+/// The snapshot fill for one `unknown` timeline step from one
+/// agent row: a live row reads now, a failed or lost one failed,
+/// any other ended one done. The wording mirrors the step-1
+/// ladder, so the two sources never disagree on the words.
+fn agent_fill(
+    agent: &AgentFact,
+    role_word: &str,
+    as_of: f64,
+    tz_offset_s: Option<i64>,
+) -> (StepState, String, String, String) {
+    let doing = crate::render::clean(&agent.activity);
+    let doing = if doing.is_empty() {
+        "·".to_string()
+    } else {
+        doing
+    };
+    let by = if agent.started_by.is_empty() {
+        String::new()
+    } else {
+        format!(", started by {}", agent.started_by)
+    };
+    let when = match agent.started_at {
+        Some(_) => format!("~{}", clock_text(agent.started_at, tz_offset_s)),
+        None => "?".to_string(),
+    };
+    match agent.status.as_str() {
+        "running" | "quiet" => (
+            StepState::Now,
+            when,
+            crate::agents_view::format_running(agent.started_at, Some(as_of)),
+            format!("{doing}{by}"),
+        ),
+        "failed" | "lost" => (
+            StepState::Failed,
+            when,
+            "?".to_string(),
+            format!("{role_word} {} ({doing}){by}", agent.status),
+        ),
+        _ => (
+            StepState::Done,
+            when,
+            "?".to_string(),
+            format!("{role_word} {} ({doing}){by}", agent.status),
+        ),
+    }
+}
+
+/// Fill the timeline's `unknown` worker and review steps from the
+/// snapshot's agent rows. The server names `no worker recorded`
+/// while the snapshot still lists the live row (its agent lookup
+/// uses another repo spelling), so without this a running worker
+/// reads `?` while the ticket works.
+fn fill_unknown_from_agents(
+    steps: &mut [Step],
+    agents: &[AgentFact],
+    as_of: f64,
+    tz_offset_s: Option<i64>,
+) {
+    for (id, role) in [("worker", "worker"), ("review", "reviewer")] {
+        let filled = steps
+            .iter()
+            .any(|step| step.id == id && step.state != StepState::Unknown);
+        if filled {
+            continue;
+        }
+        let Some(agent) = latest_agent_role(agents, role) else {
+            continue;
+        };
+        let Some(step) = steps.iter_mut().find(|step| step.id == id) else {
+            continue;
+        };
+        let (state, when, for_dur, detail) = agent_fill(agent, role, as_of, tz_offset_s);
+        step.state = state;
+        step.when = when;
+        step.for_dur = for_dur;
+        step.detail = reword_claimed(&detail);
+    }
+}
+
+/// Normalise the server's rows so the ladder tells one story:
+/// once Merged or Closed is done, an earlier now, waiting or next
+/// row is history the server never rewrote and reads `?`; past
+/// the current step a live or waiting row is plain future (`○`
+/// next), never a second accent. Exactly one row stays current.
+fn normalise_timeline(steps: &mut [Step]) {
+    if let Some(done_at) = steps.iter().rposition(|step| {
+        (step.id == "merged" || step.id == "closed") && step.state == StepState::Done
+    }) {
+        for step in &mut steps[..done_at] {
+            if matches!(
+                step.state,
+                StepState::Now | StepState::Waiting | StepState::Next
+            ) {
+                step.state = StepState::Unknown;
+            }
+        }
+    }
+    if let Some(current) = now_step_index(steps) {
+        for step in &mut steps[current + 1..] {
+            if matches!(step.state, StepState::Now | StepState::Waiting) {
+                step.state = StepState::Next;
+            }
+        }
+    }
+}
+
+/// The pull number the timeline names (`pull 1779 merged`), for
+/// the header when the snapshot row carries none. `None` when the
+/// document names no pull, so the header reads `pull ?`.
+pub fn timeline_pull(doc: &crate::model::TimelineDoc) -> Option<u64> {
+    doc.steps
+        .iter()
+        .find(|row| row.step == "pull")
+        .and_then(|row| row.detail.strip_prefix("pull "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|number| number.parse::<u64>().ok())
+}
+
+/// The current step's index: the first now, failed, waiting or
+/// next row in ladder order, like the server's first-waiting
+/// promotion, so the step-1 ladder and the timeline ladder name
+/// the same step. The box bolds only this row: a state-keyed
+/// bold would paint every now row while the now line names one.
+pub fn now_step_index(steps: &[Step]) -> Option<usize> {
+    steps
+        .iter()
+        .position(|step| {
+            matches!(
+                step.state,
+                StepState::Now | StepState::Failed | StepState::Waiting | StepState::Next
+            )
+        })
+        .or_else(|| steps.iter().rposition(|step| step.state == StepState::Done))
 }
 
 /// The current step: the first now, failed, waiting or next row
 /// in ladder order, like the server's first-waiting promotion, so
 /// the step-1 ladder and the timeline ladder name the same step.
 pub fn now_step(steps: &[Step]) -> Option<&Step> {
-    steps
-        .iter()
-        .find(|step| {
-            matches!(
-                step.state,
-                StepState::Now | StepState::Failed | StepState::Waiting | StepState::Next
-            )
-        })
-        .or_else(|| {
-            steps
-                .iter()
-                .rev()
-                .find(|step| step.state == StepState::Done)
-        })
+    now_step_index(steps).and_then(|index| steps.get(index))
 }
 
 /// The `Now <state>: <step>, <reason>` line. The live step reads
@@ -1184,6 +1329,10 @@ pub fn ladder_lines(steps: &[Step], width: usize, ascii: bool) -> Vec<LadderLine
     if width < 60 {
         return ladder_lines_narrow(steps, ascii);
     }
+    // Only the current row reads bold: bolding every now row
+    // would paint steps the now line never names, and leave a
+    // next-state current row dim instead of bold.
+    let current = now_step_index(steps);
     let state_cells: Vec<String> = steps
         .iter()
         .map(|step| state_cell(step.state, ascii))
@@ -1237,6 +1386,7 @@ pub fn ladder_lines(steps: &[Step], width: usize, ascii: bool) -> Vec<LadderLine
     }];
     let push_row = |cell: &str,
                     state: StepState,
+                    bold: bool,
                     name: &str,
                     when: &str,
                     for_dur: &str,
@@ -1259,7 +1409,7 @@ pub fn ladder_lines(steps: &[Step], width: usize, ascii: bool) -> Vec<LadderLine
                 start: 0,
                 end: cell_w,
                 tone: state.tone(),
-                bold: state.bold(),
+                bold,
             }],
         });
         for chunk in chunks {
@@ -1269,11 +1419,12 @@ pub fn ladder_lines(steps: &[Step], width: usize, ascii: bool) -> Vec<LadderLine
             });
         }
     };
-    for (step, cell) in steps.iter().zip(state_cells.iter()) {
+    for (index, (step, cell)) in steps.iter().zip(state_cells.iter()).enumerate() {
         let detail = crate::render::clean(&step.detail);
         push_row(
             cell,
             step.state,
+            Some(index) == current,
             step.name,
             &step.when,
             &step.for_dur,
@@ -1286,6 +1437,7 @@ pub fn ladder_lines(steps: &[Step], width: usize, ascii: bool) -> Vec<LadderLine
             push_row(
                 &state_cell(sub.state, ascii),
                 sub.state,
+                false,
                 "",
                 &sub.when,
                 &sub.for_dur,
@@ -1368,7 +1520,9 @@ fn ladder_lines_narrow(steps: &[Step], ascii: bool) -> Vec<LadderLine> {
             spans: Vec::new(),
         },
     ];
-    for step in steps {
+    // Like the wide table, only the current row reads bold.
+    let current = now_step_index(steps);
+    for (index, step) in steps.iter().enumerate() {
         lines.push(LadderLine {
             text: format!("{}  {}  {}", step.name, step.when, step.for_dur),
             spans: Vec::new(),
@@ -1381,7 +1535,7 @@ fn ladder_lines_narrow(steps: &[Step], ascii: bool) -> Vec<LadderLine> {
                 start: 0,
                 end: cell_w,
                 tone: step.state.tone(),
-                bold: step.state.bold(),
+                bold: Some(index) == current,
             }],
         });
         for sub in &step.sub {
@@ -1398,7 +1552,7 @@ fn ladder_lines_narrow(steps: &[Step], ascii: bool) -> Vec<LadderLine> {
                     start: 0,
                     end: cell_w,
                     tone: sub.state.tone(),
-                    bold: sub.state.bold(),
+                    bold: false,
                 }],
             });
         }
@@ -1874,7 +2028,7 @@ mod tests {
             }],
             truncated: false,
         };
-        let steps = ladder_from_timeline(&doc, Some(0));
+        let steps = ladder_from_timeline(&doc, Some(0), &[]);
         assert!(steps.iter().any(|step| step.id == "ui_review"));
         let fixes = steps.iter().find(|step| step.id == "fixes").unwrap();
         assert_eq!(fixes.sub.len(), 1);
@@ -1907,7 +2061,7 @@ mod tests {
             events: vec![],
             truncated: false,
         };
-        let steps = ladder_from_timeline(&doc, Some(0));
+        let steps = ladder_from_timeline(&doc, Some(0), &[]);
         assert!(steps.iter().all(|step| step.id != "ui_review"));
     }
 
@@ -1998,7 +2152,7 @@ mod tests {
             ],
             truncated: false,
         };
-        let steps = ladder_from_timeline(&doc, Some(0));
+        let steps = ladder_from_timeline(&doc, Some(0), &[]);
         let lines = render_ladder(&steps, 1_794_091_436.0, 3, 94, false);
         let events = render_events(&doc, 94, false, Some(0));
         assert!(lines.iter().any(|line| line.contains("taken by worker 1")));
@@ -2087,6 +2241,326 @@ mod tests {
         assert!(joined.contains("data as of"), "{joined:?}");
     }
 
+    /// Exactly one ladder row reads bold, on the line the now
+    /// line names, in both glyph sets and both layouts: a second
+    /// bold row would mark a step that is not current.
+    fn assert_single_bold(steps: &[Step]) {
+        let current = now_step(steps).expect("a ladder always names a current step");
+        for ascii in [false, true] {
+            for width in [94usize, 58usize] {
+                let lines = ladder_lines(steps, width, ascii);
+                let bolded: Vec<usize> = lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, line)| line.spans.iter().any(|span| span.bold))
+                    .map(|(index, _)| index)
+                    .collect();
+                assert_eq!(
+                    bolded.len(),
+                    1,
+                    "exactly one bold row in ascii={ascii} width={width}, got {:?}",
+                    bolded
+                        .iter()
+                        .map(|index| lines[*index].text.as_str())
+                        .collect::<Vec<_>>()
+                );
+                // The wide table names the step on the bold line
+                // itself; the narrow layout names it on the line
+                // above the bold state cell.
+                let names = if width < 60 {
+                    lines[bolded[0] - 1].text.clone()
+                } else {
+                    lines[bolded[0]].text.clone()
+                };
+                assert!(
+                    names.contains(current.name),
+                    "the bold row names the current step {:?}, got {names:?}",
+                    current.name,
+                );
+            }
+        }
+    }
+
+    fn timeline_step(
+        id: &str,
+        state: &str,
+        detail: &str,
+        at: Option<f64>,
+        until: Option<f64>,
+    ) -> crate::model::TimelineStep {
+        crate::model::TimelineStep {
+            step: id.to_string(),
+            state: state.to_string(),
+            detail: detail.to_string(),
+            at,
+            until,
+            approx: false,
+            count: None,
+        }
+    }
+
+    /// The real merged shape: the server leaves Checks green on
+    /// now with the request time while Merged and Closed read
+    /// done. The stale live row reads unknown and the now line
+    /// names the last done step, never Checks green.
+    #[test]
+    fn merged_timeline_names_the_last_done_step() {
+        let as_of = 1_794_103_420.0;
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#40".to_string(),
+            title: "Land the dashboard fix".to_string(),
+            as_of,
+            steps: vec![
+                timeline_step("filed", "done", "open", Some(1_794_073_534.0), None),
+                timeline_step("ready", "done", "no wait", Some(1_794_073_534.0), None),
+                timeline_step(
+                    "taken",
+                    "done",
+                    "claimed by worker 1, released",
+                    Some(1_794_073_600.0),
+                    None,
+                ),
+                timeline_step("worker", "unknown", "no worker recorded", None, None),
+                timeline_step(
+                    "pull",
+                    "done",
+                    "pull 1779 merged",
+                    Some(1_794_100_849.0),
+                    None,
+                ),
+                timeline_step("review", "unknown", "no review recorded", None, None),
+                timeline_step("checks", "now", "0 pending", Some(as_of), None),
+                timeline_step("approved", "unknown", "no approval recorded", None, None),
+                timeline_step("merged", "done", "merged", Some(1_794_102_547.0), None),
+                timeline_step("closed", "done", "closed", Some(1_794_102_548.0), None),
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let steps = ladder_from_timeline(&doc, Some(0), &[]);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("checks").state, StepState::Unknown);
+        assert_eq!(by_id("merged").state, StepState::Done);
+        assert_eq!(by_id("closed").state, StepState::Done);
+        let current = now_step(&steps).unwrap();
+        assert_eq!(current.id, "closed");
+        assert!(
+            now_line(&steps).contains("Closed"),
+            "the now line names the last done step, got {:?}",
+            now_line(&steps)
+        );
+        assert_single_bold(&steps);
+    }
+
+    /// The real in-review shape: Code review waits while later
+    /// rows still read now. Only the review row stays live (later
+    /// live rows read plain future) and only it reads bold, even
+    /// though its state is next rather than now.
+    #[test]
+    fn in_review_timeline_keeps_one_current_row() {
+        let as_of = 1_794_091_436.0;
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#42".to_string(),
+            title: "Review the dashboard patch".to_string(),
+            as_of,
+            steps: vec![
+                timeline_step("filed", "done", "open", Some(1_794_086_336.0), None),
+                timeline_step("ready", "done", "no wait", Some(1_794_086_336.0), None),
+                timeline_step(
+                    "taken",
+                    "done",
+                    "taken by worker 1",
+                    Some(1_794_086_400.0),
+                    None,
+                ),
+                timeline_step(
+                    "worker",
+                    "done",
+                    "worker 1 finished (ok)",
+                    Some(1_794_086_400.0),
+                    None,
+                ),
+                timeline_step("pull", "done", "pull 91 open", Some(1_794_087_000.0), None),
+                timeline_step("review", "next", "waiting for review", None, None),
+                timeline_step("fixes", "now", "2 rounds", None, None),
+                timeline_step("checks", "now", "0 pending", Some(as_of), None),
+                timeline_step("approved", "waiting", "not approved yet", None, None),
+                timeline_step("merged", "waiting", "not merged yet", None, None),
+                timeline_step("closed", "waiting", "open", None, None),
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let steps = ladder_from_timeline(&doc, Some(0), &[]);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("review").state, StepState::Next);
+        assert_eq!(by_id("fixes").state, StepState::Next);
+        assert_eq!(by_id("checks").state, StepState::Next);
+        assert_eq!(by_id("approved").state, StepState::Next);
+        assert!(
+            !steps.iter().any(|step| step.state == StepState::Waiting),
+            "no waiting row survives past the current step"
+        );
+        let current = now_step(&steps).unwrap();
+        assert_eq!(current.id, "review");
+        assert!(
+            now_line(&steps).contains("Code review"),
+            "the now line names the review, got {:?}",
+            now_line(&steps)
+        );
+        assert_single_bold(&steps);
+    }
+
+    fn running_worker_fact() -> AgentFact {
+        AgentFact {
+            role: "worker".to_string(),
+            started_at: Some(1_794_088_336.0),
+            status: "running".to_string(),
+            activity: "running the checks".to_string(),
+            started_by: "loop".to_string(),
+        }
+    }
+
+    /// The timeline says `unknown` for the worker step while the
+    /// snapshot still lists the running worker (the server looks
+    /// its agents up under another repo spelling): the snapshot
+    /// row fills the step and makes it current.
+    #[test]
+    fn snapshot_worker_fills_an_unknown_timeline_worker() {
+        let as_of = 1_794_091_436.0;
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#41".to_string(),
+            title: "Sync the board twice".to_string(),
+            as_of,
+            steps: vec![
+                timeline_step("filed", "done", "open", Some(1_794_086_336.0), None),
+                timeline_step(
+                    "taken",
+                    "done",
+                    "taken by worker 1",
+                    Some(1_794_088_336.0),
+                    None,
+                ),
+                timeline_step("worker", "unknown", "no worker recorded", None, None),
+                timeline_step("pull", "unknown", "no pull yet", None, None),
+                timeline_step("closed", "waiting", "open", None, None),
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let agents = vec![running_worker_fact()];
+        let steps = ladder_from_timeline(&doc, Some(0), &agents);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("worker").state, StepState::Now);
+        assert!(by_id("worker").detail.contains("running the checks"));
+        let current = now_step(&steps).unwrap();
+        assert_eq!(current.id, "worker");
+        assert_single_bold(&steps);
+        // With no snapshot row the unknown stands: nothing is invented.
+        let bare = ladder_from_timeline(&doc, Some(0), &[]);
+        assert_eq!(
+            bare.iter().find(|step| step.id == "worker").unwrap().state,
+            StepState::Unknown
+        );
+    }
+
+    /// A running reviewer fills an unknown review step the same
+    /// way, making Code review current.
+    #[test]
+    fn snapshot_reviewer_fills_an_unknown_timeline_review() {
+        let as_of = 1_794_091_436.0;
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#42".to_string(),
+            title: "Review the dashboard patch".to_string(),
+            as_of,
+            steps: vec![
+                timeline_step("pull", "done", "pull 91 open", Some(1_794_087_000.0), None),
+                timeline_step("review", "unknown", "no review recorded", None, None),
+                timeline_step("closed", "waiting", "open", None, None),
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let agents = vec![AgentFact {
+            role: "reviewer".to_string(),
+            started_at: Some(1_794_091_036.0),
+            status: "running".to_string(),
+            activity: "reviewing the dashboard patch".to_string(),
+            started_by: "coordinator".to_string(),
+        }];
+        let steps = ladder_from_timeline(&doc, Some(0), &agents);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("review").state, StepState::Now);
+        let current = now_step(&steps).unwrap();
+        assert_eq!(current.id, "review");
+        assert_single_bold(&steps);
+    }
+
+    /// A stale running row behind a done merge fills, then the
+    /// merge normalisation demotes it: the ticket still reads
+    /// merged, never running.
+    #[test]
+    fn stale_worker_behind_a_done_merge_stays_unknown() {
+        let as_of = 1_794_103_420.0;
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#40".to_string(),
+            title: "Land the dashboard fix".to_string(),
+            as_of,
+            steps: vec![
+                timeline_step("worker", "unknown", "no worker recorded", None, None),
+                timeline_step("merged", "done", "merged", Some(1_794_102_547.0), None),
+                timeline_step("closed", "done", "closed", Some(1_794_102_548.0), None),
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let steps = ladder_from_timeline(&doc, Some(0), &[running_worker_fact()]);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("worker").state, StepState::Unknown);
+        assert_eq!(now_step(&steps).unwrap().id, "closed");
+        assert_single_bold(&steps);
+    }
+
+    #[test]
+    fn timeline_pull_names_the_pull_for_a_snapshot_gap() {
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#40".to_string(),
+            title: "Land the dashboard fix".to_string(),
+            as_of: 1_794_091_436.0,
+            steps: vec![timeline_step(
+                "pull",
+                "done",
+                "pull 1779 merged",
+                None,
+                None,
+            )],
+            events: vec![],
+            truncated: false,
+        };
+        assert_eq!(timeline_pull(&doc), Some(1779));
+        let open = crate::model::TimelineDoc {
+            steps: vec![timeline_step("pull", "done", "pull 91 open", None, None)],
+            ..doc.clone()
+        };
+        assert_eq!(timeline_pull(&open), Some(91));
+        let missing = crate::model::TimelineDoc {
+            steps: vec![timeline_step("pull", "unknown", "no pull yet", None, None)],
+            ..doc.clone()
+        };
+        assert_eq!(timeline_pull(&missing), None);
+        let absent = crate::model::TimelineDoc {
+            steps: vec![],
+            ..doc
+        };
+        assert_eq!(timeline_pull(&absent), None);
+    }
+
     #[test]
     fn facts_come_only_from_snapshot_rows() {
         let doc: Snapshot = serde_json::from_str(&fixture_text()).expect("fixture deserializes");
@@ -2097,6 +2571,39 @@ mod tests {
         assert_eq!(facts.pull, Some(91));
         assert!(!facts.agents.is_empty());
         assert!(facts_from_snapshot(&doc, "repo-a", 404).is_none());
+    }
+
+    /// The server golden through the Rust parser: the committed
+    /// builder output (`tui/tests/golden/timeline.json`) parses as
+    /// a timeline document and builds one current ladder, so the
+    /// two sides can never drift apart.
+    #[test]
+    fn the_server_golden_builds_one_current_ladder() {
+        let text = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/timeline.json"),
+        )
+        .expect("the golden timeline reads");
+        let doc: crate::model::TimelineDoc =
+            serde_json::from_str(&text).expect("the golden parses through the Rust parser");
+        assert_eq!(doc.ref_, "app#7");
+        for key in [
+            "filed", "ready", "taken", "worker", "pull", "review", "fixes", "checks", "approved",
+            "merged", "closed",
+        ] {
+            assert!(
+                doc.steps.iter().any(|row| row.step == key),
+                "the golden names {key}"
+            );
+        }
+        // The unrequired UI review step stays hidden from the ladder.
+        let steps = ladder_from_timeline(&doc, Some(0), &[]);
+        assert!(steps.iter().all(|step| step.id != "ui_review"));
+        let fixes = steps.iter().find(|step| step.id == "fixes").unwrap();
+        assert_eq!(fixes.sub.len(), 2);
+        let current = now_step(&steps).unwrap();
+        assert_eq!(current.id, "review");
+        assert_eq!(timeline_pull(&doc), Some(12));
+        assert_single_bold(&steps);
     }
 
     fn fixture_text() -> String {

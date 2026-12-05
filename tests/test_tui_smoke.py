@@ -736,6 +736,21 @@ class TuiSmoke(unittest.TestCase):
         self.assertNotIn("UI review", run.stdout)
         self.assertNotIn("older data", run.stdout)
         self.assertNotIn("claim", run.stdout.lower())
+        # A ticket outside the snapshot still prints while the
+        # timeline answers: exit 0 with unknown project and round,
+        # never `no log yet`.
+        outside = subprocess.run(
+            [str(BINARY), "--addr", f"127.0.0.1:{port}", "--plain", "log", "other#7"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(outside.returncode, 0, f"plain log exits 0: {outside.stderr}")
+        self.assertIn("project ?", outside.stdout)
+        self.assertIn("round ?", outside.stdout)
+        self.assertIn("Taken by a worker", outside.stdout)
+        self.assertNotIn("no log yet", outside.stdout)
+        self.assertNotIn("claim", outside.stdout.lower())
         self.assertNotIn("\x1b", run.stdout, "a piped print carries no escapes")
 
     def test_enter_on_a_stuck_item_shows_why_and_do(self):

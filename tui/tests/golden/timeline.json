@@ -1,0 +1,128 @@
+{
+  "as_of": 1700002500.0,
+  "events": [
+    {
+      "at": 1700000100.0,
+      "count": 1,
+      "first_at": 1700000100.0,
+      "kind": "start",
+      "text": "started"
+    },
+    {
+      "at": 1700000500.0,
+      "count": 1,
+      "first_at": 1700000500.0,
+      "kind": "release",
+      "text": "claim released"
+    },
+    {
+      "at": 1700000900.0,
+      "count": 1,
+      "first_at": 1700000900.0,
+      "kind": "review",
+      "text": "block by reviewer r1, 2 findings"
+    },
+    {
+      "at": 1700001200.0,
+      "count": 1,
+      "first_at": 1700001200.0,
+      "kind": "review",
+      "text": "block by reviewer r2, 1 finding"
+    }
+  ],
+  "ref": "app#7",
+  "schema": 1,
+  "steps": [
+    {
+      "at": 1700000000.0,
+      "detail": "open",
+      "key": "filed",
+      "state": "done",
+      "until": 1700000100.0
+    },
+    {
+      "approx": true,
+      "at": 1700000100.0,
+      "detail": "no wait",
+      "key": "ready",
+      "state": "done",
+      "until": 1700000100.0
+    },
+    {
+      "at": 1700000100.0,
+      "detail": "claimed by worker 1",
+      "key": "taken",
+      "state": "done",
+      "until": 1700000100.0
+    },
+    {
+      "at": 1700000100.0,
+      "detail": "worker 1 finished (ok)",
+      "key": "worker",
+      "state": "done",
+      "until": 1700000500.0
+    },
+    {
+      "at": 1700000600.0,
+      "detail": "pull 12 open",
+      "key": "pull",
+      "state": "done",
+      "until": 1700000900.0
+    },
+    {
+      "at": 1700000900.0,
+      "detail": "block by reviewer r2, 1 finding",
+      "key": "review",
+      "state": "now"
+    },
+    {
+      "at": 1700000900.0,
+      "count": 2,
+      "detail": "2 review rounds, 2 wanted fixes",
+      "key": "fixes",
+      "state": "now"
+    },
+    {
+      "at": 1700000900.0,
+      "detail": "round 1 of 2: block by reviewer r1, 2 findings",
+      "key": "fixes",
+      "state": "failed"
+    },
+    {
+      "at": 1700001200.0,
+      "detail": "round 2 of 2: block by reviewer r2, 1 finding",
+      "key": "fixes",
+      "state": "failed"
+    },
+    {
+      "detail": "not required",
+      "key": "ui_review",
+      "state": "na"
+    },
+    {
+      "approx": true,
+      "at": 1700002500.0,
+      "detail": "2 pending",
+      "key": "checks",
+      "state": "now"
+    },
+    {
+      "at": 1700001200.0,
+      "detail": "changes wanted by reviewer r2",
+      "key": "approved",
+      "state": "now"
+    },
+    {
+      "detail": "not merged yet",
+      "key": "merged",
+      "state": "next"
+    },
+    {
+      "detail": "open",
+      "key": "closed",
+      "state": "waiting"
+    }
+  ],
+  "title": "Fix the thing",
+  "truncated": false
+}

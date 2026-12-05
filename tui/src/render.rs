@@ -970,8 +970,17 @@ fn log_rows(
         .and_then(|header| header.now)
         .unwrap_or(0.0);
     let age_s = app.footer_age().unwrap_or(0);
+    // The snapshot's agent rows fill the timeline's unknown
+    // worker and review steps (the server looks its agents up
+    // under another repo spelling), and the timeline names the
+    // pull when the snapshot row carries none, so the header and
+    // the ladder never disagree on the pull.
+    let pull = match timeline {
+        Some(doc) => facts.pull.or_else(|| crate::logtab::timeline_pull(doc)),
+        None => facts.pull,
+    };
     let steps = match timeline {
-        Some(doc) => crate::logtab::ladder_from_timeline(doc, facts.tz_offset_s),
+        Some(doc) => crate::logtab::ladder_from_timeline(doc, facts.tz_offset_s, &facts.agents),
         None => crate::logtab::ladder_from_facts(facts, now),
     };
     // The header: the timeline names title and ref, the snapshot
@@ -983,7 +992,7 @@ fn log_rows(
             doc,
             &facts.project,
             facts.round_known.then_some(facts.round),
-            facts.pull,
+            pull,
             now,
             age_s,
         ),
@@ -1043,13 +1052,16 @@ fn log_rows(
     if let Some(current) = crate::logtab::now_step(&steps) {
         let line = crate::logtab::now_line(&steps);
         let start = "Now ".len();
+        // The now line always names the current step, so its
+        // state word reads bold whatever the state: a dim `next`
+        // would hide which row is current.
         push_wrapped(
             line,
             vec![ToneSpan {
                 start,
                 end: start + current.state.word().len(),
                 tone: current.state.tone(),
-                bold: current.state.bold(),
+                bold: true,
             }],
             &mut rows,
         );
@@ -2532,12 +2544,35 @@ pub fn plain_log_lines(
     let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
     let snapshot = app.snapshot.as_ref()?;
     let (repo, number) = crate::logtab::parse_ref(ref_)?;
-    let facts = crate::logtab::facts_from_snapshot(snapshot, &repo, number)?;
+    let facts = crate::logtab::facts_from_snapshot(snapshot, &repo, number);
+    // A ticket outside the snapshot still prints while the
+    // timeline answers: the timeline names the steps with `?`
+    // for project, round and pull, and the fetch answered, so
+    // the print exits 0. With neither source there is no log.
+    let owned;
+    let facts: &crate::logtab::TicketFacts = match &facts {
+        Some(facts) => facts,
+        None => {
+            let doc = timeline?;
+            owned = crate::logtab::TicketFacts {
+                title: doc.title.clone(),
+                project: "?".to_string(),
+                repo,
+                number,
+                tz_offset_s: snapshot
+                    .fleet_header
+                    .as_ref()
+                    .and_then(|header| header.tz_offset_s),
+                ..Default::default()
+            };
+            &owned
+        }
+    };
     let failed = timeline.is_none();
     // The bold current step reads only where the caller allows it: a
     // pipe (or NO_COLOR) carries no escapes, like plain Home and
     // plain Agents.
-    let rows = log_rows(app, &facts, timeline, failed, false, ascii, usize::MAX);
+    let rows = log_rows(app, facts, timeline, failed, false, ascii, usize::MAX);
     Some(
         rows.into_iter()
             .map(|(text, spans)| {
@@ -4141,6 +4176,156 @@ mod tests {
         assert!(
             joined.contains("Taken by a worker"),
             "the ladder still reads step 1, got {joined:?}"
+        );
+    }
+
+    /// The header names the timeline's pull when the snapshot row
+    /// carries none, so the header and the ladder never disagree
+    /// on the pull.
+    #[test]
+    fn log_header_falls_back_to_the_timeline_pull() {
+        use crate::model::TimelineDoc;
+        let now = 1_794_091_436.0;
+        let mut app = log_screen_app(
+            42,
+            "Review the dashboard patch",
+            "running",
+            "in review",
+            2,
+            None,
+            now - 5_000.0,
+            "",
+            vec![],
+            vec![],
+        );
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "L".to_string(),
+            },
+        );
+        let pop = app.popup.as_mut().expect("`L` opens the popup");
+        let log = pop.log.as_mut().expect("a log target reads");
+        log.doc = Some(TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#42".to_string(),
+            title: "Review the dashboard patch".to_string(),
+            as_of: now,
+            steps: vec![crate::model::TimelineStep {
+                step: "pull".to_string(),
+                state: "done".to_string(),
+                detail: "pull 91 open".to_string(),
+                at: Some(now - 5_000.0),
+                until: None,
+                approx: false,
+                count: None,
+            }],
+            events: vec![],
+            truncated: false,
+        });
+        let (body, _) = popup_body(&app, false, 120, popup::PopupTab::Log);
+        let joined = body
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("pull 91"),
+            "the header names the timeline pull, got {joined:?}"
+        );
+    }
+
+    /// `--plain log` for a ticket outside the snapshot still
+    /// prints while the timeline answers: the steps with `?` for
+    /// project and round, and no `no log yet`. With neither source
+    /// there is still no log.
+    #[test]
+    fn plain_log_prints_a_timeline_without_a_snapshot_row() {
+        use crate::model::{FleetHeader, Section, Snapshot, TimelineDoc, TimelineStep};
+        let now = 1_794_091_436.0;
+        let snapshot = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(now),
+                now_iso: Some("2026-09-18T22:43:56.000Z".to_string()),
+                ..Default::default()
+            }),
+            tickets: Some(Section::Data(serde_json::json!([{
+                "repo": "repo-a",
+                "number": 41,
+                "title": "Sync the board twice",
+                "project": "proj-a",
+                "stage": "working",
+                "round": 1,
+                "blocked_by": [],
+                "pull": null,
+                "since": now - 100.0,
+                "wait": null,
+            }]))),
+            ..Default::default()
+        };
+        let app = App {
+            snapshot: Some(snapshot),
+            footer: Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            }),
+            ..Default::default()
+        };
+        let doc = TimelineDoc {
+            schema: 1,
+            ref_: "other#7".to_string(),
+            title: "Fix the other thing".to_string(),
+            as_of: now,
+            steps: vec![
+                TimelineStep {
+                    step: "filed".to_string(),
+                    state: "done".to_string(),
+                    detail: "open".to_string(),
+                    at: Some(now - 5_000.0),
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+                TimelineStep {
+                    step: "closed".to_string(),
+                    state: "waiting".to_string(),
+                    detail: "open".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let lines = plain_log_lines(&app, false, "other#7", Some(&doc), false)
+            .expect("the timeline prints");
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Fix the other thing (other#7)"),
+            "the header names the timeline title and ref, got {joined:?}"
+        );
+        assert!(
+            joined.contains("project ?"),
+            "the project reads unknown, got {joined:?}"
+        );
+        assert!(
+            joined.contains("round ?"),
+            "the round reads unknown, got {joined:?}"
+        );
+        assert!(
+            joined.contains("Filed"),
+            "the ladder prints, got {joined:?}"
+        );
+        assert!(
+            !joined.contains(crate::popup::NO_LOG_YET),
+            "no missing line beside answered steps, got {joined:?}"
+        );
+        assert!(
+            plain_log_lines(&app, false, "other#7", None, false).is_none(),
+            "no timeline and no snapshot row is still no log"
         );
     }
 

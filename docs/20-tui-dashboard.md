@@ -234,9 +234,18 @@ reads done once the stage proves the run), the checks rollup is
 never guessed from the activity text, and exactly one step is
 current: the wait reason stays on the `▲` step that stalls while
 later steps read plain `○` next. When `GET /v1/timeline`
-answers, the tab maps its steps instead with the
-`Recent events (repeats folded)` list below, and a failed fetch
-falls back to step 1 with an `older data` note. The timeline
+answers, the tab maps its steps instead (normalised so the
+story stays honest: once `Merged` or `Closed` reads done, an
+earlier `now`, `waiting` or `next` row reads `?` and the now
+line names the last done step; past the current step a live or
+waiting row reads plain `○` next; only the current row reads
+bold), with the `Recent events (repeats folded)` list below.
+The snapshot's agent rows fill the timeline's `unknown` worker
+and review steps (the server looks its agents up under another
+repo spelling, so without this a running worker reads `?`),
+and the header's pull falls back to the timeline's number when
+the snapshot row carries none. A failed fetch falls back to
+step 1 with an `older data` note. The timeline
 fetch waits up to 15 s (past the 5 s snapshot budget) with a
 `loading timeline…` mark over the snapshot ladder meanwhile.
 The tab refetches when the snapshot generation changes
@@ -255,9 +264,13 @@ later work (section 1.4): version 1 has Home, the Enter popup,
 the agent view, peek focus, search, the `:` line, help, the
 Agents screen, and nothing else. `korapy-tui --plain log <ref>`
 prints the same ladder without a box and without cutting text
-(a header line, the now line and the table); the now step reads
-bold only on a colour terminal, and a pipe carries no escapes
-in any mode. `NO_COLOR` keeps every glyph and word.
+(a header line, the now line and the table); for a ticket
+outside the snapshot the timeline still prints when it
+answers (with `?` for project and round, and the timeline's
+pull when it names one), exiting 0; only a ticket with
+neither source reads `no log yet`. The now step reads bold
+only on a colour terminal, and a pipe carries no escapes in
+any mode. `NO_COLOR` keeps every glyph and word.
 
 ### 1.3 The Agents screen: one table of every agent
 

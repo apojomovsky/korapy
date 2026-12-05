@@ -220,7 +220,7 @@ def repo_reads_in_text(text):
             reads.add(arg)
         elif arg == "README.md":
             reads.add("tui/README.md")
-        elif arg in ("tests", "snapshots", "screens"):
+        elif arg in ("tests", "snapshots", "screens") or arg.startswith("tests/"):
             reads.add("tui/tests")
         elif arg in KNOWN_FORMAT_JOINS:
             continue
@@ -755,6 +755,84 @@ class TuiSavedCopy(unittest.TestCase):
         )
 
 
+#: The golden timeline's clock: fixed floats keep the builder
+#: output byte-stable, so the committed file pins drift.
+GOLDEN_NOW = 1700002500.0
+GOLDEN = ROOT / "tui" / "tests" / "golden" / "timeline.json"
+
+
+def golden_bundle():
+    """The golden timeline's bundle: in review with two fix rounds.
+
+    Mirrors the builder's own in-review shape (a finished worker,
+    an open pull, pending checks), so the golden file carries
+    every wire shape the Rust parser must read: done and now and
+    promoted next states, per-round sub rows with a count, and an
+    approximate pending time.
+    """
+    base = 1700000000.0
+    return {
+        "ticket": {
+            "repo": "app",
+            "tracker_repo": "acme/app",
+            "number": 7,
+            "title": "Fix the thing",
+            "state": "open",
+            "created_at": base,
+            "updated_at": None,
+            "close_reason": None,
+        },
+        "claim_at": base + 100.0,
+        "claim_agent": "worker-1",
+        "journal": [
+            {
+                "event": "start",
+                "at": base + 100.0,
+                "ticket": "acme/app#7",
+                "kind": "start",
+                "reason": "started",
+            },
+            {
+                "event": "release",
+                "at": base + 500.0,
+                "ticket": "acme/app#7",
+                "agent": "worker-1",
+            },
+        ],
+        "agents": [
+            {
+                "agent": "worker-1",
+                "role": "worker",
+                "started_at": base + 100.0,
+                "ended_at": base + 500.0,
+                "outcome": "ok",
+            },
+        ],
+        "records": [
+            {
+                "verdict": "block",
+                "at": base + 900.0,
+                "reviewer": "reviewer-a",
+                "author": "worker-1",
+                "findings": [{"severity": "normal"}, {"severity": "normal"}],
+            },
+            {
+                "verdict": "block",
+                "at": base + 1200.0,
+                "reviewer": "reviewer-b",
+                "author": "worker-1",
+                "findings": [{"severity": "high"}],
+            },
+        ],
+        "pull": {"number": 12, "state": "open", "opened_at": base + 600.0},
+        "checks": {"state": "pending", "pending": 2},
+        "resume_max": 3,
+        "resume_backoff_s": 600.0,
+        "fix_threshold": "normal",
+        "ui_required": False,
+    }
+
+
 class TuiTimelineKeyContract(unittest.TestCase):
     """The timeline step id wire word, named once on each side.
 
@@ -762,7 +840,12 @@ class TuiTimelineKeyContract(unittest.TestCase):
     model renames its `step` field to ``key`` with a `step` alias
     for old saved copies. A rename on either side without the
     other empties the Log ladder, so this pins both spellings and
-    parses a real builder document through the Rust shape.
+    parses a real builder document through the Rust shape. The
+    committed golden file (`tui/tests/golden/timeline.json`) is
+    that builder output frozen: the Rust suite reads the same
+    file through its parser, so the two can never drift apart.
+    To re-bless after an intended builder change, rebuild the
+    file from `golden_bundle` with the same dump settings below.
     """
 
     def test_the_builder_emits_key_and_the_model_reads_key(self):
@@ -803,6 +886,24 @@ class TuiTimelineKeyContract(unittest.TestCase):
         raw = json.loads(json.dumps(doc))
         keys = [row["key"] for row in raw["steps"]]
         self.assertEqual(keys, list(timeline.STEPS))
+
+    def test_the_golden_timeline_matches_the_server_builder(self):
+        """The committed golden file is the builder's own output.
+
+        The Rust suite reads this same file through its parser, so
+        a builder shape change without a re-bless fails here first.
+        """
+        import json
+
+        from korapy import timeline
+
+        doc = timeline.build_timeline(golden_bundle(), GOLDEN_NOW)
+        golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(json.dumps(doc)), golden)
+        for row in golden["steps"]:
+            with self.subTest(row=row):
+                self.assertIn("key", row)
+                self.assertNotIn("step", row)
 
 
 if __name__ == "__main__":
