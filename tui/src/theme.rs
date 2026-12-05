@@ -484,7 +484,13 @@ pub fn query_background_color(
 /// instead of corrupting the reply read and being eaten by it. A
 /// `q` (or any letter outside the colour lead) after the header is
 /// such a byte; an `ESC` in content position only continues toward
-/// the `ESC \` close, decided by the byte after it.
+/// the `ESC \` close, decided by the byte after it. Residual in-band
+/// ambiguity, consciously kept: a keypress byte that does continue a
+/// genuine in-flight prefix (a hex digit, `:`, `/`, or a colour-lead
+/// letter typed exactly while reply bytes arrive) reads as reply
+/// text and is eaten. Replaying a parse-failed fragment would
+/// re-inject reply bytes as keys, which is worse; the `j` case and
+/// every letter outside the colour lead stay stashed.
 pub fn osc11_continues(prefix: &[u8], byte: u8) -> bool {
     const HEADER: &[u8] = b"\x1b]11;";
     if prefix.len() < HEADER.len() {
