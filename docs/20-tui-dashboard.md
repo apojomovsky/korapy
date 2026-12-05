@@ -202,7 +202,14 @@ a decision here, its age, and the one command that answers it
 carries the `Summary`, `Log` and `Peek` tabs (`Tab` switches;
 `Log` reads `no log yet`); `Enter` inside an agent popup, or
 inside a Decision popup that merged an agent row, opens the
-full-screen agent view, which complements the popup. A limit item,
+full-screen agent view, which complements the popup. The box hugs
+the visible tab (each tab sizes from its own content, so a short
+tab never pads a blank gap); a pure agent popup whose row leaves
+the snapshot reads `this agent is no longer listed` and toasts it
+once, staying open like the Needs-you gone path; a Peek tab with
+no session text reads the one unavailable line instead of a
+doubled header; and a finished agent's peek title reads `ended`,
+never the follow word (the full agent view reads the same). A limit item,
 which names no ticket of its own, parks focus on the Limits pane
 that shows its sentence instead. `Esc` steps back (confirm, help,
 closed) and never quits; `q` closes the popup, backs out one level
@@ -675,6 +682,7 @@ TUI-only words, used nowhere on the web: `following` (a peek
 pinned to the selected row and scrolled to the tail),
 `scrolled, N above` (a pinned peek parked off the live tail),
 `paused, G to follow` (peek held while the selection moves),
+`ended` (a finished agent's peek: never followed, never held),
 and `terminal too small` (section 5).
 
 Meters are neutral and change tone only from a state the server
