@@ -233,6 +233,26 @@ class TotalAgreement(unittest.TestCase):
                 self.assertIsNone(P.read(LOADAVG, meminfo, 4).mem_available_pct)
                 self.assertIsNone(R.parse_pressure(LOADAVG, meminfo, 4).mem_total_mb)
 
+    def test_nonfinite_available_keeps_total_known(self):
+        from korapy import heavy as H
+
+        meminfos = [
+            "MemTotal: 8000000 kB\nMemAvailable: inf kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: -inf kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: nan kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: 1e999 kB\n",
+        ]
+        for meminfo in meminfos:
+            with self.subTest(meminfo=meminfo):
+                self.assertEqual(P.mem_total_mb(meminfo), 7812.5)
+                self.assertEqual(R.mem_total_mb(meminfo), 7812.5)
+                info = H.host_info(
+                    read=lambda path, text=meminfo: text,
+                    cpu_count=4,
+                    python_version="3.11",
+                )
+                self.assertEqual(info["mem_mb"], 7812.5)
+
     def test_snapshot_total_reuses_the_shared_resolver(self):
         meminfo = "MemTotal: 8000000 kB\nMemAvailable: 4400000 kB\n"
         snapshot = R.parse_pressure(LOADAVG, meminfo, 4)
