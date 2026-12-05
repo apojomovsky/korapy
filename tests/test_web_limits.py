@@ -453,14 +453,102 @@ class ReservedTickAgreement(unittest.TestCase):
         ):
             self.assertFalse(limits._tick_drawable(resources), resources)
 
-    def test_reserved_share_keeps_the_shared_guards(self):
+    def test_reserved_share_body_is_pinned(self):
         from tests.test_web_next import function_body
 
         app = next_text("app.js")
         self.assertIn("Number.isFinite", function_body(app, "numberOrNull"))
-        share = function_body(app, "reservedShare")
-        for guard in ("whole <= 0", "part < 0"):
-            self.assertIn(guard, share, guard)
+        self.assertEqual(
+            function_body(app, "reservedShare"),
+            "function reservedShare(charged, total) {\n"
+            "  const part = numberOrNull(charged);\n"
+            "  const whole = numberOrNull(total);\n"
+            "  if (part === null || whole === null || whole <= 0 || part < 0) {\n"
+            "    return null;\n"
+            "  }\n"
+            "  return (part / whole) * 100;\n"
+            "}",
+        )
+
+
+class ChipCardAgreement(unittest.TestCase):
+    """The chips and the cards count the same named rows.
+
+    The chip counters in `korapy.limits` and the `hasStr` filters in
+    `next/app.js` both count entries carrying a string ticket (waiting)
+    or ref (held), including the empty string, and skip anything else.
+    One mixed list runs through both counters, so a later edit that
+    skips a row on one side only (for example the card also skipping
+    empty strings while the chip still counts them) fails here instead
+    of rendering a chip over an empty card.
+    """
+
+    WAITS = (
+        {"ticket": "repo-a#41", "reason": "day cap reached"},
+        {"ticket": None, "reason": "x"},
+        {"ticket": "", "reason": "blank but named"},
+        {"reason": "no ticket recorded"},
+        {"ticket": 41, "reason": "not a ticket string"},
+        None,
+        "repo-a#43",
+    )
+
+    HOLDS = (
+        {"ref": "repo-a#50", "reason": "wait for the hub design"},
+        {"ref": None, "reason": "no ref recorded"},
+        {"ref": "", "reason": "blank but named"},
+        {"reason": "no ref recorded"},
+        {"ref": 50, "reason": "not a ref string"},
+        None,
+    )
+
+    def card_shown_waits(self, waits):
+        """The rows `renderWaitingCard` shows: the pinned `hasStr` rule."""
+        return [
+            row for row in waits if isinstance(row, dict) and isinstance(row.get("ticket"), str)
+        ]
+
+    def card_shown_holds(self, tickets):
+        """The rows `renderHeldCard` shows: the pinned `hasStr` rule."""
+        return [row for row in tickets if isinstance(row, dict) and isinstance(row.get("ref"), str)]
+
+    def test_waiting_chip_matches_the_card_filter(self):
+        waits = list(self.WAITS)
+        shown = self.card_shown_waits(waits)
+        self.assertEqual(len(shown), 2)
+        doc = section(drive=drive_with(waits=tuple(waits)))
+        self.assertEqual(doc["verdict"], [{"tone": "warn", "text": "2 tickets wait on a limit"}])
+
+    def test_held_chip_matches_the_card_filter(self):
+        tickets = list(self.HOLDS)
+        shown = self.card_shown_holds(tickets)
+        self.assertEqual(len(shown), 2)
+        doc = section(
+            drive=drive_with(),
+            holds={
+                "loop": {"paused": False, "frozen": False, "reason": None, "since": None},
+                "tickets": tickets,
+                "area_locks": [],
+            },
+        )
+        self.assertIn({"tone": "held", "text": "2 tickets held"}, doc["verdict"])
+
+    def test_named_row_filter_shape_is_pinned(self):
+        from tests.test_web_next import function_body
+
+        app = next_text("app.js")
+        self.assertEqual(
+            function_body(app, "hasStr"),
+            "function hasStr(row, key) {\n"
+            '  return row !== null && typeof row === "object" && typeof row[key] === "string";\n'
+            "}",
+        )
+        waiting = function_body(app, "renderWaitingCard")
+        self.assertNotIn("waits.length === 0", waiting)
+        self.assertIn('hasStr(entry, "ticket")', waiting)
+        self.assertIn("shown.length === 0", waiting)
+        held = function_body(app, "renderHeldCard")
+        self.assertIn('hasStr(ticket, "ref")', held)
 
 
 class DiskSentence(unittest.TestCase):
@@ -1003,12 +1091,11 @@ class LimitsViewSource(unittest.TestCase):
         body = function_body(next_text("app.js"), "renderHeldCard")
         self.assertIn('sectionNote(card, "holds", holds)', body)
 
-    def test_waiting_card_empty_state_covers_ticketless_waits(self):
+    def test_waiting_card_empty_state_shows_the_filtered_rows(self):
         from tests.test_web_next import function_body
 
         body = function_body(next_text("app.js"), "renderWaitingCard")
         self.assertNotIn("waits.length === 0", body)
-        self.assertIn('typeof entry.ticket === "string"', body)
         self.assertIn("shown.length === 0", body)
 
     def test_budget_big_number_tolerates_a_missing_limit(self):
