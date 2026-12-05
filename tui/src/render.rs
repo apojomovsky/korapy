@@ -4563,6 +4563,7 @@ mod tests {
             state: "ready".to_string(),
             lines: vec![crate::model::PeekLine {
                 at: "19:40:00".to_string(),
+                kind: String::new(),
                 text: "last line before exit".to_string(),
             }],
             truncated: false,
@@ -5494,6 +5495,7 @@ mod tests {
             lines: (0..30)
                 .map(|n| PeekLine {
                     at: format!("19:40:{n:02}"),
+                    kind: String::new(),
                     text: format!("trace line {n}"),
                 })
                 .collect(),
@@ -7234,6 +7236,7 @@ mod tests {
             state: "ready".to_string(),
             lines: vec![PeekLine {
                 at: "19:40:00".to_string(),
+                kind: String::new(),
                 text: "last line before exit".to_string(),
             }],
             truncated: false,
