@@ -1336,7 +1336,7 @@ fn chips_row(snapshot: &Snapshot, ascii: bool) -> Option<String> {
             continue;
         };
         let text = crate::render::clean(chip.text.as_deref().unwrap_or(""));
-        if text.is_empty() {
+        if text.trim().is_empty() {
             continue;
         }
         // The duplication only exists when the pause shows: a
@@ -6519,6 +6519,33 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_verdict_chip_stays_off_the_chip_row() {
+        // The empty-text skip is defensive: the server never sends
+        // a blank chip, but an empty, whitespace-only, or
+        // control-only verdict text must never draw a glyph with no
+        // words beside it.
+        let mut doc = fixture_doc();
+        if let Some(limits) = doc.limits.as_mut() {
+            for text in ["", "   ", "\u{7}\u{1b}"] {
+                limits.verdict.push(crate::model::VerdictChip {
+                    tone: Some("held".to_string()),
+                    text: Some(text.to_string()),
+                });
+            }
+        }
+        let line = chips_row(&doc, false).expect("verdict chips still draw");
+        let plain = chips_row(&fixture_doc(), false).expect("fixture chips a line");
+        assert_eq!(
+            line, plain,
+            "blank verdict texts add no chip, got {line:?} vs {plain:?}"
+        );
+        assert!(
+            line.contains("1 ticket held"),
+            "real chips keep their place, got {line:?}"
+        );
+    }
+
+    #[test]
     fn a_cut_ref_without_why_or_do_still_names_the_full_ref() {
         // A left-truncated ref on an item with empty why/do reads
         // nowhere without its own detail line: the cell cuts the
@@ -8380,6 +8407,77 @@ mod tests {
                 crate::peek::ask_for(&closed).is_none(),
                 "{width}x{height}: the closed pane makes zero peek calls"
             );
+        }
+    }
+
+    #[test]
+    fn no_size_collapses_limits_to_its_title() {
+        // Ticket 1341: the seventh UI-review pass on #1176 asked
+        // for a stored screen with Limits collapsed to its title,
+        // or a note why no size reaches it. Sizing hands out
+        // all-or-nothing chrome (`share`): a table that cannot
+        // afford its top border, header, rule and bottom border
+        // hides instead (its title clears, so Tab skips it). The
+        // collapsed form is therefore always the full chrome with
+        // a scroll count, blessed at 60x20 in both glyph sets,
+        // short and long peek. Sweep the supported sizes: a drawn
+        // Limits always carries its rule, and a hidden Limits draws
+        // nothing at all.
+        let doc = fixture_doc();
+        let mut long = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        long.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut short = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        short.extend((0..3).map(|n| format!("19:40:0{n} tail line {n}")));
+        let empty: Vec<String> = Vec::new();
+        for width in [40u16, 50, 60, 70, 79, 80, 99, 100, 119, 120] {
+            for height in 12..=24u16 {
+                for focus in [Pane::NeedsYou, Pane::Agents, Pane::Limits, Pane::Peek] {
+                    for fold in [false, true] {
+                        for (kind, peek) in [("closed", &empty), ("short", &short), ("long", &long)]
+                        {
+                            let state = HomeState {
+                                focus,
+                                fold_ended: fold,
+                                view_width: width as usize,
+                                view_height: height as usize,
+                                ..HomeState::default()
+                            };
+                            let frame = home_frame(
+                                &state,
+                                Some(&doc),
+                                Some("agent-b2"),
+                                3,
+                                crate::render::Outage::Live { read_s: None },
+                                width,
+                                height,
+                                false,
+                                peek,
+                                "",
+                            );
+                            let tag = format!("{width}x{height} {focus:?} fold={fold} {kind}");
+                            let halves: Vec<_> = frame
+                                .body
+                                .iter()
+                                .flat_map(|line| line.halves.iter())
+                                .filter(|half| half.table == TableTag::Limits)
+                                .collect();
+                            if frame.limits_title.is_empty() {
+                                assert!(
+                                    halves.is_empty(),
+                                    "{tag}: a hidden Limits draws nothing, got {:?}",
+                                    frame.limits_block()
+                                );
+                            } else {
+                                assert!(
+                                    !table_rule(&frame, TableTag::Limits).is_empty(),
+                                    "{tag}: a drawn Limits keeps its rule, never title-only, got {:?}",
+                                    frame.limits_block()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
