@@ -470,6 +470,27 @@ class SourceDiscipline(unittest.TestCase):
         self.assertIn("export function forgetToken()", api)
         self.assertIn("removeItem(TOKEN_KEY", api)
 
+    def test_shared_modules_touch_storage_only_through_token_key(self):
+        # Exhaustive pin on the shared modules' own storage calls.
+        # The literal scan in
+        # test_only_the_token_and_theme_touch_storage catches a new
+        # "korapy.*" literal, but a call through a computed key (or
+        # another constant) has no such literal, and the next-shell
+        # pin in test_web_next never reads this directory. Pin every
+        # localStorage call site here instead of with assertIn, so a
+        # third call (or a read, or one in fmt.js) fails closed.
+        direct = {}
+        for name in SHARED_FILES:
+            text = web_bytes(name).decode("utf-8")
+            for method, arg in re.findall(
+                r"localStorage\.(getItem|setItem|removeItem)\(([^),]+)", text
+            ):
+                direct.setdefault(name, []).append((method, arg.strip()))
+        self.assertEqual(
+            direct,
+            {"api.js": [("setItem", "TOKEN_KEY"), ("removeItem", "TOKEN_KEY")]},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

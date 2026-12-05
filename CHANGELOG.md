@@ -24,6 +24,7 @@ No highlights recorded yet.
 - doctor: warn on a backed-up outbox before a variant flip ([#1046](../../issues/1046))
 - lint: run ruff check with a measured rule set ([#1173](../../issues/1173))
 - drive: release held low tickets when slots sit idle ([#1363](../../issues/1363))
+- 1567: add GET /v1/timeline ticket progress steps with real times ([#1567](../../issues/1567))
 
 #### github
 
@@ -34,7 +35,6 @@ No highlights recorded yet.
 ### Fixed
 
 - merge: degrade when the forge has no pending_checks ([#596](../../issues/596))
-- pressure: share the resources load-per-CPU resolver ([#747](../../issues/747))
 - eligibility: read over-qualified refs in the R3 lint ([#759](../../issues/759))
 - freeze: narrow owned-pause delete, close fd on fdopen failure ([#779](../../issues/779))
 - projects: review fixes for the fleet share verb ([#793](../../issues/793))
@@ -56,16 +56,14 @@ No highlights recorded yet.
 - ci: tail the failing leg's log and keep a single launch module ([#1032](../../issues/1032))
 - takeoff: read body prose through prose, not gh ([#1042](../../issues/1042))
 - lane: warn on journal failure and trim old rows ([#1087](../../issues/1087))
-- dashboard: keep ticket goldens and schema stamp after master merge ([#1089](../../issues/1089))
 - units: read only services after -- in the held-worktree guard ([#1103](../../issues/1103))
-- pressure: share the resources load-per-CPU resolver ([#1114](../../issues/1114))
-- docs: pin commands.md flags and exit codes to the verb manifest ([#1137](../../issues/1137))
-- dashboard: bound the CPU watermark age to the stale window ([#1145](../../issues/1145))
 - lint: clear review lows on the star-import mirror, locked ruff and guide ([#1197](../../issues/1197))
 - typecheck: mistyped token, port and repo stay fail-closed ([#1200](../../issues/1200))
 - freeze: cover fdopen-failure cleanup, note empty-pause scope ([#1246](../../issues/1246))
 - new: fail fast on deterministic hold-label read errors ([#1303](../../issues/1303))
 - answer: build verb trackers on the agent share ([#1406](../../issues/1406))
+- ticketlint: read body prose through prose, not gh ([#1475](../../issues/1475))
+- make: pass the TUI build contexts as argv from the Makefile ([#1497](../../issues/1497))
 
 #### api
 
@@ -85,6 +83,18 @@ No highlights recorded yet.
 - why reads sessions through prompts and fails closed on journal errors ([#822](../../issues/822))
 - close the 822 review lows on why exits and plan JSON ([#993](../../issues/993))
 - label paths and hub export write in the verb manifest ([#1101](../../issues/1101))
+
+#### dashboard
+
+- keep ticket goldens and schema stamp after master merge ([#1089](../../issues/1089))
+- bound the CPU watermark age to the stale window ([#1145](../../issues/1145))
+- close the 1455 review lows on the watermark bound ([#1455](../../issues/1455))
+
+#### docs
+
+- state the fresh-starts-only daily start cap in the guide and dispatch loop ([#1054](../../issues/1054))
+- pin commands.md flags and exit codes to the verb manifest ([#1137](../../issues/1137))
+- qualify the guide lane paragraph as opt-in switch ([#1514](../../issues/1514))
 
 #### doctor
 
@@ -109,15 +119,27 @@ No highlights recorded yet.
 - cover the operator refusal paths and name same-project entries ([#953](../../issues/953))
 - unify pass_end skip counts and close the pass on interrupt ([#954](../../issues/954))
 - read no-signal success as unknown and drop the dead branch cache ([#1001](../../issues/1001))
+- close review lows from #919 on pull-hold reads ([#1038](../../issues/1038))
 - fail the drive-cap doctor row so the attention seam carries it ([#1043](../../issues/1043))
 - mark repos with a refused feed or board read as unverified ([#1045](../../issues/1045))
+- pin the verified reprompt leaf through resume ([#1072](../../issues/1072))
 - warn on pre-reporter units and keep starvation across failures ([#1100](../../issues/1100))
+- keep note-failure quiet on lock races with a live holder ([#1126](../../issues/1126))
+- close review low from #770 on partial resolved maps ([#1233](../../issues/1233))
+- qualify merged-pull listing bound past the hard maximum ([#1263](../../issues/1263))
+- qualify listing claims with the hard maximum ([#1264](../../issues/1264))
 - qualify the gate's merged-pull listing bound ([#1271](../../issues/1271))
 - read a still-running default branch as running, never red ([#1306](../../issues/1306))
+- close review lows from #1306 on running reads ([#1308](../../issues/1308))
+- drop the dead import re left by the grammar move ([#1335](../../issues/1335))
 - a transient refusal never holds a ticket for a human ([#1417](../../issues/1417))
 - keep backfill setting keys as subscript reads ([#1435](../../issues/1435))
+- close round-2 review lows on failed-worker resumes ([#1467](../../issues/1467))
 - one resolver for the backfill settings ([#1470](../../issues/1470))
 - the backfill counts proceeding rows against free slots instead of standing down for any of them ([#1478](../../issues/1478))
+- one snapshot for the backfill settings resolver ([#1489](../../issues/1489))
+- resolve the low class through one resolver only ([#1551](../../issues/1551))
+- name the backfill room net of earlier releases per ticket Refs #1499.
 
 #### github
 
@@ -144,6 +166,7 @@ No highlights recorded yet.
 - route setup and launch re-reads to the agent share ([#1252](../../issues/1252))
 - surface agent pacer waits and count the pass budget once ([#1301](../../issues/1301))
 - mirror the merge parent check in the verbs fake ([#1312](../../issues/1312))
+- gate pacer-wait marker on agent class, pin graphql passthrough ([#1416](../../issues/1416))
 - log the token-fetch resolution failure past the shim ([#1434](../../issues/1434))
 
 #### hygiene
@@ -154,12 +177,14 @@ No highlights recorded yet.
 - re-resolve live tags, share the inside check, surface skip notes ([#1149](../../issues/1149))
 - fail closed on whitespace tag lines ([#1163](../../issues/1163))
 - transient worktree notes skip usage refusal, split EROFS reason, skip symlinks in root-owned audit ([#1353](../../issues/1353))
+- keep non-ticket worktrees when live units unreadable ([#1360](../../issues/1360))
 
 #### launch
 
 - fail a flagged resume that carries extras onto another runtime ([#458](../../issues/458))
 - close held-worktree guard gaps from review ([#1050](../../issues/1050))
 - close held-worktree review lows from #1050 ([#1073](../../issues/1073))
+- close review lows from #884 on reviewer-role spelling ([#1245](../../issues/1245))
 
 #### policies
 
@@ -167,19 +192,32 @@ No highlights recorded yet.
 - close main-loop fail-open on board.ready with pre-seeded quotas ([#1220](../../issues/1220))
 - close main-loop fail-open on board.ready with pre-seed ([#1221](../../issues/1221))
 
+#### pressure
+
+- share the resources load-per-CPU resolver ([#747](../../issues/747))
+- reject non-finite MemAvailable as unknown ([#1107](../../issues/1107))
+- share the resources load-per-CPU resolver ([#1114](../../issues/1114))
+- share the resources load-per-CPU resolver ([#1471](../../issues/1471))
+
 #### release
 
 - address round-3 review findings on the changelog generator ([#907](../../issues/907))
 - close round-5 review gaps on exit codes, fetch, and dist hermeticity ([#908](../../issues/908))
 - date-stable table check, exit 3 on gh failure, bare-low retriage ([#909](../../issues/909))
+- close 1012 review lows on branch and version parsing branch_ok refuses rev-parse failure; versions validated strictly ([#1012](../../issues/1012))
 - unwind the half-applied tree on apply failure ([#1020](../../issues/1020))
 - warn naming milestones with no scope entry ([#1021](../../issues/1021))
 - exit 4 with one line when table markers are missing ([#1026](../../issues/1026))
+- fail the table check on milestones with no scope entry ([#1030](../../issues/1030))
+- close 1505 review lows on the unwind paths Cover the write-failure restore, join both restore details, soften tag unwind. ([#1505](../../issues/1505))
+- close 1021 review lows on unknown scope titles skip blank titles, dedupe repeats with a set ([#1506](../../issues/1506))
+- fold regen commits into their ticket ([#1510](../../issues/1510))
 
 #### resources
 
 - share one MemTotal MB resolver with heavy ([#783](../../issues/783))
 - exempt borrowed idle share from slice drift ([#1051](../../issues/1051))
+- close review lows from #1051 on slice drift ([#1096](../../issues/1096))
 - reject non-finite MemTotal as unknown ([#1148](../../issues/1148))
 
 #### sync
@@ -205,7 +243,13 @@ No highlights recorded yet.
 - keep the data-problem stem in the header only ([#1177](../../issues/1177))
 - close the round-2 UI review findings on theme purity and candidates ([#1178](../../issues/1178))
 - pin the version proof, literal version test and atomic export ([#1179](../../issues/1179))
+- prove plain API-major refusal and name TUI flags ([#1227](../../issues/1227))
+- pin README version line and rename-failure exit ([#1270](../../issues/1270))
+- drop dead detect_theme, pin resolve_theme over detect_auto ([#1331](../../issues/1331))
+- close 1336 review lows on zero tick and dim helper ([#1336](../../issues/1336))
+- skip blank verdict chips on the chip row ([#1337](../../issues/1337))
 - document the image test stage in the tui-check gate docs ([#1338](../../issues/1338))
+- mark hidden list rows and store short peek screens ([#1340](../../issues/1340))
 - take the terminal in TerminalGuard take ([#1343](../../issues/1343))
 - exit 128 plus signal after restoring the terminal ([#1344](../../issues/1344))
 - harden the cold outage smoke tests and pin cold screens ([#1350](../../issues/1350))
@@ -213,6 +257,14 @@ No highlights recorded yet.
 - pin the image-prune capture source ([#1354](../../issues/1354))
 - show and yank the server-sent ticket URL on the detail view ([#1397](../../issues/1397))
 - whole-string width math for emoji and capped bottom labels ([#1403](../../issues/1403))
+- close the round-4 UI review blockers on the ruled-ledger Home ([#1404](../../issues/1404))
+- truncate on grapheme cluster boundaries ([#1422](../../issues/1422))
+- bare-edge frame for empty header and body rows ([#1423](../../issues/1423))
+- reword the non-ticket answer test comment ([#1436](../../issues/1436))
+- unverified copy words that fit 80 columns ([#1521](../../issues/1521))
+- stamp the saved copy with the data age, not the clock ([#1522](../../issues/1522))
+- keep the scrub test free of literal home paths ([#1550](../../issues/1550))
+- derive colour-gated marks from the stored palette ([#1552](../../issues/1552))
 
 #### web
 
@@ -227,31 +279,53 @@ No highlights recorded yet.
 - restore the token prompt the switch dropped ([#856](../../issues/856))
 - name stale data in the next-shell 401 banner ([#900](../../issues/900))
 - close the 913 review lows on UTC clock, agent nav and style guard ([#913](../../issues/913))
+- forbid defer/async on the next theme script ([#933](../../issues/933))
+- close review lows on next storage keys and the ui route count ([#996](../../issues/996))
+- close the 1036 review low on storage call-site methods ([#1036](../../issues/1036))
+- close 1062 review lows on log 401 retry and filtered count ([#1062](../../issues/1062))
+- shrink limits filter and pin tick and chip agreement ([#1070](../../issues/1070))
+- close 1076 review lows on home wording, stamp guard and bundle ([#1076](../../issues/1076))
+- close 1077 review lows on home titles, idle ages and ended link ([#1077](../../issues/1077))
 - close the 1086 review lows on agent nouns, timeline race and stage overflow ([#1086](../../issues/1086))
+- pin home sections to the view sections ([#1097](../../issues/1097))
 - close the 1124 review lows on palette ring, phone help and sheet shot ([#1124](../../issues/1124))
 - clear the stale memory token and back off failing polls ([#1138](../../issues/1138))
 - harden the 401 banner test against swapped branches ([#1269](../../issues/1269))
+- draw the palette focus ring inset to survive dialog clipping ([#1468](../../issues/1468))
+- drop the dead POLL_MS import the backoff rework left ([#1469](../../issues/1469))
+- close the 1487 review lows on timeline comment and harness pointer ([#1487](../../issues/1487))
+- match defer/async case-insensitively on next theme script ([#1539](../../issues/1539))
+- close the 1487 review lows on timeline comment and harness pointer ([#1710](../../issues/1710))
 
 #### why
 
 - return no review on a non-plain repo name ([#1002](../../issues/1002))
 - close round-1 review findings on setup reads and stamp shape ([#1129](../../issues/1129))
 - gate the plan row on the default-branch status like --plan ([#1267](../../issues/1267))
+- pin the forge-error store close on the shared settings read ([#1373](../../issues/1373))
 - close review lows on the plan-gate wording and forge setup ([#1388](../../issues/1388))
 
 ### Security
 
-- serve: count shipped rounds through reviewrecord.all_records ([#892](../../issues/892))
-- serve: close review round 2 on needs-you urls and option blocks ([#1402](../../issues/1402))
+#### serve
+
+- count shipped rounds through reviewrecord.all_records ([#892](../../issues/892))
+- close review round 2 on needs-you urls and option blocks ([#1402](../../issues/1402))
+- ignore repeated option numbers with a report ([#1426](../../issues/1426))
+- stamp the rebuild error on 304s, harden doctor numbers, round TUI read time up ([#1495](../../issues/1495))
+- address round-2 review on agents schema-13 fields ([#1542](../../issues/1542))
+- keep quiet groups when capping ended run history ([#1546](../../issues/1546))
+- distinguish timeline failures and resolve repos outside checkouts ([#1584](../../issues/1584))
+- resolve timeline, tail and peek repos by either spelling ([#1598](../../issues/1598))
 
 ### Changed
 
 - drive: drop dead aliases, public git seam, hub docstring ([#878](../../issues/878))
+- drive: canonicalize the origin-lookup seam on syncli.git ([#1214](../../issues/1214))
 
 ### Documentation
 
 - 645: drop premature follow-up issue number from docs/17 ([#645](../../issues/645))
-- 17: pin the post-resume tip-move test to its fake run ([#653](../../issues/653))
 - tests: recount survey modules, re-source shape rows in docs/21 ([#772](../../issues/772))
 - 792: address round-2 review findings on the notifier design ([#792](../../issues/792))
 - onboarding: fix round-2 review findings in getting started design ([#794](../../issues/794))
@@ -263,20 +337,40 @@ No highlights recorded yet.
 - usage: resolve review lows on doc 23 ([#866](../../issues/866))
 - 27: close the review lows from #840 ([#875](../../issues/875))
 - tui: sync dashboard schema version to 6 ([#886](../../issues/886))
-- 29: wake the coordinator with a budgeted periodic check ([#905](../../issues/905))
 - onboarding: add stop row to getting-started stage table ([#923](../../issues/923))
-- 09: conditional unset-budget doctor warning after 819 ([#937](../../issues/937))
-- commands: name the drive crash-path exit code 4 ([#940](../../issues/940))
 - 990: address review lows on the notifier design ([#990](../../issues/990))
-- 26: regenerate Unreleased past the 0.1.0 baseline ([#1019](../../issues/1019))
+- 992: close review lows from #795 on focus design doc ([#992](../../issues/992))
 - 31: fix round-4 review findings on trust design ([#1029](../../issues/1029))
-- 17: name the filed takeoff-HEAD follow-up as #997 ([#1039](../../issues/1039))
-- 09: name the zero-project case in the unset-budget warning ([#1055](../../issues/1055))
-- 20: revise the TUI design to the current tree and the reviewed interface ([#1180](../../issues/1180))
-- 20: fix review lows on served agent fields and stage words ([#1196](../../issues/1196))
+- 1033: renumber focus doc to 32 to free duplicate 26 ([#1033](../../issues/1033))
+- 1035: scope remote-tip resolver claim to drive.py in docs/17 ([#1035](../../issues/1035))
+- 1037: close review lows from #795 on focus design doc ([#1037](../../issues/1037))
+- 1040: close review lows from #795 on focus cross-repo startability ([#1040](../../issues/1040))
+- guide: state the fresh-starts-only day-cap rule ([#1059](../../issues/1059))
+- architecture: keep the #739 pointer in AR-17 evidence ([#1166](../../issues/1166))
 - 21: recount totals after master merge ([#1217](../../issues/1217))
-- 29: address review findings on invariants and self-healing ([#1362](../../issues/1362))
-- commands: name the plain lane name rule on the lane row Refs #1133.
+- 27: record the T14/T15 renumber in dependency order ([#1491](../../issues/1491))
+- 1526: close review lows from #992 on focus design doc ([#1526](../../issues/1526))
+- 1035: scope remote-tip resolver claim to drive.py in docs/17 ([#1573](../../issues/1573))
+- guide: close review lows from #1133 on the load-gate wording Refs #1462.
+
+#### 09
+
+- conditional unset-budget doctor warning after 819 ([#937](../../issues/937))
+- name the zero-project case in the unset-budget warning ([#1055](../../issues/1055))
+- close review lows from #1055 on the unset-budget ok case Refs #1484
+
+#### 17
+
+- pin the post-resume tip-move test to its fake run ([#653](../../issues/653))
+- retitle section 7 tickets as filed ([#1009](../../issues/1009))
+- name the filed takeoff-HEAD follow-up as #997 ([#1039](../../issues/1039))
+- scope section 7 title to the evidenced filed ticket ([#1730](../../issues/1730))
+
+#### 20
+
+- name constants.rs for the built-for pair ([#754](../../issues/754))
+- revise the TUI design to the current tree and the reviewed interface ([#1180](../../issues/1180))
+- fix review lows on served agent fields and stage words ([#1196](../../issues/1196))
 
 #### 28
 
@@ -284,11 +378,26 @@ No highlights recorded yet.
 - fix review lows on conflict-free flow ([#927](../../issues/927))
 - fix review lows on conflict-free flow ([#1024](../../issues/1024))
 - fix round-4 review lows on conflict-free flow ([#1028](../../issues/1028))
+- fix round-6 review findings on replay scope and merge guard ([#1041](../../issues/1041))
+- scope the integrator stash pops to stashed paths ([#1496](../../issues/1496))
+
+#### 29
+
+- wake the coordinator with a budgeted periodic check ([#905](../../issues/905))
+- address review findings on invariants and self-healing ([#1362](../../issues/1362))
+- cite the doc-24 per-key interval floor in section 3 ([#1392](../../issues/1392))
+
+#### commands
+
+- name the drive crash-path exit code 4 ([#940](../../issues/940))
+- name the korapy-tui flags and exit codes ([#1254](../../issues/1254))
+- name the plain lane name rule on the lane row Refs #1133.
 
 #### github
 
 - fold the acquire-raise note into docs/19 ([#733](../../issues/733))
 - small GitHub-accounting cleanups ([#1047](../../issues/1047))
+- fix empty check-runs page wording to defer to status ([#1121](../../issues/1121))
 - five low notes on the GitHub-calls design (docs/19) ([#1202](../../issues/1202))
 - name the acquire-raise fallback when no reset was read ([#1208](../../issues/1208))
 
@@ -298,7 +407,7 @@ No highlights recorded yet.
 - use absolute theme script path in ui-redesign headers ([#894](../../issues/894))
 - cite the alias-removal follow-up in the redesign spec Refs #1251.
 
-- 42 test, build, chore and ci commits.
+- 70 test, build, chore and ci commits.
 <!-- changelog:generated:end -->
 
 ## [0.1.0] - 2026-11-30

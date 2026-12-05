@@ -187,11 +187,17 @@ def _disk_label(row):
     hand-made rows fall back to `home` for a home directory itself
     (through the one home-dir check in `dashboard`, so the two
     agree), else the final path segment, so no sentence ever
-    carries a directory that names a user.
+    carries a directory that names a user. A `label` that reads as
+    a path (it holds a separator or matches the home-dir check) is
+    rejected the same way a missing one is: it falls through to
+    the path rules below, so a producer that derives `label` from
+    a directory cannot reintroduce the leak server-side.
     """
     label = row.get("label")
     if isinstance(label, str) and label.strip():
-        return label.strip()
+        clean = label.strip()
+        if "/" not in clean and "\\" not in clean and not dashboard._is_home_dir(clean):
+            return clean
     path = row.get("path")
     if isinstance(path, str) and dashboard._is_home_dir(path):
         return "home"
