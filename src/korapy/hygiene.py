@@ -1556,12 +1556,16 @@ def apply(
     `remove(path)` and `remove_image(image_id)` are the required
     destruction seams (no defaults): a caller that passes nothing
     fails closed instead of falling back to a real deletion. Apply
-    re-plans once from a fresh `scan`, live set, worktree listing,
-    image listings and live-tag set first and deletes only rows safe
-    in both runs, so a touched entry, a live unit, a reappeared
-    worktree, a container started since the plan, a tag that went
-    live, or a tag that moved is kept with its fresh reason (the
-    registry entries are the plan's snapshot, as in `disk.apply`).
+    re-plans once first and deletes only rows safe in both runs: the
+    `scan`, `list_images` and `list_containers` reader seams run anew
+    inside apply, so a touched entry, a container started since the
+    plan, or an image gone from the listing is kept with its fresh
+    reason. `entries`, `live`, `worktrees`, `mains` and `live_tags`
+    are the caller's snapshot: a caller that separates plan from
+    apply in time re-reads them before calling (the `disk --apply`
+    path re-reads the live set and the worktree listing, and
+    `drive.reclaim_sweep` re-reads its snapshots just before
+    applying), and a stale snapshot leaves its window open.
     Containment mirrors the plan: inside a declared root, never a
     root itself, never a symlink. Returns a `disk.ApplyResult`.
     """
