@@ -570,6 +570,39 @@ pub fn copied_tmux_off_line(url: &str) -> String {
     format!("{COPIED_THROUGH_TMUX} ({TMUX_CLIPBOARD_OFF}): {url}")
 }
 
+/// The toast after `y` copies a ticket URL: the acceptance shape
+/// `copied ticket URL, 42 chars`, naming the payload length.
+pub fn toast_copied_line(url: &str) -> String {
+    format!(
+        "copied ticket URL, {} chars",
+        crate::table::display_width(url)
+    )
+}
+
+/// The toast after `y` sends without proof: the acceptance shape
+/// `copy sent, terminal did not answer`.
+pub fn toast_sent_line() -> String {
+    "copy sent, terminal did not answer".to_string()
+}
+
+/// The toast after `y` copies nothing: the acceptance shape
+/// `copy failed: <reason>`.
+pub fn toast_failed_line(reason: &str) -> String {
+    format!("{COPY_FAILED}: {reason}")
+}
+
+/// The short reason inside a `copy failed` toast: terse fragments,
+/// never the prompt-row sentences.
+pub fn toast_fail_reason(reason: &crate::clipboard::CopyReason) -> &'static str {
+    match reason {
+        crate::clipboard::CopyReason::TmuxTooOld => "tmux is too old: needs 3.2 or newer",
+        crate::clipboard::CopyReason::TmuxNoAnswer => TMUX_DID_NOT_ANSWER,
+        crate::clipboard::CopyReason::NoRoute => COPY_NO_ROUTE,
+        crate::clipboard::CopyReason::TooLarge => "over 100 KB",
+        crate::clipboard::CopyReason::Unsafe => "control characters",
+    }
+}
+
 /// An age phrase mirroring the web's `formatAge` (`40s ago`).
 pub fn age_phrase(secs: u64, unit: &str) -> String {
     format!("{secs}{unit} ago")

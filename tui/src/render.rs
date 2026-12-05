@@ -18,6 +18,7 @@ use ratatui::Terminal;
 use crate::app::{App, Footer};
 use crate::layout::{breakpoint, Breakpoint};
 use crate::model::Snapshot;
+use crate::popup;
 use crate::theme::{self, Theme, Tone};
 use crate::words;
 
@@ -807,6 +808,1335 @@ fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u1
     }
 }
 
+/// The tab strip in the popup title border: `Tab` and `Shift-Tab`
+/// switch, so the strip names all three with the active one marked.
+fn popup_tabs(active: popup::PopupTab, ascii: bool) -> String {
+    let mark = |name: &str, on: bool| {
+        if on {
+            format!("[{name}]")
+        } else {
+            name.to_string()
+        }
+    };
+    let _ = ascii;
+    format!(
+        "{} {} {}",
+        mark("Summary", active == popup::PopupTab::Summary),
+        mark("Log", active == popup::PopupTab::Log),
+        mark("Peek", active == popup::PopupTab::Peek),
+    )
+}
+
+/// The popup title, tabs and bottom keys for one popup.
+fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
+    let pop = match app.popup.as_ref() {
+        Some(pop) => pop,
+        None => return (String::new(), String::new(), String::new()),
+    };
+    if !popup::item_still_listed(app.snapshot.as_ref(), pop.need_cursor, pop.need_id.as_ref())
+        && pop.need_id.is_some()
+    {
+        // The gone popup keeps the open-time identity in its title,
+        // so the box still names the ticket it lost.
+        let (kind_word, reference) = need_popup_words(app);
+        let title = popup::popup_title(&kind_word, &reference, ascii);
+        return (
+            title,
+            popup_tabs(pop.tab, ascii),
+            "Esc closed q close".to_string(),
+        );
+    }
+    let (kind_word, reference) = need_popup_words(app);
+    let mut title = popup::popup_title(&kind_word, &reference, ascii);
+    // A saved copy never passes for live state: the popup title
+    // carries the saved mark with the Home panes.
+    if app.is_saved {
+        title = format!("{title} ({})", words::SAVED_MARK);
+    }
+    let tabs = popup_tabs(pop.tab, ascii);
+    // The Enter verb names what Enter does: the agent view where it
+    // opens it (an agent popup, or a merged decision naming its row),
+    // the option choice everywhere else.
+    let opens_agent = pop.kind == popup::PopupKind::Agent
+        || (pop.kind == popup::PopupKind::Decision && pop.agent_id.is_some());
+    let keys = if opens_agent {
+        "Enter open agent  y yank  Esc back  q close  ? help".to_string()
+    } else {
+        "Enter choose  y yank  Esc back  q close  ? help".to_string()
+    };
+    (title, tabs, keys)
+}
+
+/// The kind word and ref the popup title names.
+fn need_popup_words(app: &App) -> (String, String) {
+    let pop = match app.popup.as_ref() {
+        Some(pop) => pop,
+        None => return ("needs you".to_string(), String::new()),
+    };
+    if let Some((kind, ref_, _)) = pop.need_id.as_ref() {
+        let kind_word = clean(words::kind_title(kind));
+        let reference = clean(ref_);
+        if kind_word.is_empty() {
+            ("needs you".to_string(), reference)
+        } else {
+            (kind_word, reference)
+        }
+    } else if let Some(id) = pop.agent_id.as_ref() {
+        let row = app
+            .snapshot
+            .as_ref()
+            .and_then(|doc| crate::peek::row_for_id(Some(doc), id));
+        let agent_word = clean(
+            &row.as_ref()
+                .and_then(|row| row.id.clone())
+                .unwrap_or_else(|| id.clone()),
+        );
+        // A finished agent titles its real status (ended, failed,
+        // lost) so the glyph names the outcome; a live one titles
+        // `agent` as before.
+        let status = row
+            .as_ref()
+            .and_then(|row| row.status.as_deref())
+            .unwrap_or("");
+        let kind_word = if matches!(status, "ended" | "failed" | "lost") {
+            clean(status)
+        } else {
+            "agent".to_string()
+        };
+        (kind_word, agent_word)
+    } else {
+        ("needs you".to_string(), String::new())
+    }
+}
+
+/// The in-place help content for the popup: the grouped key rows
+/// plus the pinned legend tail, with the key-row flags the spans
+/// need. `term_w` sizes the columns for the drawn box.
+fn popup_help_lines(app: &App, ascii: bool, term_w: usize) -> (Vec<HelpLine>, Vec<HelpLine>) {
+    (
+        boxed_help_main(term_w, ascii),
+        boxed_help_tail(app, term_w, ascii),
+    )
+}
+
+/// The popup body (scrollable) and pinned footer lines, unwrapped.
+/// `term_w` sizes the in-place help columns for the drawn box;
+/// `tab` sizes the frame, so the caller can size every tab and keep
+/// the box still across `Tab` switches.
+fn popup_body(
+    app: &App,
+    ascii: bool,
+    term_w: usize,
+    tab: popup::PopupTab,
+) -> (Vec<HelpLine>, Vec<HelpLine>) {
+    let plain =
+        |lines: Vec<String>| -> Vec<HelpLine> { lines.into_iter().map(HelpLine::prose).collect() };
+    let pop = match app.popup.as_ref() {
+        Some(pop) => pop,
+        None => return (Vec::new(), Vec::new()),
+    };
+    if pop.help_in_popup {
+        // The in-place help scrolls its key rows under the pinned
+        // legend tail, so the required legend and detection line
+        // stay visible where a short box overflows.
+        return popup_help_lines(app, ascii, term_w);
+    }
+    if !popup::item_still_listed(app.snapshot.as_ref(), pop.need_cursor, pop.need_id.as_ref())
+        && pop.need_id.is_some()
+    {
+        return (plain(vec![popup::POPUP_GONE.to_string()]), Vec::new());
+    }
+    match tab {
+        popup::PopupTab::Log => (plain(vec![popup::NO_LOG_YET.to_string()]), Vec::new()),
+        popup::PopupTab::Peek => {
+            // The Peek tab shows the popup agent's peek only: a
+            // popup naming no agent (or one the peek pane does not
+            // show) reads unavailable instead of Home's peek.
+            let shown = app
+                .peek
+                .shown
+                .as_ref()
+                .is_some_and(|target| Some(target.id.as_str()) == pop.agent_id.as_deref());
+            if !shown {
+                return (plain(vec!["peek unavailable".to_string()]), Vec::new());
+            }
+            // A finished agent never writes again, so its Peek reads
+            // held instead of following.
+            let finished = pop
+                .agent_id
+                .as_deref()
+                .and_then(|id| crate::peek::row_for_id(app.snapshot.as_ref(), id))
+                .is_some_and(|row| {
+                    matches!(row.status.as_deref(), Some("ended" | "failed" | "lost"))
+                });
+            let lines = crate::peek::render_following(
+                &app.peek,
+                app.snapshot.as_ref(),
+                app.home.view_width.max(1),
+                app.ascii,
+                app.peek.following && !finished,
+            );
+            if lines.is_empty() {
+                (plain(vec!["peek unavailable".to_string()]), Vec::new())
+            } else {
+                (plain(lines), Vec::new())
+            }
+        }
+        popup::PopupTab::Summary => {
+            let (body, pinned) = popup_summary(app, ascii);
+            (plain(body), plain(pinned))
+        }
+    }
+}
+
+/// The ticket title for one agent row from the snapshot's tickets
+/// section (repo plus number match), or `None` when the section
+/// names nothing for the row. A merged popup reads the needs-you
+/// item's title instead; the section title covers the pure agent
+/// popup, which names no item.
+fn ticket_section_title(
+    snapshot: Option<&Snapshot>,
+    row: &crate::model::AgentRow,
+) -> Option<String> {
+    let repo = row.repo.as_deref().filter(|repo| !repo.is_empty())?;
+    let number = row.number?;
+    let tickets = match snapshot?.tickets.as_ref()? {
+        crate::model::Section::Data(tickets) => tickets.as_array()?,
+        crate::model::Section::Error { .. } => return None,
+    };
+    for ticket in tickets {
+        if ticket.get("repo").and_then(|value| value.as_str()) != Some(repo)
+            || ticket.get("number").and_then(|value| value.as_u64()) != Some(number)
+        {
+            continue;
+        }
+        let title = clean(
+            ticket
+                .get("title")
+                .and_then(|value| value.as_str())
+                .unwrap_or(""),
+        );
+        return (!title.is_empty()).then_some(title);
+    }
+    None
+}
+
+/// The agent fact block for a popup naming an agent row: the ticket
+/// title, the id, the since and running time, the role, the model,
+/// the doing line and the ticket stage. Both the Agent popup and a
+/// merged Decision popup read the same block, so one helper feeds
+/// both and the two can never disagree. The running time reads the
+/// Agents screen's duration word (`45s`, `41m`, `2h05`), never the
+/// age phrase, so the two surfaces agree.
+fn agent_fact_lines(
+    app: &App,
+    row: &crate::model::AgentRow,
+    now: Option<f64>,
+    ticket_title: Option<&str>,
+) -> Vec<String> {
+    let mut facts = Vec::new();
+    if let Some(title) = ticket_title.map(clean).filter(|title| !title.is_empty()) {
+        facts.push(format!("Title: {title}"));
+    }
+    let id = clean(row.id.as_deref().unwrap_or(""));
+    facts.push(format!("Agent: {id}"));
+    if let Some(since) = row.started_at {
+        facts.push(format!(
+            "Since: {}",
+            crate::home::format_age(Some(since), now)
+        ));
+    }
+    // A finished row reads how long it ran (start to last sight),
+    // never a live `Running` word: the agent is gone, so the popup
+    // must not claim it still works.
+    if matches!(row.status.as_deref(), Some("ended" | "failed" | "lost")) {
+        facts.push(format!(
+            "Ran: {}",
+            crate::agents_view::format_running(row.started_at, row.last_seen)
+        ));
+    } else {
+        facts.push(format!(
+            "Running: {}",
+            crate::agents_view::format_running(row.started_at, now)
+        ));
+    }
+    let role = clean(row.role.as_deref().unwrap_or(""));
+    if !role.is_empty() {
+        facts.push(format!("Role: {role}"));
+    }
+    let model = clean(row.model.as_deref().unwrap_or(""));
+    if !model.is_empty() {
+        facts.push(format!("Model: {model}"));
+    }
+    facts.push(format!(
+        "Doing: {}",
+        activity_text(row.activity.as_deref(), false)
+    ));
+    // The ticket stage from the snapshot's tickets section, with
+    // its round while it counts; absent when the section names
+    // nothing for the ticket.
+    let target = row
+        .repo
+        .as_deref()
+        .filter(|repo| !repo.is_empty())
+        .zip(row.number)
+        .map(|(repo, number)| crate::peek::PeekTarget {
+            id: row.id.as_deref().unwrap_or_default().to_string(),
+            repo: repo.to_string(),
+            number,
+            role: row.role.clone(),
+        });
+    if let Some(stage) = target
+        .as_ref()
+        .and_then(|target| crate::peek::stage_for(app.snapshot.as_ref(), target))
+        .map(|(stage, round)| crate::words::stage_text(&stage, round))
+    {
+        facts.push(format!("Stage: {stage}"));
+    }
+    facts
+}
+
+/// The Summary tab: scrollable facts plus the pinned footer
+/// (options, confirm line and URL stay pinned with the more-lines
+/// marker above them).
+fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
+    let pop = match app.popup.as_ref() {
+        Some(pop) => pop,
+        None => return (Vec::new(), Vec::new()),
+    };
+    let now = app
+        .snapshot
+        .as_ref()
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .and_then(|header| header.now);
+    // The body follows the open-time identity, never the stale
+    // cursor: a refetch reorder shows the same ticket the title
+    // names, and a mismatch reads the gone line above.
+    let item: Option<crate::model::NeedsYouItem> = popup::popup_item(app.snapshot.as_ref(), pop);
+    let agent_row = pop.agent_id.as_deref().and_then(|id| {
+        app.snapshot
+            .as_ref()
+            .and_then(|doc| crate::peek::row_for_id(Some(doc), id))
+            .cloned()
+    });
+    let mut body = Vec::new();
+    let mut pinned = Vec::new();
+    if pop.kind == popup::PopupKind::Decision {
+        if let Some(item) = item.as_ref() {
+            let title = clean(item.title.as_deref().unwrap_or(""));
+            if !title.is_empty() {
+                body.push(format!("Title: {title}"));
+            }
+            let project = clean(item.project.as_deref().unwrap_or(""));
+            if !project.is_empty() {
+                body.push(format!("Project: {project}"));
+            }
+            body.push(format!(
+                "Waiting: {}",
+                crate::home::format_age(item.since, now)
+            ));
+            body.push(format!("Label: {}", words::NEEDS_DECISION_LABEL));
+            // Split before cleaning: `clean` strips control bytes
+            // including newlines, so cleaning first would glue the
+            // question into one wrapped blob.
+            let why_raw = item.why.as_deref().unwrap_or("");
+            if !why_raw.is_empty() {
+                body.push(String::new());
+                for line in why_raw.lines() {
+                    body.push(clean(line));
+                }
+            }
+            let mut url_lines = popup_url_lines(item, &app.server_addr);
+            for (i, opt) in item.options.iter().enumerate() {
+                let text = clean(opt.text.as_deref().unwrap_or(""));
+                pinned.push(popup::option_line(
+                    i + 1,
+                    &text,
+                    opt.recommended == Some(true),
+                    ascii,
+                ));
+            }
+            if !item.options.is_empty() {
+                pinned.push(popup::OTHER_LINE.to_string());
+            }
+            pinned.append(&mut url_lines);
+            // A Decision with a live agent row merges both: the
+            // agent facts read under the question, and `Enter`
+            // opens the full agent view like an Agent popup. The
+            // decision title above already names the ticket, so the
+            // block reads without it.
+            if let Some(row) = agent_row.as_ref() {
+                body.push(String::new());
+                body.extend(agent_fact_lines(app, row, now, None));
+                pinned.push("Enter opens the full agent view".to_string());
+            }
+        }
+    } else if pop.kind == popup::PopupKind::Agent {
+        if let Some(row) = agent_row.as_ref() {
+            // The merged item's title wins; a pure agent popup with
+            // no item reads the row's own title first (the word the
+            // Agents screen TITLE column already shows) and only
+            // then the tickets section's. The server files the row's
+            // ticket short while the section files the same ticket
+            // under its full owner/name, so the section lookup
+            // misses real rows.
+            let mut title = item
+                .as_ref()
+                .and_then(|item| item.title.as_deref())
+                .map(clean)
+                .filter(|title| !title.is_empty());
+            if title.is_none() {
+                let row_title = clean(row.title.as_deref().unwrap_or(""));
+                title = (!row_title.is_empty()).then_some(row_title);
+            }
+            if title.is_none() {
+                title = ticket_section_title(app.snapshot.as_ref(), row);
+            }
+            body.extend(agent_fact_lines(app, row, now, title.as_deref()));
+            if let Some(item) = item.as_ref() {
+                // Split before cleaning so a multi-line why keeps
+                // its lines instead of gluing into one blob.
+                let mut why_lines = item.why.as_deref().unwrap_or("").lines();
+                if let Some(first) = why_lines.next() {
+                    let first = clean(first);
+                    if !first.is_empty() {
+                        body.push(format!("Why: {first}"));
+                    }
+                    for line in why_lines {
+                        body.push(clean(line));
+                    }
+                }
+                let mut task_lines = item.do_.as_deref().unwrap_or("").lines();
+                if let Some(first) = task_lines.next() {
+                    let first = clean(first);
+                    if !first.is_empty() {
+                        body.push(format!("Do: {first}"));
+                    }
+                    for line in task_lines {
+                        body.push(clean(line));
+                    }
+                }
+            }
+            pinned.push("Enter opens the full agent view".to_string());
+            if let Some(item) = item.as_ref() {
+                pinned.append(&mut popup_url_lines(item, &app.server_addr));
+            } else if let Some(row) = agent_row.as_ref() {
+                // A pure agent popup names no needs-you item: pin
+                // the ticket's dashboard route, the URL `y` yanks.
+                if let (Some(repo), Some(number)) = (row.repo.as_deref(), row.number) {
+                    pinned.push(format!(
+                        "{}{}",
+                        words::DETAIL_DASHBOARD_LABEL,
+                        words::dashboard_url(&app.server_addr, &format!("#/t/{repo}/{number}"))
+                    ));
+                }
+            }
+        } else if let Some(item) = item.as_ref() {
+            body.push(format!(
+                "{} {}",
+                clean(words::kind_title(item.kind.as_deref().unwrap_or(""))),
+                clean(item.ref_.as_deref().unwrap_or(""))
+            ));
+            let why = clean(item.why.as_deref().unwrap_or(""));
+            if !why.is_empty() {
+                body.push(format!("Why: {why}"));
+            }
+        }
+    } else if let Some(item) = item.as_ref() {
+        body.push(format!(
+            "{} {}",
+            clean(words::kind_title(item.kind.as_deref().unwrap_or(""))),
+            clean(item.ref_.as_deref().unwrap_or(""))
+        ));
+        // Split before cleaning for the same newline reason as the
+        // Decision question above; the labels ride the first lines.
+        let why_raw = item.why.as_deref().unwrap_or("");
+        let mut why_lines = why_raw.lines();
+        if let Some(first) = why_lines.next() {
+            let first = clean(first);
+            if !first.is_empty() {
+                body.push(format!("Why: {first}"));
+            }
+            for line in why_lines {
+                body.push(clean(line));
+            }
+        }
+        let task_raw = item.do_.as_deref().unwrap_or("");
+        let mut task_lines = task_raw.lines();
+        if let Some(first) = task_lines.next() {
+            let first = clean(first);
+            if !first.is_empty() {
+                body.push(format!("Do: {first}"));
+            }
+            for line in task_lines {
+                body.push(clean(line));
+            }
+        }
+        pinned.append(&mut popup_url_lines(item, &app.server_addr));
+    }
+    (body, pinned)
+}
+
+/// The pinned URL lines for a popup: the server-sent ticket URL
+/// when it parses as one (the read `y` yanks), plus the dashboard
+/// URL for the snapshot route under the polled address. Same
+/// labels as the retired detail view, so screens keep naming both.
+fn popup_url_lines(item: &crate::model::NeedsYouItem, addr: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let url = clean(item.url.as_deref().unwrap_or(""));
+    if let Some(ticket) = words::ticket_url(&url) {
+        lines.push(format!("{}{ticket}", words::DETAIL_TICKET_URL_LABEL));
+    } else if !url.is_empty() {
+        lines.push(format!("URL: {url}"));
+    }
+    let link = clean(item.link.as_deref().unwrap_or(""));
+    if !link.is_empty() {
+        lines.push(format!(
+            "{}{}",
+            words::DETAIL_DASHBOARD_LABEL,
+            words::dashboard_url(addr, &link)
+        ));
+    }
+    lines
+}
+
+/// One boxed-help content row: the text plus whether it names
+/// keys from the key table. Key rows read their keys accent bold;
+/// every other row reads plain except the warn heads, the legend
+/// glyphs and the dim colour line.
+#[derive(Debug)]
+struct HelpLine {
+    text: String,
+    key_row: bool,
+}
+
+impl HelpLine {
+    /// A prose, head, legend or colour row: never a key row.
+    fn prose(text: String) -> Self {
+        HelpLine {
+            text,
+            key_row: false,
+        }
+    }
+
+    /// A key row straight from the key table.
+    fn key(text: String) -> Self {
+        HelpLine {
+            text,
+            key_row: true,
+        }
+    }
+}
+
+/// The boxed-help tail: the legend header, the glyph cells folded
+/// into wrapped rows at the drawn box inner width, and the colour
+/// detection line. A few rows at every size, so both draw paths pin
+/// it under the visible key rows: the required legend and detection
+/// line never scroll away, even where the key rows overflow a short
+/// box.
+fn boxed_help_tail(app: &App, term_w: usize, ascii: bool) -> Vec<HelpLine> {
+    let inner = popup::popup_width(term_w).saturating_sub(2).max(1);
+    let mut tail = vec![HelpLine::prose(
+        "legend: glyph plus word, never colour alone".to_string(),
+    )];
+    // Fold the cells into full-width rows instead of one row per
+    // glyph: nine single-cell rows would eat a short box before any
+    // key shows.
+    let mut row = String::new();
+    for (_, glyph) in crate::glyphs::GLYPHS {
+        let mark = if ascii { glyph.ascii } else { glyph.unicode };
+        let cell = format!("{mark} {}", glyph.word);
+        let sep = if row.is_empty() { "" } else { "  " };
+        if !row.is_empty()
+            && crate::table::display_width(&row) + 2 + crate::table::display_width(&cell) > inner
+        {
+            tail.push(HelpLine::prose(std::mem::take(&mut row)));
+        }
+        let sep = if row.is_empty() { "" } else { sep };
+        row.push_str(sep);
+        row.push_str(&cell);
+    }
+    if !row.is_empty() {
+        tail.push(HelpLine::prose(row));
+    }
+    if !app.home.help_color.is_empty() {
+        tail.push(HelpLine::prose(clean(&app.home.help_color)));
+    }
+    tail
+}
+
+/// One key row straight from the key table: the key padded, then
+/// its help words, so every section reads the same columns.
+fn help_key_row(key: &str, help: &str) -> String {
+    format!(" {key:<10} {}", clean(help))
+}
+
+/// One key row folded to a column width: the 12-wide key head on
+/// the first line, the help words wrapped under a hanging indent,
+/// so a narrow column never cuts a description with a mark. Only a
+/// single word longer than the column still marks (the shared wrap
+/// rule); every help word fits every drawn column.
+fn wrap_help_cell(row: &str, col_w: usize, ascii: bool) -> Vec<String> {
+    if col_w <= 12 {
+        return wrap_detail_line(row.trim(), col_w.max(1) as u16, ascii);
+    }
+    let split = 12.min(row.len());
+    let (head, tail) = row.split_at(split);
+    let mut parts =
+        wrap_detail_line(tail.trim(), col_w.saturating_sub(12).max(1) as u16, ascii).into_iter();
+    let mut out = Vec::new();
+    if let Some(first) = parts.next() {
+        out.push(format!("{head}{first}").trim_end().to_string());
+        for rest in parts {
+            out.push(format!("{}{rest}", " ".repeat(12)));
+        }
+    } else {
+        out.push(row.trim_end().to_string());
+    }
+    out
+}
+
+/// The boxed-help key rows for the key table rows in `rows`: the
+/// warn head on its own full-width row, then the rows flowed into
+/// columns side by side within the drawn box inner width (three at
+/// 120, two at 80, one under 60). Prose blocks stay out of the
+/// columns in their own full-width area. Every cell folds with a
+/// hanging indent instead of cutting, so no description ever ends
+/// in a mark.
+fn help_section(head: &str, rows: Vec<String>, term_w: usize, ascii: bool) -> Vec<HelpLine> {
+    let cols = if term_w >= 120 {
+        3
+    } else if term_w >= 80 {
+        2
+    } else {
+        1
+    };
+    let mut out = vec![HelpLine::prose(format!("{head}:"))];
+    let inner = popup::popup_width(term_w).saturating_sub(2).max(1);
+    if cols == 1 {
+        // One row per key, wrapped with a hanging indent instead of
+        // cut: a long row folds under its own help words, so the key
+        // column stays aligned and no description ends in a mark.
+        for row in &rows {
+            out.extend(
+                wrap_help_cell(row, inner, ascii)
+                    .into_iter()
+                    .map(HelpLine::key),
+            );
+        }
+        return out;
+    }
+    // Flow the rows into columns within the box the draw path
+    // paints: the popup module alone sizes the box, so this layout
+    // never recomputes it. A wrapped cell spans grid rows, so each
+    // grid row reads as tall as its tallest cell and the columns
+    // stay aligned.
+    let gutter = 2usize;
+    let col_w = inner.saturating_sub(gutter * (cols - 1)) / cols.max(1);
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| wrap_help_cell(row, col_w, ascii))
+        .collect();
+    let per = rows.len().div_ceil(cols).max(1);
+    for row in 0..per {
+        let mut grid: Vec<Vec<String>> = Vec::with_capacity(cols);
+        let mut height = 1usize;
+        for col in 0..cols {
+            let idx = col * per + row;
+            let wrapped = cells.get(idx).cloned().unwrap_or_default();
+            height = height.max(wrapped.len().max(1));
+            grid.push(wrapped);
+        }
+        for depth in 0..height {
+            let mut line = String::new();
+            for (col, wrapped) in grid.iter().enumerate() {
+                let cell = wrapped.get(depth).cloned().unwrap_or_default();
+                line.push_str(&cell);
+                let pad = col_w.saturating_sub(crate::table::display_width(&cell));
+                if col + 1 < cols {
+                    line.push_str(&" ".repeat(pad + gutter));
+                }
+            }
+            out.push(HelpLine::key(line.trim_end().to_string()));
+        }
+    }
+    out
+}
+
+/// The boxed-help main rows for a terminal width: the copy prose in
+/// its own wrapped area, then one headed section per key group
+/// (Home, the popup, the Agents screen, search, the command line),
+/// then the saved-copies prose wrapped below. Heads read warn; only
+/// key rows flow into columns.
+fn boxed_help_main(term_w: usize, ascii: bool) -> Vec<HelpLine> {
+    use crate::keys::{Mode, KEY_TABLE};
+    // One section's rows in table order.
+    let rows_for = |mode: Mode, only: Option<&[&str]>| -> Vec<String> {
+        KEY_TABLE
+            .iter()
+            .filter(|binding| {
+                binding.mode == mode && only.map(|keys| keys.contains(&binding.key)).unwrap_or(true)
+            })
+            .map(|binding| help_key_row(binding.key, binding.help))
+            .collect()
+    };
+    let home_rows: Vec<String> = KEY_TABLE
+        .iter()
+        .filter(|binding| {
+            binding.mode == Mode::Home && !["/", "n", "N", ":"].contains(&binding.key)
+        })
+        .map(|binding| help_key_row(binding.key, binding.help))
+        .collect();
+    // The prose blocks ride `help_text` (the one place the wording
+    // lives): rejoined and rewrapped to the drawn box inner width in
+    // their own area, instead of cut mid-sentence in the columns.
+    // The `Help:` line is superseded by the per-section heads below.
+    let help_text = crate::keys::help_text();
+    let help_lines: Vec<&str> = help_text.lines().collect();
+    let copy_end = help_lines
+        .iter()
+        .position(|line| line.starts_with("Help:"))
+        .unwrap_or(help_lines.len());
+    let saved_start = help_lines
+        .iter()
+        .position(|line| line.starts_with("Saved copies:"))
+        .unwrap_or(help_lines.len());
+    let inner = popup::popup_width(term_w).saturating_sub(2).max(1);
+    let prose_block = |prefix: &str, block: &[&str]| -> Vec<HelpLine> {
+        let mut out = vec![HelpLine::prose(format!("{prefix}:"))];
+        let mut words = String::new();
+        for (index, line) in block.iter().enumerate() {
+            let mut line = line.trim().to_string();
+            if index == 0 {
+                line = line
+                    .strip_prefix(&format!("{prefix}:"))
+                    .unwrap_or(&line)
+                    .trim_start()
+                    .to_string();
+            }
+            if !words.is_empty() {
+                words.push(' ');
+            }
+            words.push_str(&line);
+        }
+        let words = clean(&words.split_whitespace().collect::<Vec<_>>().join(" "));
+        for row in wrap_detail_line(&words, inner as u16, ascii) {
+            out.push(HelpLine::prose(row));
+        }
+        out
+    };
+    let mut main = prose_block("Copy", &help_lines[..copy_end]);
+    // The version-1 key promise keeps its original words between
+    // the prose and the sections, so the overlay still names what
+    // the table covers.
+    main.push(HelpLine::prose(
+        "every version 1 key (Esc steps back, never quits)".to_string(),
+    ));
+    main.extend(help_section("Home", home_rows, term_w, ascii));
+    main.extend(help_section(
+        "Popup",
+        rows_for(Mode::Popup, None),
+        term_w,
+        ascii,
+    ));
+    main.extend(help_section(
+        "Agents screen",
+        rows_for(Mode::Agents, None),
+        term_w,
+        ascii,
+    ));
+    main.extend(help_section(
+        "Search",
+        rows_for(Mode::Home, Some(&["/", "n", "N"])),
+        term_w,
+        ascii,
+    ));
+    main.extend(help_section(
+        "Command line",
+        rows_for(Mode::Home, Some(&[":"])),
+        term_w,
+        ascii,
+    ));
+    main.extend(prose_block("Saved copies", &help_lines[saved_start..]));
+    main
+}
+
+/// The full boxed-help lines for a terminal width: the grouped key
+/// rows plus the pinned legend and detection tail, as plain text for
+/// the tests that pin the layout. The draw paths lay out the two
+/// parts separately so the tail stays visible.
+#[cfg(test)]
+fn boxed_help_lines(app: &App, term_w: usize, ascii: bool) -> Vec<String> {
+    let mut lines: Vec<String> = boxed_help_main(term_w, ascii)
+        .into_iter()
+        .map(|line| line.text)
+        .collect();
+    lines.extend(
+        boxed_help_tail(app, term_w, ascii)
+            .into_iter()
+            .map(|line| line.text),
+    );
+    lines
+}
+
+/// The tone for a boxed-help legend status: the status tone the
+/// Home rows read, accent for the needs-you UI cell.
+fn legend_tone(status: &str) -> Tone {
+    match status {
+        "ok" => Tone::Ok,
+        "warning" | "quiet" | "held" => Tone::Warn,
+        "lost" | "failed" => Tone::Err,
+        "needs-you" => Tone::Accent,
+        _ => crate::theme::tone_for_status(status),
+    }
+}
+
+/// The tone spans for one boxed-help row: section heads warn,
+/// legend glyphs their status tone, the colour detection line dim,
+/// and on key rows the key tokens from the key table accent bold.
+/// Prose and legend rows never scan for keys, so plain prose carries
+/// no span. The key set reads from the key table, so the help and
+/// the hint bar name the same keys.
+fn boxed_help_spans(line: &str, ascii: bool, key_row: bool) -> Vec<crate::table::ToneSpan> {
+    use crate::table::{display_width, ToneSpan};
+    let mut spans = Vec::new();
+    if line.starts_with("colour:") {
+        spans.extend(ToneSpan::of(0, display_width(line), Tone::Dim));
+        return spans;
+    }
+    for head in [
+        "Copy:",
+        "Home:",
+        "Popup:",
+        "Agents screen:",
+        "Search:",
+        "Command line:",
+        "Saved copies:",
+        "legend:",
+    ] {
+        if let Some(pos) = line.find(head) {
+            let start = display_width(&line[..pos]);
+            spans.extend(ToneSpan::of(start, start + display_width(head), Tone::Warn));
+        }
+    }
+    // One span per legend cell: the glyph in its status tone
+    // beside its word.
+    for (status, glyph) in crate::glyphs::GLYPHS {
+        let mark = if ascii { glyph.ascii } else { glyph.unicode };
+        let cell = format!("{mark} {}", glyph.word);
+        if let Some(pos) = line.find(&cell) {
+            let start = display_width(&line[..pos]);
+            spans.extend(ToneSpan::of(
+                start,
+                start + display_width(&mark.to_string()),
+                legend_tone(status),
+            ));
+        }
+    }
+    if !key_row {
+        return spans;
+    }
+    // Key tokens read accent bold: the row's own keys. Edge
+    // punctuation strips, never a key's own characters. A `/`
+    // joining prose (`back / quit`) never highlights: only the
+    // leading search key reads as a key.
+    let keys: Vec<&str> = crate::keys::KEY_TABLE.iter().map(|b| b.key).collect();
+    let mut col = 0usize;
+    let mut first_token = true;
+    for (index, part) in line.split(' ').enumerate() {
+        if index > 0 {
+            col += 1;
+        }
+        if part.is_empty() {
+            continue;
+        }
+        let width = display_width(part);
+        let word = part.trim_matches(['`', '(', ')', '"', '\'', ',', ';', '.']);
+        if !word.is_empty() && keys.contains(&word) && (word != "/" || first_token) {
+            spans.extend(ToneSpan::of(col, col + width, Tone::Accent).map(ToneSpan::bold));
+        }
+        first_token = false;
+        col += width;
+    }
+    spans
+}
+
+/// Draw a box (heavy by default, thin for the toast; ASCII `+=`/`|`
+/// heavy and `+-`/`|` thin under `--ascii`) with the title and the
+/// tab strip in the top border and the keys in the bottom border.
+/// Returns the inner origin and size for the body rows.
+#[allow(clippy::too_many_arguments)]
+fn draw_box(
+    buffer: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    title: &str,
+    tabs: &str,
+    keys: &str,
+    border: Style,
+    body: Style,
+    ascii: bool,
+    thin: bool,
+) -> (u16, u16, u16, u16) {
+    let (tl, tr, bl, br, hline, vline) = if thin {
+        if ascii {
+            ("+", "+", "+", "+", "-", "|")
+        } else {
+            ("┌", "┐", "└", "┘", "─", "│")
+        }
+    } else if ascii {
+        ("+", "+", "+", "+", "=", "|")
+    } else {
+        ("┏", "┓", "┗", "┛", "━", "┃")
+    };
+    if w < 2 || h < 2 {
+        return (x, y, 0, 0);
+    }
+    // The box owns its rectangle: clear every cell first, or the
+    // dimmed Home rows under it keep their dim and foreground (the
+    // fill below only sets what its own style names, so a dim Home
+    // cell would read dim inside the popup, the toast and the help).
+    buffer.set_style(
+        ratatui::layout::Rect::new(x, y, w, h),
+        ratatui::style::Style::reset(),
+    );
+    // Top border with the title and the tab strip, spaced off the
+    // corners so the glyph never touches the edge. An empty label
+    // leaves no stray space after the corner.
+    let mut top = tl.to_string();
+    if !(title.is_empty() && tabs.is_empty()) {
+        top.push(' ');
+    }
+    let inner = (w as usize).saturating_sub(2);
+    let mut label = if tabs.is_empty() {
+        title.to_string()
+    } else if title.is_empty() {
+        tabs.to_string()
+    } else {
+        format!("{title}  {tabs}")
+    };
+    let label_max = inner.saturating_sub(1);
+    if crate::table::display_width(&label) > label_max {
+        label = crate::table::truncate(&label, label_max, crate::table::Cut::Right, ascii);
+    }
+    top.push_str(&label);
+    while crate::table::display_width(&top) < (w as usize).saturating_sub(1) {
+        top.push_str(hline);
+    }
+    top.push_str(tr);
+    buffer.set_string(x, y, &top, border);
+    for row in 1..h.saturating_sub(1) {
+        buffer.set_string(x, y + row, vline, border);
+        buffer.set_string(
+            x + 1,
+            y + row,
+            " ".repeat((w as usize).saturating_sub(2)),
+            body,
+        );
+        buffer.set_string(x + w - 1, y + row, vline, border);
+    }
+    // Bottom border with the keys, spaced off the corners. An
+    // empty foot leaves no stray space after the corner.
+    let mut bottom = bl.to_string();
+    if !keys.is_empty() {
+        bottom.push(' ');
+    }
+    let mut foot = keys.to_string();
+    let foot_max = inner.saturating_sub(1);
+    if crate::table::display_width(&foot) > foot_max {
+        foot = crate::table::truncate(&foot, foot_max, crate::table::Cut::Right, ascii);
+    }
+    bottom.push_str(&foot);
+    while crate::table::display_width(&bottom) < (w as usize).saturating_sub(1) {
+        bottom.push_str(hline);
+    }
+    bottom.push_str(br);
+    buffer.set_string(x, y + h - 1, &bottom, border);
+    (x + 1, y + 1, w.saturating_sub(2), h.saturating_sub(2))
+}
+
+/// The span for the recommended mark on one Decision option row:
+/// the `you` tone, so the suggested option reads in the needs-you
+/// colour beside the words. Empty when the row names no mark.
+fn recommended_span(line: &str, ascii: bool) -> Vec<crate::table::ToneSpan> {
+    use crate::table::{display_width, ToneSpan};
+    let mark = popup::recommended_mark(ascii);
+    match line.find(mark) {
+        Some(pos) => {
+            let start = display_width(&line[..pos]);
+            ToneSpan::of(start, start + display_width(mark), Tone::You)
+                .into_iter()
+                .collect()
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Draw the Enter popup over a dimmed Home, plus the toast box above
+/// it when one reads. Never covering row 0; skipped sizing mirrors
+/// the popup module so draw and state agree.
+fn draw_popup_overlay(
+    buffer: &mut ratatui::buffer::Buffer,
+    app: &App,
+    width: u16,
+    height: u16,
+    ascii: bool,
+) {
+    use ratatui::style::Modifier;
+    let pop = match app.popup.as_ref() {
+        Some(pop) => pop,
+        None => return,
+    };
+    let palette = app.palette;
+    let help = pop.help_in_popup;
+    // The wrap width is the drawn box inner width, never the
+    // terminal: the box is narrower than the terminal, so wrapping
+    // at the terminal would truncate long lines with a mark
+    // instead of wrapping them. The width reads from the popup
+    // module alone, the one place sizing the box.
+    let wrap_w = popup::popup_width(width as usize).saturating_sub(2).max(1);
+    // The box height never jumps between tabs: size from the tallest
+    // tab's content, so `Tab` switches keep the frame still.
+    let height_for = |tab: popup::PopupTab| -> usize {
+        let (body, pinned) = popup_body(app, ascii, width as usize, tab);
+        let mut rows = 0usize;
+        for line in &body {
+            rows += wrap_detail_line(&line.text, wrap_w as u16, ascii)
+                .len()
+                .max(1);
+        }
+        rows + pinned.len() + usize::from(!pinned.is_empty())
+    };
+    let content_h = [
+        popup::PopupTab::Summary,
+        popup::PopupTab::Log,
+        popup::PopupTab::Peek,
+    ]
+    .into_iter()
+    .map(height_for)
+    .max()
+    .unwrap_or(8);
+    let (body_lines, pinned) = popup_body(app, ascii, width as usize, pop.tab);
+    // Wrap keeping the help key-row flags, so the spans land on the
+    // wrapped rows. Non-help rows draw plain (the recommended option
+    // excepted), so their flags never reach the painter.
+    let mut wrapped: Vec<HelpLine> = Vec::new();
+    for line in &body_lines {
+        let rows = wrap_detail_line(&line.text, wrap_w as u16, ascii);
+        if rows.is_empty() {
+            wrapped.push(HelpLine::prose(String::new()));
+        }
+        for row in rows {
+            wrapped.push(HelpLine {
+                text: row,
+                key_row: line.key_row,
+            });
+        }
+    }
+    if wrapped.is_empty() {
+        wrapped.push(HelpLine::prose(String::new()));
+    }
+    // Visible body rows honour the scroll; the pinned footer never
+    // scrolls and the more-lines marker reads above it. The rect is
+    // the popup module's single geometry, never recomputed here.
+    let (x, y, w, h) = popup::popup_rect(width as usize, height as usize, content_h);
+    let (x, y, w, h) = (x as u16, y as u16, w as u16, h as u16);
+    let (title, tabs, keys) = popup_chrome(app, ascii);
+    let border = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
+    let body_style = palette.style(Tone::Text);
+    let (ix, iy, iw, ih) = draw_box(
+        buffer, x, y, w, h, &title, &tabs, &keys, border, body_style, ascii, false,
+    );
+    // Help rows paint their own spans (keys accent bold, heads warn,
+    // glyphs their tone); every other tab reads plain.
+    let pick = |span: &crate::table::ToneSpan| {
+        let mut style = palette.style(span.tone);
+        if span.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        style
+    };
+    let pinned_h = (pinned.len() + usize::from(!pinned.is_empty())) as u16;
+    let body_h = ih.saturating_sub(pinned_h);
+    let max_scroll = wrapped.len().saturating_sub(body_h as usize);
+    let scroll = pop.scroll.min(max_scroll);
+    for (row, line) in wrapped
+        .iter()
+        .skip(scroll)
+        .take(body_h as usize)
+        .enumerate()
+    {
+        let spans = if help {
+            boxed_help_spans(&line.text, ascii, line.key_row)
+        } else {
+            Vec::new()
+        };
+        put_spans(
+            buffer,
+            ix,
+            iy + row as u16,
+            &line.text,
+            iw,
+            body_style,
+            &spans,
+            &pick,
+            ascii,
+            height,
+        );
+    }
+    if !pinned.is_empty() && ih > 0 {
+        let below = wrapped.len().saturating_sub(scroll + body_h as usize);
+        let mut py = iy + body_h;
+        if below > 0 && py < iy + ih {
+            put(
+                buffer,
+                ix,
+                py,
+                &popup::more_lines_mark(below, ascii),
+                iw,
+                palette.style(Tone::Dim),
+                ascii,
+                height,
+            );
+            py += 1;
+        }
+        // The selected Decision option reads as a reverse bar (and
+        // underlined where no colour reaches, the shared selection
+        // convention); the recommended mark reads the `you` tone
+        // inside it. Everything else reads plain.
+        let mut selected_style = body_style.add_modifier(Modifier::REVERSED);
+        if palette.depth == theme::ColorDepth::None {
+            selected_style = selected_style.add_modifier(Modifier::UNDERLINED);
+        }
+        // The mark keeps the bar's own modifiers, so the cell
+        // never drops out of the selection (underlined where no
+        // colour reaches, like the bar itself).
+        let depth_none = palette.depth == theme::ColorDepth::None;
+        let pick_selected = |span: &crate::table::ToneSpan| {
+            let mut style = palette.style(span.tone);
+            if span.bold {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            style = style.add_modifier(Modifier::REVERSED);
+            if depth_none {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            style
+        };
+        let is_option_row =
+            pop.kind == popup::PopupKind::Decision && pop.tab == popup::PopupTab::Summary && !help;
+        let option_total = if is_option_row {
+            pinned
+                .iter()
+                .take_while(|line| {
+                    line.text.starts_with(|ch: char| ch.is_ascii_digit())
+                        || line.text == popup::OTHER_LINE
+                })
+                .filter(|line| line.text.starts_with(|ch: char| ch.is_ascii_digit()))
+                .count()
+        } else {
+            0
+        };
+        for (index, line) in pinned.iter().enumerate() {
+            if py >= iy + ih {
+                break;
+            }
+            let selected = is_option_row && index == pop.option_idx;
+            let style = if selected { selected_style } else { body_style };
+            // The recommended mark spans the option rows only (never
+            // the `Other` line or the URLs); help rows paint their
+            // own spans instead.
+            let spans = if help {
+                boxed_help_spans(&line.text, ascii, line.key_row)
+            } else if is_option_row && index < option_total {
+                recommended_span(&line.text, ascii)
+            } else {
+                Vec::new()
+            };
+            if selected {
+                put_spans(
+                    buffer,
+                    ix,
+                    py,
+                    &line.text,
+                    iw,
+                    style,
+                    &spans,
+                    &pick_selected,
+                    ascii,
+                    height,
+                );
+            } else {
+                put_spans(
+                    buffer, ix, py, &line.text, iw, style, &spans, &pick, ascii, height,
+                );
+            }
+            py += 1;
+        }
+    }
+}
+
+/// Draw the toast: a thin 3-row box bottom-right just above the hint
+/// bar (skipped under 40x12). Success reads 2 s with an accent
+/// border, error 4 s with an err border. Never takes keys and draws
+/// above any popup.
+fn draw_toast(
+    buffer: &mut ratatui::buffer::Buffer,
+    app: &App,
+    width: u16,
+    height: u16,
+    ascii: bool,
+    reserved: u16,
+) {
+    let toast = match app.toast.as_ref() {
+        Some(toast) => toast,
+        None => return,
+    };
+    if !popup::toasts_draw(width as usize, height as usize) {
+        return;
+    }
+    let palette = app.palette;
+    let msg = clean(&toast.message);
+    let tw = popup::toast_width(&msg, width as usize) as u16;
+    let th = 3u16;
+    if tw >= width || th >= height {
+        return;
+    }
+    let x = width.saturating_sub(tw);
+    let y = height.saturating_sub(reserved).saturating_sub(th + 1);
+    if y == 0 {
+        return;
+    }
+    use ratatui::style::Modifier;
+    let tone = if toast.error { Tone::Err } else { Tone::Accent };
+    let border = palette.style(tone).add_modifier(Modifier::BOLD);
+    let body = palette.style(Tone::Text);
+    draw_box(buffer, x, y, tw, th, "", "", "", border, body, ascii, true);
+    put(buffer, x + 1, y + 1, &msg, tw - 2, body, ascii, height);
+}
+
+/// Draw the boxed `?` help over a dimmed Home: three columns at
+/// 120, two at 80, one under 60, keys accent bold, section heads
+/// warn, a legend row and the colour detection line.
+fn draw_boxed_help(
+    buffer: &mut ratatui::buffer::Buffer,
+    app: &App,
+    width: u16,
+    height: u16,
+    ascii: bool,
+) {
+    let palette = app.palette;
+    // The columns lay out against the drawn box inner width, so the
+    // rows never clip inside the narrower box. The key rows scroll
+    // under the pinned legend tail with the more-lines marker above
+    // it, so the required legend and detection line stay visible
+    // where a short box overflows the key rows.
+    let main = boxed_help_main(width as usize, ascii);
+    let tail = boxed_help_tail(app, width as usize, ascii);
+    let content_h = main.len() + tail.len();
+    // The popup module owns the geometry; this draw never recomputes it.
+    let (x, y, w, h) = popup::popup_rect(width as usize, height as usize, content_h);
+    let (x, y, w, h) = (x as u16, y as u16, w as u16, h as u16);
+    use ratatui::style::Modifier;
+    let border = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
+    let body = palette.style(Tone::Text);
+    let (ix, iy, iw, ih) = draw_box(
+        buffer,
+        x,
+        y,
+        w,
+        h,
+        "help",
+        "? keys",
+        "Esc back  q close",
+        border,
+        body,
+        ascii,
+        false,
+    );
+    // Keys read accent bold, section heads warn, legend glyphs
+    // their status tone: meaning rides the words, never colour
+    // alone.
+    let pick = |span: &crate::table::ToneSpan| {
+        let mut style = palette.style(span.tone);
+        if span.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        style
+    };
+    let draw_line = |buffer: &mut ratatui::buffer::Buffer, row: u16, line: &HelpLine| {
+        let spans = boxed_help_spans(&line.text, ascii, line.key_row);
+        put_spans(
+            buffer,
+            ix,
+            iy + row,
+            &line.text,
+            iw,
+            body,
+            &spans,
+            &pick,
+            ascii,
+            height,
+        );
+    };
+    let ih = ih as usize;
+    let tail_shown = tail.len().min(ih);
+    let body_h = ih.saturating_sub(tail_shown);
+    // The marker takes one key row when the rows overflow, like the
+    // popup's pinned footer does.
+    let need_marker = main.len() > body_h && body_h > 0;
+    let content_rows = if need_marker {
+        body_h.saturating_sub(1)
+    } else {
+        body_h
+    };
+    let max_scroll = main.len().saturating_sub(content_rows.max(1));
+    let scroll = app.home.help_scroll.min(max_scroll);
+    let mut row = 0usize;
+    for line in main.iter().skip(scroll).take(content_rows) {
+        draw_line(buffer, row as u16, line);
+        row += 1;
+    }
+    if need_marker {
+        // The marker names both sides: lines below while more read
+        // ahead, lines above once the help has scrolled, so a
+        // scrolled box never hides rows silently.
+        let below = main.len().saturating_sub(scroll + content_rows);
+        let mut mark = String::new();
+        if scroll > 0 {
+            mark.push_str(&popup::more_lines_mark_above(scroll, ascii));
+        }
+        if below > 0 {
+            if !mark.is_empty() {
+                mark.push_str(" · ");
+            }
+            mark.push_str(&popup::more_lines_mark(below, ascii));
+        }
+        if !mark.is_empty() && row < ih {
+            put(
+                buffer,
+                ix,
+                iy + row as u16,
+                &mark,
+                iw,
+                palette.style(Tone::Dim),
+                ascii,
+                height,
+            );
+            row += 1;
+        }
+    }
+    for line in tail.iter().skip(tail.len().saturating_sub(tail_shown)) {
+        if row >= ih {
+            break;
+        }
+        draw_line(buffer, row as u16, line);
+        row += 1;
+    }
+}
+
 /// The `--plain` print: the Home view once as plain lines (title,
 /// verdict, chips, data-problem lines and both panes, but no hint
 /// bar: a one-shot print names no keys), plus the footer sentence
@@ -1190,6 +2520,37 @@ fn draw_agents(
 /// the pinned buffers show what the terminal shows. The header rows
 /// and the hint bar stay fixed while a pane scrolls under its cursor;
 /// when content overflows, the hint bar pins to the bottom row.
+/// Thin the heavy frame glyphs of one Home chrome line while the
+/// modal popup or help holds the one focus, so exactly one heavy
+/// frame (the overlay's own box) reads on screen, even under
+/// `NO_COLOR` where bold and colour carry nothing. Only chrome
+/// lines pass through this; every mapped glyph is one display
+/// column wide, so the tone spans measured over the text stay
+/// aligned.
+fn thin_frame_line(text: &str, ascii: bool) -> String {
+    if ascii {
+        return text
+            .chars()
+            .map(|ch| if ch == '=' { '-' } else { ch })
+            .collect();
+    }
+    text.chars()
+        .map(|ch| match ch {
+            '┏' => '┌',
+            '┳' => '┬',
+            '┓' => '┐',
+            '━' => '─',
+            '┝' => '├',
+            '┥' => '┤',
+            '┻' => '┴',
+            '┷' => '┴',
+            '┗' => '└',
+            '┛' => '┘',
+            other => other,
+        })
+        .collect()
+}
+
 /// Focused pane titles draw bold beside their heavy rule, so focus is
 /// never colour alone. `Enter` on a Running now row switches to the
 /// agent view (which reads `app.screen` here); the peek pane draws
@@ -1266,8 +2627,15 @@ pub fn draw_home<B: Backend>(
         // The peek rows arrive unscrolled, so the pane's offset
         // rides alongside while the frame windows the rows it shows.
         let coloured = app.coloured();
+        // The boxed `?` help draws its own heavy box over Home: the
+        // frame assembles with the flag off so the panes stay behind
+        // the overlay (the legacy unboxed help header never shows).
+        let mut home_for_frame = app.home.clone();
+        if app.home.show_help && app.popup.is_none() {
+            home_for_frame.show_help = false;
+        }
         let mut fr = crate::home::home_frame_with_scroll(
-            &app.home,
+            &home_for_frame,
             snapshot,
             selected,
             age_s,
@@ -1285,6 +2653,28 @@ pub fn draw_home<B: Backend>(
         // the saved mark, so no row passes for live state.
         if app.is_saved {
             mark_saved_frame(app, &mut fr);
+        }
+        // The Enter popup and the boxed help hold the one focus over
+        // a dimmed Home: the heavy frame glyphs go thin while open
+        // (render-only, so home.rs keeps owning the frame). Only the
+        // chrome roles thin: content rows keep their own glyphs.
+        if app.popup.is_some() || app.home.show_help {
+            for line in &mut fr.body {
+                for half in &mut line.halves {
+                    half.hot = false;
+                    if half.role == crate::home::LineRole::Row {
+                        half.dim = true;
+                    }
+                    if matches!(
+                        half.role,
+                        crate::home::LineRole::Title
+                            | crate::home::LineRole::Rule
+                            | crate::home::LineRole::Border
+                    ) {
+                        half.text = thin_frame_line(&half.text, ascii);
+                    }
+                }
+            }
         }
         let buffer = frame.buffer_mut();
         let palette = app.palette;
@@ -1516,6 +2906,16 @@ pub fn draw_home<B: Backend>(
                 ascii,
                 height,
             );
+            // Modal overlays draw last: the Enter popup over the
+            // dimmed Home (never covering row 0), the boxed help in
+            // its place, and the toast above any popup. The toast
+            // never takes keys.
+            if app.popup.is_some() {
+                draw_popup_overlay(buffer, app, width, height, ascii);
+            } else if app.home.show_help {
+                draw_boxed_help(buffer, app, width, height, ascii);
+            }
+            draw_toast(buffer, app, width, height, ascii, reserved);
         }
     })?;
     Ok(())
@@ -2537,6 +3937,1446 @@ mod tests {
     fn decision_detail_screens_pin_the_matrix() {
         detail_screen(80, 24, "detail-80x24.txt");
         detail_screen(120, 40, "detail-120x40.txt");
+    }
+
+    /// One Enter popup through the real draw path: the fixture app
+    /// (a live read, 3 s old) with `Enter` pressed on the cursor
+    /// item, at a size. The buffer is the same `draw_home` the main
+    /// loop calls, so the pinned screens show what the terminal
+    /// shows: the popup centred over a dimmed Home that never
+    /// covers row 0, with the tabs in the top border and the keys in
+    /// the bottom border.
+    fn popup_screen(
+        width: u16,
+        height: u16,
+        cursor: usize,
+        to_summary: bool,
+        ascii: bool,
+        name: &str,
+        markers: &[&str],
+    ) {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.selected = Some("agent-b2".to_string());
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = cursor;
+        app.home.view_width = width as usize;
+        app.home.view_height = height as usize;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        // Task and generic popups open on `Log`; Tab rounds to
+        // Summary for the merged content. Decisions and agents
+        // already open there.
+        if to_summary {
+            for _ in 0..3 {
+                let on_summary = app
+                    .popup
+                    .as_ref()
+                    .is_some_and(|pop| pop.tab == popup::PopupTab::Summary);
+                if on_summary {
+                    break;
+                }
+                crate::app::update(&mut app, key("Tab"));
+            }
+        }
+        assert!(
+            app.popup.is_some(),
+            "{name}: Enter opens the popup, got {:?}",
+            app.screen
+        );
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        let first = out.lines().next().unwrap_or("");
+        assert!(
+            first.contains("host-1"),
+            "{name}: the popup never covers row 0, got {first:?}"
+        );
+        for marker in markers {
+            assert!(
+                out.contains(marker),
+                "{name}: the buffer keeps {marker:?}, got {out:?}"
+            );
+        }
+        check_screen(name, &out);
+    }
+
+    /// The Enter popup matrix: a Decision, a merged agent item and
+    /// a Stuck item at 120x40 and 80x24, pinned under
+    /// `tests/screens/` beside the Home matrix.
+    #[test]
+    fn enter_popup_screens_pin_the_matrix() {
+        popup_screen(
+            120,
+            40,
+            0,
+            false,
+            false,
+            "popup-decision-120x40.txt",
+            &[
+                "Decision repo-a#38",
+                "[Summary]",
+                "Log",
+                "Peek",
+                "2) cache in memory",
+                "recommended",
+                "Other",
+                "Ticket URL: https://example.com/repo-a/38",
+                "Dashboard: http://127.0.0.1:8420/#/t/repo-a/38",
+            ],
+        );
+        popup_screen(
+            80,
+            24,
+            0,
+            false,
+            false,
+            "popup-decision-80x24.txt",
+            &[
+                "Decision repo-a#38",
+                "[Summary]",
+                "Ticket URL: https://example.com/repo-a/38",
+            ],
+        );
+        popup_screen(
+            120,
+            40,
+            1,
+            true,
+            false,
+            "popup-agent-120x40.txt",
+            &[
+                "Agent: agent-a9",
+                "Title: Sync the board twice",
+                "Ran: 33m",
+                "[Summary]",
+                "Stage: Working, round 1",
+                "Enter opens the full agent view",
+                "Enter open agent",
+                "Ticket URL: https://example.com/repo-a/41",
+                "Dashboard: http://127.0.0.1:8420/#/a/agent-a9",
+            ],
+        );
+        popup_screen(
+            80,
+            24,
+            1,
+            true,
+            false,
+            "popup-agent-80x24.txt",
+            &[
+                "Agent: agent-a9",
+                "Title: Sync the board twice",
+                "Ran: 33m",
+                "[Summary]",
+                "Stage: Working, round 1",
+                "Enter opens the full agent view",
+                "Enter open agent",
+            ],
+        );
+        popup_screen(
+            120,
+            40,
+            3,
+            true,
+            false,
+            "popup-task-120x40.txt",
+            &[
+                "Stuck repo-a#44",
+                "[Summary]",
+                "Why:",
+                "Do:",
+                "Ticket URL: https://example.com/repo-a/44",
+            ],
+        );
+        popup_screen(
+            80,
+            24,
+            3,
+            true,
+            false,
+            "popup-task-80x24.txt",
+            &["Stuck repo-a#44", "[Summary]", "Why:"],
+        );
+        popup_screen(
+            120,
+            40,
+            6,
+            true,
+            false,
+            "popup-generic-120x40.txt",
+            &[
+                "Doctor deps:example-tool",
+                "[Summary]",
+                "Why:",
+                "Dashboard: http://127.0.0.1:8420/#/limits",
+            ],
+        );
+        popup_screen(
+            80,
+            24,
+            6,
+            true,
+            false,
+            "popup-generic-80x24.txt",
+            &["Doctor deps:example-tool", "[Summary]", "Why:"],
+        );
+        popup_screen(
+            80,
+            24,
+            0,
+            false,
+            true,
+            "popup-decision-80x24-ascii.txt",
+            &[
+                "! Decision repo-a#38",
+                "[Summary]",
+                "2) cache in memory (recommended)",
+                "Ticket URL: https://example.com/repo-a/38",
+            ],
+        );
+        popup_screen(
+            80,
+            24,
+            1,
+            true,
+            true,
+            "popup-agent-80x24-ascii.txt",
+            &["Agent: agent-a9", "[Summary]"],
+        );
+        popup_screen(
+            80,
+            24,
+            3,
+            true,
+            true,
+            "popup-task-80x24-ascii.txt",
+            &["^ Stuck repo-a#44", "[Summary]", "Why:"],
+        );
+    }
+
+    /// A Decision with a live agent row on its ticket opens one
+    /// popup with both merged: the question and options read beside
+    /// the agent facts, `Enter` reaches the agent view, and the
+    /// pinned foot names it.
+    #[test]
+    fn merged_decision_popup_shows_both() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let mut doc = fixture_snapshot();
+        if let Some(Section::Data(rows)) = doc.agents.as_mut() {
+            rows.push(AgentRow {
+                id: Some("agent-x".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(38),
+                role: Some("worker".to_string()),
+                model: Some("m1".to_string()),
+                activity: Some("waiting on checks".to_string()),
+                ..Default::default()
+            });
+        }
+        let mut app = App::default();
+        app.snapshot = Some(doc);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        let key = |key: &str| Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.kind),
+            Some(popup::PopupKind::Decision),
+            "a Decision with an agent row stays a Decision popup"
+        );
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in [
+            "◆ Decision repo-a#38",
+            "[Summary]",
+            "cache in memory",
+            "recommended",
+            "Other",
+            "Agent: agent-x",
+            "Role: worker",
+            "Model: m1",
+            "Doing: waiting on checks",
+            "Enter opens the full agent view",
+            "Dashboard: http://127.0.0.1:8420/#/t/repo-a/38",
+        ] {
+            assert!(
+                out.contains(marker),
+                "the merged popup keeps {marker:?}, got {out:?}"
+            );
+        }
+        // `Enter` reaches the agent view instead of toasting the
+        // answer command.
+        crate::app::update(&mut app, key("Enter"));
+        assert_eq!(app.screen, crate::app::Screen::Agent);
+        assert!(app.popup.is_none(), "the agent view closes the popup");
+        assert!(app.toast.is_none(), "no answer command toasts on the way");
+    }
+
+    /// A snapshot shaped like the real server's: the agent row
+    /// files its ticket short while the tickets section files the
+    /// same ticket under its full owner/name, so the section lookup
+    /// misses the row. Finished rows carry their status with a last
+    /// sight after the start.
+    fn server_shaped_snapshot(status: &str, row_repo: &str, row_title: &str) -> Snapshot {
+        use crate::model::{AgentRow, FleetHeader, Section};
+        Snapshot {
+            fleet_header: Some(FleetHeader {
+                now: Some(2_000_000.0),
+                host: Some("host-1".to_string()),
+                ..Default::default()
+            }),
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some("agent-b9".to_string()),
+                repo: Some(row_repo.to_string()),
+                number: Some(7),
+                title: Some(row_title.to_string()),
+                status: Some(status.to_string()),
+                role: Some("worker".to_string()),
+                model: Some("m1".to_string()),
+                started_at: Some(1_999_000.0),
+                last_seen: Some(1_999_900.0),
+                activity: Some("waiting on checks".to_string()),
+                ..Default::default()
+            }])),
+            tickets: Some(Section::Data(serde_json::json!([{
+                "repo": "owner/repo-b",
+                "number": 7,
+                "title": "Section title",
+                "stage": "working",
+            }]))),
+            ..Default::default()
+        }
+    }
+
+    /// A pure agent popup over the server-shaped snapshot, drawn at
+    /// 120x40 with the popup open on its tab.
+    fn agent_popup_over(snapshot: Snapshot, tab: popup::PopupTab) -> String {
+        let mut app = App::default();
+        app.snapshot = Some(snapshot);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Agent,
+            tab,
+            need_cursor: None,
+            need_id: None,
+            agent_id: Some("agent-b9".to_string()),
+            scroll: 0,
+            option_idx: 0,
+            help_in_popup: false,
+            gone_announced: false,
+        });
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        rendered(&terminal)
+    }
+
+    /// The agent popup titles the row's own title when the tickets
+    /// section files the ticket under another repo spelling: the
+    /// row reads short, the section reads owner/name, so the lookup
+    /// misses and the popup still names the Agents screen word.
+    #[test]
+    fn agent_popup_titles_the_row_when_the_section_misses() {
+        // The short row repo misses the owner/name section entry:
+        // the popup titles the row, never the section.
+        let out = agent_popup_over(
+            server_shaped_snapshot("running", "repo-b", "Run the board sync"),
+            popup::PopupTab::Summary,
+        );
+        assert!(
+            out.contains("Title: Run the board sync"),
+            "the popup titles the row, got {out:?}"
+        );
+        assert!(
+            !out.contains("Section title"),
+            "the missed section never leaks in, got {out:?}"
+        );
+        // The owner/name row spelling hits the section entry, but
+        // the row still wins outright, like the Agents screen.
+        let out = agent_popup_over(
+            server_shaped_snapshot("running", "owner/repo-b", "Run the board sync"),
+            popup::PopupTab::Summary,
+        );
+        assert!(
+            out.contains("Title: Run the board sync"),
+            "the popup prefers the row, got {out:?}"
+        );
+        assert!(
+            !out.contains("Section title"),
+            "the section stays a fallback, got {out:?}"
+        );
+        // An empty row title falls back to the section title.
+        let out = agent_popup_over(
+            server_shaped_snapshot("running", "owner/repo-b", ""),
+            popup::PopupTab::Summary,
+        );
+        assert!(
+            out.contains("Title: Section title"),
+            "the section covers a titleless row, got {out:?}"
+        );
+    }
+
+    /// A finished agent's popup never claims it still runs: `Ran`
+    /// reads start to last sight, the title glyphs the real status,
+    /// and the Peek tab reads held instead of following. A live row
+    /// keeps `Running`, the agent glyph and following.
+    #[test]
+    fn finished_agent_popup_reads_ran_and_held() {
+        for (status, title, runtime) in [
+            ("ended", "○ ended agent-b9", "Ran: 15m"),
+            ("failed", "✕ failed agent-b9", "Ran: 15m"),
+            ("lost", "✕ lost agent-b9", "Ran: 15m"),
+            ("running", "● agent agent-b9", "Running: 16m"),
+        ] {
+            let out = agent_popup_over(
+                server_shaped_snapshot(status, "owner/repo-b", "Run the board sync"),
+                popup::PopupTab::Summary,
+            );
+            assert!(
+                out.contains(title),
+                "{status}: the popup titles {title:?}, got {out:?}"
+            );
+            assert!(
+                out.contains(runtime),
+                "{status}: the popup reads {runtime:?}, got {out:?}"
+            );
+            if status == "running" {
+                assert!(
+                    !out.contains("Ran:"),
+                    "a live agent never reads Ran, got {out:?}"
+                );
+            } else {
+                assert!(
+                    !out.contains("Running:"),
+                    "{status}: a finished agent never reads Running, got {out:?}"
+                );
+            }
+        }
+        // The Peek tab of a finished agent reads held: the agent
+        // will never write again, so following would lie.
+        let mut app = App::default();
+        app.snapshot = Some(server_shaped_snapshot(
+            "lost",
+            "owner/repo-b",
+            "Run the board sync",
+        ));
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Agent,
+            tab: popup::PopupTab::Peek,
+            need_cursor: None,
+            need_id: None,
+            agent_id: Some("agent-b9".to_string()),
+            scroll: 0,
+            option_idx: 0,
+            help_in_popup: false,
+            gone_announced: false,
+        });
+        app.peek.following = true;
+        app.peek.shown = Some(crate::peek::PeekTarget {
+            id: "agent-b9".to_string(),
+            repo: "owner/repo-b".to_string(),
+            number: 7,
+            role: Some("worker".to_string()),
+        });
+        let (body, _) = popup_body(&app, false, 120, popup::PopupTab::Peek);
+        let first = body
+            .first()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        assert!(
+            first.contains("paused, G to follow"),
+            "a finished Peek reads held, got {first:?}"
+        );
+        assert!(
+            !first.contains("(following)"),
+            "a finished Peek never reads following, got {first:?}"
+        );
+    }
+
+    /// The boxed help pins its legend tail under the visible key
+    /// rows at 80x24: the legend glyphs and the colour detection
+    /// line read with the more-lines marker above them, both alone
+    /// and in place of the popup.
+    #[test]
+    fn boxed_help_pins_the_legend_at_80x24() {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.help_color = "colour: 16 (no colour), theme dark".to_string();
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        // The standalone boxed help over a dimmed Home.
+        app.home.show_help = true;
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in [
+            "legend: glyph plus word, never colour alone",
+            "running",
+            "needs you",
+            "colour: 16 (no colour), theme dark",
+            "more lines",
+        ] {
+            assert!(
+                out.contains(marker),
+                "the pinned help keeps {marker:?}, got {out:?}"
+            );
+        }
+        // The in-place help inside the Enter popup pins the same tail.
+        app.home.show_help = false;
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        crate::app::update(&mut app, key("?"));
+        assert!(app.popup.as_ref().is_some_and(|pop| pop.help_in_popup));
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in [
+            "legend: glyph plus word, never colour alone",
+            "colour: 16 (no colour), theme dark",
+        ] {
+            assert!(
+                out.contains(marker),
+                "the in-place help keeps {marker:?}, got {out:?}"
+            );
+        }
+    }
+
+    /// The boxed help scrolls under the pinned legend tail: at
+    /// 80x24 the first key rows read beside the legend, and the end
+    /// of the rows reaches the saved-copies prose with no marker
+    /// left; at 60x20 the single column shows keys from the first
+    /// screen, never the legend alone.
+    #[test]
+    fn boxed_help_scrolls_under_the_pinned_legend() {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.help_color = "colour: 16 (no colour), theme dark".to_string();
+        app.home.show_help = true;
+        // At 80x24 the first keys read on the first screen.
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in ["Copy:", "Home:", "back / quit on Home", "legend:"] {
+            assert!(
+                out.contains(marker),
+                "the 80x24 help opens on its first keys, got {out:?}"
+            );
+        }
+        // The end of the rows reads with no below marker left,
+        // while the above marker names the scrolled rows and the
+        // legend and the detection line stay pinned.
+        app.home.help_scroll = usize::MAX / 2;
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            !out.contains("back / quit on Home"),
+            "the first keys scroll off, got {out:?}"
+        );
+        for marker in [
+            "saved-copy read and write.",
+            "legend: glyph plus word, never colour alone",
+            "colour: 16 (no colour), theme dark",
+        ] {
+            assert!(
+                out.contains(marker),
+                "the scrolled help reaches its last line, got {out:?}"
+            );
+        }
+        assert!(
+            !out.contains("↓"),
+            "no below marker reads past the last row, got {out:?}"
+        );
+        assert!(
+            out.contains("↑"),
+            "the scrolled help still marks the rows above, got {out:?}"
+        );
+        // At 60x20 the single column still shows keys at once.
+        app.home.help_scroll = 0;
+        let mut terminal = backend(60, 20);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in ["Home:", "back / quit on Home", "legend:"] {
+            assert!(
+                out.contains(marker),
+                "the 60x20 help opens on keys, got {out:?}"
+            );
+        }
+        app.home.help_scroll = usize::MAX / 2;
+        let mut terminal = backend(60, 20);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("saved-copy read and write."),
+            "the 60x20 help scrolls to its last line, got {out:?}"
+        );
+        assert!(
+            !out.contains("back / quit on Home"),
+            "the 60x20 first keys scroll off, got {out:?}"
+        );
+        assert!(
+            out.contains("↑"),
+            "the 60x20 help still marks the rows above, got {out:?}"
+        );
+        // The ASCII set marks above with its own caret line.
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, true).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("^ ") && out.contains("more lines"),
+            "the ascii help still marks the rows above, got {out:?}"
+        );
+    }
+
+    /// The popup box never jumps between tabs: Summary, Log and Peek
+    /// all draw the same frame height.
+    #[test]
+    fn popup_box_holds_still_across_tabs() {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        assert!(app.popup.is_some());
+        let box_h = |terminal: &Terminal<TestBackend>| {
+            rendered(terminal)
+                .lines()
+                .filter(|line| line.contains('┃'))
+                .count()
+        };
+        let mut heights = Vec::new();
+        for _ in 0..3 {
+            let mut terminal = backend(120, 40);
+            draw_home(&mut terminal, &app, false).unwrap();
+            heights.push(box_h(&terminal));
+            crate::app::update(&mut app, key("Tab"));
+        }
+        assert!(
+            heights.iter().all(|height| *height == heights[0]),
+            "every tab draws the same frame, got {heights:?}"
+        );
+    }
+
+    /// The recommended mark reads the `you` tone beside the words:
+    /// the suggestion carries meaning without colour alone, and the
+    /// marked cell keeps the selection bar it sits in.
+    #[test]
+    fn recommended_mark_reads_the_you_tone() {
+        use crate::layout::Pane;
+        use crate::theme::Tone;
+        use ratatui::style::Modifier;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        assert!(app.popup.is_some());
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out: Vec<String> = rendered(&terminal).lines().map(str::to_string).collect();
+        let mark = popup::recommended_mark(false);
+        let row = out
+            .iter()
+            .position(|line| line.contains(mark))
+            .expect("the recommended mark reads");
+        let start = crate::table::display_width(&out[row][..out[row].find(mark).unwrap_or(0)]);
+        let buffer = terminal.backend().buffer().clone();
+        let want = app.palette.style(Tone::You).fg;
+        for i in 0..crate::table::display_width(mark) {
+            let cell = &buffer[((start + i) as u16, row as u16)];
+            assert_eq!(
+                Some(cell.fg),
+                want,
+                "the mark reads the you tone, got {:?}",
+                cell.fg
+            );
+            assert!(
+                cell.modifier.contains(Modifier::REVERSED),
+                "the mark keeps the selection bar"
+            );
+        }
+    }
+
+    /// The gone popup keeps its ticket: after the item leaves Needs
+    /// you the open box still names the open-time identity beside
+    /// the gone line.
+    #[test]
+    fn gone_popup_keeps_its_ticket() {
+        use crate::layout::Pane;
+        use crate::model::{NeedsYou, Section};
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        assert!(app.popup.is_some());
+        if let Some(doc) = app.snapshot.as_mut() {
+            doc.needs_you = Some(Section::Data(NeedsYou {
+                items: Vec::new(),
+                ..Default::default()
+            }));
+        }
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in ["Decision repo-a#38", popup::POPUP_GONE] {
+            assert!(
+                out.contains(marker),
+                "the gone popup keeps {marker:?}, got {out:?}"
+            );
+        }
+    }
+
+    /// A tall popup scrolls the body under a pinned footer: the
+    /// scrolled-out rows read as the more-lines marker while the
+    /// option list and the URL stay pinned at the foot.
+    #[test]
+    fn popup_scroll_pins_the_footer() {
+        use crate::app::{Event, Screen};
+        use crate::layout::Pane;
+        use crate::model::{NeedsYou, NeedsYouItem, Section};
+        let mut doc = fixture_snapshot();
+        // A twenty-line question overflows the short popup, while
+        // `Ctrl-d` pages the body without touching the options.
+        let why = (0..20)
+            .map(|i| format!("question line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        doc.needs_you = Some(Section::Data(NeedsYou {
+            items: vec![NeedsYouItem {
+                kind: Some("decision".to_string()),
+                ref_: Some("repo-a#38".to_string()),
+                link: Some("#/t/repo-a/38".to_string()),
+                url: Some("https://example.com/repo-a/38".to_string()),
+                title: Some("Choose a cache layout".to_string()),
+                why: Some(why),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let mut app = App::default();
+        app.snapshot = Some(doc);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = Screen::Home;
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 80;
+        app.home.view_height = 14;
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(app.popup.is_some());
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Ctrl-d".to_string(),
+            },
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(10),
+            "Ctrl-d pages the body by ten rows"
+        );
+        let mut terminal = backend(80, 14);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("more lines"),
+            "the scrolled body names its hidden rows, got {out:?}"
+        );
+        assert!(
+            !out.contains("Title: Choose a cache layout"),
+            "the scrolled-off title leaves the window, got {out:?}"
+        );
+        assert!(
+            out.contains("Ticket URL: https://example.com/repo-a/38"),
+            "the URL stays pinned at the foot, got {out:?}"
+        );
+    }
+
+    /// The recommended Decision option pre-selects and reads as a
+    /// reverse bar; `j` moves the bar to the next option while the
+    /// rest read plain.
+    #[test]
+    fn popup_selection_reads_as_a_reverse_bar() {
+        use crate::layout::Pane;
+        use ratatui::style::Modifier;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        // The fixture recommends option 2, so the bar starts there.
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        assert!(app.popup.is_some());
+        let bar_on = |terminal: &Terminal<TestBackend>, needle: &str| -> bool {
+            let out: Vec<String> = rendered(terminal).lines().map(str::to_string).collect();
+            let buffer = terminal.backend().buffer().clone();
+            let row = out
+                .iter()
+                .position(|line| line.contains(needle))
+                .expect("the option reads");
+            let line = &out[row];
+            let pos = line.find(needle).unwrap_or(0);
+            let start = crate::table::display_width(&line[..pos]);
+            let width = crate::table::display_width(needle);
+            (0..width).any(|i| {
+                buffer[((start + i) as u16, row as u16)]
+                    .modifier
+                    .contains(Modifier::REVERSED)
+            })
+        };
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        assert!(
+            bar_on(&terminal, "cache in memory"),
+            "the pre-selected option reads reversed"
+        );
+        assert!(
+            !bar_on(&terminal, "cache on disk"),
+            "the other options read plain"
+        );
+        crate::app::update(&mut app, key("j"));
+        draw_home(&mut terminal, &app, false).unwrap();
+        assert!(
+            bar_on(&terminal, "no cache"),
+            "`j` moves the bar to the next option"
+        );
+        assert!(
+            !bar_on(&terminal, "cache in memory"),
+            "the old option loses the bar"
+        );
+    }
+
+    /// The box owns its rectangle: a dim red Home cell under it
+    /// reads with the box body style after the draw, never dim and
+    /// never red. An empty label leaves no stray space after the
+    /// corner.
+    #[test]
+    fn draw_box_owns_its_rectangle() {
+        use ratatui::style::{Color, Modifier, Style};
+        let mut terminal = backend(30, 10);
+        terminal.current_buffer_mut().set_style(
+            ratatui::layout::Rect::new(0, 0, 30, 10),
+            Style::default().fg(Color::Red).add_modifier(Modifier::DIM),
+        );
+        draw_box(
+            terminal.current_buffer_mut(),
+            5,
+            2,
+            20,
+            5,
+            "",
+            "",
+            "",
+            Style::default().add_modifier(Modifier::BOLD),
+            Style::default().fg(Color::White),
+            false,
+            false,
+        );
+        let kept = terminal.current_buffer_mut().clone();
+        let cell = &kept[(6u16, 3u16)];
+        assert!(
+            !cell.modifier.contains(Modifier::DIM),
+            "no dim survives the box, got {:?}",
+            cell.modifier
+        );
+        assert_eq!(
+            cell.fg,
+            Color::White,
+            "no foreground bleeds into the box, got {:?}",
+            cell.fg
+        );
+        // The empty-label top border leaves no stray space after
+        // the corner: the second cell is already a fill.
+        assert_eq!(
+            kept[(5u16, 2u16)].symbol(),
+            "┏",
+            "the box opens on its corner"
+        );
+        assert_eq!(
+            kept[(6u16, 2u16)].symbol(),
+            "━",
+            "no stray space after the corner, got {:?}",
+            kept[(6u16, 2u16)].symbol()
+        );
+    }
+
+    /// The modal overlay holds the one heavy frame: Home's frame
+    /// draws thin behind the popup and the help, so exactly one
+    /// heavy corner reads on screen, even under `NO_COLOR` where
+    /// bold and colour carry nothing.
+    #[test]
+    fn modal_overlays_hold_the_one_heavy_frame() {
+        use crate::layout::Pane;
+        use crate::theme::{ColorDepth, Palette, Theme};
+        for ascii in [false, true] {
+            for nocolor in [false, true] {
+                for help in [false, true] {
+                    let mut app = App::default();
+                    app.snapshot = Some(fixture_snapshot());
+                    app.footer = Some(Footer::Ok {
+                        age_s: 3,
+                        read_s: None,
+                    });
+                    app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+                    app.selected = Some("agent-b2".to_string());
+                    if nocolor {
+                        app.palette = Palette::resolve(Theme::Dark, ColorDepth::None);
+                    }
+                    app.home.focus = Pane::NeedsYou;
+                    app.home.need_cursor = 0;
+                    app.home.view_width = 120;
+                    app.home.view_height = 40;
+                    let key = |key: &str| crate::app::Event::Key {
+                        key: key.to_string(),
+                    };
+                    if help {
+                        app.home.help_color = "colour: 16 (no colour), theme dark".to_string();
+                        crate::app::update(&mut app, key("?"));
+                        assert!(app.home.show_help);
+                    } else {
+                        crate::app::update(&mut app, key("Enter"));
+                        assert!(app.popup.is_some());
+                    }
+                    let mut terminal = backend(120, 40);
+                    draw_home(&mut terminal, &app, ascii).unwrap();
+                    let out = rendered(&terminal);
+                    // The overlay's own box is the one heavy frame.
+                    if ascii {
+                        // The ASCII box fills read `==`: only the
+                        // overlay's top and bottom borders carry a
+                        // run, never Home's thinned `-` rules (the
+                        // held `=` glyph is a lone cell, never a run).
+                        let heavy: Vec<&str> =
+                            out.lines().filter(|line| line.contains("==")).collect();
+                        assert_eq!(
+                            heavy.len(),
+                            2,
+                            "ascii nocolor={nocolor} help={help}: one box, Home thin, got {heavy:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            out.matches('┏').count(),
+                            1,
+                            "nocolor={nocolor} help={help}: one heavy frame reads"
+                        );
+                    }
+                    let frame = out
+                        .lines()
+                        .find(|line| line.contains("Needs you"))
+                        .unwrap_or("")
+                        .to_string();
+                    if ascii {
+                        assert!(
+                            !frame.contains('='),
+                            "ascii={ascii} help={help}: Home draws thin, got {frame:?}"
+                        );
+                    } else {
+                        assert!(
+                            frame.contains('┌') && !frame.contains('┏'),
+                            "help={help}: Home draws thin, got {frame:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A question line longer than the box inner width wraps onto
+    /// the next rows instead of truncating with a mark: at 120
+    /// columns the box is 96 wide, so a 108-cell line wraps where
+    /// the terminal width would have kept it whole.
+    #[test]
+    fn popup_wrap_uses_the_box_inner_width() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::{NeedsYou, NeedsYouItem, Section};
+        let why = format!("firstword {} lastword", vec!["question"; 10].join(" "));
+        assert!(
+            (95..=114).contains(&crate::table::display_width(&why)),
+            "the line splits the two widths under test"
+        );
+        let mut doc = fixture_snapshot();
+        doc.needs_you = Some(Section::Data(NeedsYou {
+            items: vec![NeedsYouItem {
+                kind: Some("decision".to_string()),
+                ref_: Some("repo-a#38".to_string()),
+                link: Some("#/t/repo-a/38".to_string()),
+                title: Some("Choose a cache layout".to_string()),
+                why: Some(why),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let mut app = App::default();
+        app.snapshot = Some(doc);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(app.popup.is_some());
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out: Vec<String> = rendered(&terminal).lines().map(str::to_string).collect();
+        // The Home table row above the popup names the same words:
+        // only the rows under the popup title count.
+        let top = out
+            .iter()
+            .position(|line| line.contains("◆ Decision repo-a#38"))
+            .expect("the popup title reads");
+        let first = out[top..]
+            .iter()
+            .position(|line| line.contains("firstword"))
+            .expect("the question head reads");
+        let last = out[top..]
+            .iter()
+            .position(|line| line.contains("lastword"))
+            .expect("the question tail reads");
+        assert_ne!(first, last, "the long line wraps across rows, got {out:?}");
+    }
+
+    /// The Peek tab shows the popup agent's peek only: a Decision
+    /// popup (naming no agent) reads unavailable instead of the
+    /// Home pane's lines, while a merged popup reads its own
+    /// agent's landed lines.
+    #[test]
+    fn popup_peek_names_only_the_popup_agent() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::PeekLine;
+        let plant = |app: &mut App, id: &str, text: &str| {
+            app.peek.following = false;
+            app.peek.shown = Some(crate::peek::PeekTarget {
+                id: id.to_string(),
+                repo: "repo-a".to_string(),
+                number: 41,
+                role: Some("worker".to_string()),
+            });
+            app.peek.doc = Some(crate::model::PeekDoc {
+                state: "ready".to_string(),
+                lines: vec![PeekLine {
+                    at: String::new(),
+                    text: text.to_string(),
+                }],
+                truncated: false,
+            });
+        };
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.selected = Some("agent-b2".to_string());
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        // The Home peek pane holds another agent's landed lines.
+        plant(&mut app, "agent-b2", "home peek line");
+        let key = |key: &str| Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        crate::app::update(&mut app, key("Tab"));
+        crate::app::update(&mut app, key("Tab"));
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("peek unavailable"),
+            "a popup naming no agent reads unavailable, got {out:?}"
+        );
+        assert!(
+            !out.contains("home peek line"),
+            "Home's peek never leaks into the popup, got {out:?}"
+        );
+        // A merged popup reads its own agent's landed lines.
+        crate::app::update(&mut app, key("Esc"));
+        app.home.need_cursor = 1;
+        plant(&mut app, "agent-a9", "agent peek line");
+        crate::app::update(&mut app, key("Enter"));
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|pop| pop.agent_id.as_deref() == Some("agent-a9")),
+            "cursor 1 merges the agent row"
+        );
+        // The merged popup opens on `Summary`: two Tabs reach Peek.
+        crate::app::update(&mut app, key("Tab"));
+        crate::app::update(&mut app, key("Tab"));
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("agent peek line"),
+            "the merged popup reads its own agent's peek, got {out:?}"
+        );
+        assert!(
+            !out.contains("home peek line"),
+            "the other agent's peek never leaks in, got {out:?}"
+        );
+    }
+
+    /// A refetch reorder keeps the popup on its ticket: the title,
+    /// the body and the pinned options name the open-time identity.
+    #[test]
+    fn popup_stays_on_the_identity_after_a_reorder() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::{NeedsYou, NeedsYouItem, Section};
+        let item = |title: &str, reference: &str| NeedsYouItem {
+            kind: Some("decision".to_string()),
+            ref_: Some(reference.to_string()),
+            link: Some(format!("#/t/{reference}")),
+            title: Some(title.to_string()),
+            why: Some("which cache?".to_string()),
+            ..Default::default()
+        };
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        if let Some(doc) = app.snapshot.as_mut() {
+            doc.needs_you = Some(Section::Data(NeedsYou {
+                items: vec![
+                    item("First decision", "repo-a#38"),
+                    item("Second decision", "repo-a#39"),
+                ],
+                ..Default::default()
+            }));
+        }
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(app.popup.is_some());
+        // The refetch swaps the rows: cursor 0 now names ticket 39.
+        if let Some(doc) = app.snapshot.as_mut() {
+            doc.needs_you = Some(Section::Data(NeedsYou {
+                items: vec![
+                    item("Second decision", "repo-a#39"),
+                    item("First decision", "repo-a#38"),
+                ],
+                ..Default::default()
+            }));
+        }
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("Decision repo-a#38"),
+            "the title keeps the open-time ticket, got {out:?}"
+        );
+        assert!(
+            out.contains("Title: First decision"),
+            "the body keeps the open-time ticket, got {out:?}"
+        );
+        assert!(
+            !out.contains("Title: Second decision"),
+            "the cursor row never leaks into the popup, got {out:?}"
+        );
+    }
+
+    /// The boxed help fits the drawn box inner width at every size:
+    /// at 120 the three columns fit 94, at 80 the two fit 74, and
+    /// under 60 the single column reads one row per key. The prose
+    /// wraps instead of cutting mid-sentence, and the grouped heads
+    /// ride full width above their columns.
+    #[test]
+    fn boxed_help_fits_the_box_inner_width() {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.home.help_color = "colour: 16 (no colour), theme dark".to_string();
+        for (term_w, inner) in [(120usize, 94usize), (80, 74), (59, 57)] {
+            let lines = boxed_help_lines(&app, term_w, false);
+            for line in &lines {
+                assert!(
+                    crate::table::display_width(line) <= inner,
+                    "{term_w}: a help row escapes the box inner {inner}, got {line:?}"
+                );
+            }
+        }
+        // The sections group every key table row under its head, so
+        // no key hides: each head reads once, each key row once. The
+        // folded legend shares its header row with the first cells.
+        let lines = boxed_help_lines(&app, 120, false);
+        for head in [
+            "Copy:",
+            "Home:",
+            "Popup:",
+            "Agents screen:",
+            "Search:",
+            "Command line:",
+            "Saved copies:",
+        ] {
+            assert!(
+                lines.iter().any(|line| line == head),
+                "the 120-column help heads {head}, got {lines:?}"
+            );
+        }
+        assert!(
+            lines.iter().any(|line| line.starts_with("legend:")),
+            "the 120-column help heads the legend, got {lines:?}"
+        );
+        for key in ["q", "Enter", "Tab", "s", "/", ":", "1-9"] {
+            assert!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with(' '))
+                    .any(|line| line.split_whitespace().any(|token| token == key)),
+                "the 120-column help rows the {key} key, got {lines:?}"
+            );
+        }
+        // Under 60 the help reads one column: one row per key
+        // (wrapped continuations indent twelve deep), nothing cut
+        // into columns.
+        let small = boxed_help_lines(&app, 59, false);
+        let keyed = small
+            .iter()
+            .filter(|line| {
+                let mut chars = line.chars();
+                chars.next() == Some(' ') && chars.next().is_some_and(|next| next != ' ')
+            })
+            .count();
+        assert_eq!(
+            keyed,
+            crate::keys::KEY_TABLE.len(),
+            "under 60 every key row reads whole, got {keyed}"
+        );
+        // The legend folds into wrapped rows instead of one row per
+        // glyph: the 120-column tail fits two rows plus its head.
+        let tail = boxed_help_tail(&app, 120, false);
+        assert!(
+            tail.len() <= 4,
+            "the folded legend stays short, got {tail:?}"
+        );
+    }
+
+    /// Boxed-help descriptions never cut: every cell folds with a
+    /// hanging indent instead of truncating, so no help row carries
+    /// a cut mark at any drawn size, in either glyph set. The column
+    /// counts stay put (three at 120, two at 80, one under 60).
+    #[test]
+    fn boxed_help_cuts_no_description() {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.home.help_color = "colour: 16 (no colour), theme dark".to_string();
+        for term_w in [120usize, 100, 80, 60] {
+            let lines = boxed_help_lines(&app, term_w, false);
+            for line in &lines {
+                assert!(
+                    !line.contains('…'),
+                    "{term_w}: a help description cuts, got {line:?}"
+                );
+            }
+            let ascii_lines = boxed_help_lines(&app, term_w, true);
+            for line in &ascii_lines {
+                assert!(
+                    !line.contains('~'),
+                    "{term_w}: an ascii help description cuts, got {line:?}"
+                );
+            }
+            let heads = lines
+                .iter()
+                .filter(|line| {
+                    [
+                        "Home:",
+                        "Popup:",
+                        "Agents screen:",
+                        "Search:",
+                        "Command line:",
+                    ]
+                    .iter()
+                    .any(|head| *line == *head)
+                })
+                .count();
+            assert_eq!(
+                heads, 5,
+                "{term_w}: every key section keeps its head, got {lines:?}"
+            );
+        }
+    }
+
+    /// Boxed-help spans: keys accent bold on key rows only, section
+    /// heads warn, legend glyphs their status tone, the colour line
+    /// dim, and plain prose carries no span.
+    #[test]
+    fn boxed_help_spans_name_keys_heads_and_glyphs() {
+        use crate::theme::Tone;
+        let spans = boxed_help_spans(" q          quit", false, true);
+        assert!(
+            spans.iter().any(|span| span.tone == Tone::Accent
+                && span.bold
+                && span.start == 1
+                && span.end == 2),
+            "the key reads accent bold, got {spans:?}"
+        );
+        // The same row as prose scans no keys: the overlay never
+        // bolds words in wrapped prose or legend rows.
+        assert!(
+            boxed_help_spans(" q          quit", false, false)
+                .iter()
+                .all(|span| span.tone != Tone::Accent),
+            "a non-key row carries no key span"
+        );
+        let spans = boxed_help_spans("Popup:", false, false);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.tone == Tone::Warn && span.start == 0 && span.end == 6),
+            "the section head reads warn, got {spans:?}"
+        );
+        let spans = boxed_help_spans("colour: 16 (no colour), theme dark", false, false);
+        assert_eq!(
+            spans.len(),
+            1,
+            "the colour line reads one span, got {spans:?}"
+        );
+        assert_eq!(spans[0].tone, Tone::Dim);
+        let spans = boxed_help_spans("● running", false, false);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.start == 0 && span.end == 1 && span.tone == Tone::Ok),
+            "the glyph reads its status tone, got {spans:?}"
+        );
+        let spans = boxed_help_spans("* running", true, false);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.start == 0 && span.end == 1 && span.tone == Tone::Ok),
+            "the ASCII glyph reads its status tone, got {spans:?}"
+        );
+        assert!(
+            boxed_help_spans("A toast bottom-right names which step won.", false, false).is_empty(),
+            "plain prose carries no span"
+        );
+        // A `/` joining prose never highlights: only the leading
+        // search key reads as a key.
+        assert!(
+            boxed_help_spans(" q          back / quit on Home", false, true)
+                .iter()
+                .all(|span| span.tone != Tone::Accent || span.end <= 2),
+            "only the leading key highlights, never the prose slash"
+        );
+        let spans = boxed_help_spans(" /          search", false, true);
+        assert!(
+            spans.iter().any(|span| span.tone == Tone::Accent
+                && span.bold
+                && span.start == 1
+                && span.end == 2),
+            "the leading search key still reads accent bold, got {spans:?}"
+        );
     }
 
     /// The T2 Home matrix: 80x24, 120x40, 60x20 and 40x12, each
