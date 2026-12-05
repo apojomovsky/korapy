@@ -312,7 +312,7 @@ class LogViewSources(unittest.TestCase):
         self.assertTrue(imports, "app.js imports from ../api.js")
         names = " ".join(imports)
         for name in (
-            "POLL_MS",
+            "nextDelay",
             "TOKEN_KEY",
             "ACTIVITY_PAGE",
             "ACTIVITY_CAP",

@@ -390,7 +390,18 @@ class StampPath(unittest.TestCase):
 
     def test_the_makefile_keeps_a_busy_lane_distinct(self):
         makefile = (Path(__file__).resolve().parent.parent / "Makefile").read_text(encoding="utf-8")
-        self.assertIn("75", makefile)
+        self.assertRegex(
+            makefile,
+            r'"\$\$code" = "75"[^\n]*test-pinned: test lane busy[^\n]*exit 75',
+        )
+        self.assertRegex(
+            makefile,
+            r'"\$\$code" = "75"[^\n]*test-matrix: Python \$\$v lane busy[^\n]*busy=1',
+        )
+        self.assertRegex(
+            makefile,
+            r"\$\$busy != 0[^\n]*test-matrix: test lane busy[^\n]*exit 75",
+        )
 
     def test_the_makefile_passes_the_pinned_python_to_pre_pr_check(self):
         makefile = Path(__file__).resolve().parent.parent / "Makefile"
