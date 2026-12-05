@@ -1,14 +1,21 @@
-//! Theme: dark, light, auto; truecolor preferred, 256 fallback.
+//! Theme: dark, light, auto; 16 named colours by default.
 //!
-//! The TUI never sets the terminal's own background: foreground
-//! colours only. Tokens mirror the web (`tokens.css`): accent, you,
-//! ok, warn, err, idle and the text tiers. `NO_COLOR` drops colour
-//! entirely and the meaning stays carried by glyphs and words.
+//! The terminal owns its token table: one hex per tone per theme at
+//! truecolor, one fixed 256-palette index, one named ANSI colour at
+//! 16 colours, and a glyph-plus-word-plus-attribute carrier under
+//! `NO_COLOR`. It no longer mirrors the web's `tokens.css`, so a
+//! web token change can never recolor the terminal. The TUI never
+//! sets the terminal's own background and never forces the
+//! foreground for body text: `Text` paints no foreground at any
+//! depth, so the screen follows the user's light or dark terminal
+//! theme under tmux over ssh as well as locally.
+
+use std::time::Duration;
 
 /// The two themes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Theme {
-    /// Warm charcoal, the preferred dark set.
+    /// The dark set.
     #[default]
     Dark,
     /// The light set.
@@ -18,38 +25,172 @@ pub enum Theme {
 /// Colour depth the terminal offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorDepth {
-    /// Full RGB.
-    #[default]
-    Truecolor,
-    /// The 256 palette through one pure nearest-match function.
-    Palette256,
     /// `NO_COLOR`: no colour at all.
     None,
+    /// The 16 named ANSI colours (the default under `auto`).
+    #[default]
+    Ansi16,
+    /// The 256 palette through fixed indices per tone.
+    Palette256,
+    /// Full RGB.
+    Truecolor,
 }
 
-/// The semantic tone of one drawn row: the status hues plus the
-/// text tiers. The draw path maps each tone to a foreground style
-/// through the resolved palette, so meaning stays carried by
-/// glyphs, words, bold and reverse when the depth is `None`.
+/// The semantic tone of one drawn cell: the status hues plus the
+/// text tiers and the unfocused border. The draw path maps each tone
+/// to a foreground style through the resolved palette, so meaning
+/// stays carried by glyphs, words, bold and reverse when the depth
+/// is `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// Ordinary body text (the `text` tier).
+    /// Ordinary body text (the terminal default foreground, never
+    /// forced).
     Text,
     /// Secondary detail (the `text-2` tier).
     Dim,
-    /// Running rows and the selection.
+    /// Dimmer detail (`why` and `do` labels, the `text-3` tier).
+    Faint,
+    /// Focused titles and rules, the loop-chip dot.
     Accent,
     /// Needs-you rows.
     You,
-    /// The `ok` hue (limits chips, a later ticket's pane).
+    /// The `ok` hue (running rows, limits chips, meters).
     Ok,
     /// Quiet rows.
     Warn,
     /// Lost and failed rows.
     Err,
-    /// Ended rows and the folded line.
+    /// Ended rows.
     Idle,
+    /// Unfocused borders.
+    Border,
 }
+
+/// One tone's rendering at every depth: the truecolor hex per
+/// theme, the fixed 256-palette index per theme, the 16-colour named
+/// ANSI colour (`None` paints the terminal default, never a forced
+/// white: 16-colour mode never uses ANSI 0, 7, 8 or 15), and the
+/// `NO_COLOR` carrier modifiers (the attributes that carry the
+/// meaning when no foreground paints).
+pub struct ToneDef {
+    /// The truecolor hex in the dark theme.
+    pub dark_hex: Option<&'static str>,
+    /// The truecolor hex in the light theme.
+    pub light_hex: Option<&'static str>,
+    /// The fixed 256-palette index in the dark theme.
+    pub dark_256: Option<u8>,
+    /// The fixed 256-palette index in the light theme.
+    pub light_256: Option<u8>,
+    /// The 16-colour named colour, or `None` for the default.
+    pub ansi16: Option<ratatui::style::Color>,
+    /// The `NO_COLOR` carrier: attributes beside glyphs and words.
+    pub plain: ratatui::style::Modifier,
+}
+
+/// The terminal's own token table: dark truecolor / 256, light
+/// truecolor / 256, the 16-colour name, and what carries the meaning
+/// under `NO_COLOR`. No entry mirrors the web's `tokens.css`.
+pub fn tone_def(tone: Tone) -> ToneDef {
+    use ratatui::style::{Color, Modifier};
+    match tone {
+        Tone::Text => ToneDef {
+            // Body text is the terminal default foreground, never
+            // forced: the screen follows the user's theme.
+            dark_hex: None,
+            light_hex: None,
+            dark_256: None,
+            light_256: None,
+            ansi16: None,
+            plain: Modifier::empty(),
+        },
+        Tone::Dim => ToneDef {
+            dark_hex: Some("#b4b9c2"),
+            light_hex: Some("#57606a"),
+            dark_256: Some(250),
+            light_256: Some(240),
+            ansi16: None,
+            plain: Modifier::DIM,
+        },
+        Tone::Faint => ToneDef {
+            dark_hex: Some("#8a8f98"),
+            light_hex: Some("#6e7781"),
+            dark_256: Some(245),
+            light_256: Some(243),
+            ansi16: None,
+            plain: Modifier::DIM,
+        },
+        Tone::Accent => ToneDef {
+            dark_hex: Some("#56c8e8"),
+            light_hex: Some("#0b6e99"),
+            dark_256: Some(80),
+            light_256: Some(24),
+            ansi16: Some(Color::Cyan),
+            plain: Modifier::BOLD,
+        },
+        Tone::You => ToneDef {
+            dark_hex: Some("#c792ea"),
+            light_hex: Some("#8a3fb8"),
+            dark_256: Some(177),
+            light_256: Some(97),
+            ansi16: Some(Color::Magenta),
+            plain: Modifier::BOLD,
+        },
+        Tone::Ok => ToneDef {
+            dark_hex: Some("#5fd38d"),
+            light_hex: Some("#1a7f37"),
+            dark_256: Some(78),
+            light_256: Some(29),
+            ansi16: Some(Color::Green),
+            plain: Modifier::empty(),
+        },
+        Tone::Warn => ToneDef {
+            dark_hex: Some("#f0b429"),
+            light_hex: Some("#9a6700"),
+            dark_256: Some(214),
+            light_256: Some(94),
+            ansi16: Some(Color::Yellow),
+            plain: Modifier::empty(),
+        },
+        Tone::Err => ToneDef {
+            dark_hex: Some("#ff6b6b"),
+            light_hex: Some("#c62828"),
+            dark_256: Some(203),
+            light_256: Some(160),
+            ansi16: Some(Color::Red),
+            plain: Modifier::empty(),
+        },
+        Tone::Idle => ToneDef {
+            dark_hex: Some("#8a8f98"),
+            light_hex: Some("#6e7781"),
+            dark_256: Some(245),
+            light_256: Some(243),
+            ansi16: None,
+            plain: Modifier::DIM,
+        },
+        Tone::Border => ToneDef {
+            dark_hex: Some("#4a5059"),
+            light_hex: Some("#c4c9d0"),
+            dark_256: Some(239),
+            light_256: Some(251),
+            ansi16: None,
+            plain: Modifier::DIM,
+        },
+    }
+}
+
+/// Every tone in the table, for the coverage tests.
+pub const ALL_TONES: [Tone; 10] = [
+    Tone::Text,
+    Tone::Dim,
+    Tone::Faint,
+    Tone::Accent,
+    Tone::You,
+    Tone::Ok,
+    Tone::Warn,
+    Tone::Err,
+    Tone::Idle,
+    Tone::Border,
+];
 
 /// The one resolved palette every draw path shares: the theme and
 /// the depth, both read once at startup and stored in `App`. A
@@ -68,7 +209,7 @@ impl Default for Palette {
     fn default() -> Self {
         Palette {
             theme: Theme::Dark,
-            depth: ColorDepth::Truecolor,
+            depth: ColorDepth::Ansi16,
         }
     }
 }
@@ -80,50 +221,66 @@ impl Palette {
     }
 
     /// The foreground style for one tone: the token hex as RGB at
-    /// truecolor, through the pure nearest-match at 256 colours,
-    /// and no foreground at all under `NO_COLOR`. Foreground only:
-    /// the TUI never paints a background.
+    /// truecolor, the fixed index at 256 colours, the named colour
+    /// at 16 colours, and no foreground at all under `NO_COLOR`
+    /// (the carrier modifiers still apply, beside glyphs and words).
+    /// Foreground only: the TUI never paints a background. The `you`
+    /// tone draws bold at 16 colours; the dim tiers and the
+    /// unfocused border draw dim wherever the depth has no hue for
+    /// them.
     pub fn style(&self, tone: Tone) -> ratatui::style::Style {
-        match color_for(self.theme, self.depth, tone) {
-            Some(color) => ratatui::style::Style::default().fg(color),
-            None => ratatui::style::Style::default(),
+        use ratatui::style::{Modifier, Style};
+        let def = tone_def(tone);
+        match self.depth {
+            ColorDepth::None => Style::default().add_modifier(def.plain),
+            ColorDepth::Ansi16 => {
+                let mut style = match def.ansi16 {
+                    Some(color) => Style::default().fg(color),
+                    None => Style::default(),
+                };
+                if tone == Tone::You {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if matches!(tone, Tone::Dim | Tone::Faint | Tone::Idle | Tone::Border) {
+                    style = style.add_modifier(Modifier::DIM);
+                }
+                style
+            }
+            ColorDepth::Palette256 => {
+                let index = match self.theme {
+                    Theme::Dark => def.dark_256,
+                    Theme::Light => def.light_256,
+                };
+                match index {
+                    Some(index) => Style::default().fg(ratatui::style::Color::Indexed(index)),
+                    None => Style::default(),
+                }
+            }
+            ColorDepth::Truecolor => {
+                let hex = match self.theme {
+                    Theme::Dark => def.dark_hex,
+                    Theme::Light => def.light_hex,
+                };
+                match hex.and_then(hex_to_rgb) {
+                    Some((r, g, b)) => Style::default().fg(ratatui::style::Color::Rgb(r, g, b)),
+                    None => Style::default(),
+                }
+            }
         }
     }
 }
 
-/// The status word to its tone, mirroring the web's hues: running
-/// is the accent, quiet warns, lost and failed err, ended and
-/// unreadable rows idle. Unknown words idle too: no reading is
+/// The status word to its tone: running reads ok, quiet warns, lost
+/// and failed err, ended idle. Unknown words idle too: no reading is
 /// nothing to say, never a guess.
 pub fn tone_for_status(status: &str) -> Tone {
     match status {
-        "running" => Tone::Accent,
+        "running" => Tone::Ok,
         "quiet" => Tone::Warn,
         "lost" | "failed" => Tone::Err,
         "ended" => Tone::Idle,
         _ => Tone::Idle,
     }
-}
-
-/// The token hex for one tone in one theme, straight from the
-/// `tokens()` table.
-fn token_hex(theme: Theme, tone: Tone) -> &'static str {
-    let table = tokens(theme);
-    let name = match tone {
-        Tone::Text => "text",
-        Tone::Dim => "text-2",
-        Tone::Accent => "accent",
-        Tone::You => "you",
-        Tone::Ok => "ok",
-        Tone::Warn => "warn",
-        Tone::Err => "err",
-        Tone::Idle => "idle",
-    };
-    table
-        .iter()
-        .find(|(key, _)| *key == name)
-        .map(|(_, hex)| *hex)
-        .unwrap_or("#ffffff")
 }
 
 /// Split a `#rrggbb` token into its channels. `None` for a
@@ -137,48 +294,266 @@ pub fn hex_to_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     Some((channel(0)?, channel(2)?, channel(4)?))
 }
 
-/// The foreground colour for one tone, or `None` when the depth
-/// carries no colour. Pure over the stored pair: no environment
-/// read happens here.
-pub fn color_for(theme: Theme, depth: ColorDepth, tone: Tone) -> Option<ratatui::style::Color> {
-    use ratatui::style::Color;
-    let hex = token_hex(theme, tone);
-    match depth {
-        ColorDepth::None => None,
-        ColorDepth::Truecolor => {
-            let (r, g, b) = hex_to_rgb(hex)?;
-            Some(Color::Rgb(r, g, b))
+/// The string environment the colour decision reads: `NO_COLOR`,
+/// `COLORTERM` and `COLORFGBG`. Tests build this directly; production
+/// reads it once through [`ColorEnv::from_std`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorEnv {
+    /// The raw `NO_COLOR` value when set.
+    pub no_color: Option<String>,
+    /// The raw `COLORTERM` value when set.
+    pub colorterm: Option<String>,
+    /// The raw `COLORFGBG` value when set.
+    pub colorfgbg: Option<String>,
+}
+
+impl ColorEnv {
+    /// Read the colour environment once at startup.
+    pub fn from_std() -> Self {
+        ColorEnv {
+            no_color: std::env::var("NO_COLOR").ok(),
+            colorterm: std::env::var("COLORTERM").ok(),
+            colorfgbg: std::env::var("COLORFGBG").ok(),
         }
-        ColorDepth::Palette256 => Some(Color::Indexed(nearest_256(hex).unwrap_or(7))),
     }
 }
 
-/// The stored `auto` answer: what `:theme auto` maps to, read
-/// once at startup from `COLORFGBG` (a light background picks
-/// light, anything unreadable is dark). `App` carries this fact so
-/// the `:theme` switch never reads the environment itself.
-pub fn detect_auto() -> Theme {
-    let bg_light = std::env::var("COLORFGBG")
-        .ok()
-        .and_then(|v| v.rsplit(';').next().map(|s| s.to_string()))
-        .and_then(|last| last.parse::<u32>().ok())
-        .map(|bg| bg > 8)
-        .unwrap_or(false);
-    if bg_light {
-        Theme::Light
-    } else {
-        Theme::Dark
-    }
+/// The terminal background answer: what the OSC 11 query said, or
+/// that it said nothing usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OscAnswer {
+    /// The terminal reports a light background.
+    Light,
+    /// The terminal reports a dark background.
+    Dark,
+    /// No usable answer (unsupported, timed out, or never asked).
+    Unknown,
+}
+
+/// The colour decision: the depth, the theme, whether the caller
+/// should ask the terminal (OSC 11) before falling back to dark, and
+/// the human reason for the `?` help line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorChoice {
+    /// The terminal colour depth.
+    pub depth: ColorDepth,
+    /// The active theme.
+    pub theme: Theme,
+    /// Whether to run the OSC 11 background query: only true when
+    /// the theme is still undecided at a depth where it matters.
+    pub query_background: bool,
+    /// The human reason (`COLORTERM unset`, `--color 256`, ...).
+    pub reason: String,
+}
+
+/// Whether `COLORTERM` names truecolor (case-insensitive).
+fn colorterm_is_truecolor(value: &str) -> bool {
+    matches!(value.trim().to_lowercase().as_str(), "truecolor" | "24bit")
+}
+
+/// The theme `COLORFGBG` names, if it names one: a light background
+/// (last field above 8, the bright half) picks light, a dark one
+/// picks dark, and anything unreadable picks nothing so the caller
+/// can ask the terminal next.
+pub fn theme_from_colorfgbg(value: Option<&str>) -> Option<Theme> {
+    let last = value?.rsplit(';').next()?;
+    let bg: u32 = last.trim().parse().ok()?;
+    Some(if bg > 8 { Theme::Light } else { Theme::Dark })
 }
 
 /// Map a theme name purely over the stored `auto` answer: `dark`
-/// and `light` pick directly, `auto` (and anything else) takes
-/// the stored value. No environment read happens here.
+/// and `light` pick directly, `auto` (and anything else) takes the
+/// stored value. No environment read happens here.
 pub fn resolve_theme(name: &str, auto: Theme) -> Theme {
     match name {
         "dark" => Theme::Dark,
         "light" => Theme::Light,
         _ => auto,
+    }
+}
+
+/// Decide the depth and theme purely over the environment, the
+/// flags, and the terminal's background answer. Detection order: a
+/// non-empty `NO_COLOR` means no colour; `--color` picks directly
+/// (`auto` reads `COLORTERM`: `truecolor` or `24bit` is truecolor and
+/// anything else, tmux over ssh included, is the 16 named colours;
+/// the 256 palette only when asked for); at truecolor and 256 the
+/// theme comes from `--theme`, then `COLORFGBG`, then the OSC 11
+/// answer, falling back to dark. At 16 colours and under `NO_COLOR`
+/// the theme changes no rendering, so no query ever runs there.
+pub fn decide_color(
+    env: &ColorEnv,
+    color_flag: &str,
+    theme_flag: &str,
+    osc: OscAnswer,
+) -> ColorChoice {
+    if env.no_color.as_deref().is_some_and(|v| !v.is_empty()) {
+        let theme = resolve_theme(
+            theme_flag,
+            theme_from_colorfgbg(env.colorfgbg.as_deref()).unwrap_or(Theme::Dark),
+        );
+        return ColorChoice {
+            depth: ColorDepth::None,
+            theme,
+            query_background: false,
+            reason: "NO_COLOR set".to_string(),
+        };
+    }
+    let (depth, reason) = match color_flag {
+        "16" => (ColorDepth::Ansi16, "--color 16".to_string()),
+        "256" => (ColorDepth::Palette256, "--color 256".to_string()),
+        "truecolor" => (ColorDepth::Truecolor, "--color truecolor".to_string()),
+        _ => match env.colorterm.as_deref() {
+            Some(term) if colorterm_is_truecolor(term) => {
+                (ColorDepth::Truecolor, format!("COLORTERM={}", term.trim()))
+            }
+            Some(term) if !term.trim().is_empty() => {
+                (ColorDepth::Ansi16, format!("COLORTERM={}", term.trim()))
+            }
+            _ => (ColorDepth::Ansi16, "COLORTERM unset".to_string()),
+        },
+    };
+    // The theme only matters where hues render: truecolor and 256.
+    // Elsewhere no query ever runs; COLORFGBG still applies cheaply.
+    let matters = matches!(depth, ColorDepth::Truecolor | ColorDepth::Palette256);
+    let (theme, query_background) = match theme_flag {
+        "dark" => (Theme::Dark, false),
+        "light" => (Theme::Light, false),
+        _ => match theme_from_colorfgbg(env.colorfgbg.as_deref()) {
+            Some(theme) => (theme, false),
+            None if matters => (
+                match osc {
+                    OscAnswer::Light => Theme::Light,
+                    OscAnswer::Dark | OscAnswer::Unknown => Theme::Dark,
+                },
+                matches!(osc, OscAnswer::Unknown),
+            ),
+            None => (Theme::Dark, false),
+        },
+    };
+    ColorChoice {
+        depth,
+        theme,
+        query_background,
+        reason,
+    }
+}
+
+/// The `?` help line naming what was detected: `colour: 16
+/// (COLORTERM unset), theme dark`. The reason comes straight from
+/// the decision, so the line can never disagree with it.
+pub fn color_summary(choice: &ColorChoice) -> String {
+    let depth = match choice.depth {
+        ColorDepth::None => "none",
+        ColorDepth::Ansi16 => "16",
+        ColorDepth::Palette256 => "256",
+        ColorDepth::Truecolor => "truecolor",
+    };
+    let theme = match choice.theme {
+        Theme::Dark => "dark",
+        Theme::Light => "light",
+    };
+    format!("colour: {} ({}), theme {}", depth, choice.reason, theme)
+}
+
+/// Whether the terminal answers the OSC 11 background query through
+/// the injected IO: never touch input that is already waiting (a
+/// keypress in flight skips the query instead of being eaten), then
+/// send the query and parse the reply. Pure over the answers the
+/// fakes give, so the keypress rule is tested, not trusted.
+pub fn query_background_color(
+    input_pending: &dyn Fn() -> bool,
+    write_query: &dyn Fn(),
+    read_reply: &dyn Fn(Duration) -> Option<String>,
+) -> OscAnswer {
+    if input_pending() {
+        return OscAnswer::Unknown;
+    }
+    write_query();
+    match read_reply(Duration::from_millis(100)) {
+        Some(reply) => parse_osc11_reply(&reply),
+        None => OscAnswer::Unknown,
+    }
+}
+
+/// Whether `byte` can extend `prefix` toward a genuine OSC 11
+/// background reply: the exact `ESC ] 1 1 ;` header, then the colour
+/// (`rgb:`-style lead letters, hex runs, `:` and `/`), closed by BEL
+/// or `ESC \`. The reply reader stops at the first byte that cannot,
+/// so a keypress typed mid-query is stashed for the event loop
+/// instead of corrupting the reply read and being eaten by it. A
+/// `q` (or any letter outside the colour lead) after the header is
+/// such a byte; an `ESC` in content position only continues toward
+/// the `ESC \` close, decided by the byte after it. Residual in-band
+/// ambiguity, consciously kept: a keypress byte that does continue a
+/// genuine in-flight prefix (a hex digit, `:`, `/`, or a colour-lead
+/// letter typed exactly while reply bytes arrive) reads as reply
+/// text and is eaten. Replaying a parse-failed fragment would
+/// re-inject reply bytes as keys, which is worse; the `j` case and
+/// every letter outside the colour lead stay stashed.
+pub fn osc11_continues(prefix: &[u8], byte: u8) -> bool {
+    const HEADER: &[u8] = b"\x1b]11;";
+    if prefix.len() < HEADER.len() {
+        let mut full = prefix.to_vec();
+        full.push(byte);
+        return HEADER.starts_with(&full);
+    }
+    if prefix.last() == Some(&0x1b) {
+        return byte == b'\\';
+    }
+    matches!(
+        byte,
+        0x07 | 0x1b
+            | b'0'..=b'9'
+            | b'a'..=b'f'
+            | b'A'..=b'F'
+            | b':'
+            | b'/'
+            | b'r'
+            | b'g'
+            | b'i'
+            | b'R'
+            | b'G'
+            | b'I'
+    )
+}
+
+/// Parse an OSC 11 background reply (`ESC ] 11 ; rgb:RRRR/GGGG/BBBB`
+/// closed by BEL or `ESC \`) into light or dark by relative
+/// luminance. Anything else is `Unknown`: an unsupported terminal
+/// falls back to dark, never to a guess.
+pub fn parse_osc11_reply(reply: &str) -> OscAnswer {
+    let lower = reply.to_lowercase();
+    let Some(at) = lower.find("rgb:") else {
+        return OscAnswer::Unknown;
+    };
+    let mut parts = lower[at + 4..].split('/');
+    let channel = |part: Option<&str>| {
+        let part = part?;
+        let digits = part.get(
+            ..part
+                .find(|c: char| !c.is_ascii_hexdigit())
+                .unwrap_or(part.len()),
+        )?;
+        if digits.is_empty() || digits.len() > 4 {
+            return None;
+        }
+        let raw = u32::from_str_radix(digits, 16).ok()?;
+        let max = (16u32.pow(digits.len() as u32) - 1).max(1);
+        Some(raw as f64 / max as f64)
+    };
+    let (Some(r), Some(g), Some(b)) = (
+        channel(parts.next()),
+        channel(parts.next()),
+        channel(parts.next()),
+    ) else {
+        return OscAnswer::Unknown;
+    };
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luminance > 0.5 {
+        OscAnswer::Light
+    } else {
+        OscAnswer::Dark
     }
 }
 
@@ -215,76 +590,18 @@ pub fn resolve_ascii(flag: bool, runtime: bool, auto: bool) -> bool {
     flag || runtime || auto
 }
 
-/// Pick the colour depth, read once at startup and stored in
-/// `App`: a non-empty `NO_COLOR` wins over everything (an empty
-/// one must not disable colour, per the convention), else a
-/// `COLORTERM` of `truecolor` or `24bit` is truecolor and anything
-/// else is the 256 palette through the pure nearest-match function
-/// (a `TERM=xterm-256color` without `COLORTERM` is 256, not
-/// truecolor).
-pub fn detect_depth() -> ColorDepth {
-    if std::env::var("NO_COLOR")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
-        return ColorDepth::None;
-    }
-    let colorterm = std::env::var("COLORTERM")
-        .unwrap_or_default()
-        .to_lowercase();
-    if colorterm == "truecolor" || colorterm == "24bit" {
-        return ColorDepth::Truecolor;
-    }
-    ColorDepth::Palette256
-}
-
-/// The foreground hex tokens per theme, mirrored from the web's
-/// `tokens.css`: the five status hues plus `idle` and the text tiers.
-pub fn tokens(theme: Theme) -> [(&'static str, &'static str); 9] {
-    match theme {
-        Theme::Dark => [
-            ("accent", "#8ea6ff"),
-            ("you", "#bba2ff"),
-            ("ok", "#5cc894"),
-            ("warn", "#e6b45a"),
-            ("err", "#ff8b80"),
-            ("idle", "#918e86"),
-            ("text", "#edebe6"),
-            ("text-2", "#b8b5ad"),
-            ("text-3", "#918e86"),
-        ],
-        Theme::Light => [
-            ("accent", "#2f52cc"),
-            ("you", "#6a3bc4"),
-            ("ok", "#17754a"),
-            ("warn", "#8c5900"),
-            ("err", "#bd2f28"),
-            ("idle", "#6e6a62"),
-            ("text", "#1a1916"),
-            ("text-2", "#4d4a43"),
-            ("text-3", "#686459"),
-        ],
-    }
-}
-
-/// The pure nearest-match from a web hex token to the 256 palette:
-/// each channel to one of six levels, then the 6x6x6 cube at 16.
-/// Returns `None` for a malformed token instead of guessing.
-pub fn nearest_256(hex: &str) -> Option<u8> {
-    let hex = hex.strip_prefix('#')?;
-    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
-    let level = |c: u8| (u16::from(c) * 5 + 127) / 255;
-    let (r, g, b) = (level(channel(0)?), level(channel(2)?), level(channel(4)?));
-    Some((16 + 36 * r + 6 * g + b) as u8)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    fn env(no_color: Option<&str>, colorterm: Option<&str>, colorfgbg: Option<&str>) -> ColorEnv {
+        ColorEnv {
+            no_color: no_color.map(str::to_string),
+            colorterm: colorterm.map(str::to_string),
+            colorfgbg: colorfgbg.as_deref().map(str::to_string),
+        }
+    }
 
     #[test]
     fn flags_win_and_unreadable_picks_dark() {
@@ -372,18 +689,16 @@ mod tests {
     }
 
     #[test]
-    fn auto_theme_reads_colorfgbg_and_unreadable_picks_dark() {
-        let _guard = LocaleGuard::take();
-        assert_eq!(resolve_theme("dark", detect_auto()), Theme::Dark);
-        assert_eq!(resolve_theme("light", detect_auto()), Theme::Light);
-        LocaleGuard::set("COLORFGBG", Some("0;15"));
-        assert_eq!(resolve_theme("auto", detect_auto()), Theme::Light);
-        LocaleGuard::set("COLORFGBG", Some("15;0"));
-        assert_eq!(resolve_theme("auto", detect_auto()), Theme::Dark);
-        LocaleGuard::set("COLORFGBG", Some("not-a-pair"));
-        assert_eq!(resolve_theme("auto", detect_auto()), Theme::Dark);
-        LocaleGuard::set("COLORFGBG", None);
-        assert_eq!(resolve_theme("auto", detect_auto()), Theme::Dark);
+    fn colorfgbg_names_light_over_bright_backgrounds() {
+        assert_eq!(theme_from_colorfgbg(Some("0;15")), Some(Theme::Light));
+        assert_eq!(theme_from_colorfgbg(Some("15;0")), Some(Theme::Dark));
+        assert_eq!(
+            theme_from_colorfgbg(Some("0;default;15")),
+            Some(Theme::Light)
+        );
+        assert_eq!(theme_from_colorfgbg(Some("not-a-pair")), None);
+        assert_eq!(theme_from_colorfgbg(None), None);
+        assert_eq!(theme_from_colorfgbg(Some("")), None);
     }
 
     #[test]
@@ -404,43 +719,270 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_no_color_keeps_colour() {
-        let _guard = LocaleGuard::take();
-        LocaleGuard::set("NO_COLOR", Some(""));
-        LocaleGuard::set("COLORTERM", Some("truecolor"));
-        assert_eq!(detect_depth(), ColorDepth::Truecolor);
-        LocaleGuard::set("NO_COLOR", Some("1"));
-        assert_eq!(detect_depth(), ColorDepth::None);
+    fn detection_runs_the_table_in_order() {
+        // A non-empty NO_COLOR wins over everything, and no query
+        // runs under it: there is no hue to pick a theme for.
+        let choice = decide_color(
+            &env(Some("1"), Some("truecolor"), Some("0;15")),
+            "truecolor",
+            "auto",
+            OscAnswer::Unknown,
+        );
+        assert_eq!(choice.depth, ColorDepth::None);
+        assert!(!choice.query_background);
+        // An empty NO_COLOR must not disable colour, per convention.
+        let choice = decide_color(
+            &env(Some(""), Some("truecolor"), None),
+            "auto",
+            "auto",
+            OscAnswer::Unknown,
+        );
+        assert_eq!(choice.depth, ColorDepth::Truecolor);
+        // An explicit depth wins over COLORTERM, with its reason.
+        let choice = decide_color(
+            &env(None, Some("truecolor"), None),
+            "256",
+            "auto",
+            OscAnswer::Unknown,
+        );
+        assert_eq!(choice.depth, ColorDepth::Palette256);
+        assert_eq!(choice.reason, "--color 256");
+        let choice = decide_color(
+            &env(None, Some("truecolor"), None),
+            "16",
+            "auto",
+            OscAnswer::Unknown,
+        );
+        assert_eq!(choice.depth, ColorDepth::Ansi16);
+        // Under auto, truecolor/24bit is truecolor (any case) and
+        // anything else, tmux over ssh included, is the 16 named
+        // colours: the 256 palette only when asked for by the flag.
+        for term in ["truecolor", "24bit", "TRUECOLOR", " truecolor "] {
+            let choice = decide_color(
+                &env(None, Some(term), None),
+                "auto",
+                "auto",
+                OscAnswer::Unknown,
+            );
+            assert_eq!(choice.depth, ColorDepth::Truecolor, "COLORTERM={term:?}");
+        }
+        for term in ["xterm-256color", "", "dumb"] {
+            let choice = decide_color(
+                &env(None, Some(term), None),
+                "auto",
+                "auto",
+                OscAnswer::Unknown,
+            );
+            assert_eq!(choice.depth, ColorDepth::Ansi16, "COLORTERM={term:?}");
+        }
+        let choice = decide_color(&env(None, None, None), "auto", "auto", OscAnswer::Unknown);
+        assert_eq!(choice.depth, ColorDepth::Ansi16);
+        assert_eq!(choice.reason, "COLORTERM unset");
+        assert!(!choice.query_background, "no query at 16 colours");
     }
 
     #[test]
-    fn colorterm_picks_truecolor_else_256() {
-        let _guard = LocaleGuard::take();
-        LocaleGuard::set("NO_COLOR", None);
-        LocaleGuard::set("COLORTERM", Some("truecolor"));
-        assert_eq!(detect_depth(), ColorDepth::Truecolor);
-        LocaleGuard::set("COLORTERM", Some("24bit"));
-        assert_eq!(detect_depth(), ColorDepth::Truecolor);
-        LocaleGuard::set("COLORTERM", Some("TRUECOLOR"));
-        assert_eq!(
-            detect_depth(),
-            ColorDepth::Truecolor,
-            "the match ignores case"
+    fn theme_follows_flag_then_colorfgbg_then_query_then_dark() {
+        // The flag wins outright, without any query.
+        let choice = decide_color(
+            &env(None, None, None),
+            "truecolor",
+            "light",
+            OscAnswer::Light,
         );
-        LocaleGuard::set("COLORTERM", None);
-        LocaleGuard::set("TERM", Some("xterm-256color"));
         assert_eq!(
-            detect_depth(),
-            ColorDepth::Palette256,
-            "a 256-colour TERM without COLORTERM is 256, not truecolor"
+            (choice.theme, choice.query_background),
+            (Theme::Light, false)
         );
-        LocaleGuard::set("COLORTERM", Some(""));
-        assert_eq!(detect_depth(), ColorDepth::Palette256);
+        let choice = decide_color(
+            &env(None, None, None),
+            "truecolor",
+            "dark",
+            OscAnswer::Light,
+        );
+        assert_eq!(
+            (choice.theme, choice.query_background),
+            (Theme::Dark, false)
+        );
+        // COLORFGBG decides next, without any query.
+        let choice = decide_color(
+            &env(None, None, Some("0;15")),
+            "truecolor",
+            "auto",
+            OscAnswer::Unknown,
+        );
+        assert_eq!(
+            (choice.theme, choice.query_background),
+            (Theme::Light, false)
+        );
+        let choice = decide_color(
+            &env(None, None, Some("15;0")),
+            "truecolor",
+            "auto",
+            OscAnswer::Unknown,
+        );
+        assert_eq!(
+            (choice.theme, choice.query_background),
+            (Theme::Dark, false)
+        );
+        // Unreadable COLORFGBG asks the terminal at truecolor and
+        // 256, and the answer picks the theme.
+        let choice = decide_color(
+            &env(None, Some("truecolor"), Some("nope")),
+            "auto",
+            "auto",
+            OscAnswer::Unknown,
+        );
+        assert_eq!(choice.depth, ColorDepth::Truecolor);
+        assert!(choice.query_background, "the terminal is asked next");
+        let answered = decide_color(
+            &env(None, Some("truecolor"), Some("nope")),
+            "auto",
+            "auto",
+            OscAnswer::Light,
+        );
+        assert_eq!(
+            (answered.theme, answered.query_background),
+            (Theme::Light, false)
+        );
+        let answered = decide_color(
+            &env(None, Some("truecolor"), Some("nope")),
+            "auto",
+            "auto",
+            OscAnswer::Dark,
+        );
+        assert_eq!(
+            (answered.theme, answered.query_background),
+            (Theme::Dark, false)
+        );
+        let choice = decide_color(&env(None, None, None), "256", "auto", OscAnswer::Unknown);
+        assert!(choice.query_background, "256 asks too");
+        // At 16 colours the theme changes no rendering: no query,
+        // dark fallback.
+        let choice = decide_color(&env(None, None, None), "16", "auto", OscAnswer::Light);
+        assert_eq!(
+            (choice.theme, choice.query_background),
+            (Theme::Dark, false)
+        );
+        let choice = decide_color(&env(None, None, None), "16", "auto", OscAnswer::Unknown);
+        assert_eq!(
+            (choice.theme, choice.query_background),
+            (Theme::Dark, false)
+        );
     }
 
     #[test]
-    fn status_words_map_to_the_web_hues() {
-        assert_eq!(tone_for_status("running"), Tone::Accent);
+    fn the_help_line_names_what_was_detected() {
+        let choice = decide_color(&env(None, None, None), "auto", "auto", OscAnswer::Unknown);
+        assert_eq!(
+            color_summary(&choice),
+            "colour: 16 (COLORTERM unset), theme dark"
+        );
+        let choice = decide_color(
+            &env(None, Some("truecolor"), None),
+            "auto",
+            "auto",
+            OscAnswer::Unknown,
+        );
+        assert_eq!(
+            color_summary(&choice),
+            "colour: truecolor (COLORTERM=truecolor), theme dark"
+        );
+        let choice = decide_color(&env(None, None, None), "256", "light", OscAnswer::Unknown);
+        assert_eq!(
+            color_summary(&choice),
+            "colour: 256 (--color 256), theme light"
+        );
+        let choice = decide_color(
+            &env(Some("1"), None, None),
+            "auto",
+            "auto",
+            OscAnswer::Unknown,
+        );
+        assert_eq!(
+            color_summary(&choice),
+            "colour: none (NO_COLOR set), theme dark"
+        );
+    }
+
+    #[test]
+    fn osc11_replies_parse_by_luminance() {
+        assert_eq!(
+            parse_osc11_reply("\x1b]11;rgb:ffff/ffff/ffff\x07"),
+            OscAnswer::Light
+        );
+        assert_eq!(
+            parse_osc11_reply("\x1b]11;rgb:0000/0000/0000\x1b\\"),
+            OscAnswer::Dark
+        );
+        assert_eq!(
+            parse_osc11_reply("\x1b]11;rgb:1111/1111/1111\x07"),
+            OscAnswer::Dark
+        );
+        assert_eq!(parse_osc11_reply("rgb:fff/fff/fff"), OscAnswer::Light);
+        assert_eq!(parse_osc11_reply("no reply here"), OscAnswer::Unknown);
+        assert_eq!(
+            parse_osc11_reply("\x1b]11;rgb:zzzz/zzzz/zzzz\x07"),
+            OscAnswer::Unknown
+        );
+        assert_eq!(parse_osc11_reply(""), OscAnswer::Unknown);
+    }
+
+    #[test]
+    fn only_reply_bytes_continue_an_osc11_read() {
+        // The exact header builds byte by byte; anything else at
+        // any header position is a keypress, not a reply.
+        assert!(osc11_continues(b"", 0x1b));
+        assert!(!osc11_continues(b"", b'q'));
+        assert!(osc11_continues(b"\x1b", b']'));
+        assert!(!osc11_continues(b"\x1b", b'['));
+        assert!(osc11_continues(b"\x1b]1", b'1'));
+        assert!(!osc11_continues(b"\x1b]1", b'q'));
+        assert!(osc11_continues(b"\x1b]11", b';'));
+        // Past the header the colour lead, hex, `:` and `/` read;
+        // the review's `q` mid-query does not.
+        let head = b"\x1b]11;";
+        assert!(osc11_continues(head, b'r'));
+        assert!(osc11_continues(b"\x1b]11;rgb", b':'));
+        assert!(osc11_continues(b"\x1b]11;rgb:f", b'f'));
+        assert!(osc11_continues(b"\x1b]11;rgb:ff", b'/'));
+        assert!(!osc11_continues(b"\x1b]11;rgb:ff", b'q'));
+        // BEL and the `ESC \` close read; an `ESC` in content
+        // position only continues toward `\`, decided next byte.
+        assert!(osc11_continues(b"\x1b]11;rgb:ff/ff/ff", 0x07));
+        assert!(osc11_continues(b"\x1b]11;rgb:ff/ff/ff", 0x1b));
+        assert!(osc11_continues(b"\x1b]11;rgb:ff/ff/ff\x1b", b'\\'));
+        assert!(!osc11_continues(b"\x1b]11;rgb:ff/ff/ff\x1b", b'A'));
+    }
+
+    #[test]
+    fn a_waiting_keypress_skips_the_query_instead_of_being_eaten() {
+        use std::cell::Cell;
+        // Input already pending: no write, no read, no answer.
+        let wrote = Cell::new(false);
+        let read = Cell::new(false);
+        let answer = query_background_color(&|| true, &|| wrote.set(true), &|_| {
+            read.set(true);
+            None
+        });
+        assert_eq!(answer, OscAnswer::Unknown);
+        assert!(!wrote.get(), "a keypress in flight skips the query write");
+        assert!(!read.get(), "a keypress in flight skips the query read");
+        // Idle input: the write goes out and the reply parses.
+        let wrote = Cell::new(false);
+        let answer = query_background_color(&|| false, &|| wrote.set(true), &|_| {
+            Some("\x1b]11;rgb:ffff/ffff/ffff\x07".to_string())
+        });
+        assert!(wrote.get());
+        assert_eq!(answer, OscAnswer::Light);
+        // A silent terminal reads as no answer, never a guess.
+        let answer = query_background_color(&|| false, &|| {}, &|_| None);
+        assert_eq!(answer, OscAnswer::Unknown);
+    }
+
+    #[test]
+    fn status_words_map_to_the_sent_hues() {
+        assert_eq!(tone_for_status("running"), Tone::Ok);
         assert_eq!(tone_for_status("quiet"), Tone::Warn);
         assert_eq!(tone_for_status("lost"), Tone::Err);
         assert_eq!(tone_for_status("failed"), Tone::Err);
@@ -460,51 +1002,112 @@ mod tests {
 
     #[test]
     fn the_palette_resolves_per_theme_and_depth() {
-        use ratatui::style::Color;
+        use ratatui::style::{Color, Modifier};
         // The same tone in the two themes is a different
         // foreground: `:theme light` really changes the screen.
         let dark = Palette::resolve(Theme::Dark, ColorDepth::Truecolor).style(Tone::Accent);
         let light = Palette::resolve(Theme::Light, ColorDepth::Truecolor).style(Tone::Accent);
         assert_ne!(dark, light);
-        assert_eq!(dark.fg, Some(Color::Rgb(0x8e, 0xa6, 0xff)));
-        assert_eq!(light.fg, Some(Color::Rgb(0x2f, 0x52, 0xcc)));
-        // At 256 colours the same token goes through the pure
-        // nearest-match: the dark accent lands on its cube index.
+        assert_eq!(dark.fg, Some(Color::Rgb(0x56, 0xc8, 0xe8)));
+        assert_eq!(light.fg, Some(Color::Rgb(0x0b, 0x6e, 0x99)));
+        // At 256 colours the same token lands on its fixed index.
         let at_256 = Palette::resolve(Theme::Dark, ColorDepth::Palette256).style(Tone::Accent);
-        assert_eq!(
-            at_256.fg,
-            Some(Color::Indexed(nearest_256("#8ea6ff").unwrap()))
-        );
+        assert_eq!(at_256.fg, Some(Color::Indexed(80)));
+        let at_256 = Palette::resolve(Theme::Light, ColorDepth::Palette256).style(Tone::Err);
+        assert_eq!(at_256.fg, Some(Color::Indexed(160)));
+        // At 16 colours the hues are the named ANSI colours, you
+        // bold, the dim tiers and the unfocused border dim on the
+        // terminal default, and text is never forced.
+        let at_16 = Palette::resolve(Theme::Dark, ColorDepth::Ansi16);
+        assert_eq!(at_16.style(Tone::Err).fg, Some(Color::Red));
+        assert_eq!(at_16.style(Tone::You).fg, Some(Color::Magenta));
+        assert!(at_16.style(Tone::You).add_modifier.contains(Modifier::BOLD));
+        assert_eq!(at_16.style(Tone::Text).fg, None);
+        assert_eq!(at_16.style(Tone::Idle).fg, None);
+        assert!(at_16.style(Tone::Idle).add_modifier.contains(Modifier::DIM));
         // Under NO_COLOR no tone paints any foreground: glyphs,
-        // words, bold and reverse carry the meaning alone.
-        for tone in [
-            Tone::Text,
-            Tone::Dim,
-            Tone::Accent,
-            Tone::You,
-            Tone::Ok,
-            Tone::Warn,
-            Tone::Err,
-            Tone::Idle,
-        ] {
+        // words, bold and reverse carry the meaning alone, with the
+        // carrier attributes per tone.
+        for tone in ALL_TONES {
             let plain = Palette::resolve(Theme::Dark, ColorDepth::None).style(tone);
             assert_eq!(plain.fg, None, "{tone:?} paints under NO_COLOR");
+        }
+        assert!(Palette::resolve(Theme::Dark, ColorDepth::None)
+            .style(Tone::You)
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(Palette::resolve(Theme::Dark, ColorDepth::None)
+            .style(Tone::Accent)
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(Palette::resolve(Theme::Dark, ColorDepth::None)
+            .style(Tone::Idle)
+            .add_modifier
+            .contains(Modifier::DIM));
+        assert!(Palette::resolve(Theme::Dark, ColorDepth::None)
+            .style(Tone::Dim)
+            .add_modifier
+            .contains(Modifier::DIM));
+        assert!(Palette::resolve(Theme::Dark, ColorDepth::None)
+            .style(Tone::Border)
+            .add_modifier
+            .contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn sixteen_colours_never_touch_0_7_8_or_15() {
+        use ratatui::style::Color;
+        // Colour 8 is the background on some themes, so text drawn
+        // in it vanishes; 0, 7 and 15 wash out or blind on the
+        // opposite theme. The table only names hues and the default.
+        let banned = [Color::Black, Color::Gray, Color::DarkGray, Color::White];
+        for tone in ALL_TONES {
+            let fg = Palette::resolve(Theme::Dark, ColorDepth::Ansi16)
+                .style(tone)
+                .fg;
+            assert!(
+                fg.is_none_or(|c| !banned.contains(&c)),
+                "{tone:?} resolves to a banned ANSI colour",
+            );
+            let fg = Palette::resolve(Theme::Light, ColorDepth::Ansi16)
+                .style(tone)
+                .fg;
+            assert!(
+                fg.is_none_or(|c| !banned.contains(&c)),
+                "{tone:?} resolves to a banned ANSI colour",
+            );
         }
     }
 
     #[test]
-    fn tokens_carry_meaning_per_theme() {
-        assert_eq!(tokens(Theme::Dark).len(), 9);
-        assert_eq!(tokens(Theme::Light).len(), 9);
-        assert_ne!(tokens(Theme::Dark), tokens(Theme::Light));
+    fn text_is_never_forced_at_any_depth() {
+        for theme in [Theme::Dark, Theme::Light] {
+            for depth in [
+                ColorDepth::None,
+                ColorDepth::Ansi16,
+                ColorDepth::Palette256,
+                ColorDepth::Truecolor,
+            ] {
+                let style = Palette::resolve(theme, depth).style(Tone::Text);
+                assert_eq!(style.fg, None, "text paints no foreground at {depth:?}");
+            }
+        }
     }
 
     #[test]
-    fn nearest_match_hits_the_cube_corners() {
-        assert_eq!(nearest_256("#000000"), Some(16));
-        assert_eq!(nearest_256("#ffffff"), Some(231));
-        assert_eq!(nearest_256("#ff0000"), Some(196));
-        assert_eq!(nearest_256("nope"), None);
-        assert_eq!(nearest_256("#12345"), None);
+    fn no_token_maps_to_white_or_a_beige_at_256() {
+        // The old cube-only match turned text into 231 (pure white),
+        // text-2 into 187 (beige) and err into 217 (pink): the fixed
+        // indices below are the regression pin.
+        let banned = [231u8, 187, 180, 181, 186, 188, 216, 217, 223, 224, 230];
+        for tone in ALL_TONES {
+            let def = tone_def(tone);
+            for index in [def.dark_256, def.light_256].into_iter().flatten() {
+                assert!(
+                    !banned.contains(&index),
+                    "{tone:?} maps to 256 index {index} (white or beige)"
+                );
+            }
+        }
     }
 }

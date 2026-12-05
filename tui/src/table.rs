@@ -17,6 +17,8 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::theme::Tone;
+
 /// The display width of a string in terminal columns.
 pub fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
@@ -282,6 +284,79 @@ pub fn fit_cells(
         .collect()
 }
 
+/// One tone span over a finished line: the display-column range
+/// `[start, end)` with its tone, plus whether it reads bold in that
+/// tone (counts, keys, the recommended marker). The table helper
+/// measures every range (never the painter), so a span never drifts
+/// off its text; the painter clips ranges to the drawn width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToneSpan {
+    /// The first display column the tone covers.
+    pub start: usize,
+    /// One past the last display column the tone covers.
+    pub end: usize,
+    /// The tone to paint.
+    pub tone: Tone,
+    /// Whether the span reads bold in its tone.
+    pub bold: bool,
+}
+
+/// One toned run of cell text: what the caller hands
+/// [`body_row_spans`] per cell, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellSeg {
+    /// The run's text.
+    pub text: String,
+    /// The tone to paint it.
+    pub tone: Tone,
+    /// Whether the run reads bold in its tone (counts, keys, the
+    /// recommended marker).
+    pub bold: bool,
+}
+
+impl CellSeg {
+    /// One plain run: no bold.
+    pub fn plain(text: String, tone: Tone) -> Self {
+        CellSeg {
+            text,
+            tone,
+            bold: false,
+        }
+    }
+
+    /// One bold run in its tone.
+    pub fn bold(text: String, tone: Tone) -> Self {
+        CellSeg {
+            text,
+            tone,
+            bold: true,
+        }
+    }
+}
+
+impl ToneSpan {
+    /// One tone span, or `None` when the range is empty: no span
+    /// ever covers nothing.
+    pub fn of(start: usize, end: usize, tone: Tone) -> Option<Self> {
+        if start >= end {
+            None
+        } else {
+            Some(ToneSpan {
+                start,
+                end,
+                tone,
+                bold: false,
+            })
+        }
+    }
+
+    /// The same span reading bold in its tone.
+    pub fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+}
+
 /// One rule line as characters: the left edge, per-segment fill
 /// runs of `width + 2` (one padding column each side) joined by
 /// the mid junction, and the right edge.
@@ -332,8 +407,9 @@ fn segment_starts(widths: &[usize]) -> Vec<usize> {
 /// width counts display columns of the whole string, so an emoji
 /// with a variation selector or joiner never panics, never splits
 /// and never moves the right edge. Returns the change in character
-/// count, so callers overlaying several labels left to right can
-/// shift the later starts past it.
+/// count (so callers overlaying several labels left to right can
+/// shift the later starts past it) with the display-column range of
+/// the label's own text for the tone spans the draw path paints.
 fn overlay_label(
     line: &mut Vec<char>,
     start: usize,
@@ -341,9 +417,9 @@ fn overlay_label(
     label: &str,
     fill: char,
     ascii: bool,
-) -> isize {
+) -> (isize, Option<(usize, usize)>) {
     if label.is_empty() || start >= line.len() {
-        return 0;
+        return (0, None);
     }
     let limit = limit.min(line.len().saturating_sub(1)).max(start);
     // Display columns from `start` to the cap, measured on the
@@ -352,7 +428,7 @@ fn overlay_label(
     let available: usize = display_width(line[start..limit].iter().collect::<String>().as_str());
     let kept = truncate(label, available.saturating_sub(3), Cut::Right, ascii);
     if kept.is_empty() {
-        return 0;
+        return (0, None);
     }
     let mut prefix = String::new();
     prefix.push(fill);
@@ -395,26 +471,56 @@ fn overlay_label(
     let mut insert: Vec<char> = piece.chars().collect();
     insert.extend(std::iter::repeat_n(fill, taken - used));
     line.splice(start..end, insert);
-    line.len() as isize - old_len as isize
+    let shift = line.len() as isize - old_len as isize;
+    // The label's own text sits past the leading fill and space the
+    // overlay writes; the trailing space and any fill padding stay
+    // the border's tone. A short drain may cut the text itself, so
+    // the mark covers only the kept chars the piece really holds.
+    let mark = piece
+        .strip_prefix(&format!("{fill} "))
+        .map(|after| {
+            let kept_chars: Vec<char> = kept.chars().collect();
+            let covered = after
+                .chars()
+                .zip(kept_chars.iter())
+                .take_while(|(a, b)| a == *b)
+                .count();
+            let from = col_of(line, start + 2);
+            let to = col_of(line, start + 2 + covered);
+            (from, to)
+        })
+        .filter(|(from, to)| from < to);
+    (shift, mark)
 }
 
 /// The top border with the table title in it
-/// (`┌─ Needs you (7) ┬───┐`, `+-- ... --+` in ASCII). An empty
-/// column list draws the bare edge pair (`┌┐`, `++`): a pane with
-/// nothing to show still frames.
-pub fn top_border(title: &str, widths: &[usize], ascii: bool) -> String {
+/// (`┌─ Needs you (7) ┬───┐`, `+-- ... --+` in ASCII). A focused
+/// table draws heavy (`┏━┳━┓`, `+==+` in ASCII); an unfocused one
+/// draws thin. An empty column list draws the bare edge pair
+/// (`┌┐`, `++`): a pane with nothing to show still frames. Returns
+/// the line with the display-column range of the title's own text
+/// (the tone span the draw path paints) when the title reads.
+pub fn top_border(
+    title: &str,
+    widths: &[usize],
+    heavy: bool,
+    ascii: bool,
+) -> (String, Vec<(usize, usize)>) {
     let (left, mid, right, fill) = if ascii {
-        ('+', '+', '+', '-')
+        ('+', '+', '+', if heavy { '=' } else { '-' })
+    } else if heavy {
+        ('┏', '┳', '┓', '━')
     } else {
         ('┌', '┬', '┐', '─')
     };
     if widths.is_empty() {
-        return format!("{left}{right}");
+        return (format!("{left}{right}"), Vec::new());
     }
     let mids = vec![mid; widths.len().max(1)];
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left, &mids, right, &fills, widths);
     let starts = segment_starts(widths);
+    let mut marks = Vec::new();
     if let Some(&start) = starts.first() {
         // Keep one fill before every junction (ticket 1547): a title
         // ending exactly on a junction would otherwise touch it
@@ -422,10 +528,11 @@ pub fn top_border(title: &str, widths: &[usize], ascii: bool) -> String {
         // to a fill below. A fitting title spans freely and keeps its
         // fills; a single segment has no junction to keep.
         let limit = line.len().saturating_sub(1);
-        let shift = overlay_label(&mut line, start, limit, title, fill, ascii);
+        let (shift, mark) = overlay_label(&mut line, start, limit, title, fill, ascii);
         promote_touching_fill(&mut line, &starts, shift, mid, fill);
+        marks.extend(mark);
     }
-    line.iter().collect()
+    (line.iter().collect(), marks)
 }
 
 /// Promote a label's touching space to a fill: when a title ends
@@ -466,14 +573,17 @@ fn promote_one_touching_fill(
 /// label is capped at the next non-empty label's segment start
 /// minus one rule cell, so a long label cuts with `…` instead of
 /// overwriting the next label; the last label runs to the edge.
+/// Returns the display-column range of every label's text (the tone
+/// spans the draw path paints), in label order.
 fn overlay_labels(
     line: &mut Vec<char>,
     starts: &[usize],
     labels: &[&str],
     fill: char,
     ascii: bool,
-) {
+) -> Vec<(usize, usize)> {
     let mut shift = 0isize;
+    let mut marks = Vec::new();
     for k in 0..labels.len() {
         let at = starts[k].saturating_add_signed(shift);
         let mut cap = line.len().saturating_sub(1);
@@ -483,33 +593,60 @@ fn overlay_labels(
                 break;
             }
         }
-        shift += overlay_label(line, at, cap.max(at), labels[k], fill, ascii);
+        let (moved, mark) = overlay_label(line, at, cap.max(at), labels[k], fill, ascii);
+        shift += moved;
+        if let Some(mark) = mark {
+            marks.push(mark);
+        }
     }
+    marks
+}
+
+/// The display column where char index `at` lands: the width of
+/// everything before it, measured whole.
+fn col_of(line: &[char], at: usize) -> usize {
+    display_width(
+        line[..at.min(line.len())]
+            .iter()
+            .collect::<String>()
+            .as_str(),
+    )
 }
 
 /// The attached top border: a full-width table opening directly
 /// under another table's detail line, sharing that row with it
 /// (`├─ Peek ─┤`, `+--+` in ASCII). Column junctions stay `┬`
 /// (`+`), the way the detached [`top_border`] draws them; only the
-/// edges change, so a stacked ledger reads as one ruled surface.
-pub fn top_border_attached(title: &str, widths: &[usize], ascii: bool) -> String {
+/// edges change, so a stacked ledger reads as one ruled surface. A
+/// focused pane draws heavy (`┝━┳━┥`, `+==+`); an unfocused one
+/// draws thin. Returns the line with the title's own text range.
+pub fn top_border_attached(
+    title: &str,
+    widths: &[usize],
+    heavy: bool,
+    ascii: bool,
+) -> (String, Vec<(usize, usize)>) {
     let (left, mid, right, fill) = if ascii {
-        ('+', '+', '+', '-')
+        ('+', '+', '+', if heavy { '=' } else { '-' })
+    } else if heavy {
+        ('┝', '┳', '┥', '━')
     } else {
         ('├', '┬', '┤', '─')
     };
     if widths.is_empty() {
-        return format!("{left}{right}");
+        return (format!("{left}{right}"), Vec::new());
     }
     let mids = vec![mid; widths.len().max(1)];
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left, &mids, right, &fills, widths);
     let starts = segment_starts(widths);
+    let mut marks = Vec::new();
     if let Some(&start) = starts.first() {
         let limit = line.len().saturating_sub(1);
-        overlay_label(&mut line, start, limit, title, fill, ascii);
+        let (_, mark) = overlay_label(&mut line, start, limit, title, fill, ascii);
+        marks.extend(mark);
     }
-    line.iter().collect()
+    (line.iter().collect(), marks)
 }
 
 /// Stamp the shared junction onto an attached top border: the
@@ -517,8 +654,9 @@ pub fn top_border_attached(title: &str, widths: &[usize], ascii: bool) -> String
 /// ASCII), so the joining row closes the pair it opens under.
 /// Title text wins: a title reaching the column keeps its
 /// character and the junction yields, so the stamp never corrupts
-/// text. Any other column passes through untouched.
-pub fn stamp_junction(line: &str, column: usize, ascii: bool) -> String {
+/// text. Any other column passes through untouched. A heavy
+/// attached top stamps `┻`, closing heavy fills.
+pub fn stamp_junction(line: &str, column: usize, heavy: bool, ascii: bool) -> String {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     if UnicodeWidthStr::width(line) <= column {
         return line.to_string();
@@ -528,8 +666,14 @@ pub fn stamp_junction(line: &str, column: usize, ascii: bool) -> String {
     for (index, &ch) in chars.iter().enumerate() {
         let width = UnicodeWidthChar::width(ch).unwrap_or(0);
         if taken == column {
-            let stamped = if ascii { '+' } else { '┴' };
-            if (ch == '─' || ch == '-') && width == 1 {
+            let stamped = if ascii {
+                '+'
+            } else if heavy {
+                '┻'
+            } else {
+                '┴'
+            };
+            if (ch == '─' || ch == '━' || ch == '-' || ch == '=') && width == 1 {
                 chars[index] = stamped;
             }
             break;
@@ -628,31 +772,140 @@ pub fn body_row(
     out
 }
 
+/// The display-column offset where cell `index` starts in a finished
+/// `body_row` line: the edge, one padding column, then each earlier
+/// cell with its three-space separator.
+fn cell_offset(widths: &[usize], index: usize) -> usize {
+    2 + widths.iter().take(index).map(|w| w + 3).sum::<usize>()
+}
+
+/// One body row from tone segments: cells as [`CellSeg`] runs,
+/// fitted and joined exactly like [`body_row`], with the tone span
+/// of every run measured in display columns. Truncation clips spans
+/// with the text (a cut run keeps its tone and bold); padding
+/// columns carry no tone. `Cut::Left` cells must carry one tone: a
+/// left cut keeps the tail, whose segments no longer align, so the
+/// whole fitted cell reads the tail tone (every such cell is
+/// single-tone).
+pub fn body_row_spans(
+    cells: &[Vec<CellSeg>],
+    widths: &[usize],
+    aligns: &[Align],
+    cuts: &[Cut],
+    ascii: bool,
+) -> (String, Vec<ToneSpan>) {
+    assert_eq!(cells.len(), widths.len(), "cells and widths align");
+    let plain: Vec<String> = cells
+        .iter()
+        .map(|segments| {
+            segments
+                .iter()
+                .map(|seg| seg.text.as_str())
+                .collect::<String>()
+        })
+        .collect();
+    let refs: Vec<&str> = plain.iter().map(String::as_str).collect();
+    let fitted = fit_cells(&refs, widths, aligns, cuts, ascii);
+    let mut spans = Vec::new();
+    for (i, segments) in cells.iter().enumerate() {
+        let kept = truncate(plain[i].as_str(), widths[i], cuts[i], ascii);
+        let kept_width = display_width(kept.as_str());
+        let offset = cell_offset(widths, i);
+        if cuts[i] == Cut::Left && display_width(plain[i].as_str()) > widths[i] {
+            // A left cut keeps the tail: re-aligning segments is
+            // guesswork, so the fitted cell reads the tail tone.
+            if let Some(seg) = segments.last() {
+                let start = match aligns[i] {
+                    Align::Left => offset,
+                    Align::Right => offset + widths[i].saturating_sub(kept_width),
+                };
+                if let Some(span) =
+                    ToneSpan::of(start, start + kept_width, seg.tone).map(|span| ToneSpan {
+                        bold: seg.bold,
+                        ..span
+                    })
+                {
+                    spans.push(span);
+                }
+            }
+            continue;
+        }
+        let text_at = match aligns[i] {
+            Align::Left => offset,
+            Align::Right => offset + widths[i].saturating_sub(kept_width),
+        };
+        let mut at = text_at;
+        let end = text_at + kept_width;
+        for seg in segments {
+            let run = display_width(seg.text.as_str());
+            // Whitespace gaps join the runs they separate: they
+            // advance the columns but paint no tone of their own.
+            if seg.text.trim().is_empty() {
+                at += run;
+                continue;
+            }
+            let span_end = (at + run).min(end);
+            if let Some(span) = ToneSpan::of(at, span_end, seg.tone).map(|span| ToneSpan {
+                bold: seg.bold,
+                ..span
+            }) {
+                spans.push(span);
+            }
+            at += run;
+            if at >= end {
+                break;
+            }
+        }
+    }
+    let edge = if ascii { '|' } else { '│' };
+    let mut line = String::new();
+    line.push(edge);
+    line.push(' ');
+    for (i, cell) in fitted.iter().enumerate() {
+        if i > 0 {
+            line.push_str("   ");
+        }
+        line.push_str(cell);
+    }
+    line.push(' ');
+    line.push(edge);
+    (line, spans)
+}
+
 /// The bottom border with a label per leading segment
 /// (`└─ ○ 1 ended, za to unfold ─── 1 more ───┘`): label `k` rides
 /// in segment `k`, so a two-table pair names each side. Fewer
 /// labels than segments leaves the rest plain dashes. The border
 /// itself is plain (no mid junctions): body rows carry no column
-/// rules, so only the labels mark the segments.
-pub fn bottom_border(labels: &[&str], widths: &[usize], ascii: bool) -> String {
+/// rules, so only the labels mark the segments. A focused table
+/// closes heavy (`┗━━┛`, `+==+`); an unfocused one closes thin.
+/// Returns the line with every label's own text range.
+pub fn bottom_border(
+    labels: &[&str],
+    widths: &[usize],
+    heavy: bool,
+    ascii: bool,
+) -> (String, Vec<(usize, usize)>) {
     assert!(
         labels.len() <= widths.len(),
         "at most one label per segment"
     );
     let (left, right, fill) = if ascii {
-        ('+', '+', '-')
+        ('+', '+', if heavy { '=' } else { '-' })
+    } else if heavy {
+        ('┗', '┛', '━')
     } else {
         ('└', '┘', '─')
     };
     if widths.is_empty() {
-        return format!("{left}{right}");
+        return (format!("{left}{right}"), Vec::new());
     }
     let mids = vec![fill; widths.len().max(1)];
     let fills = vec![fill; widths.len()];
     let mut line = rule_chars(left, &mids, right, &fills, widths);
     let starts = segment_starts(widths);
-    overlay_labels(&mut line, &starts, labels, fill, ascii);
-    line.iter().collect()
+    let marks = overlay_labels(&mut line, &starts, labels, fill, ascii);
+    (line.iter().collect(), marks)
 }
 
 /// The shared junction column of a two-table side-by-side join:
@@ -671,25 +924,77 @@ fn joined_widths(left: &[usize], right: &[usize]) -> (Vec<usize>, usize) {
 
 /// The pair top border with a title per side. `attached` sits the
 /// pair below another table (`├`/`┤` edges); detached it opens the
-/// screen (`┌`/`┐`). The shared junction is always `┬` (`+`).
+/// screen (`┌`/`┐`). Each side draws its own heaviness (the focused
+/// side heavy, the other thin, like the pair underline); the shared
+/// junction is heavy only when both sides are. Returns the line
+/// with each side's title text range.
+#[allow(clippy::too_many_arguments)]
 pub fn pair_top(
     left_title: &str,
     left: &[usize],
     right_title: &str,
     right: &[usize],
     attached: bool,
+    left_heavy: bool,
+    right_heavy: bool,
     ascii: bool,
-) -> String {
+) -> (String, Vec<(usize, usize)>) {
     let (widths, shared) = joined_widths(left, right);
-    let (left_edge, mid, right_edge, fill) = if ascii {
-        ('+', '+', '+', '-')
+    let (left_edge, right_edge) = if ascii {
+        ('+', '+')
     } else if attached {
-        ('├', '┬', '┤', '─')
+        (
+            if left_heavy { '┝' } else { '├' },
+            if right_heavy { '┥' } else { '┤' },
+        )
     } else {
-        ('┌', '┬', '┐', '─')
+        (
+            if left_heavy { '┏' } else { '┌' },
+            if right_heavy { '┓' } else { '┐' },
+        )
     };
-    let mids = vec![mid; widths.len().max(1)];
-    let fills = vec![fill; widths.len()];
+    let mut mids = Vec::with_capacity(widths.len().max(1));
+    for i in 0..widths.len().max(1) {
+        let heavy = if i < left.len() {
+            left_heavy
+        } else {
+            right_heavy
+        };
+        mids.push(if i == shared {
+            if ascii {
+                '+'
+            } else if left_heavy && right_heavy {
+                '┳'
+            } else {
+                '┬'
+            }
+        } else if ascii {
+            '+'
+        } else if heavy {
+            '┳'
+        } else {
+            '┬'
+        });
+    }
+    let mut fills = Vec::with_capacity(widths.len());
+    for i in 0..widths.len() {
+        let heavy = if i < left.len() {
+            left_heavy
+        } else {
+            right_heavy
+        };
+        fills.push(if ascii {
+            if heavy {
+                '='
+            } else {
+                '-'
+            }
+        } else if heavy {
+            '━'
+        } else {
+            '─'
+        });
+    }
     let mut line = rule_chars(left_edge, &mids, right_edge, &fills, &widths);
     let starts = segment_starts(&widths);
     // The left title never invades the right side: it caps at the
@@ -700,19 +1005,30 @@ pub fn pair_top(
     // (ticket 1547).
     let right_at = starts[shared + 1];
     let right_cap = line.len().saturating_sub(1);
-    let shift = overlay_label(
+    let left_fill = fills[0];
+    let (shift, left_mark) = overlay_label(
         &mut line,
         starts[0],
         right_at.saturating_sub(1).max(starts[0]),
         left_title,
-        fill,
+        left_fill,
         ascii,
     );
-    promote_one_touching_fill(&mut line, right_at.saturating_sub(1), shift, mid, fill);
+    promote_one_touching_fill(
+        &mut line,
+        right_at.saturating_sub(1),
+        shift,
+        mids[shared],
+        fills[shared],
+    );
     let at = starts[shared + 1].saturating_add_signed(shift);
     let cap = right_cap.saturating_add_signed(shift);
-    overlay_label(&mut line, at, cap.max(at), right_title, fill, ascii);
-    line.iter().collect()
+    let right_fill = fills[shared + 1];
+    let (_, right_mark) = overlay_label(&mut line, at, cap.max(at), right_title, right_fill, ascii);
+    let mut marks = Vec::new();
+    marks.extend(left_mark);
+    marks.extend(right_mark);
+    (line.iter().collect(), marks)
 }
 
 /// The pair underline below the pair header: each side thin or
@@ -788,14 +1104,19 @@ pub fn pair_underline(
 /// The pair bottom border with a label per leading segment on each
 /// side. The border is plain except for the shared junction `┴`
 /// (`+`): body rows carry no column rules, so only the labels mark
-/// the segments. Labels overlay like [`bottom_border`].
+/// the segments. Labels overlay like [`bottom_border`]. Each side
+/// draws its own heaviness; the shared junction is heavy only when
+/// both sides are. Returns the line with every label's text range.
+#[allow(clippy::too_many_arguments)]
 pub fn pair_bottom(
     left_labels: &[&str],
     left: &[usize],
     right_labels: &[&str],
     right: &[usize],
+    left_heavy: bool,
+    right_heavy: bool,
     ascii: bool,
-) -> String {
+) -> (String, Vec<(usize, usize)>) {
     assert!(
         left_labels.len() <= left.len(),
         "at most one label per left segment"
@@ -805,23 +1126,67 @@ pub fn pair_bottom(
         "at most one label per right segment"
     );
     let (widths, shared) = joined_widths(left, right);
-    let (left_edge, right_edge, fill) = if ascii {
-        ('+', '+', '-')
+    let (left_edge, right_edge) = if ascii {
+        ('+', '+')
     } else {
-        ('└', '┘', '─')
+        (
+            if left_heavy { '┗' } else { '└' },
+            if right_heavy { '┛' } else { '┘' },
+        )
     };
-    let mut mids = vec![fill; widths.len().max(1)];
-    mids[shared] = if ascii { '+' } else { '┴' };
-    let fills = vec![fill; widths.len()];
+    let side_heavy = |i: usize| {
+        if i < left.len() {
+            left_heavy
+        } else {
+            right_heavy
+        }
+    };
+    let mut mids = Vec::with_capacity(widths.len().max(1));
+    for i in 0..widths.len().max(1) {
+        mids.push(if i == shared {
+            if ascii {
+                '+'
+            } else if left_heavy && right_heavy {
+                '┻'
+            } else {
+                '┴'
+            }
+        } else if ascii {
+            if side_heavy(i) {
+                '='
+            } else {
+                '-'
+            }
+        } else if side_heavy(i) {
+            '━'
+        } else {
+            '─'
+        });
+    }
+    let fills: Vec<char> = (0..widths.len())
+        .map(|i| {
+            if ascii {
+                if side_heavy(i) {
+                    '='
+                } else {
+                    '-'
+                }
+            } else if side_heavy(i) {
+                '━'
+            } else {
+                '─'
+            }
+        })
+        .collect();
     let mut line = rule_chars(left_edge, &mids, right_edge, &fills, &widths);
     let starts = segment_starts(&widths);
+    let mut marks = Vec::new();
     // Left labels never cross the shared junction; every label caps
     // at the next non-empty label's segment start minus one rule
     // cell, so a long label cuts instead of overwriting its neighbour.
     // Only the shared junction is real here (the rest read plain),
     // and a label ending exactly on it gets its touching space
     // promoted to a fill below, so one fill stays (ticket 1547).
-    let shared_mark = if ascii { '+' } else { '┴' };
     let mut shift = 0isize;
     for k in 0..left_labels.len() {
         let at = starts[k].saturating_add_signed(shift);
@@ -836,7 +1201,10 @@ pub fn pair_bottom(
                 break;
             }
         }
-        shift += overlay_label(&mut line, at, cap.max(at), left_labels[k], fill, ascii);
+        let (moved, mark) =
+            overlay_label(&mut line, at, cap.max(at), left_labels[k], fills[k], ascii);
+        shift += moved;
+        marks.extend(mark);
     }
     // The right labels all start at or past the shared segment, so
     // they never move the junction: only the left shift applies.
@@ -852,7 +1220,16 @@ pub fn pair_bottom(
                 break;
             }
         }
-        shift += overlay_label(&mut line, at, cap.max(at), right_labels[k], fill, ascii);
+        let (moved, mark) = overlay_label(
+            &mut line,
+            at,
+            cap.max(at),
+            right_labels[k],
+            fills[shared + 1 + k],
+            ascii,
+        );
+        shift += moved;
+        marks.extend(mark);
     }
     // Only the shared junction is real; a label ending exactly on
     // it gets its touching space promoted to a fill, riding the
@@ -861,10 +1238,10 @@ pub fn pair_bottom(
         &mut line,
         starts[shared + 1].saturating_sub(1),
         left_shift,
-        shared_mark,
-        fill,
+        mids[shared],
+        fills[shared],
     );
-    line.iter().collect()
+    (line.iter().collect(), marks)
 }
 
 /// Join two rendered `│`-edged content rows (header or body) into
@@ -1002,11 +1379,11 @@ mod tests {
             unicode.to_vec()
         };
         let lines = vec![
-            top_border(title, &widths, ascii),
+            top_border(title, &widths, false, ascii).0,
             header_row(&head, &widths, &aligns(cols), ascii),
             underline(&widths, false, ascii),
             body_row(&cells, &widths, &aligns(cols), &cuts(cols), ascii),
-            bottom_border(&["1 more"], &widths, ascii),
+            bottom_border(&["1 more"], &widths, false, ascii).0,
         ];
         lines
     }
@@ -1289,7 +1666,7 @@ mod tests {
         for ascii in [false, true] {
             let widths = vec![12, 8, 20, 5];
             let outer = 12 + 8 + 20 + 5 + 13;
-            let top = top_border("Needs you (7)", &widths, ascii);
+            let top = top_border("Needs you (7)", &widths, false, ascii).0;
             let head = header_row(
                 &["KIND", "REF", "TITLE", "AGE"],
                 &widths,
@@ -1298,7 +1675,7 @@ mod tests {
             );
             let thin = underline(&widths, false, ascii);
             let heavy = underline(&widths, true, ascii);
-            let bottom = bottom_border(&["1 more"], &widths, ascii);
+            let bottom = bottom_border(&["1 more"], &widths, false, ascii).0;
             for line in [&top, &head, &thin, &heavy, &bottom] {
                 assert_eq!(display_width(line), outer, "{line:?}");
             }
@@ -1337,8 +1714,8 @@ mod tests {
         for ascii in [false, true] {
             let widths = vec![76];
             let outer = 80;
-            let open = top_border("Peek: repo-a#41 worker", &widths, ascii);
-            let attached = top_border_attached("Peek: repo-a#41 worker", &widths, ascii);
+            let open = top_border("Peek: repo-a#41 worker", &widths, false, ascii).0;
+            let attached = top_border_attached("Peek: repo-a#41 worker", &widths, false, ascii).0;
             assert_eq!(display_width(&attached), outer, "{attached:?}");
             assert_eq!(
                 display_width(&attached),
@@ -1370,9 +1747,10 @@ mod tests {
         for ascii in [false, true] {
             let outer = 120;
             let widths = vec![outer - 4];
-            let top = top_border_attached("Peek: repo-a#41 worker (following)", &widths, ascii);
+            let top =
+                top_border_attached("Peek: repo-a#41 worker (following)", &widths, false, ascii).0;
             assert_eq!(display_width(&top), outer, "{top:?}");
-            let joined = stamp_junction(&top, 65, ascii);
+            let joined = stamp_junction(&top, 65, false, ascii);
             assert_eq!(display_width(&joined), outer, "{joined:?}");
             let mark = if ascii { '+' } else { '┴' };
             assert_eq!(
@@ -1383,7 +1761,12 @@ mod tests {
             // Title text wins over the rule: a title reaching the
             // split keeps its character, never a stamped junction.
             let long = format!("Peek: {}", "w".repeat(100));
-            let stamped = stamp_junction(&top_border_attached(&long, &widths, ascii), 65, ascii);
+            let stamped = stamp_junction(
+                &top_border_attached(&long, &widths, false, ascii).0,
+                65,
+                false,
+                ascii,
+            );
             assert_eq!(display_width(&stamped), outer, "{stamped:?}");
             assert_eq!(
                 char_at_column(&stamped, 65),
@@ -1473,10 +1856,10 @@ mod tests {
         let widths = fit_columns(&cols, 80);
         let head: Vec<&str> = cols.iter().map(|c| c.header.as_str()).collect();
         let lines = vec![
-            top_border("Needs you (0)", &widths, false),
+            top_border("Needs you (0)", &widths, false, false).0,
             header_row(&head, &widths, &aligns(&cols), false),
             underline(&widths, false, false),
-            bottom_border(&[], &widths, false),
+            bottom_border(&[], &widths, false, false).0,
         ];
         assert_eq!(lines.len(), 4);
         for line in &lines {
@@ -1488,11 +1871,21 @@ mod tests {
     fn a_title_longer_than_the_border_cuts_with_a_mark() {
         let widths = vec![6, 6];
         let outer = 6 + 6 + 7;
-        let top = top_border("A very long pane title that cannot fit", &widths, false);
+        let (top, _) = top_border(
+            "A very long pane title that cannot fit",
+            &widths,
+            false,
+            false,
+        );
         assert_eq!(display_width(top.as_str()), outer, "{top:?}");
         assert!(top.contains('…'), "{top:?}");
         assert!(!top.contains("cannot fit"), "{top:?}");
-        let ascii = top_border("A very long pane title that cannot fit", &widths, true);
+        let (ascii, _) = top_border(
+            "A very long pane title that cannot fit",
+            &widths,
+            false,
+            true,
+        );
         assert!(ascii.is_ascii(), "{ascii:?}");
         assert!(ascii.contains('~'), "{ascii:?}");
     }
@@ -1510,7 +1903,7 @@ mod tests {
             // touch the junction (`┌─ Needs you (39) ┬`). The touch
             // becomes a fill instead, and the full count still reads.
             let widths = vec![15, 10];
-            let top = top_border("Needs you (39)", &widths, ascii);
+            let top = top_border("Needs you (39)", &widths, false, ascii).0;
             let fill = if ascii { '-' } else { '─' };
             assert!(
                 top.contains("Needs you (39)"),
@@ -1526,7 +1919,17 @@ mod tests {
                 assert_eq!(chars[1 + 17], '┬', "the junction survives, got {top:?}");
             }
             assert_eq!(display_width(top.as_str()), 15 + 10 + 7, "{top:?}");
-            let pair = pair_top("Needs you (39)", &[10], "Limits", &[10], false, ascii);
+            let pair = pair_top(
+                "Needs you (39)",
+                &[10],
+                "Limits",
+                &[10],
+                false,
+                false,
+                false,
+                ascii,
+            )
+            .0;
             let chars: Vec<char> = pair.chars().collect();
             assert_eq!(
                 chars[1 + 12 - 1],
@@ -1538,7 +1941,7 @@ mod tests {
             // junction gets its touching space promoted to a fill.
             // (Single bottom borders read plain by design, so only
             // the shared pair junction applies.)
-            let bottom = pair_bottom(&["123456789"], &[10], &["R"], &[10], ascii);
+            let bottom = pair_bottom(&["123456789"], &[10], &["R"], &[10], false, false, ascii).0;
             let chars: Vec<char> = bottom.chars().collect();
             assert_eq!(
                 chars[1 + 12 - 1],
@@ -1565,7 +1968,7 @@ mod tests {
         // `─ ` + family + 12 letters + ` ` spans 17 columns, ending
         // exactly on the junction past a 15-wide first segment, so
         // the trailing space promotes to a fill before it.
-        let top = top_border(&format!("{family}abcdefghijkl"), &[15, 10], false);
+        let top = top_border(&format!("{family}abcdefghijkl"), &[15, 10], false, false).0;
         assert_eq!(display_width(top.as_str()), 32, "{top:?}");
         assert!(
             top.contains("abcdefghijkl─\u{252c}"),
@@ -1581,7 +1984,10 @@ mod tests {
             &[10],
             false,
             false,
-        );
+            false,
+            false,
+        )
+        .0;
         assert_eq!(display_width(pair.as_str()), 27, "{pair:?}");
         assert!(
             pair.contains("abcdefg─\u{252c}"),
@@ -1589,7 +1995,16 @@ mod tests {
         );
         // The pair bottom keeps the same dash on its one real
         // junction for the same label geometry.
-        let bottom = pair_bottom(&[&format!("{family}abcdefg")], &[10], &["R"], &[10], false);
+        let bottom = pair_bottom(
+            &[&format!("{family}abcdefg")],
+            &[10],
+            &["R"],
+            &[10],
+            false,
+            false,
+            false,
+        )
+        .0;
         assert_eq!(display_width(bottom.as_str()), 27, "{bottom:?}");
         assert!(
             bottom.contains("abcdefg─\u{2534}"),
@@ -1605,7 +2020,7 @@ mod tests {
         // whole. Both once drifted the edge; every width below is
         // whole-string, so both hold it.
         let warnings: String = "⚠️".repeat(16);
-        let top = top_border(warnings.as_str(), &[10, 10], false);
+        let (top, _) = top_border(warnings.as_str(), &[10, 10], false, false);
         assert_eq!(display_width(top.as_str()), 27, "{top:?}");
         let row = body_row(
             &["⚠️ ⚠️ ⚠️ ⚠️ ⚠️ ⚠️ fix", "REF"],
@@ -1625,7 +2040,7 @@ mod tests {
             let kept = truncate(cell, 10, Cut::Right, false);
             assert_eq!(display_width(kept.as_str()), 10, "{cell:?}");
             assert!(kept.ends_with('…'), "{cell:?} {kept:?}");
-            let top = top_border(cell, &[10, 10], false);
+            let (top, _) = top_border(cell, &[10, 10], false, false);
             assert_eq!(display_width(top.as_str()), 27, "{cell:?}");
         }
         // Cutting from the left keeps the whole emoji too: the
@@ -1659,7 +2074,7 @@ mod tests {
                 } else {
                     vec!["○ 1 ended, za to unfold", "1 more"]
                 };
-                let bottom = bottom_border(&shown, &widths, ascii);
+                let (bottom, _) = bottom_border(&shown, &widths, false, ascii);
                 assert_eq!(display_width(bottom.as_str()), outer, "outer {outer}");
                 assert!(
                     bottom.chars().all(|c| !c.is_control()),
@@ -1685,7 +2100,12 @@ mod tests {
         // At a comfortable width both labels read whole-ish: the
         // first cuts, the second survives untouched.
         let widths = fit_columns(&needs_cols(), 60);
-        let bottom = bottom_border(&["○ 1 ended, za to unfold", "1 more"], &widths, false);
+        let (bottom, _) = bottom_border(
+            &["○ 1 ended, za to unfold", "1 more"],
+            &widths,
+            false,
+            false,
+        );
         assert!(bottom.contains('…'), "{bottom:?}");
         assert!(bottom.contains("1 more"), "{bottom:?}");
         assert!(
@@ -1747,7 +2167,15 @@ mod tests {
                 } else {
                     "○ 1 ended, za to unfold"
                 };
-                let bottom = pair_bottom(&[shown_left], &left, &["1 more"], &right, ascii);
+                let (bottom, _) = pair_bottom(
+                    &[shown_left],
+                    &left,
+                    &["1 more"],
+                    &right,
+                    false,
+                    false,
+                    ascii,
+                );
                 assert_eq!(display_width(bottom.as_str()), pair_outer, "outer {outer}");
                 assert!(
                     bottom.chars().all(|c| !c.is_control()),
@@ -1770,11 +2198,13 @@ mod tests {
         }
         let left = vec![10, 8];
         let right = vec![14, 6];
-        let bottom = pair_bottom(
+        let (bottom, _) = pair_bottom(
             &["○ 1 ended, za to unfold"],
             &left,
             &["1 more"],
             &right,
+            false,
+            false,
             false,
         );
         assert!(bottom.contains("1 more"), "{bottom:?}");
@@ -1784,13 +2214,13 @@ mod tests {
 
     #[test]
     fn empty_column_lists_draw_bare_edges() {
-        assert_eq!(top_border("Title", &[], false).as_str(), "┌┐");
-        assert_eq!(top_border("Title", &[], true).as_str(), "++");
+        assert_eq!(top_border("Title", &[], false, false).0.as_str(), "┌┐");
+        assert_eq!(top_border("Title", &[], false, true).0.as_str(), "++");
         assert_eq!(underline(&[], false, false).as_str(), "├┤");
         assert_eq!(underline(&[], true, false).as_str(), "┝┥");
         assert_eq!(underline(&[], true, true).as_str(), "++");
         assert_eq!(underline(&[], false, true).as_str(), "++");
-        assert_eq!(bottom_border(&[], &[], false).as_str(), "└┘");
+        assert_eq!(bottom_border(&[], &[], false, false).0.as_str(), "└┘");
         assert_eq!(header_row(&[], &[], &[], false).as_str(), "││");
         assert_eq!(header_row(&[], &[], &[], true).as_str(), "||");
         assert_eq!(body_row(&[], &[], &[], &[], false).as_str(), "││");
@@ -1811,10 +2241,10 @@ mod tests {
                 let shown = if ascii { mirrored.as_str() } else { title };
                 let widths = vec![6, 6];
                 let outer = 6 + 6 + 7;
-                let top = top_border(shown, &widths, ascii);
+                let (top, _) = top_border(shown, &widths, false, ascii);
                 assert_eq!(display_width(top.as_str()), outer, "{title:?}");
                 assert!(top.chars().all(|c| !c.is_control()), "{title:?}");
-                let bottom = bottom_border(&[shown], &widths, ascii);
+                let (bottom, _) = bottom_border(&[shown], &widths, false, ascii);
                 assert_eq!(display_width(bottom.as_str()), outer, "{title:?}");
                 if ascii {
                     assert!(top.is_ascii(), "{title:?} {top:?}");
@@ -1838,10 +2268,19 @@ mod tests {
             } else {
                 left.to_string()
             };
-            let bottom = bottom_border(&[shown.as_str(), "R"], &widths, ascii);
+            let (bottom, _) = bottom_border(&[shown.as_str(), "R"], &widths, false, ascii);
             assert_eq!(display_width(bottom.as_str()), outer, "{bottom:?}");
             assert!(bottom.contains('R'), "{bottom:?}");
-            let top = pair_top(shown.as_str(), &widths, "R", &widths, true, ascii);
+            let (top, _) = pair_top(
+                shown.as_str(),
+                &widths,
+                "R",
+                &widths,
+                true,
+                false,
+                false,
+                ascii,
+            );
             assert_eq!(display_width(top.as_str()), 4 + 10 + 4 + 10 + 3 * 4 + 1);
             assert!(top.contains('R'), "{top:?}");
         }
@@ -1869,7 +2308,16 @@ mod tests {
         let right = vec![14, 6];
         let pair_outer = 10 + 8 + 14 + 6 + 3 * 4 + 1;
         for ascii in [false, true] {
-            let top = pair_top("Running now (4)", &left, "Limits", &right, false, ascii);
+            let (top, _) = pair_top(
+                "Running now (4)",
+                &left,
+                "Limits",
+                &right,
+                false,
+                false,
+                false,
+                ascii,
+            );
             assert_eq!(display_width(top.as_str()), pair_outer, "{top:?}");
             if ascii {
                 assert!(top.starts_with("+-"), "{top:?}");
@@ -1907,7 +2355,16 @@ mod tests {
         let right = vec![14, 6];
         let pair_outer = 10 + 8 + 14 + 6 + 3 * 4 + 1;
         for ascii in [false, true] {
-            let top = pair_top("Running now (4)", &left, "Limits", &right, true, ascii);
+            let (top, _) = pair_top(
+                "Running now (4)",
+                &left,
+                "Limits",
+                &right,
+                true,
+                false,
+                false,
+                ascii,
+            );
             let head = pair_row(
                 &header_row(
                     &["STATUS", "REF"],
@@ -1939,7 +2396,15 @@ mod tests {
                     ascii,
                 ),
             );
-            let bottom = pair_bottom(&["1 ended"], &left, &["1 more"], &right, ascii);
+            let (bottom, _) = pair_bottom(
+                &["1 ended"],
+                &left,
+                &["1 more"],
+                &right,
+                false,
+                false,
+                ascii,
+            );
             for line in [&top, &head, &rule, &body, &bottom] {
                 assert_eq!(display_width(line), pair_outer, "{line:?}");
                 assert!(line.chars().all(|c| !c.is_control()), "{line:?}");
@@ -2015,5 +2480,139 @@ mod tests {
             );
             assert!(!dirty.chars().any(|c| c.is_control()), "{dirty:?}");
         }
+    }
+
+    #[test]
+    fn focused_borders_draw_heavy_and_unfocused_thin() {
+        // The focused frame is the heavy rule in both glyph sets;
+        // the unfocused frames stay thin. A title reaching the
+        // junction wins over it (the overlay rule), so the junction
+        // asserts on the untitled border.
+        for ascii in [false, true] {
+            let widths = vec![12, 8];
+            let (heavy, _) = top_border("Needs you (7)", &widths, true, ascii);
+            let (thin, _) = top_border("Needs you (7)", &widths, false, ascii);
+            assert_eq!(display_width(&heavy), display_width(&thin));
+            let (bare_heavy, _) = top_border("", &widths, true, ascii);
+            let (bare_thin, _) = top_border("", &widths, false, ascii);
+            if ascii {
+                assert!(heavy.contains("=="), "{heavy:?}");
+                assert!(!heavy.contains("--"), "{heavy:?}");
+                assert!(thin.contains("--"), "{thin:?}");
+            } else {
+                assert!(heavy.starts_with("┏━"), "{heavy:?}");
+                assert!(heavy.contains('━'), "{heavy:?}");
+                assert!(!heavy.contains('─'), "{heavy:?}");
+                assert!(bare_heavy.contains('┳'), "{bare_heavy:?}");
+                assert!(thin.starts_with("┌─"), "{thin:?}");
+                assert!(bare_thin.contains('┬'), "{bare_thin:?}");
+            }
+            let (heavy_bottom, _) = bottom_border(&["1 more"], &widths, true, ascii);
+            let (thin_bottom, _) = bottom_border(&["1 more"], &widths, false, ascii);
+            assert_eq!(display_width(&heavy_bottom), display_width(&thin_bottom));
+            if ascii {
+                assert!(heavy_bottom.contains("=="), "{heavy_bottom:?}");
+            } else {
+                assert!(heavy_bottom.starts_with("┗━"), "{heavy_bottom:?}");
+                assert!(!heavy_bottom.contains('─'), "{heavy_bottom:?}");
+                assert!(thin_bottom.starts_with("└─"), "{thin_bottom:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn title_and_label_marks_cover_their_text() {
+        // The mark is the title's own display-column range: the
+        // painter's tone span, never the border fills around it.
+        let (top, marks) = top_border("Needs you (7)", &[20], false, false);
+        assert_eq!(marks.len(), 1);
+        let (start, end) = marks[0];
+        // Columns, not chars: the range covers the title text in
+        // display columns (the border writes edge, fill, space,
+        // title), so slice by walking whole characters.
+        assert_eq!((start, end), (3, 3 + display_width("Needs you (7)")));
+        let mut at = 0usize;
+        let mut kept = String::new();
+        for ch in top.chars() {
+            let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if at >= start && at + width <= end {
+                kept.push(ch);
+            }
+            at += width;
+        }
+        assert_eq!(kept, "Needs you (7)");
+        let (bottom, marks) = bottom_border(&["1 more", "2 more"], &[20, 20], false, false);
+        assert_eq!(marks.len(), 2);
+        // Each mark covers its label's own text: slice the finished
+        // line by display columns and read the words back.
+        let chars: Vec<char> = bottom.chars().collect();
+        let mut cols = vec![0usize; chars.len() + 1];
+        for (i, ch) in chars.iter().enumerate() {
+            cols[i + 1] = cols[i] + unicode_width::UnicodeWidthChar::width(*ch).unwrap_or(0);
+        }
+        for ((start, end), label) in marks.into_iter().zip(["1 more", "2 more"]) {
+            assert!(end - start == display_width(label), "{label:?}");
+            let kept: String = chars
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| cols[*i] >= start && cols[*i + 1] <= end)
+                .map(|(_, ch)| ch)
+                .collect();
+            assert_eq!(kept, label, "{label:?}");
+        }
+    }
+
+    #[test]
+    fn body_row_spans_measure_cells_in_display_columns() {
+        use crate::theme::Tone;
+        // Two cells with two tones each: the spans cover the fitted
+        // cells exactly, in display columns.
+        let cells = vec![
+            vec![
+                CellSeg::plain("✕ ".to_string(), Tone::Err),
+                CellSeg::plain("Agent lost".to_string(), Tone::Text),
+            ],
+            // `repo-a#41` is nine columns: the span covers the text,
+            // the padding carries no tone.
+            vec![CellSeg::plain("repo-a#41".to_string(), Tone::Text)],
+        ];
+        let (line, spans) = body_row_spans(
+            &cells,
+            &[13, 9],
+            &[Align::Left, Align::Left],
+            &[Cut::Right, Cut::Left],
+            false,
+        );
+        assert_eq!(
+            line,
+            body_row(
+                &["✕ Agent lost", "repo-a#41"],
+                &[13, 9],
+                &[Align::Left, Align::Left],
+                &[Cut::Right, Cut::Left],
+                false,
+            )
+        );
+        assert_eq!(
+            spans,
+            vec![
+                ToneSpan::of(2, 4, Tone::Err).unwrap(),
+                ToneSpan::of(4, 14, Tone::Text).unwrap(),
+                ToneSpan::of(18, 27, Tone::Text).unwrap(),
+            ]
+        );
+        // Truncation clips spans with the text: the cut run keeps
+        // its tone and nothing spans the padding.
+        let cells = vec![vec![
+            CellSeg::plain("queued ".to_string(), Tone::Dim),
+            CellSeg::plain("2".to_string(), Tone::Text),
+        ]];
+        let (line, spans) = body_row_spans(&cells, &[5], &[Align::Left], &[Cut::Right], false);
+        assert_eq!(display_width(&line), 5 + 4);
+        assert_eq!(
+            spans,
+            vec![ToneSpan::of(2, 2 + 5, Tone::Dim).unwrap(),],
+            "the count is cut, the label keeps its tone, got {line:?}"
+        );
     }
 }

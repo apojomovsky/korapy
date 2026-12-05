@@ -9,10 +9,10 @@
 //! both come from the one key table, so they can never disagree.
 
 use crate::app::Effect;
-use crate::keys::{help_text, hint_text, Action};
+use crate::keys::{help_text, hint_text_spans, Action};
 use crate::layout::{breakpoint, Breakpoint, Pane};
 use crate::model::{AgentRow, NeedsYouItem, Section, Snapshot};
-use crate::table::{Align, Cut};
+use crate::table::{Align, Cut, ToneSpan};
 use crate::theme::Tone;
 use crate::words;
 
@@ -36,6 +36,11 @@ pub struct HomeState {
     pub view_width: usize,
     /// Whether the `?` help overlay is open.
     pub show_help: bool,
+    /// The `?` help line naming what the startup detection picked
+    /// (`colour: 16 (COLORTERM unset), theme dark`), resolved once
+    /// beside the palette and stored: the help overlay shows what
+    /// was detected, and `:theme` switches never rewrite it.
+    pub help_color: String,
 }
 
 impl Default for HomeState {
@@ -47,6 +52,7 @@ impl Default for HomeState {
             view_height: 20,
             view_width: 80,
             show_help: false,
+            help_color: String::new(),
         }
     }
 }
@@ -785,6 +791,7 @@ fn pane_draws(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     peek: &[String],
+    coloured: bool,
 ) -> bool {
     let mut probe = state.clone();
     probe.focus = pane;
@@ -800,6 +807,7 @@ fn pane_draws(
         false,
         peek,
         "",
+        coloured,
     );
     // Limits takes focus only where it can show its title, its
     // rule and a row: a collapsed Limits (chrome only with its
@@ -830,8 +838,9 @@ pub fn limits_takes_focus(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     peek: &[String],
+    coloured: bool,
 ) -> bool {
-    pane_draws(Pane::Limits, state, snapshot, selected, peek)
+    pane_draws(Pane::Limits, state, snapshot, selected, peek, coloured)
 }
 
 /// Move focus to the nearest drawn pane when a resize strands it
@@ -845,14 +854,15 @@ pub fn ensure_focus_visible(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     peek: &[String],
+    coloured: bool,
 ) {
-    if pane_draws(state.focus, state, snapshot, selected, peek) {
+    if pane_draws(state.focus, state, snapshot, selected, peek, coloured) {
         return;
     }
     let open = !peek.is_empty();
     let mut candidate = focus_next(state.focus, open);
     for _ in 0..4 {
-        if pane_draws(candidate, state, snapshot, selected, peek) {
+        if pane_draws(candidate, state, snapshot, selected, peek, coloured) {
             state.focus = candidate;
             return;
         }
@@ -870,17 +880,18 @@ fn advance_focus(
     snapshot: Option<&Snapshot>,
     peek: &[String],
     step: fn(Pane, bool) -> Pane,
+    coloured: bool,
 ) -> Pane {
     let open = !peek.is_empty();
     let first = step(state.focus, open);
     let mut candidate = first;
     for _ in 0..3 {
-        if pane_draws(candidate, state, snapshot, selected, peek) {
+        if pane_draws(candidate, state, snapshot, selected, peek, coloured) {
             return candidate;
         }
         candidate = step(candidate, open);
     }
-    if pane_draws(candidate, state, snapshot, selected, peek) {
+    if pane_draws(candidate, state, snapshot, selected, peek, coloured) {
         candidate
     } else {
         first
@@ -966,13 +977,14 @@ pub fn peek_focus_draws(
     snapshot: Option<&Snapshot>,
     selected: Option<&str>,
     peek: &[String],
+    coloured: bool,
 ) -> bool {
     if peek.is_empty() {
         return false;
     }
     let mut probe = state.clone();
     probe.focus = Pane::Peek;
-    pane_draws(Pane::Peek, &probe, snapshot, selected, peek)
+    pane_draws(Pane::Peek, &probe, snapshot, selected, peek, coloured)
 }
 
 /// Handle one Home-group action. Counts arrive as signed steps from
@@ -987,6 +999,7 @@ pub fn on_action(
     snapshot: Option<&Snapshot>,
     action: Action,
     peek: &[String],
+    coloured: bool,
 ) -> Vec<Effect> {
     match action {
         Action::MoveUp => step(state, selected, snapshot, -1),
@@ -1007,10 +1020,24 @@ pub fn on_action(
             ensure_selection(state, selected, snapshot);
         }
         Action::FocusNext => {
-            state.focus = advance_focus(state, selected.as_deref(), snapshot, peek, focus_next);
+            state.focus = advance_focus(
+                state,
+                selected.as_deref(),
+                snapshot,
+                peek,
+                focus_next,
+                coloured,
+            );
         }
         Action::FocusPrev => {
-            state.focus = advance_focus(state, selected.as_deref(), snapshot, peek, focus_prev);
+            state.focus = advance_focus(
+                state,
+                selected.as_deref(),
+                snapshot,
+                peek,
+                focus_prev,
+                coloured,
+            );
         }
         Action::JumpNeeds => state.focus = Pane::NeedsYou,
         Action::JumpAgents => state.focus = Pane::Agents,
@@ -1019,7 +1046,7 @@ pub fn on_action(
         // where no pane shows (below 120 columns the pane draws no
         // poll and takes no focus).
         Action::JumpPeek => {
-            if peek_focus_draws(state, snapshot, selected.as_deref(), peek) {
+            if peek_focus_draws(state, snapshot, selected.as_deref(), peek, coloured) {
                 state.focus = Pane::Peek;
             }
         }
@@ -1069,12 +1096,18 @@ pub struct BodyHalf {
     pub text: String,
     /// The base tone; titles and rules resolve theirs from `hot`.
     pub tone: Tone,
+    /// The per-cell tone spans measured in display columns by the
+    /// table helper (never the painter): empty reads the whole half
+    /// in the base tone, the pre-per-cell model.
+    pub spans: Vec<crate::table::ToneSpan>,
     /// How the draw path styles this half.
     pub role: LineRole,
     /// Whether the half belongs to the focused table.
     pub hot: bool,
     /// Whether the reverse selection bar covers this half.
     pub selected: bool,
+    /// Whether the half reads dim in its tone (ended rows).
+    pub dim: bool,
     /// Which table this half belongs to.
     pub table: TableTag,
 }
@@ -1136,21 +1169,6 @@ pub struct SideTable {
     pub detail: Option<BodyHalf>,
     /// The bottom-border labels (fold, scroll counts).
     pub bottom_labels: Vec<String>,
-}
-
-/// Fit one row's cells and join them as a ledger body row: cells
-/// align on whitespace with no column rules, so the screen stays
-/// calm while the header names the columns.
-fn ledger_row(cells: &[String], spec: &crate::ledger::Spec, cuts: &[Cut], ascii: bool) -> String {
-    let refs: Vec<&str> = cells.iter().map(String::as_str).collect();
-    crate::table::body_row(&refs, &spec.widths, &spec.aligns, cuts, ascii)
-}
-
-/// One spanned row: a single cell across the inner width (the table
-/// width minus both borders and the edge padding).
-fn span_row(line: &str, outer: usize, ascii: bool) -> String {
-    let inner = outer.saturating_sub(4);
-    crate::table::body_row(&[line], &[inner], &[Align::Left], &[Cut::Right], ascii)
 }
 
 /// The window of rows keeping the cursor row visible: from the top
@@ -1243,74 +1261,96 @@ fn hidden_marker(hidden: usize) -> String {
         String::new()
     }
 }
-/// The title row: the host plus the as-of freshness, with the loop
-/// chip right-aligned when it fits. Down, the host stays beside the
-/// down sentence; before the first read the tried address rides
-/// along. Every part is cleaned sent text or words.
+/// The title row: the host plus the as-of freshness in text-2,
+/// with the loop chip right-aligned when it fits: `●` ok, a paused
+/// loop `‖` warn, and the chip words in text. Down, the host stays
+/// beside the down sentence; before the first read the tried address
+/// rides along. Every part is cleaned sent text or words.
 fn title_row(
     snapshot: Option<&Snapshot>,
     age_s: u64,
     outage: crate::render::Outage<'_>,
     width: usize,
     ascii: bool,
-) -> (String, Tone) {
+) -> HeaderLine {
     let left = title_line(snapshot, age_s, outage);
-    let tone = if outage.is_outage() {
-        Tone::Err
-    } else {
-        Tone::Text
-    };
     // Out, the title names the outage only: the loop chip stays
     // with the live as-of title, so a stale chip never reads as
     // current beside the outage sentence.
     if outage.is_outage() {
-        return (left, tone);
+        return HeaderLine::plain(left, Tone::Err);
     }
     let Some(doc) = snapshot else {
-        return (left, tone);
+        return HeaderLine::plain(left, Tone::Dim);
     };
     let Some(chip) = loop_chip(doc) else {
-        return (left, tone);
+        return HeaderLine::plain(left, Tone::Dim);
     };
-    // The loop glyph beside the loop words: running reads its dot,
-    // paused its held bars (the chip line below carries the limits
-    // chips with their own glyphs).
-    let key = if chip == words::LOOP_PAUSED {
-        "held"
+    // The loop glyph beside the loop words: running reads its dot in
+    // ok, paused its held bars in warn (the chip line below carries
+    // the limits chips with their own glyphs).
+    let (key, tone) = if chip == words::LOOP_PAUSED {
+        ("held", Tone::Warn)
     } else {
-        "running"
+        ("running", Tone::Ok)
     };
     let mark = match crate::glyphs::glyph(key) {
         Some(glyph) if ascii => glyph.ascii,
         Some(glyph) => glyph.unicode,
-        None => return (left, tone),
+        None => return HeaderLine::plain(left, Tone::Dim),
     };
-    let chip = format!("{mark} {chip}");
-    let gap = width
-        .saturating_sub(crate::table::display_width(&left) + crate::table::display_width(&chip));
+    let chip_text = format!("{mark} {chip}");
+    let gap = width.saturating_sub(
+        crate::table::display_width(&left) + crate::table::display_width(&chip_text),
+    );
+    let mut line = left;
     if gap >= 2 {
-        let mut line = left;
         line.extend(std::iter::repeat_n(' ', gap));
-        line.push_str(&chip);
-        (line, tone)
     } else {
-        (format!("{left}  {chip}"), tone)
+        line.push_str("  ");
+    }
+    let mut spans = Vec::new();
+    spans.extend(ToneSpan::of(
+        0,
+        crate::table::display_width(&line),
+        Tone::Dim,
+    ));
+    let start = crate::table::display_width(&line);
+    line.push_str(&chip_text);
+    let mark_end = start + crate::table::display_width(&mark.to_string());
+    spans.extend(ToneSpan::of(start, mark_end, tone));
+    spans.extend(ToneSpan::of(
+        mark_end + 1,
+        crate::table::display_width(&line),
+        Tone::Text,
+    ));
+    HeaderLine {
+        text: line,
+        tone: Tone::Dim,
+        bold: false,
+        spans,
     }
 }
 
 /// The verdict line: the needs-you diamond beside the server's
 /// sentence verbatim, or the no-reading wording with no sentence.
-fn verdict_row(snapshot: Option<&Snapshot>, ascii: bool) -> (String, Tone) {
+/// The whole line reads you bold.
+fn verdict_row(snapshot: Option<&Snapshot>, ascii: bool) -> HeaderLine {
     let sentence = verdict_line(snapshot);
     if snapshot.is_none() {
-        return (sentence, Tone::Text);
+        return HeaderLine::plain(sentence, Tone::Text);
     }
     let mark = match crate::glyphs::glyph("needs-you") {
         Some(glyph) if ascii => glyph.ascii,
         Some(glyph) => glyph.unicode,
-        None => return (sentence, Tone::Text),
+        None => return HeaderLine::plain(sentence, Tone::Text),
     };
-    (format!("{mark} {sentence}"), Tone::You)
+    HeaderLine {
+        text: format!("{mark} {sentence}"),
+        tone: Tone::You,
+        bold: true,
+        spans: Vec::new(),
+    }
 }
 
 /// The tone glyph key per limits chip tone: `ok` reads its check,
@@ -1330,11 +1370,14 @@ fn chip_mark(tone: &str) -> Option<&'static str> {
 /// title row, so the screen names each chip once. The server repeats
 /// the loop pause inside the verdict, so when the derived pause chip
 /// shows those two server texts stay off the line and the pause still
-/// reads once. Chips carry no counts the server did not send.
-fn chips_row(snapshot: &Snapshot, ascii: bool) -> Option<String> {
+/// reads once. Chips carry no counts the server did not send. The
+/// glyph reads its tone (ok, warn, or idle for held) with the word
+/// in text.
+fn chips_row(snapshot: &Snapshot, ascii: bool) -> Option<HeaderLine> {
     let limits = snapshot.limits.as_ref()?;
     let paused = loop_chip(snapshot).as_deref() == Some(words::LOOP_PAUSED);
-    let mut chips = Vec::new();
+    let mut line = String::new();
+    let mut spans = Vec::new();
     for chip in &limits.verdict {
         let Some(key) = chip_mark(chip.tone.as_deref().unwrap_or("")) else {
             continue;
@@ -1355,12 +1398,39 @@ fn chips_row(snapshot: &Snapshot, ascii: bool) -> Option<String> {
             Some(glyph) => glyph.unicode,
             None => continue,
         };
-        chips.push(format!("{mark} {text}"));
+        if !line.is_empty() {
+            line.push_str("   ");
+        }
+        let tone = match key {
+            "ok" => Tone::Ok,
+            "warning" => Tone::Warn,
+            _ => Tone::Idle,
+        };
+        let start = crate::table::display_width(&line);
+        line.push(mark);
+        spans.extend(ToneSpan::of(
+            start,
+            crate::table::display_width(&line),
+            tone,
+        ));
+        line.push(' ');
+        let start = crate::table::display_width(&line);
+        line.push_str(&text);
+        spans.extend(ToneSpan::of(
+            start,
+            crate::table::display_width(&line),
+            Tone::Text,
+        ));
     }
-    if chips.is_empty() {
+    if line.is_empty() {
         return None;
     }
-    Some(chips.join("   "))
+    Some(HeaderLine {
+        text: line,
+        tone: Tone::Text,
+        bold: false,
+        spans,
+    })
 }
 
 /// The header rows: the title row, the verdict, the chip line, the
@@ -1373,51 +1443,70 @@ fn header_rows(
     outage: crate::render::Outage<'_>,
     width: usize,
     ascii: bool,
-) -> Vec<(String, Tone)> {
+) -> Vec<HeaderLine> {
     let mut header = vec![title_row(snapshot, age_s, outage, width, ascii)];
     let Some(doc) = snapshot else {
         if outage.cold().is_some() {
-            header.push((words::TUNNEL_HINT.to_string(), Tone::Text));
+            header.push(HeaderLine::plain(
+                words::TUNNEL_HINT.to_string(),
+                Tone::Text,
+            ));
         } else {
-            header.push((words::VERDICT_UNAVAILABLE.to_string(), Tone::Text));
+            header.push(HeaderLine::plain(
+                words::VERDICT_UNAVAILABLE.to_string(),
+                Tone::Text,
+            ));
         }
         return header;
     };
     header.push(verdict_row(Some(doc), ascii));
     if let Some(chips) = chips_row(doc, ascii) {
-        header.push((chips, Tone::Text));
+        header.push(chips);
     }
-    header.push((crate::ledger::pipeline_strip(doc, width, ascii), Tone::Text));
+    let (strip, strip_spans) = crate::ledger::pipeline_strip(doc, width, ascii);
+    header.push(HeaderLine {
+        text: strip,
+        tone: Tone::Text,
+        bold: false,
+        spans: strip_spans,
+    });
     for problem in data_problems(doc) {
-        header.push((problem, Tone::Err));
+        header.push(HeaderLine::plain(problem, Tone::Err));
     }
     header
 }
 
-/// One unwindowed Needs-you body row: the fitted cells and its tone.
-/// A sentence row carries one line across the whole table instead
-/// of column cells (the empty-list calm line, the failure line),
-/// the way Running now already spans its own sentence rows.
+/// One unwindowed Needs-you body row: the fitted cells with their
+/// per-cell tones. A sentence row carries one line across the whole
+/// table instead of column cells (the empty-list calm line, the
+/// failure line), the way Running now already spans its own sentence
+/// rows.
 struct NeedRow {
     cells: Vec<String>,
     cuts: Vec<Cut>,
-    tone: Tone,
+    tones: Vec<Tone>,
     span: bool,
 }
 
-/// The unwindowed Needs-you content: body rows with their tones, the
-/// cursor index, the fixed detail text and the cursor ref (with
-/// whether the fitted cell cuts it, so the detail line can carry the
-/// full ref). An empty list reads its calm line; an unreadable
-/// section its failure line. No row carries a mark: the draw path
-/// reverses the cursor row instead.
+/// The unwindowed Needs-you content: body rows with their per-cell
+/// tones, the cursor index, the fixed detail text with its spans and
+/// the cursor ref (with whether the fitted cell cuts it, so the
+/// detail line can carry the full ref). An empty list reads its calm
+/// line; an unreadable section its failure line. No row carries a
+/// mark: the draw path reverses the cursor row instead.
 fn needs_content(
     snapshot: Option<&Snapshot>,
     state: &HomeState,
     now: Option<f64>,
     ascii: bool,
     wide: bool,
-) -> (Vec<NeedRow>, usize, Option<String>, String) {
+    coloured: bool,
+) -> (
+    Vec<NeedRow>,
+    usize,
+    Option<Vec<crate::table::CellSeg>>,
+    String,
+) {
     // A sentence row spans the whole table: the failure sentence
     // for a missing or unreadable section, never squeezed into one
     // column cell. An errored section carries only the short word
@@ -1427,13 +1516,13 @@ fn needs_content(
     let failed = || NeedRow {
         cells: vec![words::LIST_FAILED.to_string()],
         cuts: vec![Cut::Right],
-        tone: Tone::Err,
+        tones: vec![Tone::Err],
         span: true,
     };
     let card = |detail: Option<&str>| NeedRow {
         cells: vec![words::data_problem_card_line("needs_you", detail)],
         cuts: vec![Cut::Right],
-        tone: Tone::Err,
+        tones: vec![Tone::Err],
         span: true,
     };
     let Some(doc) = snapshot else {
@@ -1461,7 +1550,7 @@ fn needs_content(
             vec![NeedRow {
                 cells: vec![line],
                 cuts: vec![Cut::Right],
-                tone: Tone::You,
+                tones: vec![Tone::You],
                 span: true,
             }],
             0,
@@ -1475,13 +1564,13 @@ fn needs_content(
         rows.push(NeedRow {
             cells: crate::ledger::needs_row_cells(item, now, ascii, wide),
             cuts: crate::ledger::needs_row_cuts(item, wide),
-            tone: Tone::You,
+            tones: crate::ledger::needs_row_tones(item, wide),
             span: false,
         });
     }
     // The NEXT STEP column only draws at 120 columns; the detail
     // line carries the `do` below that, so no `do` is ever lost.
-    let detail = crate::ledger::needs_detail(items[cursor]);
+    let detail = crate::ledger::needs_detail(items[cursor], ascii, coloured);
     let (full_ref, _) = crate::ledger::needs_ref_cell(items[cursor]);
     (rows, cursor, detail, full_ref)
 }
@@ -1504,17 +1593,35 @@ fn needs_verdict_rest(doc: &Snapshot) -> String {
     }
 }
 
-/// One unwindowed Running-now body row: the fitted cells and its
-/// tone. Ended rows stay rows here; the fold happens at windowing,
-/// where the fold count moves to the bottom border. A spanned row
-/// carries one line across the whole table instead of column cells
-/// (the empty-fleet head and entries, the failure sentence).
+/// One fitted body row ready to draw: the text with the tone spans
+/// the table helper measured in display columns, the base tone for
+/// the gaps, and whether the row reads dim (ended rows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FittedRow {
+    /// The rendered text (with its own edges).
+    text: String,
+    /// The base tone the gaps read.
+    tone: Tone,
+    /// The per-cell tone spans.
+    spans: Vec<ToneSpan>,
+    /// Whether the row reads dim in its tones.
+    dim: bool,
+}
+
+/// One unwindowed Running-now body row: the fitted cells with
+/// their per-cell tones. Ended rows stay rows here; the fold happens
+/// at windowing, where the fold count moves to the bottom border. A
+/// spanned row carries one line across the whole table instead of
+/// column cells (the empty-fleet head and entries, the failure
+/// sentence).
 struct RunRow {
     cells: Vec<String>,
     cuts: Vec<Cut>,
-    tone: Tone,
+    tones: Vec<Tone>,
     /// Span one line across the table instead of fitting columns.
     span: bool,
+    /// Ended rows read dim in their tone.
+    dim: bool,
 }
 
 /// The unwindowed Running-now content: body rows with their status
@@ -1537,14 +1644,16 @@ fn running_content(
     let failed = || RunRow {
         cells: vec![words::AGENTS_FAILED.to_string()],
         cuts: vec![Cut::Right],
-        tone: Tone::Err,
+        tones: vec![Tone::Err],
         span: true,
+        dim: false,
     };
     let card = |detail: Option<&str>| RunRow {
         cells: vec![words::data_problem_card_line("agents", detail)],
         cuts: vec![Cut::Right],
-        tone: Tone::Err,
+        tones: vec![Tone::Err],
         span: true,
+        dim: false,
     };
     let Some(doc) = snapshot else {
         return (vec![failed()], None);
@@ -1567,15 +1676,17 @@ fn running_content(
         let mut out = vec![RunRow {
             cells: vec![words::NEXT_STARTS.to_string()],
             cuts: vec![Cut::Right],
-            tone: Tone::Text,
+            tones: vec![Tone::Text],
             span: true,
+            dim: false,
         }];
         for entry in next_starts_entries(doc) {
             out.push(RunRow {
                 cells: vec![entry],
                 cuts: vec![Cut::Right],
-                tone: Tone::Idle,
+                tones: vec![Tone::Idle],
                 span: true,
+                dim: true,
             });
         }
         return (out, None);
@@ -1586,11 +1697,13 @@ fn running_content(
         if selected.is_some_and(|id| Some(id) == row.id.as_deref()) && selected_idx.is_none() {
             selected_idx = Some(out.len());
         }
+        let ended = row_status(row) == "ended";
         out.push(RunRow {
             cells: crate::ledger::running_row_cells(row, now, ascii, wide),
             cuts: crate::ledger::running_row_cuts(row, wide),
-            tone: crate::theme::tone_for_status(row_status(row)),
+            tones: crate::ledger::running_row_tones(row, wide),
             span: false,
+            dim: ended,
         });
     }
     (out, selected_idx)
@@ -1679,6 +1792,90 @@ fn share(body: usize, wants: &[(usize, usize, usize)]) -> (Vec<usize>, Vec<usize
     (caps, takes)
 }
 
+/// Fit one Limits row into its table: meter cells through the
+/// spec with their per-cell tones (the fill in the row's
+/// server-sent tone, the track in the unfocused border, the tick in
+/// text, the percentage bold in the tone, the note in text-2),
+/// sentence rows spanning `READING` (and `NOTE` at 120 columns).
+fn fit_limit_row(
+    row: &crate::limits::LimitRow,
+    spec: &crate::ledger::Spec,
+    wide: bool,
+    outer: usize,
+    ascii: bool,
+) -> FittedRow {
+    use crate::limits::LimitSpan;
+    match row.span {
+        LimitSpan::Cells => {
+            let mut cells = vec![vec![crate::table::CellSeg::plain(
+                row.name.clone(),
+                row.tone,
+            )]];
+            cells.push(row.reading.clone());
+            let mut cuts = vec![Cut::Right, Cut::Right];
+            let mut widths = spec.widths.clone();
+            let mut aligns = spec.aligns.clone();
+            if wide {
+                cells.push(vec![crate::table::CellSeg::plain(
+                    row.note.clone(),
+                    row.note_tone,
+                )]);
+                cuts.push(Cut::Right);
+            } else {
+                widths.truncate(2);
+                aligns.truncate(2);
+            }
+            let (text, spans) =
+                crate::table::body_row_spans(&cells, &widths, &aligns, &cuts, ascii);
+            FittedRow {
+                text,
+                tone: Tone::Text,
+                spans,
+                dim: false,
+            }
+        }
+        LimitSpan::ReadingNote => {
+            let merged_width = spec.widths[1] + 3 + spec.widths[2];
+            let mut merged = row.reading.clone();
+            merged.push(crate::table::CellSeg::plain("   ".to_string(), Tone::Text));
+            merged.push(crate::table::CellSeg::plain(
+                row.note.clone(),
+                row.note_tone,
+            ));
+            let cells = vec![
+                vec![crate::table::CellSeg::plain(row.name.clone(), row.tone)],
+                merged,
+            ];
+            let widths = vec![spec.widths[0], merged_width];
+            let aligns = vec![Align::Left, Align::Left];
+            let cuts = vec![Cut::Right, Cut::Right];
+            let (text, spans) =
+                crate::table::body_row_spans(&cells, &widths, &aligns, &cuts, ascii);
+            FittedRow {
+                text,
+                tone: Tone::Text,
+                spans,
+                dim: false,
+            }
+        }
+        LimitSpan::All => {
+            let (text, spans) = crate::table::body_row_spans(
+                std::slice::from_ref(&row.reading),
+                &[outer.saturating_sub(4)],
+                &[Align::Left],
+                &[Cut::Right],
+                ascii,
+            );
+            FittedRow {
+                text,
+                tone: Tone::Text,
+                spans,
+                dim: false,
+            }
+        }
+    }
+}
+
 /// Split a pair-joined border line into its halves: the left half
 /// keeps the shared junction column, and the right half starts
 /// with it, so the halves join back to the line through
@@ -1727,7 +1924,10 @@ fn split_pair(line: &str, left_outer: usize) -> (String, String) {
 /// rows, the detail line and the bottom border. A table sharing its
 /// bottom row with the table below omits its own bottom border: the
 /// table below opens with its attached top border on that row
-/// instead, so no `└┘` hangs under an `├┤`.
+/// instead, so no `└┘` hangs under an `├┤`. The focused table draws
+/// heavy in accent: the unfocused ones thin in the border tone, with
+/// their titles in text. `selected` is the display index of the
+/// reverse-bar row.
 #[allow(clippy::too_many_arguments)]
 fn assemble_table(
     title: &str,
@@ -1736,55 +1936,114 @@ fn assemble_table(
     heavy: bool,
     hot: bool,
     tag: TableTag,
-    rows: Vec<(String, Tone, bool)>,
-    detail: Option<(String, Tone)>,
+    rows: Vec<FittedRow>,
+    selected: Option<usize>,
+    detail: Option<FittedRow>,
     bottom_labels: &[String],
     omit_bottom: bool,
     ascii: bool,
 ) -> Vec<BodyLine> {
     use crate::table::{bottom_border, top_border, underline};
     let mut lines = Vec::new();
-    let push =
-        |lines: &mut Vec<BodyLine>, text: String, tone: Tone, role: LineRole, selected: bool| {
-            lines.push(BodyLine::full(BodyHalf {
-                text,
-                tone,
-                role,
-                hot,
-                selected,
-                table: tag,
-            }));
-        };
+    let push = |lines: &mut Vec<BodyLine>,
+                text: String,
+                tone: Tone,
+                spans: Vec<ToneSpan>,
+                role: LineRole,
+                selected: bool,
+                dim: bool| {
+        lines.push(BodyLine::full(BodyHalf {
+            text,
+            tone,
+            spans,
+            role,
+            hot,
+            selected,
+            dim,
+            table: tag,
+        }));
+    };
+    // The frame chrome: the focused title in accent, unfocused
+    // borders and titles in the border tone and text.
+    let title_tone = if hot { Tone::Accent } else { Tone::Border };
+    let (top, marks) = top_border(title, widths, heavy, ascii);
+    let title_spans: Vec<ToneSpan> = marks
+        .into_iter()
+        .filter_map(|(start, end)| {
+            ToneSpan::of(start, end, if hot { Tone::Accent } else { Tone::Text })
+        })
+        .collect();
     push(
         &mut lines,
-        top_border(title, widths, ascii),
-        Tone::Text,
+        top,
+        title_tone,
+        title_spans,
         LineRole::Title,
+        false,
         false,
     );
     if !header.is_empty() {
-        push(&mut lines, header, Tone::Text, LineRole::Header, false);
+        push(
+            &mut lines,
+            header,
+            Tone::Text,
+            Vec::new(),
+            LineRole::Header,
+            false,
+            false,
+        );
     }
     push(
         &mut lines,
         underline(widths, heavy, ascii),
-        Tone::Text,
+        if heavy { Tone::Accent } else { Tone::Border },
+        Vec::new(),
         LineRole::Rule,
         false,
+        false,
     );
-    for (text, tone, selected) in rows {
-        push(&mut lines, text, tone, LineRole::Row, selected);
+    for (index, row) in rows.into_iter().enumerate() {
+        let FittedRow {
+            text,
+            tone,
+            spans,
+            dim,
+        } = row;
+        push(
+            &mut lines,
+            text,
+            tone,
+            spans,
+            LineRole::Row,
+            selected == Some(index),
+            dim,
+        );
     }
-    if let Some((text, tone)) = detail {
-        push(&mut lines, text, tone, LineRole::Detail, false);
+    if let Some(detail) = detail {
+        push(
+            &mut lines,
+            detail.text,
+            detail.tone,
+            detail.spans,
+            LineRole::Detail,
+            false,
+            detail.dim,
+        );
     }
     if !omit_bottom {
         let labels: Vec<&str> = bottom_labels.iter().map(String::as_str).collect();
+        let (bottom, marks) = bottom_border(&labels, widths, heavy, ascii);
+        let label_spans: Vec<ToneSpan> = marks
+            .into_iter()
+            .filter_map(|(start, end)| ToneSpan::of(start, end, Tone::Text))
+            .collect();
         push(
             &mut lines,
-            bottom_border(&labels, widths, ascii),
-            Tone::Text,
+            bottom,
+            if hot { Tone::Accent } else { Tone::Border },
+            label_spans,
             LineRole::Border,
+            hot,
             false,
         );
     }
@@ -1805,16 +2064,18 @@ fn assemble_pair(
     left_header: &str,
     left_heavy: bool,
     left_hot: bool,
-    left_rows: Vec<(String, Tone, bool)>,
-    left_detail: Option<(String, Tone)>,
+    left_rows: Vec<FittedRow>,
+    left_selected: Option<usize>,
+    left_detail: Option<FittedRow>,
     left_labels: &[String],
     right_title: &str,
     right_widths: &[usize],
     right_header: &str,
     right_heavy: bool,
     right_hot: bool,
-    right_rows: Vec<(String, Tone, bool)>,
-    right_detail: Option<(String, Tone)>,
+    right_rows: Vec<FittedRow>,
+    right_selected: Option<usize>,
+    right_detail: Option<FittedRow>,
     right_labels: &[String],
     left_outer: usize,
     attached_top: bool,
@@ -1823,65 +2084,90 @@ fn assemble_pair(
 ) -> Vec<BodyLine> {
     use crate::table::{pair_bottom, pair_top, pair_underline};
     let mut lines = Vec::new();
-    let halves =
-        |text: String, tone: Tone, role: LineRole, hot: bool, selected: bool, table: TableTag| {
-            BodyHalf {
-                text,
-                tone,
-                role,
-                hot,
-                selected,
-                table,
-            }
-        };
+    let halves = |text: String,
+                  tone: Tone,
+                  spans: Vec<ToneSpan>,
+                  role: LineRole,
+                  hot: bool,
+                  selected: bool,
+                  dim: bool,
+                  table: TableTag| {
+        BodyHalf {
+            text,
+            tone,
+            spans,
+            role,
+            hot,
+            selected,
+            dim,
+            table,
+        }
+    };
+    let no_spans = Vec::new;
     // The shared top border, split on the junction column. Detached
     // when no table draws above: the pair opens the screen with its
-    // own corners instead of hanging a junction under nothing.
-    let top = pair_top(
+    // own corners instead of hanging a junction under nothing. Each
+    // side draws its own heaviness.
+    let (top, top_marks) = pair_top(
         left_title,
         left_widths,
         right_title,
         right_widths,
         attached_top,
+        left_hot,
+        right_hot,
         ascii,
     );
     let (top_left, top_right) = split_pair(&top, left_outer);
+    let (top_marks_left, top_marks_right) = split_spans(&top_marks, left_outer);
     lines.push(BodyLine {
         halves: vec![
             halves(
                 top_left,
-                Tone::Text,
+                if left_hot { Tone::Accent } else { Tone::Border },
+                title_spans(top_marks_left, left_hot),
                 LineRole::Title,
                 left_hot,
+                false,
                 false,
                 TableTag::Agents,
             ),
             halves(
                 top_right,
-                Tone::Text,
+                if right_hot {
+                    Tone::Accent
+                } else {
+                    Tone::Border
+                },
+                title_spans(top_marks_right, right_hot),
                 LineRole::Title,
                 right_hot,
+                false,
                 false,
                 TableTag::Limits,
             ),
         ],
         left_width: left_outer,
     });
-    // The joined header row.
+    // The joined header row: header rows read text bold.
     lines.push(BodyLine::pair(
         halves(
             left_header.to_string(),
             Tone::Text,
+            no_spans(),
             LineRole::Header,
             left_hot,
+            false,
             false,
             TableTag::Agents,
         ),
         halves(
             right_header.to_string(),
             Tone::Text,
+            no_spans(),
             LineRole::Header,
             right_hot,
+            false,
             false,
             TableTag::Limits,
         ),
@@ -1894,17 +2180,29 @@ fn assemble_pair(
         halves: vec![
             halves(
                 rule_left,
-                Tone::Text,
+                if left_heavy {
+                    Tone::Accent
+                } else {
+                    Tone::Border
+                },
+                no_spans(),
                 LineRole::Rule,
                 left_hot,
+                false,
                 false,
                 TableTag::Agents,
             ),
             halves(
                 rule_right,
-                Tone::Text,
+                if right_heavy {
+                    Tone::Accent
+                } else {
+                    Tone::Border
+                },
+                no_spans(),
                 LineRole::Rule,
                 right_hot,
+                false,
                 false,
                 TableTag::Limits,
             ),
@@ -1914,70 +2212,88 @@ fn assemble_pair(
     // The joined body rows, padded with blank halves.
     let blank_left = blank_row(left_widths, ascii);
     let blank_right = blank_row(right_widths, ascii);
+    let blank_row = || FittedRow {
+        text: String::new(),
+        tone: Tone::Text,
+        spans: Vec::new(),
+        dim: false,
+    };
     let height = left_rows.len().max(right_rows.len());
     for index in 0..height {
-        let (text, tone, selected) = left_rows
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| (blank_left.clone(), Tone::Text, false));
+        let row = left_rows.get(index).cloned().unwrap_or_else(|| FittedRow {
+            text: blank_left.clone(),
+            ..blank_row()
+        });
         let left = halves(
-            text,
-            tone,
+            row.text,
+            row.tone,
+            row.spans,
             LineRole::Row,
             left_hot,
-            selected,
+            left_selected == Some(index),
+            row.dim,
             TableTag::Agents,
         );
-        let (text, tone, selected) = right_rows
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| (blank_right.clone(), Tone::Text, false));
+        let row = right_rows.get(index).cloned().unwrap_or_else(|| FittedRow {
+            text: blank_right.clone(),
+            ..blank_row()
+        });
         let right = halves(
-            text,
-            tone,
+            row.text,
+            row.tone,
+            row.spans,
             LineRole::Row,
             right_hot,
-            selected,
+            right_selected == Some(index),
+            row.dim,
             TableTag::Limits,
         );
         lines.push(BodyLine::pair(left, right, left_outer));
     }
     // The detail line on the focused side, blank on the other.
     match (left_detail, right_detail) {
-        (Some((text, tone)), None) => lines.push(BodyLine::pair(
+        (Some(detail), None) => lines.push(BodyLine::pair(
             halves(
-                text,
-                tone,
+                detail.text,
+                detail.tone,
+                detail.spans,
                 LineRole::Detail,
                 left_hot,
                 false,
+                detail.dim,
                 TableTag::Agents,
             ),
             halves(
                 blank_right.clone(),
                 Tone::Text,
+                no_spans(),
                 LineRole::Row,
                 right_hot,
+                false,
                 false,
                 TableTag::Limits,
             ),
             left_outer,
         )),
-        (None, Some((text, tone))) => lines.push(BodyLine::pair(
+        (None, Some(detail)) => lines.push(BodyLine::pair(
             halves(
                 blank_left.clone(),
                 Tone::Text,
+                no_spans(),
                 LineRole::Row,
                 left_hot,
+                false,
                 false,
                 TableTag::Agents,
             ),
             halves(
-                text,
-                tone,
+                detail.text,
+                detail.tone,
+                detail.spans,
                 LineRole::Detail,
                 right_hot,
                 false,
+                detail.dim,
                 TableTag::Limits,
             ),
             left_outer,
@@ -1986,30 +2302,42 @@ fn assemble_pair(
     }
     // The shared bottom border, split on the junction column. A
     // pair sharing its bottom row with peek omits it: peek opens
-    // with its attached top border on that row instead.
+    // with its attached top border on that row instead. Each side
+    // draws its own heaviness; labels read text.
     if !omit_bottom {
-        let bottom = pair_bottom(
+        let (bottom, bottom_marks) = pair_bottom(
             &left_labels.iter().map(String::as_str).collect::<Vec<_>>(),
             left_widths,
             &right_labels.iter().map(String::as_str).collect::<Vec<_>>(),
             right_widths,
+            left_hot,
+            right_hot,
             ascii,
         );
         let (bottom_left, bottom_right) = split_pair(&bottom, left_outer);
+        let (bottom_marks_left, bottom_marks_right) = split_spans(&bottom_marks, left_outer);
         lines.push(BodyLine {
             halves: vec![
                 halves(
                     bottom_left,
-                    Tone::Text,
+                    if left_hot { Tone::Accent } else { Tone::Border },
+                    title_spans(bottom_marks_left, false),
                     LineRole::Border,
+                    left_hot,
                     false,
                     false,
                     TableTag::Agents,
                 ),
                 halves(
                     bottom_right,
-                    Tone::Text,
+                    if right_hot {
+                        Tone::Accent
+                    } else {
+                        Tone::Border
+                    },
+                    title_spans(bottom_marks_right, false),
                     LineRole::Border,
+                    right_hot,
                     false,
                     false,
                     TableTag::Limits,
@@ -2021,6 +2349,66 @@ fn assemble_pair(
     lines
 }
 
+/// Split tone marks with a pair-joined line into each half's text
+/// coordinates: the left half keeps the shared junction column and
+/// the right half starts with it (the draw path drops it before
+/// painting and shifts the spans past it). Marks outside a half
+/// clip away; titles never reach the junction, so the clip only
+/// guards.
+/// The split title marks: the left and right halves' own ranges.
+type SplitMarks = (Vec<(usize, usize)>, Vec<(usize, usize)>);
+
+fn split_spans(marks: &[(usize, usize)], left_outer: usize) -> SplitMarks {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for &(start, end) in marks {
+        if start < left_outer && end > 0 {
+            let span = (start, end.min(left_outer));
+            if span.0 < span.1 {
+                left.push(span);
+            }
+        }
+        if end > left_outer - 1 {
+            let span = (start.saturating_sub(left_outer - 1), end - (left_outer - 1));
+            if span.0 < span.1 {
+                right.push(span);
+            }
+        }
+    }
+    (left, right)
+}
+
+/// One title span per mark in the half's tone.
+fn title_spans(marks: Vec<(usize, usize)>, hot: bool) -> Vec<ToneSpan> {
+    let tone = if hot { Tone::Accent } else { Tone::Text };
+    marks
+        .into_iter()
+        .filter_map(|(start, end)| ToneSpan::of(start, end, tone))
+        .collect()
+}
+
+/// The follow-word suffix in a finished peek title line: `following`
+/// reads ok, `scrolled, N above` reads warn. Searches the rendered
+/// line (ASCII needles, so byte indices land on char boundaries),
+/// returning display columns with the tone.
+fn follow_suffix_cols(line: &str) -> Option<(usize, usize, Tone)> {
+    let following = format!(" ({})", crate::words::FOLLOWING);
+    if let Some(at) = line.find(&following) {
+        let start = crate::table::display_width(&line[..at + 2]);
+        let end = start + crate::table::display_width(&line[at + 2..at + following.len()]);
+        return ToneSpan::of(start, end, Tone::Ok).map(|span| (span.start, span.end, span.tone));
+    }
+    let scrolled = format!("({}", crate::words::SCROLLED);
+    if let Some(at) = line.find(&scrolled) {
+        let rest = &line[at..];
+        let close = rest.find(')').map(|i| i + 1).unwrap_or(rest.len());
+        let start = crate::table::display_width(&line[..at + 1]);
+        let end = start + crate::table::display_width(&rest[1..close]);
+        return ToneSpan::of(start, end, Tone::Warn).map(|span| (span.start, span.end, span.tone));
+    }
+    None
+}
+
 /// One blank body half: empty cells with both edges, for padding the
 /// shorter pair side.
 fn blank_row(widths: &[usize], ascii: bool) -> String {
@@ -2030,6 +2418,34 @@ fn blank_row(widths: &[usize], ascii: bool) -> String {
     let cuts = vec![Cut::Right; widths.len()];
     crate::table::body_row(&refs, widths, &aligns, &cuts, ascii)
 }
+/// One header line: the title, verdict, chips, pipeline strip or
+/// data-problem text with the tone the draw path paints, whether it
+/// reads bold, and the tone spans its words carry (the verdict mark,
+/// chip glyphs, strip counts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderLine {
+    /// The rendered text.
+    pub text: String,
+    /// The base tone.
+    pub tone: Tone,
+    /// Whether the line reads bold in its tone (the verdict).
+    pub bold: bool,
+    /// The per-word tone spans measured in display columns.
+    pub spans: Vec<crate::table::ToneSpan>,
+}
+
+impl HeaderLine {
+    /// One plain header line: the whole line in its tone.
+    pub fn plain(text: String, tone: Tone) -> Self {
+        HeaderLine {
+            text,
+            tone,
+            bold: false,
+            spans: Vec::new(),
+        }
+    }
+}
+
 /// One laid-out Home screen: the header rows (title, verdict, chips,
 /// the pipeline strip, data problems), the ledger tables with their
 /// focus rules, the hint bar, and the focus. Rows are already
@@ -2040,13 +2456,13 @@ fn blank_row(widths: &[usize], ascii: bool) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeFrame {
     /// Title, verdict, chips, the pipeline strip, data-problem lines.
-    pub header: Vec<String>,
-    /// The tone per header line, aligned with `header`.
-    pub header_tones: Vec<Tone>,
+    pub header: Vec<HeaderLine>,
     /// Every table line in draw order.
     pub body: Vec<BodyLine>,
     /// The hint bar for the focused pane.
     pub hint: String,
+    /// The hint bar's tone spans: keys accent bold, labels text-2.
+    pub hint_spans: Vec<crate::table::ToneSpan>,
     /// Which pane holds focus.
     pub focus: Pane,
     /// The active `/` query, threading the draw-path highlight.
@@ -2133,11 +2549,21 @@ impl HomeFrame {
             .collect()
     }
 
+    /// The header texts in draw order.
+    pub fn header_texts(&self) -> Vec<String> {
+        self.header.iter().map(|line| line.text.clone()).collect()
+    }
+
+    /// The header as one joined block, for assertions.
+    pub fn header_text(&self) -> String {
+        self.header_texts().join("\n")
+    }
+
     /// Flatten the frame to full-width screen lines: the header, the
     /// tables and the fixed bottom hint row. Empty blocks stay out,
     /// so the help overlay is the help text plus the hint bar only.
     pub fn flatten(&self) -> Vec<String> {
-        let mut lines: Vec<String> = self.header.clone();
+        let mut lines = self.header_texts();
         lines.extend(self.body.iter().map(|line| line.text()));
         lines.push(self.hint.clone());
         lines
@@ -2146,7 +2572,7 @@ impl HomeFrame {
     /// The flattened frame without the hint bar: the `--plain`
     /// print shares the one frame assembly but names no keys.
     pub fn flatten_without_hint(&self) -> Vec<String> {
-        let mut lines: Vec<String> = self.header.clone();
+        let mut lines = self.header_texts();
         lines.extend(self.body.iter().map(|line| line.text()));
         lines
     }
@@ -2171,6 +2597,9 @@ pub(crate) fn focus_rule(width: usize, ascii: bool) -> String {
 /// the fold and the scroll counts. Below 60 columns the panes keep
 /// their narrow rows (the narrow-width ticket owns those tiers).
 #[allow(clippy::too_many_arguments)]
+/// Whether colour-gated marks may read (the `★` recommended
+/// marker): true at every depth but `NO_COLOR`, derived from the
+/// stored palette by the caller.
 pub fn home_frame(
     state: &HomeState,
     snapshot: Option<&Snapshot>,
@@ -2182,9 +2611,11 @@ pub fn home_frame(
     ascii: bool,
     peek: &[String],
     highlight: &str,
+    coloured: bool,
 ) -> HomeFrame {
     home_frame_with_scroll(
         state, snapshot, selected, age_s, outage, width, height, ascii, peek, 0, highlight,
+        coloured,
     )
 }
 
@@ -2206,6 +2637,7 @@ pub fn home_frame_with_scroll(
     peek: &[String],
     peek_scroll: usize,
     highlight: &str,
+    coloured: bool,
 ) -> HomeFrame {
     let width_u16 = width;
     let width = width as usize;
@@ -2230,16 +2662,13 @@ pub fn home_frame_with_scroll(
         }
         Pane::Peek | Pane::Limits => None,
     };
-    let hint = hint_text(state.focus, width_u16, enter_word);
-    let (header, header_tones): (Vec<String>, Vec<Tone>) =
-        header_rows(snapshot, age_s, outage, width, ascii)
-            .into_iter()
-            .unzip();
+    let (hint, hint_spans) = hint_text_spans(state.focus, width_u16, enter_word);
+    let header = header_rows(snapshot, age_s, outage, width, ascii);
     let mut frame = HomeFrame {
         header,
-        header_tones,
         body: Vec::new(),
         hint,
+        hint_spans,
         focus: state.focus,
         highlight: highlight.to_string(),
         needs_title: String::new(),
@@ -2253,9 +2682,17 @@ pub fn home_frame_with_scroll(
         peek_visible: 0,
     };
     if state.show_help {
+        // The help overlay is the help text plus the detected colour
+        // line, so `?` names what the startup picked.
         for line in help_text().lines() {
-            frame.header.push(line.to_string());
-            frame.header_tones.push(Tone::Text);
+            frame
+                .header
+                .push(HeaderLine::plain(line.to_string(), Tone::Text));
+        }
+        if !state.help_color.is_empty() {
+            frame
+                .header
+                .push(HeaderLine::plain(state.help_color.clone(), Tone::Dim));
         }
         return frame;
     }
@@ -2277,6 +2714,7 @@ pub fn home_frame_with_scroll(
         peek,
         peek_scroll,
         wide,
+        coloured,
     );
     frame
 }
@@ -2299,6 +2737,7 @@ fn ledger_frame(
     peek: &[String],
     peek_scroll: usize,
     wide: bool,
+    coloured: bool,
 ) {
     let now = snapshot
         .and_then(|doc| doc.fleet_header.as_ref())
@@ -2309,15 +2748,49 @@ fn ledger_frame(
 
     // --- Needs content (unwindowed) ---
     let (need_rows, cursor, detail_text, ref_full) =
-        needs_content(snapshot, state, now, ascii, wide);
+        needs_content(snapshot, state, now, ascii, wide, coloured);
     let spec_n = crate::ledger::needs_spec(width);
-    let need_fitted: Vec<(String, Tone)> = need_rows
+    let need_fitted: Vec<FittedRow> = need_rows
         .iter()
         .map(|row| {
             if row.span {
-                (span_row(&row.cells.join(" "), width, ascii), row.tone)
+                let cell = vec![crate::table::CellSeg::plain(
+                    row.cells.join(" "),
+                    row.tones[0],
+                )];
+                let (text, spans) = crate::table::body_row_spans(
+                    std::slice::from_ref(&cell),
+                    &[width.saturating_sub(4)],
+                    &[Align::Left],
+                    &[Cut::Right],
+                    ascii,
+                );
+                FittedRow {
+                    text,
+                    tone: row.tones[0],
+                    spans,
+                    dim: false,
+                }
             } else {
-                (ledger_row(&row.cells, &spec_n, &row.cuts, ascii), row.tone)
+                let cells: Vec<Vec<crate::table::CellSeg>> = row
+                    .cells
+                    .iter()
+                    .zip(row.tones.iter())
+                    .map(|(cell, tone)| vec![crate::table::CellSeg::plain(cell.clone(), *tone)])
+                    .collect();
+                let (text, spans) = crate::table::body_row_spans(
+                    &cells,
+                    &spec_n.widths,
+                    &spec_n.aligns,
+                    &row.cuts,
+                    ascii,
+                );
+                FittedRow {
+                    text,
+                    tone: Tone::Text,
+                    spans,
+                    dim: false,
+                }
             }
         })
         .collect();
@@ -2332,20 +2805,56 @@ fn ledger_frame(
         let cut_width = spec_n.widths.get(1).copied().unwrap_or(0);
         !ref_full.is_empty() && crate::table::truncate(&ref_full, cut_width, cut, ascii) != ref_full
     };
-    let detail_n = if focused == Pane::NeedsYou {
+    // The fixed detail line: the ref prefix in text when the table
+    // cut it, then the why/do labels in text-3 with their sentences
+    // in text. The single cell fits exactly like a span row, so the
+    // spans measure the fitted text.
+    let detail_n: Option<FittedRow> = if focused == Pane::NeedsYou {
         match detail_text {
-            Some(text) => {
-                let text = if ref_cut {
-                    format!("{ref_full}  {text}")
-                } else {
-                    text
-                };
-                Some((span_row(&text, width, ascii), Tone::Dim))
+            Some(mut segments) => {
+                if ref_cut {
+                    let mut prefixed = vec![
+                        crate::table::CellSeg::plain(ref_full.clone(), Tone::Text),
+                        crate::table::CellSeg::plain("  ".to_string(), Tone::Text),
+                    ];
+                    prefixed.append(&mut segments);
+                    segments = prefixed;
+                }
+                let (text, spans) = crate::table::body_row_spans(
+                    &[segments],
+                    &[width.saturating_sub(4)],
+                    &[Align::Left],
+                    &[Cut::Right],
+                    ascii,
+                );
+                Some(FittedRow {
+                    text,
+                    tone: Tone::Text,
+                    spans,
+                    dim: false,
+                })
             }
             // A left-truncated ref with no why, do or options still
             // names the full ref: without it the cut repo reads
             // nowhere on Home.
-            None if ref_cut => Some((span_row(&ref_full, width, ascii), Tone::Dim)),
+            None if ref_cut => {
+                let (text, spans) = crate::table::body_row_spans(
+                    &[vec![crate::table::CellSeg::plain(
+                        ref_full.clone(),
+                        Tone::Text,
+                    )]],
+                    &[width.saturating_sub(4)],
+                    &[Align::Left],
+                    &[Cut::Right],
+                    ascii,
+                );
+                Some(FittedRow {
+                    text,
+                    tone: Tone::Text,
+                    spans,
+                    dim: false,
+                })
+            }
             None => None,
         }
     } else {
@@ -2359,13 +2868,55 @@ fn ledger_frame(
     let spec_r = crate::ledger::running_spec(run_outer, wide);
     let (run_rows, run_selected) =
         running_content(snapshot, state.fold_ended, selected, now, ascii, wide);
-    let run_fitted: Vec<(String, Tone)> = run_rows
+    let run_fitted: Vec<FittedRow> = run_rows
         .iter()
         .map(|row| {
             if row.span {
-                (span_row(&row.cells.join(" "), run_outer, ascii), row.tone)
+                let cell = vec![crate::table::CellSeg::plain(
+                    row.cells.join(" "),
+                    row.tones[0],
+                )];
+                let (text, spans) = crate::table::body_row_spans(
+                    std::slice::from_ref(&cell),
+                    &[run_outer.saturating_sub(4)],
+                    &[Align::Left],
+                    &[Cut::Right],
+                    ascii,
+                );
+                FittedRow {
+                    text,
+                    tone: row.tones[0],
+                    spans,
+                    dim: row.dim,
+                }
             } else {
-                (ledger_row(&row.cells, &spec_r, &row.cuts, ascii), row.tone)
+                let cells: Vec<Vec<crate::table::CellSeg>> = if row.dim {
+                    // Ended rows read whole-row idle: every cell
+                    // carries the idle tone under the dim flag.
+                    row.cells
+                        .iter()
+                        .map(|cell| vec![crate::table::CellSeg::plain(cell.clone(), Tone::Idle)])
+                        .collect()
+                } else {
+                    row.cells
+                        .iter()
+                        .zip(row.tones.iter())
+                        .map(|(cell, tone)| vec![crate::table::CellSeg::plain(cell.clone(), *tone)])
+                        .collect()
+                };
+                let (text, spans) = crate::table::body_row_spans(
+                    &cells,
+                    &spec_r.widths,
+                    &spec_r.aligns,
+                    &row.cuts,
+                    ascii,
+                );
+                FittedRow {
+                    text,
+                    tone: if row.dim { Tone::Idle } else { Tone::Text },
+                    spans,
+                    dim: row.dim,
+                }
             }
         })
         .collect();
@@ -2390,53 +2941,32 @@ fn ledger_frame(
     let lim_unfitted: Vec<crate::limits::LimitRow> = snapshot
         .map(|doc| crate::limits::table_rows(doc, ascii, wide))
         .unwrap_or_default();
-    let lim_fitted: Vec<(String, Tone)> = lim_unfitted
+    let lim_fitted: Vec<FittedRow> = lim_unfitted
         .iter()
-        .map(|row| {
-            use crate::limits::LimitSpan;
-            match row.span {
-                LimitSpan::Cells => {
-                    let mut cells = vec![row.name.clone(), row.reading.clone()];
-                    let mut cuts = vec![Cut::Right, Cut::Right];
-                    if wide {
-                        cells.push(row.note.clone());
-                        cuts.push(Cut::Right);
-                    }
-                    (ledger_row(&cells, &spec_l, &cuts, ascii), row.tone)
-                }
-                LimitSpan::ReadingNote => {
-                    let merged_width = spec_l.widths[1] + 3 + spec_l.widths[2];
-                    let merged = crate::table::truncate(
-                        &format!("{}   {}", row.reading, row.note),
-                        merged_width,
-                        Cut::Right,
-                        ascii,
-                    );
-                    let merged = crate::table::pad_to(&merged, merged_width);
-                    let cells = [row.name.clone(), merged];
-                    let widths = vec![spec_l.widths[0], merged_width];
-                    let aligns = vec![Align::Left, Align::Left];
-                    let cuts = vec![Cut::Right, Cut::Right];
-                    (
-                        crate::table::body_row(
-                            &cells.iter().map(String::as_str).collect::<Vec<_>>(),
-                            &widths,
-                            &aligns,
-                            &cuts,
-                            ascii,
-                        ),
-                        row.tone,
-                    )
-                }
-                LimitSpan::All => (span_row(&row.reading, lim_outer, ascii), Tone::Text),
-            }
-        })
+        .map(|row| fit_limit_row(row, &spec_l, wide, lim_outer, ascii))
         .collect();
-    let detail_l = if focused == Pane::Limits {
+    let detail_l: Option<FittedRow> = if focused == Pane::Limits {
         snapshot
             .map(crate::limits::detail_sentences)
             .filter(|sentences| !sentences.is_empty())
-            .map(|sentences| (span_row(&sentences.join("  "), lim_outer, ascii), Tone::Dim))
+            .map(|sentences| {
+                let (text, spans) = crate::table::body_row_spans(
+                    &[vec![crate::table::CellSeg::plain(
+                        sentences.join("  "),
+                        Tone::Dim,
+                    )]],
+                    &[lim_outer.saturating_sub(4)],
+                    &[Align::Left],
+                    &[Cut::Right],
+                    ascii,
+                );
+                FittedRow {
+                    text,
+                    tone: Tone::Dim,
+                    spans,
+                    dim: false,
+                }
+            })
     } else {
         None
     };
@@ -2636,20 +3166,20 @@ fn assemble_pair_tables(
     width: usize,
     pair_left: usize,
     spec_n: &crate::ledger::Spec,
-    need_fitted: Vec<(String, Tone)>,
+    need_fitted: Vec<FittedRow>,
     cursor: usize,
-    detail_n: Option<(String, Tone)>,
+    detail_n: Option<FittedRow>,
     d_n: usize,
     n_cap: usize,
     n_take: usize,
     spec_r: &crate::ledger::Spec,
-    run_fitted: Vec<(String, Tone)>,
+    run_fitted: Vec<FittedRow>,
     run_selected: Option<usize>,
     fold_label: String,
     hidden_ended: usize,
     spec_l: &crate::ledger::Spec,
-    lim_fitted: Vec<(String, Tone)>,
-    detail_l: Option<(String, Tone)>,
+    lim_fitted: Vec<FittedRow>,
+    detail_l: Option<FittedRow>,
     d_p: usize,
     p_cap: usize,
     p_take: usize,
@@ -2707,14 +3237,8 @@ fn assemble_pair_tables(
             focused == Pane::NeedsYou,
             focused == Pane::NeedsYou,
             TableTag::Needs,
-            need_rows
-                .into_iter()
-                .map(|(text, tone)| (text, tone, false))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .enumerate()
-                .map(|(index, (text, tone, _))| (text, tone, need_selected == Some(index)))
-                .collect(),
+            need_rows,
+            need_selected,
             need_detail,
             &need_labels,
             share_needs,
@@ -2842,16 +3366,16 @@ fn assemble_pair_sides(
     pair_left: usize,
     attached_top: bool,
     spec_r: &crate::ledger::Spec,
-    run_fitted: Vec<(String, Tone)>,
+    run_fitted: Vec<FittedRow>,
     run_selected: Option<usize>,
     fold_label: String,
     hidden_ended: usize,
-    run_rows: Vec<(String, Tone)>,
+    run_rows: Vec<FittedRow>,
     above_r: usize,
     below_r: usize,
     spec_l: &crate::ledger::Spec,
-    right_detail: Option<(String, Tone)>,
-    lim_rows: Vec<(String, Tone)>,
+    right_detail: Option<FittedRow>,
+    lim_rows: Vec<FittedRow>,
     above_l: usize,
     below_l: usize,
     omit_bottom: bool,
@@ -2890,22 +3414,14 @@ fn assemble_pair_sides(
         (false, false) => vec![format!("{fold_label}  {hidden_r}")],
     };
     let right_labels = vec![scroll_label(above_l, below_l)];
-    let left: Vec<(String, Tone, bool)> = run_rows
-        .into_iter()
-        .enumerate()
-        .map(|(index, (text, tone))| (text, tone, run_selected_idx == Some(index)))
-        .collect();
-    let right: Vec<(String, Tone, bool)> = lim_rows
-        .into_iter()
-        .map(|(text, tone)| (text, tone, false))
-        .collect();
     frame.body.extend(assemble_pair(
         &frame.agents_title,
         &spec_r.widths,
         &left_header,
         focused == Pane::Agents,
         focused == Pane::Agents,
-        left,
+        run_rows,
+        run_selected_idx,
         left_detail,
         &left_labels,
         &frame.limits_title,
@@ -2913,7 +3429,8 @@ fn assemble_pair_sides(
         &right_header,
         focused == Pane::Limits,
         focused == Pane::Limits,
-        right,
+        lim_rows,
+        None,
         right_detail,
         &right_labels,
         pair_left,
@@ -2930,22 +3447,22 @@ fn assemble_stacked_tables(
     state: &HomeState,
     ascii: bool,
     spec_n: &crate::ledger::Spec,
-    need_fitted: Vec<(String, Tone)>,
+    need_fitted: Vec<FittedRow>,
     cursor: usize,
-    detail_n: Option<(String, Tone)>,
+    detail_n: Option<FittedRow>,
     d_n: usize,
     n_cap: usize,
     n_take: usize,
     spec_r: &crate::ledger::Spec,
-    run_fitted: Vec<(String, Tone)>,
+    run_fitted: Vec<FittedRow>,
     run_selected: Option<usize>,
     fold_label: String,
     hidden_ended: usize,
     r_cap: usize,
     r_take: usize,
     spec_l: &crate::ledger::Spec,
-    lim_fitted: Vec<(String, Tone)>,
-    detail_l: Option<(String, Tone)>,
+    lim_fitted: Vec<FittedRow>,
+    detail_l: Option<FittedRow>,
     d_p: usize,
     l_cap: usize,
     l_take: usize,
@@ -2983,11 +3500,8 @@ fn assemble_stacked_tables(
             focused == Pane::NeedsYou,
             focused == Pane::NeedsYou,
             TableTag::Needs,
-            need_rows
-                .into_iter()
-                .enumerate()
-                .map(|(index, (text, tone))| (text, tone, need_selected == Some(index)))
-                .collect::<Vec<_>>(),
+            need_rows,
+            need_selected,
             if d_n > 0 && n_cap > 0 { detail_n } else { None },
             &[hidden_marker(above_n + below_n)],
             false,
@@ -3034,11 +3548,8 @@ fn assemble_stacked_tables(
             focused == Pane::Agents,
             focused == Pane::Agents,
             TableTag::Agents,
-            run_rows
-                .into_iter()
-                .enumerate()
-                .map(|(index, (text, tone))| (text, tone, run_selected_idx == Some(index)))
-                .collect(),
+            run_rows,
+            run_selected_idx,
             None,
             &run_labels,
             false,
@@ -3068,10 +3579,8 @@ fn assemble_stacked_tables(
             focused == Pane::Limits,
             focused == Pane::Limits,
             TableTag::Limits,
-            lim_rows
-                .into_iter()
-                .map(|(text, tone)| (text, tone, false))
-                .collect(),
+            lim_rows,
+            None,
             if focused == Pane::Limits && l_cap > 0 {
                 detail_l
             } else {
@@ -3088,11 +3597,7 @@ fn assemble_stacked_tables(
 /// display index of the cursor row inside the window, or `None` when
 /// the window hides it (only at absurd heights, where the bottom
 /// border still names the hidden count).
-fn run_selected_index(
-    shown: &[(String, Tone)],
-    full: &[(String, Tone)],
-    cursor: usize,
-) -> Option<usize> {
+fn run_selected_index(shown: &[FittedRow], full: &[FittedRow], cursor: usize) -> Option<usize> {
     if cursor == usize::MAX || full.is_empty() {
         return None;
     }
@@ -3122,57 +3627,87 @@ fn push_peek_table(
     ascii: bool,
 ) {
     use crate::table::{
-        body_row, bottom_border, stamp_junction, top_border, top_border_attached, underline,
+        body_row_spans, bottom_border, stamp_junction, top_border, top_border_attached, underline,
+        CellSeg,
     };
     let outer = width;
     let widths = vec![outer.saturating_sub(4)];
     let title = frame.peek_title.clone();
-    let mut top = if attached {
-        top_border_attached(&title, &widths, ascii)
+    let (mut top, marks) = if attached {
+        top_border_attached(&title, &widths, hot, ascii)
     } else {
-        top_border(&title, &widths, ascii)
+        top_border(&title, &widths, hot, ascii)
     };
     if let Some(column) = junction.filter(|_| attached) {
-        top = stamp_junction(&top, column, ascii);
+        top = stamp_junction(&top, column, hot, ascii);
+    }
+    // The follow word reads its tone: `following` ok, a parked
+    // `scrolled` warn; the held word stays text. A cut title loses
+    // its suffix to the marker, so the span only reads when the
+    // finished border line still carries the words.
+    let title_tone = if hot { Tone::Accent } else { Tone::Text };
+    let mut chrome_spans: Vec<ToneSpan> = Vec::new();
+    if let Some(&(mstart, mend)) = marks.first() {
+        let suffix =
+            follow_suffix_cols(&top).filter(|(start, end, _)| *start >= mstart && *end <= mend);
+        match suffix {
+            Some((start, end, tone)) => {
+                chrome_spans.extend(ToneSpan::of(mstart, start, title_tone));
+                chrome_spans.extend(ToneSpan::of(start, end, tone));
+            }
+            None => {
+                chrome_spans.extend(ToneSpan::of(mstart, mend, title_tone));
+            }
+        }
     }
     frame.body.push(BodyLine::full(BodyHalf {
         text: top,
-        tone: Tone::Text,
+        tone: if hot { Tone::Accent } else { Tone::Border },
+        spans: chrome_spans,
         role: LineRole::Title,
         hot,
         selected: false,
+        dim: false,
         table: TableTag::Peek,
     }));
     frame.body.push(BodyLine::full(BodyHalf {
         text: underline(&widths, hot, ascii),
-        tone: Tone::Text,
+        tone: if hot { Tone::Accent } else { Tone::Border },
+        spans: Vec::new(),
         role: LineRole::Rule,
         hot,
         selected: false,
+        dim: false,
         table: TableTag::Peek,
     }));
     for row in rows {
+        let (text, spans) = body_row_spans(
+            &[vec![CellSeg::plain(row, Tone::Text)]],
+            &widths,
+            &[Align::Left],
+            &[crate::table::Cut::Right],
+            ascii,
+        );
         frame.body.push(BodyLine::full(BodyHalf {
-            text: body_row(
-                &[row.as_str()],
-                &widths,
-                &[Align::Left],
-                &[crate::table::Cut::Right],
-                ascii,
-            ),
+            text,
             tone: Tone::Text,
+            spans,
             role: LineRole::Row,
             hot,
             selected: false,
+            dim: false,
             table: TableTag::Peek,
         }));
     }
+    let (bottom, marks) = bottom_border(&[bottom_label.as_str()], &widths, hot, ascii);
     frame.body.push(BodyLine::full(BodyHalf {
-        text: bottom_border(&[bottom_label.as_str()], &widths, ascii),
-        tone: Tone::Text,
+        text: bottom,
+        tone: if hot { Tone::Accent } else { Tone::Border },
+        spans: title_spans(marks, false),
         role: LineRole::Border,
-        hot: false,
+        hot,
         selected: false,
+        dim: false,
         table: TableTag::Peek,
     }));
 }
@@ -3197,8 +3732,8 @@ fn split_title(
 /// of the cursor row inside the window, or `None` outside focus or
 /// the window.
 fn selected_in(
-    shown: &[(String, Tone)],
-    full: &[(String, Tone)],
+    shown: &[FittedRow],
+    full: &[FittedRow],
     cursor: Option<usize>,
     focused: bool,
 ) -> Option<usize> {
@@ -3207,6 +3742,19 @@ fn selected_in(
     }
     let cursor = cursor?;
     run_selected_index(shown, full, cursor)
+}
+
+/// Whole-tone rows as unspanned fitted rows: the narrow tiers keep
+/// their one tone per row and the painter shares one model.
+fn fitted_plain(rows: Vec<(String, Tone)>) -> Vec<FittedRow> {
+    rows.into_iter()
+        .map(|(text, tone)| FittedRow {
+            text,
+            tone,
+            spans: Vec::new(),
+            dim: false,
+        })
+        .collect()
 }
 
 /// The narrow Home (below 60 columns): the unboxed Needs-you and
@@ -3268,19 +3816,9 @@ fn narrow_frame(
     // The Limits ledger table below the lists.
     let spec_l = crate::ledger::limits_spec(width, false);
     let lim_unfitted = crate::limits::table_rows(doc, ascii, false);
-    let lim_fitted: Vec<(String, Tone)> = lim_unfitted
+    let lim_fitted: Vec<FittedRow> = lim_unfitted
         .iter()
-        .map(|row| {
-            use crate::limits::LimitSpan;
-            match row.span {
-                LimitSpan::All => (span_row(&row.reading, width, ascii), Tone::Text),
-                _ => {
-                    let cells = vec![row.name.clone(), row.reading.clone()];
-                    let cuts = vec![Cut::Right, Cut::Right];
-                    (ledger_row(&cells, &spec_l, &cuts, ascii), row.tone)
-                }
-            }
-        })
+        .map(|row| fit_limit_row(row, &spec_l, false, width, ascii))
         .collect();
     let lim_detail = if focused == Pane::Limits {
         narrow_lim_detail(doc, width, ascii)
@@ -3337,8 +3875,8 @@ fn narrow_frame(
             format!("{need_title} {label_n}")
         };
         let need_sel = selected_in(
-            &need_shown,
-            &need_rows,
+            &fitted_plain(need_shown.clone()),
+            &fitted_plain(need_rows.clone()),
             need_cursor,
             focused == Pane::NeedsYou,
         );
@@ -3370,8 +3908,8 @@ fn narrow_frame(
             format!("{agent_title} {label_a}")
         };
         let agent_sel = selected_in(
-            &agent_shown,
-            &agent_rows,
+            &fitted_plain(agent_shown.clone()),
+            &fitted_plain(agent_rows.clone()),
             agent_cursor,
             focused == Pane::Agents,
         );
@@ -3411,10 +3949,8 @@ fn narrow_frame(
             hot,
             hot,
             TableTag::Limits,
-            lim_shown
-                .into_iter()
-                .map(|(text, tone)| (text, tone, false))
-                .collect(),
+            lim_shown,
+            None,
             if d_l > 0 && cap_of[2] > 0 {
                 lim_detail
             } else {
@@ -3429,12 +3965,27 @@ fn narrow_frame(
 
 /// The Limits detail line for the narrow pane: the `so_what`
 /// sentences, so the focused foot still names them.
-fn narrow_lim_detail(doc: &Snapshot, width: usize, ascii: bool) -> Option<(String, Tone)> {
+fn narrow_lim_detail(doc: &Snapshot, width: usize, ascii: bool) -> Option<FittedRow> {
     let sentences = crate::limits::detail_sentences(doc);
     if sentences.is_empty() {
         return None;
     }
-    Some((span_row(&sentences.join("  "), width, ascii), Tone::Dim))
+    let (text, spans) = crate::table::body_row_spans(
+        &[vec![crate::table::CellSeg::plain(
+            sentences.join("  "),
+            Tone::Dim,
+        )]],
+        &[width.saturating_sub(4)],
+        &[Align::Left],
+        &[Cut::Right],
+        ascii,
+    );
+    Some(FittedRow {
+        text,
+        tone: Tone::Dim,
+        spans,
+        dim: false,
+    })
 }
 
 /// Push one narrow unboxed block: the title, the heavy rule while
@@ -3450,31 +4001,49 @@ fn push_narrow_block(
     width: usize,
     ascii: bool,
 ) {
+    // The narrow tiers stay whole-tone (the narrow-width ticket owns
+    // their per-cell pass): rows convert to unspanned fitted rows at
+    // the boundary, so the painter shares one model.
+    let rows: Vec<FittedRow> = rows
+        .into_iter()
+        .map(|(text, tone)| FittedRow {
+            text,
+            tone,
+            spans: Vec::new(),
+            dim: false,
+        })
+        .collect();
     frame.body.push(BodyLine::full(BodyHalf {
         text: title.to_string(),
         tone: Tone::Text,
+        spans: Vec::new(),
         role: LineRole::Title,
         hot,
         selected: false,
+        dim: false,
         table: tag,
     }));
     if hot {
         frame.body.push(BodyLine::full(BodyHalf {
             text: focus_rule(width, ascii),
-            tone: Tone::Text,
+            tone: Tone::Accent,
+            spans: Vec::new(),
             role: LineRole::Rule,
             hot,
             selected: false,
+            dim: false,
             table: tag,
         }));
     }
-    for (index, (text, tone)) in rows.into_iter().enumerate() {
+    for (index, row) in rows.into_iter().enumerate() {
         frame.body.push(BodyLine::full(BodyHalf {
-            text,
-            tone,
+            text: row.text,
+            tone: row.tone,
+            spans: row.spans,
             role: LineRole::Row,
             hot,
             selected: selected == Some(index),
+            dim: row.dim,
             table: tag,
         }));
     }
@@ -3516,9 +4085,11 @@ pub fn home_lines(
     ascii: bool,
     peek: &[String],
     highlight: &str,
+    coloured: bool,
 ) -> Vec<String> {
     home_lines_with_scroll(
         state, snapshot, selected, age_s, outage, width, height, ascii, peek, 0, highlight,
+        coloured,
     )
 }
 
@@ -3538,6 +4109,7 @@ pub fn home_lines_with_scroll(
     peek: &[String],
     peek_scroll: usize,
     highlight: &str,
+    coloured: bool,
 ) -> Vec<String> {
     if breakpoint(width, height) == Breakpoint::TooSmall {
         return vec![words::too_small_line(width, height)];
@@ -3557,6 +4129,7 @@ pub fn home_lines_with_scroll(
         peek,
         peek_scroll,
         highlight,
+        coloured,
     )
     .flatten()
 }
@@ -3572,8 +4145,11 @@ pub fn home_plain_lines(
     age_s: u64,
     outage: crate::render::Outage<'_>,
     ascii: bool,
+    coloured: bool,
 ) -> Vec<String> {
-    home_plain_lines_at_width(state, snapshot, selected, age_s, outage, 80, ascii)
+    home_plain_lines_at_width(
+        state, snapshot, selected, age_s, outage, 80, ascii, coloured,
+    )
 }
 
 /// The `--plain` assembly at one width: the sweep compares the tall
@@ -3588,6 +4164,7 @@ pub fn home_plain_lines_at_width(
     outage: crate::render::Outage<'_>,
     width: u16,
     ascii: bool,
+    coloured: bool,
 ) -> Vec<String> {
     home_frame(
         state,
@@ -3600,6 +4177,7 @@ pub fn home_plain_lines_at_width(
         ascii,
         &[],
         "",
+        coloured,
     )
     .flatten_without_hint()
 }
@@ -3808,27 +4386,27 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
-            frame.header[0],
+            frame.header[0].text,
             "host-1  Cannot reach the server; showing data from 40 s ago."
         );
-        assert_eq!(frame.header_tones[0], Tone::Err);
+        assert_eq!(frame.header[0].tone, Tone::Err);
         assert_eq!(
             frame
                 .header
                 .iter()
-                .filter(|line| line.contains(words::CANNOT_REACH))
+                .filter(|line| line.text.contains(words::CANNOT_REACH))
                 .count(),
             1,
             "the outage reads once, got {:?}",
             frame.header
         );
         assert!(
-            frame
-                .header
-                .iter()
-                .any(|line| line.contains("7 things need you (2 running, 1 waiting, 1 held).")),
+            frame.header.iter().any(|line| line
+                .text
+                .contains("7 things need you (2 running, 1 waiting, 1 held).")),
             "the verdict stays, got {:?}",
             frame.header
         );
@@ -3847,10 +4425,11 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
-        assert_eq!(live.header_tones[0], Tone::Text);
+        assert_eq!(live.header[0].tone, Tone::Dim);
         assert!(
-            !live.header[0].contains(words::CANNOT_REACH),
+            !live.header[0].text.contains(words::CANNOT_REACH),
             "a live read names no outage, got {:?}",
             live.header
         );
@@ -3880,28 +4459,29 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
-            frame.header[0],
+            frame.header[0].text,
             "Cannot reach the server at 127.0.0.1:8420; retrying in 2 s."
         );
-        assert_eq!(frame.header_tones[0], Tone::Err);
+        assert_eq!(frame.header[0].tone, Tone::Err);
         assert_eq!(
             frame
                 .header
                 .iter()
-                .filter(|line| line.contains(words::CANNOT_REACH_AT))
+                .filter(|line| line.text.contains(words::CANNOT_REACH_AT))
                 .count(),
             1,
             "the outage reads once, got {:?}",
             frame.header
         );
         assert!(
-            frame.header.contains(&words::TUNNEL_HINT.to_string()),
+            frame.header_text().contains(words::TUNNEL_HINT),
             "the body says what to do, got {:?}",
             frame.header
         );
-        let body = frame.header.join("\n")
+        let body = frame.header_text()
             + &frame.needs_block().join("\n")
             + &frame.agents_block().join("\n");
         assert!(
@@ -3927,11 +4507,76 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(
-            !live.header[0].contains(words::CANNOT_REACH_AT),
+            !live.header[0].text.contains(words::CANNOT_REACH_AT),
             "waiting names no outage, got {:?}",
             live.header
+        );
+    }
+
+    #[test]
+    fn the_help_overlay_names_the_detected_colour() {
+        // The `?` overlay ends with the detected colour line, so the
+        // operator sees what the startup picked.
+        let doc = fixture_doc();
+        let state = HomeState {
+            show_help: true,
+            help_color: "colour: 16 (COLORTERM unset), theme dark".to_string(),
+            ..HomeState::default()
+        };
+        let frame = home_frame(
+            &state,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            80,
+            24,
+            false,
+            &[],
+            "",
+            true,
+        );
+        let header = frame.header_text();
+        assert!(
+            header.contains("every version 1 key"),
+            "help still shows its keys, got {header:?}"
+        );
+        assert_eq!(
+            frame.header.last().map(|line| line.text.as_str()),
+            Some("colour: 16 (COLORTERM unset), theme dark"),
+            "the colour line closes the overlay, got {header:?}"
+        );
+        assert_eq!(
+            frame.header.last().map(|line| line.tone),
+            Some(Tone::Dim),
+            "the colour line reads dim"
+        );
+        // Without a detection there is no colour line: the overlay
+        // is the help text plus the hint bar only.
+        let state = HomeState {
+            show_help: true,
+            ..HomeState::default()
+        };
+        let frame = home_frame(
+            &state,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            80,
+            24,
+            false,
+            &[],
+            "",
+            true,
+        );
+        assert!(
+            !frame.header_text().contains("colour:"),
+            "no detection names no colour, got {:?}",
+            frame.header_text()
         );
     }
 
@@ -3955,8 +4600,9 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
-        let header = frame.header.join("\n");
+        let header = frame.header_text();
         assert_eq!(
             header.matches(words::CANNOT_REACH).count(),
             1,
@@ -3990,8 +4636,9 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
-        let header = frame.header.join("\n");
+        let header = frame.header_text();
         assert_eq!(
             header.matches(words::CANNOT_REACH_AT).count(),
             1,
@@ -4146,23 +4793,58 @@ mod tests {
         let doc = fixture_doc();
         let mut state = state_on_agents();
         let mut selected = Some("agent-a9".to_string());
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-b2"));
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveUp, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveUp,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-a9"));
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveUp, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveUp,
+            &[],
+            true,
+        );
         assert_eq!(
             selected.as_deref(),
             Some("agent-a9"),
             "motions clamp at the first row"
         );
-        on_action(&mut state, &mut selected, Some(&doc), Action::LastRow, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::LastRow,
+            &[],
+            true,
+        );
         assert_eq!(
             selected.as_deref(),
             Some("agent-a8"),
             "ended rows stay folded"
         );
-        on_action(&mut state, &mut selected, Some(&doc), Action::FirstRow, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FirstRow,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-a9"));
     }
 
@@ -4177,6 +4859,7 @@ mod tests {
             Some(&doc),
             Action::MoveCount(2),
             &[],
+            true,
         );
         assert_eq!(selected.as_deref(), Some("agent-a1"));
         on_action(
@@ -4185,16 +4868,31 @@ mod tests {
             Some(&doc),
             Action::MoveCount(-2),
             &[],
+            true,
         );
         assert_eq!(selected.as_deref(), Some("agent-a9"));
         state.view_height = 4;
-        on_action(&mut state, &mut selected, Some(&doc), Action::HalfDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::HalfDown,
+            &[],
+            true,
+        );
         assert_eq!(
             selected.as_deref(),
             Some("agent-a1"),
             "half of 4 rows is two"
         );
-        on_action(&mut state, &mut selected, Some(&doc), Action::HalfUp, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::HalfUp,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-a9"));
     }
 
@@ -4204,11 +4902,25 @@ mod tests {
         let mut state = HomeState::default();
         assert_eq!(state.focus, Pane::NeedsYou);
         let mut selected = Some("agent-a9".to_string());
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
         assert_eq!(state.need_cursor, 1, "needs-you moves on its pane");
         assert_eq!(selected.as_deref(), Some("agent-a9"), "agents stay put");
         state.focus = Pane::Peek;
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
         assert_eq!(state.need_cursor, 1, "peek scrolling belongs to T3");
     }
 
@@ -4233,6 +4945,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Agents);
         on_action(
@@ -4241,6 +4954,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Limits);
         on_action(
@@ -4249,6 +4963,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
         on_action(
@@ -4257,6 +4972,7 @@ mod tests {
             Some(&doc),
             Action::FocusPrev,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Limits);
         on_action(
@@ -4265,6 +4981,7 @@ mod tests {
             Some(&doc),
             Action::FocusPrev,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Agents, "`h` steps focus back");
         on_action(
@@ -4273,6 +4990,7 @@ mod tests {
             Some(&doc),
             Action::JumpNeeds,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
         on_action(
@@ -4281,6 +4999,7 @@ mod tests {
             Some(&doc),
             Action::JumpAgents,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Agents);
         // A closed pane hides from the focus order: `gp` stays
@@ -4291,6 +5010,7 @@ mod tests {
             Some(&doc),
             Action::JumpPeek,
             closed,
+            true,
         );
         assert_eq!(
             state.focus,
@@ -4303,6 +5023,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::Limits);
         // Open, Tab cycles through the peek pane and `gp` lands it.
@@ -4318,6 +5039,7 @@ mod tests {
             Some(&doc),
             Action::JumpPeek,
             &peek_open,
+            true,
         );
         assert_eq!(state.focus, Pane::Peek, "`gp` jumps to the open pane");
         on_action(
@@ -4326,6 +5048,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             &peek_open,
+            true,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
         on_action(
@@ -4334,6 +5057,7 @@ mod tests {
             Some(&doc),
             Action::FocusPrev,
             &peek_open,
+            true,
         );
         assert_eq!(state.focus, Pane::Peek);
         on_action(
@@ -4342,6 +5066,7 @@ mod tests {
             Some(&doc),
             Action::FocusPrev,
             &peek_open,
+            true,
         );
         assert_eq!(state.focus, Pane::Limits);
         // Even from an undrawn pane Tab recovers to a drawn one.
@@ -4352,6 +5077,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             closed,
+            true,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
     }
@@ -4386,7 +5112,7 @@ mod tests {
                     Action::JumpPeek,
                     Action::FocusNext,
                 ] {
-                    on_action(&mut state, &mut selected, Some(&doc), action, peek);
+                    on_action(&mut state, &mut selected, Some(&doc), action, peek, true);
                     let frame = home_frame(
                         &state,
                         Some(&doc),
@@ -4398,6 +5124,7 @@ mod tests {
                         false,
                         peek,
                         "",
+                        true,
                     );
                     let rules = usize::from(frame.needs_heavy)
                         + usize::from(frame.agents_heavy)
@@ -4447,6 +5174,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             frame.flatten().len(),
@@ -4478,6 +5206,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             let rules = usize::from(frame.needs_heavy)
                 + usize::from(frame.agents_heavy)
@@ -4649,12 +5378,12 @@ mod tests {
                     let first = half.text.chars().next().unwrap_or(' ');
                     let last = half.text.chars().next_back().unwrap_or(' ');
                     assert!(
-                        matches!(first, '┌' | '├' | '┝' | '└' | '│'),
+                        matches!(first, '┌' | '┏' | '├' | '┝' | '└' | '┗' | '│'),
                         "{tag}: the box opens on an edge, got {:?}",
                         half.text
                     );
                     assert!(
-                        matches!(last, '┐' | '┤' | '┥' | '┘' | '│'),
+                        matches!(last, '┐' | '┓' | '┤' | '┥' | '┘' | '┛' | '│'),
                         "{tag}: the box closes on an edge, got {:?}",
                         half.text
                     );
@@ -4700,7 +5429,7 @@ mod tests {
             let last = text.chars().next_back().unwrap_or(' ');
             match role {
                 LineRole::Title => assert!(
-                    matches!(first, '┌' | '├') && matches!(last, '┐' | '┤'),
+                    matches!(first, '┌' | '┏' | '├' | '┝') && matches!(last, '┐' | '┓' | '┤' | '┥'),
                     "{tag}: a title opens the corners, got {text:?}"
                 ),
                 LineRole::Header | LineRole::Row | LineRole::Detail => assert!(
@@ -4712,7 +5441,7 @@ mod tests {
                     "{tag}: a rule closes the columns, got {text:?}"
                 ),
                 LineRole::Border => assert!(
-                    first == '└' && last == '┘',
+                    matches!(first, '└' | '┗') && matches!(last, '┘' | '┛'),
                     "{tag}: a border closes the box, got {text:?}"
                 ),
             }
@@ -5141,6 +5870,7 @@ mod tests {
             &peek,
             peek_scroll,
             "",
+            true,
         );
         let tag = format!(
             "{name} {width}x{height} {focus:?} cursor={need_cursor} selected={selected:?} \
@@ -5229,6 +5959,7 @@ mod tests {
                                 false,
                                 &[],
                                 "",
+                                true,
                             );
                             let tag = format!("{name} {width}x{height} {focus:?}");
                             assert!(
@@ -5407,6 +6138,7 @@ mod tests {
                             &[],
                             0,
                             "",
+                            true,
                         );
                         let live = frame.flatten();
                         // A fitting frame shows every row with no
@@ -5435,6 +6167,7 @@ mod tests {
                             crate::render::Outage::Live { read_s: None },
                             width,
                             ascii,
+                            true,
                         );
                         assert_eq!(
                             plain,
@@ -5468,10 +6201,20 @@ mod tests {
         let right = vec![14usize, 18];
         let left_outer = 12 + 8 + 15 + 3 * 3 + 1;
         let lines = vec![
-            pair_top("Running now (4)", &left, "Limits", &right, true, false),
+            pair_top(
+                "Running now (4)",
+                &left,
+                "Limits",
+                &right,
+                true,
+                false,
+                false,
+                false,
+            )
+            .0,
             pair_underline(&left, &right, false, false, false),
             pair_underline(&left, &right, true, false, false),
-            pair_bottom(&["1 more"], &left, &["2 more"], &right, false),
+            pair_bottom(&["1 more"], &left, &["2 more"], &right, false, false, false).0,
         ];
         for line in &lines {
             let (first, second) = split_pair(line, left_outer);
@@ -5549,6 +6292,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             let text = frame.flatten().join("\n");
             assert!(
@@ -5581,6 +6325,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             frame.agents_title, "Running now (0)",
@@ -5606,6 +6351,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             frame.agents_title, "Running now",
@@ -5631,6 +6377,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             frame.needs_title, "Needs you",
@@ -5667,8 +6414,9 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
-            let header = frame.header.join("\n");
+            let header = frame.header_text();
             assert_eq!(
                 header.matches("Loop running").count(),
                 1,
@@ -5720,6 +6468,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert_eq!(
@@ -5744,10 +6493,10 @@ mod tests {
         state.view_width = 80;
         state.view_height = 24;
         state.focus = Pane::NeedsYou;
-        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[]);
+        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[], true);
         assert_eq!(state.focus, Pane::NeedsYou, "a drawn focus stays");
         state.focus = Pane::Peek;
-        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[]);
+        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[], true);
         assert_eq!(
             state.focus,
             Pane::NeedsYou,
@@ -5766,23 +6515,23 @@ mod tests {
         state.view_width = 80;
         state.view_height = 24;
         assert!(
-            limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[]),
+            limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
             "the fixture draws Limits at 80x24"
         );
         state.view_width = 60;
         state.view_height = 20;
         assert!(
-            limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[]),
+            limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
             "60x20 keeps the Limits title, rule and a meter row"
         );
         state.view_width = 40;
         state.view_height = 12;
         assert!(
-            !limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[]),
+            !limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
             "40x12 hides Limits entirely"
         );
         assert!(
-            !limits_takes_focus(&state, None, None, &[]),
+            !limits_takes_focus(&state, None, None, &[], true),
             "no snapshot draws no Limits"
         );
     }
@@ -5801,6 +6550,7 @@ mod tests {
             Some(&doc),
             Action::FoldEnded,
             &[],
+            true,
         );
         let open = home_agents_block(&state, &doc, None, fixture_now(&doc), false, false);
         assert!(open.join("\n").contains("ended repo-a#40"), "got {open:?}");
@@ -6361,7 +7111,14 @@ mod tests {
         let mut state = state_on_agents();
         state.fold_ended = false;
         let mut selected = Some("agent-same".to_string());
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-same"));
         assert_eq!(
             need_enter_target(Some(&doc), 0, false),
@@ -6375,7 +7132,14 @@ mod tests {
         let doc = fixture_doc();
         let mut state = HomeState::default();
         let mut selected = None;
-        on_action(&mut state, &mut selected, Some(&doc), Action::Help, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::Help,
+            &[],
+            true,
+        );
         assert!(state.show_help);
         let shown = home_lines(
             &state,
@@ -6388,12 +7152,20 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(shown.contains("every version 1 key"), "got {shown:?}");
         assert!(shown.contains("refetch"), "got {shown:?}");
         assert!(shown.contains(&hint_bar(state.focus, Some(words::DETAILS_WORD))));
-        on_action(&mut state, &mut selected, Some(&doc), Action::Help, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::Help,
+            &[],
+            true,
+        );
         assert!(!state.show_help);
     }
 
@@ -6412,10 +7184,13 @@ mod tests {
             "1 reading too old to trust",
             "1 ticket held",
         ] {
-            assert!(line.contains(chip), "chip row names {chip:?}, got {line:?}");
+            assert!(
+                line.text.contains(chip),
+                "chip row names {chip:?}, got {line:?}"
+            );
         }
         assert!(
-            !line.contains("Loop running"),
+            !line.text.contains("Loop running"),
             "the loop chip stays on the title row, got {line:?}"
         );
         let mut paused = fixture_doc();
@@ -6438,7 +7213,7 @@ mod tests {
             "1 reading too old to trust",
             "1 ticket held",
         ] {
-            let found = line.find(chip).expect("verdict chip placed");
+            let found = line.text.find(chip).expect("verdict chip placed");
             assert!(found >= at, "chip row keeps document order, got {line:?}");
             at = found;
         }
@@ -6456,7 +7231,7 @@ mod tests {
         assert_eq!(loop_chip(&doc), Some(words::LOOP_PAUSED.to_string()));
         let line = chips_row(&doc, false).expect("verdict chips still draw");
         assert!(
-            line.contains("1 ticket held"),
+            line.text.contains("1 ticket held"),
             "the chip row keeps its verdict chips, got {line:?}"
         );
     }
@@ -6474,7 +7249,7 @@ mod tests {
         assert_eq!(loop_chip(&doc), Some(words::LOOP_PAUSED.to_string()));
         let line = chips_row(&doc, false).expect("verdict chips still draw");
         assert!(
-            line.contains("1 ticket held"),
+            line.text.contains("1 ticket held"),
             "the chip row keeps its verdict chips, got {line:?}"
         );
     }
@@ -6496,11 +7271,11 @@ mod tests {
         assert_eq!(loop_chip(&doc), Some(words::LOOP_PAUSED.to_string()));
         let line = chips_row(&doc, false).expect("known chips still draw");
         assert!(
-            line.contains("1 ticket held"),
+            line.text.contains("1 ticket held"),
             "the known chips survive the unknown tones, got {line:?}"
         );
         assert!(
-            !line.contains("brand-new") && !line.contains("no tone"),
+            !line.text.contains("brand-new") && !line.text.contains("no tone"),
             "an unknown tone stays off the screen, got {line:?}"
         );
     }
@@ -6524,11 +7299,11 @@ mod tests {
         }
         let line = chips_row(&doc, false).expect("verdict chips still draw");
         assert!(
-            !line.contains(words::LOOP_PAUSED),
+            !line.text.contains(words::LOOP_PAUSED),
             "the pause stays off the chip row, got {line:?}"
         );
         assert!(
-            line.contains("1 ticket held"),
+            line.text.contains("1 ticket held"),
             "held-ticket chips keep their place, got {line:?}"
         );
         let frame = home_frame(
@@ -6542,8 +7317,9 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
-        let header = frame.header.join("\n");
+        let header = frame.header_text();
         assert_eq!(
             header.matches(words::LOOP_PAUSED).count(),
             1,
@@ -6567,7 +7343,7 @@ mod tests {
         assert_eq!(loop_chip(&doc), Some(words::LOOP_PAUSED.to_string()));
         let line = chips_row(&doc, false).expect("verdict chips still draw");
         assert!(
-            !line.contains(words::LOOP_FROZEN),
+            !line.text.contains(words::LOOP_FROZEN),
             "frozen names the pause once, got {line:?}"
         );
     }
@@ -6594,7 +7370,7 @@ mod tests {
             "blank verdict texts add no chip, got {line:?} vs {plain:?}"
         );
         assert!(
-            line.contains("1 ticket held"),
+            line.text.contains("1 ticket held"),
             "real chips keep their place, got {line:?}"
         );
     }
@@ -6612,7 +7388,7 @@ mod tests {
             item.do_ = None;
         }
         assert!(
-            crate::ledger::needs_detail(&needs_items(&doc)[1]).is_none(),
+            crate::ledger::needs_detail(&needs_items(&doc)[1], false, true).is_none(),
             "the item carries no why, do or options"
         );
         let mut state = HomeState::default();
@@ -6628,6 +7404,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let needs = frame.needs_block().join("\n");
         assert!(
@@ -6649,7 +7426,7 @@ mod tests {
         }
         let line = chips_row(&doc, false).expect("running loop chips a line");
         assert!(
-            line.contains(words::LOOP_PAUSED),
+            line.text.contains(words::LOOP_PAUSED),
             "no derived chip means no skip, got {line:?}"
         );
     }
@@ -6715,6 +7492,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert_eq!(
@@ -6893,6 +7671,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             let text = shown.join("\n");
             assert!(
@@ -6934,6 +7713,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             let selected = table_selected(&frame, TableTag::Agents);
             assert_eq!(
@@ -6967,6 +7747,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(
@@ -6984,6 +7765,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(frame.needs_heavy);
         assert!(!frame.agents_heavy);
@@ -7019,6 +7801,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(frame.agents_heavy);
         assert!(!frame.needs_heavy);
@@ -7033,6 +7816,7 @@ mod tests {
             true,
             &[],
             "",
+            true,
         );
         assert!(
             table_rule(&ascii, TableTag::Agents).contains('='),
@@ -7050,6 +7834,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(
@@ -7090,6 +7875,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(
@@ -7111,6 +7897,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let top_selected = table_selected(&top_frame, TableTag::Needs);
         assert_eq!(
@@ -7119,7 +7906,14 @@ mod tests {
             "cursor 0 selects one row, got {top_selected:?}"
         );
         for _ in 0..6 {
-            on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+            on_action(
+                &mut state,
+                &mut selected,
+                Some(&doc),
+                Action::MoveDown,
+                &[],
+                true,
+            );
         }
         assert_eq!(state.need_cursor, 6);
         let scrolled = home_lines(
@@ -7133,6 +7927,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(
@@ -7154,6 +7949,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let scrolled_selected = table_selected(&scrolled_frame, TableTag::Needs);
         assert_eq!(
@@ -7204,6 +8000,7 @@ mod tests {
                         &peek,
                         scroll,
                         "",
+                        true,
                     )
                 };
                 let head = build(0);
@@ -7313,6 +8110,7 @@ mod tests {
                 &peek,
                 scroll,
                 "",
+                true,
             )
         };
         let head = build(0);
@@ -7364,6 +8162,7 @@ mod tests {
             &peek,
             0,
             "",
+            true,
         );
         assert!(
             !frame.peek_title.is_empty(),
@@ -7417,6 +8216,7 @@ mod tests {
                 &peek,
                 0,
                 "",
+                true,
             );
             let tag = format!("120x40 ascii={ascii}");
             // The pair draws with no bottom border of its own: the
@@ -7490,6 +8290,7 @@ mod tests {
                 false,
                 lines,
                 "",
+                true,
             );
             eprintln!("N {width}x{height} {focus:?} fold={fold} {peek}: flat={} needs={} agents={} limits={} peek={} rules={}{}{}{} titles=[{:?}][{:?}][{:?}][{:?}]",
                 frame.flatten().len(),
@@ -7523,6 +8324,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(
             frame.body.iter().any(|line| line.halves.len() == 2),
@@ -7590,6 +8392,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(small.flatten().len(), 20, "no blank row at 60x20");
         assert_eq!(
@@ -7644,6 +8447,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(
@@ -7656,7 +8460,14 @@ mod tests {
         );
         // The window never splits a row: moving the selection down
         // brings the next whole row into view.
-        on_action(&mut state, &mut selected, Some(&doc), Action::MoveDown, &[]);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
         assert_eq!(selected.as_deref(), Some("agent-b2"));
         let scrolled = home_lines(
             &state,
@@ -7669,6 +8480,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(scrolled.contains("repo-b#7"), "got {scrolled:?}");
@@ -7692,6 +8504,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             shown,
@@ -7718,6 +8531,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert!(
             !frame.needs_title.is_empty(),
@@ -7847,6 +8661,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         assert!(shown.contains("pickoption"), "got {shown:?}");
@@ -7938,6 +8753,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         )
         .join("\n");
         for banned in words::BANNED {
@@ -7984,6 +8800,7 @@ mod tests {
                             false,
                             lines,
                             "",
+                            true,
                         );
                         let tag = format!("{width}x{height} fold={fold} {kind} open={open}");
                         let needs = frame.needs_block().join("\n");
@@ -8053,6 +8870,7 @@ mod tests {
                     false,
                     peek,
                     "",
+                    true,
                 );
                 let tag = format!("60x20 fold={fold} {kind} open");
                 assert_eq!(
@@ -8144,6 +8962,7 @@ mod tests {
             false,
             &peek,
             "",
+            true,
         );
         assert_eq!(frame.flatten().len(), 20, "no blank row and no overflow");
         let needs = frame.needs_block().join("\n");
@@ -8190,6 +9009,7 @@ mod tests {
             false,
             &peek,
             "",
+            true,
         );
         assert!(
             table_content_rows(&frame, TableTag::Limits).is_empty(),
@@ -8210,6 +9030,7 @@ mod tests {
                 false,
                 &peek,
                 "",
+                true,
             );
             let rules = usize::from(frame.needs_heavy)
                 + usize::from(frame.agents_heavy)
@@ -8224,6 +9045,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             &peek,
+            true,
         );
         assert_eq!(
             state.focus,
@@ -8237,6 +9059,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             &peek,
+            true,
         );
         assert_eq!(state.focus, Pane::NeedsYou);
         one_rule(&state);
@@ -8246,6 +9069,7 @@ mod tests {
             Some(&doc),
             Action::FocusNext,
             &peek,
+            true,
         );
         assert_eq!(state.focus, Pane::Agents);
         one_rule(&state);
@@ -8279,6 +9103,7 @@ mod tests {
                 false,
                 lines,
                 "",
+                true,
             );
             assert_eq!(
                 frame.flatten().len(),
@@ -8398,6 +9223,7 @@ mod tests {
                     false,
                     &peek,
                     "",
+                    true,
                 );
                 let rules = usize::from(frame.needs_heavy)
                     + usize::from(frame.agents_heavy)
@@ -8452,6 +9278,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             assert!(
                 frame.peek_title.is_empty() && table_rows(&frame, TableTag::Peek).is_empty(),
@@ -8507,6 +9334,7 @@ mod tests {
                                 false,
                                 peek,
                                 "",
+                                true,
                             );
                             let tag = format!("{width}x{height} {focus:?} fold={fold} {kind}");
                             let halves: Vec<_> = frame
