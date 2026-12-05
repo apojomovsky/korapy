@@ -545,11 +545,26 @@ fn role_part(role: &str, count: u64) -> String {
 
 /// Whether a row reads as running long on screen: the server's
 /// verdict holds only for live rows, so a stale verdict on an
-/// ended, failed or lost row never marks the run time, the spans
-/// or the header tally. One predicate for every reader, so the
-/// three can never disagree again.
+/// ended, failed or lost row never marks the run time, the spans,
+/// the detail clause or the header tally. One predicate for every
+/// row reader, so the mark, the spans, the detail clause and the
+/// header backstop can never disagree again.
 fn is_running_long(line: &AgentLine) -> bool {
     line.long && line.live
+}
+
+/// The server's running-long tally from `agents_summary.long`: the
+/// count of running and quiet rows the server marked long, so the
+/// header reads the tally instead of counting rows. `None` when the
+/// snapshot carries no usable tally (a server without it, or the
+/// error body the agents rows never built under), so the header
+/// falls back to the live-row count instead of dropping the clause
+/// on older schemas.
+fn summary_longs(snapshot: &Snapshot) -> Option<u64> {
+    match &snapshot.agents_summary {
+        Some(Section::Data(value)) => value.get("long").and_then(tally_count),
+        _ => None,
+    }
 }
 
 /// The header counts line: `3 of 6 slots | 2 workers, 1 reviewer
@@ -557,13 +572,18 @@ fn is_running_long(line: &AgentLine) -> bool {
 /// projects follow the same order. The TUI counts nothing itself:
 /// roles come from `agents_summary.by_role`, projects from
 /// `capacity.by_project`, the leading total sums the role counts,
-/// and the cap reads `capacity.total_cap`. A part the snapshot does
+/// the running-long clause reads `agents_summary.long`, and the cap
+/// reads `capacity.total_cap`. A part the snapshot does
 /// not carry is simply left out: no cap reads `3 agents | ...`, no
 /// summary reads the slots only (`2 of 6 slots`), and neither reads
-/// just the running-long clause (or nothing at all). Live rows the
-/// server marks running-long append `▲ 2 running long` (`^` under
-/// `--ascii`); an ended row keeps a stale verdict out of the tally,
-/// and with no live long row the line carries no such clause.
+/// just the running-long clause (or nothing at all). The clause
+/// reads `agents_summary.long`, which the server counts over running
+/// and quiet rows only: a live row the server marks running-long
+/// appends `▲ 2 running long` (`^` under `--ascii`); an ended,
+/// failed or lost row never joins it, and with no running-long row
+/// the line carries no such clause. A snapshot from a server without
+/// the tally falls back to counting live rows the server marks
+/// running-long.
 pub fn header_line(snapshot: &Snapshot, ascii: bool) -> String {
     let roles = summary_roles(snapshot);
     let cap = host_cap(snapshot);
@@ -604,10 +624,13 @@ pub fn header_line(snapshot: &Snapshot, ascii: bool) -> String {
             );
         }
     }
-    let longs = build_lines(snapshot)
-        .iter()
-        .filter(|line| is_running_long(line))
-        .count();
+    let longs = match summary_longs(snapshot) {
+        Some(longs) => longs as usize,
+        None => build_lines(snapshot)
+            .iter()
+            .filter(|line| is_running_long(line))
+            .count(),
+    };
     if longs > 0 {
         let mark = if ascii { "^" } else { "▲" };
         parts.push(format!("{mark} {longs} running long"));
@@ -1008,8 +1031,9 @@ fn divider_text(status: &str, count: usize, ascii: bool) -> String {
 /// the typical time only when the server sends one). A lost, failed
 /// or ended row names its status word and when it was last seen
 /// (from the snapshot's own clock, `?` with no reading). The
-/// running-long clause reads only when the server sends the
-/// verdict, so it stays out on older schemas.
+/// running-long clause reads only for a live row the server marks
+/// long, so it stays out on older schemas and off ended, failed
+/// and lost rows.
 pub fn detail_line(selected: Option<&AgentLine>, now: Option<f64>, ascii: bool) -> Option<String> {
     let line = selected?;
     if line.live {
@@ -1019,7 +1043,7 @@ pub fn detail_line(selected: Option<&AgentLine>, now: Option<f64>, ascii: bool) 
             line.doing.clone()
         };
         let mut out = String::new();
-        if line.long {
+        if is_running_long(line) {
             out.push_str("why running long");
             if let Some(typical) = line.typical_s.filter(|t| t.is_finite() && *t >= 0.0) {
                 let roles = if line.role.contains(' ') {
@@ -2587,6 +2611,7 @@ mod tests {
         );
         doc.agents_summary = Some(Section::Data(serde_json::json!({
             "by_role": {"worker": 2},
+            "long": 1,
         })));
         doc.capacity = Some(Section::Data(serde_json::json!({
             "total_cap": 10,
@@ -2678,6 +2703,104 @@ mod tests {
                 "{id} carries no long mark on its run time"
             );
         }
+    }
+
+    #[test]
+    fn the_header_reads_the_server_long_tally_not_the_rows() {
+        // The clause reads `agents_summary.long` verbatim: the server
+        // counts running and quiet rows only, so the header trusts its
+        // tally even when the rows at hand disagree. Two with no long
+        // row still reads two; zero with a live long row reads no
+        // clause at all (the old-server backstop below counts rows
+        // only when the snapshot carries no tally).
+        let mut tallied = doc_with(
+            vec![
+                full_row(
+                    "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+                ),
+                full_row(
+                    "agent-2", "proj-a", "repo-a", 2, "worker", "running", 100.0, "B",
+                ),
+            ],
+            1000.0,
+        );
+        tallied.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"worker": 2},
+            "long": 2,
+        })));
+        tallied.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 2,
+            "by_project": {"proj-a": 2},
+        })));
+        assert_eq!(
+            header_line(&tallied, false),
+            "2 of 10 slots | 2 workers | proj-a 2 | ▲ 2 running long"
+        );
+        let mut live_long = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        live_long.long = Some(true);
+        let mut zeroed = doc_with(vec![live_long], 1000.0);
+        zeroed.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"worker": 1},
+            "long": 0,
+        })));
+        zeroed.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 1,
+            "by_project": {"proj-a": 1},
+        })));
+        assert_eq!(
+            header_line(&zeroed, false),
+            "1 of 10 slots | 1 worker | proj-a 1"
+        );
+    }
+
+    #[test]
+    fn the_header_leaves_out_the_long_clause_with_no_running_agent() {
+        // The ticket's shape: 213 ended agents, none running. Every
+        // row keeps a stale long verdict, the way a snapshot from
+        // before the server cleared them reads. With the tally the
+        // header reads no clause; without it the live-row backstop
+        // reads none either.
+        let stale_verdicts = || {
+            (0..213)
+                .map(|n| {
+                    let mut row = full_row(
+                        &format!("agent-{n}"),
+                        "proj-a",
+                        "repo-a",
+                        (n + 1) as u64,
+                        "worker",
+                        "ended",
+                        100.0,
+                        "Gone",
+                    );
+                    row.long = Some(true);
+                    row
+                })
+                .collect::<Vec<AgentRow>>()
+        };
+        let mut doc = doc_with(stale_verdicts(), 1000.0);
+        doc.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {},
+            "long": 0,
+        })));
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 0,
+        })));
+        assert_eq!(header_line(&doc, false), "0 of 10 slots");
+        let mut old = doc_with(stale_verdicts(), 1000.0);
+        old.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {},
+        })));
+        old.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 0,
+        })));
+        assert_eq!(header_line(&old, false), "0 of 10 slots");
     }
 
     #[test]

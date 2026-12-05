@@ -75,10 +75,10 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: `coordinator` or `hand`, absent when the entry predates it), the
 #: screen-safe `activity` phrase (`dashboard.activity` over `doing`),
 #: the `typical_s`/`long` long-runner verdict over the registry's
-#: ended runs, and the `agents_summary` counts per role and per
-#: status, computed once by `dashboard.agents_summary` over the rows
-#: so both dashboards read the same field instead of counting rows
-#: themselves. `doing` stays in the row payload (raw, for API
+#: ended runs, and the `agents_summary` counts per role, per status
+#: and running-long, computed once by `dashboard.agents_summary`
+#: over the rows so both dashboards read the same field instead of
+#: counting rows themselves. `doing` stays in the row payload (raw, for API
 #: consumers) but no shipped dashboard renders it: the web list, the
 #: web agent pane and terminal screens all read `activity` and never
 #: print a raw command line.
@@ -293,9 +293,9 @@ def _agent_row(
     a basename, for screens that must never print a raw command line.
     `typical_s`/`long` is the long-runner verdict
     (`dashboard.long_running` over the running time and `histories`,
-    the ended runs `_ended_runs` collects once per row set); a
-    finished row never reads `long`, so an ended run that once ran
-    long stops counting once it ends.
+    the ended runs `_ended_runs` collects once per row set); only a
+    live row ever reads `long`, so a run that once ran long stops
+    counting once it ends, fails or is lost.
     `title` is the ticket's board title
     through `_row_title` (null when the ticket is unknown); `project` is
     the ticket's project, so an agent on a known ticket is never grouped
@@ -339,7 +339,7 @@ def _agent_row(
     else:
         running_s = max(0.0, float(moment) - float(started))
     typical_s, is_long = dashboard.long_running(running_s, own, wide, entry.get("max_time_s"))
-    if state == registry.FINISHED:
+    if state != registry.LIVE:
         is_long = False
     row = {
         "id": entry.get("id"),
