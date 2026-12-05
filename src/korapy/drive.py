@@ -128,6 +128,7 @@ FAIL_SERVICE_NAME = drivestate.FAIL_SERVICE_NAME
 TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
 timer_state = drivestate.timer_state
 production_repo_maps = repomaps.production_repo_maps
+resolved_entries = repomaps.resolved_entries
 is_project_maps = repomaps.is_project_maps
 tracker_key = repomaps.tracker_key
 project_tracker_key = repomaps.project_tracker_key
@@ -1243,8 +1244,10 @@ def fail_service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
     it only ever runs after a pass failed. It reads the last pass end
     from the journal and records a failed-pass episode through the
     same announce path as a starved fleet; a pass end of 0 or 1 (or no
-    newer pass end at all) exits 1 with nothing recorded. No `[Install]`
-    section: nothing ever enables it, only the failure hook starts it.
+    newer pass end at all) exits 1 with nothing recorded, as does a
+    lock-contended pass (exit 2 writes no pass end) whose holder still
+    runs. No `[Install]` section: nothing ever enables it, only the
+    failure hook starts it.
     """
     return (
         "[Unit]\n"
@@ -2949,7 +2952,9 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
     does not load, contributes no claim: the project, repo and quota
     rows already carry those failures. `resolved` maps each registered
     root to its already-resolved entries (every root in `registered`
-    must have one); with none, the builder resolves its own.
+    must have one; a root with no entry is the problem string naming
+    it, never a bare KeyError; with none, the builder resolves its
+    own.
     """
     claims = []
     for project in registered:
@@ -2962,7 +2967,10 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
             if problem is not None or entries is None:
                 return None
         else:
-            entries = resolved[project.root]
+            try:
+                entries = repomaps.resolved_entries(resolved, project.root)
+            except settings.SettingsError as err:
+                return str(err)
         for name, (tracker_repo, _ops) in entries.items():
             try:
                 label = settings.load(root=project.root, repo=name)["board.hold_label"]
@@ -3860,7 +3868,9 @@ def production_operators(registered, git, *, resolved=None):
     registered root to its already-resolved `{name: (tracker repo,
     operators)}` entries: with it the pass shares its one resolution
     instead of resolving again (every root in `registered` must have
-    an entry); with none, the builder resolves its own. Returns
+    an entry; a root with no entry is `(None, problem)` naming it,
+    never a bare KeyError; with none, the builder resolves its own.
+    Returns
     (mapping, None), or (None, problem) on the first configuration
     error: a root that does not resolve, or two projects mapping one
     tracker repo with different operator lists (judged through the
@@ -3883,7 +3893,10 @@ def production_operators(registered, git, *, resolved=None):
             if problem is not None:
                 return None, problem
         else:
-            entries = resolved[project.root]
+            try:
+                entries = repomaps.resolved_entries(resolved, project.root)
+            except settings.SettingsError as err:
+                return None, str(err)
         for name, (tracker_repo, ops) in entries.items():
             claims.append((project.name, name, tracker_repo, ops))
             if tracker_repo not in mapping:
@@ -6023,12 +6036,7 @@ def driven_repos(project, *, resolved=None, git=None):
     against a guess. A root with no entries drives nothing.
     """
     if resolved is not None:
-        try:
-            entries = resolved[project.root]
-        except KeyError:
-            raise settings.SettingsError(
-                f"{project.root}: no resolved [[repo]] entries for this root"
-            ) from None
+        entries = repomaps.resolved_entries(resolved, project.root)
         return frozenset(tracker for _name, (tracker, _ops) in entries.items())
     runner = syncli._git if git is None else git
     return frozenset(syncli.root_short_map(project.root, runner).values())
@@ -11310,10 +11318,15 @@ def cmd_note_failure(
     fleet (a stale pass start older than the pass start timeout with no
     newer pass end reads as a death with no exit); 0 or 1 clears a
     failed-pass episode and stays quiet, like any other pass end with
-    nothing new. Returns 0 when an episode was recorded, 1 when there
-    was nothing to do, 4 when the journal or the notify state cannot be
-    read. `send` (None prints the text to stderr) and `now` are the
-    test seams; production resolves the journal, the state file and the
+    nothing new. A lock-contended pass (exit 2) writes no pass end, so
+    when the hook fires for one while the lock holder still runs (a
+    pass start newer than the last end, still inside the start
+    timeout), the hook stays quiet without touching the episode
+    instead of re-announcing a stale failure end. Returns 0 when an
+    episode was recorded, 1 when there was nothing to do, 4 when the
+    journal or the notify state cannot be read. `send` (None prints
+    the text to stderr) and `now` are the test seams; production
+    resolves the journal, the state file and the
     `starvation.renotify` window from the host.
     """
     _ = args
@@ -11338,7 +11351,12 @@ def cmd_note_failure(
             renotify_s = starve.DEFAULT_RENOTIFY_S
     outcome = None
     if end is not None:
-        outcome = ("failed", end) if end["exit"] not in (0, 1) else ("quiet", end)
+        if end["exit"] not in (0, 1):
+            if dangling is not None and moment - dangling <= drivestate.SERVICE_TIMEOUT_START_SEC:
+                return NO
+            outcome = ("failed", end)
+        else:
+            outcome = ("quiet", end)
     elif dangling is not None and moment - dangling > drivestate.SERVICE_TIMEOUT_START_SEC:
         outcome = ("died", {"at": dangling, "exit": None})
     if outcome is None:
