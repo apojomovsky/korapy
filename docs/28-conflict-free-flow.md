@@ -173,7 +173,8 @@ commit and abort) before the stash pop, and the journal and the
 snapshot row record it as kept, trivially unchanged. A conflicting
 pop on any stashed path stops the merge-up as a precise task under
 the exit below, never a silent loss, so no uncommitted work is lost,
-per the proof-before-removal rule. A kept
+per the proof-before-removal rule. Pops apply only when the pass
+pushed a stash; a clean tree that never stashed pops nothing. A kept
 merge-up stays local until ship: pushing it now would spend a CI run
 per master move on every branch, and section 4 pushes the merged head
 anyway.
