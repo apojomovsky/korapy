@@ -1250,6 +1250,159 @@ class GraphqlCallerTagTest(unittest.TestCase):
         self.assertEqual(seen.get("caller"), "board")
 
 
+class BoardCallerDefaultTest(unittest.TestCase):
+    """Board-only helpers default to the ``board`` caller tag.
+
+    Every board call site already threads ``caller="board"``
+    explicitly, so nothing misattributes today; these pin the defaults
+    so the next call site added without ``caller=`` still logs
+    ``board`` instead of silently re-splitting one board pass across
+    two ``gh-calls`` tags.
+    """
+
+    def test_paced_rest_default_tags_board(self):
+        from korapy.github import board as boardmod
+        from korapy.github import gh
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "[]"
+
+        rest = boardmod._paced_rest(
+            lambda args, **kwargs: self.fail("the paced runner owns the call"),
+            FakePacer(),
+        )
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=paced):
+            rest(["api", "repos/acme/app/issues"])
+        self.assertEqual(seen.get("caller"), "board")
+
+    def test_two_alias_data_default_tags_board(self):
+        from korapy.github import board as boardmod
+        from korapy.github import gh
+
+        seen = {}
+
+        def fake_log_call(args, **kwargs):
+            seen.update(kwargs)
+
+        def fake_run(args, paced=False):
+            return json.dumps({"data": {"user": None, "organization": None}})
+
+        with mock.patch.object(gh, "_log_call", side_effect=fake_log_call):
+            data = boardmod._two_alias_data("query", {}, fake_run, FakePacer())
+        self.assertEqual(data, {"user": None, "organization": None})
+        self.assertEqual(seen.get("caller"), "board")
+
+    def test_mutate_default_tags_board(self):
+        from korapy.github import board as boardmod
+        from korapy.github import gh
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return {}
+
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            self.assertEqual(
+                boardmod._mutate(
+                    lambda args, **kwargs: self.fail("the GraphQL runner owns the call"),
+                    FakePacer(),
+                    "query",
+                ),
+                {},
+            )
+        self.assertEqual(seen.get("caller"), "board")
+
+    def test_add_item_default_tags_board(self):
+        from korapy.github import board as boardmod
+
+        seen = {}
+
+        def fake_mutate(run, pacer, query, **kwargs):
+            seen.update(kwargs)
+            return {"addProjectV2ItemById": {"item": {"id": "I_1"}}}
+
+        with mock.patch.object(boardmod, "_mutate", side_effect=fake_mutate):
+            self.assertEqual(boardmod._add_item(object(), object(), "PVT_1", "IC_1"), "I_1")
+        self.assertEqual(seen.get("caller"), "board")
+
+    def test_add_missing_issues_default_tags_board(self):
+        from korapy.github import board as boardmod
+
+        seen = []
+
+        def fake_add_item(run, pacer, project_id, content_id, **kwargs):
+            seen.append(kwargs.get("caller"))
+            return "I_9"
+
+        with mock.patch.object(boardmod, "_add_item", side_effect=fake_add_item):
+            adopted = boardmod.add_missing_issues(
+                object(),
+                object(),
+                project_id="PVT_1",
+                present=set(),
+                candidates=[("k1", "IC_1", "acme/app#1")],
+            )
+        self.assertEqual(adopted.added, ("acme/app#1",))
+        self.assertEqual(seen, ["board"])
+
+    def test_provisioner_mutate_default_tags_board(self):
+        from korapy.github import board as boardmod
+        from korapy.github import gh
+        from tests.test_board_provision import provisioner_for
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return {}
+
+        provisioner, _spec = provisioner_for(
+            lambda args, **kwargs: self.fail("the GraphQL runner owns the call")
+        )
+        assert isinstance(provisioner, boardmod.GithubBoardProvisioner)
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            self.assertEqual(provisioner._mutate("query"), {})
+        self.assertEqual(seen.get("caller"), "board")
+
+    def test_provisioner_read_default_tags_board(self):
+        from korapy.github import gh
+        from tests.test_board_provision import provisioner_for
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return {}
+
+        provisioner, _spec = provisioner_for(
+            lambda args, **kwargs: self.fail("the GraphQL runner owns the call")
+        )
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            self.assertEqual(provisioner._read("query", None), {})
+        self.assertEqual(seen.get("caller"), "board")
+
+    def test_provisioner_read_owner_default_tags_board(self):
+        from korapy.github import board as boardmod
+        from tests.test_board_provision import provisioner_for
+
+        seen = {}
+
+        def fake_two_alias(query, variables, run, pacer, **kwargs):
+            seen.update(kwargs)
+            return {}
+
+        provisioner, _spec = provisioner_for(
+            lambda args, **kwargs: self.fail("the two-alias helper owns the call")
+        )
+        with mock.patch.object(boardmod, "_two_alias_data", side_effect=fake_two_alias):
+            self.assertEqual(provisioner._read_owner("query"), {})
+        self.assertEqual(seen.get("caller"), "board")
+
+
 class SetupCallerTagTest(unittest.TestCase):
     """The setup verbs' label-half reads log their own verb tag.
 
