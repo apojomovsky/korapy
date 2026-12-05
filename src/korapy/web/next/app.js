@@ -2290,7 +2290,10 @@ function renderWaitingCard(drive, plan, nowMs) {
     card.appendChild(dataNote("The waiting list is unreadable."));
     return card;
   }
-  if (waits.length === 0) {
+  const shown = waits.filter(
+    (entry) => entry !== null && typeof entry === "object" && typeof entry.ticket === "string",
+  );
+  if (shown.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty";
     const mark = document.createElement("span");
@@ -2312,10 +2315,7 @@ function renderWaitingCard(drive, plan, nowMs) {
     return card;
   }
   const rows = limitRows(card);
-  for (const entry of waits) {
-    if (entry === null || typeof entry !== "object" || typeof entry.ticket !== "string") {
-      continue;
-    }
+  for (const entry of shown) {
     const row = document.createElement("li");
     row.className = "row";
     const ref = textEl("span", entry.ticket);
