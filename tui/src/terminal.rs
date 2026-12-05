@@ -147,6 +147,37 @@ pub fn restore_terminal() {
     restore_with(&mut CrosstermBackend);
 }
 
+/// The OSC 52 clipboard-write sequence for `text`: what `y` sends so
+/// the ticket URL lands in the terminal clipboard. The payload is
+/// base64 rolled by hand (no new dependency for one escape): the
+/// standard alphabet with `=` padding. Terminals that refuse the
+/// sequence ignore it; the prompt-row flash carries the same URL
+/// either way, so the copy never reads as silent.
+pub fn osc52_copy(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()))
+}
+
+/// The standard base64 alphabet with `=` padding, over bytes only:
+/// the output is plain ASCII, so it can never move the cursor.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let mut triple: u32 = 0;
+        for (i, &byte) in chunk.iter().enumerate() {
+            triple |= (byte as u32) << (8 * (2 - i));
+        }
+        for i in 0..chunk.len() + 1 {
+            let shift = 6 * (3 - i);
+            out.push(ALPHABET[((triple >> shift) & 0x3F) as usize] as char);
+        }
+        for _ in chunk.len() + 1..4 {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// Install the panic hook that restores the terminal first, so a
 /// crash never leaves a broken terminal behind. The hook restores
 /// through the injected backend, exactly like the guard's drop.
@@ -632,6 +663,38 @@ mod tests {
                 "signal {signum} runs raw mode off, alternate screen left, cursor shown"
             );
         }
+    }
+
+    #[test]
+    fn base64_encodes_the_standard_vectors() {
+        // The RFC 4648 section 10 vectors: the hand-rolled encoder
+        // must agree byte for byte, since terminals decode it.
+        for (raw, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64_encode(raw.as_bytes()), encoded, "base64 of {raw:?}");
+        }
+    }
+
+    #[test]
+    fn osc52_wraps_the_url_in_the_clipboard_sequence() {
+        let sequence = osc52_copy("#/t/repo-a/38");
+        assert!(
+            sequence.starts_with("\x1b]52;c;") && sequence.ends_with('\x07'),
+            "the clipboard write opens with OSC 52 and closes with BEL, got {sequence:?}"
+        );
+        assert!(
+            sequence
+                .chars()
+                .all(|c| !c.is_control() || c == '\x1b' || c == '\x07'),
+            "only the framing escapes ride the sequence, got {sequence:?}"
+        );
     }
 
     #[test]

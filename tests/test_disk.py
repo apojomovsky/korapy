@@ -538,6 +538,20 @@ class ApplyTest(DiskCase):
         self.assertFalse(os.path.exists(target))
         self.assertTrue(os.path.isdir(outside))
 
+    def test_real_production_remove_refuses_a_sibling_prefix(self):
+        remove = _REAL_PRODUCTION_REMOVE(self.roots)
+        real_roots = tuple(os.path.realpath(r) for r in self.roots)
+        sibling = os.path.realpath(self.cache) + "-evil"
+        os.makedirs(sibling, exist_ok=True)
+        self.addCleanup(shutil.rmtree, sibling, True)
+        target = os.path.join(sibling, "x")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        self.assertFalse(disk._inside(os.path.realpath(target), real_roots))
+        with self.assertRaises(gc.GcError):
+            remove(target)
+        self.assertTrue(os.path.isfile(target))
+
 
 class RefusalTest(DiskCase):
     def resolved(self, pct=10, gb=5):
@@ -865,6 +879,13 @@ class HygieneWireTest(DiskCase):
     def test_production_live_tags_reads_a_bare_tag_as_none(self):
         def run(args):
             tag = {"/main": "acme-dev:main", "/wt/1": "aa00001"}[args[1]]
+            return SimpleNamespace(returncode=0, stdout=tag + "\n", stderr="")
+
+        self.assertIsNone(diskcli.production_live_tags("/s", ["/main", "/wt/1"], run=run))
+
+    def test_production_live_tags_reads_whitespace_tag_as_none(self):
+        def run(args):
+            tag = {"/main": "acme-dev:main", "/wt/1": "acme-dev : aa00001"}[args[1]]
             return SimpleNamespace(returncode=0, stdout=tag + "\n", stderr="")
 
         self.assertIsNone(diskcli.production_live_tags("/s", ["/main", "/wt/1"], run=run))

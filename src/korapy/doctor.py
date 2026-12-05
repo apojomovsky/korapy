@@ -24,10 +24,11 @@ import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from korapy import (
     accounts,
     admission,
+    backfill,
     boarddoctor,
     deps,
     disk,
@@ -44,6 +45,7 @@ from korapy import (
     merge,
     mergesetup,
     models,
+    ordering,
     paths,
     pause,
     pressure,
@@ -56,12 +58,15 @@ from korapy import (
     quotacli,
     registry,
     repodoctor,
+    repomaps,
+    reviewrecord,
     resourcedoctor,
     resources,
     settings,
     starve,
     syncli,
     ticketlint,
+    tracker,
     units,
 )
 from korapy import board as store
@@ -69,6 +74,19 @@ from korapy import board as store
 OK, UNREACHABLE, USAGE = 0, 3, 4
 
 SCHEMA_VERSION = 1
+
+
+#: Seconds a claimed ticket in the worker stage may sit with no live
+#: agent entry before the attention row names it.
+DEFAULT_WORKER_STALLED_AFTER_S = 1800
+
+settings.register(
+    "doctor.worker_stalled_after_s",
+    int,
+    DEFAULT_WORKER_STALLED_AFTER_S,
+    "seconds a claimed ticket in the worker stage may sit with no live "
+    "agent entry before the doctor names it",
+)
 
 
 class Check(NamedTuple):
@@ -120,6 +138,50 @@ class HubProbe(NamedTuple):
     detail: str
     hub_api: int = 0
     hub_schema: int = 0
+
+
+class ServeSnapshot(NamedTuple):
+    """The served snapshot's build cost, gathered once by production.
+
+    `build_s` is the last background build's duration, `age_s` the age
+    the server is serving at, `error` the last rebuild failure while
+    the server keeps serving the last good build (None when the last
+    rebuild succeeded). Tests inject values; only production probes
+    the local health route.
+    """
+
+    build_s: float | None
+    age_s: float | None
+    error: str | None
+
+
+#: Seconds a snapshot build may take before the `serve-snapshot` row
+#: warns: the TUI names its own read time past this bound, so a slower
+#: build means a slow dashboard, never just a number.
+SERVE_SNAPSHOT_WARN_S = 2.0
+
+
+def _as_float(value: object) -> float | None:
+    """`value` as a float, or None when it is missing or not numeric.
+
+    The health payload is plain JSON from the local server: a wrong
+    type here is report data ("unknown"), never a traceback.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+#: Seconds the doctor waits for the local serve health route: a bound
+#: on the report, never a second slow read beside the server's own.
+SERVE_SNAPSHOT_TIMEOUT_S = 2.0
 
 
 class HubAuth(NamedTuple):
@@ -193,6 +255,11 @@ class Env(NamedTuple):
     #: The test-lane readiness reading (`lane.Capacity`): None means the
     #: caller has no reading, and then the report carries no test-lane row.
     lane_readiness: lane.Capacity | None = None
+    #: Live agent units whose launch environment lacks `KORAPY_LANE=1`:
+    #: their suites run outside the lane. Empty means every live agent
+    #: queues; None means the caller has no reading, and then no extra
+    #: row is added. Only the CLI builds this; tests inject names.
+    lane_unmarked: Sequence[str] | None = None
     #: The host-budget readings for the `resources*` rows. None means the
     #: caller has no reading, and then the report carries no resources row.
     resource_readings: resourcedoctor.ResourceReadings | None = None
@@ -235,6 +302,10 @@ class Env(NamedTuple):
     #: The hub version probe. None means the caller has no reading, and
     #: then the report carries no `hub` row.
     hub_probe: HubProbe | None = None
+    #: The serve-snapshot reading: the probed `/v1/health` build cost,
+    #: or the exception reading it raised. None means the caller has
+    #: no reading, and then the report carries no `serve-snapshot` row.
+    serve_snapshot_view: ServeSnapshot | Exception | None = None
     #: The profile readings. None means the caller has no reading, and
     #: then the report carries no profile row.
     profile_state: ProfileState | None = None
@@ -326,6 +397,10 @@ class Env(NamedTuple):
     #: Seconds a held ticket may sit unchanged before the
     #: `held-tickets` row names it, resolved once by production.
     held_max_age_s: int = hold.DEFAULT_HOLD_MAX_AGE_S
+    #: Seconds a claimed ticket in the worker stage may sit with no
+    #: live agent entry before the `worker-stalled` row names it,
+    #: resolved once by production.
+    worker_stalled_max_age_s: int = DEFAULT_WORKER_STALLED_AFTER_S
     #: Why the hygiene rules are unusable, or None. Set means the
     #: report carries a failing `hygiene` row; None with `hygiene_uncovered`
     #: None means no reading and no row.
@@ -343,6 +418,21 @@ class Env(NamedTuple):
     #: for no reading. The `hygiene` row warns naming the rule and the
     #: project, with the fix.
     hygiene_root_owned: Sequence[str] | None = None
+    #: The recent drive journal tail (parsed dict rows, oldest first),
+    #: or None for no reading. The `held-transient` row judges held
+    #: tickets against it, so a missing tail means no row.
+    journal_tail: Sequence[Mapping[str, object]] | None = None
+    #: The backfill report reading: the dict `load_backfill_view`
+    #: returns (with the config, today's used count and cap), the
+    #: `{"error": ...}` refusal for an unreadable config or day
+    #: count, or None. None means the settings never resolved, and
+    #: then the report carries no `backfill` row.
+    backfill_view: Mapping[str, object] | None = None
+    #: Per-project short-to-tracker maps for the `worker-stalled` row's
+    #: store join, or None for the raw spelling join. None means the
+    #: caller has no reading, and then known short spellings never match
+    #: their tracker rows.
+    repo_maps: Mapping[str, object] | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -683,6 +773,54 @@ def _check_readers(errors: Sequence[tuple[str, str, str]]) -> list[Check]:
     return named
 
 
+def check_serve_snapshot(view: ServeSnapshot | Exception | None) -> list[Check]:
+    """The `serve-snapshot` row, pure over the probed health reading.
+
+    None means the caller has no reading (the server is not running
+    under this report): no row. An exception is one failing row: the
+    health route answered wrongly. A build slower than
+    `SERVE_SNAPSHOT_WARN_S` warns with its duration, and a served
+    stale build warns with the rebuild failure, so a 6 s build reads
+    as slow, never as unreachable. Anything else reads ok with the
+    build time and the served age.
+    """
+    if view is None:
+        return []
+    if isinstance(view, Exception):
+        return [
+            Check(
+                "serve-snapshot",
+                "fail",
+                f"serve health unreadable: {view}",
+                "check that `korapy serve` is running and serves `/v1/health`",
+            )
+        ]
+    build_s = _as_float(view.build_s)
+    age_s = _as_float(view.age_s)
+    build = f"{build_s:.3f} s" if build_s is not None else "unknown"
+    age = f"{age_s:.0f} s" if age_s is not None else "unknown"
+    if view.error is not None:
+        return [
+            Check(
+                "serve-snapshot",
+                "warn",
+                f"serving last good build (age {age}) while the rebuild fails: {view.error}",
+                "check the server log; the next background rebuild retries",
+            )
+        ]
+    if build_s is not None and build_s > SERVE_SNAPSHOT_WARN_S:
+        return [
+            Check(
+                "serve-snapshot",
+                "warn",
+                f"snapshot build {build} is slower than the {SERVE_SNAPSHOT_WARN_S} s read bound",
+                "profile the snapshot build and bound the slow sections;"
+                " `serve.snapshot_ttl_s` only spaces rebuilds",
+            )
+        ]
+    return [Check("serve-snapshot", "ok", f"snapshot build {build}, serving age {age}", "")]
+
+
 def check_quota(view: Mapping[str, object] | Exception | None) -> list[Check]:
     """Per-provider quota freshness rows, pure over a snapshot view.
 
@@ -1006,16 +1144,34 @@ def check_hygiene(error, uncovered, shadowed=(), root_owned=()) -> list[Check]:
 
 
 def _check_lane(env: Env) -> list[Check]:
-    """The test-lane row: no row without a reading, else one verdict.
+    """The test-lane rows: none without any reading, else the verdict.
 
-    Pure over the `lane.Capacity` in the env: a hot host or a saturated
-    lane warns with the numbers, so the cap is raised on data; anything
-    else is ok with headroom named.
+    Pure over the `lane.Capacity` and the unmarked units in the env: a
+    hot host or a saturated lane warns with the numbers, so the cap is
+    raised on data; anything else is ok with headroom named. Live
+    agent units whose launch environment lacks `KORAPY_LANE=1` warn on
+    their own row, since their suites run outside the lane while the
+    readiness row stays green.
     """
-    if env.lane_readiness is None:
+    if env.lane_readiness is None and not env.lane_unmarked:
         return []
-    status, detail, fix = lane.readiness_verdict(env.lane_readiness)
-    return [Check("test-lane", status, detail, fix)]
+    checks = []
+    if env.lane_unmarked:
+        names = ", ".join(sorted(set(env.lane_unmarked)))
+        checks.append(
+            Check(
+                "test-lane",
+                "warn",
+                f"agent units outside the test lane: {names} run with no "
+                "KORAPY_LANE=1 in their launch environment, so their suites "
+                "never queue",
+                "relaunch the units from this korapy so the overlay exports KORAPY_LANE=1",
+            )
+        )
+    if env.lane_readiness is not None:
+        status, detail, fix = lane.readiness_verdict(env.lane_readiness)
+        checks.append(Check("test-lane", status, detail, fix))
+    return checks
 
 
 def _check_resources(env: Env) -> list[Check]:
@@ -1471,6 +1627,137 @@ def check_read_starvation(view: Mapping[str, object] | None) -> list[Check]:
     return rows
 
 
+#: The managed-holder namespace the dispatch loop mints. Mirrors
+#: `drive.MANAGED_PREFIX` (the loop owns that namespace; this module
+#: sits below it, so the value is repeated here and a test pins the
+#: copies, the way `sync.RESERVED_AGENT_PREFIXES` does).
+MANAGED_AGENT_PREFIX = "drive-"
+
+#: How many stalled tickets one `worker-stalled` row names before counting the rest.
+_SHOWN_STALLED = 5
+
+
+def _is_managed_holder(holder) -> bool:
+    """Whether `holder` names an id the dispatch loop minted. Pure.
+
+    Mirrors `drive.is_managed_agent` over the mirrored prefix above:
+    only the prefix decides, never the rest of the id.
+    """
+    return isinstance(holder, str) and holder.startswith(MANAGED_AGENT_PREFIX)
+
+
+def check_worker_stalled(
+    open_store, registry_rows, *, max_age_s, now, repo_maps=None
+) -> list[Check]:
+    """The `worker-stalled` attention row: claimed work with no live agent. Pure reads.
+
+    No row without a store seam. A store read that fails fails the row,
+    like the board rows. Otherwise one warn row names the open claimed
+    tickets in the worker stage (a managed holder whose ticket's newest
+    entry is not a reviewer, so reviewer rounds never land here) with no
+    live registry entry, claimed longer than `max_age_s` ago, each with
+    its last run's terminal state (the newest finished outcome, `no
+    finished run` when the run never recorded one, or `no registry
+    entry` when the ticket names no entry at all), or one ok row when
+    nothing qualifies. `repo_maps` is the per-project short-to-tracker
+    maps the store join reads through (None reads the raw spelling, as
+    before): a registry ticket the maps do not know never matches a
+    store row. Liveness reads from the registry: a dead unit stops
+    heartbeating, so its entry leaves `live` and the row fires.
+    Warn-only, so the row never flips the exit code on its own.
+    """
+
+    def store_key(entry):
+        ticket = registry.ticket_of(entry)
+        project = (entry.get("ticket") or {}).get("project") or None
+        if repo_maps is None or ticket is None:
+            return ticket
+        return repomaps.project_tracker_key(project, ticket, repo_maps)
+
+    if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
+        max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
+    if max_age_s <= 0:
+        max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
+    if open_store is None:
+        return []
+    fail = "make the state dir usable, then run `korapy doctor` again"
+    try:
+        with open_store() as handle:
+            claimed_rows = []
+            for item in handle.items(state="open"):
+                claim = handle.claim_of(item.repo, item.number)
+                if claim is None or not claim.agent:
+                    continue
+                claimed_rows.append((item.repo, item.number, claim.agent, claim.claimed_at))
+    except Exception as err:
+        return [Check("worker-stalled", "fail", f"cannot read the board store: {err}", fail)]
+    live = set()
+    newest = {}
+    for entry, state in registry_rows or ():
+        if not isinstance(entry, Mapping):
+            continue
+        key = store_key(entry)
+        if key is None:
+            continue
+        if state == registry.LIVE:
+            live.add(key)
+        try:
+            end = entry.get("ended_at") or entry.get("last_seen") or 0
+        except AttributeError:
+            continue
+        prior = newest.get(key)
+        if prior is None or end > prior[0]:
+            newest[key] = (end, entry.get("role") or "", entry.get("outcome"))
+    stalled = []
+    for repo, number, holder, claimed_at in claimed_rows:
+        if not _is_managed_holder(holder):
+            continue
+        key = (repo, number)
+        if key in live:
+            continue
+        if (
+            isinstance(claimed_at, bool)
+            or not isinstance(claimed_at, (int, float))
+            or now - claimed_at < max_age_s
+        ):
+            continue
+        info = newest.get(key)
+        if info is None:
+            terminal = "no registry entry"
+        elif info[1] == reviewrecord.REVIEWER_ROLE:
+            continue
+        elif info[2]:
+            terminal = f"last run {info[2]}"
+        else:
+            terminal = "no finished run"
+        stalled.append((key, now - claimed_at, terminal))
+    if not stalled:
+        return [
+            Check(
+                "worker-stalled",
+                "ok",
+                "no claimed worker ticket sits without a live agent",
+                "",
+            )
+        ]
+    stalled.sort()
+    shown = "; ".join(
+        f"{repo}#{number} ({_format_span(age)} ago, {terminal})"
+        for (repo, number), age, terminal in stalled[:_SHOWN_STALLED]
+    )
+    rest = len(stalled) - _SHOWN_STALLED
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(stalled) == 1 else "tickets"
+    return [
+        Check(
+            "worker-stalled",
+            "warn",
+            f"{len(stalled)} claimed worker {tickets} with no live agent: {shown}{tail}",
+            "read `korapy why REPO N` for each stalled ticket, then resume or release its worker",
+        )
+    ]
+
+
 #: How many flagged tickets one `held-tickets` row names before counting the rest.
 _SHOWN_HELD = 5
 
@@ -1527,6 +1814,433 @@ def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
     ]
 
 
+#: How many stranded tickets one `held-transient` row names before counting the rest.
+_SHOWN_STRANDED = 5
+
+
+def stranded_notes(journal_tail) -> dict:
+    """`{ref: waiting note}` for tickets with a transient refusal note. Pure.
+
+    Reads the recent journal tail through the one transient classifier
+    in `starve`: a waiting event carries its note, a skip event with a
+    transient gate or launch refusal reads through the classifier. The
+    latest note per ticket wins. Non-dict rows and rows without a
+    ticket read as nothing, the way the pass view skips corrupt lines.
+    """
+    found: dict = {}
+    for row in journal_tail or ():
+        if not isinstance(row, dict):
+            continue
+        ref = row.get("ticket")
+        if not isinstance(ref, str) or not ref:
+            continue
+        event = row.get("event")
+        if event == "waiting" and isinstance(row.get("reason"), str) and row["reason"]:
+            found[ref] = row["reason"]
+        elif event == "skip":
+            note = starve.transient_note(row.get("code"), row.get("reason"))
+            if note is not None:
+                found[ref] = note
+    return found
+
+
+def check_held_transient(held_label, open_store, journal_tail) -> list[Check]:
+    """The `held-transient` attention row: held tickets stranded on a wait. Pure reads.
+
+    A held ticket whose recent journal carries a transient refusal note
+    (a cap, share, quota or pacer refusal that clears by itself) is
+    stranded: the slot frees on its own, but the hold label keeps the
+    loop from retrying it. No row without a label reading, a store seam
+    and a journal tail. A store read that fails fails the row, like the
+    board rows. Otherwise one warn row names the stranded tickets and
+    their notes, or one ok row when nothing is stranded. Warn-only, so
+    the row never flips the exit code on its own.
+    """
+    if held_label is None or open_store is None or journal_tail is None:
+        return []
+    try:
+        with open_store() as handle:
+            held = sorted(
+                {
+                    f"{item.repo}#{item.number}"
+                    for item in handle.items(state="open")
+                    if isinstance(item.labels, (list, tuple)) and held_label in item.labels
+                }
+            )
+    except Exception as err:
+        return [
+            Check(
+                "held-transient",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    notes = stranded_notes(journal_tail)
+    stranded = [(ref, notes[ref]) for ref in held if ref in notes]
+    if not stranded:
+        return [
+            Check("held-transient", "ok", "no held tickets stranded on a transient refusal", "")
+        ]
+    shown = "; ".join(f"{ref} ({note})" for ref, note in stranded[:_SHOWN_STRANDED])
+    rest = len(stranded) - _SHOWN_STRANDED
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(stranded) == 1 else "tickets"
+    return [
+        Check(
+            "held-transient",
+            "warn",
+            f"{len(stranded)} held {tickets} look stranded on a transient refusal: {shown}{tail}",
+            "remove the hold label so the next pass retries them; the refusal clears by itself",
+        )
+    ]
+
+
+#: How many duplicate groups one `backfill-duplicates` row names before counting the rest.
+_SHOWN_BACKFILL_GROUPS = 3
+
+
+def check_backfill_duplicates(open_store, *, hold_label) -> list[Check]:
+    """The `backfill-duplicates` attention row from the store's open tickets.
+
+    No row without a label reading and a store seam. A store read
+    that fails fails the row, like the board rows. Otherwise one warn
+    row per duplicate group holding a held ticket back (same title
+    and body as another open ticket, so the backfill never releases
+    it), or one ok row when no held ticket is duplicated. Warn-only,
+    so the row never flips the exit code on its own.
+    """
+    if hold_label is None or open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows: list[dict[str, Any]] = [
+                {
+                    "repo": item.repo,
+                    "number": item.number,
+                    "labels": list(item.labels or []),
+                    "title": item.title if isinstance(item.title, str) else "",
+                    "body": item.body if isinstance(item.body, str) else "",
+                }
+                for item in handle.items(state="open")
+            ]
+    except Exception as err:
+        return [
+            Check(
+                "backfill-duplicates",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    held_refs = {f"{row['repo']}#{row['number']}" for row in rows if hold_label in row["labels"]}
+    if not held_refs:
+        return [Check("backfill-duplicates", "ok", "no held tickets to duplicate", "")]
+    keys = [
+        backfill.OpenTicket(
+            repo=row["repo"],
+            number=row["number"],
+            title=row["title"],
+            body_hash=backfill.body_hash(row["body"]),
+        )
+        for row in rows
+    ]
+    groups = [
+        group
+        for group in backfill.duplicate_groups(keys)
+        if any(ref in held_refs for ref in group.refs)
+    ]
+    if not groups:
+        return [
+            Check("backfill-duplicates", "ok", "no duplicate groups hold a held ticket back", "")
+        ]
+    shown = "; ".join(
+        f"{group.key[0]!r} ({len(group.refs)} open: {', '.join(group.refs[:3])})"
+        for group in groups[:_SHOWN_BACKFILL_GROUPS]
+    )
+    rest = len(groups) - _SHOWN_BACKFILL_GROUPS
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "group" if len(groups) == 1 else "groups"
+    return [
+        Check(
+            "backfill-duplicates",
+            "warn",
+            f"{len(groups)} duplicate {tickets} hold a held ticket back: {shown}{tail}",
+            "close or retitle the duplicates, then the backfill can release the survivor",
+        )
+    ]
+
+
+#: How many conflicting tickets one `priority-labels` row names before counting the rest.
+_SHOWN_PRIORITY_CONFLICTS = 5
+
+
+def _priority_conflict_detail(row) -> str:
+    """The detail naming one ticket whose bare `low` label loses. Pure.
+
+    The class comes through the one resolver in `tracker` over the
+    same labels, label rank and board rank every production reader
+    resolves, so the detail cites the class the ticket really reads.
+    """
+    resolved = tracker.priority_class(row["labels"], row["priority"], row["extra"])
+    if row["priority"] and row["priority"] != "low":
+        return (
+            f"{row['repo']}#{row['number']} carries both "
+            f"'priority:{row['priority']}' and 'low' (resolves to '{resolved}')"
+        )
+    return (
+        f"{row['repo']}#{row['number']} sets a board rank "
+        f"'{row['extra'].get('priority')}' over a bare 'low' (resolves to '{resolved}')"
+    )
+
+
+def check_priority_labels(open_store) -> list[Check]:
+    """The `priority-labels` attention row from the store's open tickets.
+
+    No row without a store seam. A store read that fails fails the
+    row, like the board rows. Otherwise one warn row names the open
+    tickets whose bare `low` label loses: a different `priority:*`
+    label names the class, or a board rank in `extra` overrides it
+    (both win through the one class resolver in `tracker`, so the
+    bare label can never release them), or one ok row when no bare
+    `low` label loses. Warn-only, so the row never flips the exit
+    code on its own.
+    """
+    if open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows = [
+                {
+                    "repo": item.repo,
+                    "number": item.number,
+                    "labels": list(item.labels or []),
+                    "priority": item.priority if isinstance(item.priority, str) else "",
+                    "extra": item.extra if isinstance(item.extra, dict) else {},
+                }
+                for item in handle.items(state="open")
+            ]
+    except Exception as err:
+        return [
+            Check(
+                "priority-labels",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    conflicts = sorted(
+        _priority_conflict_detail(row)
+        for row in rows
+        if "low" in row["labels"]
+        and tracker.priority_class(row["labels"], row["priority"], row["extra"]) not in ("", "low")
+    )
+    if not conflicts:
+        return [Check("priority-labels", "ok", "no conflicting priority labels", "")]
+    shown = "; ".join(conflicts[:_SHOWN_PRIORITY_CONFLICTS])
+    rest = len(conflicts) - _SHOWN_PRIORITY_CONFLICTS
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(conflicts) == 1 else "tickets"
+    return [
+        Check(
+            "priority-labels",
+            "warn",
+            f"{len(conflicts)} conflicting {tickets} carry a bare 'low' label "
+            f"that loses: {shown}{tail}",
+            "remove the bare 'low' label where a 'priority:*' label or board rank names the class",
+        )
+    ]
+
+
+#: How many consecutive zero-release backfill summaries trigger the
+#: quiet warning while held tickets and free slots coexist.
+BACKFILL_QUIET_PASSES = 3
+
+
+def _backfill_int(value) -> int | None:
+    """An int count from a journal row, or None when it is not one. Pure."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def check_backfill(view, journal_tail) -> list[Check]:
+    """The `backfill` attention row: enabled or not, last pass, quiet streak.
+
+    No view means no row. An error view fails naming it. A disabled
+    backfill reads ok (held tickets wait for a human). An enabled one
+    reads ok naming the last pass's release count and the daily bound
+    with its count, and warns when the last `BACKFILL_QUIET_PASSES`
+    summaries released nothing while the latest shows held tickets
+    and free slots coexisting, naming the top skip bucket with the
+    `drive --plan` and `why` fix lines. Warn-only otherwise ok, so the
+    row never flips the exit code on its own except for an unreadable
+    reading.
+    """
+    if view is None:
+        return []
+    if not isinstance(view, dict):
+        return []
+    error = view.get("error")
+    if error is not None:
+        return [
+            Check(
+                "backfill",
+                "fail",
+                f"backfill reading unavailable: {error}",
+                "fix the named backfill setting or day count, then run `korapy doctor` again",
+            )
+        ]
+    if not view.get("enabled", False):
+        return [
+            Check(
+                "backfill",
+                "ok",
+                "backfill disabled: held tickets wait for a human"
+                " (enable `drive.backfill.enabled` to release them into the release room)",
+                "",
+            )
+        ]
+    used = view.get("used", 0)
+    cap = view.get("max_per_day", 0)
+    daily = (
+        f"{used}/{cap}"
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
+        else f"{used}/off"
+    )
+    summaries = [
+        entry
+        for entry in journal_tail or ()
+        if isinstance(entry, dict) and entry.get("event") == backfill.SUMMARY_EVENT
+    ]
+    window = summaries[-BACKFILL_QUIET_PASSES:] if summaries else []
+    if not window:
+        return [
+            Check(
+                "backfill",
+                "ok",
+                f"backfill enabled, no pass has reported a summary yet (daily {daily})",
+                "",
+            )
+        ]
+    latest = window[-1]
+    released = _backfill_int(latest.get("released"))
+    held = _backfill_int(latest.get("held"))
+    free = latest.get("free")
+    if not isinstance(free, dict):
+        free = {}
+    free_any = any(
+        isinstance(value, int) and not isinstance(value, bool) and value > 0
+        for value in free.values()
+    )
+    top = latest.get("top")
+    if (
+        released == 0
+        and all(_backfill_int(entry.get("released")) == 0 for entry in window)
+        and held is not None
+        and held > 0
+        and free_any
+    ):
+        count = len(window)
+        passes = "1 pass" if count == 1 else f"{count} passes"
+        free_text = ",".join(f"{name}:{free[name]}" for name in sorted(free))
+        return [
+            Check(
+                "backfill",
+                "warn",
+                f"backfill released nothing for the last {passes} while {held} held"
+                f" tickets wait and free slots remain (free={free_text});"
+                f" top skip: {top}",
+                "run `korapy drive --plan` to preview the backfill verdict,"
+                " then `korapy why REPO N` for a held ticket",
+            )
+        ]
+    detail = f"backfill enabled, last pass released {released} (daily {daily})"
+    skipped = latest.get("skipped")
+    if released == 0 and isinstance(top, str) and top:
+        count = skipped.get(top) if isinstance(skipped, dict) else None
+        detail += f"; top skip: {top}" + (f" ({count})" if isinstance(count, int) else "")
+    return [Check("backfill", "ok", detail, "")]
+
+
+def _backfill_config_for_roots(roots):
+    """`(error, config)`: the backfill setup agreed across ops roots.
+
+    Each root resolves through the one resolver
+    (`backfill.resolve_config`, the same layers the pass reads per
+    driven project), so the report never drifts off the pass: a
+    mislayered key or an unloadable project file is an error naming
+    it, and roots that disagree are an error naming them, since the
+    pass refuses both with exit 4. No roots reads the host layer
+    alone, like the pass with no driven project.
+    """
+    configs = {}
+    for root in roots or ():
+        try:
+            configs[root] = backfill.resolve_config(root=root)
+        except (backfill.BackfillError, settings.SettingsError, paths.PathError) as err:
+            return str(err), None
+    if not configs:
+        try:
+            return None, backfill.resolve_config()
+        except (backfill.BackfillError, settings.SettingsError, paths.PathError) as err:
+            return str(err), None
+    found = set(configs.values())
+    if len(found) != 1:
+        return (
+            "drive.backfill settings disagree across projects "
+            f"({', '.join(sorted(configs))}): set them once in the host "
+            "config or give every project the same values",
+            None,
+        )
+    return None, found.pop()
+
+
+def load_backfill_view(resolved=None, *, roots=None, day_path=None, today=None):
+    """The backfill report reading: config, today's used count and cap.
+
+    `{"enabled", "min_free_slots", "max_per_pass", "max_per_day",
+    "classes", "require_green", "used", "cap", "day"}` on success,
+    `{"error": ...}` when the config or the day count is unreadable,
+    None when neither settings source resolved (the settings or
+    project rows own that failure). `roots` is the registered ops
+    roots (the production read): each resolves through the one
+    resolver the pass and `why` share, so this row reports what the
+    pass would act on. `resolved` is an already-loaded settings object
+    (the test seam); a plain mapping without origins skips the
+    mislayered-key check. Only the CLI calls this; tests inject the
+    view directly.
+    """
+    if roots is not None:
+        error, config = _backfill_config_for_roots(roots)
+        if error is not None:
+            return {"error": error}
+    elif resolved is not None:
+        try:
+            config = backfill.resolve_config(resolved)
+        except backfill.BackfillError as err:
+            return {"error": str(err)}
+    else:
+        return None
+    path = day_path if day_path is not None else drivestate.backfill_day_path()
+    day = today if today is not None else drivestate._day_string(time.time())
+    try:
+        used = backfill.read_used(path, day)
+    except (backfill.BackfillError, OSError) as err:
+        return {"error": f"backfill day count {path} is unreadable: {err}"}
+    return {
+        "enabled": config.enabled,
+        "min_free_slots": config.min_free_slots,
+        "max_per_pass": config.max_per_pass,
+        "max_per_day": config.max_per_day,
+        "classes": list(config.classes),
+        "require_green": config.require_green,
+        "used": used,
+        "cap": config.max_per_day,
+        "day": day,
+    }
+
+
 #: How many flagged tickets one `ticket-lint` row names before counting the rest.
 _SHOWN_TICKET_LINT = 5
 
@@ -1571,7 +2285,7 @@ def check_ticket_lint(open_store) -> list[Check]:
                     repo=row.repo,
                     labels=tuple(row.labels or ()),
                     priority=row.priority if isinstance(row.priority, str) else "",
-                    milestone=extra.get("milestone"),
+                    milestone=ordering.milestone_title(extra),
                     tracker=lookup,
                     rules=_TICKET_LINT_RULES,
                 )
@@ -2127,6 +2841,24 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
             open_store=env.board_open_store,
             now=moment,
         ),
+        *check_held_transient(
+            env.held_label,
+            env.board_open_store,
+            env.journal_tail,
+        ),
+        *check_worker_stalled(
+            env.board_open_store,
+            env.registry_rows,
+            max_age_s=env.worker_stalled_max_age_s,
+            now=moment,
+            repo_maps=env.repo_maps,
+        ),
+        *check_backfill_duplicates(
+            env.board_open_store,
+            hold_label=env.held_label,
+        ),
+        *check_priority_labels(env.board_open_store),
+        *check_backfill(env.backfill_view, env.journal_tail),
         *check_ticket_lint(env.board_open_store),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
@@ -2149,6 +2881,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_resources(env),
         *_check_hub_auth(env.hub_url, env.hub_auth),
         *_check_hub(env.hub_url, env.hub_probe),
+        *check_serve_snapshot(env.serve_snapshot_view),
         *(
             check_profiles(env.profile_state, env.dep_results)
             if env.profile_state is not None
@@ -2475,6 +3208,27 @@ def production_board_issue_refs(board_config: settings.BoardConfig) -> object:
     from korapy.github import gh
 
     return trackers.board_issue_refs_for(board_config, run=gh.run)
+
+
+def load_repo_maps(*, git) -> dict | None:
+    """Per-project short-to-tracker maps for the live report, or None.
+
+    Resolves every registered project through the shared short-map
+    resolver, so the `worker-stalled` row joins registry tickets to
+    store rows exactly like the pass. A registry that does not load,
+    or a project whose repos do not resolve, is None (the check falls
+    back to the raw spelling join), never a guess and never a
+    traceback. `git` is the required origin seam (tests pass a fake).
+    Only the CLI calls this; tests inject `repo_maps` directly.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    try:
+        return dict(repomaps.production_repo_maps(registered, git=git))
+    except (settings.SettingsError, OSError):
+        return None
 
 
 def load_board_sites(settings_error: str | None, *, git) -> tuple[tuple, str | None]:
@@ -3275,6 +4029,39 @@ def load_pass_view() -> dict | None:
     return {"pending_since": pending, "unknown_branches": unknown, "running_branches": running}
 
 
+#: How many live journal lines the `held-transient` row reads: the
+#: recent window its stranded verdict judges, like the pass view.
+JOURNAL_TAIL_LINES = 500
+
+
+def load_journal_tail(limit=JOURNAL_TAIL_LINES) -> list | None:
+    """The recent drive journal tail as parsed dict rows, or None.
+
+    Oldest first, at most `limit` rows. A missing journal reads None
+    (no row: with no reading the row cannot judge). Blank and corrupt
+    lines are skipped, the way the pass view reads the same journal.
+    Only the live journal is read, so the row judges the recent
+    window, not the whole history. Only the CLI calls this; tests
+    inject the tail directly.
+    """
+    try:
+        with open(drivestate.journal_path(), encoding="utf-8") as handle:
+            raw = handle.read().splitlines()
+    except OSError:
+        return None
+    found = []
+    for line in raw:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            found.append(entry)
+    return found[-limit:] if limit else []
+
+
 def load_day_cap_view(resolved=None) -> dict | None:
     """The daily start cap reading for the live report, or None.
 
@@ -3714,6 +4501,73 @@ def _typed_version_refusal(err: urllib.error.HTTPError) -> HubProbe | None:
     return None
 
 
+def _serve_health_reader(addr, timeout):
+    """The local `/v1/health` document from a loopback serve.
+
+    The production health read behind `load_serve_snapshot_view`;
+    tests inject `fetch` instead. Raises `OSError` when no server
+    listens (or the read times out) and `ValueError` when the route
+    answers wrongly, so the loader maps silence to no row and a wrong
+    answer to a failing one, never a traceback.
+    """
+    import http.client
+    import json as json_mod
+
+    host, port = addr
+    if ":" in str(host) and not str(host).startswith("["):
+        host = f"[{host}]"
+    conn = http.client.HTTPConnection(str(host), int(port), timeout=timeout)
+    try:
+        conn.request("GET", "/v1/health", headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        status, raw = resp.status, resp.read(65536)
+    finally:
+        conn.close()
+    if status != 200:
+        raise ValueError(f"serve health answered HTTP {status}")
+    try:
+        payload = json_mod.loads(raw.decode("utf-8"))
+    except ValueError as err:
+        raise ValueError(f"serve health is not JSON: {err}") from err
+    if not isinstance(payload, dict):
+        raise ValueError("serve health is not a JSON object")
+    return payload
+
+
+def load_serve_snapshot_view(resolved, fetch=None):
+    """The serve-snapshot reading, or None without a local server.
+
+    Probes the loopback `/v1/health` the resolved `serve.bind` and
+    `serve.port` name: refusal or timeout reads None (no row, like an
+    unconfigured hub), a wrong answer returns the exception (a failing
+    row). Only the CLI calls this with the default reader; tests pass
+    `fetch` or inject the view directly.
+    """
+    if resolved is None:
+        return None
+    try:
+        addr = (resolved["serve.bind"], resolved["serve.port"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    reader = fetch if fetch is not None else _serve_health_reader
+    try:
+        payload = reader(addr, SERVE_SNAPSHOT_TIMEOUT_S)
+    except OSError:
+        return None
+    except Exception as err:  # noqa: BLE001 - a wrong answer is report data, never a traceback
+        return err
+    if isinstance(payload, Exception):
+        return payload
+    if not isinstance(payload, dict):
+        return ValueError("serve health is not a JSON object")
+    error = payload.get("snapshot_error")
+    return ServeSnapshot(
+        build_s=_as_float(payload.get("snapshot_build_s")),
+        age_s=_as_float(payload.get("snapshot_age_s")),
+        error=error if error is None or isinstance(error, str) else str(error),
+    )
+
+
 def load_hub_probe(url: str | None, token: str | None) -> HubProbe | None:
     """Probe the hub's version route once, or None without a hub.
 
@@ -3783,6 +4637,41 @@ def _production_hub_url(resolved: settings.Resolved | None) -> str:
         return ""
 
 
+def load_lane_unmarked(*, list_fn, run) -> tuple[str, ...] | None:
+    """Live agent units whose launch env lacks the lane switch, None when unreadable.
+
+    Best effort over the registered projects' live units: an unreadable
+    registry, listing or show reads as no reading (no extra row), never
+    a traceback. Only the CLI calls this; tests inject names instead.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    names: list[str] = []
+    for prefix in sorted({entry.unit_prefix for entry in registered}):
+        try:
+            listed = list_fn(prefix)
+        except units.Unreachable:
+            continue
+        for unit, active, _sub in listed:
+            if active in units.LIVE_STATES:
+                names.append(unit)
+    if not names:
+        return ()
+
+    # The units seam takes a timeout the doctor's run seam does not
+    # carry (it caps itself): adapt at this boundary only.
+    def adapted(argv, timeout):
+        return run(argv)
+
+    try:
+        envs = units.unit_environments(names, run=adapted)
+    except units.Unreachable:
+        return None
+    return tuple(lane.unmarked_units(envs))
+
+
 def load_lane_readiness(resolved, registry_rows, *, env=None, now=None):
     """The test-lane readiness reading, or None when it cannot be built.
 
@@ -3824,6 +4713,10 @@ def production_env() -> Env:
     or an unusable state dir is a failing row, never a traceback.
     """
     resolved, settings_error = _production_settings()
+    try:
+        registered_roots = [project.root for project in projects.load_all()]
+    except projects.ProjectsError:
+        registered_roots = None
     if resolved is not None:
         prefix = str(resolved["agents.unit_prefix"])
         try:
@@ -3867,6 +4760,7 @@ def production_env() -> Env:
         resolved, list_fn=production_list_fn, run=production_run
     )
     lane_readiness = load_lane_readiness(resolved, registry_rows)
+    lane_unmarked = load_lane_unmarked(list_fn=production_list_fn, run=production_run)
     board_sites, board_error = load_board_sites(settings_error, git=production_git)
     # The push readings, gathered once per report: one SSH probe and one
     # `gh` login check feed every site, so neither runs per repo. Both
@@ -3880,6 +4774,7 @@ def production_env() -> Env:
         push_probe=push_probe,
     )
     project_problems, project_policies = load_project_report()
+    repo_maps = load_repo_maps(git=production_git)
     operator_problems = load_operator_problems(git=production_git)
     hold_label_problems = load_hold_label_problems(git=production_git)
     area_sites = load_area_report()
@@ -3911,10 +4806,19 @@ def production_env() -> Env:
         )
     except KeyError:
         held_max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
+    try:
+        worker_stalled_max_age_s = (
+            resolved["doctor.worker_stalled_after_s"]
+            if resolved is not None
+            else DEFAULT_WORKER_STALLED_AFTER_S
+        )
+    except KeyError:
+        worker_stalled_max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
     hub_url = _production_hub_url(resolved)
     hub_token = read_hub_token() if hub_url else None
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
+    serve_snapshot_view = load_serve_snapshot_view(resolved)
     hygiene_error, hygiene_uncovered, hygiene_shadowed = load_hygiene_view(settings_error)
     hygiene_root_owned = load_root_owned_view(settings_error)
     profile_state = load_profile_state(resolved, settings_error)
@@ -3944,6 +4848,7 @@ def production_env() -> Env:
         prompts_error=prompts_error,
         disk=disk_pressure,
         lane_readiness=lane_readiness,
+        lane_unmarked=lane_unmarked,
         resource_readings=resource_readings,
         board_sites=board_sites,
         board_fetch=production_board_fetch,
@@ -3970,9 +4875,14 @@ def production_env() -> Env:
         pause_max_age_s=pause_max_age_s,
         held_label=held_label,
         held_max_age_s=held_max_age_s,
+        worker_stalled_max_age_s=worker_stalled_max_age_s,
+        journal_tail=load_journal_tail(),
+        repo_maps=repo_maps,
+        backfill_view=load_backfill_view(roots=registered_roots),
         hub_url=hub_url or None,
         hub_auth=hub_auth,
         hub_probe=hub_probe,
+        serve_snapshot_view=serve_snapshot_view,
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
         github_transport=github_transport,

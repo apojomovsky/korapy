@@ -1,0 +1,310 @@
+"""The ruled-ledger Home layout reference (docs/20, #1401).
+
+The doc stores the chosen redesign's mockups as the layout reference
+the build tickets implement against (#1404) and the prose sections the
+reviewer holds them to (1.1, 3, 5, plus the words table). This test
+pins the load-bearing parts: every boxed mockup line is exactly its
+stated width so a drifted rule fails here instead of shipping a
+ragged reference, and the acceptance keywords of the ticket stay in
+the doc in the order the ticket names them. Reading the file touches
+nothing outside the tree.
+"""
+
+import json
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DOC = ROOT / "docs" / "20-tui-dashboard.md"
+WORDS = ROOT / "src" / "korapy" / "web" / "next" / "words.js"
+FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
+
+#: Boxed-ledger lines start with one of these; title, verdict, chip,
+#: strip and hint lines are unboxed and only need to fit.
+BORDER_OPENERS = ("┌", "│", "├", "└", "+", "|")
+
+
+def display_width(line):
+    """Display columns: wide and fullwidth count 2, the rest 1.
+
+    Box-drawing and the ledger glyphs are East Asian ambiguous and
+    count 1 here, the same accounting the `--ascii` map exists to
+    escape from (docs/20, section 5).
+    """
+    import unicodedata
+
+    width = 0
+    for char in line:
+        if unicodedata.category(char) == "Cc":
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+    return width
+
+
+def fenced_blocks(text):
+    """(fence info line, lines) for every fenced block in the doc."""
+    blocks = []
+    open_info = None
+    open_lines: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("```"):
+            if open_info is None:
+                open_info = line[3:].strip()
+                open_lines = []
+            else:
+                blocks.append((open_info, open_lines))
+                open_info = None
+        elif open_info is not None:
+            open_lines.append(line)
+    return blocks
+
+
+def ledger_blocks(text):
+    """Fenced mockups holding boxed ledger tables.
+
+    Only the ruled-ledger references count: a ledger mockup opens
+    its tables with `┌` (or the ASCII heavy underline `+====`),
+    which the older unboxed `+---` sketches never contain.
+    """
+    return [
+        (info, lines)
+        for info, lines in fenced_blocks(text)
+        if any("┌" in line or "+====" in line for line in lines)
+    ]
+
+
+class LedgerMockupWidths(unittest.TestCase):
+    """The layout reference mockups fit their stated widths exactly."""
+
+    def test_boxed_mockup_lines_fill_their_stated_width(self):
+        """Every bordered line is exactly 80 or 120 columns wide."""
+        blocks = ledger_blocks(DOC.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(blocks), 3)
+        for info, lines in blocks:
+            stated = 120 if max(map(display_width, lines)) > 80 else 80
+            for line in lines:
+                width = display_width(line)
+                with self.subTest(width=stated, line=line[:24]):
+                    self.assertLessEqual(width, stated)
+                    if line.startswith(BORDER_OPENERS):
+                        self.assertEqual(width, stated)
+
+    def test_the_unicode_80_screen_is_a_full_height_reference(self):
+        """The 80x24 unicode mockup draws the whole screen: 24 lines."""
+        for _info, lines in ledger_blocks(DOC.read_text(encoding="utf-8")):
+            widths = [display_width(line) for line in lines]
+            if max(widths) == 80 and "┝" in "\n".join(lines) and len(lines) == 24:
+                break
+        else:
+            self.fail("no full-height 80x24 unicode ledger mockup found")
+
+    def test_a_120_wide_ledger_reference_exists(self):
+        """The 120-column mockup keeps its wide columns: max width 120."""
+        for _info, lines in ledger_blocks(DOC.read_text(encoding="utf-8")):
+            widths = [display_width(line) for line in lines]
+            if max(widths) == 120:
+                break
+        else:
+            self.fail("no 120-wide ledger mockup found")
+
+    def test_a_redrawn_mockup_does_not_silently_narrow(self):
+        """The ticket's failing scenario: a trimmed rule edge."""
+        text = DOC.read_text(encoding="utf-8")
+        narrowed = text.replace("┷━━━━━━┥", "┷━━━━━┥", 1)
+        broken = [
+            line
+            for _info, lines in ledger_blocks(narrowed)
+            for line in lines
+            if line.startswith(BORDER_OPENERS) and display_width(line) != 80
+        ]
+        self.assertTrue(broken)
+
+
+class LedgerDocContent(unittest.TestCase):
+    """Sections 1.1, 3 and 5 carry the chosen design (#1401)."""
+
+    @classmethod
+    def setUpClass(cls):
+        raw = DOC.read_text(encoding="utf-8")
+        cls.text = raw
+        #: Line-wrapped prose: collapse whitespace so a phrase split
+        #: over two lines still reads as one sentence.
+        cls.flat = re.sub(r"\s+", " ", raw)
+
+    def test_the_focus_selection_and_detail_rules_are_stated(self):
+        for phrase in (
+            "heavy underline",
+            "reverse",
+            "detail line",
+            "from the left",
+            "Pipeline strip",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.flat)
+
+    def test_the_costs_are_stated_honestly(self):
+        for phrase in ("six rows", "Peek", "80x24"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.flat)
+
+    def test_the_words_table_names_the_ledger_words(self):
+        for word in ("NEXT STEP", "why", "do", "Pipeline", "Next starts"):
+            with self.subTest(word=word):
+                self.assertIn(word, self.flat)
+
+    def test_the_follow_up_tickets_are_named_in_order(self):
+        chain = self.flat.index("follows in this order")
+        refs = ["#1402", "#1403", "#1404", "#1405"]
+        positions = [self.flat.index(ref, chain) for ref in refs]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_the_server_owns_counts_and_options(self):
+        self.assertIn("never counts what the server did not send", self.flat)
+
+    def test_the_never_derive_rule_names_only_served_agent_fields(self):
+        """Low 1196/1: the snapshot sends no `stale` or `confidence` key.
+
+        Agent rows carry `state` (which may read `stale`); `confidence`
+        lives only in the board store, out of version 1 scope. Naming
+        either as a server-sent agent field sends the T1 implementer
+        at a fixture that has neither key.
+        """
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        keys = set()
+        for row in fixture["agents"]:
+            keys.update(row)
+        self.assertIn("state", keys)
+        self.assertNotIn("stale", keys)
+        self.assertNotIn("confidence", keys)
+        self.assertNotIn("`stale` and confidence facts", self.flat)
+        self.assertIn("`state` (which may read `stale`", self.flat)
+
+    def test_the_pipeline_strip_prints_the_stage_words(self):
+        """Low 1196/2: counts print `in review`, never a renamed `review`.
+
+        The stage word is `in review` (`STAGES` in `words.js`, docs/05
+        tickets section), and the doc's own section 2.3 rule renames no
+        field on the way to the screen. Only ruled strip lines count:
+        prose may wrap the stage list across lines, boxed table rows
+        may mention review, so the pin keys on `review` in an unboxed
+        ruled line instead of on `queued`.
+        """
+        self.assertIn('"in review"', WORDS.read_text(encoding="utf-8"))
+        strip = [
+            line
+            for line in self.text.splitlines()
+            if "review" in line
+            and ("│" in line or "|" in line)
+            and not line.startswith(BORDER_OPENERS)
+        ]
+        self.assertTrue(strip)
+        for line in strip:
+            with self.subTest(line=line[:24]):
+                self.assertIn("in review", line)
+                self.assertIsNone(re.search(r"(?<!in )review \d", line))
+
+    def test_the_status_word_names_its_key(self):
+        """Low 1431/1: the never-derive rule names the `status` key.
+
+        The per-agent status word is the served `status` field (new in
+        T0, the only agent state word the TUI prints). Naming it only as a
+        "status word" sends the T1 implementer at the fixture, whose
+        rows carry `state`, `derived` and `status` side by side.
+        """
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        keys = set()
+        for row in fixture["agents"]:
+            keys.update(row)
+        self.assertIn("status", keys)
+        self.assertIn("the per-agent status word `status`", self.flat)
+
+    def test_stale_s_is_optional_and_absent_from_the_fixture(self):
+        """Low 1431/2: `fleet_header.stale_s` is stamped, not always sent.
+
+        `snapshot.build` only stamps the key when the collector passes
+        a bound; the committed fixture header carries no `stale_s`.
+        The doc must say when it is there instead of listing it as an
+        always-served field.
+        """
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        self.assertNotIn("stale_s", fixture["fleet_header"])
+        build = (ROOT / "src" / "korapy" / "snapshot.py").read_text(encoding="utf-8")
+        self.assertIn("if stale_s is not None:", build)
+        self.assertIn('header["stale_s"] = stale_s', build)
+        self.assertIn("when the snapshot stamps it", self.flat)
+
+    def test_state_and_derived_are_read_but_never_printed(self):
+        """Low 1431/3: `state`/`derived` feed `status`, never the screen.
+
+        A row may read `state: stale` with `derived: stalled`, and both
+        words sit under the section 2.5 ban. The never-derive rule must
+        say they are read but never printed, with `status` the only
+        agent state word the TUI prints.
+        """
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        states = {row["state"] for row in fixture["agents"]}
+        derived = {row["derived"] for row in fixture["agents"]}
+        self.assertIn("stale", states)
+        self.assertIn("stalled", derived)
+        self.assertIn("read but never printed", self.flat)
+        self.assertIn("the only agent state word the TUI prints", self.flat)
+
+    def test_the_pipeline_strip_names_its_two_sources(self):
+        """Low 1431/4: stages come from `pipeline`, starts from `drive`.
+
+        The seven `STAGES` words print from the pipeline-counts object
+        (`pipeline.total`); `starts today` is the drive day-cap count
+        (`drive.starts_today` over `drive.max_starts_per_day`), never a
+        pipeline key. The strip bullet must name both sources instead of
+        reading every item from the one pipeline-counts object.
+        """
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(fixture["pipeline"]["total"]),
+            {
+                "queued",
+                "blocked",
+                "working",
+                "in review",
+                "fixing",
+                "shipping",
+                "merged",
+            },
+        )
+        self.assertNotIn("starts today", fixture["pipeline"]["total"])
+        self.assertIn("starts_today", fixture["drive"])
+        for word in ("pipeline.total", "drive.starts_today"):
+            with self.subTest(word=word):
+                self.assertIn(word, self.flat)
+        self.assertIn("tickets.STAGES", self.flat)
+
+    def test_the_120_strip_shows_merged_and_starts_today(self):
+        """Low 1431/5: the wide reference proves what fits at 120.
+
+        Section 5 promises the 120 strip adds the `merged` and
+        `starts today` items the 80 strip drops for width. The 120
+        mockup must draw a ruled strip line carrying both, or the T4
+        implementer ships the 80 six-stage strip at every width.
+        """
+        blocks = ledger_blocks(DOC.read_text(encoding="utf-8"))
+        wide = [lines for _info, lines in blocks if max(map(display_width, lines)) == 120]
+        self.assertTrue(wide)
+        strip = [
+            line
+            for lines in wide
+            for line in lines
+            if "review" in line
+            and ("│" in line or "|" in line)
+            and not line.startswith(BORDER_OPENERS)
+        ]
+        self.assertTrue(strip)
+        for line in strip:
+            with self.subTest(line=line[:24]):
+                self.assertIn("merged", line)
+                self.assertIn("starts today", line)
+                self.assertIn("in review", line)
+
+
+if __name__ == "__main__":
+    unittest.main()

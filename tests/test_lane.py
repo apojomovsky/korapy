@@ -225,6 +225,33 @@ class RunInLane(unittest.TestCase):
         self.assertEqual(row["waited_s"], 0.0)
         self.assertGreaterEqual(row["duration_s"], 0.0)
 
+    def test_the_journal_appends_while_the_slot_is_still_held(self):
+        held_at_append = []
+        seen = []
+
+        def journal(row):
+            held_at_append.append(list(self.flock.held))
+
+        lane.run_in_lane(
+            "tests",
+            ["make", "check"],
+            cwd="/tmp/work",
+            env=self.env,
+            slots=3,
+            wait_s=60.0,
+            run=runner(0, seen),
+            flock=self.flock.flock,
+            release=self.flock.release,
+            sleep=self.clock.sleep,
+            monotonic=self.clock.monotonic,
+            now=1700000000.0,
+            journal=journal,
+        )
+        (held,) = held_at_append
+        self.assertEqual(len(held), 1)
+        self.assertIn(held[0], paths("tests", 3, self.env))
+        self.assertEqual(self.flock.held, {})
+
     def test_a_failing_journal_warns_and_keeps_the_command_exit(self):
         def failing(row):
             raise OSError("state dir full")
@@ -340,6 +367,59 @@ class Readiness(unittest.TestCase):
     def test_unknown_load_never_blocks_the_verdict(self):
         status, _, _ = lane.readiness_verdict(self.base(load_per_cpu=None))
         self.assertEqual(status, "ok")
+
+
+class UseLane(unittest.TestCase):
+    """The lane is opt-in: only `LANE=1` / `KORAPY_LANE=1` queues.
+
+    The one resolver every recipe and `korapy lane run` reads: the
+    make variable wins over the environment, `LANE=0` forces no lane,
+    and the default (neither set) runs at once.
+    """
+
+    def test_no_switch_runs_at_once(self):
+        self.assertFalse(lane.use_lane({}))
+        self.assertFalse(lane.use_lane({"KORAPY_STATE": "/tmp/s"}))
+
+    def test_either_switch_queues(self):
+        self.assertTrue(lane.use_lane({"LANE": "1"}))
+        self.assertTrue(lane.use_lane({"KORAPY_LANE": "1"}))
+
+    def test_the_make_variable_wins_over_the_environment(self):
+        self.assertTrue(lane.use_lane({"LANE": "1", "KORAPY_LANE": "0"}))
+        self.assertFalse(lane.use_lane({"LANE": "0", "KORAPY_LANE": "1"}))
+
+    def test_only_one_opts_in(self):
+        for value in ("0", "", "yes", "true", "2"):
+            with self.subTest(value=value):
+                self.assertFalse(lane.use_lane({"LANE": value}))
+                self.assertFalse(lane.use_lane({"KORAPY_LANE": value}))
+
+
+class UnmarkedUnits(unittest.TestCase):
+    """Units whose launch env lacks the switch run outside the lane."""
+
+    def test_marked_units_are_not_named(self):
+        envs = {
+            "korapy-agent-a-1": "KORAPY_AGENT=1 KORAPY_LANE=1 KORAPY_PROJECT=a",
+            "korapy-agent-b-2": "PATH=/usr/bin KORAPY_LANE=1",
+        }
+        self.assertEqual(lane.unmarked_units(envs), [])
+
+    def test_unmarked_units_are_named_sorted(self):
+        envs = {
+            "korapy-agent-b-2": "KORAPY_AGENT=1",
+            "korapy-agent-a-1": "",
+        }
+        self.assertEqual(lane.unmarked_units(envs), ["korapy-agent-a-1", "korapy-agent-b-2"])
+
+    def test_a_longer_value_is_not_a_match(self):
+        self.assertEqual(lane.unmarked_units({"u": "KORAPY_LANE=10"}), ["u"])
+        self.assertEqual(lane.unmarked_units({"u": "KORAPY_LANE=1"}), [])
+
+    def test_no_text_reads_unmarked(self):
+        self.assertEqual(lane.unmarked_units(None), [])
+        self.assertEqual(lane.unmarked_units({}), [])
 
 
 if __name__ == "__main__":

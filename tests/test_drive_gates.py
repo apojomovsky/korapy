@@ -780,7 +780,9 @@ class StoreLabelsTest(unittest.TestCase):
                 gated = gate(candidate, read_labels=read)
                 self.assertEqual(live.call_args_list, [mock.call("app", 12), mock.call("app", 13)])
                 if reason is None:
-                    self.assertNotEqual(gated.code, "hold")
+                    self.assertEqual(
+                        (gated.verdict, gated.kind, gated.code), ("start", "start", "")
+                    )
                 else:
                     self.assertEqual((gated.verdict, gated.code), ("skip", "hold"))
                     self.assertIn(reason, gated.reason)
@@ -1425,6 +1427,11 @@ class MergedSinceTest(unittest.TestCase):
             now=now,
         )
         self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
+
+    def test_the_gate_doc_names_the_hard_maximum_listing_exception(self):
+        doc = drive._gate_all.__doc__ or ""
+        self.assertIn("every merge the scope", doc)
+        self.assertIn("except merges older than the hard maximum", doc)
 
     def test_the_pass_time_is_a_required_keyword(self):
         for func in (drive.merged_since_for, drive.linked_pulls_map):
@@ -2244,6 +2251,196 @@ class BlockedByGateTest(unittest.TestCase):
         gated = self.blocked({"blocked_by": ["app#2"]}, {("app", 2): "open"})
         text = drive.render([gated], label="drive", plan=True)
         self.assertIn("blocked by #2", text)
+
+
+class FailedWorkerGateTest(unittest.TestCase):
+    def test_a_failed_worker_is_resumed_not_reviewed(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "failed")},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
+        self.assertIn("failed", gated.reason)
+        self.assertIn("resume 1 of 3", gated.reason)
+
+    def test_a_timed_out_worker_is_resumed_not_reviewed(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "timed-out")},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
+        self.assertIn("timed-out", gated.reason)
+        self.assertIn("resume 1 of 3", gated.reason)
+
+    def test_an_ok_worker_is_still_taken_over_by_a_reviewer(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "ok")},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("review", "review", ""))
+        self.assertIn("takes over", gated.reason)
+
+    def test_a_stopped_worker_keeps_todays_takeover(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "stopped")},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("review", "review", ""))
+        self.assertIn("takes over", gated.reason)
+
+    def test_a_worker_without_an_outcome_keeps_todays_takeover(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker")},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("review", "review", ""))
+        self.assertIn("takes over", gated.reason)
+
+    def test_a_failed_reviewer_is_never_a_worker_resume(self):
+        gated = gate(
+            entry(row_=row(agent="drive-r-1")),
+            finished={("app", 7): ("drive-r-1", "reviewer", "failed")},
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("already claimed", gated.reason)
+
+    def test_a_failed_entry_for_another_holder_never_resumes(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-9", "worker", "failed")},
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("already claimed by `drive-w-1`", gated.reason)
+
+    def test_a_failed_worker_in_backoff_waits_for_its_next_try(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "failed")},
+            worker_resumes={("app", 7): {"agent": "drive-w-1", "count": 1, "at": 1900.0}},
+            worker_resume_backoff_s=600,
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "worker-retry"))
+        self.assertIn("resume 2 of 3", gated.reason)
+        self.assertIn("next try in 8 min", gated.reason)
+
+    def test_a_failed_worker_past_its_backoff_resumes_again(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "failed")},
+            worker_resumes={("app", 7): {"agent": "drive-w-1", "count": 1, "at": 1000.0}},
+            worker_resume_backoff_s=600,
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
+        self.assertIn("resume 2 of 3", gated.reason)
+
+    def test_an_exhausted_failed_worker_is_held_for_a_human(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "failed")},
+            worker_resumes={("app", 7): {"agent": "drive-w-1", "count": 3, "at": 1000.0}},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
+        self.assertIn("held for a human", gated.reason)
+
+    def test_retries_restart_when_the_holder_changes(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "failed")},
+            worker_resumes={("app", 7): {"agent": "drive-w-9", "count": 3, "at": 1000.0}},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
+        self.assertIn("resume 1 of 3", gated.reason)
+
+
+class WorkerResumeStateTest(unittest.TestCase):
+    def test_first_failure_plans_the_first_resume(self):
+        plan = drive.worker_resume_plan({}, "app", 7, "drive-w-1", now=2000.0)
+        self.assertEqual(plan, ("resume", 1))
+
+    def test_a_recent_resume_waits_out_the_backoff(self):
+        saved = {("app", 7): {"agent": "drive-w-1", "count": 1, "at": 1900.0}}
+        plan = drive.worker_resume_plan(saved, "app", 7, "drive-w-1", now=2000.0, backoff_s=600)
+        self.assertEqual(plan, ("wait", 500.0, 2))
+
+    def test_a_spent_budget_is_exhausted(self):
+        saved = {("app", 7): {"agent": "drive-w-1", "count": 3, "at": 1000.0}}
+        plan = drive.worker_resume_plan(saved, "app", 7, "drive-w-1", now=2000.0)
+        self.assertEqual(plan, ("exhausted", 3))
+
+    def test_a_changed_holder_restarts_the_count(self):
+        saved = {("app", 7): {"agent": "drive-w-9", "count": 3, "at": 1000.0}}
+        plan = drive.worker_resume_plan(saved, "app", 7, "drive-w-1", now=2000.0)
+        self.assertEqual(plan, ("resume", 1))
+
+    def test_recording_counts_resumes_per_holder(self):
+        saved = drive.record_worker_resume({}, "app", 7, "drive-w-1", now=2000.0)
+        self.assertEqual(saved, {("app", 7): {"agent": "drive-w-1", "count": 1, "at": 2000.0}})
+        saved = drive.record_worker_resume(saved, "app", 7, "drive-w-1", now=2100.0)
+        self.assertEqual(saved[("app", 7)]["count"], 2)
+        saved = drive.record_worker_resume(saved, "app", 7, "drive-w-9", now=2200.0)
+        self.assertEqual(saved[("app", 7)], {"agent": "drive-w-9", "count": 1, "at": 2200.0})
+
+    def test_pruning_keeps_only_failed_tickets(self):
+        saved = {
+            ("app", 7): {"agent": "drive-w-1", "count": 1, "at": 2000.0},
+            ("app", 8): {"agent": "drive-w-2", "count": 2, "at": 2000.0},
+            ("app", 9): {"agent": "drive-w-3", "count": 3, "at": 2000.0},
+        }
+        finished = {
+            ("app", 7): ("drive-w-1", "worker", "failed"),
+            ("app", 8): ("drive-w-2", "worker", "ok"),
+        }
+        pruned = drive.prune_worker_resumes(saved, finished)
+        self.assertEqual(pruned, {("app", 7): {"agent": "drive-w-1", "count": 1, "at": 2000.0}})
+
+    def test_state_round_trips_through_a_file(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-worker-resumes-") as tmp:
+            path = os.path.join(tmp, "resumes.json")
+            saved = {("app", 7): {"agent": "drive-w-1", "count": 2, "at": 2000.0}}
+            drive.save_worker_resumes(path, saved)
+            self.assertEqual(drive.load_worker_resumes(path), saved)
+
+    def test_a_missing_or_corrupt_file_reads_empty(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-worker-resumes-") as tmp:
+            missing = os.path.join(tmp, "missing.json")
+            self.assertEqual(drive.load_worker_resumes(missing), {})
+            corrupt = os.path.join(tmp, "corrupt.json")
+            with open(corrupt, "w", encoding="utf-8") as handle:
+                handle.write("not json")
+            self.assertEqual(drive.load_worker_resumes(corrupt), {})
+
+    def test_only_failed_and_timed_out_count_as_worker_failures(self):
+        self.assertTrue(drive.worker_failed_outcome("failed"))
+        self.assertTrue(drive.worker_failed_outcome("timed-out"))
+        self.assertFalse(drive.worker_failed_outcome("ok"))
+        self.assertFalse(drive.worker_failed_outcome("stopped"))
+        self.assertFalse(drive.worker_failed_outcome(None))
+
+    def test_limits_keep_ints_and_fall_back_on_anything_else(self):
+        self.assertEqual(drive.worker_limit(3, 9), 3)
+        self.assertEqual(drive.worker_limit(0, 9), 0)
+        for bad in (True, False, "3", 3.0, None):
+            self.assertEqual(drive.worker_limit(bad, 9), 9)
+
+
+class ReviewCommitReadyTest(unittest.TestCase):
+    def test_matching_tips_mean_no_commit(self):
+        self.assertEqual(drive.review_commit_cause("abc", "abc"), "the branch has no commit")
+
+    def test_a_missing_tip_is_unreadable(self):
+        self.assertEqual(drive.review_commit_cause("", "abc"), "the branch tip is unreadable")
+
+    def test_a_missing_base_is_unreadable(self):
+        self.assertEqual(drive.review_commit_cause("abc", ""), "the branch tip is unreadable")
+
+    def test_a_moved_tip_is_ready(self):
+        self.assertIsNone(drive.review_commit_cause("abc", "def"))
+
+    def test_the_resume_note_names_the_failure_and_committing_first(self):
+        message = drive.worker_resume_message("app", 7, "failed")
+        self.assertIn("failed", message)
+        self.assertIn("Commit", message)
+        self.assertIn("app#7", message)
 
 
 if __name__ == "__main__":

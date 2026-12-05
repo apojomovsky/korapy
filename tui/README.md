@@ -3,7 +3,8 @@
 A read-only terminal dashboard for `korapy serve`, designed in
 `docs/20-tui-dashboard.md`. It polls `GET /v1/snapshot` on loopback,
 formats only what the snapshot sends, and quits from Home with `q`.
-It sends only GET requests and holds no write path. The full key map
+It sends only GET requests, except the `y` copy path named in
+`docs/20-tui-dashboard.md` section 2.1. The full key map
 lives in `docs/20-tui-dashboard.md` section 3; press `?` in the TUI
 for the help overlay.
 
@@ -33,6 +34,9 @@ Search and the command line:
 - `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
   `TERM=linux` falls back to it automatically. The fallback resolves
   once at startup, alongside the theme and the colour depth.
+  A zero-width-joiner family emoji measures 2 columns in display
+  width but some terminals draw 4, so its row can drift;
+  `--ascii` is the way out.
 - `--theme dark|light|auto` picks the theme (`auto` reads
   `COLORFGBG`, defaulting to dark). The theme really recolors the
   screen: status hues, the focused title and the needs-you rows
@@ -43,6 +47,34 @@ Search and the command line:
   or `24bit` is truecolor, anything else is the 256 palette.
   Nothing is persisted: every launch re-reads the flag and the
   environment.
+
+## Copying
+
+`y` on a needs-you row (or on its detail view) copies the shown
+ticket URL: the server-sent ticket URL when one reads, else the
+dashboard URL under the polled address. Inside tmux (`$TMUX`
+set and non-empty) the URL is piped into `tmux load-buffer -w -`
+on stdin on a worker thread, so tmux owns the clipboard write
+without ever freezing keys; that route works with the stock
+`allow-passthrough off` plus `set-clipboard` set, on tmux 3.2 or
+newer (the `-w` flag needs 3.2). A `load-buffer` success also
+reads `tmux show-options -gv set-clipboard`: a server reporting
+`off` still reads as unverified (`copied through tmux (clipboard
+off: unverified)`). When the tmux route fails
+the TUI still sends an OSC 52 sequence to the terminal (plain,
+then wrapped in tmux's DCS passthrough, which needs
+`allow-passthrough on`); outside tmux only the plain OSC 52
+send runs, and a send is never a verified copy. The prompt row
+says what happened (`copied through tmux`, `sent, unverified`,
+`tmux too old; sent, unverified`, `tmux did not answer; sent,
+unverified`, or `copy failed` with the reason: `tmux is too old:
+needs 3.2 or newer`, `no clipboard route`); the line stays for ten
+seconds and clears on the next key. Every status line fits in 80
+columns with a normal URL; a longer URL truncates at the draw
+layer, never the verdict words. The same copying notes live in
+the `?` help overlay. The payload is exactly the shown URL,
+bounded at 100 KB, and `tmux` is the one subprocess binary the
+TUI runs (see `docs/20-tui-dashboard.md`, section 2.1).
 
 ## Flags
 
@@ -57,6 +89,8 @@ Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]
 Flags:
   --addr HOST:PORT  the loopback server to poll (default 127.0.0.1:8420)
   --poll-s SECS     snapshot poll interval in seconds (default 5)
+  --connect-timeout-s SECS  connect timeout in seconds (default 3)
+  --read-timeout-s SECS    read timeout in seconds (default 5)
   --plain           print Home once as plain lines and exit
   --ascii           use the ASCII glyph set
   --theme dark|light|auto
@@ -67,18 +101,23 @@ Flags:
 
 ## Build
 
-Building needs Docker only (no Rust toolchain on the host). From the
+A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), with no lane queue unless `LANE=1` opts in.
+
+With cargo on PATH the build compiles natively, prints progress and
+the elapsed time, and installs `tui/target/korapy-tui` atomically.
+With no cargo on PATH, or with `DOCKER=1`, the build falls back to
+Docker (no Rust toolchain needed on the host). From the
 repository root:
 
 ```bash
 make tui
 ```
 
-This builds `korapy-tui:local` from `tui/Dockerfile` (base image
-pinned by digest, recorded after a real pull) and copies the
+The fallback builds `korapy-tui:local` from `tui/Dockerfile` (base
+image pinned by digest, recorded after a real pull) and copies the
 release binary out to `tui/target/korapy-tui` on the host. The
-Rust build runs with at most two jobs, in Docker and in
-`make tui-check` alike; the first build fetches the pinned
+Docker build runs with at most two jobs, as do the host steps of
+`make tui-check`; the first build fetches the pinned
 crates, later builds run `cargo test --offline --locked`. Only the
 crate registry is cached between builds: compiled artifacts are
 rebuilt from the image's own sources, so one worktree can never
@@ -97,7 +136,8 @@ make tui-check
 That runs, in order: `cargo fmt --check`, clippy with warnings
 as errors, and the test suite (all offline and locked), then the
 image's own test stage (`docker buildx build --target build`,
-under the host test lane) so the container suite gates TUI work.
+through the host test lane when the lane switch is set) so the container suite
+gates TUI work.
 Without Docker on the host, the image stage prints a skip note
 and the gate passes on the host suite; with Docker installed but
 its daemon unreachable, the image stage fails. `make check` (the
@@ -111,7 +151,7 @@ wheel and sdist contain no `tui/` member (pinned by
 schema pair the binary was built against:
 
 ```text
-korapy-tui 0.1.0 (api 1 schema 11)
+korapy-tui 0.1.0 (api 1 schema 12)
 ```
 
 Rebuild the TUI against a new server pair after a schema bump; the

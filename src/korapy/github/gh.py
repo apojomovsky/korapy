@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 
-from korapy import settings
+from korapy import prose, settings
 
 _active_lock = threading.Lock()
 _active_procs = set()
@@ -223,7 +223,9 @@ def _exec(
     return stdout, stderr, proc.returncode
 
 
-def run_past_shim(args: list[str], timeout: float | None = GH_TIMEOUT_S) -> str:
+def run_past_shim(
+    args: list[str], timeout: float | None = GH_TIMEOUT_S, caller: str = "drive"
+) -> str:
     """Run `args` against the real `gh` past every korapy wrapper.
 
     For korapy's own calls that must survive an agent session on PATH:
@@ -231,12 +233,83 @@ def run_past_shim(args: list[str], timeout: float | None = GH_TIMEOUT_S) -> str:
     fail wherever the shim sits on PATH with a session, while the paced
     runner's `-i` headers would corrupt a non-`api` answer. Raises
     `unavailable` when no real binary resolves, the same as the paced
-    runner, instead of falling back to `gh` on PATH. (872)
+    runner, instead of falling back to `gh` on PATH. Every attempt
+    appends one redacted line to the shared call log with `paced=False`,
+    the way the shim would have logged it, so the bypass never hides
+    volume from `gh-calls`. (872)
     """
-    stdout, stderr, returncode = _exec(_real_gh(), list(args), timeout)
+    argv = list(args)
+    shape = _rest_shape(argv)
+    start = time.monotonic()
+    try:
+        binary = _real_gh()
+    except GhError as err:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=is_rate_limited(str(err)),
+            paced=False,
+        )
+        raise
+    except Exception:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+            paced=False,
+        )
+        raise
+    try:
+        stdout, stderr, returncode = _exec(binary, argv, timeout)
+    except GhError as err:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=is_rate_limited(str(err)),
+            paced=False,
+        )
+        raise
+    except Exception:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+            paced=False,
+        )
+        raise
     if returncode != 0:
         err = (stderr or "").strip()
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=is_rate_limited(err),
+            paced=False,
+        )
         raise GhError(classify_error(err), err or f"gh exited {returncode}", output=stdout or "")
+    _log_call(
+        argv,
+        caller=caller,
+        shape=shape,
+        exit_code=0,
+        duration_s=time.monotonic() - start,
+        throttled=False,
+        paced=False,
+    )
     return stdout
 
 
@@ -616,7 +689,8 @@ class GraphqlPacer:
                 raise GhError(
                     "unavailable",
                     f"GraphQL pacing: {cost:g} points unavailable for "
-                    f"{waited + wait:.0f}s; retry later",
+                    f"{waited + wait:.0f}s; retry later "
+                    f"(loop share exhausted, shared bucket empty)",
                 )
             nap = min(wait, _PACING_NAP_S)
             self.sleep(nap)
@@ -1028,13 +1102,15 @@ def _include_args(args: list[str]) -> list[str]:
     return list(args)
 
 
-def _log_call(argv, *, caller, shape, exit_code, duration_s, throttled) -> None:
+def _log_call(argv, *, caller, shape, exit_code, duration_s, throttled, paced: bool = True) -> None:
     """Append one redacted line for an in-process call to the shared log.
 
     Best-effort: a log that cannot be written never breaks a call that
     already answered. The log, its redaction and its path live in
     `korapy.github.ghshim`; the import stays local so the shim's own
-    top-level `gh` import never cycles.
+    top-level `gh` import never cycles. `paced` flags calls the bucket
+    already charged upstream; the bypass runner logs with it unset the
+    way the shim would have.
     """
     try:
         from korapy.github import ghshim
@@ -1045,7 +1121,7 @@ def _log_call(argv, *, caller, shape, exit_code, duration_s, throttled) -> None:
             exit_code=exit_code,
             duration_s=duration_s,
             throttled=throttled,
-            paced=True,
+            paced=paced,
             shape=shape,
         )
     except Exception:
@@ -1480,40 +1556,9 @@ def contains_literal_escapes(body: str) -> bool:
     return "\\n" in stripped or "\\r" in stripped
 
 
-def split_outside_fences(body: str) -> list[tuple[str, bool]]:
-    """Split body into (line, outside_fence) pairs, tracking fenced blocks.
-
-    A fence opens on a line whose leading run is three or more backticks or
-    tildes. It closes only on a bare run of the same character at least as
-    long as the opener, so a ``~~~`` block is not ended by a ```` ``` ````
-    line and vice versa. Fence lines are returned with outside=False.
-    The public reader for fence-aware scans (one fact, one place).
-    """
-    import re as _re
-
-    rows = []
-    fence: tuple[str, int] | None = None
-    for line in body.split("\n"):
-        stripped = line.strip()
-        if fence is None:
-            lstripped = line.lstrip()
-            m = _re.match(r"(`{3,}|~{3,})", lstripped)
-            if m:
-                # The opener's first character, not `group(1)[0]`
-                # (`Match.group` types as `str | Any`): the match
-                # anchors at the start, so it is `lstripped[0]`.
-                fence = (lstripped[0], len(m.group(1)))
-                rows.append((line, False))
-                continue
-        else:
-            char, length = fence
-            m = _re.fullmatch(r"(`+|~+)", stripped)
-            if m and m.group(1)[0] == char and len(m.group(1)) >= length:
-                fence = None
-            rows.append((line, False))
-            continue
-        rows.append((line, True))
-    return rows
+#: The neutral home for fence-aware scans (`korapy.prose`): this alias
+#: keeps existing import sites working while the one fact lives there.
+split_outside_fences = prose.split_outside_fences
 
 
 def extract_review_section(body: str) -> str | None:
@@ -1611,13 +1656,9 @@ _REF_TOKEN = r"(?:%s#\d+|#\d+)" % _REPO_TOKEN
 _REF_LIST = r"(?:%s(?:[ \t]*(?:,|and|&)?[ \t]*%s)*)" % (_REF_TOKEN, _REF_TOKEN)
 
 
-def body_text_outside_code(body: str) -> str:
-    """Body lines outside fenced blocks with inline code spans stripped."""
-    import re as _re
-
-    return "\n".join(
-        _re.sub(r"(`+).*?\1", "", line) for line, outside in split_outside_fences(body) if outside
-    )
+#: The neutral home for body prose (`korapy.prose`): this alias keeps
+#: existing import sites working while the one fact lives there.
+body_text_outside_code = prose.body_text_outside_code
 
 
 #: The pre-public name, kept working for the callers inside this module.
@@ -1723,9 +1764,7 @@ def closes_issue_numbers_from_body(body: str) -> list[int]:
 
     if not body:
         return []
-    text = "\n".join(
-        _re.sub(r"(`+).*?\1", "", line) for line, outside in split_outside_fences(body) if outside
-    )
+    text = body_text_outside_code(body)
     numbers: list[int] = []
     keyword = _re.compile(
         r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?[ \t]*"

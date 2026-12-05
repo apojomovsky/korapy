@@ -135,6 +135,15 @@ class LoopShareRefusalTest(unittest.TestCase):
             with open(os.path.join(tmp, "pacing.json")) as handle:
                 self.assertEqual(json.load(handle)["core_tokens"], 29.0)
 
+    def test_agent_wait_timeout_carries_the_loop_share_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp, capacity=2.0, max_wait_s=0.0)
+            pacer.charge(cost=5.0, resource="core")
+            with self.assertRaises(gh.GhError) as caught:
+                pacer.acquire(cost=1.0, resource="core", priority=gh.AGENT_PRIORITY)
+            self.assertEqual(caught.exception.kind, "unavailable")
+            self.assertIn("loop share exhausted", str(caught.exception))
+
 
 class BucketLevelsTest(unittest.TestCase):
     def write(self, tmp, raw):

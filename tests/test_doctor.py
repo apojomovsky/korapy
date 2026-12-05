@@ -1860,6 +1860,440 @@ class HeldTickets(unittest.TestCase):
         self.assertEqual(doctor.exit_code(checks), 1)
 
 
+def dup_store_with(directory, *specs):
+    """A temp store holding open rows: specs are (number, labels, title, body)."""
+    from korapy import board as store
+
+    handle = open_temp_store(directory)
+    try:
+        for number, labels, title, body in specs:
+            handle.upsert_item(
+                store.Item(
+                    repo="app",
+                    number=number,
+                    author="op",
+                    state="open",
+                    labels=list(labels),
+                    priority="low",
+                    title=title,
+                    body=body,
+                    tracker_updated_at=NOW,
+                ),
+                operators=["op"],
+                now=NOW,
+            )
+    finally:
+        handle.close()
+
+
+def dup_row(checks):
+    return next(check for check in checks if check.name == "backfill-duplicates")
+
+
+class BackfillDuplicates(unittest.TestCase):
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("backfill-duplicates", names(doctor.run_checks(env())))
+
+    def test_quiet_store_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-dup-") as directory:
+            dup_store_with(
+                directory,
+                (7, ["hold"], "Finding A", "body a"),
+                (8, ["hold"], "Finding B", "body b"),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = dup_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_held_duplicate_group_warns(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-dup-") as directory:
+            dup_store_with(
+                directory,
+                (7, ["hold"], "Same finding", "same body"),
+                (8, [], "Same finding", "same body"),
+                (9, ["hold"], "Other", "other body"),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = dup_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("1 duplicate group", row.detail)
+        self.assertIn("app#7, app#8", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_unheld_duplicates_read_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-dup-") as directory:
+            dup_store_with(
+                directory,
+                (7, [], "Same finding", "same body"),
+                (8, [], "Same finding", "same body"),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = dup_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_unreadable_store_fails(self):
+        def broken():
+            raise OSError("no store")
+
+        checks = doctor.run_checks(held_env("unused", board_open_store=broken), now=NOW)
+        row = dup_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+
+def conflict_store_with(directory, *specs):
+    """A temp store holding open rows: specs are (number, labels, priority[, extra])."""
+    from korapy import board as store
+
+    handle = open_temp_store(directory)
+    try:
+        for spec in specs:
+            number, labels, priority = spec[0], spec[1], spec[2]
+            extra = spec[3] if len(spec) > 3 else {}
+            handle.upsert_item(
+                store.Item(
+                    repo="app",
+                    number=number,
+                    author="op",
+                    state="open",
+                    labels=list(labels),
+                    priority=priority,
+                    title=f"Finding {number}",
+                    body=f"body {number}",
+                    tracker_updated_at=NOW,
+                    extra=dict(extra),
+                ),
+                operators=["op"],
+                now=NOW,
+            )
+    finally:
+        handle.close()
+
+
+def conflict_row(checks):
+    return next(check for check in checks if check.name == "priority-labels")
+
+
+class PriorityLabels(unittest.TestCase):
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("priority-labels", names(doctor.run_checks(env())))
+
+    def test_conflicting_labels_warn_once_naming_the_ticket(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-conflict-") as directory:
+            conflict_store_with(
+                directory,
+                (7, ["hold", "low"], ""),
+                (8, ["hold", "priority:low", "low"], "low"),
+                (9, ["hold", "priority:normal", "low"], "normal"),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = conflict_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#9", row.detail)
+        self.assertIn("priority:normal", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_no_conflict_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-conflict-") as directory:
+            conflict_store_with(
+                directory,
+                (7, ["hold", "low"], ""),
+                (8, ["hold", "priority:low", "low"], "low"),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = conflict_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_board_rank_override_warns_with_the_resolved_class(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-conflict-") as directory:
+            conflict_store_with(
+                directory,
+                (7, ["hold", "low"], "", {"priority": "high"}),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = conflict_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#7", row.detail)
+        self.assertIn("resolves to 'high'", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_unreadable_store_fails(self):
+        def broken():
+            raise OSError("no store")
+
+        checks = doctor.run_checks(held_env("unused", board_open_store=broken), now=NOW)
+        row = conflict_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+
+def backfill_view(**overrides):
+    view = {
+        "enabled": True,
+        "min_free_slots": 1,
+        "max_per_pass": 3,
+        "max_per_day": 20,
+        "classes": ["low"],
+        "require_green": True,
+        "used": 0,
+        "cap": 20,
+        "day": "2026-12-03",
+    }
+    view.update(overrides)
+    return view
+
+
+def summary_event(released, held, skipped, free, top):
+    return {
+        "event": "backfill-summary",
+        "at": NOW,
+        "released": released,
+        "held": held,
+        "skipped": dict(skipped),
+        "free": dict(free),
+        "used": 0,
+        "cap": 20,
+        "top": top,
+    }
+
+
+def backfill_row(checks):
+    return next(check for check in checks if check.name == "backfill")
+
+
+class BackfillRow(unittest.TestCase):
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("backfill", names(doctor.run_checks(env())))
+
+    def test_unreadable_view_fails(self):
+        checks = doctor.run_checks(env(backfill_view={"error": "no settings"}))
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertIn("no settings", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+    def test_disabled_backfill_reads_ok(self):
+        checks = doctor.run_checks(env(backfill_view=backfill_view(enabled=False)), now=NOW)
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("disabled", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_enabled_backfill_without_a_pass_reads_ok(self):
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=[]), now=NOW)
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("no pass has reported", row.detail)
+
+    def test_recent_release_reads_ok_with_the_count(self):
+        tail = [
+            summary_event(2, 2, {}, {"acme": 6}, None),
+            {"event": "pass_end", "at": NOW},
+        ]
+        checks = doctor.run_checks(
+            env(backfill_view=backfill_view(used=2), journal_tail=tail), now=NOW
+        )
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("released 2", row.detail)
+        self.assertIn("2/20", row.detail)
+
+    def test_quiet_streak_with_slots_and_held_tickets_warns(self):
+        tail = [
+            summary_event(0, 12, {"no-free-slot": 12}, {"acme": 0}, "no-free-slot"),
+            summary_event(0, 12, {"branch-not-green": 12}, {"acme": 3}, "branch-not-green"),
+            summary_event(0, 10, {"branch-not-green": 10}, {"acme": 3}, "branch-not-green"),
+        ]
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=tail), now=NOW)
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("3 passes", row.detail)
+        self.assertIn("branch-not-green", row.detail)
+        self.assertIn("drive --plan", row.fix)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_short_streak_still_warns_while_tickets_wait(self):
+        tail = [
+            summary_event(0, 4, {"daily-bound": 4}, {"acme": 2}, "daily-bound"),
+        ]
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=tail), now=NOW)
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("1 pass", row.detail)
+        self.assertIn("daily-bound", row.detail)
+
+    def test_streak_broken_by_a_release_reads_ok(self):
+        tail = [
+            summary_event(1, 3, {"no-free-slot": 2}, {"acme": 0}, "no-free-slot"),
+            summary_event(0, 2, {"no-free-slot": 2}, {"acme": 0}, "no-free-slot"),
+            summary_event(0, 2, {"no-free-slot": 2}, {"acme": 0}, "no-free-slot"),
+        ]
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=tail), now=NOW)
+        self.assertEqual(backfill_row(checks).status, "ok")
+
+    def test_zero_releases_without_free_slots_reads_ok(self):
+        tail = [
+            summary_event(0, 5, {"no-free-slot": 5}, {"acme": 0}, "no-free-slot"),
+            summary_event(0, 5, {"no-free-slot": 5}, {"acme": 0}, "no-free-slot"),
+            summary_event(0, 5, {"no-free-slot": 5}, {"acme": 0}, "no-free-slot"),
+        ]
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=tail), now=NOW)
+        row = backfill_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("no-free-slot", row.detail)
+
+    def test_zero_releases_without_held_tickets_reads_ok(self):
+        tail = [
+            summary_event(0, 0, {}, {"acme": 3}, None),
+            summary_event(0, 0, {}, {"acme": 3}, None),
+            summary_event(0, 0, {}, {"acme": 3}, None),
+        ]
+        checks = doctor.run_checks(env(backfill_view=backfill_view(), journal_tail=tail), now=NOW)
+        self.assertEqual(backfill_row(checks).status, "ok")
+
+
+class LoadBackfillView(unittest.TestCase):
+    def mapping(self, **overrides):
+        values = {
+            "drive.backfill.enabled": True,
+            "drive.backfill.min_free_slots": 1,
+            "drive.backfill.max_per_pass": 3,
+            "drive.backfill.max_per_day": 20,
+            "drive.backfill.classes": "low",
+            "drive.backfill.require_green_default_branch": True,
+        }
+        values.update(overrides)
+        return values
+
+    def test_no_settings_means_no_row(self):
+        self.assertIsNone(doctor.load_backfill_view(None))
+
+    def test_view_carries_the_config_and_the_day_count(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-view-") as tmp:
+            path = os.path.join(tmp, "backfill-day.json")
+            view = doctor.load_backfill_view(self.mapping(), day_path=path, today="2026-12-03")
+        self.assertEqual(
+            view,
+            {
+                "enabled": True,
+                "min_free_slots": 1,
+                "max_per_pass": 3,
+                "max_per_day": 20,
+                "classes": ["low"],
+                "require_green": True,
+                "used": 0,
+                "cap": 20,
+                "day": "2026-12-03",
+            },
+        )
+
+    def test_disabled_config_still_loads(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-view-") as tmp:
+            path = os.path.join(tmp, "backfill-day.json")
+            view = doctor.load_backfill_view(
+                self.mapping(**{"drive.backfill.enabled": False}),
+                day_path=path,
+                today="2026-12-03",
+            )
+        self.assertFalse(view["enabled"])
+
+    def test_bad_setting_loads_an_error(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-view-") as tmp:
+            path = os.path.join(tmp, "backfill-day.json")
+            view = doctor.load_backfill_view(
+                self.mapping(**{"drive.backfill.min_free_slots": 0}),
+                day_path=path,
+                today="2026-12-03",
+            )
+        self.assertIn("error", view)
+
+    def test_view_resolves_through_the_one_resolver(self):
+        from korapy import backfill
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-view-") as tmp:
+            path = os.path.join(tmp, "backfill-day.json")
+            with mock.patch.object(
+                doctor.backfill,
+                "resolve_config",
+                side_effect=backfill.BackfillError("boom"),
+            ) as resolve:
+                view = doctor.load_backfill_view(self.mapping(), day_path=path, today="2026-12-03")
+        self.assertIn("error", view)
+        resolve.assert_called_once_with(self.mapping())
+
+    def write(self, path, text):
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def isolated(self, config_dir):
+        """Settings env reading only the temp host config, never outside."""
+        env = {key: value for key, value in os.environ.items() if not key.startswith("KORAPY_")}
+        env["KORAPY_CONFIG"] = config_dir
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_roots_report_the_ops_setting(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-roots-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            path = os.path.join(tmp, "backfill-day.json")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            self.write(os.path.join(ops, "korapy.toml"), "[drive.backfill]\nenabled = true\n")
+            self.write(
+                os.path.join(config_dir, "config.toml"), "[drive.backfill]\nenabled = false\n"
+            )
+            with self.isolated(config_dir):
+                view = doctor.load_backfill_view(roots=[ops], day_path=path, today="2026-12-03")
+        self.assertTrue(view["enabled"])
+
+    def test_roots_that_disagree_are_an_error(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-split-") as tmp:
+            roots = []
+            for name, enabled in (("a", "true"), ("b", "false")):
+                ops = os.path.join(tmp, name)
+                os.makedirs(ops)
+                self.write(
+                    os.path.join(ops, "korapy.toml"), f"[drive.backfill]\nenabled = {enabled}\n"
+                )
+                roots.append(ops)
+            config_dir = os.path.join(tmp, "config")
+            path = os.path.join(tmp, "backfill-day.json")
+            os.makedirs(config_dir)
+            with self.isolated(config_dir):
+                view = doctor.load_backfill_view(roots=roots, day_path=path, today="2026-12-03")
+        self.assertIn("disagree", view["error"])
+
+    def test_mislayered_repo_key_is_an_error(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-mis-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            path = os.path.join(tmp, "backfill-day.json")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            self.write(
+                os.path.join(ops, "korapy.toml"),
+                '[[repo]]\nname = "app"\n\n[repo.drive.backfill]\nenabled = true\n',
+            )
+            with self.isolated(config_dir):
+                view = doctor.load_backfill_view(roots=[ops], day_path=path, today="2026-12-03")
+        self.assertIn("drive.backfill.enabled", view["error"])
+
+    def test_no_roots_reads_the_host_layer(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-host-") as tmp:
+            config_dir = os.path.join(tmp, "config")
+            path = os.path.join(tmp, "backfill-day.json")
+            os.makedirs(config_dir)
+            self.write(
+                os.path.join(config_dir, "config.toml"), "[drive.backfill]\nenabled = true\n"
+            )
+            with self.isolated(config_dir):
+                view = doctor.load_backfill_view(roots=[], day_path=path, today="2026-12-03")
+        self.assertTrue(view["enabled"])
+
+
 def outbox_with(directory, *specs):
     """A temp store holding queued writes: specs are (number, age_s[, repo])."""
     from korapy import board as store
@@ -1913,14 +2347,15 @@ class Outbox(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
             outbox_with(
                 directory,
-                (7, doctor.OUTBOX_WARN_AGE_S + 1),
-                (8, doctor.OUTBOX_WARN_AGE_S + 1, "other/repo"),
+                (7, 3601),
+                (8, 3601, "other/repo"),
             )
             checks = doctor.run_checks(outbox_env(directory), now=NOW)
         row = outbox_row(checks)
         self.assertEqual(row.status, "warn")
         self.assertIn("app", row.detail)
         self.assertIn("other/repo", row.detail)
+        self.assertIn("1h ago", row.detail)
         self.assertIn("korapy sync --push", row.fix)
         self.assertEqual(doctor.exit_code(checks), 0)
 
@@ -1928,22 +2363,65 @@ class Outbox(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
             outbox_with(
                 directory,
-                *[(number, 60) for number in range(7, 7 + doctor.OUTBOX_WARN_COUNT)],
+                *[(number, 60) for number in range(7, 17)],
             )
             checks = doctor.run_checks(outbox_env(directory), now=NOW)
         row = outbox_row(checks)
         self.assertEqual(row.status, "warn")
-        self.assertIn(str(doctor.OUTBOX_WARN_COUNT), row.detail)
+        self.assertIn("10 queued writes reach the 10-write warning mark", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_nine_fresh_writes_stay_green(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(
+                directory,
+                *[(number, 60) for number in range(7, 16)],
+            )
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("9 queued writes", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_writes_at_age_boundary_stay_green(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(directory, (7, 3600), (8, 3600))
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "ok")
+        self.assertIn("2 queued writes", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_single_old_write_warns_singular(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(directory, (7, 3601))
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("1 queued write (app)", row.detail)
+        self.assertNotIn("writes", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_exactly_five_repos_name_all_with_no_tail(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
+            outbox_with(
+                directory,
+                *[(7 + index, 3601, f"repo-{index}") for index in range(5)],
+            )
+            checks = doctor.run_checks(outbox_env(directory), now=NOW)
+        row = outbox_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("5 queued writes", row.detail)
+        for index in range(5):
+            self.assertIn(f"repo-{index}", row.detail)
+        self.assertNotIn("more", row.detail)
         self.assertEqual(doctor.exit_code(checks), 0)
 
     def test_many_repos_count_the_rest(self):
         with tempfile.TemporaryDirectory(prefix="korapy-outbox-") as directory:
             outbox_with(
                 directory,
-                *[
-                    (number, doctor.OUTBOX_WARN_AGE_S + 1, f"repo-{number}")
-                    for number in range(7, 13)
-                ],
+                *[(number, 3601, f"repo-{number}") for number in range(7, 13)],
             )
             checks = doctor.run_checks(outbox_env(directory), now=NOW)
         row = outbox_row(checks)
@@ -2044,6 +2522,85 @@ class LaneReadiness(unittest.TestCase):
             "admission.max_load_factor": 0,
         }
         self.assertIsNone(doctor.load_lane_readiness(resolved, ()))
+
+
+class LaneUnmarked(unittest.TestCase):
+    def test_unmarked_units_warn_and_name_the_switch(self):
+        checks = doctor.run_checks(env(lane_unmarked=("korapy-agent-lib-6", "korapy-agent-lib-5")))
+        rows = [check for check in checks if check.name == "test-lane"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].status, "warn")
+        self.assertIn("korapy-agent-lib-5", rows[0].detail)
+        self.assertIn("korapy-agent-lib-6", rows[0].detail)
+        self.assertIn("KORAPY_LANE=1", rows[0].detail)
+        self.assertIn("KORAPY_LANE=1", rows[0].fix)
+
+    def test_empty_unmarked_adds_no_row(self):
+        self.assertNotIn("test-lane", names(doctor.run_checks(env(lane_unmarked=()))))
+
+    def test_unmarked_and_readiness_report_two_rows(self):
+        checks = doctor.run_checks(
+            env(lane_readiness=capacity(), lane_unmarked=("korapy-agent-lib-5",))
+        )
+        rows = [check for check in checks if check.name == "test-lane"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0].status, "warn")
+        self.assertEqual(rows[1].status, "ok")
+
+    def load(self, listed, stdout="", error=None, registry_error=None):
+        project = SimpleNamespace(unit_prefix="korapy-agent-")
+
+        def run(argv):
+            if error is not None:
+                raise error
+            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+        def list_fn(prefix):
+            if isinstance(listed, Exception):
+                raise listed
+            return listed
+
+        with mock.patch.object(doctor.projects, "load_all") as load_all:
+            if registry_error is not None:
+                load_all.side_effect = registry_error
+            else:
+                load_all.return_value = [project]
+            return doctor.load_lane_unmarked(list_fn=list_fn, run=run)
+
+    def show(self, *pairs):
+        blocks = []
+        for unit, env_text in pairs:
+            block = f"Id={unit}.service"
+            if env_text is not None:
+                block += f"\nEnvironment={env_text}"
+            blocks.append(block)
+        return "\n\n".join(blocks) + "\n"
+
+    def test_the_loader_names_units_missing_the_switch(self):
+        listed = [("korapy-agent-lib-5", "active", "running")]
+        stdout = self.show(
+            ("korapy-agent-lib-5", "KORAPY_AGENT=1 KORAPY_PROJECT=a"),
+        )
+        self.assertEqual(self.load(listed, stdout), ("korapy-agent-lib-5",))
+
+    def test_the_loader_is_quiet_when_every_unit_is_marked(self):
+        listed = [("korapy-agent-lib-5", "active", "running")]
+        stdout = self.show(("korapy-agent-lib-5", "KORAPY_LANE=1 KORAPY_AGENT=1"))
+        self.assertEqual(self.load(listed, stdout), ())
+
+    def test_the_loader_skips_dead_units_and_empty_hosts(self):
+        self.assertEqual(self.load([("korapy-agent-lib-5", "inactive", "dead")], ""), ())
+        self.assertEqual(self.load([], ""), ())
+
+    def test_an_unreadable_registry_reads_no_reading(self):
+        self.assertIsNone(self.load([], "", registry_error=doctor.projects.ProjectsError("gone")))
+
+    def test_an_unreachable_listing_reads_no_units(self):
+        self.assertEqual(self.load(units.Unreachable("no bus"), ""), ())
+
+    def test_a_failing_show_reads_no_reading(self):
+        listed = [("korapy-agent-lib-5", "active", "running")]
+        self.assertIsNone(self.load(listed, "", error=units.Unreachable("no show")))
 
 
 def hygiene_row(checks):
@@ -2310,6 +2867,258 @@ class HygieneShadowedCheck(unittest.TestCase):
         self.assertEqual(
             (row.name, row.status, row.detail),
             ("hygiene", "ok", "hygiene rules cover the per-ticket artifacts"),
+        )
+
+
+def stalled_store_with(directory, *specs):
+    """A temp store holding claimed rows: specs are (number, agent, age_s[, repo])."""
+    from korapy import board as store
+
+    handle = open_temp_store(directory)
+    try:
+        for spec in specs:
+            number, agent, age_s = spec[:3]
+            repo = spec[3] if len(spec) > 3 else "app"
+            handle.upsert_item(
+                store.Item(
+                    repo=repo,
+                    number=number,
+                    author="op",
+                    state="open",
+                    labels=[],
+                    priority="low",
+                    title=f"Title {number}",
+                    body="Body",
+                    tracker_updated_at=NOW,
+                ),
+                operators=["op"],
+                now=NOW,
+            )
+            handle.claim(repo, number, agent, "host-1", now=NOW - age_s)
+    finally:
+        handle.close()
+
+
+def stalled_env(directory, **overrides):
+    fields = {"board_open_store": lambda: open_temp_store(directory)}
+    fields.update(overrides)
+    return env(**fields)
+
+
+def stalled_row(checks):
+    return next(check for check in checks if check.name == "worker-stalled")
+
+
+def stalled_entry(outcome, *, role="worker", state="finished", repo="app", number=7, project=""):
+    return (
+        {
+            "id": f"unit-{number}",
+            "role": role,
+            "outcome": outcome,
+            "ended_at": NOW - 7200.0,
+            "ticket": {"project": project, "repo": repo, "number": number},
+        },
+        state,
+    )
+
+
+class WorkerStalled(unittest.TestCase):
+    def test_managed_prefix_mirrors_the_loop(self):
+        from korapy import drive
+
+        self.assertEqual(doctor.MANAGED_AGENT_PREFIX, drive.MANAGED_PREFIX)
+
+    def test_no_reading_means_no_row(self):
+        self.assertNotIn("worker-stalled", names(doctor.run_checks(env())))
+
+    def test_an_unclaimed_store_reads_ok(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            store_with(directory, (7, [], "low", 100))
+            checks = doctor.run_checks(stalled_env(directory), now=NOW)
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "ok")
+
+    def test_a_failed_worker_with_no_live_entry_warns_with_its_terminal_state(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            checks = doctor.run_checks(
+                stalled_env(
+                    directory,
+                    registry_rows=[stalled_entry("failed")],
+                    worker_stalled_max_age_s=1800,
+                ),
+                now=NOW,
+            )
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#7", row.detail)
+        self.assertIn("last run failed", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_live_entry_clears_the_warning(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            live = (
+                {
+                    "id": "unit-7",
+                    "role": "worker",
+                    "ticket": {"project": "", "repo": "app", "number": 7},
+                },
+                registry.LIVE,
+            )
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[live, stalled_entry("failed")]), now=NOW
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+    def test_a_young_claim_stays_quiet(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 100))
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[stalled_entry("failed")]), now=NOW
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+    def test_a_reviewer_holder_never_lands_here(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[stalled_entry("ok", role="reviewer")]),
+                now=NOW,
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+    def test_a_foreign_holder_never_lands_here(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "manual-9", 7200))
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[stalled_entry("failed")]), now=NOW
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+    def test_a_ticket_with_no_entry_names_it(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            checks = doctor.run_checks(stalled_env(directory, registry_rows=[]), now=NOW)
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("no registry entry", row.detail)
+
+    def test_a_run_without_an_outcome_names_it(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200))
+            entry, state = stalled_entry("failed")
+            entry = dict(entry, outcome=None)
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[(entry, state)]), now=NOW
+            )
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("no finished run", row.detail)
+
+    def test_a_broken_store_fails_the_row(self):
+        def broken():
+            raise OSError("no store")
+
+        checks = doctor.run_checks(stalled_env("unused", board_open_store=broken), now=NOW)
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "fail")
+        self.assertEqual(doctor.exit_code(checks), 1)
+
+    def test_a_short_spelling_joins_through_the_repo_maps(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200, "owner/app"))
+            rows = [stalled_entry("failed", repo="app", project="blue")]
+            maps = {"blue": {"app": "owner/app"}}
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=rows, repo_maps=maps), now=NOW
+            )
+        row = stalled_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("owner/app#7", row.detail)
+        self.assertIn("last run failed", row.detail)
+
+    def test_a_mapped_live_entry_clears_the_warning(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-stalled-") as directory:
+            stalled_store_with(directory, (7, "drive-aaa-7", 7200, "owner/app"))
+            live = stalled_entry("failed", repo="app", project="blue", state=registry.LIVE)
+            maps = {"blue": {"app": "owner/app"}}
+            checks = doctor.run_checks(
+                stalled_env(directory, registry_rows=[live], repo_maps=maps), now=NOW
+            )
+        self.assertEqual(stalled_row(checks).status, "ok")
+
+
+class ServeSnapshotRowTest(unittest.TestCase):
+    """The `serve-snapshot` row: build time, served age, slow warning."""
+
+    def test_no_reading_carries_no_row(self):
+        self.assertEqual(doctor.check_serve_snapshot(None), [])
+
+    def test_healthy_build_is_ok_with_build_and_age(self):
+        view = doctor.ServeSnapshot(build_s=0.4, age_s=3.0, error=None)
+        (row,) = doctor.check_serve_snapshot(view)
+        self.assertEqual(row.name, "serve-snapshot")
+        self.assertEqual(row.status, "ok")
+        self.assertIn("0.4", row.detail)
+        self.assertIn("3", row.detail)
+
+    def test_slow_build_warns_above_two_seconds(self):
+        view = doctor.ServeSnapshot(build_s=6.0, age_s=6.0, error=None)
+        (row,) = doctor.check_serve_snapshot(view)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("6.0", row.detail)
+        self.assertTrue(row.fix)
+
+    def test_serving_stale_after_a_failed_build_warns(self):
+        view = doctor.ServeSnapshot(build_s=0.4, age_s=30.0, error="disk gone")
+        (row,) = doctor.check_serve_snapshot(view)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("disk gone", row.detail)
+
+    def test_unreadable_view_fails(self):
+        (row,) = doctor.check_serve_snapshot(ValueError("boom"))
+        self.assertEqual(row.name, "serve-snapshot")
+        self.assertEqual(row.status, "fail")
+
+    def test_non_numeric_build_reads_unknown_instead_of_a_traceback(self):
+        raw: dict = {"build_s": "slow", "age_s": "old", "error": None}
+        view = doctor.ServeSnapshot(**raw)
+        (row,) = doctor.check_serve_snapshot(view)
+        self.assertEqual(row.name, "serve-snapshot")
+        self.assertEqual(row.status, "ok")
+        self.assertIn("unknown", row.detail)
+
+    def test_loader_coerces_string_numbers_and_drops_garbage(self):
+        def fetch(addr, timeout):
+            return {"snapshot_age_s": "nope", "snapshot_build_s": "0.5", "snapshot_error": None}
+
+        view = doctor.load_serve_snapshot_view(
+            {"serve.bind": "127.0.0.1", "serve.port": 8420}, fetch=fetch
+        )
+        self.assertEqual(view, doctor.ServeSnapshot(build_s=0.5, age_s=None, error=None))
+
+    def test_loader_probes_the_local_health_route(self):
+        seen = []
+
+        def fetch(addr, timeout):
+            seen.append((addr, timeout))
+            return {"snapshot_age_s": 1.0, "snapshot_build_s": 0.5, "snapshot_error": None}
+
+        view = doctor.load_serve_snapshot_view(
+            {"serve.bind": "127.0.0.1", "serve.port": 8420}, fetch=fetch
+        )
+        self.assertEqual(view, doctor.ServeSnapshot(build_s=0.5, age_s=1.0, error=None))
+        self.assertEqual(seen, [(("127.0.0.1", 8420), mock.ANY)])
+
+    def test_loader_refused_server_reads_no_row(self):
+        def fetch(addr, timeout):
+            raise ConnectionRefusedError("down")
+
+        self.assertIsNone(
+            doctor.load_serve_snapshot_view(
+                {"serve.bind": "127.0.0.1", "serve.port": 8420}, fetch=fetch
+            )
         )
 
 

@@ -188,16 +188,22 @@ class FakeTracker:
         if (repo, number) in self.label_errors:
             raise self.label_errors[(repo, number)]
 
-    def remove_label(self, repo, number, label):
-        """Record one decision label removal; programmed errors raise.
+    def remove_label(self, repo, number, label, *, hold_label=None):
+        """Record one loop-owned label removal; programmed errors raise.
 
         Removing a label the item does not carry is a no-op, the way
-        the adapter reads a 404 answer.
+        the adapter reads a 404 answer. A stored item reads back without
+        the removed label, the way a live re-read does after the
+        adapter's delete.
         """
         self.calls.append(("remove_label", repo, number, label))
         if (repo, number) in self.remove_errors:
             raise self.remove_errors[(repo, number)]
         self.repo_labels.setdefault(repo, set()).discard(label)
+        found = self.by_key.get((repo, number))
+        if found is not None:
+            kept = tuple(name for name in found.labels if name != label)
+            self.by_key[(repo, number)] = found._replace(labels=kept)
 
     def missing_labels(self, repo, *, hold_label=None):
         """Names of the bootstrap labels absent on ``repo``; a programmed error raises.
@@ -288,6 +294,21 @@ class ItemTest(unittest.TestCase):
         self.assertEqual(found.updated_at, float(T0))
         self.assertFalse(found.from_fork)
         self.assertEqual(self.gh.paths(), ["repos/acme/app/issues/7"])
+
+    def test_created_at_parses(self):
+        self.gh.add("repos/acme/app/issues/7", item_payload(7, created_at=ISO0))
+        found = self.adapter.item("acme/app", 7)
+        self.assertEqual(found.created_at, tracker.parse_cursor(ISO0))
+
+    def test_missing_created_at_reads_unknown(self):
+        self.gh.add("repos/acme/app/issues/7", item_payload(7))
+        found = self.adapter.item("acme/app", 7)
+        self.assertEqual(found.created_at, 0.0)
+
+    def test_malformed_created_at_raises(self):
+        self.gh.add("repos/acme/app/issues/7", item_payload(7, created_at="yesterday"))
+        with self.assertRaises(tracker.TrackerError):
+            self.adapter.item("acme/app", 7)
 
     def test_pr_in_issues_feed_is_kind_pr(self):
         payload = item_payload(9)
@@ -553,6 +574,34 @@ class PriorityTest(unittest.TestCase):
 
     def test_no_priority_label_reads_empty(self):
         self.assertEqual(self.read_priority([{"name": "ready"}]), "")
+
+
+class PriorityClassTest(unittest.TestCase):
+    """One resolver for a ticket's priority class: prefixed rank wins,
+    else the bare low label, else empty. Fakes only; no network."""
+
+    def test_prefixed_label_wins(self):
+        self.assertEqual(tracker.priority_class(["priority:low"], "low"), "low")
+        self.assertEqual(tracker.priority_class(["priority:normal"], "normal"), "normal")
+
+    def test_bare_low_label_reads_low(self):
+        self.assertEqual(tracker.priority_class(["hold", "bug", "low"], ""), "low")
+
+    def test_prefixed_label_beats_bare_low(self):
+        self.assertEqual(tracker.priority_class(["priority:high", "low"], "high"), "high")
+        self.assertEqual(tracker.priority_class(["priority:normal", "low"], "normal"), "normal")
+
+    def test_no_class_labels_read_empty(self):
+        self.assertEqual(tracker.priority_class(["hold", "bug"], ""), "")
+        self.assertEqual(tracker.priority_class([], ""), "")
+        self.assertEqual(tracker.priority_class(None, ""), "")
+
+    def test_board_rank_wins_over_labels(self):
+        self.assertEqual(tracker.priority_class(["hold", "low"], "", {"priority": "high"}), "high")
+
+    def test_odd_labels_and_ranks_read_empty(self):
+        self.assertEqual(tracker.priority_class(["hold", 7, None], ""), "")
+        self.assertEqual(tracker.priority_class(["hold"], None), "")
 
 
 class SharedVocabularyTest(unittest.TestCase):
@@ -1251,6 +1300,22 @@ class PacerPriorityTest(unittest.TestCase):
         self.assertEqual([item.number for item in found], [1])
         self.assertEqual(len(calls), 1)
 
+    def test_budget_wrapper_counts_once_when_terminal_lacks_priority(self):
+        from korapy import trackers
+
+        calls = []
+
+        def terminal(args):
+            calls.append(list(args))
+            return json.dumps([item_payload(1)])
+
+        budget = trackers.RestBudget(10)
+        wrapped = budget.wrap(terminal)
+        found, _ = ghtracker.GithubTracker(wrapped).changes("acme/app", None)
+        self.assertEqual([item.number for item in found], [1])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(budget.spent, 1)
+
 
 class DecisionRecordTest(unittest.TestCase):
     """The fake Tracker records both decision-seam calls."""
@@ -1289,6 +1354,24 @@ class DecisionRecordTest(unittest.TestCase):
         fake.label_errors[("acme/app", 7)] = tracker.TrackerError("down")
         with self.assertRaises(tracker.TrackerError):
             fake.add_label("acme/app", 7, "needs-decision")
+
+    def test_remove_label_drops_the_label_from_later_item_reads(self):
+        fake = FakeTracker([reading(labels=("ready", "needs-decision"))])
+        fake.remove_label("acme/app", 7, "needs-decision")
+        self.assertEqual(fake.calls[-1], ("remove_label", "acme/app", 7, "needs-decision"))
+        self.assertEqual(fake.item("acme/app", 7).labels, ("ready",))
+
+    def test_remove_label_of_an_absent_label_is_a_no_op(self):
+        fake = FakeTracker([reading(labels=("ready",))])
+        fake.remove_label("acme/app", 7, "needs-decision")
+        self.assertEqual(fake.item("acme/app", 7).labels, ("ready",))
+
+    def test_scripted_remove_error_raises_without_dropping_the_label(self):
+        fake = FakeTracker([reading(labels=("ready", "needs-decision"))])
+        fake.remove_errors[("acme/app", 7)] = tracker.TrackerError("down")
+        with self.assertRaises(tracker.TrackerError):
+            fake.remove_label("acme/app", 7, "needs-decision")
+        self.assertEqual(fake.item("acme/app", 7).labels, ("ready", "needs-decision"))
 
 
 class DecisionAdapterTest(unittest.TestCase):

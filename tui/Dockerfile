@@ -42,4 +42,4 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo test --locked --offline && \
     cargo build --locked --offline --release && \
     cp target/release/korapy-tui /repo/korapy-tui && \
-    /repo/korapy-tui --version | grep -q "(api 1 schema 11)"
+    /repo/korapy-tui --version | grep -q "(api 1 schema 13)"

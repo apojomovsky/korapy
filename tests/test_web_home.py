@@ -280,6 +280,25 @@ class HomeSourceDiscipline(unittest.TestCase):
             text,
         )
 
+    def test_pipeline_counts_come_from_the_pipeline_section(self):
+        text = self.text()
+        # The server computes the counts once; the tiles read the
+        # per-project counts from the pipeline section instead of
+        # counting ticket rows. The rows only feed the tile notes.
+        body = js_body(text, "function pipelineSection(")
+        self.assertIn('sectionOk(doc, "pipeline")', body)
+        self.assertIn("by_project", body)
+        self.assertIn("tileNote(stage, cell, nowMs)", body)
+
+    def test_pipeline_section_never_counts_ticket_rows(self):
+        text = self.text()
+        # One fact, one place: without the pipeline section the pane
+        # reads no counts, like the terminal, instead of counting the
+        # ticket rows itself.
+        body = js_body(text, "function pipelineSection(")
+        self.assertNotIn("cell.length", body)
+        self.assertIn("Pipeline counts not reported.", body)
+
     def test_status_word_comes_from_the_server(self):
         agent = resources.files("korapy").joinpath("web/next/agent.js").read_bytes().decode("utf-8")
         shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
@@ -449,6 +468,22 @@ class HomeVariants(unittest.TestCase):
         text = home_bytes().decode("utf-8")
         self.assertNotIn("Date.now()", text)
         self.assertNotIn("just now", text)
+
+
+class SnapshotPollCaching(unittest.TestCase):
+    """The shell poll reuses its snapshot: ETag, 304, warming."""
+
+    def shell(self):
+        return resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+
+    def test_poll_sends_if_none_match_and_keeps_its_doc_on_304(self):
+        shell = self.shell()
+        self.assertIn("If-None-Match", shell)
+        self.assertIn("304", shell)
+
+    def test_warming_never_marks_the_shell_offline(self):
+        shell = self.shell()
+        self.assertIn("warming", shell)
 
 
 if __name__ == "__main__":

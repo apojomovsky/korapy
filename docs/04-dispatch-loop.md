@@ -346,7 +346,17 @@ Per-candidate gate order, cheapest first:
      (section 5). The finished worker keeps its claim until the
      reviewer takes it over, so there is never a window where the
      row is unclaimed and a fresh worker could start on finished
-     work. Foreign holders never take over.
+     work. Foreign holders never take over. A finished worker whose
+     newest entry ended `failed` or `timed-out` never takes over:
+     the row diverts to a worker `resume` with the failure named,
+     bounded by `drive.worker_resume_max` resumes (default in [`configuration.md`](configuration.md)) spaced
+     `drive.worker_resume_backoff_s` (default in [`configuration.md`](configuration.md)) apart; a resume inside the
+     backoff window skips with code `worker-retry` naming its next
+     try, and a spent budget still gates as `resume` so the claiming
+     pass holds the row for a human. The resume journals the ticket
+     worktree's uncommitted state (file and line counts) first, never
+     resets or cleans the tree, and tells the worker to commit what
+     is there before any new work.
    - Claimed row plus `resume`, `fix` or restart: proceed only when
      the holder is a managed agent, meaning an id this loop minted
      (recognized by its `drive-` prefix; every other reader still
@@ -584,7 +594,13 @@ States and who moves them:
   design: eligibility returns `StartRequest`s, never a reviewer
   pool, and each reviewer id is minted fresh at start time, so there
   is nothing to compare a row against. No `author` field is added to
-  `TicketRow` because scheduling never needs it.
+  `TicketRow` because scheduling never needs it. A reviewer never
+  starts while the branch tip equals the base or is unreadable: the
+  row reads `waiting: worker has not committed` with the claim age,
+  and the worker claim is kept, so an empty branch never reaches a
+  reviewer. The tip read needs the remote, so the read-only plan and
+  the `why` plan row do not run it: they still show the takeover
+  verdict the launching pass would refuse.
 - Changes requested: the review record's findings decide. A finding
   at or above the `drive.fix_round_threshold` setting (default in [`configuration.md`](configuration.md)), or a `block` verdict, schedules a fix round as `resume`
   when the worker's unit or registry entry is still usable, else a
@@ -733,6 +749,14 @@ re-check below.
   ticket with a live unit keeps its claim instead, whatever the
   eligibility says. A failed decision write keeps the claim for a
   later pass.
+- Transient refusals never hold: a restart refused for a transient
+  admission reason (repo cap, host cap, cpu or memory share,
+  the GitHub pacer, the quota gate) keeps its claim and is
+  retried on the next pass, journaling a `waiting` event the way
+  `korapy why` and the `held-transient` doctor row read it. Only a
+  permanent reason holds a ticket for a human, through the give-up
+  above, whose comment names what was observed and that removing the
+  `needs-decision` label retries the ticket.
 
 Research tickets: some tickets are questions, not changes, and finish
 as a written finding with no pull request. A ticket carrying the
@@ -834,10 +858,9 @@ never takes the drive lock.
   above. A `drive.enabled` setting is deliberately not added: two
   switches would disagree, and one fact lives in one place.
 - Per-day start cap: `drive.max_starts_per_day` (default in [`configuration.md`](configuration.md)) with a
-  date-keyed counter in the state dir, incremented only by real starts
-  (`--plan` excluded, restarts included). At the cap the pass ends
-  with exit 1 and a logbook line; resumes of already-running agents
-  are not starts and are unaffected.
+  date-keyed counter in the state dir, incremented only by fresh `start`/`research` launches
+  (`--plan` excluded; resume, fix, review and restart launches are exempt; `0` disables the cap).
+  At the cap the pass ends with exit 1 and a logbook line; exempt launches proceed at the cap.
 - Never started: external items, non-open tickets, held tickets
   (including unreadable labels, fail closed), tickets or linked PRs
   carrying the hold label, tickets carrying `needs-decision`,
@@ -968,8 +991,9 @@ the modules named.
    appends well-formed lines; snapshot shows the section 6 fields;
    corrupt journal yields a section error, not a crash.
 10. Safety: pause file and day cap. Criteria: pause file exits 1 with
-    the file's reason and starts nothing; cap counts starts not
-    resumes or plans and resets on date change; the pause file and
+    the file's reason and starts nothing; cap counts only fresh
+    `start`/`research` launches, never resume, fix, review or restart
+    launches, and resets on date change; the pause file and
     the day counter live in the state dir, and the cap resolves
     `drive.max_starts_per_day` (default in [`configuration.md`](configuration.md))
     through the single settings resolver.

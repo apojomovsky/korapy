@@ -242,9 +242,13 @@ def _profile_tracker(seams, args, tgt):
     if not tgt.resolved.profiles and not args.profile:
         return None
     from korapy import trackers
+    from korapy.github import gh
 
+    # The re-read is productive (it backs an operator launch), so it
+    # draws the agent class like the direct launch reads do, spending
+    # the reserve the loop's own reads stop at.
     mapping, problem = trackers.production_trackers(
-        tgt.root, [tgt.repo], git=worktrees.git, caller="launch"
+        tgt.root, [tgt.repo], git=worktrees.git, caller="launch", priority=gh.AGENT_PRIORITY
     )
     if problem is not None:
         raise launch.LaunchError(problem)
@@ -327,6 +331,7 @@ def cmd_launch(args, seams: Seams) -> int:
         store=seams.store,
         tracker=tracker,
         controllers_read=seams.controllers_read,
+        started_by=args.started_by,
     )
     print(f"launched {unit} in {workdir}{note}")
     return OK
@@ -393,6 +398,7 @@ def cmd_resume(
         store=seams.store,
         tracker=_profile_tracker(seams, args, tgt),
         controllers_read=seams.controllers_read,
+        started_by=args.started_by,
     )
     print(f"resumed as {unit} in {workdir}{note}")
     return OK
@@ -410,6 +416,10 @@ def _cmd_resume_pause(args, *, pause_file, hard_pause_file, freeze_file) -> int:
     if getattr(args, "role", prompts.DEFAULT_ROLE) != prompts.DEFAULT_ROLE:
         raise launch.LaunchError(
             "korapy resume: --role needs REPO N; bare `korapy resume` clears a pause"
+        )
+    if getattr(args, "started_by", None) is not None:
+        raise launch.LaunchError(
+            "korapy resume: --started-by needs REPO N; bare `korapy resume` clears a pause"
         )
     return pausecli.cmd_resume(
         args,
@@ -484,6 +494,11 @@ def add_parser(sub, seams: Seams) -> None:
     )
     p.add_argument("--profile", default=None, help="the agent profile for this launch only")
     p.add_argument("--runtime-config", default=None, help="a JSON object file, the runtime config")
+    p.add_argument(
+        "--started-by",
+        default=None,
+        help="who starts this agent: loop, coordinator or hand (default: hand)",
+    )
     p.set_defaults(func=_verb(cmd_launch, seams))
 
     p = sub.add_parser(
@@ -508,6 +523,11 @@ def add_parser(sub, seams: Seams) -> None:
         default=prompts.DEFAULT_ROLE,
         choices=list(prompts.ROLES),
         help="which role's newest session to resume (default: %(default)s)",
+    )
+    p.add_argument(
+        "--started-by",
+        default=None,
+        help="who resumes this agent: loop, coordinator or hand (default: hand)",
     )
     p.set_defaults(func=_verb(cmd_resume, seams))
 

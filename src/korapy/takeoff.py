@@ -49,13 +49,13 @@ from korapy import (
     mergeup,
     paths,
     prompts,
+    prose,
     resources,
     reviewrecord,
     settings,
     syncli,
     worktrees,
 )
-from korapy.github import gh
 
 #: The version stamped on every `--json` document.
 SCHEMA_VERSION = 1
@@ -470,11 +470,12 @@ def _check_body(forge, text, number):
 
     The link and the review record read through the forge object, the
     way merge reads them: only the forge adapters know the reference
-    syntax.
+    syntax. The literal-escape scan reads generic markdown prose, never
+    through a provider helper.
     """
-    prose = gh.body_text_outside_code(text)
+    visible = prose.body_text_outside_code(text)
     found = []
-    if "\\n" in prose or "\\r" in prose:
+    if "\\n" in visible or "\\r" in visible:
         found.append("literal \\n in the PR body: write it to a file with real newlines")
     if number is None:
         found.append("cannot parse the ticket number from the branch: no link to check")

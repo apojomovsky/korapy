@@ -44,6 +44,10 @@ pub const NOTHING_NEEDS_YOU: &str = "Nothing needs you.";
 /// The chip line words.
 pub const LOOP_RUNNING_PREFIX: &str = "Loop running, next pass in ";
 pub const LOOP_PAUSED: &str = "Loop paused";
+/// The frozen loop text the server repeats inside `limits.verdict`:
+/// the loop chip reads it as the pause, so the chip line skips the
+/// verbatim server text while the pause shows.
+pub const LOOP_FROZEN: &str = "Loop frozen";
 /// Freshness words.
 pub const DATA_AS_OF: &str = "data as of ";
 /// The down-state sentence.
@@ -66,10 +70,20 @@ pub const MOVE_WORD: &str = "move";
 /// line live in the help overlay and on the prompt row instead.
 /// Home quits on `q`, so the bar says quit, not back.
 pub const BACK_WORD: &str = "quit";
-/// The hint-bar word for opening the full-screen agent view.
+/// The hint-bar word for opening the full-screen agent view, and for
+/// Enter on a needs-you row that jumps to its agent row first.
 pub const OPEN_WORD: &str = "open";
+/// The hint-bar word for opening the needs-you detail view: Enter on
+/// an item with no agent row shows the ticket there, never a jump.
+pub const DETAILS_WORD: &str = "details";
+/// The hint-bar word for Enter on a limit item: it parks focus on the
+/// Limits pane that shows the item's sentence.
+pub const LIMITS_WORD: &str = "limits";
+/// The hint-bar word for the yank key: it copies the shown ticket URL
+/// (through tmux inside tmux, else an OSC 52 sequence) and flashes
+/// the outcome on the prompt row.
+pub const YANK_WORD: &str = "yank";
 pub const PANES_WORD: &str = "panes";
-pub const JUMP_WORD: &str = "jump";
 pub const FOLD_WORD: &str = "fold";
 pub const FOLLOW_WORD: &str = "follow";
 /// The hint-bar word for the open peek pane: `p` closes it now.
@@ -162,6 +176,70 @@ pub fn count_text(value: f64) -> Option<String> {
 pub fn starts_line(today: &str, max: &str) -> String {
     format!("{today} of {max} starts today")
 }
+/// The ledger column heads (design 1.1 and 5): the Needs-you,
+/// Running-now and Limits tables name their columns in upper case.
+/// No screen builds these from pieces; a renamed column lands here.
+pub const HEAD_KIND: &str = "KIND";
+pub const HEAD_REF: &str = "REF";
+pub const HEAD_TITLE: &str = "TITLE";
+pub const HEAD_AGE: &str = "AGE";
+pub const HEAD_NEXT_STEP: &str = "NEXT STEP";
+pub const HEAD_STATUS: &str = "STATUS";
+pub const HEAD_ROLE: &str = "ROLE";
+pub const HEAD_DOING: &str = "DOING";
+pub const HEAD_NAME: &str = "NAME";
+pub const HEAD_READING: &str = "READING";
+pub const HEAD_NOTE: &str = "NOTE";
+/// The empty-age cell: a middle dot (`-` in ASCII, section 4), so an
+/// item with no stamp reads as no age, never a guessed one.
+pub const EMPTY_AGE: &str = "·";
+/// The ledger detail-line labels (design 1.1): `why` and `do` mark
+/// the fixed foot-of-table line. The one-screen detail view keeps
+/// its colon labels; the ledger line reads without them, as the
+/// section 5 mockups show.
+pub const DETAIL_WHY: &str = "why ";
+pub const DETAIL_DO: &str = "do ";
+/// The decision options label for the Needs-you detail line: the
+/// parsed Options block the server sends reads here, ready for the
+/// Decision detail line.
+pub const OPTIONS_LABEL: &str = "options: ";
+/// The recommended-option mark inside the detail-line options.
+pub const RECOMMENDED: &str = "recommended";
+/// The pipeline-strip separators between the server-sent counts
+/// (`|` in ASCII, section 4).
+pub fn strip_sep(ascii: bool) -> &'static str {
+    if ascii {
+        " | "
+    } else {
+        " │ "
+    }
+}
+/// The `za` fold hint inside the bottom-border fold label.
+pub const ZA_TO_UNFOLD: &str = "za to unfold";
+/// The bottom-border fold label: the ended glyph beside the folded
+/// count plus the unfold key (`-` in ASCII, section 4).
+pub fn ended_fold_label(count: usize, ascii: bool) -> String {
+    let mark = if ascii { '-' } else { '\u{25cb}' };
+    format!("{mark} {}, {ZA_TO_UNFOLD}", ended_line(count))
+}
+/// The bottom-border scroll counts: rows windowed out below or above
+/// the visible window, so no row is dropped silently.
+pub fn more_below(count: usize) -> String {
+    format!("{count} more below")
+}
+/// The bottom-border scroll count for rows windowed out above.
+pub fn more_above(count: usize) -> String {
+    format!("{count} more above")
+}
+/// The bottom-border scroll counts when rows hide on both sides of
+/// the window: both counts ride one label, so neither side drops
+/// silently.
+pub fn more_above_below(above: usize, below: usize) -> String {
+    format!("{above} above, {below} below")
+}
+/// The empty-fleet next-start list head in Running now (design 1.1):
+/// an empty fleet still names what comes next from `plan.next`.
+pub const NEXT_STARTS: &str = "Next starts";
 /// The Limits card labels, one per metered card (T4 owns the lines).
 pub const CARD_PROVIDER: &str = "provider";
 /// The Limits card labels, one per metered card (T4 owns the lines).
@@ -208,10 +286,24 @@ pub const DATA_PROBLEM: &str = "Data problem";
 /// meter whose reading the server marks stale carries it.
 pub const OLD_DATA: &str = "old data";
 
+/// The display word for a snapshot section key in the data-problem
+/// line: `needs_you` reads as words, so no raw key with an
+/// underscore ever reaches the screen. Any other key prints as
+/// itself, mirroring `kind_title`'s unknown-kind fallback.
+pub fn section_word(section: &str) -> &str {
+    match section {
+        "needs_you" => "needs you",
+        _ => section,
+    }
+}
+
 /// One data-problem line per unreadable source behind the verdict
-/// and limits cards (the web's `problemNotices` sentence).
+/// and limits cards (the web's `problemNotices` sentence, with the
+/// section key mapped through `section_word` so no raw key reaches
+/// the screen).
 pub fn data_problem_line(section: &str) -> String {
-    format!("{DATA_PROBLEM}: the {section} section failed to build; its numbers are missing below.")
+    let word = section_word(section);
+    format!("{DATA_PROBLEM}: the {word} section failed to build; its numbers are missing below.")
 }
 
 /// The folded ended-rows line: one line for every ended row (`za`
@@ -227,6 +319,30 @@ pub fn ended_line(count: usize) -> String {
 /// The down line for an age phrase (`never`, `3 s ago`).
 pub fn down_line(age: &str) -> String {
     format!("{CANNOT_REACH}{age}.")
+}
+
+/// The slow-state sentence: the server answered TCP but its reply
+/// never arrived, so the footer names the elapsed read beside the
+/// last-good age instead of reading unreachable.
+pub const SLOW: &str = "Server slow";
+
+/// The slow line for an age phrase and the elapsed read (`6 s`).
+pub fn slow_line(age: &str, elapsed_s: u64) -> String {
+    format!("{SLOW} ({elapsed_s} s); showing data from {age}.")
+}
+
+/// The cold slow line: no snapshot yet, so the header names the
+/// address, the elapsed read, and the poll interval before the next
+/// try. The caller cleans the address first; this only formats.
+pub fn slow_at_line(addr: &str, retry_s: u64, elapsed_s: u64) -> String {
+    format!("{SLOW} at {addr} ({elapsed_s} s); retrying in {retry_s} s.")
+}
+
+/// The read-time suffix when a response took over 2 s (`(read 3 s)`):
+/// the TUI shows its own read time in the header, so a slow server
+/// reads as slow even on a good poll.
+pub fn read_word(read_s: u64) -> String {
+    format!("(read {read_s} s)")
 }
 
 /// The cold down line: no snapshot yet, so the header names the
@@ -248,6 +364,155 @@ pub const AGE_DAYS: &str = "d";
 /// The needs-you detail labels.
 pub const WHY_LABEL: &str = "why: ";
 pub const DO_LABEL: &str = "do: ";
+/// The detail view labels: the full title, the ticket ref, the
+/// server-sent ticket URL, the dashboard route the snapshot sent
+/// for it, the label that puts a decision here, its age, and the
+/// one command that answers it.
+pub const DETAIL_TITLE_LABEL: &str = "Title: ";
+pub const DETAIL_TICKET_LABEL: &str = "Ticket: ";
+pub const DETAIL_TICKET_URL_LABEL: &str = "Ticket URL: ";
+pub const DETAIL_DASHBOARD_LABEL: &str = "Dashboard: ";
+pub const DETAIL_LABEL_LABEL: &str = "Label: ";
+pub const DETAIL_AGE_LABEL: &str = "Age: ";
+pub const DETAIL_ANSWER_LABEL: &str = "Answer: ";
+/// The label that puts a decision item on Needs you, owned by
+/// `tracker.NEEDS_DECISION` on the server: a copy
+/// `tests/test_tui_contract.py` pins against the server spelling, so
+/// the two can never disagree.
+pub const NEEDS_DECISION_LABEL: &str = "needs-decision";
+/// The detail line when the shown item left the snapshot: the pane's
+/// own miss line, mirroring the agent view's unknown-agent line.
+pub const NEED_GONE: &str = "this item is no longer listed";
+/// The prompt-row flash when `y` finds no URL to copy.
+pub const NOTHING_TO_YANK: &str = "nothing to yank: this item names no link";
+
+/// Split a ticket ref into its repo and number (`owner/repo#N`)
+/// on the last `#`: the shape `gh issue view` pastes. `None` when
+/// the ref names no ticket: a doctor finding names a tool, not a
+/// ticket, and an empty or numberless ref answers nothing.
+pub fn ticket_parts(reference: &str) -> Option<(&str, u64)> {
+    let (repo, number) = reference.rsplit_once('#')?;
+    if repo.is_empty() {
+        return None;
+    }
+    Some((repo, number.parse::<u64>().ok()?))
+}
+
+/// The one command that answers a ticket: `gh issue view` with the
+/// number and `-R` repo, so the line works when pasted (a bare
+/// `owner/repo#N` is not valid `gh` syntax). The ref rides through
+/// `render::clean` at the call site, never raw.
+pub fn answer_command(reference: &str) -> String {
+    match ticket_parts(reference) {
+        Some((repo, number)) => format!("gh issue view {number} -R {repo}"),
+        None => format!("gh issue view {reference}"),
+    }
+}
+
+/// The gate for a server-sent ticket URL: only `http://` and
+/// `https://` display or yank. Anything else (empty, a hash route,
+/// a tool name, another scheme) reads as no ticket URL, and the
+/// caller falls back to the dashboard route. The text rides
+/// through `render::clean` at the call site, never raw.
+pub fn ticket_url(url: &str) -> Option<&str> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+/// Bracket the host of an `--addr` base for a URL: a bare IPv6 host
+/// (`::1:8420`) becomes `[::1]:8420`, every other shape (already
+/// bracketed, IPv4, names) rides through unchanged.
+fn bracket_host(addr: &str) -> String {
+    if addr.starts_with('[') {
+        return addr.to_string();
+    }
+    match addr.rsplit_once(':') {
+        Some((host, port)) if host.contains(':') => format!("[{host}]:{port}"),
+        _ => addr.to_string(),
+    }
+}
+
+/// The dashboard URL for a snapshot route: the server address the
+/// TUI polls as the base plus the route the snapshot sent
+/// (`http://<addr>/#/t/repo/38`). The TUI never builds forge URLs
+/// itself: until the server sends a real ticket URL, the dashboard
+/// address is the only URL it can show or yank.
+pub fn dashboard_url(addr: &str, route: &str) -> String {
+    let route = route.strip_prefix('/').unwrap_or(route);
+    format!("http://{}/{route}", bracket_host(addr))
+}
+
+/// The prompt-row word after `y` copies through tmux's buffer.
+/// Only when `tmux load-buffer -w -` exited 0 with `set-clipboard`
+/// not off: an OSC 52 write is never a verified copy.
+pub const COPIED_THROUGH_TMUX: &str = "copied through tmux";
+/// The prompt-row word after an OSC 52 write goes out: a send,
+/// never a verified copy. The terminal may ignore the sequence.
+/// Terse so the whole status line fits in 80 columns.
+pub const SENT_TO_TERMINAL: &str = "sent, unverified";
+/// Why a tmux route gave up without answering: the server never
+/// replied before the deadline, so the child was killed.
+pub const TMUX_DID_NOT_ANSWER: &str = "tmux did not answer";
+/// The short tmux-leg reason inside the combined send line: terse
+/// so the whole outcome fits in 80 columns with a normal URL. The
+/// failed line (nothing sent at all) keeps the long
+/// `COPY_TMUX_TOO_OLD` with the 3.2 hint.
+pub const TMUX_TOO_OLD_SHORT: &str = "tmux too old";
+/// The note after a tmux success whose server reports
+/// `set-clipboard off`: the buffer holds the URL but no terminal
+/// is told, so the copy reads as unverified.
+pub const TMUX_CLIPBOARD_OFF: &str = "clipboard off: unverified";
+/// The prompt-row lead when `y` copies nothing.
+pub const COPY_FAILED: &str = "copy failed";
+/// Why a copy inside tmux copied nothing: the likely cause is a
+/// tmux older than 3.2, which does not know the `-w` flag.
+pub const COPY_TMUX_TOO_OLD: &str = "tmux is too old: needs 3.2 or newer";
+/// Why a copy outside tmux copied nothing.
+pub const COPY_NO_ROUTE: &str = "no clipboard route";
+/// Why an oversized payload copied nothing: it never reaches a route.
+pub const COPY_TOO_LARGE: &str = "not copied: over 100 KB";
+/// Why a payload with an ESC byte or control characters copied
+/// nothing: it never reaches a route.
+pub const COPY_UNSAFE: &str = "not copied: control characters";
+
+/// The prompt-row line after `y` copies a URL: the route word plus
+/// the URL itself, so the URL stays visible where the terminal
+/// ignores the sequence.
+pub fn copied_line(route: &str, url: &str) -> String {
+    format!("{route}: {url}")
+}
+
+/// The prompt-row line after `y` copies nothing: the lead plus the
+/// reason, never a silent success.
+pub fn copy_failed_line(reason: &str) -> String {
+    format!("{COPY_FAILED}: {reason}")
+}
+
+/// The prompt-row line after `y` sends through the terminal: the
+/// send word plus the URL itself, so the URL stays visible where
+/// the terminal ignores the sequence.
+pub fn sent_line(url: &str) -> String {
+    copied_line(SENT_TO_TERMINAL, url)
+}
+
+/// The prompt-row line after the tmux route fails and the terminal
+/// send goes out: the short tmux reason first, then the send word,
+/// then the URL. Both steps are named, so a failed tmux copy never
+/// reads as verified. The verdict rides ahead of the URL, so the
+/// draw layer's tail cut can only ever land in the URL.
+pub fn tmux_failed_sent_line(reason: &str, url: &str) -> String {
+    format!("{reason}; {SENT_TO_TERMINAL}: {url}")
+}
+
+/// The prompt-row line after tmux owns the buffer while the server
+/// reports `set-clipboard off`: the tmux word with the off note,
+/// then the URL.
+pub fn copied_tmux_off_line(url: &str) -> String {
+    format!("{COPIED_THROUGH_TMUX} ({TMUX_CLIPBOARD_OFF}): {url}")
+}
 
 /// An age phrase mirroring the web's `formatAge` (`40s ago`).
 pub fn age_phrase(secs: u64, unit: &str) -> String {
@@ -295,6 +560,11 @@ pub const WRONG_TOKEN: &str = "Wrong token: this server answered 401.";
 /// TUI-only words, used nowhere on the web.
 pub const FOLLOWING: &str = "following";
 pub const PEEK_HELD: &str = "paused, G to follow";
+/// The word for a peek pane that tracks the selected row while
+/// parked off the live tail: the reader scrolled off the top but
+/// the pane still follows, so the title names the rows hidden
+/// above instead of claiming the hold.
+pub const SCROLLED: &str = "scrolled";
 /// The peek pane line with no ticket addressed: the web's
 /// `NO_TICKET_TEXT` under the pane prefix (T3).
 pub const PEEK_NO_TICKET: &str = "Peek: no ticket, no peek";
@@ -327,6 +597,21 @@ pub fn peek_title(
         if following { FOLLOWING } else { PEEK_HELD }
     ));
     title
+}
+
+/// The scrolled title for a peek pane that tracks the selected
+/// row while parked off the live tail: the exact `following`
+/// suffix reads as the scrolled word with the rows hidden above,
+/// so `following` shows at the fresh top and with the tail visible
+/// while `paused, G to follow` shows only while the pane holds its
+/// target off the selection. Any other title (held, failure, no
+/// ticket) passes through untouched.
+pub fn peek_scrolled_title(title: &str, above: usize) -> String {
+    let suffix = format!(" ({FOLLOWING})");
+    match title.strip_suffix(&suffix) {
+        Some(stem) => format!("{stem} ({SCROLLED}, {above} above)"),
+        None => title.to_string(),
+    }
 }
 
 /// The failure line for a failed peek fetch (T3): a refused host
@@ -386,13 +671,20 @@ pub fn agent_title(ref_or_id: &str, role: &str) -> String {
 /// The agent view facts: the server's status word, the model and the
 /// stage text, comma separated (`agent.js` shows Doing, Stage,
 /// Running for and Model; the TUI carries the words the review
-/// names: status, model, stage).
+/// names: status, model, stage, plus the doing line below).
 pub fn agent_facts(status: &str, model: &str, stage: Option<&str>) -> String {
     let mut facts = format!("{status}, model {model}");
     if let Some(stage) = stage {
         facts.push_str(&format!(", stage {stage}"));
     }
     facts
+}
+
+/// The agent view doing line: the screen-safe `activity` phrase under
+/// the doing word, or the empty dot with no reading. The caller
+/// passes the already cleaned phrase or the dot for its glyph set.
+pub fn doing_line(activity: &str) -> String {
+    format!("doing {activity}")
 }
 pub const TERMINAL_TOO_SMALL: &str = "terminal too small";
 
@@ -453,16 +745,39 @@ mod tests {
             SKELETON_TITLE,
             NOTHING_NEEDS_YOU,
             LOOP_PAUSED,
+            LOOP_FROZEN,
             DATA_AS_OF,
             CANNOT_REACH,
             WRONG_TOKEN,
             FOLLOWING,
             PEEK_HELD,
+            SCROLLED,
             BACK_TO_LIST_WORD,
             TERMINAL_TOO_SMALL,
             MOVE_WORD,
             LIMITS_TITLE,
+            NEEDS_YOU_TITLE,
+            AGENTS_TITLE,
+            PEEK_TITLE,
             PIPELINE_LABEL,
+            HEAD_KIND,
+            HEAD_REF,
+            HEAD_TITLE,
+            HEAD_AGE,
+            HEAD_NEXT_STEP,
+            HEAD_STATUS,
+            HEAD_ROLE,
+            HEAD_DOING,
+            HEAD_NAME,
+            HEAD_READING,
+            HEAD_NOTE,
+            EMPTY_AGE,
+            DETAIL_WHY,
+            DETAIL_DO,
+            OPTIONS_LABEL,
+            RECOMMENDED,
+            ZA_TO_UNFOLD,
+            NEXT_STARTS,
             NOT_REPORTED,
             DATA_PROBLEM,
             OLD_DATA,
@@ -502,6 +817,7 @@ mod tests {
             PEEK_TRUNCATED.to_string(),
             peek_title("repo-a#41 worker", true, Some("running"), Some("model-x")),
             peek_title("repo-a#41 worker", false, None, None),
+            peek_scrolled_title("Peek: repo-a#41 worker (following)", 5),
             peek_failed(Some("repo-a#41 worker"), false),
             peek_failed(Some("repo-a#41 worker"), true),
             peek_failed(None, false),
@@ -526,12 +842,250 @@ mod tests {
             command_line("41"),
             no_command_match_line("foo"),
             goto_candidate_line("repo-a#41", "agent-a9"),
+            NEED_GONE.to_string(),
+            NOTHING_TO_YANK.to_string(),
+            answer_command("repo-a#38"),
+            sent_line("#/t/repo-a/38"),
+            copied_line(COPIED_THROUGH_TMUX, "#/t/repo-a/38"),
+            DETAIL_TICKET_URL_LABEL.to_string(),
+            ended_fold_label(1, false),
+            ended_fold_label(2, true),
+            more_below(1),
+            more_above(2),
+            format!("{DETAIL_WHY}gone{DETAIL_DO}resume{OPTIONS_LABEL}1) x ({RECOMMENDED})"),
+            NEXT_STARTS.to_string(),
+            sent_line("https://example.com/repo-a/38"),
+            tmux_failed_sent_line(TMUX_TOO_OLD_SHORT, "https://example.com/repo-a/38"),
+            tmux_failed_sent_line(TMUX_DID_NOT_ANSWER, "https://example.com/repo-a/38"),
+            copied_tmux_off_line("https://example.com/repo-a/38"),
+            copy_failed_line(COPY_TMUX_TOO_OLD),
+            copy_failed_line(COPY_NO_ROUTE),
+            copy_failed_line(TMUX_DID_NOT_ANSWER),
+            COPY_TOO_LARGE.to_string(),
+            COPY_UNSAFE.to_string(),
         ];
         for line in lines {
             for banned in BANNED {
                 assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
             }
         }
+    }
+
+    #[test]
+    fn help_and_hint_lines_carry_no_banned_word() {
+        // The `?` overlay and the hint bars are screen text too, so
+        // the banned scan covers every help line whole, every help
+        // line as the draw layer cuts it at several widths (both
+        // glyph sets), and every width-varying hint bar. A cut can
+        // only drop tail text, so a banned word on any width would
+        // already show on the whole line; the truncated forms pin
+        // that no width smuggles one in either.
+        use crate::keys::{help_text, hint_text, hint_text_agent, hint_text_detail};
+        use crate::layout::Pane;
+        let mut lines: Vec<String> = Vec::new();
+        for line in help_text().lines() {
+            lines.push(line.to_string());
+            for width in [40u16, 60, 80, 120] {
+                for ascii in [false, true] {
+                    lines.push(crate::render::truncate_line(line, width, ascii));
+                }
+            }
+        }
+        for width in [40u16, 60, 79, 80, 120] {
+            lines.push(hint_text_detail(width));
+            lines.push(hint_text_agent(width));
+            for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
+                for enter in [None, Some(DETAILS_WORD), Some(OPEN_WORD), Some(LIMITS_WORD)] {
+                    lines.push(hint_text(focus, width, enter));
+                }
+            }
+        }
+        assert!(!lines.is_empty(), "the help scan covers real lines");
+        for line in lines {
+            for banned in BANNED {
+                assert!(!line.contains(banned), "{line:?} carries banned {banned:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_copy_status_line_fits_80_columns_with_its_verdict_intact() {
+        // The review's 80-column bar: each outcome with a normal
+        // URL fits whole, and the verdict rides ahead of the URL,
+        // so a longer URL truncates at the draw layer without ever
+        // cutting the verdict words (the full URL already reads in
+        // the detail view).
+        let url = "https://example.com/repo-a/38";
+        let lines = [
+            copied_line(COPIED_THROUGH_TMUX, url),
+            copied_tmux_off_line(url),
+            sent_line(url),
+            tmux_failed_sent_line(TMUX_TOO_OLD_SHORT, url),
+            tmux_failed_sent_line(TMUX_DID_NOT_ANSWER, url),
+            copy_failed_line(COPY_TMUX_TOO_OLD),
+            copy_failed_line(COPY_NO_ROUTE),
+            copy_failed_line(TMUX_DID_NOT_ANSWER),
+            COPY_TOO_LARGE.to_string(),
+            COPY_UNSAFE.to_string(),
+        ];
+        for line in &lines {
+            assert!(line.len() <= 80, "{line:?} overruns 80 columns");
+        }
+        let long = format!("https://example.com/{}", "r".repeat(200));
+        for line in [
+            copied_line(COPIED_THROUGH_TMUX, &long),
+            copied_tmux_off_line(&long),
+            sent_line(&long),
+            tmux_failed_sent_line(TMUX_TOO_OLD_SHORT, &long),
+            tmux_failed_sent_line(TMUX_DID_NOT_ANSWER, &long),
+        ] {
+            let stem = line
+                .strip_suffix(long.as_str())
+                .expect("the URL rides last");
+            assert!(
+                stem.len() < 80,
+                "the verdict stem fits on its own, so only the URL can be cut, got {line:?}"
+            );
+            assert!(
+                line.starts_with(stem),
+                "the verdict stays at the head, got {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_answer_command_and_copy_lines_carry_the_url() {
+        assert_eq!(answer_command("repo-a#38"), "gh issue view 38 -R repo-a");
+        assert_eq!(
+            sent_line("#/t/repo-a/38"),
+            "sent, unverified: #/t/repo-a/38"
+        );
+        assert_eq!(
+            copied_line(COPIED_THROUGH_TMUX, "https://example.com/repo-a/38"),
+            "copied through tmux: https://example.com/repo-a/38"
+        );
+        assert_eq!(
+            tmux_failed_sent_line(TMUX_TOO_OLD_SHORT, "https://example.com/repo-a/38"),
+            "tmux too old; sent, unverified: https://example.com/repo-a/38"
+        );
+        assert_eq!(
+            tmux_failed_sent_line(TMUX_DID_NOT_ANSWER, "https://example.com/repo-a/38"),
+            "tmux did not answer; sent, unverified: https://example.com/repo-a/38"
+        );
+        assert_eq!(
+            copied_tmux_off_line("https://example.com/repo-a/38"),
+            "copied through tmux (clipboard off: unverified): https://example.com/repo-a/38"
+        );
+    }
+
+    #[test]
+    fn the_copy_failure_lines_name_their_reasons() {
+        assert_eq!(
+            copy_failed_line(COPY_TMUX_TOO_OLD),
+            "copy failed: tmux is too old: needs 3.2 or newer"
+        );
+        assert_eq!(
+            copy_failed_line(COPY_NO_ROUTE),
+            "copy failed: no clipboard route"
+        );
+        assert_eq!(
+            copy_failed_line(TMUX_DID_NOT_ANSWER),
+            "copy failed: tmux did not answer"
+        );
+        assert_eq!(COPY_TOO_LARGE, "not copied: over 100 KB");
+        assert_eq!(COPY_UNSAFE, "not copied: control characters");
+    }
+
+    #[test]
+    fn the_answer_command_pastes() {
+        // `gh` rejects a bare `owner/repo#N`, so the command splits
+        // the ref on the last `#`: a hyphenated repo and a nested
+        // owner both paste as `view <N> -R <repo>`.
+        assert_eq!(
+            answer_command("my-org/my-repo#12"),
+            "gh issue view 12 -R my-org/my-repo"
+        );
+        assert_eq!(
+            answer_command("org/team/repo#7"),
+            "gh issue view 7 -R org/team/repo"
+        );
+    }
+
+    #[test]
+    fn ticket_parts_names_only_repo_and_number() {
+        assert_eq!(ticket_parts("repo-a#38"), Some(("repo-a", 38)));
+        assert_eq!(
+            ticket_parts("my-org/my-repo#12"),
+            Some(("my-org/my-repo", 12))
+        );
+        assert_eq!(ticket_parts("org/team/repo#7"), Some(("org/team/repo", 7)));
+        assert_eq!(ticket_parts("deps:example-tool"), None);
+        assert_eq!(ticket_parts(""), None);
+        assert_eq!(ticket_parts("repo-a#"), None);
+        assert_eq!(ticket_parts("repo-a#x"), None);
+        assert_eq!(ticket_parts("#38"), None);
+    }
+
+    #[test]
+    fn the_dashboard_url_prefixes_the_polled_base() {
+        // The default base, a custom one, and both IPv6 spellings:
+        // bare hosts gain brackets, the rest rides through.
+        assert_eq!(
+            dashboard_url("127.0.0.1:8420", "#/t/repo-a/38"),
+            "http://127.0.0.1:8420/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("127.0.0.1:9999", "#/t/repo-a/38"),
+            "http://127.0.0.1:9999/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("::1:8420", "#/t/repo-a/38"),
+            "http://[::1]:8420/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("[::1]:8420", "#/t/repo-a/38"),
+            "http://[::1]:8420/#/t/repo-a/38"
+        );
+        assert_eq!(
+            dashboard_url("localhost:8420", "#/limits"),
+            "http://localhost:8420/#/limits"
+        );
+    }
+
+    #[test]
+    fn the_ticket_url_gate_keeps_only_http() {
+        // The server-sent ticket URL shows and yanks only on an
+        // `http(s)` scheme: hash routes, tool names, other schemes
+        // and the empty string read as no ticket URL, so the detail
+        // and the yank fall back to the dashboard route.
+        assert_eq!(
+            ticket_url("https://example.com/repo-a/38"),
+            Some("https://example.com/repo-a/38")
+        );
+        assert_eq!(
+            ticket_url("http://example.com/repo-a/38"),
+            Some("http://example.com/repo-a/38")
+        );
+        for bad in [
+            "",
+            "#/t/repo-a/38",
+            "deps:example-tool",
+            "ftp://example.com/repo-a/38",
+            "javascript:alert(1)",
+            "HTTP://example.com/repo-a/38",
+        ] {
+            assert_eq!(ticket_url(bad), None, "{bad:?} reads as no ticket URL");
+        }
+    }
+
+    #[test]
+    fn ledger_labels_fold_scroll_and_separate() {
+        assert_eq!(ended_fold_label(1, false), "\u{25cb} 1 ended, za to unfold");
+        assert_eq!(ended_fold_label(2, true), "- 2 ended, za to unfold");
+        assert_eq!(more_below(1), "1 more below");
+        assert_eq!(more_above(2), "2 more above");
+        assert_eq!(strip_sep(false), " \u{2502} ");
+        assert_eq!(strip_sep(true), " | ");
     }
 
     #[test]
@@ -584,10 +1138,44 @@ mod tests {
     }
 
     #[test]
+    fn the_scrolled_title_replaces_only_the_following_suffix() {
+        assert_eq!(
+            peek_scrolled_title("Peek: repo-a#41 worker (following)", 5),
+            "Peek: repo-a#41 worker (scrolled, 5 above)"
+        );
+        assert_eq!(
+            peek_scrolled_title("Peek: repo-a#41 worker (following)", 0),
+            "Peek: repo-a#41 worker (scrolled, 0 above)"
+        );
+        for title in [
+            "Peek: repo-a#41 worker (paused, G to follow)",
+            "Peek: repo-a#41 worker (scrolled, 5 above)",
+            "Peek: no ticket, no peek",
+            "Peek: repo-a#41 (peek unavailable)",
+            "this agent is no longer listed",
+        ] {
+            assert_eq!(
+                peek_scrolled_title(title, 5),
+                title,
+                "{title:?} passes through"
+            );
+        }
+    }
+
+    #[test]
     fn t2_composed_lines_read_exactly() {
         assert_eq!(
             data_problem_line("agents"),
             "Data problem: the agents section failed to build; its numbers are missing below."
+        );
+        assert_eq!(section_word("needs_you"), "needs you");
+        assert_eq!(
+            data_problem_line("needs_you"),
+            "Data problem: the needs you section failed to build; its numbers are missing below."
+        );
+        assert!(
+            !data_problem_line("needs_you").contains("needs_you"),
+            "no raw section key reaches the screen"
         );
         assert_eq!(ended_line(1), "1 ended");
         assert_eq!(ended_line(2), "2 ended");
@@ -604,6 +1192,20 @@ mod tests {
             goto_candidate_line("repo-a#41", "agent-a9"),
             "repo-a#41 agent-a9"
         );
+    }
+
+    #[test]
+    fn slow_lines_name_the_elapsed_time_not_the_address() {
+        assert_eq!(
+            slow_line(&age_ago(40), 6),
+            "Server slow (6 s); showing data from 40 s ago."
+        );
+        assert_eq!(
+            slow_at_line("127.0.0.1:8420", 5, 6),
+            "Server slow at 127.0.0.1:8420 (6 s); retrying in 5 s."
+        );
+        assert_ne!(slow_line(&age_ago(40), 6), down_line(&age_ago(40)));
+        assert_eq!(read_word(3), "(read 3 s)");
     }
 
     #[test]

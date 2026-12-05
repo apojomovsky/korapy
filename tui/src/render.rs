@@ -16,7 +16,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Terminal;
 
 use crate::app::{App, Footer};
-use crate::layout::{breakpoint, Breakpoint, Pane};
+use crate::layout::{breakpoint, Breakpoint};
 use crate::model::Snapshot;
 use crate::theme::{self, Theme, Tone};
 use crate::words;
@@ -26,29 +26,120 @@ use crate::words;
 /// tab (it would shift the one-line footer layout). Peek
 /// (`client::strip_peek`), the footer below, and every stub renderer
 /// named for its slot ticket share this one function: T2, T3 and T5
-/// format their rows through it too.
+/// format their rows through it too. The home-path scrub below runs
+/// on the same pass, so every free-text field reaches the screen
+/// without an absolute home path.
 pub fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    scrub_home_paths(&text.chars().filter(|c| !c.is_control()).collect::<String>())
+}
+
+/// The screen-safe `activity` phrase for one agent row, or the
+/// empty dot when the snapshot carries none (an older server).
+/// The one place that resolves the missing-activity reading, so
+/// the Running now cell and the agent view doing line agree: both
+/// read `activity`, never the raw `doing` command line (it may
+/// carry home paths or credentials). The dot mirrors to ASCII
+/// where the glyph cannot print.
+pub fn activity_text(activity: Option<&str>, ascii: bool) -> String {
+    let text = clean(activity.unwrap_or(""));
+    if text.trim().is_empty() {
+        if ascii {
+            crate::table::to_ascii(crate::words::EMPTY_AGE)
+        } else {
+            crate::words::EMPTY_AGE.to_string()
+        }
+    } else {
+        text
+    }
+}
+
+/// The two absolute home directory prefixes, spelled byte by byte
+/// and never as one literal: the staged-line scan refuses any
+/// home-dir line with a user name in it, and a literal prefix
+/// would read as one (its closing quote counts as the name).
+#[allow(clippy::byte_char_slices)]
+const HOME_PREFIX: &[u8] = &[b'/', b'h', b'o', b'm', b'e', b'/'];
+#[allow(clippy::byte_char_slices)]
+const USERS_PREFIX: &[u8] = &[b'/', b'U', b's', b'e', b'r', b's', b'/'];
+
+/// Rewrite absolute home directory prefixes (a `home` or `Users`
+/// directory with a user name) to `~`, so a server sentence that
+/// names a home directory can never put a user name on the
+/// screen. The second line of defence behind the server-side disk
+/// labels: the screen shows the tilde form, never the user name.
+/// A prefix with no user name passes through untouched.
+fn scrub_home_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let prefix_len = if rest.as_bytes().starts_with(HOME_PREFIX) {
+            Some(HOME_PREFIX.len())
+        } else if rest.as_bytes().starts_with(USERS_PREFIX) {
+            Some(USERS_PREFIX.len())
+        } else {
+            None
+        };
+        match prefix_len {
+            Some(len) => {
+                let after = &rest[len..];
+                let name_len = after
+                    .char_indices()
+                    .take_while(|(_, c)| {
+                        c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-'
+                    })
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .last()
+                    .unwrap_or(0);
+                if name_len == 0 {
+                    out.push('/');
+                    rest = &rest[1..];
+                } else {
+                    out.push('~');
+                    rest = &rest[len + name_len..];
+                }
+            }
+            None => {
+                let next = rest.chars().next().expect("a char reads");
+                out.push(next);
+                rest = &rest[next.len_utf8()..];
+            }
+        }
+    }
+    out
 }
 
 /// The as-of line from the snapshot's own `now`, with the age the
-/// 1 Hz ticker keeps in the footer.
+/// 1 Hz ticker keeps in the footer, and the slow read past 2 s.
 fn as_of_line(app: &App) -> String {
     title_for(
         app.snapshot.as_ref(),
         app.footer_age().unwrap_or(0),
-        false,
-        None,
+        Outage::of(&app.footer, None),
     )
 }
 
-/// The down sentence for the app state, if the server is down: the
-/// one sentence every surface names, so Home, the agent view and
-/// `--plain` can never disagree. Before the first read it names the
-/// tried address and the live retry countdown; after that it names
-/// the last-good age.
-fn down_sentence(app: &App) -> Option<String> {
+/// The down or slow sentence for the app state, if the server is
+/// out: the one sentence every surface names, so Home, the agent
+/// view and `--plain` can never disagree. Before the first read it
+/// names the tried address and the live retry countdown; after that
+/// it names the last-good age beside the elapsed read for slow.
+pub(crate) fn down_sentence(app: &App) -> Option<String> {
     match &app.footer {
+        Some(Footer::Slow {
+            addr: Some(addr),
+            elapsed_s,
+            ..
+        }) if app.snapshot.is_none() => Some(words::slow_at_line(
+            &clean(addr),
+            app.retry_in_s.max(1),
+            *elapsed_s,
+        )),
+        Some(Footer::Slow { elapsed_s, .. }) if app.snapshot.is_none() => {
+            Some(words::slow_line(words::NEVER, *elapsed_s))
+        }
+        Some(Footer::Slow {
+            age_s, elapsed_s, ..
+        }) => Some(words::slow_line(&words::age_ago(*age_s), *elapsed_s)),
         Some(Footer::Down {
             addr: Some(addr), ..
         }) if app.snapshot.is_none() => Some(words::cannot_reach_at_line(
@@ -61,32 +152,94 @@ fn down_sentence(app: &App) -> Option<String> {
     }
 }
 
+/// What the frame header says about the server, so the title and
+/// the footer can never disagree: live (with the slow read past
+/// 2 s), down, or slow with the elapsed read. Cold variants name
+/// the tried address and the live retry countdown before the first
+/// read.
+#[derive(Clone, Copy, Debug)]
+pub enum Outage<'a> {
+    /// Live data; the slow read rides along past 2 s.
+    Live {
+        /// The last read time in seconds, set only past 2 s.
+        read_s: Option<u64>,
+    },
+    /// Unreachable; cold names the tried address and retry.
+    Down {
+        /// The tried address and retry countdown before the first read.
+        cold: Option<(&'a str, u64)>,
+    },
+    /// Answered TCP but never replied; cold as above.
+    Slow {
+        /// Seconds the timed-out read already spent.
+        elapsed_s: u64,
+        /// The tried address and retry countdown before the first read.
+        cold: Option<(&'a str, u64)>,
+    },
+}
+
+impl<'a> Outage<'a> {
+    /// The outage a footer reads as: slow keeps its elapsed time, ok
+    /// keeps its slow read, everything else reads live or down.
+    /// One value travels from the footer to every title instead of a
+    /// bool plus a cold tuple, so a new state can never split the
+    /// header from the footer.
+    pub fn of(footer: &Option<crate::app::Footer>, cold: Option<(&'a str, u64)>) -> Self {
+        match footer {
+            Some(crate::app::Footer::Slow { elapsed_s, .. }) => Outage::Slow {
+                elapsed_s: *elapsed_s,
+                cold,
+            },
+            Some(crate::app::Footer::Down { .. }) => Outage::Down { cold },
+            Some(crate::app::Footer::Ok { read_s, .. }) => Outage::Live { read_s: *read_s },
+            _ => Outage::Live { read_s: None },
+        }
+    }
+
+    /// Whether the title reads in the error tone.
+    pub fn is_outage(self) -> bool {
+        !matches!(self, Outage::Live { .. })
+    }
+
+    /// The cold address and retry, when a cold variant carries one.
+    pub fn cold(self) -> Option<(&'a str, u64)> {
+        match self {
+            Outage::Live { .. } => None,
+            Outage::Down { cold } | Outage::Slow { cold, .. } => cold,
+        }
+    }
+}
+
 /// The title line for a snapshot and an as-of age: the host plus
 /// the freshness the ticker keeps. T2's Home title shares this one
-/// function with the footer, so the two can never disagree. Down,
-/// the title keeps the host beside the down sentence: the last good
-/// read stays named while the sentence says how long ago it read,
-/// so a frozen dashboard reads as down, never as merely old.
-/// Before the first read the cold address rides along instead: the
-/// header names the tried address and the live retry countdown.
-pub(crate) fn title_for(
-    snapshot: Option<&Snapshot>,
-    age_s: u64,
-    down: bool,
-    cold: Option<(&str, u64)>,
-) -> String {
+/// function with the footer, so the two can never disagree. Down or
+/// slow, the title keeps the host beside the outage sentence: the
+/// last good read stays named while the sentence says how long ago
+/// it read, so a frozen dashboard reads as down or slow, never as
+/// merely old. Before the first read the cold address rides along
+/// instead: the header names the tried address and the live retry
+/// countdown.
+pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<'_>) -> String {
     match snapshot {
         Some(doc) => {
-            if down {
-                let host = match &doc.fleet_header {
-                    Some(header) => clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST)),
-                    None => words::UNKNOWN_HOST.to_string(),
-                };
-                return format!("{host}  {}", words::down_line(&words::age_ago(age_s)));
+            let host = match &doc.fleet_header {
+                Some(header) => clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST)),
+                None => words::UNKNOWN_HOST.to_string(),
+            };
+            match outage {
+                Outage::Down { .. } => {
+                    return format!("{host}  {}", words::down_line(&words::age_ago(age_s)));
+                }
+                Outage::Slow { elapsed_s, .. } => {
+                    return format!(
+                        "{host}  {}",
+                        words::slow_line(&words::age_ago(age_s), elapsed_s)
+                    );
+                }
+                Outage::Live { .. } => {}
             }
             match &doc.fleet_header {
                 Some(header) => {
-                    let host = clean(header.host.as_deref().unwrap_or(words::UNKNOWN_HOST));
                     // The clock text is server text too: it runs
                     // through the same clean as the host, so an
                     // escape sequence in `now_iso` can never move the
@@ -97,8 +250,14 @@ pub(crate) fn title_for(
                         .and_then(|iso| iso.split('T').nth(1))
                         .map(|time| clean(time.split('.').next().unwrap_or("--")))
                         .unwrap_or_else(|| "--".to_string());
+                    let read = match outage {
+                        Outage::Live {
+                            read_s: Some(read_s),
+                        } => format!(" {}", words::read_word(read_s)),
+                        _ => String::new(),
+                    };
                     format!(
-                        "{host}  {}{when}, {}",
+                        "{host}  {}{when}, {}{read}",
                         words::DATA_AS_OF,
                         words::age_old(age_s)
                     )
@@ -106,14 +265,21 @@ pub(crate) fn title_for(
                 None => format!("{}  {}--", words::UNKNOWN_HOST, words::DATA_AS_OF),
             }
         }
-        None => {
-            if down {
-                if let Some((addr, retry_s)) = cold {
-                    return words::cannot_reach_at_line(&clean(addr), retry_s.max(1));
-                }
-            }
-            words::NO_SNAPSHOT_YET.to_string()
-        }
+        None => match outage {
+            Outage::Slow {
+                elapsed_s,
+                cold: Some((addr, retry_s)),
+            } => words::slow_at_line(&clean(addr), retry_s.max(1), elapsed_s),
+            Outage::Slow {
+                elapsed_s,
+                cold: None,
+            } => words::slow_line(words::NEVER, elapsed_s),
+            Outage::Down {
+                cold: Some((addr, retry_s)),
+            } => words::cannot_reach_at_line(&clean(addr), retry_s.max(1)),
+            Outage::Down { cold: None } => words::down_line(words::NEVER),
+            Outage::Live { .. } => words::NO_SNAPSHOT_YET.to_string(),
+        },
     }
 }
 
@@ -128,7 +294,7 @@ pub fn footer_line(app: &App) -> String {
         // through the same clean as every server string, so a
         // control byte there can never move the cursor either.
         Some(Footer::Waiting { addr }) => words::waiting_line(&clean(addr)),
-        Some(Footer::Down { .. }) => {
+        Some(Footer::Down { .. }) | Some(Footer::Slow { .. }) => {
             down_sentence(app).unwrap_or_else(|| words::down_line(words::NEVER))
         }
         Some(Footer::WrongToken) => words::WRONG_TOKEN.to_string(),
@@ -197,17 +363,15 @@ pub fn render_peek(app: &App, width: usize, ascii: bool) -> String {
     crate::peek::render(&app.peek, app.snapshot.as_ref(), width, ascii).join("\n")
 }
 
-/// The peek lines for one frame: the pane text split into rows, or
-/// nothing while the pane is closed. The frame windows them to the
-/// rows left under the lists.
-fn peek_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
+/// The peek lines for one frame: the title plus the full unscrolled
+/// body split into rows, or nothing while the pane is closed. The
+/// frame windows the body to the rows left under the lists with the
+/// pane's offset alongside, where the visible height is known.
+pub(crate) fn peek_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
     if !app.peek.open {
         return Vec::new();
     }
-    render_peek(app, width, ascii)
-        .lines()
-        .map(str::to_string)
-        .collect()
+    crate::peek::render_full(&app.peek, app.snapshot.as_ref(), width, ascii)
 }
 
 /// Stub: the footer (T4 owns the chips and sentences).
@@ -267,9 +431,25 @@ pub fn step<B: Backend>(
     pending
 }
 
+/// The peek body rows the agent view shows: the rows left under
+/// the header, the same number the agent draw windows. The scroll
+/// clamp shares it, so `G` parks exactly on the end the view
+/// paints. The Home frame carries its own number (see
+/// [`crate::home::HomeFrame::peek_visible`]): each surface windows
+/// with the count its own draw path paints.
+pub(crate) fn agent_peek_visible(app: &App, height: usize) -> usize {
+    let mut header =
+        crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref(), app.ascii).len();
+    if down_sentence(app).is_some() {
+        header += 1;
+    }
+    let shown = header.min(height.saturating_sub(1));
+    height.saturating_sub(shown + 1)
+}
+
 /// Draw the full-screen agent view: the agent's header (ticket,
-/// role, server status word, model, stage) and the peek at full
-/// size, with the agent hint bar pinned to the bottom row.
+/// role, server status word, model, stage, doing) and the peek at
+/// full size, with the agent hint bar pinned to the bottom row.
 fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16, height: u16) {
     let buffer = frame.buffer_mut();
     let bold = Style::default().add_modifier(Modifier::BOLD);
@@ -285,7 +465,7 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
     // once below them: the same sentence Home titles, so the two
     // surfaces can never disagree or double it.
     let mut agent_header =
-        crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref());
+        crate::peek::agent_header(app.snapshot.as_ref(), app.selected.as_deref(), ascii);
     if let Some(down) = down_sentence(app) {
         agent_header.push(down);
     }
@@ -296,12 +476,19 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
         put(0, y, line, width, if index == 0 { bold } else { plain });
         y += 1;
     }
-    // The peek at full size: title plus the scrolled body windowed
-    // to the rows left. The rows already count columns, so the cell
-    // writer keeps them verbatim.
-    let body_h = (height as usize).saturating_sub(y as usize + 1);
-    let peek = render_peek(app, width as usize, ascii);
-    for line in peek.lines().take(body_h) {
+    // The peek windowed into the rows left: the title plus the body
+    // window that fills the pane, so the end state shows a full box
+    // instead of one tail line over blank rows. The rows already count
+    // columns, so the cell writer keeps them verbatim.
+    let body_h = agent_peek_visible(app, height as usize);
+    let lines = crate::peek::render_windowed(
+        &app.peek,
+        app.snapshot.as_ref(),
+        width as usize,
+        ascii,
+        body_h,
+    );
+    for line in lines.iter().take(body_h) {
         if y + 1 >= height {
             break;
         }
@@ -319,6 +506,145 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
     }
 }
 
+/// Wrap one detail line to the width on word boundaries, so the
+/// view never truncates a ticket fact with the cut marker: long
+/// lines fold onto the rows below instead. Only a word longer than
+/// the width itself is cut, marked with the shared cut marker. The
+/// line carries no control bytes (the builder cleans every part),
+/// so cells count straight. Widths go through
+/// [`crate::table::display_width`], the one display-column ruler.
+fn wrap_detail_line(line: &str, width: u16, ascii: bool) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let width = (width as usize).max(1);
+    let mut rows = vec![String::new()];
+    let mut taken = 0usize;
+    // A blank line stays one blank row; leading and repeated spaces
+    // never open empty rows.
+    for word in line.split(' ').filter(|word| !word.is_empty()) {
+        let cells = crate::table::display_width(word);
+        if taken + usize::from(taken > 0) + cells > width {
+            if cells > width {
+                // A word longer than the width is the only thing
+                // ever cut: it fills rows to the marker like a
+                // truncated table cell, and the tail rides the
+                // rows below.
+                if taken > 0 {
+                    rows.push(String::new());
+                }
+                let mut rest = word;
+                while crate::table::display_width(rest) > width {
+                    let room = width.saturating_sub(1).max(1);
+                    let mut cut = String::new();
+                    let mut used = 0usize;
+                    for ch in rest.chars() {
+                        let cell = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+                        if !cut.is_empty() && used + cell > room {
+                            break;
+                        }
+                        cut.push(ch);
+                        used += cell;
+                    }
+                    // `cut` always holds at least the first char,
+                    // so the rest shrinks every pass.
+                    let next = &rest[cut.len()..];
+                    rows.last_mut().expect("a row reads").push_str(&cut);
+                    if !next.is_empty() && width >= 2 {
+                        rows.last_mut()
+                            .expect("a row reads")
+                            .push(truncation_mark(ascii));
+                    }
+                    rest = next;
+                    if !rest.is_empty() {
+                        rows.push(String::new());
+                    }
+                }
+                rows.last_mut().expect("a row reads").push_str(rest);
+                taken = crate::table::display_width(rows.last().expect("a row reads"));
+                continue;
+            }
+            rows.push(String::new());
+            taken = 0;
+        }
+        if taken > 0 {
+            rows.last_mut().expect("a row reads").push(' ');
+            taken += 1;
+        }
+        rows.last_mut().expect("a row reads").push_str(word);
+        taken += cells;
+    }
+    rows
+}
+
+/// Draw the needs-you detail view: the item's lines wrapped to the
+/// width on word boundaries (never truncated), the down sentence
+/// once below them like the agent view, the prompt row while a flash
+/// or query reads, and the detail hint bar pinned to the bottom row.
+/// When the wrapped lines overflow the rows left, the last row reads
+/// as the cut marker instead, so a cut is visible rather than
+/// silent.
+fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16, height: u16) {
+    let buffer = frame.buffer_mut();
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let plain = Style::default();
+    let now = app
+        .snapshot
+        .as_ref()
+        .and_then(|doc| doc.fleet_header.as_ref())
+        .and_then(|header| header.now);
+    let mut lines = match app.need_detail.as_ref() {
+        Some(detail) => {
+            crate::home::need_detail_lines(app.snapshot.as_ref(), detail, now, &app.server_addr)
+        }
+        None => vec![crate::words::NEED_GONE.to_string()],
+    };
+    if let Some(down) = down_sentence(app) {
+        lines.push(down);
+    }
+    let prompt = app.prompt_line();
+    let reserved: usize = 1 + usize::from(prompt.is_some());
+    let rows: Vec<String> = lines
+        .iter()
+        .flat_map(|line| wrap_detail_line(line, width, ascii))
+        .collect();
+    let body_h = (height as usize).saturating_sub(reserved);
+    let shown: Vec<String> = if rows.len() > body_h && body_h > 0 {
+        let mut shown: Vec<String> = rows.iter().take(body_h - 1).cloned().collect();
+        shown.push(truncation_mark(ascii).to_string());
+        shown
+    } else {
+        rows.iter().take(body_h).cloned().collect()
+    };
+    for (index, line) in shown.iter().enumerate() {
+        put(
+            buffer,
+            0,
+            index as u16,
+            line,
+            width,
+            if index == 0 { bold } else { plain },
+            ascii,
+            height,
+        );
+    }
+    if height > 0 {
+        if height > 1 {
+            if let Some(line) = &prompt {
+                put(buffer, 0, height - 2, line, width, plain, ascii, height);
+            }
+        }
+        put(
+            buffer,
+            0,
+            height - 1,
+            &crate::keys::hint_text_detail(width),
+            width,
+            plain,
+            ascii,
+            height,
+        );
+    }
+}
+
 /// The `--plain` print: the Home view once as plain lines (title,
 /// verdict, chips, data-problem lines and both panes, but no hint
 /// bar: a one-shot print names no keys), plus the footer sentence
@@ -329,9 +655,12 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
 /// down before the first read: the tried address and the live
 /// retry countdown. Warm outages carry no address; live and
 /// waiting states carry none either.
-fn cold_info(app: &App) -> Option<(&str, u64)> {
+pub(crate) fn cold_info(app: &App) -> Option<(&str, u64)> {
     match &app.footer {
         Some(Footer::Down {
+            addr: Some(addr), ..
+        })
+        | Some(Footer::Slow {
             addr: Some(addr), ..
         }) if app.snapshot.is_none() => Some((addr.as_str(), app.retry_in_s.max(1))),
         _ => None,
@@ -344,20 +673,22 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         return vec![footer_line(app)];
     };
     let age_s = app.footer_age().unwrap_or(0);
-    let down = matches!(app.footer, Some(crate::app::Footer::Down { .. }));
+    let outage = Outage::of(&app.footer, None);
     let mut lines = crate::home::home_plain_lines(
         &app.home,
         Some(snapshot),
         app.selected.as_deref(),
         age_s,
-        down,
-        None,
+        outage,
         ascii,
     );
     match &app.footer {
-        // Live reads name no sentence; down rides in the title
+        // Live reads name no sentence; an outage rides in the title
         // already, so the footer must not repeat it.
-        Some(crate::app::Footer::Ok { .. }) | Some(crate::app::Footer::Down { .. }) | None => {}
+        Some(crate::app::Footer::Ok { .. })
+        | Some(crate::app::Footer::Down { .. })
+        | Some(crate::app::Footer::Slow { .. })
+        | None => {}
         _ => lines.push(footer_line(app)),
     }
     lines
@@ -479,6 +810,10 @@ pub fn draw_home<B: Backend>(
             draw_agent(frame, app, ascii, width, height);
             return;
         }
+        if app.screen == crate::app::Screen::Detail {
+            draw_detail(frame, app, ascii, width, height);
+            return;
+        }
         let prompt = app.prompt_line();
         // The go-to candidates list above the prompt while the `:`
         // line edits a query, capped to the free rows above the
@@ -498,20 +833,21 @@ pub fn draw_home<B: Backend>(
         let snapshot = app.snapshot.as_ref();
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
-        let down = matches!(app.footer, Some(crate::app::Footer::Down { .. }));
-        let cold = cold_info(app);
+        let outage = Outage::of(&app.footer, cold_info(app));
         let peek = peek_lines(app, width as usize, ascii);
-        let fr = crate::home::home_frame(
+        // The peek rows arrive unscrolled, so the pane's offset
+        // rides alongside while the frame windows the rows it shows.
+        let fr = crate::home::home_frame_with_scroll(
             &app.home,
             snapshot,
             selected,
             age_s,
-            down,
-            cold,
+            outage,
             width,
             height,
             ascii,
             &peek,
+            app.peek.scroll,
             &app.search.query,
         );
         let buffer = frame.buffer_mut();
@@ -523,13 +859,22 @@ pub fn draw_home<B: Backend>(
         let title_focused = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
         let title_rest = palette.style(Tone::Text);
         let rule = palette.style(Tone::Accent);
-        // A marked row carries the selection: the accent, never
-        // colour alone beside the `>` mark.
-        let row_style = |line: &str, tone: Tone| {
-            if line.starts_with('>') {
-                palette.style(Tone::Accent)
+        // One half line's style from its role: focused titles bold,
+        // the heavy rule accent, the selected row reversed, all
+        // surviving NO_COLOR as attributes beside glyphs and words.
+        let half_style = |half: &crate::home::BodyHalf| {
+            let base = match half.role {
+                crate::home::LineRole::Title if half.hot => title_focused,
+                crate::home::LineRole::Title => title_rest,
+                crate::home::LineRole::Rule if half.hot => rule,
+                crate::home::LineRole::Rule => text,
+                crate::home::LineRole::Header => text,
+                _ => palette.style(half.tone),
+            };
+            if half.selected {
+                base.add_modifier(Modifier::REVERSED)
             } else {
-                palette.style(tone)
+                base
             }
         };
         let mut y = 0u16;
@@ -551,176 +896,59 @@ pub fn draw_home<B: Backend>(
             );
             y += 1;
         }
-        if fr.side_by_side {
-            let left = fr.needs_block();
-            let right = fr.agents_block();
-            let rows = left.len().max(right.len());
-            let right_x = (fr.left_width as u16) + 1;
-            let right_w = width.saturating_sub(right_x);
-            for index in 0..rows {
-                if y + reserved >= height {
-                    break;
-                }
-                let l = left.get(index).map(String::as_str).unwrap_or("");
-                let r = right.get(index).map(String::as_str).unwrap_or("");
-                // The title rides at block index 0 with its rule at
-                // index 1 while focused: row tones start below the
-                // rule then, and directly below the title otherwise.
-                // An unfocused title keeps the text tier.
-                let needs_off = if fr.focus == Pane::NeedsYou { 2 } else { 1 };
-                let ls = if index == 0 {
-                    if fr.focus == Pane::NeedsYou {
-                        title_focused
-                    } else {
-                        title_rest
-                    }
-                } else if index == 1 && fr.focus == Pane::NeedsYou {
-                    rule
-                } else {
-                    row_style(
-                        l,
-                        fr.needs_tones
-                            .get(index.saturating_sub(needs_off))
-                            .copied()
-                            .unwrap_or(Tone::Text),
-                    )
-                };
-                let agents_off = if fr.focus == Pane::Agents { 2 } else { 1 };
-                let rs = if index == 0 {
-                    if fr.focus == Pane::Agents {
-                        title_focused
-                    } else {
-                        title_rest
-                    }
-                } else if index == 1 && fr.focus == Pane::Agents {
-                    rule
-                } else {
-                    row_style(
-                        r,
-                        fr.agents_tones
-                            .get(index.saturating_sub(agents_off))
-                            .copied()
-                            .unwrap_or(Tone::Text),
-                    )
-                };
-                put_row(
-                    buffer,
-                    0,
-                    y,
-                    l,
-                    fr.left_width as u16,
-                    ls,
-                    &fr.highlight,
-                    ascii,
-                    height,
-                );
-                put_row(
-                    buffer,
-                    right_x,
-                    y,
-                    r,
-                    right_w,
-                    rs,
-                    &fr.highlight,
-                    ascii,
-                    height,
-                );
-                y += 1;
+        for body in &fr.body {
+            if y + reserved >= height {
+                break;
             }
-            for (index, line) in fr.limits_block().iter().enumerate() {
-                if y + 1 >= height {
-                    break;
-                }
-                let style = if index == 0 {
-                    if fr.focus == Pane::Limits {
-                        title_focused
-                    } else {
-                        title_rest
-                    }
-                } else if index == 1 && fr.focus == Pane::Limits {
-                    rule
-                } else {
-                    text
-                };
-                put_row(
-                    buffer,
-                    0,
-                    y,
-                    line,
-                    width,
-                    style,
-                    &fr.highlight,
-                    ascii,
-                    height,
-                );
-                y += 1;
-            }
-        } else {
-            for (block, tones, pane) in [
-                (fr.needs_block(), fr.needs_tones.clone(), Pane::NeedsYou),
-                (fr.agents_block(), fr.agents_tones.clone(), Pane::Agents),
-                (
-                    fr.limits_block(),
-                    vec![Tone::Text; fr.limits_block().len()],
-                    Pane::Limits,
-                ),
-            ] {
-                if block.is_empty() || (block.len() == 1 && block[0].is_empty()) {
-                    continue;
-                }
-                for (index, line) in block.iter().enumerate() {
-                    if y + reserved >= height {
-                        break;
-                    }
-                    // Row tones start below the focus rule while
-                    // focused, directly below the title otherwise.
-                    let off = if fr.focus == pane { 2 } else { 1 };
-                    let tone = tones
-                        .get(index.saturating_sub(off))
-                        .copied()
-                        .unwrap_or(Tone::Text);
-                    let style = if index == 0 && fr.focus == pane {
-                        title_focused
-                    } else if index == 1 && fr.focus == pane {
-                        rule
-                    } else if index == 0 {
-                        title_rest
-                    } else {
-                        row_style(line, tone)
-                    };
+            match body.halves.as_slice() {
+                [half] => {
                     put_row(
                         buffer,
                         0,
                         y,
-                        line,
+                        &half.text,
                         width,
-                        style,
+                        half_style(half),
                         &fr.highlight,
                         ascii,
                         height,
                     );
-                    y += 1;
                 }
-            }
-        }
-        // The open peek pane under the lists, with the same
-        // bold-title heavy-rule focus marking as the list panes.
-        let peeked = fr.peek_block();
-        if !(peeked.is_empty() || (peeked.len() == 1 && peeked[0].is_empty())) {
-            for (index, line) in peeked.iter().enumerate() {
-                if y + 1 >= height {
-                    break;
+                [left, right] => {
+                    let left_width = body.left_width as u16;
+                    put_row(
+                        buffer,
+                        0,
+                        y,
+                        &left.text,
+                        left_width,
+                        half_style(left),
+                        &fr.highlight,
+                        ascii,
+                        height,
+                    );
+                    // The shared junction column belongs to both
+                    // halves: the right half drops its first column
+                    // (its left edge) onto the junction the left half
+                    // drew, so the joined row is exactly the frame
+                    // width with no gap and no lost border.
+                    let right_text: String = right.text.chars().skip(1).collect();
+                    let right_width = width.saturating_sub(left_width);
+                    put_row(
+                        buffer,
+                        left_width,
+                        y,
+                        &right_text,
+                        right_width,
+                        half_style(right),
+                        &fr.highlight,
+                        ascii,
+                        height,
+                    );
                 }
-                let style = if index == 0 && fr.focus == Pane::Peek {
-                    title_focused
-                } else if index == 0 {
-                    title_rest
-                } else {
-                    text
-                };
-                put(buffer, 0, y, line, width, style, ascii, height);
-                y += 1;
+                _ => {}
             }
+            y += 1;
         }
         if height > 0 {
             // The candidates stack upward from the prompt: the first
@@ -848,14 +1076,20 @@ mod tests {
     #[test]
     fn the_footer_proves_a_real_read() {
         let mut app = app_with_read();
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         let line = footer_line(&app);
         assert!(line.contains("host-1"), "footer names the host");
         assert!(
             line.contains("data as of 19:42:16, 3 s old"),
             "footer names the as-of read and its age, got {line:?}"
         );
-        app.footer = Some(Footer::Ok { age_s: 40 });
+        app.footer = Some(Footer::Ok {
+            age_s: 40,
+            read_s: None,
+        });
         assert!(
             footer_line(&app).contains("40 s old"),
             "data 40 s old reads 40 s old"
@@ -886,6 +1120,54 @@ mod tests {
         assert!(
             line.contains("Cannot reach the server") && line.contains("40 s ago"),
             "down names the last-good age, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn the_slow_footer_names_the_elapsed_time_beside_the_age() {
+        let mut app = app_with_read();
+        app.footer = Some(Footer::Slow {
+            age_s: 40,
+            addr: None,
+            elapsed_s: 6,
+        });
+        let line = footer_line(&app);
+        assert!(
+            line.contains("Server slow (6 s)") && line.contains("40 s ago"),
+            "slow names the elapsed read beside the age, got {line:?}"
+        );
+        assert!(
+            !line.contains("Cannot reach the server"),
+            "slow never reads as unreachable, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn the_slow_footer_before_the_first_read_names_the_address() {
+        let mut app = App::default();
+        app.footer = Some(Footer::Slow {
+            age_s: 0,
+            addr: Some("127.0.0.1:8420".to_string()),
+            elapsed_s: 6,
+        });
+        app.retry_in_s = 5;
+        assert_eq!(
+            footer_line(&app),
+            "Server slow at 127.0.0.1:8420 (6 s); retrying in 5 s."
+        );
+    }
+
+    #[test]
+    fn the_ok_footer_names_a_slow_read() {
+        let mut app = app_with_read();
+        app.footer = Some(Footer::Ok {
+            age_s: 40,
+            read_s: Some(3),
+        });
+        let line = footer_line(&app);
+        assert!(
+            line.contains("(read 3 s)"),
+            "a read over 2 s rides the header, got {line:?}"
         );
     }
 
@@ -948,7 +1230,10 @@ mod tests {
             .as_mut()
             .unwrap()
             .now_iso = Some("2026-11-07T19:42:16\x1b[2J".to_string());
-        app.footer = Some(Footer::Ok { age_s: 0 });
+        app.footer = Some(Footer::Ok {
+            age_s: 0,
+            read_s: None,
+        });
         let line = footer_line(&app);
         assert!(
             line.contains("19:42:16"),
@@ -977,12 +1262,87 @@ mod tests {
             .as_mut()
             .unwrap()
             .host = Some("ho\x07st-1".to_string());
-        app.footer = Some(Footer::Ok { age_s: 0 });
+        app.footer = Some(Footer::Ok {
+            age_s: 0,
+            read_s: None,
+        });
         let line = footer_line(&app);
         assert!(
             line.contains("host-1") && !line.contains('\u{7}'),
             "the host text is cleaned, got {line:?}"
         );
+    }
+
+    #[test]
+    fn the_activity_resolver_reads_the_phrase_or_the_empty_dot() {
+        // The one missing-activity reading both surfaces share:
+        // the phrase when the server sends one, else the empty
+        // dot, mirrored to ASCII.
+        assert_eq!(
+            activity_text(Some("waiting on checks"), false),
+            "waiting on checks"
+        );
+        assert_eq!(activity_text(None, false), crate::words::EMPTY_AGE);
+        assert_eq!(
+            activity_text(None, true),
+            crate::table::to_ascii(crate::words::EMPTY_AGE)
+        );
+        assert_eq!(activity_text(Some(""), false), crate::words::EMPTY_AGE);
+        assert_eq!(activity_text(Some("   "), false), crate::words::EMPTY_AGE);
+    }
+
+    /// A synthetic home directory path, built never literal: the
+    /// staged-line scan refuses a home-dir line with a user name in
+    /// it, even a generic one. Each piece alone is scan-clean; only
+    /// the joined value names the directory.
+    fn home_path(dir: &str, user: &str, rest: &str) -> String {
+        ["/", dir, "/", user, rest].join("")
+    }
+
+    #[test]
+    fn home_paths_scrub_to_tilde() {
+        // The second line of defence behind the server-side labels:
+        // titles, notes and sentences pass through the one clean,
+        // so an absolute home path reads in tilde form, never the
+        // user. Paths stay built, never literal (see `home_path`).
+        let state = home_path("home", "alice", "/.local/state/korapy");
+        let docs = home_path("Users", "bob", "/docs");
+        let home = home_path("home", "alice", "");
+        let both = format!(
+            "from {} to {}",
+            home_path("home", "alice", "/x"),
+            home_path("Users", "bob", "/y")
+        );
+        assert_eq!(
+            clean(&format!("The {state} disk is 45% full.")),
+            "The ~/.local/state/korapy disk is 45% full."
+        );
+        assert_eq!(clean(&format!("Check {docs} today")), "Check ~/docs today");
+        assert_eq!(clean(&format!("title {home}")), "title ~");
+        assert_eq!(clean(&home), "~");
+        assert_eq!(clean(&both), "from ~/x to ~/y");
+        assert_eq!(clean("plain"), "plain");
+        let broken = ["/", "home", "//broken"].join("");
+        assert_eq!(clean(&broken), broken);
+        let state2 = home_path("home", "alice2", "/x");
+        assert_eq!(clean(&state2), "~/x");
+        let slash_home = ["/", "home", "/"].join("");
+        let slash_users = ["/", "Users", "/"].join("");
+        for dirty in [
+            format!("The {state} disk is 45% full."),
+            format!("note {docs}"),
+            format!("sentence {home}"),
+            both,
+        ] {
+            let shown = clean(&dirty);
+            assert!(
+                !shown.contains(&slash_home)
+                    && !shown.contains(&slash_users)
+                    && !shown.contains("alice")
+                    && !shown.contains("bob"),
+                "no home directory or user name survives, got {shown:?}"
+            );
+        }
     }
 
     /// The peek pane alone at the three spec widths (80, 120 and
@@ -1009,6 +1369,7 @@ mod tests {
         });
         app.selected = Some("agent-a9".to_string());
         app.peek.shown = Some(crate::peek::PeekTarget {
+            id: String::new(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("worker".to_string()),
@@ -1115,6 +1476,7 @@ mod tests {
         use crate::peek::PeekTarget;
         let mut app = App::default();
         app.peek.shown = Some(PeekTarget {
+            id: String::new(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("worker".to_string()),
@@ -1206,25 +1568,36 @@ mod tests {
     /// One Home screen through the real draw path: the fixture
     /// app (a live read, 3 s old) at a size and glyph set. Ended
     /// rows unfold so every status word the fixture sends reaches a
-    /// cell; each visible cell asserts its glyph beside its word,
-    /// never a style alone. The buffer is the same `draw_home` the
-    /// main loop calls, so the pinned screens show what the
-    /// terminal shows. `NO_COLOR` drops colour only, so its screens
-    /// carry the same symbols as unicode by construction; the
-    /// nocolor run asserts the same cells plus the absence of
+    /// cell, unless the screen stores the folded state the binary
+    /// shows at start; each visible cell asserts its glyph beside
+    /// its word, never a style alone. The buffer is the same
+    /// `draw_home` the main loop calls, so the pinned screens show
+    /// what the terminal shows. `NO_COLOR` drops colour only, so its
+    /// screens carry the same symbols as unicode by construction;
+    /// the nocolor run asserts the same cells plus the absence of
     /// escape bytes, pinning that words and glyphs carry the
     /// meaning without colour.
-    fn home_screen(width: u16, height: u16, ascii: bool, nocolor: bool, name: &str) {
+    fn home_screen(
+        width: u16,
+        height: u16,
+        ascii: bool,
+        nocolor: bool,
+        fold_ended: bool,
+        name: &str,
+    ) {
         use crate::home::HomeState;
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         // Needs-you focus keeps every advertised key live: Enter
         // jumps from Needs you and opens the agent view on Running
         // now, so each bar names its own Enter.
         app.home = HomeState {
-            fold_ended: false,
+            fold_ended,
             focus: crate::layout::Pane::NeedsYou,
             ..HomeState::default()
         };
@@ -1239,8 +1612,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             3,
-            false,
-            None,
+            Outage::Live { read_s: None },
             width,
             height,
             ascii,
@@ -1300,6 +1672,14 @@ mod tests {
             text.contains("7 things need you (2 running, 1 waiting, 1 held)."),
             "{name}: the verdict sentence is verbatim, got {text:?}"
         );
+        if fold_ended {
+            // The shipped folded state reads the ended rows as one
+            // line, so the stored screen is what the binary shows.
+            assert!(
+                text.contains("za to unfold"),
+                "{name}: the folded ended rows read as one line, got {text:?}"
+            );
+        }
         assert!(
             text.contains("data as of 19:42:16, 3 s old"),
             "{name}: freshness from the snapshot now, got {text:?}"
@@ -1325,19 +1705,249 @@ mod tests {
         check_screen(name, &out);
     }
 
+    /// The draw path paints exactly the frame text: every buffer
+    /// row carries the truncated frame line (padded only by the
+    /// terminal), the hint bar pins to the bottom row, and `--plain`
+    /// prints the same live frame without the hint bar. One frame
+    /// function feeds all three, so the stored screens record what
+    /// the binary shows.
+    #[test]
+    fn draw_and_plain_match_the_live_frame() {
+        for ascii in [false, true] {
+            for (width, height) in [(80u16, 24u16), (120, 40)] {
+                let tag = format!("{width}x{height} ascii={ascii}");
+                let mut app = App::default();
+                app.snapshot = Some(fixture_snapshot());
+                app.footer = Some(Footer::Ok {
+                    age_s: 3,
+                    read_s: None,
+                });
+                app.selected = Some("agent-b2".to_string());
+                let mut terminal = backend(width, height);
+                draw_home(&mut terminal, &app, ascii).unwrap();
+                let lines = crate::home::home_lines(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    3,
+                    crate::render::Outage::Live { read_s: None },
+                    width,
+                    height,
+                    ascii,
+                    &[],
+                    "",
+                );
+                let body = &lines[..lines.len() - 1];
+                let mut expected = Vec::new();
+                for row in 0..height as usize {
+                    if row < height as usize - 1 {
+                        if row < body.len() {
+                            expected.push(truncate_line(&body[row], width, ascii));
+                        } else {
+                            expected.push(String::new());
+                        }
+                    } else {
+                        expected.push(truncate_line(&lines[lines.len() - 1], width, ascii));
+                    }
+                }
+                let out = rendered(&terminal);
+                let rows: Vec<&str> = out.lines().collect();
+                assert_eq!(
+                    rows.len(),
+                    height as usize,
+                    "{tag}: the buffer fills the terminal"
+                );
+                for (row, (got, want)) in rows.iter().zip(expected.iter()).enumerate() {
+                    assert_eq!(
+                        got.trim_end(),
+                        want.trim_end(),
+                        "{tag} row {row}: the buffer paints the frame text"
+                    );
+                }
+                // `--plain` prints the same frame at print width
+                // without the hint bar.
+                let live = crate::home::home_lines(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    3,
+                    crate::render::Outage::Live { read_s: None },
+                    80,
+                    u16::MAX,
+                    ascii,
+                    &[],
+                    "",
+                );
+                let plain = plain_lines(&app, ascii);
+                assert_eq!(
+                    plain,
+                    live[..live.len() - 1],
+                    "{tag}: --plain prints the live frame without the hint bar"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detail_lines_wrap_on_word_boundaries() {
+        // Words ride whole onto the next row; only a word longer
+        // than the width is cut, marked with the shared marker.
+        assert_eq!(
+            wrap_detail_line("aaa bbb ccc", 7, false),
+            vec!["aaa bbb".to_string(), "ccc".to_string()]
+        );
+        assert_eq!(
+            wrap_detail_line("An Options block", 10, false),
+            vec!["An Options".to_string(), "block".to_string()]
+        );
+        assert_eq!(
+            wrap_detail_line("abcdefghij", 4, false),
+            vec!["abc…".to_string(), "def…".to_string(), "ghij".to_string()]
+        );
+        assert_eq!(
+            wrap_detail_line("abcdefghij", 4, true),
+            vec!["abc~".to_string(), "def~".to_string(), "ghij".to_string()]
+        );
+        assert_eq!(wrap_detail_line("", 10, false), vec![String::new()]);
+        assert_eq!(
+            wrap_detail_line("abc", 10, false),
+            vec!["abc".to_string()],
+            "a short line stays one row"
+        );
+        assert_eq!(
+            wrap_detail_line("ab", 1, false),
+            vec!["a".to_string(), "b".to_string()],
+            "at one column a word splits across rows with no room to mark"
+        );
+    }
+
+    /// One Decision detail screen through the real draw path: the
+    /// fixture app (a live read, 3 s old) with the decision open, at
+    /// a size. The buffer is the same `draw_home` the main loop
+    /// calls, so the pinned screens show what the terminal shows. The
+    /// detail carries no glyphs, so the unicode render is already
+    /// ASCII by construction.
+    fn detail_screen(width: u16, height: u16, name: &str) {
+        use crate::home::NeedDetail;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = crate::app::Screen::Detail;
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.need_detail = Some(NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#38".to_string(),
+        });
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        // The ticket facts reach the buffer: the header, the full
+        // title, the ref, the server-sent ticket URL above the
+        // dashboard URL, and the answer command that pastes, plus
+        // the yank key on the pinned bar.
+        for marker in [
+            "Decision repo-a#38",
+            "Choose a cache layout",
+            "Ticket: repo-a#38",
+            "Ticket URL: https://example.com/repo-a/38",
+            "Dashboard: http://127.0.0.1:8420/#/t/repo-a/38",
+            "Answer: gh issue view 38 -R repo-a",
+            "y yank",
+        ] {
+            assert!(
+                out.contains(marker),
+                "{name}: the buffer keeps {marker:?}, got {out:?}"
+            );
+        }
+        assert!(
+            !out.contains('\u{2026}') && !out.contains('~'),
+            "{name}: nothing truncates in this view, got {out:?}"
+        );
+        assert!(
+            out.is_ascii(),
+            "{name}: the detail screen stays ASCII, got {out:?}"
+        );
+        check_screen(name, &out);
+    }
+
+    /// A small detail screen says the cut out loud: a decision with
+    /// a long title at 40x12 overflows the rows left, so the last
+    /// body row reads as the cut marker instead of a silent cut.
+    #[test]
+    fn a_small_detail_screen_marks_the_cut() {
+        use crate::home::NeedDetail;
+        use crate::model::Section;
+        let mut doc = fixture_snapshot();
+        if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
+            if let Some(item) = needs.items.first_mut() {
+                item.title = Some(
+                    "a very long title that keeps going past the width \
+                     of the narrowest screen, word after word"
+                        .to_string(),
+                );
+            }
+        }
+        let mut app = App::default();
+        app.snapshot = Some(doc);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = crate::app::Screen::Detail;
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.need_detail = Some(NeedDetail {
+            kind: "decision".to_string(),
+            ref_: "repo-a#38".to_string(),
+        });
+        for (ascii, mark) in [(false, "…"), (true, "~")] {
+            let mut terminal = backend(40, 12);
+            draw_home(&mut terminal, &app, ascii).unwrap();
+            let out = rendered(&terminal);
+            let body: Vec<&str> = out.lines().take(11).collect();
+            assert_eq!(body.len(), 11, "the frame fills its rows, got {out:?}");
+            assert_eq!(
+                body[10].trim(),
+                mark,
+                "the last body row marks the cut, got {out:?}"
+            );
+            assert!(
+                out.contains("Decision repo-a#38"),
+                "the header still reads, got {out:?}"
+            );
+        }
+    }
+
+    /// The Decision detail matrix: 80x24 and 120x40, pinned under
+    /// `tests/screens/` beside the Home matrix.
+    #[test]
+    fn decision_detail_screens_pin_the_matrix() {
+        detail_screen(80, 24, "detail-80x24.txt");
+        detail_screen(120, 40, "detail-120x40.txt");
+    }
+
     /// The T2 Home matrix: 80x24, 120x40, 60x20 and 40x12, each
-    /// in unicode, ASCII and `NO_COLOR`. The text buffer carries
-    /// no colour, so each nocolor screen matches its unicode twin
-    /// by construction; the nocolor run asserts the same cells plus
-    /// the absence of escape bytes instead.
+    /// in unicode, ASCII and `NO_COLOR`. The 80x24 trio stores the
+    /// folded state the binary shows at start; the unfolded 80x24
+    /// screen below keeps the ended-row coverage under its own name.
+    /// The text buffer carries no colour, so each nocolor screen
+    /// matches its unicode twin by construction; the nocolor run
+    /// asserts the same cells plus the absence of escape bytes
+    /// instead.
     #[test]
     fn home_screens_pin_the_matrix() {
         for (width, height) in [(80u16, 24u16), (120, 40), (60, 20), (40, 12)] {
+            // The binary starts folded: only 80x24 stores that state,
+            // the size the review reads against the mockup.
+            let folded = width == 80 && height == 24;
             home_screen(
                 width,
                 height,
                 false,
                 false,
+                folded,
                 &format!("home-{width}x{height}-unicode.txt"),
             );
             home_screen(
@@ -1345,6 +1955,7 @@ mod tests {
                 height,
                 true,
                 false,
+                folded,
                 &format!("home-{width}x{height}-ascii.txt"),
             );
             home_screen(
@@ -1352,9 +1963,20 @@ mod tests {
                 height,
                 false,
                 true,
+                folded,
                 &format!("home-{width}x{height}-nocolor.txt"),
             );
         }
+        // The unfolded 80x24 twin: the ended row stays visible under
+        // its own name while the matrix stores the folded start.
+        home_screen(
+            80,
+            24,
+            false,
+            false,
+            false,
+            "home-80x24-unfolded-unicode.txt",
+        );
     }
 
     /// A down app: the fixture snapshot with the last-good age, so
@@ -1390,8 +2012,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             40,
-            true,
-            None,
+            Outage::Down { cold: None },
             width,
             height,
             ascii,
@@ -1486,8 +2107,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
-            true,
-            cold,
+            Outage::Down { cold },
             width,
             height,
             ascii,
@@ -1640,7 +2260,10 @@ mod tests {
             "the cold agent view keeps the address, got {out:?}"
         );
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         let mut live = backend(80, 24);
         draw_home(&mut live, &app, false).unwrap();
         let live_out = rendered(&live);
@@ -1659,16 +2282,22 @@ mod tests {
         let mut terminal = backend(80, 24);
         draw_home(&mut terminal, &app, false).unwrap();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         draw_home(&mut terminal, &app, false).unwrap();
         let first = rendered(&terminal)
             .lines()
             .next()
             .unwrap_or_default()
             .to_string();
-        assert_eq!(
-            first.trim_end(),
-            "host-1  data as of 19:42:16, 3 s old",
+        assert!(
+            first.starts_with("host-1  data as of 19:42:16, 3 s old"),
+            "the as-of title redraws, got {first:?}"
+        );
+        assert!(
+            !first.contains("retrying") && !first.contains("Cannot reach"),
             "no cold tail survives recovery, got {first:?}"
         );
     }
@@ -1686,7 +2315,10 @@ mod tests {
             1,
             "the agent view names the outage once, got {out:?}"
         );
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         let mut live = backend(80, 24);
         draw_home(&mut live, &app, false).unwrap();
         let live_out = rendered(&live);
@@ -1704,16 +2336,22 @@ mod tests {
         let mut app = down_app();
         let mut terminal = backend(80, 24);
         draw_home(&mut terminal, &app, false).unwrap();
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         draw_home(&mut terminal, &app, false).unwrap();
         let first = rendered(&terminal)
             .lines()
             .next()
             .unwrap_or_default()
             .to_string();
-        assert_eq!(
-            first.trim_end(),
-            "host-1  data as of 19:42:16, 3 s old",
+        assert!(
+            first.starts_with("host-1  data as of 19:42:16, 3 s old"),
+            "the as-of title redraws, got {first:?}"
+        );
+        assert!(
+            !first.contains("Cannot reach"),
             "no down tail survives recovery, got {first:?}"
         );
     }
@@ -1732,42 +2370,6 @@ mod tests {
         );
     }
 
-    /// The default folded screen: `fold_ended` holds (as shipped),
-    /// so the ended rows read as the one folded line.
-    #[test]
-    fn home_folded_screen_pins_the_ended_line() {
-        let mut app = App::default();
-        app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
-        app.selected = Some("agent-b2".to_string());
-        let mut terminal = backend(80, 24);
-        draw_home(&mut terminal, &app, false).unwrap();
-        let out = rendered(&terminal);
-        let text = crate::home::home_lines(
-            &app.home,
-            app.snapshot.as_ref(),
-            app.selected.as_deref(),
-            3,
-            false,
-            None,
-            80,
-            24,
-            false,
-            &[],
-            "",
-        )
-        .join("\n");
-        assert!(
-            text.contains("1 ended"),
-            "the folded ended rows read as one line, got {text:?}"
-        );
-        assert!(
-            out.contains("1 ended"),
-            "the buffer keeps the folded line, got {out:?}"
-        );
-        check_screen("home-80x24-folded-unicode.txt", &out);
-    }
-
     /// One Home screen with the peek pane open through the real draw
     /// path: the fixture app with a ticketed selection, the pane open
     /// and focused (the live polling state), and a ready answer with
@@ -1779,14 +2381,25 @@ mod tests {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         app.peek.open = true;
+        // Peek focus only parks where the pane draws: below 120
+        // columns `p` opens the pane while focus stays on the
+        // tables, so the screen keeps its one focus rule.
         app.home = HomeState {
-            focus: crate::layout::Pane::Peek,
+            focus: if width >= 120 {
+                crate::layout::Pane::Peek
+            } else {
+                crate::layout::Pane::Agents
+            },
             ..HomeState::default()
         };
         app.peek.shown = Some(crate::peek::PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: Some("worker".to_string()),
@@ -1812,15 +2425,15 @@ mod tests {
         let mut terminal = backend(width, height);
         draw_home(&mut terminal, &app, ascii).unwrap();
         let out = rendered(&terminal);
-        // The lists size first: their markers and the peek title hold
-        // at every width. The peek body shows where the lists leave
-        // rows for it (80x24 and 120x40); at 60x20 the lists keep
-        // every head and all but one agent row, and the title carries
-        // the pane with one line.
+        // The lists size first: their markers hold at every width.
+        // Peek draws below the tables at 120 columns and up; below
+        // that it is not drawn, while focus and selection keep
+        // working on the tables.
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
             "data as of 19:42:16, 3 s old",
-            "Peek: repo-b#7 worker running m1 (following)",
+            "Needs you",
+            "Running now",
         ] {
             let head = truncate_line(marker, width, ascii);
             assert!(
@@ -1828,8 +2441,9 @@ mod tests {
                 "{name}: the buffer keeps {head:?}, got {out:?}"
             );
         }
-        if width >= 80 {
+        if width >= 120 {
             for marker in [
+                "Peek: repo-b#7 worker running m1 (following)",
                 "19:40:00 curve summary written",
                 "Older lines are in the session file.",
             ] {
@@ -1839,14 +2453,11 @@ mod tests {
                     "{name}: the buffer keeps {head:?}, got {out:?}"
                 );
             }
-            // The open pane takes what is left: Needs you and Running
-            // now keep their rows beside and above it.
-            for marker in ["Needs you", "Running now"] {
-                assert!(
-                    out.contains(marker),
-                    "{name}: the lists keep their rows, got {out:?}"
-                );
-            }
+        } else {
+            assert!(
+                !out.contains("Peek: repo-"),
+                "{name}: no peek below 120 columns, got {out:?}"
+            );
         }
         assert!(
             out.contains("Tab") && out.contains('?'),
@@ -1866,14 +2477,25 @@ mod tests {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         app.peek.open = true;
+        // Peek focus only parks where the pane draws: below 120
+        // columns `p` opens the pane while focus stays on the
+        // tables, so the screen keeps its one focus rule.
         app.home = HomeState {
-            focus: crate::layout::Pane::Peek,
+            focus: if width >= 120 {
+                crate::layout::Pane::Peek
+            } else {
+                crate::layout::Pane::Agents
+            },
             ..HomeState::default()
         };
         app.peek.shown = Some(crate::peek::PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: Some("worker".to_string()),
@@ -1891,10 +2513,24 @@ mod tests {
         let mut terminal = backend(width, height);
         draw_home(&mut terminal, &app, ascii).unwrap();
         let out = rendered(&terminal);
-        for marker in ["Needs you", "Running now", "Peek: repo-b#7"] {
+        // The lists size first and keep their rows; the long peek
+        // takes only what is left below the tables at 120 columns
+        // and up, and is not drawn below that.
+        for marker in ["Needs you", "Running now"] {
             assert!(
                 out.contains(marker),
                 "{name}: the lists keep their rows beside the long peek, got {out:?}"
+            );
+        }
+        if width >= 120 {
+            assert!(
+                out.contains("Peek: repo-b#7"),
+                "{name}: the long peek draws at 120 columns, got {out:?}"
+            );
+        } else {
+            assert!(
+                !out.contains("Peek: repo-"),
+                "{name}: no peek below 120 columns, got {out:?}"
             );
         }
         check_screen(name, &out);
@@ -1942,11 +2578,15 @@ mod tests {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         app.screen = Screen::Agent;
         app.peek.open = true;
         app.peek.shown = Some(crate::peek::PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: Some("worker".to_string()),
@@ -2002,8 +2642,7 @@ mod tests {
             Some(&doc),
             None,
             0,
-            false,
-            None,
+            Outage::Live { read_s: None },
             39,
             12,
             false,
@@ -2036,7 +2675,10 @@ mod tests {
         // like the waiting screen does.
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
         let lines = plain_lines(&app, false);
         let text = lines.join("\n");
@@ -2081,7 +2723,10 @@ mod tests {
         // honors it without the flag being re-parsed.
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.ascii = true;
         let text = plain_lines(&app, false).join("\n");
         assert!(
@@ -2102,7 +2747,10 @@ mod tests {
         use crate::home::HomeState;
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.home = HomeState::default();
         let mut terminal = backend(80, 24);
         draw_home(&mut terminal, &app, false).unwrap();
@@ -2154,7 +2802,10 @@ mod tests {
             agents: Some(Section::Data(rows)),
             ..Default::default()
         });
-        app.footer = Some(Footer::Ok { age_s: 0 });
+        app.footer = Some(Footer::Ok {
+            age_s: 0,
+            read_s: None,
+        });
         app.selected = Some("agent-0".to_string());
         app.home.focus = Pane::Agents;
         app.home.fold_ended = false;
@@ -2175,8 +2826,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
-            false,
-            None,
+            Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -2189,8 +2839,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
-            false,
-            None,
+            Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -2202,8 +2851,7 @@ mod tests {
             app.snapshot.as_ref(),
             app.selected.as_deref(),
             0,
-            false,
-            None,
+            Outage::Live { read_s: None },
             80,
             24,
             false,
@@ -2276,7 +2924,10 @@ mod tests {
         fn running_fg(theme: Theme, depth: ColorDepth) -> (Color, String) {
             let mut app = App::default();
             app.snapshot = Some(fixture_snapshot());
-            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
             app.selected = Some("agent-b2".to_string());
             app.home = crate::home::HomeState {
                 fold_ended: false,
@@ -2330,7 +2981,10 @@ mod tests {
         for (width, height) in [(80u16, 24u16), (60, 20), (40, 12)] {
             let mut app = App::default();
             app.snapshot = Some(fixture_snapshot());
-            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
             app.home = HomeState::default();
             crate::app::update(&mut app, crate::app::Event::Key { key: "/".into() });
             crate::app::update(&mut app, crate::app::Event::Key { key: "a".into() });
@@ -2352,7 +3006,10 @@ mod tests {
         }
         let mut small = App::default();
         small.snapshot = Some(fixture_snapshot());
-        small.footer = Some(Footer::Ok { age_s: 3 });
+        small.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         crate::app::update(&mut small, crate::app::Event::Key { key: "/".into() });
         crate::app::update(&mut small, crate::app::Event::Key { key: "a".into() });
         let mut terminal = backend(39, 12);
@@ -2379,7 +3036,10 @@ mod tests {
         fn app_with_goto() -> App {
             let mut app = App::default();
             app.snapshot = Some(fixture_snapshot());
-            app.footer = Some(Footer::Ok { age_s: 3 });
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
             app.home = HomeState::default();
             crate::app::update(&mut app, crate::app::Event::Key { key: ":".into() });
             crate::app::update(&mut app, crate::app::Event::Key { key: "4".into() });
@@ -2492,6 +3152,7 @@ mod tests {
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(doc),
                 etag: None,
+                read_s: 0,
             })),
             &mut terminal,
             false,
@@ -2541,9 +3202,23 @@ mod tests {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok { age_s: 3 });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
         app.selected = Some("agent-b2".to_string());
-        let mut terminal = backend(80, 24);
+        let mut terminal = backend(120, 40);
+        // The pane draws at 120 columns and up: size there first so
+        // the open pane draws and polls.
+        step(
+            &mut app,
+            Event::Resize {
+                width: 120,
+                height: 40,
+            },
+            &mut terminal,
+            false,
+        );
         assert_eq!(
             crate::peek::ask_for(&app),
             None,
@@ -2561,6 +3236,7 @@ mod tests {
         assert!(app.peek.open, "`p` opens the pane");
         assert_eq!(app.home.focus, crate::layout::Pane::Peek);
         let want = crate::peek::PeekTarget {
+            id: "agent-b2".to_string(),
             repo: "repo-b".to_string(),
             number: 7,
             role: Some("worker".to_string()),

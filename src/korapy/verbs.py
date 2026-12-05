@@ -24,7 +24,7 @@ writing invocation. A generated adapter may auto-run ``read``
 verbs only.
 
 ``json_schema`` is the version stamped in the document where the
-verb stamps one (snapshot 10, the rest 1); everywhere else it is 1,
+verb stamps one (snapshot 12, the rest 1); everywhere else it is 1,
 meaning the shape this tree prints. A shape change bumps the
 entry's version in the same PR.
 
@@ -368,6 +368,18 @@ VERBS: tuple[Verb, ...] = (
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 1, 4],
+    },
+    {
+        "name": "answer",
+        "summary": "answer a ticket awaiting a decision",
+        "args": ["ref", "option"],
+        "flags": ["--confirm", "--message", "-m"],
+        "access": "write",
+        "supports_json": False,
+        "json_schema": None,
+        "no_json_reason": None,
+        "replays_inner": False,
+        "exit_codes": [0, 1, 3, 4],
     },
     {
         "name": "decision record",
@@ -983,15 +995,15 @@ VERBS: tuple[Verb, ...] = (
     {
         "name": "snapshot",
         "summary": (
-            "one read-only view of the host: agents, quota, capacity, "
-            "resources, disks, drive, github, tickets, projects, needs_you, "
+            "one read-only view of the host: agents, agents_summary, quota, capacity, "
+            "resources, disks, drive, github, tickets, pipeline, projects, needs_you, "
             "attention, plan, holds and limits"
         ),
         "args": [],
         "flags": ["--json"],
         "access": "read",
         "supports_json": True,
-        "json_schema": 11,
+        "json_schema": 13,
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 3, 4],
@@ -1060,7 +1072,7 @@ VERBS: tuple[Verb, ...] = (
     },
     {
         "name": "why",
-        "summary": "explain why one ticket is stuck, from local state only",
+        "summary": "explain why one ticket is stuck, from the plan gate and local state",
         "args": ["repo", "number"],
         "flags": ["--json", "--last"],
         "access": "read",
@@ -1203,6 +1215,7 @@ VERBS: tuple[Verb, ...] = (
             "--root",
             "--runtime",
             "--runtime-config",
+            "--started-by",
             "--title",
         ],
         "access": "write",
@@ -1223,6 +1236,7 @@ VERBS: tuple[Verb, ...] = (
             "--role",
             "--root",
             "--runtime",
+            "--started-by",
         ],
         "access": "write",
         "supports_json": False,

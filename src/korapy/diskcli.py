@@ -43,7 +43,7 @@ def production_remove(roots):
 
     def remove(path):
         real = os.path.realpath(path)
-        if not any(real == r or real.startswith(r + os.sep) for r in real_roots):
+        if not disk._inside(real, real_roots):
             raise gc.GcError(f"{path} escapes the declared roots")
         for root in real_roots:
             if real == root:
@@ -321,9 +321,9 @@ def production_live_tags(script, checkouts, *, run=None):
 
     The one resolver every image plan reads through: `script` runs
     once per checkout path and its first stdout line is that
-    checkout's live tag in `repository:tag` form (for example
-    `acme-dev:aa00001`, never the bare tag). A script that cannot
-    run, fails, prints no tag, or prints a line that is not
+    checkout's live tag in spaceless `repository:tag` form (for
+    example `acme-dev:aa00001`, never the bare tag). A script that
+    cannot run, fails, prints no tag, or prints a line that is not
     `repository:tag` for any checkout reads the whole set as None
     (every image row is then kept): a partial live set could name a
     live image safe. `run` is the script seam; tests inject a fake,
@@ -345,6 +345,8 @@ def production_live_tags(script, checkouts, *, run=None):
         tag = lines[0].strip()
         repo, sep, name = tag.partition(":")
         if not sep or not repo or not name:
+            return None
+        if any(ch.isspace() for ch in tag):
             return None
         tags.add(tag)
     return tags

@@ -12,18 +12,24 @@ import re
 import unittest
 from pathlib import Path
 
-from korapy import cli, settings, snapshot, takeoff
+from korapy import cli, settings, snapshot, takeoff, verbs
+from tests.test_verbs import leaf_verbs
 
 COMMANDS = Path(__file__).resolve().parent.parent / "docs" / "commands.md"
 CONFIGURATION = Path(__file__).resolve().parent.parent / "docs" / "configuration.md"
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 DOCS_INDEX = DOCS_DIR / "README.md"
 DISPATCH_LOOP = Path(__file__).resolve().parent.parent / "docs" / "04-dispatch-loop.md"
+GUIDE = Path(__file__).resolve().parent.parent / "docs" / "guide.md"
 RELEASES = Path(__file__).resolve().parent.parent / "docs" / "30-releases.md"
 README = Path(__file__).resolve().parent.parent / "README.md"
 
 SPAN_RE = re.compile(r"`([^`]*)`")
 COMMAND_RE = re.compile(r"\bkorapy ([a-z][a-z0-9-]*)")
+LONG_FLAG_RE = re.compile(r"--[a-z][a-z0-9-]*")
+SHORT_FLAG_RE = re.compile(r"(?<![\w-])-([a-zA-Z])(?![\w-])")
+EXIT_OR_CONT_RE = re.compile(r"[Ee]xits?\s+(\d+)|[,;]\s*(\d+)\b")
+KORAPY_REF_RE = re.compile(r"`korapy ([a-z][a-z0-9-]*)")
 TABLE_START = "<!-- settings-table:start -->"
 TABLE_END = "<!-- settings-table:end -->"
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
@@ -67,6 +73,73 @@ def table_row(text, verb):
         if tokens == {verb}:
             return cells[2]
     raise AssertionError(f"no command-table row for {verb!r}")
+
+
+def command_rows(text):
+    """Every command-table row as (command cell, description cell, top verbs).
+
+    `tokens` is the set of top-level verbs the row's Command cell names
+    (every row names exactly one today); the description cell may name
+    more verbs in `korapy ...` spans when one row explains another.
+    """
+    rows = []
+    for line in text.splitlines():
+        if not line.startswith("|"):
+            continue
+        cells = re.split(r"(?<!\\)\|", line)
+        if len(cells) < 3 or "korapy " not in cells[1]:
+            continue
+        tokens = set()
+        for span in SPAN_RE.findall(cells[1]):
+            tokens.update(COMMAND_RE.findall(span))
+        if tokens:
+            rows.append((cells[1], cells[2], frozenset(tokens)))
+    return rows
+
+
+def flag_groups(parser):
+    """One spelling set per option the parser takes, sans `-h`/`--help`.
+
+    A short and a long spelling of one option (`-m`/`--message`) are one
+    group: naming either spelling documents the option.
+    """
+    groups = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            continue
+        spellings = frozenset(
+            option for option in action.option_strings if option not in ("-h", "--help")
+        )
+        if spellings:
+            groups.append(spellings)
+    return groups
+
+
+def named_in(spelling, text):
+    """Whether a flag spelling occurs in the row text as its own token."""
+    return re.search(r"(?<![\w-])" + re.escape(spelling) + r"(?![\w-])", text) is not None
+
+
+def exit_codes_mentioned(text):
+    """Every exit code an `exit N, M ...` claim states, in order.
+
+    The reference states several codes in one breath (`exit 0 listed,
+    4 on a usage error`; `exit 75 when full, 2 when live, 4 on usage`),
+    so a comma- or semicolon-joined number after an explicit `exit`
+    claim in the same sentence counts too. Numbers before any claim
+    (the profile row's `layer 6, 4, 5`) stay out, as do counts and
+    versions elsewhere in the prose.
+    """
+    found = []
+    for fragment in text.split("."):
+        seen_exit = False
+        for match in EXIT_OR_CONT_RE.finditer(fragment):
+            if match.group(1) is not None:
+                seen_exit = True
+                found.append(int(match.group(1)))
+            elif seen_exit:
+                found.append(int(match.group(2)))
+    return found
 
 
 def render_settings_table():
@@ -194,6 +267,98 @@ class CommandsTable(unittest.TestCase):
     def test_the_reference_uses_no_em_dashes(self):
         self.assertNotIn("\u2014", self.text)
 
+    def test_command_cell_flags_are_manifest_flags(self):
+        """Every flag a row signature lists belongs to that verb's manifest row.
+
+        The Command cell is the signature a reader copies; a flag there
+        that the manifest (and so the parser) does not know is a wrong
+        flag the parser/manifest agreement cannot catch.
+        """
+        unions = {}
+        for entry in verbs.VERBS:
+            unions.setdefault(entry["name"].split()[0], set()).update(entry["flags"])
+        for command, _, tokens in command_rows(self.text):
+            with self.subTest(row=command.strip()[:60]):
+                allowed = set().union(*(unions[token] for token in tokens))
+                flags = LONG_FLAG_RE.findall(command)
+                flags.extend("-" + match for match in SHORT_FLAG_RE.findall(command))
+                for flag in flags:
+                    self.assertIn(flag, allowed, f"{flag} in {command.strip()[:60]}")
+
+    def test_description_flags_are_manifest_flags(self):
+        """Every bare flag in a row's prose belongs to that verb's manifest row.
+
+        Spans are command references, not claims about the row's verb
+        (``korapy sync --push`` names another verb's flag), so only the
+        bare prose outside backticks is checked. A bare flag the
+        manifest does not list is a wrong flag with the suite green.
+        """
+        unions = {}
+        for entry in verbs.VERBS:
+            unions.setdefault(entry["name"].split()[0], set()).update(entry["flags"])
+        for command, description, tokens in command_rows(self.text):
+            with self.subTest(row=command.strip()[:60]):
+                allowed = set().union(*(unions[token] for token in tokens))
+                bare = SPAN_RE.sub("", description)
+                flags = LONG_FLAG_RE.findall(bare)
+                flags.extend("-" + match for match in SHORT_FLAG_RE.findall(bare))
+                for flag in flags:
+                    self.assertIn(flag, allowed, f"{flag} in {command.strip()[:60]}")
+
+    def test_description_exit_codes_are_manifest_codes(self):
+        """Every `exit N[, M ...]` a row states is a code its verb (or a named one) lists.
+
+        A row may state another verb's code when it names that verb in a
+        `korapy ...` span (the `disk` row states the `launch` 75, the
+        `pause` row the `drive` 1); anything else must sit in the row's
+        own manifest union, so adding a wrong code to any row's prose
+        (75 to `tail`, which lists only 0 and 4, or 5 after the `verbs`
+        row's `exit 0 listed, 4 ...`) fails.
+        """
+        codes = {}
+        for entry in verbs.VERBS:
+            codes.setdefault(entry["name"].split()[0], set()).update(entry["exit_codes"])
+        for command, description, tokens in command_rows(self.text):
+            with self.subTest(row=command.strip()[:60]):
+                refs = {ref for ref in KORAPY_REF_RE.findall(command + description) if ref in codes}
+                allowed = set().union(*(codes[token] for token in tokens | refs))
+                for code in exit_codes_mentioned(description):
+                    self.assertIn(code, allowed, f"exit {code} in {command.strip()[:60]}")
+
+    def test_single_leaf_rows_name_every_flag(self):
+        """A row over one runnable verb names each of its options once.
+
+        A signature that lists flags makes a precise claim; dropping one
+        (`--apply` from the `gc` row) must fail. Only single-leaf verbs
+        are held to it: a summary row over several subverbs (`agent`,
+        `coord`) cannot enumerate them all, and the header already sends
+        readers to `korapy <verb> --help` for the rest. Either spelling
+        of one option (`-m`/`--message`) documents it. The manifest and
+        the parser agree separately (`tests/test_verbs.py`), so parser
+        option groups stand in for the manifest rows here.
+        """
+        leaves = leaf_verbs(cli.build_parser())
+        tops = {}
+        for name in leaves:
+            tops.setdefault(name.split()[0], []).append(name)
+        single = {top: names[0] for top, names in tops.items() if len(names) == 1}
+        by_top = {}
+        for command, description, tokens in command_rows(self.text):
+            if len(tokens) == 1:
+                by_top.setdefault(next(iter(tokens)), []).append((command, description))
+        for top in sorted(single):
+            with self.subTest(verb=top):
+                self.assertIn(top, by_top, f"no command-table row for {top!r}")
+                text = "\n".join(
+                    command + "\n" + description for command, description in by_top[top]
+                )
+                missing = [
+                    sorted(group)
+                    for group in flag_groups(leaves[single[top]])
+                    if not any(named_in(spelling, text) for spelling in group)
+                ]
+                self.assertEqual(missing, [], f"{top} row names no spelling of {missing}")
+
 
 class HeavyRow(unittest.TestCase):
     """The `heavy run` row names the lane's bypass and role flags."""
@@ -229,6 +394,21 @@ class DriveRowDefaults(unittest.TestCase):
         refresh_default = settings.REGISTRY["quota.refresh_after_s"].default
         self.assertIn(f"(default `{fix_default}`)", row)
         self.assertIn(f"(default {refresh_default} seconds)", row)
+
+
+class DriveBudgetRow(unittest.TestCase):
+    """The `korapy drive` row names the fully-skipped-budget exit 1.
+
+    A pass that syncs nothing past a spent REST budget exits 1 like
+    the pulls cap, not 0 like a healthy pass; the row must name that
+    stall beside the other exit codes, mirroring the
+    `run_pass` docstring.
+    """
+
+    def test_drive_row_names_the_fully_skipped_budget_exit(self):
+        text = COMMANDS.read_text(encoding="utf-8")
+        row = table_row(text, "drive")
+        self.assertIn("rest budget spent", row)
 
 
 class DispatchLoopDefaults(unittest.TestCase):
@@ -271,6 +451,53 @@ class DispatchLoopDefaults(unittest.TestCase):
                         start = max(0, match.start() - 40)
                         bare.append(flat[start : match.end() + 60].strip())
                 self.assertEqual(bare, [], f"{key} has mentions without the default pointer")
+
+
+class DayCapCountsFreshStarts(unittest.TestCase):
+    """The guide and the dispatch loop state the fresh-starts-only day cap.
+
+    Only fresh `start`/`research` launches count toward
+    `drive.max_starts_per_day`; resume, fix, review and restart
+    launches are exempt and `0` disables the cap. The dispatch-loop
+    bullet once counted restarts in, contradicting the pass, the
+    configuration table and the command row.
+    """
+
+    FRESH_GUIDE = "only `start` and `research` launches count"
+    FRESH_LOOP = "incremented only by fresh `start`/`research` launches"
+    EXEMPT_LOOP = "resume, fix, review and restart launches are exempt"
+    EXEMPT_GUIDE = "never a resume, fix, review or restart"
+
+    @staticmethod
+    def flat(path):
+        """The doc as one line: newlines and indent collapse to one space."""
+        return " ".join(path.read_text(encoding="utf-8").split())
+
+    def test_guide_restarts_paragraph_counts_only_fresh_starts(self):
+        flat = self.flat(GUIDE)
+        self.assertIn(self.FRESH_GUIDE, flat)
+        self.assertIn(self.EXEMPT_GUIDE, flat)
+        self.assertIn("`0` disables", flat)
+        self.assertNotIn("subject to `drive.max_starts_per_day`", flat)
+
+    def test_dispatch_loop_safety_bullet_counts_only_fresh_starts(self):
+        flat = self.flat(DISPATCH_LOOP)
+        self.assertIn(self.FRESH_LOOP, flat)
+        self.assertIn(self.EXEMPT_LOOP, flat)
+        self.assertIn("`0` disables the cap", flat)
+        self.assertNotIn("restarts included", flat)
+
+    def test_dispatch_loop_criteria_counts_only_fresh_starts(self):
+        flat = self.flat(DISPATCH_LOOP)
+        self.assertIn("cap counts only fresh `start`/`research` launches", flat)
+
+    def test_dispatch_loop_transient_restart_refusals_exclude_the_day_cap(self):
+        flat = self.flat(DISPATCH_LOOP)
+        start = flat.find("Transient refusals never hold")
+        end = flat.find("Only a permanent reason holds")
+        self.assertNotEqual(start, -1)
+        self.assertNotEqual(end, -1)
+        self.assertNotIn("daily start cap", flat[start:end])
 
 
 class SnapshotSections(unittest.TestCase):
@@ -449,6 +676,12 @@ class DocsIndex(unittest.TestCase):
             if not (DOCS_DIR / target).is_file():
                 missing.append(target)
         self.assertEqual(missing, [])
+
+    def test_numbered_doc_prefixes_are_unique(self):
+        numbered = sorted(path.name for path in DOCS_DIR.glob("[0-9][0-9]-*.md") if path.is_file())
+        prefixes = [name[:2] for name in numbered]
+        duplicated = sorted({prefix for prefix in prefixes if prefixes.count(prefix) > 1})
+        self.assertEqual(duplicated, [])
 
     def test_the_releases_doc_uses_no_em_dashes(self):
         self.assertNotIn("\u2014", RELEASES.read_text(encoding="utf-8"))

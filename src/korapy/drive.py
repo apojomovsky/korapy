@@ -5,7 +5,10 @@ provably-dead claims, joins every registered project's eligibility
 requests to the store rows, runs the section 3 gate order over the
 candidates, claims the proceeding ones through the store transaction,
 hands the starts to the existing launch path, drains the mirror
-backlog, and prints the verdict table. In hub mode (`hub.url` set)
+backlog, releases held low tickets through the backfill into the
+slots the pass's proceeding rows leave free, and prints the verdict
+table.
+In hub mode (`hub.url` set)
 the pass reconciles with the hub first and each fresh claim is
 proposed to the hub before the store adopts the receipt's epoch;
 with no hub configured the pass makes zero hub calls.
@@ -39,6 +42,7 @@ from typing import NamedTuple
 from korapy import (
     accounts,
     admission,
+    backfill,
     board,
     boardsweep,
     boardstatus,
@@ -52,6 +56,7 @@ from korapy import (
     hygiene,
     launch,
     mirror,
+    needsyou,
     paths,
     pause,
     pressure,
@@ -108,6 +113,7 @@ pause_path = drivestate.pause_path
 hard_pause_path = drivestate.hard_pause_path
 day_path = drivestate.day_path
 starve_path = drivestate.starve_path
+backfill_day_path = drivestate.backfill_day_path
 starve_state_path = drivestate.starve_state_path
 read_starvation_path = drivestate.read_starvation_path
 pacer_starvation_path = drivestate.pacer_starvation_path
@@ -265,6 +271,31 @@ settings.register(
     int,
     DEFAULT_RECLAIM_MAX_PATHS,
     "hygiene paths one pass reclaims at most (0 disables the sweep)",
+    check=_nonnegative_int,
+)
+
+#: Max resumes of one failed worker run before the loop holds the
+#: ticket for a human.
+DEFAULT_WORKER_RESUME_MAX = 3
+
+settings.register(
+    "drive.worker_resume_max",
+    int,
+    DEFAULT_WORKER_RESUME_MAX,
+    "max resumes of one failed worker run (a run that ends failed or "
+    "timed out) before the loop holds the ticket for a human",
+    check=_positive_calls,
+)
+
+#: Seconds a failed worker waits between resumes.
+DEFAULT_WORKER_RESUME_BACKOFF_S = 600
+
+settings.register(
+    "drive.worker_resume_backoff_s",
+    int,
+    DEFAULT_WORKER_RESUME_BACKOFF_S,
+    "seconds a failed worker waits between resumes (a resume inside the "
+    "window waits for its next try instead)",
     check=_nonnegative_int,
 )
 
@@ -640,6 +671,9 @@ def gate(
     blocked_states=None,
     branch_green=None,
     held_worktrees=None,
+    worker_resumes=None,
+    worker_resume_max=None,
+    worker_resume_backoff_s=None,
 ) -> Gated:
     """The section 3 gate order for one candidate, cheapest first. Pure.
 
@@ -716,7 +750,14 @@ def gate(
     claimed or written. With no pulls on the row the linked-pull check
     reads the recorded board review instead, which is what `--plan`
     builds: it never contacts the tracker, so a card the board shows
-    in review at last sync still refuses a fresh start. Unreadable
+    in review at last sync still refuses a fresh start. A finished
+    worker whose newest entry ended `failed` or `timed-out` never
+    hands to a reviewer: the row diverts to a worker `resume` with
+    the failure named (`worker_resumes`, `drive.worker_resume_max`
+    and `drive.worker_resume_backoff_s` bound the attempts; a resume
+    inside the backoff window skips with code `worker-retry` naming
+    its next try, and a spent budget still gates as `resume` so the
+    claiming pass can hold the row for a human). Unreadable
     pulls (None) refuse every kind instead, failing closed like the
     hold labels, so a hold label sitting only on a linked pull is
     never missed; the first read error rides the row and names the
@@ -776,6 +817,13 @@ def gate(
 
     holder = row.agent or ""
     kind = route_kind(request.kind, holder)
+    resume_max = worker_resume_max if worker_resume_max is not None else DEFAULT_WORKER_RESUME_MAX
+    resume_backoff = (
+        worker_resume_backoff_s
+        if worker_resume_backoff_s is not None
+        else DEFAULT_WORKER_RESUME_BACKOFF_S
+    )
+    failure_reason = None
     if holder:
         newest = (finished or {}).get((row.repo, row.number))
         takes_over = (
@@ -786,9 +834,43 @@ def gate(
             and _finished_role(newest) != reviewrecord.REVIEWER_ROLE
             and iface.RESEARCH not in (row.labels or ())
         )
-        if takes_over:
+        failed_outcome = failed_worker_outcome(holder, row.repo, row.number, finished)
+        if takes_over and failed_outcome is not None:
+            planned = worker_resume_plan(
+                worker_resumes,
+                row.repo,
+                row.number,
+                holder,
+                now=now,
+                resume_max=resume_max,
+                backoff_s=resume_backoff,
+            )
+            if planned[0] == "wait":
+                _, wait_s, attempt = planned
+                return _skip(
+                    candidate,
+                    "resume",
+                    "worker-retry",
+                    f"{ref}: worker `{holder}` failed ({failed_outcome}), "
+                    f"resume {attempt} of {resume_max}, "
+                    f"next try in {needsyou.format_span(wait_s)}",
+                )
+            if planned[0] == "exhausted":
+                kind = "resume"
+                failure_reason = (
+                    f"{ref}: worker `{holder}` failed ({failed_outcome}), "
+                    f"resumes exhausted ({planned[1]} of {resume_max}), "
+                    "held for a human"
+                )
+            else:
+                kind = "resume"
+                failure_reason = (
+                    f"{ref}: worker `{holder}` failed ({failed_outcome}), "
+                    f"resume {planned[1]} of {resume_max}"
+                )
+        elif takes_over:
             kind = "review"
-        elif request.kind in ("start", "research"):
+        elif request.kind in admission.FRESH_KINDS:
             return _skip(
                 candidate,
                 kind,
@@ -895,7 +977,7 @@ def gate(
                 f"{ref}: board shows in review at last sync, not a fresh start, skipped",
             )
 
-    if kind in ("start", "research"):
+    if kind in admission.FRESH_KINDS:
         refusal = branch_green_refusal(row.repo, row.number, branch_green)
         if refusal is not None:
             return _skip(candidate, kind, "branch-green", refusal)
@@ -990,7 +1072,11 @@ def gate(
         else:
             reason = f"{ref}: unclaimed, review slot"
     elif kind == "resume":
-        reason = f"{ref}: resume on managed holder `{holder}`"
+        reason = (
+            failure_reason
+            if failure_reason is not None
+            else f"{ref}: resume on managed holder `{holder}`"
+        )
     else:
         reason = f"{ref}: fix round on managed holder `{holder}`"
     if decided.total >= decided.effective:
@@ -1682,12 +1768,37 @@ def _reprompt_mark_for(repo, number, reviewer, *, tgt, sessions_root):
         )
         if session_dir is not None and reviewer in units.started_units(session_dir):
             return os.path.join(session_dir, REPROMPT_MARK), None
-    except (paths.PathError, units.UnitsError) as err:
+    except (paths.PathError, units.UnitsError, ValueError) as err:
         return None, (f"refused: {err}", "the reviewer session is unknown")
     return None, (
         "refused: the reviewer session is unknown",
         "the reviewer session is unknown",
     )
+
+
+def _reprompt_leaf_current(number, reviewer, *, tgt, mark, sessions_root) -> bool:
+    """Whether the verified reviewer leaf is still the resume target. Reads only.
+
+    Re-resolves the newest reviewer session and confirms it is the leaf
+    the mark verified (the same dir) and still records the finished
+    unit. A newer reviewer leaf owned by another unit, a rewritten
+    units log, or an unreadable one (a non-UTF-8 log decodes as
+    ValueError, which `started_units` does not wrap) reads as False,
+    so the caller keeps the skip instead of resuming the wrong session
+    or crashing the pass.
+    """
+    try:
+        current = prompts.newest_session(
+            tgt.repo, number, reviewrecord.REVIEWER_ROLE, root=sessions_root
+        )
+    except paths.PathError:
+        return False
+    if current is None or current != os.path.dirname(mark):
+        return False
+    try:
+        return reviewer in units.started_units(current)
+    except (units.UnitsError, ValueError):
+        return False
 
 
 def _reprompt_one(repo, number, reviewer, *, title, tgt, mark, run):
@@ -1701,7 +1812,7 @@ def _reprompt_one(repo, number, reviewer, *, title, tgt, mark, run):
     between the two reads refuses rather than double-resuming. Any
     failure is a `(outcome, reason)` refusal and the skip stands;
     success is `("ok", tip, branch, message, mark)`, and the caller
-    revalidates the tip before it resumes.
+    revalidates the tip and the reviewer leaf before it resumes.
     """
     if os.path.isfile(mark):
         return "refused: already reprompted", "already reprompted"
@@ -1759,14 +1870,18 @@ def reprompt_missing_reviews(
     launch target (or None when the ticket has none). The remote tip
     reads through `push.remote_head` over `run` (None reads the host),
     the mark lives in the reviewer leaf under `sessions_root` (None
-    reads the host default), and `resume(repo, number, tgt, message)`
-    relaunches the reviewer session. With no `resume` seam nothing is
-    read or written: the skips stand, exactly as before.
+    reads the host default), and `resume(repo, number, tgt, message,
+    expect_session=leaf)` relaunches the pinned reviewer leaf. With
+    no `resume` seam nothing is read or written: the skips stand,
+    exactly as before.
 
     Per ticket: resolve the mark, refuse through `needs_reprompt`
-    when marked, pin the tip, revalidate it before the resume (a
-    move spends no resume), write the mark, resume through the seam
-    (a refusal keeps the skip), then revalidate after (a move just
+    when marked, pin the tip, revalidate the tip and the reviewer
+    leaf before the resume (a move or a newer leaf spends no mark
+    and no resume), write the mark, resume through the seam with the
+    verified leaf pinned (a refusal keeps the skip, and a newer leaf
+    landing after the recheck refuses inside the resume instead of
+    opening the wrong session), then revalidate after (a move just
     proceeds: the mark is spent and the next pass orders a fresh
     review of the new tip). Every refusal fails closed to today's
     skip, and the pass never crashes on one ticket's cause. One line
@@ -1845,6 +1960,15 @@ def reprompt_missing_reviews(
                 file=stream,
             )
             continue
+        if not _reprompt_leaf_current(
+            number, reviewer, tgt=tgt, mark=mark, sessions_root=sessions_root
+        ):
+            outcomes[key] = "refused: the reviewer session changed"
+            print(
+                f"{repo}#{number}: review reprompt refused (the reviewer session changed), skipped",
+                file=stream,
+            )
+            continue
         if not _write_reprompt_mark(mark):
             outcomes[key] = "refused: the reprompt mark is unwritable"
             print(
@@ -1854,8 +1978,16 @@ def reprompt_missing_reviews(
             )
             continue
         try:
-            resume(repo, number, tgt, message)
+            resume(repo, number, tgt, message, expect_session=os.path.dirname(mark))
         except Exception as err:
+            if "the reviewer session changed" in str(err):
+                outcomes[key] = "refused: the reviewer session changed"
+                print(
+                    f"{repo}#{number}: review reprompt refused "
+                    "(the reviewer session changed), skipped",
+                    file=stream,
+                )
+                continue
             outcomes[key] = f"refused: resume refused ({err})"
             print(
                 f"{repo}#{number}: review reprompt refused (resume refused ({err})), skipped",
@@ -2508,7 +2640,7 @@ def render(
         head = f"{row.project} " if row.project else ""
         lines.append(f"{head}{row.repo}#{row.number}: {row.verdict} ({row.reason})")
     proceeding = [row for row in rows if row.verdict != "skip"]
-    starts = sum(1 for row in proceeding if row.kind in ("start", "research"))
+    starts = sum(1 for row in proceeding if row.kind in admission.FRESH_KINDS)
     started = "would start" if plan else "started"
     summary = f"{label}: {len(rows)} candidate(s), {started} {starts}"
     for kind in SUMMARY_KINDS:
@@ -2526,36 +2658,35 @@ def render(
     return "\n".join(lines) + "\n"
 
 
-def render_json(rows, *, label, pulls_calls=0, pulls_limited=False, branch_calls=0):
+def render_json(rows, *, label, pulls_calls=0, pulls_limited=False, branch_calls=0, backfill=None):
     """The candidate table as a JSON document, same rows as `render`.
 
     One object per row in table order, plus the pulls accounting and
     the default-branch gate reads the summary line carries, so a
-    coordinator parses one shape instead of the table text. Pure.
+    coordinator parses one shape instead of the table text. `backfill`
+    carries the plan preview document when the plan evaluated the
+    backfill (absent otherwise, so older readers keep working). Pure.
     """
-    return (
-        json.dumps(
+    document = {
+        "label": label,
+        "candidates": [
             {
-                "label": label,
-                "candidates": [
-                    {
-                        "project": row.project,
-                        "repo": row.repo,
-                        "number": row.number,
-                        "kind": row.kind,
-                        "verdict": row.verdict,
-                        "reason": row.reason,
-                    }
-                    for row in rows
-                ],
-                "pulls_calls": pulls_calls,
-                "pulls_limited": pulls_limited,
-                "branch_calls": branch_calls,
-            },
-            sort_keys=True,
-        )
-        + "\n"
-    )
+                "project": row.project,
+                "repo": row.repo,
+                "number": row.number,
+                "kind": row.kind,
+                "verdict": row.verdict,
+                "reason": row.reason,
+            }
+            for row in rows
+        ],
+        "pulls_calls": pulls_calls,
+        "pulls_limited": pulls_limited,
+        "branch_calls": branch_calls,
+    }
+    if backfill is not None:
+        document["backfill"] = backfill
+    return json.dumps(document, sort_keys=True) + "\n"
 
 
 def _read_inputs(
@@ -2841,6 +2972,82 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
     return syncli.hold_label_disagreement(claims)
 
 
+def worker_limit(value, default):
+    """One worker-resume limit from a settings value, or the default. Pure.
+
+    The one validity rule the pass and `why` share for the resume
+    limits: an int (never a bool) reads as configured, anything else as
+    the default, so a broken host file degrades to the built-in budget
+    in both readers. The registered settings checks already enforce the
+    ranges; this only guards unvalidated reads.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def worker_setting(resolved, key, default):
+    """One worker-resume limit from the host settings, or the default. Pure reads.
+
+    `resolved` is the `settings.load` result (None when the load
+    failed): a missing, unusable or unreadable value reads as the
+    default, so a broken host file degrades to the built-in budget
+    instead of refusing every failed-worker divert. The failure itself
+    is reported by the threshold and pulls resolutions, never here, so
+    one broken file never prints the same line twice.
+    """
+    if resolved is None:
+        return default
+    try:
+        value = resolved[key]
+    except (KeyError, settings.SettingsError, TypeError):
+        return default
+    return worker_limit(value, default)
+
+
+def backfill_config_for_pass(registered, driven, host=None):
+    """`(config, problem)`: the backfill setup this pass releases through.
+
+    The one assembly for the pass and its plan preview: each driven
+    project resolves through the one resolver
+    (`backfill.resolve_config` over the host config plus its own ops
+    root), so a project file and the host file never resolve two ways
+    in one pass. Projects that drive no repo resolve nothing: the
+    pass would never read their files. Every driven project resolving
+    to the same setup returns it; a project whose settings fail to
+    load, a mislayered key, or driven projects that disagree is a
+    problem string naming it, and the caller refuses with exit 4
+    instead of releasing under a setup half the projects did not
+    name. With no driven project the host layer alone decides through
+    the caller's already-loaded host settings, so a broken host value
+    still fails the pass closed without reading the host file twice.
+    """
+    names = {name for name, repos in (driven or {}).items() if repos}
+    configs = {}
+    for project in registered or ():
+        if project.name not in names:
+            continue
+        try:
+            configs[project.name] = backfill.resolve_config(root=project.root)
+        except (backfill.BackfillError, settings.SettingsError) as problem:
+            return None, f"project {project.name}: {problem}"
+    if not configs:
+        try:
+            if host is None:
+                return backfill.resolve_config(), None
+            return backfill.resolve_config(host), None
+        except (backfill.BackfillError, settings.SettingsError) as problem:
+            return None, str(problem)
+    found = set(configs.values())
+    if len(found) != 1:
+        return None, (
+            "drive.backfill settings disagree across driven projects "
+            f"({', '.join(sorted(configs))}): set them once in the host "
+            "config or give every driven project the same values"
+        )
+    return found.pop(), None
+
+
 def _gate_all(
     items,
     registered,
@@ -2875,6 +3082,9 @@ def _gate_all(
     hold_labels=None,
     hold_disagreements=None,
     held_worktrees=None,
+    worker_resumes=None,
+    worker_resume_max=None,
+    worker_resume_backoff_s=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -2912,7 +3122,8 @@ def _gate_all(
     listing to the older of the oldest live claim start and the
     horizon behind the pass (the horizon alone when nothing is
     claimed, never past the hard maximum), so every merge the scope
-    could fire on is listed. `review_by_key` ({(repo, number): recorded in review}
+    could fire on is listed, except merges older than the hard maximum.
+    `review_by_key` ({(repo, number): recorded in review}
     from `board_review_keys`, None reads every row as no recorded
     review) carries the board's stored Status verdict onto the rows,
     so a pulls-less pass (a plan, which never contacts the tracker)
@@ -2974,6 +3185,21 @@ def _gate_all(
             problems = []
     else:
         problems = []
+    if worker_resume_max is None or worker_resume_backoff_s is None:
+        try:
+            resolved_settings = settings.load(root=None)
+        except settings.SettingsError:
+            resolved_settings = None
+        if worker_resume_max is None:
+            worker_resume_max = worker_setting(
+                resolved_settings, "drive.worker_resume_max", DEFAULT_WORKER_RESUME_MAX
+            )
+        if worker_resume_backoff_s is None:
+            worker_resume_backoff_s = worker_setting(
+                resolved_settings,
+                "drive.worker_resume_backoff_s",
+                DEFAULT_WORKER_RESUME_BACKOFF_S,
+            )
     pull_errors: dict = {}
     pulls_by_key = None
     pulls_calls = 0
@@ -3205,7 +3431,7 @@ def _gate_all(
             effective_kind = route_kind(candidate.request.kind, holder_now)
             if (
                 stop_starts
-                and effective_kind in ("start", "research")
+                and effective_kind in admission.FRESH_KINDS
                 and counted.get(candidate.project, 0) >= floor_of(candidate.project)
             ):
                 ref = f"{candidate.request.repo}#{candidate.request.number}"
@@ -3248,6 +3474,9 @@ def _gate_all(
             blocked_states=blocked_states,
             branch_green=branch_green,
             held_worktrees=held_worktrees,
+            worker_resumes=worker_resumes,
+            worker_resume_max=worker_resume_max,
+            worker_resume_backoff_s=worker_resume_backoff_s,
         )
         if suffix:
             verdict = replace(verdict, reason=verdict.reason + suffix)
@@ -3294,6 +3523,9 @@ def plan_rows(
     held_worktrees=None,
     load_per_cpu=None,
     max_load_factor=None,
+    worker_resumes=None,
+    worker_resume_max=None,
+    worker_resume_backoff_s=None,
 ):
     """The read-only plan's candidate table, without printing it.
 
@@ -3402,6 +3634,9 @@ def plan_rows(
         held_worktrees=held_worktrees,
         load_per_cpu=load_per_cpu,
         max_load_factor=max_load_factor,
+        worker_resumes=worker_resumes,
+        worker_resume_max=worker_resume_max,
+        worker_resume_backoff_s=worker_resume_backoff_s,
     )
     log_missing_reviews(out, finished, reviews, _released_rows(items, released), driven=driven)
     table = [
@@ -3450,6 +3685,12 @@ def _pass(
     max_load_factor=None,
     project_order=None,
     read_starvation_path=None,
+    backfill_config=None,
+    backfill_day_path=None,
+    backfill_today=None,
+    worker_resumes=None,
+    worker_resume_max=None,
+    worker_resume_backoff_s=None,
 ) -> int:
     """One read-only pass: join eligibility to store rows, gate, print.
 
@@ -3489,7 +3730,14 @@ def _pass(
     `project_order` (None prints no order line) is the stated project
     sequence the plan shows, boosted by the projects the
     `read_starvation_path` record names as starved last pass; the plan
-    reads that record only, never writes it.
+    reads that record only, never writes it. `backfill_config` (None
+    prints no preview) is the backfill setup the preview decides
+    through, with `backfill_day_path` and `backfill_today` feeding
+    its daily count read (both None read zero, so tests pin the
+    count without touching the host); the preview prints what the
+    next pass would release plus the summary line, and `--plan
+    --json` carries the same preview as the document's `backfill`
+    key, all without releasing anything.
     """
     table, problems, pulls_calls, pulls_limited, branch_calls, branch_map, fatal = plan_rows(
         store,
@@ -3519,6 +3767,9 @@ def _pass(
         held_worktrees=held_worktrees,
         load_per_cpu=load_per_cpu,
         max_load_factor=max_load_factor,
+        worker_resumes=worker_resumes,
+        worker_resume_max=worker_resume_max,
+        worker_resume_backoff_s=worker_resume_backoff_s,
     )
     if fatal is not None:
         return fatal
@@ -3529,6 +3780,32 @@ def _pass(
         shown = ordered_projects(list(project_order), starved_first=starred)
         if shown:
             print(f"korapy drive: sync order: {', '.join(shown)}", file=err)
+    preview_lines: list = []
+    preview_doc = None
+    if backfill_config is not None:
+        previewed = plan_backfill_preview(
+            store=store,
+            out=out,
+            err=err,
+            now=now,
+            gated=table,
+            projects_fn=projects_fn,
+            live=live,
+            limits=limits,
+            quotas=quotas,
+            ledger=ledger,
+            read_labels=read_labels,
+            hold_label=hold_label,
+            pool=pool,
+            repo_map=repo_map,
+            driven=driven,
+            branch_green=branch_map,
+            config=backfill_config,
+            day_path=backfill_day_path,
+            today=backfill_today,
+        )
+        if previewed is not None:
+            preview_lines, preview_doc = previewed
     if as_json:
         out.write(
             render_json(
@@ -3537,6 +3814,7 @@ def _pass(
                 pulls_calls=pulls_calls,
                 pulls_limited=pulls_limited,
                 branch_calls=branch_calls,
+                backfill=preview_doc,
             )
         )
     else:
@@ -3550,6 +3828,8 @@ def _pass(
                 branch_green=branch_map,
             )
         )
+        for line in preview_lines:
+            out.write(line + "\n")
     for problem in problems:
         print(problem, file=err)
     return USAGE if problems else OK
@@ -3604,9 +3884,10 @@ def production_plan_inputs(*, now, git=None):
     `(inputs, note, None)` on success, `(None, None, message)` when the
     pass cannot proceed. `inputs` carries `registered`, `resolved`,
     `repo_map`, `agent_states`, `agent_tickets`, `finished_for`,
-    `agent_roles`, `review_reader`, `live_units`, `held_worktrees` and
-    `driven`: the same assembly the plan branch ran inline, so the
-    table and the per-ticket answer gate the same rows. `note` names a
+    `agent_roles`, `review_reader`, `live_units`, `held_worktrees`,
+    `driven` and `worker_resumes` (the resume state pruned against the
+    finished entries): the same assembly the plan branch ran inline, so
+    the table and the per-ticket answer gate the same rows. `note` names a
     degraded live-units or worktree-holders read the caller reports
     without failing (the plan treats finished rows as released and
     held worktrees as fresh starts); `git` is the local git seam
@@ -3670,6 +3951,12 @@ def production_plan_inputs(*, now, git=None):
         else:
             held_note = None
     note = "; ".join(part for part in (live_note, held_note) if part) or None
+    try:
+        worker_resumes = prune_worker_resumes(
+            load_worker_resumes(worker_resume_path()), finished_for
+        )
+    except paths.PathError:
+        worker_resumes = {}
     return (
         {
             "registered": registered,
@@ -3683,6 +3970,7 @@ def production_plan_inputs(*, now, git=None):
             "live_units": live_units,
             "held_worktrees": held_worktrees,
             "driven": driven,
+            "worker_resumes": worker_resumes,
         },
         note,
         None,
@@ -4486,6 +4774,251 @@ def save_restarts(path, budgets):
     paths.atomic_write_text(path, json.dumps(budgets, sort_keys=True))
 
 
+#: Registry outcomes that mark a worker run as failed work, not finished
+#: work: a provider or network failure, a timeout, a crash. A failed run
+#: never hands to a reviewer: the loop resumes the same session with a
+#: note naming the failure, bounded by `drive.worker_resume_max`
+#: resumes spaced `drive.worker_resume_backoff_s` apart. Any other
+#: outcome (ok, stopped, unrecorded) keeps today's reviewer handoff.
+WORKER_FAILURE_OUTCOMES = ("failed", "timed-out")
+
+
+def worker_failed_outcome(outcome) -> bool:
+    """Whether a finished-run outcome is failed work, not finished work. Pure."""
+    return outcome in WORKER_FAILURE_OUTCOMES
+
+
+#: The worker-resume state file inside the state dir.
+WORKER_RESUMES_NAME = "drive-worker-resumes.json"
+
+
+def worker_resume_path():
+    """The worker-resume state file: inside the state dir.
+
+    The only path join for it (AGENTS.md, "One fact, one place").
+    """
+    return os.path.join(paths.state_dir(), WORKER_RESUMES_NAME)
+
+
+def load_worker_resumes(path):
+    """The worker resumes by `(repo, number)`, tolerant of a missing file.
+
+    A missing or corrupt file reads as empty: the count self-heals on
+    the next recorded resume. Each entry is `{"agent", "count", "at"}`:
+    the holder the count belongs to, resumes recorded, and the last
+    resume time.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    found = {}
+    for key, entry in raw.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        repo, sep, number = key.rpartition("#")
+        if not sep or not repo or not number.isdigit():
+            continue
+        agent = entry.get("agent")
+        count = entry.get("count")
+        at = entry.get("at")
+        if not isinstance(agent, str) or not agent:
+            continue
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            continue
+        if isinstance(at, bool) or not isinstance(at, (int, float)):
+            continue
+        found[(repo, int(number))] = {"agent": agent, "count": count, "at": float(at)}
+    return found
+
+
+def save_worker_resumes(path, saved):
+    """Persist the worker resumes, atomically. Raises OSError."""
+    raw = {f"{repo}#{number}": entry for (repo, number), entry in (saved or {}).items()}
+    parent = os.path.dirname(path)
+    if parent:
+        paths.ensure_dir(parent)
+    paths.atomic_write_text(path, json.dumps(raw, sort_keys=True))
+
+
+def worker_resume_plan(
+    saved,
+    repo,
+    number,
+    agent,
+    *,
+    now,
+    resume_max=DEFAULT_WORKER_RESUME_MAX,
+    backoff_s=DEFAULT_WORKER_RESUME_BACKOFF_S,
+) -> tuple:
+    """The next step for a failed worker: resume, wait or exhausted. Pure.
+
+    `saved` is the `load_worker_resumes` map, `agent` the current holder:
+    a count recorded for another holder reads as no resume yet, so a
+    reclaimed ticket restarts its count. Returns `("resume", attempt)`
+    with the 1-based attempt, `("wait", wait_s, attempt)` inside the
+    backoff window, or `("exhausted", resume_max)` past the budget.
+    """
+    prior = (saved or {}).get((repo, number))
+    count = 0
+    if isinstance(prior, dict) and prior.get("agent") == agent:
+        seen = prior.get("count")
+        if isinstance(seen, int) and not isinstance(seen, bool) and seen >= 1:
+            count = seen
+    if count >= resume_max:
+        return ("exhausted", resume_max)
+    attempt = count + 1
+    if isinstance(prior, dict) and prior.get("agent") == agent:
+        at = prior.get("at")
+        if isinstance(at, (int, float)) and not isinstance(at, bool):
+            wait_s = float(at) + backoff_s - now
+            if wait_s > 0:
+                return ("wait", wait_s, attempt)
+    return ("resume", attempt)
+
+
+def record_worker_resume(saved, repo, number, agent, *, now):
+    """The resume map after recording one resume for `agent`. Pure.
+
+    A resume for a new holder restarts the count: the budget belongs to
+    the holder that keeps failing, never to the ticket across owners.
+    """
+    kept = dict(saved or {})
+    prior = kept.get((repo, number))
+    count = 0
+    if isinstance(prior, dict) and prior.get("agent") == agent:
+        seen = prior.get("count")
+        if isinstance(seen, int) and not isinstance(seen, bool) and seen >= 1:
+            count = seen
+    kept[(repo, number)] = {"agent": agent, "count": count + 1, "at": float(now)}
+    return kept
+
+
+def prune_worker_resumes(saved, finished):
+    """The resume map keeping only tickets whose newest run failed. Pure.
+
+    A ticket the loop handed on (a reviewer finished, a worker finished
+    ok, or no entry at all) drops its count, so a later failure on the
+    same ticket starts over. `finished` is the pass's newest finished
+    entry per ticket.
+    """
+    kept = {}
+    for key, entry in (saved or {}).items():
+        newest = (finished or {}).get(key)
+        if worker_failed_outcome(_finished_outcome(newest)):
+            kept[key] = entry
+    return kept
+
+
+def failed_worker_outcome(holder, repo, number, finished) -> str | None:
+    """The failure outcome when `holder` is a failed finished worker, else None. Pure.
+
+    The one join the gate and the claim path share for the failed-worker
+    divert: the holder must be a managed agent naming the newest finished
+    entry, whose role is not the reviewer role and whose outcome is a
+    worker failure (`failed` or `timed-out`). Anything else reads as
+    None, so ok, stopped, foreign and unrecorded workers keep today's
+    reviewer handoff.
+    """
+    if not holder or not is_managed_agent(holder):
+        return None
+    newest = (finished or {}).get((repo, number))
+    if newest is None or _finished_agent(newest) != holder:
+        return None
+    if _finished_role(newest) == reviewrecord.REVIEWER_ROLE:
+        return None
+    outcome = _finished_outcome(newest)
+    if not worker_failed_outcome(outcome):
+        return None
+    return outcome
+
+
+def worker_resume_message(repo, number, outcome) -> str:
+    """The message a failed-worker resume carries into the session. Pure.
+
+    Names the terminal outcome first, then tells the worker to commit
+    what is there before any new work: the resume never resets or cleans
+    the worktree, so uncommitted work from the failed run is still in
+    place.
+    """
+    return (
+        f"Your last run on {repo}#{number} ended {outcome}: a provider or "
+        "network failure, a timeout or a crash, not a finished change. "
+        "Commit what is there first, then continue the ticket: push the "
+        "branch so a later pass can hand it to a reviewer."
+    )
+
+
+def review_commit_cause(tip, base) -> str | None:
+    """Why the branch is not ready for a reviewer, or None when it is. Pure.
+
+    A reviewer needs a pushed commit to review: a missing or unreadable
+    tip or base reads as unreadable, and a tip still equal to the base
+    reads as no commit. Anything else is review-ready.
+    """
+    if not tip or not base:
+        return "the branch tip is unreadable"
+    if tip == base:
+        return "the branch has no commit"
+    return None
+
+
+def worker_give_up_body(repo, number, *, outcome, resumes) -> str:
+    """The decision-protocol comment for an exhausted failed worker. Pure.
+
+    Names the terminal outcome and the spent resumes, so the human
+    taking over sees why the loop stopped retrying. It never names the
+    agent id: the id is opaque and this body is posted to the tracker,
+    so it stays out of every give-up comment.
+    """
+    ref = f"{repo}#{number}"
+    return (
+        f"korapy drive gave up on {ref}: the worker run ended {outcome} "
+        f"{resumes} time(s) in a row and the loop spent its "
+        f"{resumes} resume(s). A human should take it from here; "
+        "the loop released its claim and will not retry it on its own. "
+        "Once decided, remove the needs-decision label and the loop "
+        "picks the ticket up again."
+    )
+
+
+def worktree_status_counts(workdir, *, run=None) -> tuple:
+    """`(files, lines)` of uncommitted work in `workdir`, or `(None, None)`.
+
+    `files` counts `git status --porcelain` lines, `lines` sums the
+    added-plus-deleted lines of `git diff HEAD --numstat`, so staged
+    and unstaged changes to tracked files both count. Untracked files
+    count as files but never as lines: exactness there would need file
+    reads, so a tree of only new files journals its file count with a
+    line count of 0. Either side unreadable reads `(None, None)`: a
+    tree the loop cannot see never blocks the resume, and the journal
+    records the nulls. `run` is the injected git runner (None reads
+    the host default).
+    """
+    runner = run if run is not None else push.default_run
+    try:
+        status = runner(["git", "-C", workdir, "status", "--porcelain"])
+        diff = runner(["git", "-C", workdir, "diff", "HEAD", "--numstat"])
+    except Exception:
+        return (None, None)
+    if status.returncode != 0 or diff.returncode != 0:
+        return (None, None)
+    files = len((status.stdout or "").splitlines())
+    lines = 0
+    for row in (diff.stdout or "").splitlines():
+        fields = row.split()
+        if len(fields) < 3:
+            continue
+        try:
+            lines += int(fields[0]) + int(fields[1])
+        except ValueError:
+            continue
+    return (files, lines)
+
+
 def classify_stuck(*, known, age, unit_live, stale_s, gone_s):
     """`healthy` | `watch` | `restart` for one claimed ticket. Pure.
 
@@ -4541,7 +5074,9 @@ def give_up_body(repo, number, *, observed, restarts):
         f"korapy drive gave up on {ref}: {observed}. "
         f"It used {restarts} stop-plus-launch restarts in the last 24h "
         f"(budget {RESTART_BUDGET}). A human should take it from here; "
-        "the loop released its claim."
+        "the loop released its claim and will not retry it on its own. "
+        "Once decided, remove the needs-decision label and the loop "
+        "picks the ticket up again."
     )
 
 
@@ -5306,6 +5841,10 @@ def handle_stuck(
         except Exception as problem:
             unrecord()
             print(f"{ref}: restart stop failed ({problem}), claim kept", file=out)
+            if events is not None:
+                note = starve.transient_text(str(problem))
+                if note is not None:
+                    events.append({"event": "waiting", "at": now, "ticket": ref, "reason": note})
             continue
         title = item.title if item.title else ref
         restart_kind = "research" if iface.RESEARCH in (item.labels or ()) else "start"
@@ -5316,6 +5855,10 @@ def handle_stuck(
         except Exception as problem:
             unrecord()
             print(f"{ref}: restart launch failed ({problem}), claim kept", file=out)
+            if events is not None:
+                note = starve.transient_text(str(problem))
+                if note is not None:
+                    events.append({"event": "waiting", "at": now, "ticket": ref, "reason": note})
             continue
         print(
             f"{ref}: restarted {unit}{note} with the same agent id"
@@ -5365,6 +5908,55 @@ def give_up(store, claim, tracker, *, observed, restarts, now, out, events=None)
     print(f"{ref}: past the restart budget, gave up and released the claim", file=out)
     if events is not None:
         events.append({"event": "give_up", "at": now, "ticket": ref, "agent": claim.agent})
+
+
+def give_up_worker(store, claim, tracker, *, outcome, resumes, now, out, events=None) -> bool:
+    """Post the worker-failure give-up, then release the claim. True when held for a human.
+
+    The exhausted twin of `give_up` for a worker run that kept failing:
+    the idempotent label goes first, then the comment naming the
+    terminal outcome and the spent resumes, so a comment failure keeps
+    the claim with the label already in place and never duplicates a
+    comment that was never posted. A failed decision write, a lost
+    release race or a missing tracker keeps the claim for a later pass
+    (False), and a completed give-up releases it with a journal entry
+    tagged with cause `worker-failed` (True). One row only; the caller
+    decides which rows give up.
+    """
+    ref = f"{claim.repo}#{claim.number}"
+    if tracker is None:
+        print(
+            f"{ref}: past the worker resume budget, give-up deferred (no tracker), claim kept",
+            file=out,
+        )
+        return False
+    try:
+        tracker.add_label(claim.repo, claim.number, iface.NEEDS_DECISION)
+        tracker.comment(
+            claim.repo,
+            claim.number,
+            worker_give_up_body(claim.repo, claim.number, outcome=outcome, resumes=resumes),
+        )
+    except iface.TrackerError as problem:
+        print(f"{ref}: give-up write failed ({problem}), claim kept", file=out)
+        return False
+    try:
+        store.release(claim.repo, claim.number, claim.agent, claim.epoch, now=now)
+    except board.Claimed:
+        print(f"{ref}: give-up release raced a re-claim, left held", file=out)
+        return False
+    print(f"{ref}: past the worker resume budget, gave up and released the claim", file=out)
+    if events is not None:
+        events.append(
+            {
+                "event": "give_up",
+                "at": now,
+                "ticket": ref,
+                "agent": claim.agent,
+                "cause": "worker-failed",
+            }
+        )
+    return True
 
 
 def production_repo_map(registered, *, git=None, resolved=None):
@@ -5745,7 +6337,9 @@ def idle_projects(gated_rows, registered):
     return frozenset(name for name in registered or () if name not in busy)
 
 
-def _start_unit(launcher, *, project, repo, number, kind, agent, title, now, author=None, idle=()):
+def _start_unit(
+    launcher, *, project, repo, number, kind, agent, title, now, author=None, idle=(), message=None
+):
     """`(unit, note, code, blocked, race)` for one launch-handoff attempt.
 
     `unit` is None when the launch failed; `note` appends to the gate
@@ -5756,12 +6350,23 @@ def _start_unit(launcher, *, project, repo, number, kind, agent, title, now, aut
     keeps the claim). The launcher returns the unit name with the
     budget note (empty unless the launch ran at a built-in default
     price), so a started row names its default like a refusal does.
-    Every launcher call carries the author (None except for reviewers)
-    and the pass's idle set, so the seam stays one shape for every kind.
+    Every launcher call carries the author (None except for reviewers),
+    the pass's idle set and the resume message (None except for a
+    failed-worker resume, which names the failure), so the seam stays
+    one shape for every kind.
     """
     try:
         unit, budget_note = launcher(
-            project, repo, number, kind, agent, title, now=now, author=author, idle=idle
+            project,
+            repo,
+            number,
+            kind,
+            agent,
+            title,
+            now=now,
+            author=author,
+            idle=idle,
+            message=message,
         )
     except units.UnitExists as err:
         return None, f"race lost, already live ({err})", "launch", False, True
@@ -5800,6 +6405,13 @@ def _claim_and_launch(
     area_rows=None,
     area_configs=None,
     idle=(),
+    worker_resumes=None,
+    worker_resume_max=None,
+    worker_resume_backoff_s=None,
+    worker_resume_state_path=None,
+    resume_worktree_of=None,
+    resume_git_run=None,
+    review_tip_of=None,
 ):
     """Claim each proceeding candidate, launch each claim.
 
@@ -5936,6 +6548,16 @@ def _claim_and_launch(
     if driven is None:
         driven = {}
     budgets = load_restarts(restarts_path) if restarts_path is not None else {}
+    resume_max = worker_resume_max if worker_resume_max is not None else DEFAULT_WORKER_RESUME_MAX
+    resume_backoff = (
+        worker_resume_backoff_s
+        if worker_resume_backoff_s is not None
+        else DEFAULT_WORKER_RESUME_BACKOFF_S
+    )
+    if worker_resume_state_path is not None:
+        resumes = prune_worker_resumes(load_worker_resumes(worker_resume_state_path), finished)
+    else:
+        resumes = dict(worker_resumes or {})
     stream = out if out is not None else io.StringIO()
     trouble = err if err is not None else io.StringIO()
     for gated in gated_rows:
@@ -6010,6 +6632,32 @@ def _claim_and_launch(
             if skipped is not None:
                 rows.append(skipped)
                 continue
+            if review_tip_of is not None:
+                try:
+                    tip, base = review_tip_of(gated.repo, gated.number, title)
+                except Exception:
+                    tip, base = "", ""
+                cause = review_commit_cause(tip, base)
+                if cause is not None:
+                    if taking is not None:
+                        claimed_at = taking.claimed_at
+                        age = (
+                            now - claimed_at
+                            if isinstance(claimed_at, (int, float))
+                            and not isinstance(claimed_at, bool)
+                            else None
+                        )
+                        reason = (
+                            f"{ref}: waiting: worker has not committed ({cause}), "
+                            f"claimed {needsyou.format_span(age)} ago; "
+                            "worker claim kept"
+                        )
+                    else:
+                        reason = (
+                            f"{ref}: waiting: worker has not committed ({cause}); review refused"
+                        )
+                    rows.append(_skip_as(gated, "review", reason, "claim"))
+                    continue
             if holder_now:
                 try:
                     store.release(gated.repo, gated.number, holder_now, holder_epoch, now=now)
@@ -6158,18 +6806,85 @@ def _claim_and_launch(
                     )
                 )
                 continue
-            mode = fix_mode(
-                holder,
-                repo=gated.repo,
-                number=gated.number,
-                agent_states=agent_states,
-                live_units=live_units,
-                agent_tickets=agent_tickets,
+            failure = (
+                failed_worker_outcome(holder, gated.repo, gated.number, finished)
+                if gated.kind == "resume"
+                else None
             )
-            effective = "resume" if mode == "resume" else "fix"
+            message = None
+            if failure is not None:
+                planned = worker_resume_plan(
+                    resumes,
+                    gated.repo,
+                    gated.number,
+                    holder,
+                    now=now,
+                    resume_max=resume_max,
+                    backoff_s=resume_backoff,
+                )
+                if planned[0] == "wait":
+                    rows.append(
+                        Gated(
+                            project=gated.project,
+                            repo=gated.repo,
+                            number=gated.number,
+                            kind="resume",
+                            verdict="skip",
+                            reason=f"{ref}: resume raced the backoff, left held",
+                            code="worker-retry",
+                        )
+                    )
+                    continue
+                if planned[0] == "exhausted":
+                    _, spent = planned
+                    tracker = None
+                    if tracker_factory is not None:
+                        try:
+                            tracker = tracker_factory(gated.repo)
+                        except KeyError:
+                            tracker = None
+                    if give_up_worker(
+                        store,
+                        claim,
+                        tracker,
+                        outcome=failure,
+                        resumes=spent,
+                        now=now,
+                        out=stream,
+                        events=events,
+                    ):
+                        reason = f"{gated.reason}; gave up and released the claim"
+                    else:
+                        reason = f"{gated.reason}; give-up deferred, claim kept"
+                    rows.append(
+                        Gated(
+                            project=gated.project,
+                            repo=gated.repo,
+                            number=gated.number,
+                            kind="resume",
+                            verdict="skip",
+                            reason=reason,
+                            code="claim",
+                        )
+                    )
+                    continue
+                message = worker_resume_message(gated.repo, gated.number, failure)
+                mode = "resume"
+                effective = "resume"
+            else:
+                mode = fix_mode(
+                    holder,
+                    repo=gated.repo,
+                    number=gated.number,
+                    agent_states=agent_states,
+                    live_units=live_units,
+                    agent_tickets=agent_tickets,
+                )
+                effective = "resume" if mode == "resume" else "fix"
             key = f"{gated.repo}#{gated.number}"
             stamps = budgets.get(key, [])
             unrecord = None
+            pending_resume = None
             if mode == "resume":
                 try:
                     store.refresh_claim(gated.repo, gated.number, holder, claim.epoch, now=now)
@@ -6205,6 +6920,35 @@ def _claim_and_launch(
                     current = None
                 title = current.title if current is not None and current.title else ref
                 agent = holder
+                if failure is not None:
+                    workdir = None
+                    if resume_worktree_of is not None:
+                        try:
+                            workdir = resume_worktree_of(gated.repo, gated.number, title)
+                        except Exception:
+                            workdir = None
+                    files, lines = (None, None)
+                    if workdir is not None:
+                        files, lines = worktree_status_counts(workdir, run=resume_git_run)
+                    # Stashed, never persisted here: the record and the
+                    # journal event land only after `_start_unit`
+                    # returns a unit below, so a refused launch (quota,
+                    # a race, a launch error) spends no retry and
+                    # journals no phantom resume.
+                    pending_resume = {
+                        "recorded": record_worker_resume(
+                            resumes, gated.repo, gated.number, holder, now=now
+                        ),
+                        "event": {
+                            "event": "worker-resume",
+                            "at": now,
+                            "ticket": ref,
+                            "agent": holder,
+                            "outcome": failure,
+                            "files": files,
+                            "lines": lines,
+                        },
+                    }
             else:
                 if not restart_allowed(stamps, now=now):
                     tracker = None
@@ -6377,6 +7121,7 @@ def _claim_and_launch(
                 title=title,
                 now=now,
                 idle=idle,
+                message=message,
             )
             blocked = blocked or unreachable
             if unit is None:
@@ -6406,6 +7151,19 @@ def _claim_and_launch(
                     )
                 )
                 continue
+            if pending_resume is not None:
+                recorded = pending_resume["recorded"]
+                if worker_resume_state_path is not None:
+                    try:
+                        save_worker_resumes(worker_resume_state_path, recorded)
+                    except OSError as problem:
+                        print(
+                            f"korapy drive: cannot save the worker resume state: {problem}",
+                            file=trouble,
+                        )
+                resumes = recorded
+                if events is not None:
+                    events.append(pending_resume["event"])
             launched.add((gated.project, gated.repo, gated.number))
             rows.append(
                 Gated(
@@ -6856,11 +7614,12 @@ def production_reprompt_resume(
 ):
     """A `reprompt_missing_reviews` resume over the existing launch path.
 
-    Returns `resume_one(repo, number, tgt, message)`: the unit name of
-    the resumed reviewer with the budget note. The resume goes through
-    `launch.resume`
+    Returns `resume_one(repo, number, tgt, message, expect_session=None)`:
+    the unit name of the resumed reviewer with the budget note. The
+    resume goes through `launch.resume`
     with role reviewer (read-only preserved, like every reviewer
-    resume), the store-backed hold check, and the production seams;
+    resume), the store-backed hold check, and the production seams,
+    recording the loop as its starter (`started_by="loop"`);
     a held ticket or a missing session raises before anything is
     made, and the caller keeps the skip. `tgt` is the already-resolved
     launch target, so this never resolves settings twice. `hold_labels`
@@ -6869,10 +7628,12 @@ def production_reprompt_resume(
     falling back to `hold_label`. A project in `hold_disagreements`
     (its entries disagree, resolved once per pass beside the labels)
     raises instead of resuming: the check cannot name the owning
-    entry's label.
+    entry's label. `expect_session` pins the verified reviewer leaf:
+    it forwards to `launch.resume`, which refuses when the newest
+    leaf moved instead of opening the wrong session.
     """
 
-    def resume_one(repo, number, tgt, message):
+    def resume_one(repo, number, tgt, message, *, expect_session=None):
         project = projects.for_root(tgt.root, registered)
         if project is None:
             raise launch.LaunchError(f"{repo}#{number}: unknown project for ops root {tgt.root!r}")
@@ -6903,10 +7664,157 @@ def production_reprompt_resume(
             usage=disk.production_usage,
             host_ledger_fn=host_ledger.ensure,
             git=worktrees.git,
+            started_by="loop",
+            expect_session=expect_session,
         )
         return unit
 
     return resume_one
+
+
+def _ticket_branch_locator(registered, driven, repo_map):
+    """`(clone, branch, default_branch) | None` per ticket branch. Reads only.
+
+    The one resolver the production tip and worktree seams share: the
+    owning project (through `driven`), its short repo spelling (through
+    the pass's per-project short-to-tracker map), the launch target for
+    its clone and templates, and the ticket branch rendered from the
+    row title. Anything unresolvable reads as None, so the caller fails
+    closed for the ticket instead of aborting the pass.
+    """
+    by_name = {project.name: project for project in registered or ()}
+
+    def locate(repo, number, title):
+        owner = driving_project(driven, repo)
+        entry = by_name.get(owner)
+        if entry is None:
+            return None
+        mapping = repo_map or {}
+        if repomaps.is_project_maps(mapping):
+            shorts = mapping.get(owner, {})
+        else:
+            shorts = mapping
+        short = next((name for name, tracker in shorts.items() if tracker == repo), None)
+        if short is None:
+            return None
+        try:
+            tgt = launch.target(entry.root, short)
+        except (launch.LaunchError, settings.SettingsError):
+            return None
+        try:
+            branch = worktrees.branch_for(
+                number, title or f"{repo}#{number}", template=tgt.branch_template
+            )
+        except worktrees.WorktreeError:
+            return None
+        return (tgt.clone, branch, tgt.default_branch)
+
+    return locate
+
+
+def resolve_ticket_branch(number, rendered, candidates):
+    """The ticket branch to read among `candidates`, or None. Pure.
+
+    `rendered` is the branch rendered from the current row title,
+    `candidates` the ticket's known branch names by number. The branch
+    is named from the title at launch time, so a retitled ticket keeps
+    its old-slug branch: the rendered name wins when it is known (no
+    retitle, today's behavior), one renamed branch wins alone, and
+    none or several unrelated ones read as None so the caller fails
+    closed instead of reading another ticket's branch.
+    """
+    names = worktrees.ticket_branches(number, candidates or ())
+    if rendered in names:
+        return rendered
+    if len(names) == 1:
+        return names[0]
+    return None
+
+
+def scan_origin_ticket_branches(clone, number, *, run=None):
+    """Ticket `number`'s branch names on origin, or None. Reads only.
+
+    One live `git ls-remote origin` through the push seam (`run`,
+    None reading the host): the listing names the candidates, so a
+    retitled ticket resolves to its old-slug branch. An unreadable
+    listing reads as None, never refusing the pass.
+    """
+    runner = run or push.default_run
+    try:
+        proc = runner(["git", "-C", clone, "ls-remote", "origin"], env=None)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    names = []
+    for line in (proc.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1].startswith("refs/heads/"):
+            names.append(fields[1][len("refs/heads/") :])
+    return worktrees.ticket_branches(number, names)
+
+
+def production_review_tip_of(registered, driven, repo_map, *, run=None):
+    """`(tip, base)` per ticket branch for the reviewer commit check.
+
+    Reads the ticket branch tip and the default branch tip through the
+    one `push.remote_head` seam (`run`, None reading the host);
+    anything unreadable reads as `""`, which the check refuses as an
+    unreadable tip. A retitled ticket keeps its old-slug branch: when
+    the rendered tip is unreadable, one live scan names the ticket's
+    branch by number before giving up.
+    """
+    locate = _ticket_branch_locator(registered, driven, repo_map)
+
+    def tip_of(repo, number, title):
+        found = locate(repo, number, title)
+        if found is None:
+            return ("", "")
+        clone, branch, default_branch = found
+        tip, _proc = push.remote_head(clone, "origin", branch, run=run)
+        if not tip:
+            scanned = scan_origin_ticket_branches(clone, number, run=run)
+            pick = resolve_ticket_branch(number, branch, scanned) if scanned is not None else None
+            if pick is not None and pick != branch:
+                tip, _proc = push.remote_head(clone, "origin", pick, run=run)
+        base, _proc = push.remote_head(clone, "origin", default_branch, run=run)
+        return (tip, base)
+
+    return tip_of
+
+
+def production_resume_worktree_of(registered, driven, repo_map, *, run=None):
+    """The ticket workdir for failed-worker resume journaling, else None.
+
+    Matches the ticket branch against the clone's registered worktrees
+    by ticket number (`run` injects the listing, None reading the
+    host), so a retitled ticket still journals its worktree's state;
+    a ticket with no live worktree reads as None, and the resume
+    journals nulls instead of refusing.
+    """
+    locate = _ticket_branch_locator(registered, driven, repo_map)
+
+    def worktree_of(repo, number, title):
+        found = locate(repo, number, title)
+        if found is None:
+            return None
+        clone, branch, _default = found
+        try:
+            if run is None:
+                trees = gc.registered_worktrees(clone)
+            else:
+                trees = gc.registered_worktrees(clone, run=run)
+        except gc.GcError:
+            return None
+        pick = resolve_ticket_branch(number, branch, [name for _, name in trees])
+        if pick is None:
+            return None
+        for path, name in trees:
+            if name == pick:
+                return path
+        return None
+
+    return worktree_of
 
 
 def production_launcher(
@@ -6924,12 +7832,16 @@ def production_launcher(
     answers with one Findings comment instead of a change; `review`
     launches with the reviewer role and the worker id as its author,
     which the prompt carries to record time; `resume` relaunches the
-    holder's session with the fix message. The
+    holder's session with the fix message. Every start records the
+    loop as its starter (`started_by="loop"`), so the snapshot tells
+    loop starts from hand starts. The
     target resolves from the project's ops root, and the unit starts
     through `launch.launch` (or `launch.resume`) with the production
     seams. A review without an author, a resume without the store-backed
     hold check, and an unknown project all raise `LaunchError` before
-    anything is made. `hold_labels` maps a project name to its resolved
+    anything is made. A resume carries the fix message unless the caller
+    passes its own (a failed-worker resume names the failure instead).
+    `hold_labels` maps a project name to its resolved
     `board.hold_label` (the claiming pass resolves it once); a resume
     checks the launching project's label, falling back to `hold_label`.
     A resume for a project in `hold_disagreements` (its entries
@@ -6938,7 +7850,9 @@ def production_launcher(
     Failures raise with the public exit code.
     """
 
-    def launch_one(project, repo, number, kind, agent, title, *, now, author=None, idle=()):
+    def launch_one(
+        project, repo, number, kind, agent, title, *, now, author=None, idle=(), message=None
+    ):
         _ = (agent, now)
         if kind not in ("start", "review", "resume", "fix", "research"):
             raise launch.LaunchError(f"{repo}#{number}: unknown drive kind {kind!r}")
@@ -6975,6 +7889,7 @@ def production_launcher(
                 usage=disk.production_usage,
                 host_ledger_fn=host_ledger.ensure,
                 idle=idle,
+                started_by="loop",
             )
             return unit, note
         if kind == "resume":
@@ -6990,7 +7905,7 @@ def production_launcher(
             unit, _, note = launch.resume(
                 tgt,
                 number,
-                fix_message(repo, number),
+                message or fix_message(repo, number),
                 hold_reason_fn=hold_reason_fn,
                 list_fn=list_fn,
                 run=units.default_run,
@@ -6998,6 +7913,7 @@ def production_launcher(
                 host_ledger_fn=host_ledger.ensure,
                 git=worktrees.git,
                 idle=idle,
+                started_by="loop",
             )
             return unit, note
         worker_role = "research" if kind == "research" else "worker"
@@ -7013,6 +7929,7 @@ def production_launcher(
             usage=disk.production_usage,
             host_ledger_fn=host_ledger.ensure,
             idle=idle,
+            started_by="loop",
         )
         return unit, note
 
@@ -7461,6 +8378,9 @@ def reclaim_sweep(
     the `hygiene.plan` seams (`entries=None` skips the sweep: an
     unreadable registry proves nothing, while a failed worktree
     listing only keeps that root's rows, like the `disk` plan).
+    A root with due rows re-resolves its live-tag set just before
+    `hygiene.apply`, so a tag that went live since the plan keeps
+    the row with its reason instead of reaching `docker rmi`.
     `resolve_tags(script, checkouts)` runs one image rule's tag
     script; it is required when an image rule exists, and a missing
     seam refuses naming the rule, like the listing seams. `gc_plan`,
@@ -7608,12 +8528,12 @@ def reclaim_sweep(
         )
         notes.extend(plan_notes)
         notes.extend(listing.notes)
-        planned.append((rules, hroots, rows, listing, pairs, live_tags))
+        planned.append((root, rules, hroots, rows, listing, pairs))
     ordered = (
         sorted(
             (
                 row
-                for _rules, _hroots, rows, _listing, _pairs, _tags in planned
+                for _root, _rules, _hroots, rows, _listing, _pairs in planned
                 for row in rows
                 if row.safe
             ),
@@ -7628,15 +8548,22 @@ def reclaim_sweep(
     remove = make_remove(
         [
             hroot
-            for _rules, hroots, _rows, _listing, _pairs, _tags in planned
+            for _root, _rules, hroots, _rows, _listing, _pairs in planned
             for hroot in hroots.values()
         ]
         + wt_roots_all
     )
-    for rules, hroots, rows, listing, pairs, live_tags in planned:
+    for root, rules, hroots, rows, listing, pairs in planned:
         due = [row for row in rows if row in wanted]
         if not due:
             continue
+        live_tags = hygiene.root_live_tags(
+            root,
+            rules,
+            list(listing.mains),
+            None if pairs is None else list(pairs),
+            resolve=resolve_tags,
+        )
         result = hygiene.apply(
             due,
             rules=rules,
@@ -7700,7 +8627,9 @@ def _maybe_reclaim(
     worktree-phase seams (`gc_plan`, `pr_index_fn`, `git_run`) pass
     through unset too: with none the sweep skips merged worktrees and
     reclaims hygiene rows only. Each removal
-    prints one line and journals a `reclaim` event. A skipped root or
+    prints one line and journals a `reclaim` event, and each skipped
+    root prints and journals its skip note, so a disabled automatic
+    reclaim stays visible. A skipped root or
     a failed sweep never changes the exit code: hygiene must never
     break dispatch (bad rules stay loud through the `hygiene` doctor
     row and `korapy disk`).
@@ -7758,6 +8687,12 @@ def _maybe_reclaim(
         print(f"korapy drive: reclaimed {path}", file=err)
         if journal is not None:
             journal.append({"event": "reclaim", "at": now, "path": path})
+    for note in outcome.notes:
+        if not note.startswith("reclaim skipped"):
+            continue
+        print(f"korapy drive: {note}", file=err)
+        if journal is not None:
+            journal.append({"event": "reclaim", "at": now, "note": note})
 
 
 def manual_reclaim(
@@ -8111,6 +9046,493 @@ def _record_paused_starvation(*, log_path, state_path, reason, now, passes, reno
     )
 
 
+def backfill_free_slots(live_set, limits, driven) -> dict:
+    """Free slots per driven project under its ceiling and the host cap. Pure.
+
+    The one resolver for the backfill's slot reading: the claiming
+    pass and the plan preview share it, so the preview names the
+    same numbers the next pass would act on.
+    """
+    live = list(live_set or ())
+    live_total = len({tuple(entry) for entry in live})
+    total_cap = getattr(limits, "total", None)
+    ceilings = getattr(limits, "projects", None)
+    if not isinstance(ceilings, dict):
+        ceilings = {}
+    free_slots = {}
+    for project in driven or ():
+        live_project = sum(1 for entry in live if list(entry)[:1] == [project])
+        entry = ceilings.get(project)
+        ceiling = entry.get("ceiling") if isinstance(entry, dict) else None
+        free_slots[project] = backfill.free_slots(
+            live_project, live_total, ceiling=ceiling, total_cap=total_cap
+        )
+    return free_slots
+
+
+def backfill_candidates(items, *, driven, hold_label, hold_labels, area_configs):
+    """`(tickets, open_keys, claimed)`: the pick inputs from store rows. Pure.
+
+    The one assembly for the backfill's candidates: the claiming
+    pass and the plan preview share it, so the preview judges the
+    same rows the next pass would judge.
+    """
+    labels_by_project = hold_labels if isinstance(hold_labels, dict) else {}
+    configs = area_configs if isinstance(area_configs, dict) else {}
+    tickets = []
+    open_keys = []
+    for item in items or ():
+        repo = getattr(item, "repo", "")
+        project = driving_project(driven, repo)
+        if not project:
+            continue
+        try:
+            number = int(getattr(item, "number", 0))
+        except (TypeError, ValueError):
+            continue
+        state = getattr(item, "state", "")
+        title = getattr(item, "title", "")
+        body = getattr(item, "body", "")
+        if state == "open":
+            open_keys.append(
+                backfill.OpenTicket(
+                    repo=repo,
+                    number=number,
+                    title=title if isinstance(title, str) else "",
+                    body_hash=backfill.body_hash(body),
+                )
+            )
+        if state != "open":
+            continue
+        label = labels_by_project.get(project, hold_label)
+        if not isinstance(label, str) or not label:
+            label = hold_label
+        item_labels = getattr(item, "labels", None) or ()
+        if label not in list(item_labels):
+            continue
+        label_priority = getattr(item, "priority", "")
+        extra = getattr(item, "extra", None)
+        prefix = configs.get(project, ("", True, False))[0]
+        tickets.append(
+            backfill.HeldTicket(
+                project=project,
+                repo=repo,
+                number=number,
+                priority=iface.priority_class(
+                    list(item_labels),
+                    label_priority if isinstance(label_priority, str) else "",
+                    extra if isinstance(extra, dict) else None,
+                ),
+                labels=tuple(item_labels),
+                areas=tuple(eligibility.area_paths(list(item_labels), prefix=prefix or "")),
+                title=title if isinstance(title, str) else "",
+                body_hash=backfill.body_hash(body),
+                updated_at=getattr(item, "tracker_updated_at", 0.0),
+                hold=label if isinstance(label, str) else "",
+            )
+        )
+    claimed: dict = {}
+    for item in items or ():
+        if not getattr(item, "agent", ""):
+            continue
+        project = driving_project(driven, getattr(item, "repo", ""))
+        if not project:
+            continue
+        prefix = configs.get(project, ("", True, False))[0]
+        item_labels = getattr(item, "labels", None) or ()
+        claimed.setdefault(project, set()).update(
+            eligibility.area_paths(list(item_labels), prefix=prefix or "")
+        )
+    return tickets, open_keys, claimed
+
+
+def proceeding_counts(gated) -> dict:
+    """Proceeding rows per project: each takes one backfill slot. Pure.
+
+    Every gated row with a verdict other than a skip (a fresh
+    start, a research launch, a resume, a fix round or a review)
+    will hold a slot, so the backfill counts each against the
+    project's free slots instead of standing down for any of them.
+    Rows without a project count nowhere. Only the pass's gated
+    rows count here: a stuck-sweep restart keeps the slot its live
+    unit already holds (counted through `live_set`), while reviving
+    a claim whose unit is already gone can take one slot past the
+    room, and that path answers to the restart budget, not to this
+    count.
+    """
+    counts: dict = {}
+    for row in gated or ():
+        if getattr(row, "verdict", "") == "skip":
+            continue
+        project = getattr(row, "project", "")
+        if not project:
+            continue
+        counts[project] = counts.get(project, 0) + 1
+    return counts
+
+
+def decide_backfill(
+    items,
+    *,
+    gated,
+    live_set,
+    limits,
+    driven,
+    hold_label,
+    hold_labels,
+    area_configs,
+    branch_green,
+    config,
+    used_today,
+):
+    """`(found, free_slots, proceeding)`: one backfill decision. Pure reads.
+
+    The decision the claiming pass releases through and the plan
+    preview prints: same candidates, same slots, same proceeding
+    counts, so the preview names what the next pass would do. Never
+    releases.
+    """
+    free_slots = backfill_free_slots(live_set, limits, driven)
+    tickets, open_keys, claimed = backfill_candidates(
+        items,
+        driven=driven,
+        hold_label=hold_label,
+        hold_labels=hold_labels,
+        area_configs=area_configs,
+    )
+    proceeding = proceeding_counts(gated)
+    branch_ok = branch_green if isinstance(branch_green, dict) else {}
+    found = backfill.pick(
+        tickets,
+        open_keys,
+        config=config,
+        free_slots=free_slots,
+        proceeding=proceeding,
+        branch_ok=branch_ok,
+        claimed_areas=claimed,
+        used_today=used_today,
+        hold_label=hold_label,
+    )
+    return found, free_slots, proceeding
+
+
+def backfill_ticket_context(
+    *, registered, repo_map, driven, repo, rows, forge, day_path=None, today=None
+):
+    """`(project, free_slots, used_today, branch_ok, claimed_areas, prefix)`.
+
+    The read-only pass context one held ticket's backfill verdict
+    reports through: the project driving `repo`, the free slots per
+    project, today's used count, the branch reading for `repo`, the
+    claimed areas of the ticket's project and its area prefix.
+    Reads only (registry live set, admission limits, day count,
+    branch forge, store rows); raises on anything unresolvable, and
+    the caller reports the static verdict instead. Never the
+    tracker, never a write.
+    """
+    mapping = driven if isinstance(driven, dict) else {}
+    project = driving_project(mapping, repo)
+    if not project:
+        raise ValueError(f"no project drives {repo}")
+    live_set = _default_live(registered, mapping=repo_map)
+    limits, _ = _default_host_inputs(registered)
+    free_slots = backfill_free_slots(live_set, limits, mapping)
+    path = day_path if day_path is not None else drivestate.backfill_day_path()
+    day = today if today is not None else drivestate._day_string(time.time())
+    used_today = backfill.read_used(path, day)
+    if forge is not None:
+        branch_ok, _ = branch_green_map([repo], forge)
+    else:
+        branch_ok = {}
+    configs = area_configs_for(registered or [])
+    prefix = configs.get(project, ("", True, False))[0]
+    claimed: set = set()
+    for row in rows or ():
+        if not getattr(row, "agent", ""):
+            continue
+        if driving_project(mapping, getattr(row, "repo", "")) != project:
+            continue
+        row_labels = getattr(row, "labels", None) or ()
+        claimed.update(eligibility.area_paths(list(row_labels), prefix=prefix or ""))
+    return project, free_slots, used_today, branch_ok, {project: claimed}, prefix
+
+
+def plan_backfill_preview(
+    *,
+    store,
+    out,
+    err,
+    now,
+    gated,
+    projects_fn,
+    live,
+    limits,
+    quotas,
+    ledger,
+    read_labels,
+    hold_label,
+    pool,
+    repo_map,
+    driven,
+    branch_green,
+    config,
+    day_path,
+    today,
+):
+    """`(lines, doc)`: the read-only `--plan` backfill preview, or None.
+
+    One `would release` line per ticket the next pass would release
+    plus the summary line with the skip counts, or None when the
+    preview is unavailable (the cause is already on `err`). Pure
+    reads through the same resolvers as the claiming pass: the
+    store rows, the host settings, the branch map the plan just
+    read and the day count. Never the tracker, never the journal,
+    never a write.
+    """
+    ctx, fatal = _read_inputs(
+        store,
+        out,
+        err,
+        now=now,
+        projects_fn=projects_fn,
+        live=live,
+        limits=limits,
+        quotas=quotas,
+        ledger=ledger,
+        read_labels=read_labels,
+        hold_label=hold_label,
+        pool=pool,
+        repo_map=repo_map,
+    )
+    if fatal is not None or ctx is None:
+        return None
+    items, registered, live_set, resolved_limits, resolved_hold_label, _, _, _, _ = ctx
+    if day_path is not None and today is not None:
+        try:
+            used_today = backfill.read_used(day_path, today)
+        except (backfill.BackfillError, OSError) as problem:
+            print(f"korapy drive: backfill: cannot read the day count: {problem}", file=err)
+            return None
+    else:
+        used_today = 0
+    hold_labels, _ = hold_labels_for(registered)
+    area_configs = area_configs_for(registered)
+    found, free_slots, proceeding = decide_backfill(
+        items,
+        gated=gated,
+        live_set=live_set,
+        limits=resolved_limits,
+        driven=driven,
+        hold_label=resolved_hold_label,
+        hold_labels=hold_labels,
+        area_configs=area_configs,
+        branch_green=branch_green,
+        config=config,
+        used_today=used_today,
+    )
+    lines = [
+        f"backfill: preview: would release {ticket.repo}#{ticket.number} "
+        f"class {ticket.priority} "
+        f"with {backfill.release_room(free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0))} "
+        f"release room ({free_slots.get(ticket.project, 0)} free slots "
+        f"minus {proceeding.get(ticket.project, 0)} proceeding rows)"
+        for ticket in found.picked
+    ]
+    lines.append(
+        backfill.summary_line(
+            found,
+            free_slots=free_slots,
+            proceeding=proceeding,
+            config=config,
+            used_today=used_today,
+            preview=True,
+        )
+    )
+    doc = {
+        "would_release": [
+            {"project": ticket.project, "repo": ticket.repo, "number": ticket.number}
+            for ticket in found.picked
+        ],
+        "summary": backfill.summary_event(
+            found,
+            free_slots=free_slots,
+            proceeding=proceeding,
+            config=config,
+            used_today=used_today,
+            released=0,
+            at=now,
+        ),
+    }
+    return lines, doc
+
+
+def run_backfill(
+    *,
+    config,
+    items,
+    gated,
+    live_set,
+    limits,
+    driven,
+    hold_label,
+    hold_labels,
+    branch_green,
+    area_configs,
+    tracker_factory,
+    backfill_path,
+    today,
+    now,
+    out,
+    err,
+    note,
+) -> int:
+    """Release held low tickets into the leftover slots. Impure.
+
+    Returns the releases this pass made. Every pass that evaluates
+    the backfill logs one summary line (held, released, the skip
+    counts per reason, the free slots, the proceeding rows and the
+    release room per project, the daily bound with its count) and
+    journals the same decision as a `backfill-summary` event, even
+    when it releases nothing, so a silent no-op never hides why.
+    Released tickets unhold for the next pass; this pass never
+    starts them, and the exit code never changes. Tracker and
+    day-count failures warn on `err` and continue with the next
+    ticket, so one bad repo never blocks the rest.
+    """
+    if config is None:
+        return 0
+    if backfill_path is not None and today is not None:
+        try:
+            used_today = backfill.read_used(backfill_path, today)
+        except (backfill.BackfillError, OSError) as problem:
+            print(f"korapy drive: backfill: cannot read the day count: {problem}", file=err)
+            return 0
+    else:
+        used_today = 0
+    found, free_slots, proceeding = decide_backfill(
+        items,
+        gated=gated,
+        live_set=live_set,
+        limits=limits,
+        driven=driven,
+        hold_label=hold_label,
+        hold_labels=hold_labels,
+        area_configs=area_configs,
+        branch_green=branch_green,
+        config=config,
+        used_today=used_today,
+    )
+    print(
+        backfill.summary_line(
+            found,
+            free_slots=free_slots,
+            proceeding=proceeding,
+            config=config,
+            used_today=used_today,
+        ),
+        file=out,
+    )
+
+    def summarize(released):
+        note(
+            backfill.summary_event(
+                found,
+                free_slots=free_slots,
+                proceeding=proceeding,
+                config=config,
+                used_today=used_today,
+                released=released,
+                at=now,
+            )
+        )
+
+    if tracker_factory is None:
+        print("korapy drive: backfill: no tracker factory, releases skipped", file=err)
+        summarize(0)
+        return 0
+    released = 0
+    for ticket in found.picked:
+        try:
+            tracker = tracker_factory(ticket.repo)
+        except KeyError:
+            print(
+                f"korapy drive: backfill: {ticket.repo}: no tracker for this repo, skipped",
+                file=err,
+            )
+            continue
+        try:
+            outcome = backfill.release(
+                tracker,
+                ticket.repo,
+                ticket.number,
+                hold_label=ticket.hold or hold_label,
+                free_slots=free_slots.get(ticket.project, 0),
+                proceeding=proceeding.get(ticket.project, 0),
+            )
+        except (iface.TrackerError, ValueError) as problem:
+            print(
+                f"korapy drive: backfill: cannot release {ticket.repo}#{ticket.number}: {problem}",
+                file=err,
+            )
+            continue
+        if outcome != "released":
+            continue
+        released += 1
+        print(
+            f"backfill: released {ticket.repo}#{ticket.number} "
+            f"with {backfill.release_room(free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0))} "
+            f"release room ({free_slots.get(ticket.project, 0)} free slots "
+            f"minus {proceeding.get(ticket.project, 0)} proceeding rows)",
+            file=out,
+        )
+        note(
+            {
+                "event": "backfill-release",
+                "ticket": f"{ticket.repo}#{ticket.number}",
+                "project": ticket.project,
+                "free": free_slots.get(ticket.project, 0),
+                "proceeding": proceeding.get(ticket.project, 0),
+                "room": backfill.release_room(
+                    free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0)
+                ),
+                "at": now,
+            }
+        )
+        if backfill_path is not None and today is not None:
+            try:
+                backfill.record_release(backfill_path, today)
+            except (backfill.BackfillError, OSError) as problem:
+                print(
+                    f"korapy drive: backfill: cannot record the release: {problem}",
+                    file=err,
+                )
+    for group in found.duplicate_groups:
+        held_refs = sorted(
+            {
+                f"{ticket.repo}#{ticket.number}"
+                for ticket in list(found.picked) + [row for row, _ in found.skipped]
+                if group.key == (ticket.title, ticket.body_hash)
+            }
+        )
+        if not held_refs:
+            continue
+        print(
+            f"backfill: duplicate group {group.key[0]!r}: "
+            f"{', '.join(group.refs)} stays held ({', '.join(held_refs)} held)",
+            file=out,
+        )
+        note(
+            {
+                "event": "backfill-duplicates",
+                "title": group.key[0],
+                "refs": list(group.refs),
+                "at": now,
+            }
+        )
+    summarize(released)
+    return released
+
+
 def _launching_pass(
     store,
     out,
@@ -8195,6 +9617,16 @@ def _launching_pass(
     project_budgets=None,
     read_starvation_path=None,
     pacer_starvation_path=None,
+    backfill_config=None,
+    backfill_day_path=None,
+    backfill_today=None,
+    worker_resumes=None,
+    worker_resume_max=None,
+    worker_resume_backoff_s=None,
+    worker_resume_state_path=None,
+    resume_worktree_of=None,
+    resume_git_run=None,
+    review_tip_of=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -8300,6 +9732,16 @@ def _launching_pass(
             project_budgets=project_budgets,
             read_starvation_path=read_starvation_path,
             pacer_starvation_path=pacer_starvation_path,
+            backfill_config=backfill_config,
+            backfill_day_path=backfill_day_path,
+            backfill_today=backfill_today,
+            worker_resumes=worker_resumes,
+            worker_resume_max=worker_resume_max,
+            worker_resume_backoff_s=worker_resume_backoff_s,
+            worker_resume_state_path=worker_resume_state_path,
+            resume_worktree_of=resume_worktree_of,
+            resume_git_run=resume_git_run,
+            review_tip_of=review_tip_of,
         )
     except BaseException as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
@@ -8410,6 +9852,16 @@ def _launching_pass_body(
     project_budgets=None,
     read_starvation_path=None,
     pacer_starvation_path=None,
+    backfill_config=None,
+    backfill_day_path=None,
+    backfill_today=None,
+    worker_resumes=None,
+    worker_resume_max=None,
+    worker_resume_backoff_s=None,
+    worker_resume_state_path=None,
+    resume_worktree_of=None,
+    resume_git_run=None,
+    review_tip_of=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -8856,6 +10308,10 @@ def _launching_pass_body(
     finished = resolve_finished(
         finished_for, authors, agent_states=agent_states, agent_tickets=agent_tickets
     )
+    if worker_resumes is None and worker_resume_state_path is not None:
+        worker_resumes = prune_worker_resumes(
+            load_worker_resumes(worker_resume_state_path), finished
+        )
     freed: dict = {}
     if agent_states is not None:
         try:
@@ -9057,6 +10513,9 @@ def _launching_pass_body(
             held_worktrees=held_worktrees,
             load_per_cpu=load_per_cpu,
             max_load_factor=max_load_factor,
+            worker_resumes=worker_resumes,
+            worker_resume_max=worker_resume_max,
+            worker_resume_backoff_s=worker_resume_backoff_s,
         )
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
@@ -9141,6 +10600,13 @@ def _launching_pass_body(
             area_rows=area_rows,
             area_configs=area_configs,
             idle=idle_projects(gated_rows, [project.name for project in registered]),
+            worker_resumes=worker_resumes,
+            worker_resume_max=worker_resume_max,
+            worker_resume_backoff_s=worker_resume_backoff_s,
+            worker_resume_state_path=worker_resume_state_path,
+            resume_worktree_of=resume_worktree_of,
+            resume_git_run=resume_git_run,
+            review_tip_of=review_tip_of,
         )
     except HubConfigError as problem:
         print(f"korapy drive: {problem}", file=err)
@@ -9203,6 +10669,31 @@ def _launching_pass_body(
         attention = drivestate.day_cap_attention(used=total, cap=day_cap, held=held)
         if attention is not None:
             print(f"korapy drive: {attention['detail']}", file=err)
+    run_backfill(
+        config=backfill_config,
+        items=_items,
+        gated=final_rows,
+        live_set=live_set,
+        limits=limits,
+        driven=driven,
+        hold_label=hold_label,
+        hold_labels=hold_labels,
+        branch_green=branch_green,
+        area_configs=area_configs,
+        tracker_factory=tracker_factory,
+        backfill_path=(
+            backfill_day_path if backfill_day_path is not None else drivestate.backfill_day_path()
+        ),
+        today=(
+            backfill_today
+            if backfill_today is not None
+            else (day_today if day_today is not None else drivestate._day_string(now))
+        ),
+        now=now,
+        out=out,
+        err=err,
+        note=note,
+    )
     skipped = _skipped_by_reason(journal if journal is not None else [])
     if starve_log is not None or starve_state is not None:
         try:
@@ -9421,6 +10912,16 @@ def run_pass(
     project_budgets=None,
     read_starvation_path=None,
     pacer_starvation_path=None,
+    backfill_config=None,
+    backfill_day_path=None,
+    backfill_today=None,
+    worker_resumes=None,
+    worker_resume_max=None,
+    worker_resume_backoff_s=None,
+    worker_resume_state_path=None,
+    resume_worktree_of=None,
+    resume_git_run=None,
+    review_tip_of=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -9462,6 +10963,20 @@ def run_pass(
     ({(repo, number): (agent id, role, outcome)} for the newest finished
     entry per ticket) feeds the reviewer and fix-round readiness
     alongside the same-pass capture, and the missing-record check.
+    `worker_resumes` (the `load_worker_resumes` map, or the
+    `worker_resume_state_path` file loaded and pruned against the
+    pass's finished entries when no map is threaded) bounds the
+    failed-worker resumes the gate diverts from the reviewer
+    takeover; `worker_resume_max` and `worker_resume_backoff_s`
+    (None reads the host settings) bound the attempts and the wait
+    between them. A failed-worker resume journals the ticket
+    worktree's uncommitted state through `resume_worktree_of`
+    ((repo, number, title) to the workdir, None skipping the journal
+    detail) and `resume_git_run` (the git runner, None reading the
+    host), relaunches the holder's session with the failure note, and
+    persists each attempt. `review_tip_of` ((repo, number, title) to
+    the (tip, base) shas, None skipping the check) refuses a reviewer
+    start while the branch has no pushed commit.
     `agent_roles` ({agent id: role} for visible
     entries) serializes a fix behind a reviewer holder; unknown
     holders proceed as before. `agent_tickets` ({agent id: (repo,
@@ -9655,6 +11170,12 @@ def run_pass(
             max_load_factor=max_load_factor,
             project_order=project_order,
             read_starvation_path=read_starvation_path,
+            worker_resumes=worker_resumes,
+            worker_resume_max=worker_resume_max,
+            worker_resume_backoff_s=worker_resume_backoff_s,
+            backfill_config=backfill_config,
+            backfill_day_path=backfill_day_path,
+            backfill_today=backfill_today,
             **args,
         )
     try:
@@ -9733,6 +11254,16 @@ def run_pass(
                 project_budgets=project_budgets,
                 read_starvation_path=read_starvation_path,
                 pacer_starvation_path=pacer_starvation_path,
+                backfill_config=backfill_config,
+                backfill_day_path=backfill_day_path,
+                backfill_today=backfill_today,
+                worker_resumes=worker_resumes,
+                worker_resume_max=worker_resume_max,
+                worker_resume_backoff_s=worker_resume_backoff_s,
+                worker_resume_state_path=worker_resume_state_path,
+                resume_worktree_of=resume_worktree_of,
+                resume_git_run=resume_git_run,
+                review_tip_of=review_tip_of,
                 **args,
             )
     except LockHeld as held:

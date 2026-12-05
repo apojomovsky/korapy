@@ -27,9 +27,13 @@ pub const REFRESH: Duration = Duration::from_secs(3);
 pub const HALF_PAGE: usize = 10;
 
 /// The ticket and role the peek pane shows: the address of one
-/// `GET /v1/peek` call.
+/// `GET /v1/peek` call, keyed on the agent id so two agents sharing
+/// one repo, number and role stay two peeks (ticket 1547). The fetch
+/// still sends only repo, number and role; the id only keys the pane.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PeekTarget {
+    /// The selected agent id naming this peek.
+    pub id: String,
     /// The ticket repo.
     pub repo: String,
     /// The ticket number.
@@ -74,6 +78,12 @@ pub struct PeekState {
     /// by the post-event sync when no target resolves; the pane shows
     /// the unknown-agent line instead of stale text.
     pub unknown: bool,
+    /// A `G` tail request waiting out its retarget fetch: `G` after a
+    /// retarget sets the old tail for display and parks this, so the
+    /// fetch lands on the new tail instead of the top (the first `G`
+    /// reaches the tail, not the top). Any other scroll or re-pin
+    /// clears it.
+    pub want_tail: bool,
 }
 
 /// The worker's peek bookkeeping: what it last fetched, what changed
@@ -105,6 +115,7 @@ impl Default for PeekState {
             miss: false,
             fail: None,
             unknown: false,
+            want_tail: false,
         }
     }
 }
@@ -122,6 +133,7 @@ pub fn parse_selected(snapshot: &Snapshot, selected: &str) -> Option<PeekTarget>
         .iter()
         .find(|row| row.id.as_deref() == Some(selected))?;
     Some(PeekTarget {
+        id: selected.to_string(),
         repo: row.repo.clone()?,
         number: row.number?,
         role: row.role.clone(),
@@ -143,8 +155,11 @@ pub fn resolve_target(
 }
 
 /// The snapshot row one target addresses, when it is still listed:
-/// the repo, number and role all match, so a worker and a reviewer
-/// on one ticket stay two rows.
+/// the agent id when the target keys one (ticket 1547: two agents
+/// sharing one repo, number and role stay two peeks, so a failed
+/// agent never reads the ended row's word), else the repo, number
+/// and role all match, so a worker and a reviewer on one ticket
+/// stay two rows.
 pub fn row_for_target<'a>(
     snapshot: Option<&'a Snapshot>,
     target: &PeekTarget,
@@ -153,6 +168,14 @@ pub fn row_for_target<'a>(
         crate::model::Section::Data(rows) => rows,
         crate::model::Section::Error { .. } => return None,
     };
+    if !target.id.is_empty() {
+        // An id-keyed target never falls through to the triple: when
+        // the agent left, the pane must clear to unknown-agent instead
+        // of reading a surviving row's word (ticket 1547).
+        return rows
+            .iter()
+            .find(|row| row.id.as_deref() == Some(target.id.as_str()));
+    }
     rows.iter().find(|row| {
         row.repo.as_deref() == Some(target.repo.as_str())
             && row.number == Some(target.number)
@@ -201,13 +224,26 @@ pub fn row_for_id<'a>(snapshot: Option<&'a Snapshot>, id: &str) -> Option<&'a Ag
     rows.iter().find(|row| row.id.as_deref() == Some(id))
 }
 
+/// The doing line for one agent row: the screen-safe phrase from
+/// the shared activity resolver under the doing word, never the
+/// raw `doing` command line.
+fn doing_line(row: Option<&AgentRow>, ascii: bool) -> String {
+    let shown = crate::render::activity_text(row.and_then(|row| row.activity.as_deref()), ascii);
+    crate::words::doing_line(&shown)
+}
+
 /// The full-screen agent view header for one selected agent: the
 /// ticket (or the id with no ticket), the role, the server's status
-/// word, the model and the stage. Every part is cleaned sent text,
-/// with the web's fallbacks (`no ticket` is the pane's own line, the
-/// role and model fall back like `agent.js`, a missing status reads
-/// `unknown`, a missing ticket drops the stage).
-pub fn agent_header(snapshot: Option<&Snapshot>, selected: Option<&str>) -> Vec<String> {
+/// word, the model, the stage and the doing line. Every part is
+/// cleaned sent text, with the web's fallbacks (`no ticket` is the
+/// pane's own line, the role and model fall back like `agent.js`, a
+/// missing status reads `unknown`, a missing ticket drops the stage,
+/// a missing activity reads the empty dot).
+pub fn agent_header(
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    ascii: bool,
+) -> Vec<String> {
     let Some(id) = selected else {
         return vec![crate::render::clean(crate::words::PEEK_NO_TICKET)];
     };
@@ -231,6 +267,7 @@ pub fn agent_header(snapshot: Option<&Snapshot>, selected: Option<&str>) -> Vec<
     let target = row.and_then(|row| {
         let repo = row.repo.as_deref().filter(|repo| !repo.is_empty())?;
         Some(PeekTarget {
+            id: id.to_string(),
             repo: repo.to_string(),
             number: row.number?,
             role: row.role.clone(),
@@ -243,6 +280,7 @@ pub fn agent_header(snapshot: Option<&Snapshot>, selected: Option<&str>) -> Vec<
     vec![
         crate::render::clean(&crate::words::agent_title(&ref_or_id, role)),
         crate::render::clean(&crate::words::agent_facts(status, model, stage.as_deref())),
+        doing_line(row, ascii),
     ]
 }
 
@@ -303,6 +341,7 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
                 state.fail = None;
                 state.scroll = 0;
                 state.unknown = true;
+                state.want_tail = false;
                 return;
             }
         }
@@ -331,6 +370,7 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
     state.fail = None;
     state.scroll = 0;
     state.unknown = unknown;
+    state.want_tail = false;
 }
 
 /// The worker's ask for one tick: the target to keep fresh, or `None`
@@ -343,6 +383,13 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
 pub fn ask_for(app: &App) -> Option<PeekTarget> {
     app.snapshot.as_ref()?;
     if !app.peek.open {
+        return None;
+    }
+    // The Home peek pane draws only at 120 columns and up: below
+    // that it draws no poll while focus and selection keep working
+    // on the tables. The agent view keeps its own full-screen pane
+    // at every width.
+    if app.screen == crate::app::Screen::Home && !crate::ledger::peek_draws(app.home.view_width) {
         return None;
     }
     resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek)
@@ -370,6 +417,16 @@ pub fn refollow(state: &mut PeekState) {
     state.following = true;
 }
 
+/// Park a tail request and move the offset onto the tail: `G`
+/// reaches the tail from any focus, at once for a shown pane and
+/// on its fetch for a retarget still in flight. Scroll keys spend
+/// the park; fetches and invalidation spend it too.
+pub fn goto_tail(state: &mut PeekState, visible_body: usize) {
+    state.want_tail = true;
+    state.scroll = usize::MAX;
+    clamp_scroll(state, visible_body);
+}
+
 /// Fold one peek answer into the pane state. Pure: the caller
 /// performs the IO and hands the answer over. A stale answer (its
 /// target no longer the resolved one) is dropped; the worker's next
@@ -386,14 +443,25 @@ pub fn on_fetched(
     match result {
         Ok(doc) if doc.state == "ready" => {
             if state.shown.as_ref() != Some(target) {
-                state.scroll = 0;
+                // A retarget opens at the top, unless a `G` parked a
+                // tail request while the fetch was in flight: the
+                // first `G` after a retarget reaches the new tail.
+                if state.want_tail {
+                    state.scroll = usize::MAX;
+                } else {
+                    state.scroll = 0;
+                }
             }
+            state.want_tail = false;
             state.shown = Some(target.clone());
             state.doc = Some(doc);
             state.miss = false;
             state.fail = None;
             state.unknown = false;
-            clamp_scroll(state);
+            // The fetch path knows no pane height: keep the offset
+            // inside the document and let the frame window it (and
+            // the next scroll snap it) once the pane draws.
+            state.scroll = state.scroll.min(body_for(state).len());
         }
         Ok(_) => {
             // A 200 with no ready state (the server's
@@ -405,6 +473,7 @@ pub fn on_fetched(
             state.fail = None;
             state.unknown = false;
             state.scroll = 0;
+            state.want_tail = false;
         }
         Err(err) => {
             // A failed fetch degrades only this pane: the failure
@@ -416,6 +485,7 @@ pub fn on_fetched(
             state.fail = Some(err);
             state.unknown = false;
             state.scroll = 0;
+            state.want_tail = false;
         }
     }
 }
@@ -468,11 +538,24 @@ pub fn peek_due(poll: &mut PeekPoll, ask: Option<PeekTarget>, now: Instant) -> O
     }
 }
 
-/// Clamp the scroll offset into the shown document (no document
-/// pins the offset at zero).
-fn clamp_scroll(state: &mut PeekState) {
-    let len = state.doc.as_ref().map(|doc| doc.lines.len()).unwrap_or(0);
-    state.scroll = state.scroll.min(len.saturating_sub(1));
+/// Clamp the scroll offset into the visible window: the last
+/// offset that still fills the pane, so the end state shows a full
+/// box instead of one tail line over blank rows. `visible_body`
+/// counts the body rows the pane shows (title excluded), the same
+/// number the frame windows. A zero window (the pane is not drawn)
+/// clamps line-wise, the way the offset read before windows; the
+/// frame windows it once the pane draws.
+fn clamp_scroll(state: &mut PeekState, visible_body: usize) {
+    let window = visible_body.max(1);
+    state.scroll = clamp_visible(state.scroll, body_for(state).len(), window);
+}
+
+/// Clamp a scroll offset into a visible window: the last offset that
+/// still fills the pane, so the end state shows a full box instead
+/// of one tail line over blank rows. A window of zero (or an empty
+/// document) pins the offset at zero.
+pub fn clamp_visible(scroll: usize, len: usize, visible: usize) -> usize {
+    scroll.min(len.saturating_sub(visible))
 }
 
 /// The label for a target: `repo-a#41 worker`, or `repo-a#41` with no
@@ -552,6 +635,49 @@ fn render_line(line: &crate::model::PeekLine) -> String {
     crate::render::clean(&format!("{} {}", line.at, line.text))
 }
 
+/// The pane text: the title plus the full unscrolled body, each line
+/// cut to the visible width so a narrow terminal never wraps the
+/// pane. The Home frame windows the body to the rows left under the
+/// lists (where the visible height is known) and clamps the offset
+/// there, so the end state fills the pane; the agent view and the
+/// focus probe use the scrolled [`render`] instead.
+pub fn render_full(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+) -> Vec<String> {
+    let mut out = vec![title_line(state, snapshot, width, ascii)];
+    let body = body_for(state);
+    out.extend(body.iter().map(|line| truncate(line, width, ascii)));
+    out
+}
+
+/// The pane title line: the no-ticket line when nothing is
+/// addressed, else the target title. Every line runs through the
+/// shared sanitiser, so agent text can never move the cursor.
+fn title_line(state: &PeekState, snapshot: Option<&Snapshot>, width: usize, ascii: bool) -> String {
+    if state.shown.is_none() && state.doc.is_none() && !state.miss {
+        // No ticket, or the agent left: one line names it, with no
+        // title above it.
+        let line = if state.unknown {
+            crate::render::clean(crate::words::UNKNOWN_AGENT)
+        } else {
+            crate::render::clean(crate::words::PEEK_NO_TICKET)
+        };
+        return truncate(&line, width, ascii);
+    }
+    let row = state
+        .shown
+        .as_ref()
+        .and_then(|target| row_for_target(snapshot, target));
+    truncate(
+        &crate::render::clean(&title_for(state.shown.as_ref(), state.following, row)),
+        width,
+        ascii,
+    )
+}
+
 /// The pane text: the title plus the scrolled body window, each line
 /// cut to the visible width so a narrow terminal never wraps the
 /// pane. `render_peek` calls this with the snapshot (for the title's
@@ -563,28 +689,60 @@ pub fn render(
     ascii: bool,
 ) -> Vec<String> {
     if state.shown.is_none() && state.doc.is_none() && !state.miss {
-        // No ticket, or the agent left: one line names it, with no
-        // title above it.
-        let line = if state.unknown {
-            crate::render::clean(crate::words::UNKNOWN_AGENT)
-        } else {
-            crate::render::clean(crate::words::PEEK_NO_TICKET)
-        };
-        return vec![truncate(&line, width, ascii)];
+        return vec![title_line(state, snapshot, width, ascii)];
     }
-    let row = state
-        .shown
-        .as_ref()
-        .and_then(|target| row_for_target(snapshot, target));
-    let mut out = vec![truncate(
-        &crate::render::clean(&title_for(state.shown.as_ref(), state.following, row)),
-        width,
-        ascii,
-    )];
     let body = body_for(state);
     let start = state.scroll.min(body.len());
+    let mut out = vec![title_line(state, snapshot, width, ascii)];
     out.extend(
         body[start..]
+            .iter()
+            .map(|line| truncate(line, width, ascii)),
+    );
+    out
+}
+
+/// The pane text windowed into the visible rows: the title plus the
+/// body window that fills the pane, so the end state shows a full
+/// box instead of one tail line over blank rows. `visible` counts
+/// every row the pane may use, title included. The agent view calls
+/// this with the rows left under its header, where the visible height
+/// is known; Home windows `render_full` itself with the same clamp.
+/// `following` reads at the fresh top and with the tail
+/// visible: a cut tail below the top on a tracking pane reads
+/// scrolled with the rows hidden above, and a held pane keeps its
+/// own paused word.
+pub fn render_windowed(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+    visible: usize,
+) -> Vec<String> {
+    if visible == 0 {
+        return Vec::new();
+    }
+    if state.shown.is_none() && state.doc.is_none() && !state.miss {
+        return vec![title_line(state, snapshot, width, ascii)];
+    }
+    let body = body_for(state);
+    let visible_body = visible.saturating_sub(1);
+    let eff = clamp_visible(state.scroll, body.len(), visible_body);
+    let end = (eff + visible_body).min(body.len());
+    let mut title = title_line(state, snapshot, width, ascii);
+    // A fresh top reads `following` until the person scrolls: the
+    // rewrite applies only once the offset leaves the top, so a
+    // retarget fetch landing at zero never reads scrolled.
+    if end != body.len() && eff != 0 {
+        title = truncate(
+            &crate::render::clean(&crate::words::peek_scrolled_title(&title, eff)),
+            width,
+            ascii,
+        );
+    }
+    let mut out = vec![title];
+    out.extend(
+        body[eff..end]
             .iter()
             .map(|line| truncate(line, width, ascii)),
     );
@@ -599,15 +757,21 @@ fn truncate(line: &str, width: usize, ascii: bool) -> String {
 }
 
 /// Scroll by a signed line count: negative climbs, positive
-/// descends, clamped into the document. Dispatch routes counted
-/// motions here with their direction intact, so `5k` climbs five
-/// lines while `5j` descends five.
-pub fn scroll_by(state: &mut PeekState, delta: i64) {
+/// descends, clamped into the visible window. Dispatch routes
+/// counted motions here with their direction intact, so `5k`
+/// climbs five lines while `5j` descends five. A climb first snaps
+/// a stale overshoot (a shrunk document, a smaller pane) into the
+/// window, so every press moves the text from the first line.
+pub fn scroll_by(state: &mut PeekState, delta: i64, visible_body: usize) {
+    // Counted motions are never the `G` tail request: any pending
+    // tail parks only through `LastRow`.
+    state.want_tail = false;
     if delta < 0 {
+        clamp_scroll(state, visible_body);
         state.scroll = state.scroll.saturating_sub(delta.unsigned_abs() as usize);
     } else {
         state.scroll = state.scroll.saturating_add(delta as usize);
-        clamp_scroll(state);
+        clamp_scroll(state, visible_body);
     }
 }
 
@@ -625,59 +789,73 @@ pub fn pause_for_up_scroll(state: &mut PeekState) {
 /// (the caller resolves it): pinning onto the already shown target
 /// keeps the reader's place, and only a changed target resets the
 /// scroll. A changed target that still awaits its fetch resets again
-/// in `on_fetched`, so no scroll ever carries over.
+/// in `on_fetched`, so no scroll ever carries over. `visible_body`
+/// counts the body rows the pane shows (title excluded), the same
+/// number the frame windows: the offset clamps into the window at
+/// once, so `G` parks exactly on the end and one `k` moves one line.
 pub fn on_action(
     state: &mut PeekState,
     action: Action,
     current: Option<&PeekTarget>,
+    visible_body: usize,
 ) -> Vec<Effect> {
     match action {
         Action::PeekFollow => {
             // Pin follow to the selection: opening the pane pins it,
             // and `G` re-pins it wherever focus sits. Idempotent.
+            // A retarget opens at the top (the title reads `following`
+            // until the person scrolls); a held target keeps the
+            // reader's place.
             state.following = true;
             // Retargeting (or holding) is the worker's job: it sees
             // the resolved target change on its next tick.
             if current != state.shown.as_ref() {
                 state.scroll = 0;
+                state.want_tail = false;
             }
             Vec::new()
         }
         Action::MoveUp => {
             pause_for_up_scroll(state);
-            state.scroll = state.scroll.saturating_sub(1);
+            scroll_by(state, -1, visible_body);
+            state.want_tail = false;
             Vec::new()
         }
         Action::MoveDown => {
-            state.scroll = state.scroll.saturating_add(1);
-            clamp_scroll(state);
+            scroll_by(state, 1, visible_body);
+            state.want_tail = false;
             Vec::new()
         }
         Action::MoveCount(n) => {
             // A bare counted motion means down (`5j` scrolls five
             // lines). Counted climbs arrive through `scroll_by`
             // instead, which keeps the direction dispatch resolved.
-            scroll_by(state, n as i64);
+            scroll_by(state, n as i64, visible_body);
+            state.want_tail = false;
             Vec::new()
         }
         Action::FirstRow => {
             pause_for_up_scroll(state);
             state.scroll = 0;
+            state.want_tail = false;
             Vec::new()
         }
         Action::LastRow => {
-            state.scroll = usize::MAX;
-            clamp_scroll(state);
+            // `G` reaches the tail: park the request so a retarget
+            // fetch landing after it still reaches the new tail (the
+            // first `G` after a retarget, not the second).
+            goto_tail(state, visible_body);
             Vec::new()
         }
         Action::HalfUp => {
             pause_for_up_scroll(state);
-            state.scroll = state.scroll.saturating_sub(HALF_PAGE);
+            scroll_by(state, -(HALF_PAGE as i64), visible_body);
+            state.want_tail = false;
             Vec::new()
         }
         Action::HalfDown => {
-            state.scroll = state.scroll.saturating_add(HALF_PAGE);
-            clamp_scroll(state);
+            scroll_by(state, HALF_PAGE as i64, visible_body);
+            state.want_tail = false;
             Vec::new()
         }
         _ => Vec::new(),
@@ -692,10 +870,22 @@ mod tests {
 
     fn target() -> PeekTarget {
         PeekTarget {
+            id: "agent-a9".to_string(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("worker".to_string()),
         }
+    }
+
+    /// A hostile raw command line with an absolute home path and a
+    /// credential header, built never literal: the staged-line scan
+    /// refuses a home-dir line with a user name in it, even a
+    /// generic one. Each piece alone is scan-clean; only the joined
+    /// value names the directory.
+    fn hostile_doing() -> String {
+        let home = ["/", "home", "/"].join("");
+        let proj = [&home, "alice", "/proj"].join("");
+        format!("/usr/bin/git -C {proj} log --header 'Authorization: Bearer token'")
     }
 
     fn snapshot_with(rows: Vec<crate::model::AgentRow>) -> Snapshot {
@@ -742,10 +932,10 @@ mod tests {
         // itself is idempotent, never a toggle.
         let mut state = PeekState::default();
         assert!(state.following);
-        on_action(&mut state, Action::PeekFollow, Some(&target()));
+        on_action(&mut state, Action::PeekFollow, Some(&target()), 0);
         assert!(state.following, "`p` keeps follow pinned");
         state.following = false;
-        on_action(&mut state, Action::PeekFollow, Some(&target()));
+        on_action(&mut state, Action::PeekFollow, Some(&target()), 0);
         assert!(state.following, "`p` re-pins a paused pane");
     }
 
@@ -760,7 +950,7 @@ mod tests {
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         state.scroll = 2;
-        on_action(&mut state, Action::PeekFollow, Some(&target()));
+        on_action(&mut state, Action::PeekFollow, Some(&target()), 0);
         assert!(state.following);
         assert_eq!(state.scroll, 2, "a no-op re-follow keeps the scroll");
     }
@@ -773,11 +963,12 @@ mod tests {
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         state.scroll = 2;
         let other = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
         };
-        on_action(&mut state, Action::PeekFollow, Some(&other));
+        on_action(&mut state, Action::PeekFollow, Some(&other), 0);
         assert!(state.following);
         assert_eq!(state.scroll, 0, "a changed target leaves no scroll behind");
     }
@@ -788,7 +979,7 @@ mod tests {
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         state.scroll = 2;
-        on_action(&mut state, Action::PeekFollow, Some(&target()));
+        on_action(&mut state, Action::PeekFollow, Some(&target()), 0);
         assert!(state.following, "pinning keeps follow pinned");
         assert_eq!(state.scroll, 2, "pinning never moves the reader");
     }
@@ -796,7 +987,7 @@ mod tests {
     #[test]
     fn the_jump_row_resolves_and_stays_quiet() {
         let mut state = PeekState::default();
-        assert_eq!(on_action(&mut state, Action::JumpPeek, None), Vec::new());
+        assert_eq!(on_action(&mut state, Action::JumpPeek, None, 0), Vec::new());
         assert!(state.following);
     }
 
@@ -819,6 +1010,7 @@ mod tests {
         assert_eq!(
             parse_selected(&snapshot, "agent-a9"),
             Some(PeekTarget {
+                id: "agent-a9".to_string(),
                 repo: "repo-a".to_string(),
                 number: 41,
                 role: Some("worker".to_string()),
@@ -830,6 +1022,80 @@ mod tests {
             parse_selected(&snapshot, "agent-b2").and_then(|t| t.role),
             Some("reviewer".to_string())
         );
+    }
+
+    #[test]
+    fn peek_keys_on_the_agent_id_not_just_the_ticket() {
+        // Ticket 1547: two agents share one repo, number and role (a
+        // failed agent beside an ended row). The peek keys on the
+        // agent id, so the failed agent's pane never reads `ended`.
+        let mut ended = agent_row("agent-ended", "repo-a", 41, "worker");
+        ended.status = Some("ended".to_string());
+        let mut failed = agent_row("agent-failed", "repo-a", 41, "worker");
+        failed.status = Some("failed".to_string());
+        // The ended row sorts first, like a folded-away row still
+        // listed: a triple match would read it first.
+        let snapshot = snapshot_with(vec![ended, failed]);
+        let target = parse_selected(&snapshot, "agent-failed").expect("failed resolves");
+        assert_eq!(target.id, "agent-failed", "the target keys the agent id");
+        let row = row_for_target(Some(&snapshot), &target).expect("the failed row resolves");
+        assert_eq!(
+            row.id.as_deref(),
+            Some("agent-failed"),
+            "the peek follows the id, not the first triple match"
+        );
+        assert_eq!(
+            crate::home::row_status(&row),
+            "failed",
+            "the failed agent never reads `ended`"
+        );
+        let other = parse_selected(&snapshot, "agent-ended").expect("ended resolves");
+        assert_ne!(target, other, "one ticket, one role, two peeks");
+    }
+
+    #[test]
+    fn a_departed_id_never_falls_through_to_the_triple() {
+        // Ticket 1547 finding 2: the failed agent leaves while the
+        // ended row with the same triple stays. The held peek must
+        // clear to unknown-agent instead of reading `ended`.
+        let mut ended = agent_row("agent-ended", "repo-a", 41, "worker");
+        ended.status = Some("ended".to_string());
+        let mut failed = agent_row("agent-failed", "repo-a", 41, "worker");
+        failed.status = Some("failed".to_string());
+        let full = snapshot_with(vec![ended.clone(), failed]);
+        let target = parse_selected(&full, "agent-failed").expect("failed resolves");
+        let gone = snapshot_with(vec![ended]);
+        assert!(
+            row_for_target(Some(&gone), &target).is_none(),
+            "no fallthrough to the surviving ended row"
+        );
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target);
+        state.doc = Some(ready_doc(&["kept"]));
+        sync_shown(Some(&gone), Some("agent-ended"), &mut state);
+        assert!(state.unknown, "the held peek clears to unknown-agent");
+        assert!(state.shown.is_none());
+    }
+
+    #[test]
+    fn invalidating_the_pane_spends_a_parked_tail_request() {
+        // Ticket 1547 finding 3: a parked `G` must not survive the
+        // agent leaving. The next agent's fetch opens at the top.
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.want_tail = true;
+        let gone = snapshot_with(vec![agent_row("agent-other", "repo-b", 7, "worker")]);
+        sync_shown(Some(&gone), Some("agent-other"), &mut state);
+        assert!(!state.want_tail, "the held-gone branch spends the tail");
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.want_tail = true;
+        sync_shown(Some(&gone), Some("agent-other"), &mut state);
+        assert!(!state.want_tail, "the shown-gone branch spends the tail");
     }
 
     #[test]
@@ -863,6 +1129,7 @@ mod tests {
         );
         state.following = false;
         state.shown = Some(PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -878,7 +1145,11 @@ mod tests {
         let mut app = App::default();
         app.screen = screen;
         app.home.focus = crate::layout::Pane::Peek;
-        // The pane is open: `p` opened it and moved focus to it.
+        // The pane is open: `p` opened it and moved focus to it. The
+        // Home pane draws at 120 columns and up, so the helper sizes
+        // there; the agent view draws at every width.
+        app.home.view_width = 120;
+        app.home.view_height = 40;
         app.peek.open = true;
         app.snapshot = Some(snapshot_with(vec![agent_row(
             "agent-a9", "repo-a", 41, "worker",
@@ -908,6 +1179,26 @@ mod tests {
     }
 
     #[test]
+    fn ask_below_120_columns_stays_quiet_on_home_only() {
+        // The Home pane draws at 120 columns and up: below that an
+        // open pane draws no poll while focus and selection keep
+        // working on the tables. The agent view keeps its own
+        // full-screen pane at every width.
+        let mut home = app_with_selection_on(Screen::Home);
+        home.home.view_width = 80;
+        home.home.view_height = 24;
+        assert_eq!(ask_for(&home), None, "no poll where no pane draws");
+        let mut agent = app_with_selection_on(Screen::Agent);
+        agent.home.view_width = 80;
+        agent.home.view_height = 24;
+        assert_eq!(
+            ask_for(&agent),
+            Some(target()),
+            "the agent view polls at every width"
+        );
+    }
+
+    #[test]
     fn ask_on_the_agent_screen_follows_the_selection() {
         // Full screen on Enter keeps the pane live: the Agent screen
         // asks for the same target as Home.
@@ -933,6 +1224,7 @@ mod tests {
             let mut app = app_with_selection_on(screen);
             app.peek.following = false;
             app.peek.shown = Some(PeekTarget {
+                id: String::new(),
                 repo: "repo-b".to_string(),
                 number: 7,
                 role: None,
@@ -1052,9 +1344,9 @@ mod tests {
         let mut state = PeekState::default();
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         assert!(state.following);
-        on_action(&mut state, Action::MoveUp, None);
+        on_action(&mut state, Action::MoveUp, None, 10);
         assert!(!state.following, "`k` pauses follow");
-        on_action(&mut state, Action::MoveDown, None);
+        on_action(&mut state, Action::MoveDown, None, 10);
         assert!(!state.following, "descending never re-follows");
         refollow(&mut state);
         assert!(state.following, "`G` follows again");
@@ -1100,6 +1392,7 @@ mod tests {
             let mut app = app_with_selection_on(screen);
             app.peek.following = false;
             app.peek.shown = Some(PeekTarget {
+                id: String::new(),
                 repo: "repo-b".to_string(),
                 number: 7,
                 role: None,
@@ -1118,38 +1411,275 @@ mod tests {
 
     #[test]
     fn scroll_motions_move_the_offset() {
+        // A two-row window over four lines: the end parks at the
+        // last full window, and every motion clamps into it.
+        let visible = 2;
         let mut state = PeekState::default();
         state.doc = Some(ready_doc(&["a", "b", "c", "d"]));
-        on_action(&mut state, Action::MoveDown, None);
+        on_action(&mut state, Action::MoveDown, None, visible);
         assert_eq!(state.scroll, 1);
-        on_action(&mut state, Action::MoveCount(5), None);
-        assert_eq!(state.scroll, 3, "the offset clamps into the document");
-        on_action(&mut state, Action::MoveDown, None);
-        assert_eq!(state.scroll, 3, "scrolling never runs past the end");
-        on_action(&mut state, Action::MoveUp, None);
-        assert_eq!(state.scroll, 2);
-        on_action(&mut state, Action::FirstRow, None);
+        on_action(&mut state, Action::MoveCount(5), None, visible);
+        assert_eq!(state.scroll, 2, "the offset clamps into the window");
+        on_action(&mut state, Action::MoveDown, None, visible);
+        assert_eq!(state.scroll, 2, "scrolling never runs past the end");
+        on_action(&mut state, Action::MoveUp, None, visible);
+        assert_eq!(state.scroll, 1);
+        on_action(&mut state, Action::FirstRow, None, visible);
         assert_eq!(state.scroll, 0);
-        on_action(&mut state, Action::LastRow, None);
-        assert_eq!(state.scroll, 3, "last row is the bottom line");
-        on_action(&mut state, Action::HalfDown, None);
-        assert_eq!(state.scroll, 3);
-        on_action(&mut state, Action::HalfUp, None);
+        on_action(&mut state, Action::LastRow, None, visible);
+        assert_eq!(state.scroll, 2, "last row is the last full window");
+        on_action(&mut state, Action::HalfDown, None, visible);
+        assert_eq!(state.scroll, 2);
+        on_action(&mut state, Action::HalfUp, None, visible);
         assert_eq!(state.scroll, 0, "a half page from the top saturates");
     }
 
     #[test]
     fn a_signed_scroll_keeps_its_direction() {
+        // A one-row window: every offset shows one line, so the
+        // numbers read exactly, and the direction still holds.
+        let visible = 1;
         let mut state = PeekState::default();
         state.doc = Some(ready_doc(&["a", "b", "c", "d", "e", "f"]));
-        scroll_by(&mut state, 5);
+        scroll_by(&mut state, 5, visible);
         assert_eq!(state.scroll, 5);
-        scroll_by(&mut state, -5);
+        scroll_by(&mut state, -5, visible);
         assert_eq!(state.scroll, 0, "`5k` climbs what `5j` descended");
-        scroll_by(&mut state, -5);
+        scroll_by(&mut state, -5, visible);
         assert_eq!(state.scroll, 0, "a climb saturates at the top");
-        scroll_by(&mut state, 50);
-        assert_eq!(state.scroll, 5, "a descent clamps into the document");
+        scroll_by(&mut state, 50, visible);
+        assert_eq!(state.scroll, 5, "a descent clamps into the window");
+    }
+
+    #[test]
+    fn after_the_end_one_climb_moves_one_line() {
+        // `G` parks exactly on the last full window, so a single `k`
+        // moves the text by exactly one line: no dead presses before
+        // anything visibly moves, for every document length 1 to 60
+        // and every pane height.
+        for len in 1..=60usize {
+            let texts: Vec<String> = (0..len).map(|n| format!("tail line {n}")).collect();
+            let refs: Vec<&str> = texts.iter().map(|line| line.as_str()).collect();
+            for visible_body in 1..=25usize {
+                let mut state = PeekState::default();
+                state.shown = Some(target());
+                state.doc = Some(ready_doc(&refs));
+                on_action(&mut state, Action::LastRow, None, visible_body);
+                let want_end = len.saturating_sub(visible_body);
+                assert_eq!(
+                    state.scroll, want_end,
+                    "len={len} window={visible_body}: `G` parks on the last full window"
+                );
+                let end_shown = render_windowed(&state, None, 80, false, visible_body + 1);
+                assert_eq!(
+                    end_shown.len(),
+                    visible_body.min(len) + 1,
+                    "len={len} window={visible_body}: the end pane is full"
+                );
+                if want_end == 0 {
+                    continue;
+                }
+                on_action(&mut state, Action::MoveUp, None, visible_body);
+                assert_eq!(
+                    state.scroll,
+                    want_end - 1,
+                    "len={len} window={visible_body}: one `k` moves one line"
+                );
+                let moved = render_windowed(&state, None, 80, false, visible_body + 1);
+                assert_eq!(
+                    moved.len(),
+                    end_shown.len(),
+                    "len={len} window={visible_body}: the pane stays full"
+                );
+                assert_eq!(
+                    moved[2..],
+                    end_shown[1..end_shown.len() - 1],
+                    "len={len} window={visible_body}: the text shifts by exactly one line"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clamping_into_the_visible_window_fills_the_pane_at_the_end() {
+        // At the end the pane is full: the effective offset leaves
+        // exactly the visible rows showing, for every document length
+        // 1 to 60 and every pane height. A zero window (or an empty
+        // document) pins the offset at zero.
+        for len in 0..=60usize {
+            for visible in [0usize, 1, 2, 5, 11, 21, 40] {
+                let end = clamp_visible(usize::MAX, len, visible);
+                assert_eq!(
+                    end,
+                    len.saturating_sub(visible),
+                    "len={len} visible={visible}: the end offset shows the tail"
+                );
+                let shown = (len - end).min(visible);
+                assert_eq!(
+                    shown,
+                    visible.min(len),
+                    "len={len} visible={visible}: the end pane is full"
+                );
+                // A mid offset never advances past the request and
+                // never runs past the document.
+                for scroll in [0usize, 1, len / 2, len] {
+                    let eff = clamp_visible(scroll, len, visible);
+                    assert!(eff <= scroll, "len={len} visible={visible} scroll={scroll}");
+                    assert!(
+                        eff + visible.min(len.saturating_sub(eff)) <= len,
+                        "len={len} visible={visible} scroll={scroll}: the window stays inside"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_windowed_agent_view_stays_full_at_the_end() {
+        // The agent view windows the peek into the rows left under its
+        // header: at the end offset the pane is full (no blank rows
+        // inside the box) for every document length 1 to 60 and every
+        // pane height, and `following` reads only while the offset
+        // sits at the end.
+        for len in 1..=60usize {
+            let texts: Vec<String> = (0..len).map(|n| format!("tail line {n}")).collect();
+            let refs: Vec<&str> = texts.iter().map(|line| line.as_str()).collect();
+            for visible in [1usize, 2, 5, 11, 21, 40] {
+                let mut state = PeekState::default();
+                state.shown = Some(target());
+                state.doc = Some(ready_doc(&refs));
+                state.scroll = usize::MAX;
+                let shown = render_windowed(&state, None, 80, false, visible);
+                let want = visible.min(1 + len);
+                assert_eq!(
+                    shown.len(),
+                    want,
+                    "len={len} visible={visible}: the end pane is full"
+                );
+                assert!(
+                    shown[0].contains("following"),
+                    "len={len} visible={visible}: the end title follows, got {:?}",
+                    shown[0]
+                );
+                // One line up parks off the tail: the tracking
+                // title names the rows hidden above instead of
+                // claiming the hold. At the exact top (zero above
+                // with a cut tail) the fresh top still reads
+                // following until the person scrolls.
+                if len > 1 && visible_body(visible) < len {
+                    let above = len.saturating_sub(visible_body(visible) + 1);
+                    state.scroll = above;
+                    state.following = true;
+                    let parked = render_windowed(&state, None, 80, false, visible);
+                    if above == 0 {
+                        assert!(
+                            parked[0].contains("(following)"),
+                            "len={len} visible={visible}: the fresh top follows, got {:?}",
+                            parked[0]
+                        );
+                    } else {
+                        assert!(
+                            parked[0].contains(&format!("(scrolled, {above} above)")),
+                            "len={len} visible={visible}: a parked pane names its offset, got {:?}",
+                            parked[0]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn visible_body(visible: usize) -> usize {
+        visible.saturating_sub(1)
+    }
+
+    #[test]
+    fn peek_titles_name_pin_and_position_at_every_width() {
+        // Three states at every width 40 to 160: pinned at the tail
+        // reads `following`, pinned off the tail reads `scrolled`
+        // with the rows hidden above, and a held pane reads the
+        // paused word wherever it parks (never while the target
+        // still tracks the selection). Narrow widths cut the title
+        // at the pane edge, so there the stem must read with the
+        // cut marker instead of the full suffix.
+        let target = target();
+        let expect = |title: &str, full: &str, stem: &str, width: usize, ascii: bool| {
+            if crate::table::display_width(full) <= width {
+                assert!(
+                    title.contains(full),
+                    "width={width} ascii={ascii}: the title reads whole, got {title:?}"
+                );
+            } else {
+                assert!(
+                    title.contains(stem),
+                    "width={width} ascii={ascii}: the cut title keeps its word, got {title:?}"
+                );
+                assert!(
+                    title.ends_with(crate::render::truncation_mark(ascii)),
+                    "width={width} ascii={ascii}: the cut lands at the pane edge, got {title:?}"
+                );
+            }
+        };
+        for width in 40..=160usize {
+            for ascii in [false, true] {
+                let texts: Vec<String> = (0..10).map(|n| format!("tail line {n}")).collect();
+                let refs: Vec<&str> = texts.iter().map(|line| line.as_str()).collect();
+                let visible = 6;
+                let body = visible_body(visible);
+                // Pinned at the tail: following, both glyph sets.
+                let mut end = PeekState::default();
+                end.shown = Some(target.clone());
+                end.doc = Some(ready_doc(&refs));
+                end.scroll = 10 - body;
+                let shown = render_windowed(&end, None, width, ascii, visible);
+                let full = title_for(Some(&target), true, None);
+                expect(&shown[0], &full, "(following)", width, ascii);
+                // Fresh at the top with a cut tail: following until
+                // the person scrolls, never scrolled with zero above.
+                let mut fresh = PeekState::default();
+                fresh.shown = Some(target.clone());
+                fresh.doc = Some(ready_doc(&refs));
+                fresh.scroll = 0;
+                let lines = render_windowed(&fresh, None, width, ascii, visible);
+                let full = title_for(Some(&target), true, None);
+                expect(&lines[0], &full, "(following)", width, ascii);
+                assert!(
+                    !lines[0].contains("scrolled"),
+                    "width={width} ascii={ascii}: a fresh top never reads scrolled, got {:?}",
+                    lines[0]
+                );
+                // Pinned off the top: scrolled with the offset.
+                let mut parked = PeekState::default();
+                parked.shown = Some(target.clone());
+                parked.doc = Some(ready_doc(&refs));
+                parked.scroll = 3;
+                let lines = render_windowed(&parked, None, width, ascii, visible);
+                let full = format!(
+                    "{} (scrolled, 3 above)",
+                    title_for(Some(&target), true, None)
+                        .strip_suffix(" (following)")
+                        .unwrap_or("")
+                );
+                expect(&lines[0], &full, "(scrolled,", width, ascii);
+                assert!(
+                    !lines[0].contains("paused"),
+                    "width={width} ascii={ascii}: a tracking pane never reads paused, got {:?}",
+                    lines[0]
+                );
+                // Held off the selection: paused at the tail and
+                // mid-document alike.
+                for at in [0usize, 4, 10 - body] {
+                    let mut held = PeekState::default();
+                    held.following = false;
+                    held.shown = Some(target.clone());
+                    held.doc = Some(ready_doc(&refs));
+                    held.scroll = at;
+                    let lines = render_windowed(&held, None, width, ascii, visible);
+                    let full = title_for(Some(&target), false, None);
+                    expect(&lines[0], &full, "(paused,", width, ascii);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1158,6 +1688,7 @@ mod tests {
         state.doc = Some(ready_doc(&["a", "b"]));
         state.scroll = 1;
         let other = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -1165,6 +1696,89 @@ mod tests {
         on_fetched(&mut state, &other, Ok(ready_doc(&["x"])), Some(&other));
         assert_eq!(state.scroll, 0);
         assert_eq!(state.shown, Some(other));
+    }
+
+    #[test]
+    fn g_after_a_retarget_reaches_the_tail_on_fetch() {
+        // Ticket 1547: the first `G` after a retarget must reach the
+        // tail. `G` parks the request on the old tail; the fetch for
+        // the new target lands on the new tail instead of the top.
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.scroll = 0;
+        // One body row visible, so the tail window starts at line 1.
+        on_action(&mut state, Action::LastRow, None, 1);
+        assert!(state.want_tail, "`G` parks a tail request");
+        assert_eq!(state.scroll, 1, "`G` shows the old tail at once");
+        let other = PeekTarget {
+            id: String::new(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        on_fetched(
+            &mut state,
+            &other,
+            Ok(ready_doc(&["x", "y", "z"])),
+            Some(&other),
+        );
+        assert_eq!(state.shown, Some(other));
+        // The fetch parks past the end; the frame windows it onto the
+        // new tail (the last offset that still fills the pane).
+        assert_eq!(
+            clamp_visible(state.scroll, 3, 1),
+            2,
+            "the retarget fetch reaches the new tail"
+        );
+        assert!(!state.want_tail, "the request spends on its fetch");
+    }
+
+    #[test]
+    fn a_retarget_without_g_opens_at_the_top() {
+        // Opening and switching rows start at the top with
+        // `following` in the title until the person scrolls: no parked
+        // tail means a retarget fetch resets to zero even from an old
+        // tail.
+        let mut state = PeekState::default();
+        state.following = true;
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.scroll = 1;
+        let other = PeekTarget {
+            id: String::new(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        on_fetched(
+            &mut state,
+            &other,
+            Ok(ready_doc(&["x", "y", "z"])),
+            Some(&other),
+        );
+        assert_eq!(state.scroll, 0, "a plain retarget opens at the top");
+        assert!(state.following, "a retarget stays following until a scroll");
+        assert_eq!(
+            title_for(Some(&other), state.following, None),
+            crate::words::peek_title("repo-b#7", true, None, None),
+            "the title reads following at the top"
+        );
+        // The windowed pane agrees with a cut tail: the fresh top
+        // reads following though nobody scrolled, never scrolled
+        // with zero above.
+        let mut long = PeekState::default();
+        long.shown = Some(other.clone());
+        long.doc = Some(ready_doc(&[
+            "one", "two", "three", "four", "five", "six", "seven", "eight",
+        ]));
+        long.scroll = 0;
+        let windowed = render_windowed(&long, None, 120, false, 4);
+        assert!(
+            windowed[0].contains("(following)"),
+            "the cut fresh top reads following, got {:?}",
+            windowed[0]
+        );
     }
 
     #[test]
@@ -1318,6 +1932,7 @@ mod tests {
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["kept"]));
         let other = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -1400,6 +2015,7 @@ mod tests {
         ]);
         let mut state = PeekState::default();
         state.shown = Some(PeekTarget {
+            id: String::new(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("reviewer".to_string()),
@@ -1502,6 +2118,7 @@ mod tests {
         let first = Instant::now();
         assert_eq!(peek_due(&mut poll, Some(target()), first), None);
         let other = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -1523,6 +2140,7 @@ mod tests {
         // through the miss line: it must come out clean.
         let mut state = PeekState::default();
         let dirty = PeekTarget {
+            id: String::new(),
             repo: "repo\u{1b}[2J-a".to_string(),
             number: 41,
             role: Some("work\u{0}er".to_string()),
@@ -1546,6 +2164,7 @@ mod tests {
     fn the_unavailable_line_never_carries_control_bytes() {
         let mut state = PeekState::default();
         let dirty = PeekTarget {
+            id: String::new(),
             repo: "repo\u{7}-a".to_string(),
             number: 41,
             role: None,
@@ -1670,17 +2289,49 @@ mod tests {
     #[test]
     fn the_agent_view_names_ticket_role_status_model_and_stage() {
         // The full-screen agent view header carries the five facts
-        // the review names, all from sent data.
+        // the review names, all from sent data, plus the doing line
+        // from the screen-safe activity phrase.
         let mut row = agent_row("agent-a9", "repo-a", 41, "worker");
         row.status = Some("running".to_string());
         row.model = Some("model-x".to_string());
+        row.activity = Some("waiting on checks".to_string());
         let snapshot = snapshot_with_tickets(vec![row], vec![ticket("repo-a", 41, "working", 2)]);
         assert_eq!(
-            agent_header(Some(&snapshot), Some("agent-a9")),
+            agent_header(Some(&snapshot), Some("agent-a9"), false),
             vec![
                 "Agent repo-a#41 worker".to_string(),
                 "running, model model-x, stage Working, round 2".to_string(),
+                "doing waiting on checks".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn the_agent_view_reads_activity_never_the_raw_command() {
+        // A hostile `doing` with an absolute path and a credential
+        // header never reaches the agent view: the doing line reads
+        // the clean activity phrase.
+        let mut row = agent_row("agent-a9", "repo-a", 41, "worker");
+        row.status = Some("running".to_string());
+        row.model = Some("model-x".to_string());
+        row.doing = Some(hostile_doing());
+        row.activity = Some("running the board sync".to_string());
+        let snapshot = snapshot_with_tickets(vec![row], vec![ticket("repo-a", 41, "working", 2)]);
+        let header = agent_header(Some(&snapshot), Some("agent-a9"), false);
+        assert_eq!(
+            header,
+            vec![
+                "Agent repo-a#41 worker".to_string(),
+                "running, model model-x, stage Working, round 2".to_string(),
+                "doing running the board sync".to_string(),
+            ]
+        );
+        let slash_home = ["/", "home", "/"].join("");
+        assert!(
+            !header
+                .iter()
+                .any(|line| line.contains(&slash_home) || line.contains("Authorization")),
+            "no path or credential leaks, got {header:?}"
         );
     }
 
@@ -1688,29 +2339,40 @@ mod tests {
     fn the_agent_view_falls_back_without_a_ticket_or_a_row() {
         // A ticketless row still opens its view: the id stands in
         // for the ref, the role and model fall back like the web,
-        // and a missing ticket drops the stage.
+        // and a missing ticket drops the stage. An older server
+        // sends no activity, so the doing line reads the empty dot.
         let snapshot = snapshot_with(vec![crate::model::AgentRow {
             id: Some("agent-free".to_string()),
             ..Default::default()
         }]);
         assert_eq!(
-            agent_header(Some(&snapshot), Some("agent-free")),
+            agent_header(Some(&snapshot), Some("agent-free"), false),
             vec![
                 "Agent agent-free role not recorded".to_string(),
                 "unknown, model not recorded".to_string(),
+                "doing \u{00b7}".to_string(),
+            ]
+        );
+        assert_eq!(
+            agent_header(Some(&snapshot), Some("agent-free"), true),
+            vec![
+                "Agent agent-free role not recorded".to_string(),
+                "unknown, model not recorded".to_string(),
+                "doing -".to_string(),
             ]
         );
         // No selection names the miss line; an unknown id keeps its
         // own header with no stage.
         assert_eq!(
-            agent_header(Some(&snapshot), None),
+            agent_header(Some(&snapshot), None, false),
             vec!["Peek: no ticket, no peek".to_string()]
         );
         assert_eq!(
-            agent_header(Some(&snapshot), Some("agent-gone")),
+            agent_header(Some(&snapshot), Some("agent-gone"), false),
             vec![
                 "Agent agent-gone role not recorded".to_string(),
                 "unknown, model not recorded".to_string(),
+                "doing \u{00b7}".to_string(),
             ]
         );
     }

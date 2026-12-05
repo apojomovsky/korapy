@@ -254,6 +254,17 @@ pub struct AgentRow {
     pub idle_s: Option<IdleS>,
     #[serde(default)]
     pub doing: Option<String>,
+    /// The screen-safe phrase (new in schema 13): the tool or verb
+    /// plus a basename, never a path or a credential. The web list,
+    /// the web agent pane and the text snapshot all read this;
+    /// nothing renders `doing` raw.
+    #[serde(default)]
+    pub activity: Option<String>,
+    /// Who started the agent (new in schema 13): `loop`,
+    /// `coordinator` or `hand`. Absent when the entry predates the
+    /// record, so absent always means unknown.
+    #[serde(default)]
+    pub started_by: Option<String>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default, deserialize_with = "de_opt_f64")]
@@ -269,6 +280,14 @@ pub struct AgentRow {
     /// as no reading until the server sends it.
     #[serde(default)]
     pub status: Option<String>,
+    /// The long-runner typical time in seconds (new in schema 13):
+    /// null when no history and no usable unit limit judged the run.
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub typical_s: Option<f64>,
+    /// Whether the run has run unusually long (new in schema 13).
+    /// Absent on older schemas.
+    #[serde(default)]
+    pub long: Option<bool>,
 }
 
 /// The needs-you verdict: counts and one plain sentence.
@@ -282,6 +301,17 @@ pub struct Verdict {
     pub waiting: Option<u32>,
     #[serde(default)]
     pub held: Option<u32>,
+}
+
+/// One decision option from the server's Options-block parse.
+#[derive(Debug, Clone, Deserialize, PartialEq, Default)]
+pub struct DecisionOption {
+    #[serde(default)]
+    pub number: Option<i64>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub recommended: Option<bool>,
 }
 
 /// One needs-you item in the order sent.
@@ -303,6 +333,21 @@ pub struct NeedsYouItem {
     pub since: Option<f64>,
     #[serde(default)]
     pub link: Option<String>,
+    /// The ticket URL the server sends (the snapshot-fields
+    /// addition): the forge address of the ticket, shown as
+    /// `Ticket URL:` and yanked by `y`. Absent on older schemas;
+    /// the dashboard route below it still reads.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The parsed Options block on decision items, in block order;
+    /// empty on label-sourced decisions and on every other kind.
+    /// Absent on older schemas.
+    #[serde(default)]
+    pub options: Vec<DecisionOption>,
+    /// Data problems the block carried (an extra recommended marker,
+    /// options past the sixth): empty when the block parsed clean.
+    #[serde(default)]
+    pub options_problems: Vec<String>,
 }
 
 /// The `needs_you` section: items plus the verdict.
@@ -488,6 +533,12 @@ pub struct Snapshot {
     pub drive: Option<Section<serde_json::Value>>,
     #[serde(default)]
     pub tickets: Option<Section<serde_json::Value>>,
+    /// The pipeline counts (schema 12): the stage totals plus the
+    /// per-project counts, computed once on the server. Absent on
+    /// older schemas; the error variant when the tickets rows never
+    /// built.
+    #[serde(default)]
+    pub pipeline: Option<Section<serde_json::Value>>,
     #[serde(default)]
     pub projects: Option<Section<serde_json::Value>>,
     #[serde(default)]
@@ -502,9 +553,12 @@ pub struct Snapshot {
     pub holds: Option<Holds>,
     #[serde(default)]
     pub limits: Option<Limits>,
-    /// Carried but never shown in version 1.
+    /// The role and status counts (new in schema 13): the tallies
+    /// the server computed once over the agent rows. Panes read
+    /// this field instead of counting rows. The error variant when
+    /// the agents rows never built.
     #[serde(default)]
-    pub activity: Option<serde_json::Value>,
+    pub agents_summary: Option<Section<serde_json::Value>>,
     #[serde(default)]
     pub peek: Option<serde_json::Value>,
 }
@@ -522,6 +576,8 @@ impl Snapshot {
             "disk" => matches!(self.disk, Some(Section::Error { .. })),
             "drive" => matches!(self.drive, Some(Section::Error { .. })),
             "tickets" => matches!(self.tickets, Some(Section::Error { .. })),
+            "agents_summary" => matches!(self.agents_summary, Some(Section::Error { .. })),
+            "pipeline" => matches!(self.pipeline, Some(Section::Error { .. })),
             "projects" => matches!(self.projects, Some(Section::Error { .. })),
             "needs_you" => matches!(self.needs_you, Some(Section::Error { .. })),
             _ => false,
@@ -651,6 +707,43 @@ mod tests {
     }
 
     #[test]
+    fn schema_thirteen_row_fields_land_on_the_row() {
+        let doc: Snapshot = serde_json::from_str(&fixture_text()).expect("fixture deserializes");
+        let agents = match doc.agents.as_ref().expect("agents present") {
+            Section::Data(rows) => rows.clone(),
+            Section::Error { .. } => panic!("agents must not error on the fixture"),
+        };
+        assert_eq!(agents[0].activity.as_deref(), Some("waiting on checks"));
+        assert_eq!(agents[0].started_by.as_deref(), Some("loop"));
+        assert_eq!(agents[0].typical_s, None);
+        assert_eq!(agents[0].long, Some(false));
+        assert_eq!(agents[1].started_by.as_deref(), Some("hand"));
+        assert_eq!(agents[2].started_by.as_deref(), Some("coordinator"));
+        // The last fixture row predates the starter record: absent
+        // reads as unknown, never as a guessed word.
+        assert_eq!(agents[4].started_by, None);
+        let summary = match doc.agents_summary.as_ref().expect("agents_summary present") {
+            Section::Data(value) => value.clone(),
+            Section::Error { .. } => panic!("agents_summary must not error on the fixture"),
+        };
+        assert_eq!(summary["by_role"]["worker"], serde_json::json!(2));
+        assert_eq!(summary["by_role"]["reviewer"], serde_json::json!(1));
+        assert_eq!(summary["by_status"]["running"], serde_json::json!(2));
+        assert_eq!(summary["by_status"]["lost"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn an_agents_summary_error_reads_as_that_variant() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fixture_text()).expect("fixture parses");
+        value["agents_summary"] = serde_json::json!({"error": "boom"});
+        let doc: Snapshot = serde_json::from_value(value).expect("error shape parses");
+        assert!(doc.section_is_error("agents_summary"));
+        let plain: Snapshot = serde_json::from_str(&fixture_text()).expect("fixture parses");
+        assert!(!plain.section_is_error("agents_summary"));
+    }
+
+    #[test]
     fn unknown_fields_are_ignored() {
         let mut value: serde_json::Value =
             serde_json::from_str(&fixture_text()).expect("fixture parses");
@@ -685,6 +778,7 @@ mod tests {
             "disk",
             "drive",
             "tickets",
+            "pipeline",
             "projects",
             "needs_you",
         ] {

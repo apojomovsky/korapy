@@ -402,6 +402,43 @@ class RoleTest(RegistryCase):
         self.assertEqual(self.entry()["model"], "m2")
 
 
+class StartedByTest(RegistryCase):
+    def test_the_starter_is_recorded_and_reads_back(self):
+        self.register(started_by="loop")
+        self.assertEqual(self.entry()["started_by"], "loop")
+        self.register("w1", started_by="coordinator")
+        self.assertEqual(self.entry("w1")["started_by"], "coordinator")
+        self.register("h1", started_by="hand")
+        self.assertEqual(self.entry("h1")["started_by"], "hand")
+
+    def test_no_starter_reads_as_none(self):
+        self.register()
+        self.assertIsNone(self.entry()["started_by"])
+
+    def test_an_unknown_starter_is_refused(self):
+        for bad in ("person", "", "LOOP", True, 123):
+            with self.subTest(bad=bad), self.assertRaises(reg.RegistryError):
+                self.register(started_by=bad)
+
+    def test_reregister_without_a_starter_keeps_it(self):
+        self.register(started_by="loop")
+        self.register(now=T0 + 10)
+        self.assertEqual(self.entry()["started_by"], "loop")
+
+    def test_reregister_with_a_starter_replaces_it(self):
+        self.register(started_by="loop")
+        self.register(started_by="hand", now=T0 + 10)
+        self.assertEqual(self.entry()["started_by"], "hand")
+
+    def test_a_fresh_run_after_done_starts_without_a_starter(self):
+        self.register(started_by="loop")
+        reg.done("a1", now=T0 + 10, path=self.path)
+        self.register(now=T0 + 20)
+        found = self.entry()
+        self.assertIsNone(found["started_by"])
+        self.assertEqual(found["started_at"], T0 + 20)
+
+
 class ProfileFieldTest(RegistryCase):
     def test_the_profile_is_recorded_and_reads_back(self):
         self.register(profile="fast")
@@ -501,6 +538,19 @@ class BusyCommandTest(unittest.TestCase):
         self.assertIsNone(reg.busy_command(procs, 900, prev=("hot", T0 - 300), now=T0))
         self.assertIsNone(reg.busy_command(procs, 900, prev=(100.0, T0 - 300), now=None))
 
+    def test_cpu_advance_rejects_a_sample_older_than_the_stale_window(self):
+        procs = [self.proc(2000, cpu_s=300.0)]
+        self.assertIsNone(
+            reg.busy_command(procs, 900, prev=(100.0, T0 - 3600), now=T0, stale_s=600)
+        )
+        got = reg.busy_command(procs, 900, prev=(100.0, T0 - 300), now=T0, stale_s=600)
+        self.assertEqual(got, {"name": "make check", "age_s": 2000, "pid": 101})
+
+    def test_cpu_advance_without_a_bound_keeps_any_age_sample(self):
+        procs = [self.proc(2000, cpu_s=300.0)]
+        got = reg.busy_command(procs, 900, prev=(100.0, T0 - 3600), now=T0)
+        self.assertEqual(got, {"name": "make check", "age_s": 2000, "pid": 101})
+
     def test_cold_old_child_is_idle(self):
         self.assertIsNone(reg.busy_command([self.proc(2000, cpu_s=1)], 900))
 
@@ -575,6 +625,23 @@ class UnitLivenessTest(RegistryCase):
         old = {"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}
         trees = {self.UNIT: self.tree(procs=[old])}
         self.assertEqual(self.states(T0 + 900, trees=trees), {self.UNIT: reg.LIVE})
+
+    def test_advancing_cpu_from_a_sample_older_than_stale_stays_stale(self):
+        self.register_unit()
+        stamped = reg.record_tree_cpu(
+            reg.load_all(self.path),
+            {
+                self.UNIT: self.tree(
+                    procs=[{"pid": 101, "age_s": 1100.0, "cpu_s": 100.0, "argv": ["make", "check"]}]
+                )
+            },
+            T0,
+            path=self.path,
+        )
+        self.assertEqual(stamped, 1)
+        old = {"pid": 101, "age_s": 2000.0, "cpu_s": 300.0, "argv": ["make", "check"]}
+        trees = {self.UNIT: self.tree(procs=[old])}
+        self.assertEqual(self.states(T0 + 900, trees=trees), {self.UNIT: reg.STALE})
 
     def test_recorded_watermark_survives_reregister_but_not_a_fresh_run(self):
         self.register_unit()

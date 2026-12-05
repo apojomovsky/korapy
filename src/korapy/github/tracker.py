@@ -20,7 +20,7 @@ from korapy.github.gh import (
     is_rate_limited,
     retry_after_s,
 )
-from korapy.tracker import NEEDS_DECISION, PRIORITIES, PRIORITY_PREFIX, RESEARCHED
+from korapy.tracker import HOLD_LABEL, NEEDS_DECISION, PRIORITIES, PRIORITY_PREFIX, RESEARCHED
 
 #: One page of the issues feed; the maximum the endpoint serves.
 PER_PAGE: int = 100
@@ -189,6 +189,25 @@ def _parse_merged_at(payload):
         return iface.parse_cursor(text)
     except iface.TrackerError:
         raise _fail(f"bad merged_at {text!r}") from None
+
+
+def _parse_created_at(payload):
+    """Epoch seconds of the ticket's creation, else 0.0.
+
+    A missing or null ``created_at`` reads as unknown (the timeline
+    then leaves the filed time out); anything else short of a
+    timestamp is a ``TrackerError``, never a guess. Same payload,
+    same call: no new read.
+    """
+    text = payload.get("created_at")
+    if text is None:
+        return 0.0
+    if not isinstance(text, str):
+        raise _fail(f"bad created_at {text!r}")
+    try:
+        return iface.parse_cursor(text)
+    except iface.TrackerError:
+        raise _fail(f"bad created_at {text!r}") from None
 
 
 def _parse_names(entries, field):
@@ -388,6 +407,7 @@ class GithubTracker:
             raise _fail(f"bad url {url!r}")
         updated_at = _parse_updated(payload.get("updated_at"))
         merged_at = _parse_merged_at(payload)
+        created_at = _parse_created_at(payload)
         milestone_title, milestone_due, milestone_closed = milestone_info_of(payload)
         return iface.TrackerItem(
             repo=repo,
@@ -403,6 +423,7 @@ class GithubTracker:
             url=url,
             updated_at=updated_at,
             merged_at=merged_at,
+            created_at=created_at,
             from_fork=(self._from_fork(repo, number) if forks else False)
             if kind == "pr"
             else False,
@@ -739,17 +760,19 @@ class GithubTracker:
         except Exception as err:
             raise self._write_error(err) from err
 
-    def remove_label(self, repo: str, number: int, label: str) -> None:
-        """Remove the one decision label through the issues-labels endpoint.
+    def remove_label(self, repo: str, number: int, label: str, *, hold_label=None) -> None:
+        """Remove one loop-owned label through the issues-labels endpoint.
 
-        Only ``NEEDS_DECISION`` is accepted; there is no general label
-        write, so any other name is refused with ``ValueError`` and no
-        ``gh`` call runs. A removal for a label the item does not carry
-        answers 404 and reads as done; anything else fails closed
-        through ``_write_error``.
+        Only ``NEEDS_DECISION`` and the resolved hold label (``hold_label``,
+        None reading as the default) are accepted; there is no general
+        label write, so any other name is refused with ``ValueError``
+        and no ``gh`` call runs. A removal for a label the item does
+        not carry answers 404 and reads as done; anything else fails
+        closed through ``_write_error``.
         """
-        if label != NEEDS_DECISION:
-            raise ValueError(f"refusing to remove non-decision label {label!r}")
+        want_hold = hold_label if isinstance(hold_label, str) and hold_label else HOLD_LABEL
+        if label != NEEDS_DECISION and label != want_hold:
+            raise ValueError(f"refusing to remove non-loop label {label!r}")
         try:
             self._run(
                 [

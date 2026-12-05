@@ -353,6 +353,11 @@ def _migrate_6_to_7(conn):
 _VACUUM_TARGET_TAKEN_CODES = frozenset({1, 14})
 
 
+def _vacuum_message_taken(err):
+    """Whether ``err`` says the ``VACUUM INTO`` target name is taken."""
+    return "already exists" in str(err).lower()
+
+
 def _vacuum_target_taken(err):
     """Whether ``err`` lost a backup-name race against a concurrent opener.
 
@@ -361,9 +366,28 @@ def _vacuum_target_taken(err):
     lands on the code. The attribute is missing on hand-built errors,
     so it is read leniently.
     """
-    if "already exists" in str(err).lower():
+    if _vacuum_message_taken(err):
         return True
     return getattr(err, "sqlite_errorcode", None) in _VACUUM_TARGET_TAKEN_CODES
+
+
+def _backup_candidate_is_database(path):
+    """Whether ``path`` opens as a SQLite database, read-only.
+
+    A code-only conflict match is weak: the generic code also covers
+    genuine mid-copy failures that leave a partial file. The kept
+    target must prove it is the winner's database before it stays.
+    """
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=_BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.Error:
+        return False
+    with contextlib.closing(conn):
+        try:
+            conn.execute("PRAGMA user_version").fetchone()
+        except sqlite3.Error:
+            return False
+    return True
 
 
 @contextlib.contextmanager
@@ -397,19 +421,6 @@ def _reading_value(item, field):
     if value is None and isinstance(item.extra, dict):
         value = item.extra.get(field)
     return _canon(value)
-
-
-def effective_priority(label_priority, extra):
-    """The rank eligibility reads: the board rank wins when present,
-    else the label-derived rank. Pure, and the only place that decides
-    between the two sources. Only a non-empty string wins: any other
-    board value (a list, a number, None) keeps the label rank, so a
-    foreign value never reaches the policy row's string field."""
-    if isinstance(extra, dict):
-        board_priority = extra.get("priority")
-        if isinstance(board_priority, str) and board_priority:
-            return board_priority
-    return label_priority or ""
 
 
 #: The milestone concepts in a reading's ``extra``: one milestone, so
@@ -583,8 +594,16 @@ class Store:
     def items(self, repo=None, state=None, label=None):
         """Cached items, oldest first, filtered by repo, state and label.
 
-        Pull-request rows are never returned: only issue rows are tickets."""
-        query = "SELECT repo, number FROM items ORDER BY fetched_at ASC, repo ASC, number ASC"
+        Pull-request rows are never returned: only issue rows are tickets.
+        One bulk read, not one query per row: the item rows, the claims
+        and the queued overlays each arrive in a single statement, so a
+        2,000-ticket board lists in a fixed few statements."""
+        query = (
+            "SELECT repo, number, kind, title, body, state, author, labels,"
+            " priority, assignees, url, tracker_updated_at, fetched_at,"
+            " confidence, external, extra, from_fork"
+            " FROM items ORDER BY fetched_at ASC, repo ASC, number ASC"
+        )
         args: list = []
         clauses = []
         if repo is not None:
@@ -595,15 +614,31 @@ class Store:
             args.append(state)
         if clauses:
             query = (
-                "SELECT repo, number FROM items WHERE "
+                "SELECT repo, number, kind, title, body, state, author, labels,"
+                " priority, assignees, url, tracker_updated_at, fetched_at,"
+                " confidence, external, extra, from_fork FROM items WHERE "
                 + " AND ".join(clauses)
                 + " ORDER BY fetched_at ASC, repo ASC, number ASC"
             )
+        holders = self.claims_all()
+        queued: dict = {}
+        for row_repo, row_number, field, value in self._conn.execute(
+            "SELECT repo, number, field, value FROM outbox"
+            " WHERE state=? AND field IN ('agent', 'status') ORDER BY id ASC",
+            (QUEUED,),
+        ).fetchall():
+            queued.setdefault((row_repo, row_number, field), value)
         out = []
-        for key_repo, key_number in self._conn.execute(query, args).fetchall():
-            found = self._get(key_repo, key_number)
-            if found is None:
+        for row in self._conn.execute(query, args).fetchall():
+            if row[2] != "issue":
                 continue
+            found = self._item_from_row(row)
+            holder = holders.get((found.repo, found.number))
+            agent = (
+                holder.agent if holder else (queued.get((found.repo, found.number, "agent")) or "")
+            )
+            status = queued.get((found.repo, found.number, "status")) or ""
+            found = replace(found, agent=agent, status=status)
             if label is not None and label not in (found.labels or []):
                 continue
             out.append(found)
@@ -654,6 +689,36 @@ class Store:
         the claim row, so a pass can release with the stored epoch.
         """
         return self._holder(repo, number)
+
+    def claims_all(self):
+        """Every decided claim, keyed by (``repo``, ``number``).
+
+        One statement for the whole table: the bulk readers (`items`,
+        the tickets section, the needs-you join) never pay one query
+        per ticket. Rows with an empty agent read as no claim, exactly
+        like `claim_of`.
+        """
+        found = {}
+        for agent, host, epoch, claimed_at, repo, number in self._conn.execute(
+            "SELECT agent, host, epoch, claimed_at, repo, number FROM claims"
+        ).fetchall():
+            if not agent:
+                continue
+            found[(repo, number)] = Claim(repo, number, agent, host, epoch, claimed_at)
+        return found
+
+    def titles(self):
+        """Every issue title, keyed by (``repo``, ``number``).
+
+        One light statement with no row JSON: the snapshot title join
+        never parses the labels, assignees and extra of every row twice.
+        """
+        return {
+            (repo, number): title
+            for repo, number, title in self._conn.execute(
+                "SELECT repo, number, title FROM items WHERE kind='issue'"
+            ).fetchall()
+        }
 
     def get_cursor(self, repo, name):
         """The stored tracker cursor for ``repo`` and ``name``, or None."""
@@ -1271,15 +1336,21 @@ class Store:
         winner's backup intact, since ``VACUUM INTO`` never overwrites
         an existing file and only our own partial may go. The race is
         read from the error message and the stable error code together,
-        so a reworded message still keeps the winner's backup. Raises
-        ``StoreError`` when the snapshot cannot be written or protected.
+        so a reworded message still keeps the winner's backup. A
+        code-only match is weak, since the generic code also covers
+        genuine mid-copy failures, so the kept target must open as a
+        database or it goes too. Raises ``StoreError`` when the snapshot
+        cannot be written or protected.
         """
         literal = "'" + str(path).replace("'", "''") + "'"
         existed = os.path.exists(path)
         try:
             self._conn.execute(f"VACUUM INTO {literal}")
         except sqlite3.Error as err:
-            if not existed and not _vacuum_target_taken(err):
+            if not existed and (
+                not _vacuum_target_taken(err)
+                or (not _vacuum_message_taken(err) and not _backup_candidate_is_database(path))
+            ):
                 try:
                     os.remove(path)
                 except OSError:

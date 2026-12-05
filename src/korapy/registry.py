@@ -16,9 +16,11 @@ heartbeat from a live unit that is busy running a command reads
 ``live``: ``status`` judges the unit's process tree (``tree``, as
 ``units.tree_table`` reads it) alongside the heartbeat, so an agent
 blocked in a long suite never reads stalled for working. Busy means a
-child younger than the heartbeat, or tree CPU time advanced since the
-previous sample (the ``unit_cpu_s``/``unit_cpu_at`` watermark the
-snapshot stamps after each read): lifetime CPU alone never counts.
+child younger than the heartbeat, or tree CPU time advanced since a
+recent previous sample (the ``unit_cpu_s``/``unit_cpu_at`` watermark the
+snapshot stamps after each read, within ``registry.stale_s``):
+lifetime CPU alone never counts, and neither does a sample older than
+the stale window.
 
 A ticket is plain data (``project``, ``repo``, ``number``), never a
 tracker's reference syntax. Cap accounting: a live agent on this host
@@ -69,6 +71,19 @@ CPU_ADVANCE_S = 1.0
 #: from the worktree) fills an empty slot or corrects an older inference,
 #: never an explicit ticket.
 EXPLICIT, INFERRED = "explicit", "inferred"
+
+#: Who started the agent: the dispatch loop, a coordinator, or a person's
+#: untagged hand invocation. Recorded at register time from the launch's
+#: `--started-by`, never inferred: entries from before the field read as
+#: unknown. The launch overlay carries the same value into the unit's
+#: environment, so the agent's hooks can tell a loop start from a hand
+#: start without reading the registry.
+STARTED_BY = ("loop", "coordinator", "hand")
+
+#: The starter a launch records when none is named: a person's untagged
+#: invocation. One fact, one place: the launch and resume verbs default
+#: here, and an invalid value refuses at validation, never silently.
+DEFAULT_STARTED_BY = "hand"
 
 settings.register(
     "registry.stale_s",
@@ -261,13 +276,16 @@ def prev_cpu_sample(entry):
     return (float(cpu), float(at))
 
 
-def _cpu_advanced(total, prev, now):
+def _cpu_advanced(total, prev, now, stale_s=None):
     """Whether ``total`` advanced ``CPU_ADVANCE_S`` past ``prev`` (pure).
 
     ``prev`` is a ``(cpu_s, sampled_at)`` pair as `prev_cpu_sample`
     returns; ``now`` is epoch seconds. The samples must be ordered
     (``now`` past the previous stamp): same-stamp or future-stamp reads
-    read as no advance, never busy.
+    read as no advance, never busy. When ``stale_s`` is a positive
+    number of seconds, the previous stamp must also be recent (``now``
+    minus the stamp within the window): a manager gap that leaves the
+    watermark unstamped never counts old burn as fresh advance.
     """
     if total is None or prev is None:
         return False
@@ -283,10 +301,18 @@ def _cpu_advanced(total, prev, now):
         return False
     if now <= prev_at:
         return False
+    if (
+        stale_s is not None
+        and not isinstance(stale_s, bool)
+        and isinstance(stale_s, (int, float))
+        and stale_s > 0
+        and now - prev_at > stale_s
+    ):
+        return False
     return total - prev_cpu >= CPU_ADVANCE_S
 
 
-def busy_command(procs, idle_s, prev=None, now=None):
+def busy_command(procs, idle_s, prev=None, now=None, stale_s=None):
     """``{"name", "age_s", "pid"}`` of the command the unit is blocked on, or None (pure).
 
     One resolver over the unit's process tree: a descendant counts when
@@ -294,17 +320,19 @@ def busy_command(procs, idle_s, prev=None, now=None):
     age plus ``SPAWN_GRACE_S`` for the heartbeat-then-spawn race), or
     the whole tree counts when its CPU time advanced ``CPU_ADVANCE_S``
     since ``prev`` (the previous sample as `prev_cpu_sample` returns,
-    taken ``now``). The youngest busy descendant wins; its name is the
-    full command line. Anything unreadable reads idle (None), never
-    busy: busyness needs proof. A high lifetime CPU with no advance
-    reads idle.
+    taken ``now``). When ``stale_s`` is a positive number of seconds,
+    the CPU sample must be recent (within the window), so one snapshot
+    after a manager gap never mistakes old burn for fresh work. The
+    youngest busy descendant wins; its name is the full command line.
+    Anything unreadable reads idle (None), never busy: busyness needs
+    proof. A high lifetime CPU with no advance reads idle.
     """
     if isinstance(idle_s, bool) or not isinstance(idle_s, (int, float)):
         return None
     if not isinstance(procs, (list, tuple)):
         return None
     total = tree_cpu_total(procs)
-    advanced = _cpu_advanced(total, prev, now)
+    advanced = _cpu_advanced(total, prev, now, stale_s)
     best = None
     for proc in procs:
         if not isinstance(proc, dict):
@@ -359,7 +387,13 @@ def status(entry, now, cfg=None, alive=pid_alive, host=None, tree=None):
             tree is not None
             and same_host
             and unit_alive
-            and busy_command(tree.get("procs"), age, prev_cpu_sample(entry), moment)
+            and busy_command(
+                tree.get("procs"),
+                age,
+                prev_cpu_sample(entry),
+                moment,
+                cfg["stale_s"],
+            )
         ):
             return LIVE
         return STALE
@@ -474,6 +508,7 @@ def register(
     role=None,
     profile=None,
     max_time_s=None,
+    started_by=None,
     parent=None,
     pid=None,
     transcript=None,
@@ -502,7 +537,11 @@ def register(
     ``max_time_s`` is the wall-clock limit in seconds the unit launched
     under, or None; a re-register without one keeps the recorded limit,
     so the close path attributes the timeout from the launch's limit,
-    never from the setting at close time.
+    never from the setting at close time. ``started_by`` is who started
+    the agent (one of ``STARTED_BY``: the loop, a coordinator, or a
+    hand invocation), or None; a re-register without one keeps the
+    recorded starter, so a retry never drops it, and entries from before
+    the field simply carry none (unknown, never a guess).
     """
     if not agent_id or not agent_id.strip():
         raise RegistryError("agent id must not be empty")
@@ -519,6 +558,10 @@ def register(
         isinstance(max_time_s, bool) or not isinstance(max_time_s, (int, float)) or max_time_s < 1
     ):
         raise RegistryError(f"bad max_time_s {max_time_s!r}: want a positive number of seconds")
+    if started_by is not None and started_by not in STARTED_BY:
+        raise RegistryError(
+            f"unknown started_by {started_by!r}: want one of {', '.join(STARTED_BY)}"
+        )
     ticket = _check_ticket(ticket)
     if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid < 1):
         raise RegistryError(f"bad pid {pid!r}: want a positive integer")
@@ -542,6 +585,8 @@ def register(
             profile = old.get("profile")
         if max_time_s is None and running:
             max_time_s = old.get("max_time_s")
+        if started_by is None and running:
+            started_by = old.get("started_by")
         unit_cpu_s = old.get("unit_cpu_s") if running else None
         unit_cpu_at = old.get("unit_cpu_at") if running else None
         entry = {
@@ -553,6 +598,7 @@ def register(
             "role": role,
             "profile": profile,
             "max_time_s": max_time_s,
+            "started_by": started_by,
             "parent": parent,
             "pid": pid,
             "transcript": transcript,

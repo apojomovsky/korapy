@@ -346,6 +346,49 @@ function ticketRef(row) {
   return "no ticket";
 }
 
+// The server-sent agent counts, when they read well formed; counting
+// rows is the fallback for older servers only. The snapshot computes
+// the tallies once (`agents_summary`), so this card never counts what
+// the server already counted. Both maps must read well formed: a
+// malformed `by_role` fails the summary like a malformed `by_status`.
+// The role pairs ride along for the meta line, biggest group first,
+// so a fleet of workers and reviewers reads as such on the card.
+function summaryCounts(doc) {
+  const summary = doc !== null && typeof doc === "object" ? doc.agents_summary : null;
+  if (summary === null || typeof summary !== "object" || Array.isArray(summary)) {
+    return null;
+  }
+  const byStatus = summary.by_status;
+  if (byStatus === null || typeof byStatus !== "object" || Array.isArray(byStatus)) {
+    return null;
+  }
+  const byRole = summary.by_role;
+  if (byRole === null || typeof byRole !== "object" || Array.isArray(byRole)) {
+    return null;
+  }
+  for (const value of Object.values(byRole)) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      return null;
+    }
+  }
+  const counts = {};
+  for (const key of ["running", "quiet", "lost", "failed", "ended"]) {
+    const value = byStatus[key];
+    if (value === undefined) {
+      counts[key] = 0;
+      continue;
+    }
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      return null;
+    }
+    counts[key] = value;
+  }
+  counts.roles = Object.keys(byRole)
+    .sort((a, b) => byRole[b] - byRole[a] || (a < b ? -1 : a > b ? 1 : 0))
+    .map((role) => [role, byRole[role]]);
+  return counts;
+}
+
 function statusText(status, row, nowMs) {
   if (status === "quiet") {
     const idle = typeof row.idle_s === "number" ? row.idle_s : null;
@@ -401,9 +444,37 @@ function runningSection(doc, nowMs) {
   const ended = Array.isArray(rows)
     ? rows.filter((row) => row && typeof row === "object" && rowStatus(row) === "ended")
     : [];
-  const active = listed === null ? 0 : listed.filter((row) => rowStatus(row) === "running" || rowStatus(row) === "quiet").length;
-  const lost = listed === null ? 0 : listed.filter((row) => rowStatus(row) === "lost").length;
-  const failed = listed === null ? 0 : listed.filter((row) => rowStatus(row) === "failed").length;
+  const counted = listed === null ? null : summaryCounts(doc);
+  // Row counting stays only for older servers: on a new-schema
+  // document the card reads the server tally, and a missing or
+  // malformed summary reads as unavailable instead of a guessed
+  // count that can disagree with the server (a finished-but-`failed`
+  // row is no row the server counts, yet it is a row the card lists).
+  const newSchema =
+    doc !== null &&
+    typeof doc === "object" &&
+    typeof doc.schema_version === "number" &&
+    doc.schema_version >= 13;
+  const useRows = counted === null && !newSchema && listed !== null;
+  const active =
+    counted !== null
+      ? counted.running + counted.quiet
+      : useRows
+        ? listed.filter((row) => rowStatus(row) === "running" || rowStatus(row) === "quiet")
+            .length
+        : 0;
+  const lost =
+    counted !== null
+      ? counted.lost
+      : useRows
+        ? listed.filter((row) => rowStatus(row) === "lost").length
+        : 0;
+  const failed =
+    counted !== null
+      ? counted.failed
+      : useRows
+        ? listed.filter((row) => rowStatus(row) === "failed").length
+        : 0;
   let meta = active + " running";
   if (lost > 0) {
     meta += ", " + lost + " lost";
@@ -411,7 +482,21 @@ function runningSection(doc, nowMs) {
   if (failed > 0) {
     meta += ", " + failed + " failed";
   }
-  head.appendChild(textEl("span", listed === null ? "agent list unavailable" : meta, "card__meta"));
+  // The role breakdown the server sent (`worker 6, reviewer 2`),
+  // never counted here: on old servers the meta stays status-only.
+  const roleText =
+    counted !== null
+      ? counted.roles.map(([role, count]) => role + " " + count).join(", ")
+      : "";
+  if (roleText !== "") {
+    meta += " (" + roleText + ")";
+  }
+  if (listed === null) {
+    meta = "agent list unavailable";
+  } else if (counted === null && newSchema) {
+    meta = "agent counts unavailable";
+  }
+  head.appendChild(textEl("span", meta, "card__meta"));
   if (ended.length > 0) {
     const action = linkEl(
       "#ended",
@@ -480,18 +565,22 @@ function runningSection(doc, nowMs) {
       ),
     );
     node.appendChild(ticket);
-    const doing = document.createElement("span");
-    doing.setAttribute("class", "agent__doing");
+    // The screen-safe phrase, never the raw command line: `doing`
+    // may carry home paths or credentials, and no screen prints it.
+    const activity = document.createElement("span");
+    activity.setAttribute("class", "agent__doing");
     if (status === "lost") {
-      doing.setAttribute("data-tone", "idle");
+      activity.setAttribute("data-tone", "idle");
     }
-    doing.appendChild(
+    activity.appendChild(
       document.createTextNode(
-        typeof row.doing === "string" && row.doing ? cleanText(row.doing) : "not reported",
+        typeof row.activity === "string" && row.activity
+          ? cleanText(row.activity)
+          : "not reported",
       ),
     );
-    doing.appendChild(textEl("span", doingSub(status, row, nowMs), "agent__doing-sub"));
-    node.appendChild(doing);
+    activity.appendChild(textEl("span", doingSub(status, row, nowMs), "agent__doing-sub"));
+    node.appendChild(activity);
     node.appendChild(
       textEl(
         "span",
@@ -562,7 +651,12 @@ function tileNote(stage, tickets, nowMs) {
 }
 
 // The pipeline summary: per project, counts per stage. Each cell links
-// to the Tickets view filtered to that stage.
+// to the Tickets view filtered to that stage. The counts are the
+// server's pipeline section, computed once over the tickets rows;
+// the ticket rows below only feed the tile notes, never the counts.
+// Without the section the pane reads no counts, like the terminal:
+// the web never counts rows itself, so no count shows that the
+// server did not send.
 function pipelineSection(doc, nowMs, needsByRef) {
   const section = document.createElement("section");
   section.setAttribute("class", "card");
@@ -577,8 +671,25 @@ function pipelineSection(doc, nowMs, needsByRef) {
   section.appendChild(head);
   const rows = sectionOk(doc, "tickets");
   const tickets = Array.isArray(rows) ? rows.filter((row) => row && typeof row === "object") : null;
+  const pipeline = sectionOk(doc, "pipeline");
+  const counts =
+    pipeline &&
+    typeof pipeline === "object" &&
+    pipeline.by_project &&
+    typeof pipeline.by_project === "object"
+      ? pipeline.by_project
+      : null;
+  if (counts === null) {
+    section.appendChild(textEl("p", "Pipeline counts not reported.", "t3"));
+    return section;
+  }
   const capacity = sectionOk(doc, "capacity");
   const projects = new Set();
+  for (const name of Object.keys(counts)) {
+    if (typeof name === "string" && name) {
+      projects.add(name);
+    }
+  }
   if (tickets !== null) {
     for (const row of tickets) {
       if (typeof row.project === "string" && row.project) {
@@ -615,6 +726,13 @@ function pipelineSection(doc, nowMs, needsByRef) {
         tickets === null
           ? []
           : tickets.filter((row) => row.project === project && row.stage === stage);
+      const sent =
+        counts[project] &&
+        typeof counts[project] === "object" &&
+        typeof counts[project][stage] === "number"
+          ? counts[project][stage]
+          : null;
+      const n = sent === null ? "not reported" : String(sent);
       const tile = document.createElement("a");
       tile.setAttribute("class", "tile");
       tile.setAttribute("data-stage", stageName(stage));
@@ -622,7 +740,7 @@ function pipelineSection(doc, nowMs, needsByRef) {
         "href",
         "#/tickets?project=" + encodeURIComponent(project) + "&stage=" + encodeURIComponent(stage),
       );
-      if (cell.length === 0) {
+      if (sent === 0) {
         tile.setAttribute("data-tone", "idle");
       } else if (stage === "merged") {
         tile.setAttribute("data-tone", "ok");
@@ -635,7 +753,7 @@ function pipelineSection(doc, nowMs, needsByRef) {
           tile.setAttribute("data-tone", "you");
         }
       }
-      tile.appendChild(textEl("span", String(cell.length), "tile__n"));
+      tile.appendChild(textEl("span", String(n), "tile__n"));
       const note = tickets === null ? "" : tileNote(stage, cell, nowMs);
       if (note) {
         tile.appendChild(textEl("span", note, "tile__note"));

@@ -8,6 +8,7 @@ seams, like the other plan tests.
 """
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -15,9 +16,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import admission, board, drive, drivehub, pressure, prompts, reviewrecord
+from korapy import admission, board, drive, drivehub, pressure, prompts, reviewrecord, settings
 from korapy import projects as projects_mod
 from korapy import why
+from tests.test_drive_branch_green import FakeBranchForge
 
 
 def stored(path, items):
@@ -183,7 +185,7 @@ class RenderJsonTest(unittest.TestCase):
         self.assertFalse(json.loads(why.render_json(unknown_doc()))["known"])
 
 
-def fake_seams(doc, *, pairs=PAIRS, paused=None, note=None):
+def fake_seams(doc, *, pairs=PAIRS, paused=None, note=None, backfill=None):
     """Seams faking every reader behind one canned document."""
     store = object()
     registered = [project_named("proj-a")]
@@ -208,13 +210,15 @@ def fake_seams(doc, *, pairs=PAIRS, paused=None, note=None):
         merge=lambda _setup, _repo, _number: doc["merge"],
         journal=lambda _setup, _trackers, _number, _last: list(doc["journal"])[:_last],
         now=lambda: T0,
+        worker=lambda _setup, _repo, _number, _trackers, _local: doc.get("worker"),
+        backfill=lambda _s, _t, _n, _p: backfill,
     )
 
 
-def run_why(doc, *argv, pairs=PAIRS, paused=None, note=None):
+def run_why(doc, *argv, pairs=PAIRS, paused=None, note=None, backfill=None):
     parser = argparse.ArgumentParser(prog="korapy")
     sub = parser.add_subparsers(dest="command", required=True)
-    why.add_parser(sub, fake_seams(doc, pairs=pairs, paused=paused, note=note))
+    why.add_parser(sub, fake_seams(doc, pairs=pairs, paused=paused, note=note, backfill=backfill))
     args = parser.parse_args(list(argv))
     out, err = io.StringIO(), io.StringIO()
     import contextlib
@@ -276,7 +280,7 @@ class CmdWhyTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("cannot read live units", err)
 
-    def test_unavailable_merge_line_names_no_forge_read(self):
+    def test_unavailable_merge_line_names_no_merge_read(self):
         self.assertIn("merge: unavailable", why.render_text(held_doc()))
         self.assertIn("merge: unavailable", why.render_text(unknown_doc()))
 
@@ -539,6 +543,94 @@ class SetupErrorTest(unittest.TestCase):
                 why._production_plan_row(setup, ["owner/app"], 12)
         self.assertEqual(str(ctx.exception), "cannot read Status records: gone")
 
+    def test_production_plan_row_threads_load_inputs(self):
+        seen = {}
+
+        def planned(*_args, **kwargs):
+            seen.update(kwargs)
+            return (
+                [
+                    drive.Candidate(
+                        project="blue",
+                        repo="owner/app",
+                        number=12,
+                        kind="start",
+                        verdict="skip",
+                        reason="owner/app#12: host load 1.5 per cpu above max 1.2",
+                    )
+                ],
+                [],
+                0,
+                False,
+                0,
+                None,
+                None,
+            )
+
+        setup = why.Setup(
+            store=None,
+            registered=[],
+            pairs=[],
+            inputs={
+                "agent_states": {},
+                "finished_for": {},
+                "agent_roles": {},
+                "agent_tickets": {},
+                "live_units": [],
+                "held_worktrees": {},
+                "repo_map": {},
+                "review_reader": None,
+                "driven": set(),
+            },
+            load_per_cpu=1.5,
+            max_load_factor=2.0,
+        )
+        with mock.patch.object(drive, "plan_rows", planned):
+            why._production_plan_row(setup, ["owner/app"], 12)
+        self.assertEqual(seen.get("load_per_cpu"), 1.5)
+        self.assertEqual(seen.get("max_load_factor"), 2.0)
+
+    def test_production_setup_threads_load_inputs(self):
+        store = mock.Mock()
+        inputs = {"registered": [], "repo_map": {}}
+        with (
+            mock.patch.object(board, "open_store", return_value=store),
+            mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(drive, "production_load_inputs", return_value=(1.5, 2.0)),
+            mock.patch.object(drive, "pause_reason", return_value=None),
+            mock.patch.object(why, "_production_forge", return_value=None),
+        ):
+            setup = why._production_setup()
+        self.assertEqual(setup.load_per_cpu, 1.5)
+        self.assertEqual(setup.max_load_factor, 2.0)
+
+    def test_production_setup_reads_host_settings_once(self):
+        store = mock.Mock()
+        inputs = {"registered": [], "repo_map": {}}
+        resolved = {"admission.max_load_factor": 2.0}
+        seen = {}
+
+        def fake_forge(mapping):
+            seen["forge"] = mapping
+            return None
+
+        def fake_load(mapping):
+            seen["load"] = mapping
+            return (None, 1.2)
+
+        with (
+            mock.patch.object(board, "open_store", return_value=store),
+            mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(why.settings, "load", return_value=resolved) as host_load,
+            mock.patch.object(why, "_production_forge", side_effect=fake_forge),
+            mock.patch.object(drive, "production_load_inputs", side_effect=fake_load),
+            mock.patch.object(drive, "pause_reason", return_value=None),
+        ):
+            why._production_setup()
+        self.assertEqual(host_load.call_count, 1)
+        self.assertIs(seen.get("forge"), resolved)
+        self.assertIs(seen.get("load"), resolved)
+
     def test_production_plan_row_threads_held_worktrees(self):
         seen = {}
 
@@ -585,6 +677,112 @@ class SetupErrorTest(unittest.TestCase):
         self.assertIn("foreign launcher", found["reason"])
 
 
+class ProductionPlanRowBranchGreenTest(unittest.TestCase):
+    """`why` gates the ticket on the default-branch status, like `--plan`.
+
+    The hermetic pass below reads the ops root and the board store from
+    temporary directories with every host read faked, exactly like the
+    `--plan` tests; the only GitHub reader is the injected branch-green
+    double, so a red default branch must refuse the startable ticket.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-why-branch-green-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state")
+        self.config = os.path.join(self.tmp.name, "config")
+        self.ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(os.path.join(self.config, "projects.d"))
+        os.makedirs(self.ops)
+        self.store = stored(os.path.join(self.state, "board.sqlite"), [("acme/app", 7, "open")])
+        self.addCleanup(self.store.close)
+        with open(os.path.join(self.ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n')
+        policy = os.path.join(self.ops, "policy.py")
+        with open(policy, "w", encoding="utf-8") as handle:
+            handle.write(policy_source([("acme/app", 7, "start")]))
+        self.project = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=self.ops,
+            eligibility=policy + ":eligible",
+        )
+        env_patch = mock.patch.dict(
+            os.environ, {"KORAPY_STATE": self.state, "KORAPY_CONFIG": self.config}
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        units_patch = mock.patch("korapy.units.list_units", return_value=[])
+        units_patch.start()
+        self.addCleanup(units_patch.stop)
+
+    def setup_with(self, forge):
+        return why.Setup(
+            store=self.store,
+            registered=[self.project],
+            pairs=[("app", "acme/app")],
+            inputs={
+                "agent_states": {},
+                "finished_for": {},
+                "agent_roles": {},
+                "agent_tickets": {},
+                "live_units": frozenset(),
+                "held_worktrees": {},
+                "repo_map": {"blue": {"app": "acme/app"}},
+                "review_reader": None,
+                "driven": {"blue": ["acme/app"]},
+            },
+            forge=forge,
+        )
+
+    def test_red_branch_names_the_branch_green_reason(self):
+        forge = FakeBranchForge(red={"acme/app"})
+        found = why._production_plan_row(self.setup_with(forge), ["acme/app"], 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["verdict"], "skip")
+        self.assertIn("default branch is red", found["reason"])
+        self.assertEqual(forge.calls, ["acme/app"])
+
+    def test_green_branch_leaves_the_startable_ticket_alone(self):
+        forge = FakeBranchForge(green={"acme/app"})
+        found = why._production_plan_row(self.setup_with(forge), ["acme/app"], 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["verdict"], "start")
+        self.assertEqual(forge.calls, ["acme/app"])
+
+    def test_production_setup_threads_the_pass_forge(self):
+        store = mock.Mock()
+        inputs = {"registered": [], "repo_map": {}}
+        sentinel = object()
+        with (
+            mock.patch.object(board, "open_store", return_value=store),
+            mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(drive, "production_load_inputs", return_value=(None, 1.2)),
+            mock.patch.object(drive, "pause_reason", return_value=None),
+            mock.patch.object(why, "_production_forge", return_value=sentinel),
+        ):
+            setup = why._production_setup()
+        self.assertIs(setup.forge, sentinel)
+
+    def test_production_setup_forge_error_closes_store(self):
+        store = mock.Mock()
+        inputs = {"registered": [], "repo_map": {}}
+        with (
+            mock.patch.object(board, "open_store", return_value=store),
+            mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(
+                why,
+                "_production_forge",
+                side_effect=settings.SettingsError("bad host settings"),
+            ),
+        ):
+            with self.assertRaises(why.SetupError):
+                why._production_setup()
+        store.close.assert_called_once_with()
+
+
 class ProductionSessionTest(unittest.TestCase):
     def test_newest_leaf_wins_through_the_session_reader(self):
         tmp = tempfile.TemporaryDirectory(prefix="korapy-why-session-")
@@ -611,6 +809,12 @@ class ProductionSessionTest(unittest.TestCase):
         self.assertIsNone(why._production_session(setup, "", 0))
 
 
+class ProductionReviewTest(unittest.TestCase):
+    def test_nonplain_repo_reads_no_review(self):
+        setup = why.Setup(store=None, registered=[], pairs=[])
+        self.assertIsNone(why._production_review(setup, "a/b", 12))
+
+
 class ProductionSetupPauseTest(unittest.TestCase):
     def test_hard_pause_file_feeds_the_setup_reading(self):
         store = mock.Mock()
@@ -624,7 +828,9 @@ class ProductionSetupPauseTest(unittest.TestCase):
         with (
             mock.patch.object(board, "open_store", return_value=store),
             mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(drive, "production_load_inputs", return_value=(None, 1.2)),
             mock.patch.object(drive, "pause_reason", side_effect=fake_reason),
+            mock.patch.object(why, "_production_forge", return_value=None),
         ):
             setup = why._production_setup()
         self.assertEqual(setup.paused, "protect the budget")
@@ -721,6 +927,522 @@ class DriveJsonAloneTest(unittest.TestCase):
     def test_json_without_plan_is_usage(self):
         code = drivehub.cmd_drive(argparse.Namespace(plan=False, json=True, drive_verb=None))
         self.assertEqual(code, 4)
+
+
+def backfill_store(path, items):
+    """A board store holding open rows with labels, priority and body."""
+    store = board.open_store(os.path.join(path, "board.sqlite"))
+    for repo, number, labels, priority, title, body in items:
+        store.upsert_item(
+            board.Item(
+                repo=repo,
+                number=number,
+                kind="issue",
+                title=title,
+                body=body,
+                state="open",
+                author="operator",
+                labels=list(labels),
+                priority=priority,
+                assignees=[],
+                url=f"https://example.com/{repo}/{number}",
+                tracker_updated_at=T0,
+                fetched_at=T0,
+                extra={},
+            ),
+            operators=["operator"],
+            now=T0,
+        )
+    return store
+
+
+def backfill_setup(store, root=None):
+    """A why setup driving owner/app through one project at `root`."""
+    name = "acme"
+    return why.Setup(
+        store=store,
+        registered=[project_named(name, root=root)],
+        pairs=[],
+        inputs={"driven": {name: ["owner/app"]}},
+        note=None,
+    )
+
+
+def host_backfill_on():
+    """Host-layer settings with the backfill enabled, nested file shape."""
+    return settings.resolve(host={"drive": {"backfill": {"enabled": True}}}, env={})
+
+
+def host_backfill_off():
+    """Host-layer settings with the backfill defaults (disabled)."""
+    return settings.resolve(host={}, env={})
+
+
+def ops_backfill_on():
+    """Ops-layer settings with the backfill enabled: host stays off."""
+    return settings.resolve(host={}, project={"drive": {"backfill": {"enabled": True}}}, env={})
+
+
+@contextlib.contextmanager
+def static_pass_context():
+    """No live pass context: the production line falls back to static.
+
+    Read-only `why` never touches live units or the journal on this
+    path, so these tests record no external call.
+    """
+    with mock.patch.object(
+        why.drive, "backfill_ticket_context", side_effect=ValueError("no pass context")
+    ):
+        yield
+
+
+class BackfillLineTest(unittest.TestCase):
+    def test_explain_carries_a_backfill_line(self):
+        doc = why.explain("app", 13, plan=held_doc()["plan"], now=T0, backfill="held: x")
+        self.assertEqual(doc["backfill"], "held: x")
+        self.assertIn("backfill: held: x", why.render_text(doc))
+
+    def test_backfill_alone_marks_the_ticket_known(self):
+        doc = why.explain("app", 13, now=T0, backfill="held: x")
+        self.assertTrue(doc["known"])
+        self.assertEqual(json.loads(why.render_json(doc))["backfill"], "held: x")
+
+    def test_cmd_why_prints_the_seam_line(self):
+        doc = held_doc()
+        seams = fake_seams(doc)
+        import dataclasses
+
+        seams = dataclasses.replace(
+            seams, backfill=lambda _s, _t, _n, _p: "held: eligible for backfill, waiting for slot"
+        )
+        parser = argparse.ArgumentParser(prog="korapy")
+        sub = parser.add_subparsers(dest="command", required=True)
+        why.add_parser(sub, seams)
+        args = parser.parse_args(["why", "app", "13"])
+        out, err = io.StringIO(), io.StringIO()
+        import contextlib
+
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = args.func(args)
+        self.assertEqual(code, 0)
+        self.assertIn("backfill: held: eligible for backfill, waiting for slot", out.getvalue())
+
+    def test_production_line_for_a_held_low_ticket(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+        with (
+            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+            static_pass_context(),
+        ):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertEqual(line, "held: eligible for backfill, waiting for slot")
+
+    def test_production_line_refuses_a_blocked_label(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low", "design"], "low", "Finding", "body 13")],
+        )
+        with (
+            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+            static_pass_context(),
+        ):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertIn("design", line)
+
+    def test_production_line_folds_duplicates(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [
+                ("owner/app", 13, ["hold", "priority:low"], "low", "Same", "same body"),
+                ("owner/app", 14, ["priority:low"], "low", "Same", "same body"),
+            ],
+        )
+        with (
+            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+            static_pass_context(),
+        ):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertIn("duplicate", line)
+
+    def test_production_line_absent_for_unheld_tickets(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["priority:low"], "low", "Finding", "body 13")],
+        )
+        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertIsNone(line)
+
+    def test_production_line_absent_when_disabled(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_off()):
+            line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
+        self.assertIsNone(line)
+
+    def test_production_line_reads_the_project_layer(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        ops = os.path.join(tmp.name, "ops")
+        os.makedirs(ops)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+        seen = {}
+
+        def fake_load(**kwargs):
+            seen.update(kwargs)
+            return host_backfill_on()
+
+        with (
+            mock.patch.object(why.settings, "load", fake_load),
+            static_pass_context(),
+        ):
+            line = why._production_backfill(
+                backfill_setup(store, root=ops), ["owner/app"], 13, None
+            )
+        self.assertEqual(seen, {"root": ops})
+        self.assertEqual(line, "held: eligible for backfill, waiting for slot")
+
+    def test_production_line_reports_the_ops_setting(self):
+        """The incident shape: only the ops layer enables the backfill.
+
+        The fake answers the ops root alone and stays off otherwise,
+        so a reader regressed to the host layer reports no line here.
+        """
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        ops = os.path.join(tmp.name, "ops")
+        os.makedirs(ops)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+
+        def fake_load(**kwargs):
+            if kwargs.get("root") == ops:
+                return ops_backfill_on()
+            return host_backfill_off()
+
+        with (
+            mock.patch.object(why.settings, "load", fake_load),
+            static_pass_context(),
+        ):
+            line = why._production_backfill(
+                backfill_setup(store, root=ops), ["owner/app"], 13, None
+            )
+        self.assertEqual(line, "held: eligible for backfill, waiting for slot")
+
+    def test_production_line_absent_for_an_undriven_repo(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+        setup = why.Setup(store=store, registered=[], pairs=[], note=None)
+        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()):
+            line = why._production_backfill(setup, ["owner/app"], 13, None)
+        self.assertIsNone(line)
+
+    def test_backfill_line_marks_the_ticket_known(self):
+        doc = why.explain("app", 13, plan=None, now=T0, backfill="held: x")
+        self.assertTrue(doc["known"])
+        self.assertEqual(json.loads(why.render_json(doc))["backfill"], "held: x")
+
+    def test_cmd_why_exits_zero_for_a_held_ticket_with_a_backfill_line(self):
+        code, out, _ = run_why(
+            held_doc(),
+            "why",
+            "app",
+            "13",
+            backfill="held: eligible for backfill, waiting for slot",
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("backfill: held: eligible for backfill, waiting for slot", out)
+        self.assertNotIn("unknown ticket", out)
+
+
+class WorkerLineTest(unittest.TestCase):
+    def failed_agents(self, outcome="failed", role="worker", state="finished", last_seen=None):
+        return [
+            {
+                "id": "unit-1",
+                "state": state,
+                "role": role,
+                "outcome": outcome,
+                "note": "",
+                "last_seen": T0 - 10 if last_seen is None else last_seen,
+            }
+        ]
+
+    def section(self, **fields):
+        values = {
+            "agents": self.failed_agents(),
+            "worker_resumes": {
+                ("owner/app", 12): {"agent": "agent-1", "count": 1, "at": T0 - 100.0}
+            },
+            "spellings": ["app", "owner/app"],
+            "number": 12,
+            "holder": "agent-1",
+            "resume_max": 3,
+            "backoff_s": 600,
+            "now": T0,
+        }
+        values.update(fields)
+        return why.worker_section(**values)
+
+    def test_a_failed_worker_counts_its_resumes_and_next_try(self):
+        section = self.section()
+        self.assertEqual(section, {"outcome": "failed", "resumed": 1, "of": 3, "next_in_s": 500.0})
+
+    def test_a_timed_out_worker_counts_too(self):
+        section = self.section(agents=self.failed_agents(outcome="timed-out"))
+        self.assertEqual(section["outcome"], "timed-out")
+
+    def test_an_ok_worker_shows_no_line(self):
+        self.assertIsNone(self.section(agents=self.failed_agents(outcome="ok")))
+
+    def test_a_finished_reviewer_shows_no_line(self):
+        self.assertIsNone(self.section(agents=self.failed_agents(role="reviewer")))
+
+    def test_a_live_worker_shows_no_line(self):
+        self.assertIsNone(self.section(agents=self.failed_agents(state="live")))
+
+    def test_a_resume_for_another_holder_reads_as_no_resume_yet(self):
+        section = self.section(holder="agent-9")
+        self.assertEqual(section, {"outcome": "failed", "resumed": 0, "of": 3, "next_in_s": None})
+
+    def test_a_spent_budget_names_no_next_try(self):
+        section = self.section(
+            worker_resumes={("owner/app", 12): {"agent": "agent-1", "count": 3, "at": T0 - 100.0}}
+        )
+        self.assertEqual(section, {"outcome": "failed", "resumed": 3, "of": 3, "next_in_s": None})
+
+    def test_newest_failed_run_wins(self):
+        section = self.section(
+            agents=self.failed_agents(outcome="ok")
+            + self.failed_agents(outcome="failed", last_seen=T0 - 5),
+        )
+        self.assertEqual(section["outcome"], "failed")
+
+    def test_explain_carries_the_worker_line(self):
+        doc = why.explain(
+            "app",
+            12,
+            claim={"agent": "agent-1", "host": "host-1", "epoch": 3, "claimed_at": T0 - 90},
+            agents=self.failed_agents(),
+            now=T0,
+            worker={"outcome": "failed", "resumed": 1, "of": 3, "next_in_s": 500.0},
+        )
+        self.assertEqual(
+            doc["worker"], {"outcome": "failed", "resumed": 1, "of": 3, "next_in_s": 500.0}
+        )
+        self.assertIn(
+            "worker failed: failed, resumed 1 of 3, next try in 8 min", why.render_text(doc)
+        )
+
+    def test_exhausted_line_names_no_next_try(self):
+        doc = why.explain(
+            "app",
+            12,
+            now=T0,
+            worker={"outcome": "failed", "resumed": 3, "of": 3, "next_in_s": None},
+        )
+        self.assertIn("worker failed: failed, resumed 3 of 3", why.render_text(doc))
+        self.assertNotIn("next try", why.render_text(doc))
+
+    def test_worker_alone_marks_nothing_known(self):
+        doc = why.explain(
+            "app",
+            12,
+            now=T0,
+            worker={"outcome": "failed", "resumed": 0, "of": 3, "next_in_s": None},
+        )
+        self.assertFalse(doc["known"])
+
+    def test_cmd_why_prints_the_worker_line(self):
+        doc = dict(held_doc())
+        doc["worker"] = {"outcome": "failed", "resumed": 1, "of": 3, "next_in_s": 500.0}
+        code, out, _ = run_why(doc, "why", "app", "13")
+        self.assertEqual(code, 0)
+        self.assertIn("worker failed: failed, resumed 1 of 3, next try in 8 min", out)
+
+
+class HostWorkerLimitsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-why-limits-")
+        self.addCleanup(self.tmp.cleanup)
+
+    def limits(self, **env):
+        with mock.patch.dict(os.environ, {"KORAPY_CONFIG": os.path.join(self.tmp.name, "missing")}):
+            os.environ.pop("KORAPY_DRIVE_WORKER_RESUME_MAX", None)
+            os.environ.pop("KORAPY_DRIVE_WORKER_RESUME_BACKOFF_S", None)
+            os.environ.update(env)
+            return why._host_worker_limits()
+
+    def test_defaults_without_configuration(self):
+        self.assertEqual(self.limits(), (3, 600))
+
+    def test_custom_limits_resolve_like_the_pass(self):
+        self.assertEqual(
+            self.limits(
+                KORAPY_DRIVE_WORKER_RESUME_MAX="5",
+                KORAPY_DRIVE_WORKER_RESUME_BACKOFF_S="60",
+            ),
+            (5, 60),
+        )
+
+    def test_a_broken_value_falls_back_to_the_default(self):
+        self.assertEqual(self.limits(KORAPY_DRIVE_WORKER_RESUME_MAX="bogus"), (3, 600))
+
+
+def backfill_full_setup(store):
+    return why.Setup(
+        store=store,
+        registered=[project_named("acme")],
+        pairs=list(PAIRS),
+        inputs={
+            "repo_map": {"acme": {"app": "owner/app"}},
+            "driven": {"acme": ["owner/app"]},
+        },
+        note=None,
+    )
+
+
+def backfill_context(*, free=3, used=0, branch_ok=None, claimed=None, prefix=""):
+    if branch_ok is None:
+        branch_ok = {"owner/app": True}
+    if claimed is None:
+        claimed = {"acme": set()}
+    return ("acme", {"acme": free}, used, branch_ok, claimed, prefix)
+
+
+def backfill_patched(store, *, context, journal=()):
+    full = backfill_full_setup(store)
+    patches = [
+        mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+        mock.patch.object(why.drive, "backfill_ticket_context", lambda **_kw: context),
+        mock.patch("korapy.doctor.load_journal_tail", lambda *a, **k: list(journal)),
+    ]
+    return full, patches
+
+
+class BackfillVerdictTest(unittest.TestCase):
+    def verdict(
+        self,
+        labels=("hold", "priority:low"),
+        free=3,
+        used=0,
+        branch_ok=None,
+        journal=(),
+        context=None,
+        priority="low",
+    ):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-verdict-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, list(labels), priority, "Finding", "body 13")],
+        )
+        if context is None:
+            context = backfill_context(free=free, used=used, branch_ok=branch_ok)
+        setup, patches = backfill_patched(store, context=context, journal=journal)
+        for entered in patches:
+            entered.start()
+            self.addCleanup(entered.stop)
+        return why._production_backfill(setup, ["owner/app"], 13, None)
+
+    def test_eligible_line_reports_pass_context(self):
+        self.assertEqual(self.verdict(), "held: eligible for backfill, waiting for slot")
+
+    def test_bare_low_label_reads_eligible(self):
+        self.assertEqual(
+            self.verdict(labels=("hold", "bug", "low"), priority=""),
+            "held: eligible for backfill, waiting for slot",
+        )
+
+    def test_full_slots_refuse_with_the_numbers(self):
+        line = self.verdict(free=0)
+        self.assertTrue(line.startswith("held: backfill not eligible: "), line)
+        self.assertIn("has 0 free slots", line)
+        self.assertIn("backfill needs 1", line)
+
+    def test_daily_bound_refuses_with_used_and_cap(self):
+        line = self.verdict(used=20)
+        self.assertIn("daily bound exhausted (used 20 of 20)", line)
+
+    def test_no_room_from_the_last_pass_names_the_room(self):
+        journal = [
+            {
+                "event": "backfill-summary",
+                "released": 0,
+                "held": 4,
+                "skipped": {"no-room": 4},
+                "free": {"acme": 3},
+                "proceeding": {"acme": 3},
+                "release_room": {"acme": 0},
+                "top": "no-room",
+            }
+        ]
+        line = self.verdict(journal=journal)
+        self.assertIn("no room", line)
+        self.assertIn("3 proceeding rows", line)
+
+    def test_legacy_summary_without_proceeding_reads_the_free_slots(self):
+        journal = [
+            {
+                "event": "backfill-summary",
+                "released": 0,
+                "held": 4,
+                "skipped": {"no-free-slot": 4},
+                "free": {"acme": 3},
+                "top": "no-free-slot",
+            }
+        ]
+        line = self.verdict(journal=journal)
+        self.assertEqual(line, "held: eligible for backfill, waiting for slot")
+
+    def test_red_branch_refuses_with_the_reading(self):
+        line = self.verdict(branch_ok={"owner/app": False})
+        self.assertIn("default branch is red", line)
+
+    def test_an_unresolvable_context_falls_back_to_the_static_line(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-verdict-")
+        self.addCleanup(tmp.cleanup)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+        setup = backfill_full_setup(store)
+        patches = [
+            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+            mock.patch.object(
+                why.drive,
+                "backfill_ticket_context",
+                side_effect=Exception("registry down"),
+            ),
+        ]
+        for entered in patches:
+            entered.start()
+            self.addCleanup(entered.stop)
+        line = why._production_backfill(setup, ["owner/app"], 13, None)
+        self.assertEqual(line, "held: eligible for backfill, waiting for slot")
 
 
 if __name__ == "__main__":

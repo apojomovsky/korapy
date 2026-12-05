@@ -532,6 +532,108 @@ class SectionShape(unittest.TestCase):
         )
 
 
+class PipelineCounts(unittest.TestCase):
+    """`tickets.pipeline_counts`: the one server count behind Home.
+
+    The snapshot carries the counts as one object; the web dashboard
+    and the terminal read that field instead of counting rows
+    themselves.
+    """
+
+    def test_empty_rows_read_zero_everywhere(self):
+        from korapy import tickets
+
+        self.assertEqual(
+            tickets.pipeline_counts([]),
+            {
+                "total": dict.fromkeys(tickets.STAGES, 0),
+                "by_project": {},
+            },
+        )
+
+    def test_counts_group_by_stage_and_project(self):
+        from korapy import tickets
+
+        rows = [
+            {"stage": "queued", "project": "proj-a"},
+            {"stage": "queued", "project": "proj-a"},
+            {"stage": "working", "project": "proj-a"},
+            {"stage": "blocked", "project": "proj-b"},
+            {"stage": "merged", "project": "proj-b"},
+        ]
+        self.assertEqual(
+            tickets.pipeline_counts(rows),
+            {
+                "total": {
+                    "queued": 2,
+                    "blocked": 1,
+                    "working": 1,
+                    "in review": 0,
+                    "fixing": 0,
+                    "shipping": 0,
+                    "merged": 1,
+                },
+                "by_project": {
+                    "proj-a": {
+                        "queued": 2,
+                        "blocked": 0,
+                        "working": 1,
+                        "in review": 0,
+                        "fixing": 0,
+                        "shipping": 0,
+                        "merged": 0,
+                    },
+                    "proj-b": {
+                        "queued": 0,
+                        "blocked": 1,
+                        "working": 0,
+                        "in review": 0,
+                        "fixing": 0,
+                        "shipping": 0,
+                        "merged": 1,
+                    },
+                },
+            },
+        )
+
+    def test_total_keys_follow_pipeline_order(self):
+        from korapy import tickets
+
+        self.assertEqual(list(tickets.pipeline_counts([])["total"]), list(tickets.STAGES))
+
+    def test_unknown_stages_count_nowhere(self):
+        from korapy import tickets
+
+        counts = tickets.pipeline_counts(
+            [
+                {"stage": "limbo", "project": "proj-a"},
+                {"stage": "queued", "project": "proj-a"},
+            ]
+        )
+        self.assertEqual(counts["total"]["queued"], 1)
+        self.assertEqual(sum(counts["total"].values()), 1)
+
+    def test_rows_without_a_project_count_in_the_total_only(self):
+        from korapy import tickets
+
+        counts = tickets.pipeline_counts(
+            [
+                {"stage": "queued", "project": None},
+                {"stage": "queued", "project": ""},
+                {"stage": "queued"},
+            ]
+        )
+        self.assertEqual(counts["total"]["queued"], 3)
+        self.assertEqual(counts["by_project"], {})
+
+    def test_malformed_rows_count_nowhere(self):
+        from korapy import tickets
+
+        counts = tickets.pipeline_counts([None, "queued", {"stage": None}, {"project": "p"}])
+        self.assertEqual(sum(counts["total"].values()), 0)
+        self.assertEqual(counts["by_project"], {})
+
+
 class LinkPulls(unittest.TestCase):
     def test_pr_rows_link_through_close_keywords(self):
         from korapy import tickets
@@ -721,7 +823,7 @@ class SnapshotContract(unittest.TestCase):
             resources_view={},
             tickets_view=rows,
         )
-        self.assertEqual(doc["schema_version"], 11)
+        self.assertEqual(doc["schema_version"], 13)
         self.assertEqual(doc["tickets"], rows)
 
     def test_missing_tickets_view_errors_the_section(self):
@@ -1011,6 +1113,9 @@ class FixtureContract(unittest.TestCase):
             ),
             quiet=True,
         )
+        # The route serves the last good build: warm it before
+        # listening, the way `cmd_serve` does.
+        server.state.rebuild()
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.daemon = True
         thread.start()
@@ -1028,6 +1133,100 @@ class FixtureContract(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=10)
+
+
+class GatherScaling(GatherWiring):
+    """The tickets section scales with the board: bulk reads only.
+
+    A 2,000-ticket board builds the section with a fixed few store
+    statements (one bulk listing, one claims read, one pull read),
+    never a statement per ticket, and the wall time grows near
+    linearly with the board (a ratio bound, never a wall-clock one,
+    so slow and fast machines agree).
+    """
+
+    def seed_board(self, count):
+        import time
+
+        from korapy import board
+
+        with board.open_store() as store:
+            for number in range(1, count + 1):
+                store.upsert_item(
+                    item(number=number, title=f"Ticket {number}", fetched_at=T0),
+                    operators=["op"],
+                    now=T0,
+                )
+                if number % 50 == 0:
+                    store.claim(REPO, number, "agent-1", HOST, now=T0)
+            for pr_number in range(1, 11):
+                store.upsert_item(
+                    pr(number=10_000 + pr_number),
+                    operators=["op"],
+                    now=T0,
+                )
+
+    def timed_gather_build(self, store):
+        import time
+
+        from korapy import tickets
+
+        # Best of five: a scheduling hiccup or a cold page cache
+        # must not read as superlinear work on a loaded machine.
+        best = None
+        selects = 0
+        rows = []
+        for _ in range(5):
+            seen = []
+            store._conn.set_trace_callback(seen.append)
+            try:
+                start = time.perf_counter()
+                found = tickets.gather(now=T0, drive_view={}, store=store)
+                rows = tickets.build_section(now=T0, **found)
+                elapsed = time.perf_counter() - start
+            finally:
+                store._conn.set_trace_callback(None)
+            selects = len([text for text in seen if text.lstrip().upper().startswith("SELECT")])
+            best = elapsed if best is None else min(best, elapsed)
+        return rows, best, selects
+
+    def test_two_thousand_tickets_cost_a_fixed_few_statements(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from korapy import board, tickets
+
+        self.write_host()
+        self.write_project("proj-a", "repo-a")
+        self.seed_board(2000)
+        with board.open_store() as store:
+            rows, _, selects = self.timed_gather_build(store)
+        self.assertEqual(len(rows), 2000)
+        self.assertLessEqual(selects, 12)
+
+    def test_build_time_grows_near_linearly_with_the_board(self):
+        import os
+
+        from korapy import board
+
+        self.write_host()
+        self.write_project("proj-a", "repo-a")
+        self.seed_board(200)
+        with board.open_store() as store:
+            small_rows, small_s, _ = self.timed_gather_build(store)
+        self.assertEqual(len(small_rows), 200)
+        self.seed_board(2000)
+        with board.open_store() as store:
+            big_rows, big_s, _ = self.timed_gather_build(store)
+        self.assertEqual(len(big_rows), 2000)
+        # Ten times the tickets, comparable work per ticket: the
+        # ratio bound holds on slow machines too (no wall clock).
+        # The statement-count test above is the precise scaling
+        # guard; this is a smoke bound with room for scheduling
+        # noise (the true ratio is ~11; an N+1 regression would
+        # read ~100x, not ~11x).
+        self.assertLess(big_s / max(small_s, 1e-9), 25.0)
 
 
 if __name__ == "__main__":

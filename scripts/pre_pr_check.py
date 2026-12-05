@@ -16,6 +16,8 @@ Blocking checks (exit 1, with a fix line each):
   the same tree so the suite is not run again
 
 Exit 4 on a usage error (no body file).
+
+Exit 75 when the test lane is busy: retry to reuse the running suite's proof.
 """
 
 import argparse
@@ -29,7 +31,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from korapy import checkstamp
+from korapy import checkstamp, lane
 
 # korapy's own takeoff gates against its own master, whatever base a
 # caller's $BASE_REF names for the diff tools: a PR here always targets it.
@@ -125,19 +127,28 @@ def tree_hash(cwd):
 # agreement test in tests/test_checkstamp.py fails when the two drift apart.
 SUITE_ARGV = ("python", "-m", "unittest", "discover", "-t", ".", "-s", "tests")
 
-#: The test-lane wrap `make check` puts around every suite run: one of the
-#: lane's slots, released on exit, so concurrent agents share the host
-#: instead of running the suite on top of each other. The agreement test
-#: in tests/test_pre_pr_check.py fails when this drifts from the Makefile.
+#: The test-lane wrap a lane run puts around every suite run when the
+#: lane switch opts in: one of the lane's slots, released on exit, so
+#: concurrent agents share the host instead of running the suite on
+#: top of each other. Without the switch the suite runs at once. The
+#: agreement test in tests/test_pre_pr_check.py fails when this drifts
+#: from the Makefile's conditional `LANE_TESTS`.
 LANE_ARGV = ("korapy", "lane", "run", "--name", "tests", "--")
 
 
-def run_suite(cwd):
-    """Run the suite through the test lane; tests fake this seam."""
-    proc = subprocess.run(
-        ["uv", "run", "--locked", *LANE_ARGV, "uv", "run", "--locked", *SUITE_ARGV],
-        cwd=cwd,
-    )
+def run_suite(cwd, env=None):
+    """Run the suite, through the test lane only when the switch opts in.
+
+    Only a run with `LANE=1` (or `KORAPY_LANE=1` in the environment)
+    queues: a person's run builds now instead of waiting behind agent
+    suites. Tests fake the seam.
+    """
+    resolved = env if env is not None else os.environ
+    if lane.use_lane(resolved):
+        argv = ["uv", "run", "--locked", *LANE_ARGV, "uv", "run", "--locked", *SUITE_ARGV]
+    else:
+        argv = ["uv", "run", "--locked", *SUITE_ARGV]
+    proc = subprocess.run(argv, cwd=cwd)
     return proc.returncode
 
 
@@ -195,8 +206,16 @@ def main(argv=None):
         reused, detail = suite_proof(args.cwd, args.pythons)
         if reused:
             print(f"pre-pr-check: reusing the green proof ({detail}), skipping the suite")
-        elif run_suite(args.cwd) != 0:
-            found.append("the test suite failed (make test)")
+        else:
+            code = run_suite(args.cwd)
+            if code == 75:
+                print(
+                    "pre-pr-check: test lane busy, retry to reuse the running suite's proof",
+                    file=sys.stderr,
+                )
+                return 75
+            elif code != 0:
+                found.append("the test suite failed (make test)")
     for problem in found:
         print(f"pre-pr-check: {problem}", file=sys.stderr)
     if not found:

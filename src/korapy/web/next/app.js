@@ -33,6 +33,7 @@ import {
   isErrorSection,
   loadActivity,
   loadVersion,
+  nextDelay,
   saveToken,
 } from "../api.js";
 import {
@@ -128,7 +129,7 @@ const state = {
   offline: false,
   needsToken: false,
   focusInside: false,
-  activity: { key: null, status: "idle", entries: [] },
+  activity: { key: null, status: "idle", entries: [], seq: 0 },
   folded: new Set(),
   homePrint: null,
 };
@@ -162,6 +163,11 @@ const logState = {
 // reply must never overwrite a newer feed. Each load takes the next
 // number; only the latest number may write state.
 let logLoadSeq = 0;
+
+// The timeline generation: polls reset a ready timeline to idle while
+// its detail stays open, so two activity fetches for one ticket can
+// overlap. Each fetch takes the next number; only the latest may write.
+let timelineSeq = 0;
 
 function textEl(tag, text) {
   const node = document.createElement(tag);
@@ -336,10 +342,12 @@ function bindToken() {
       const kept = saveToken(value);
       if (!kept) {
         memoryToken = value;
+      } else {
+        memoryToken = null;
       }
       input.value = "";
       hideToken();
-      await poll();
+      await pollTick();
       if (!kept) {
         showToken(
           "This device cannot keep this token, so it works for this page only. Paste it again after a reload.",
@@ -607,6 +615,15 @@ function agentFor(doc, repo, number) {
     rows[0] ||
     null
   );
+}
+
+// The agent noun follows the row's role: a reviewer-only ticket must
+// never read as held by a worker, so only a worker row earns "Worker".
+function agentNoun(agent, capital) {
+  if (agent && agent.role === "worker") {
+    return capital ? "Worker" : "worker";
+  }
+  return capital ? "Agent" : "agent";
 }
 
 // The status word for a snapshot agent row comes from the server,
@@ -890,6 +907,18 @@ function projectLane(doc, rowsByKey, held, project, rows, nowS, selected, mode) 
     );
   }
   lane.appendChild(board);
+  // Rows with a stage outside the enum never match a column above, so
+  // name them here instead of dropping them while the head counts them
+  // as open: a future server stage stays visible instead of vanishing.
+  const unknown = rows.filter((row) => !STAGES.includes(row.stage));
+  if (unknown.length > 0) {
+    const names = [...new Set(unknown.map((row) => String(row.stage)))].sort();
+    const noun = unknown.length === 1 ? "ticket" : "tickets";
+    lane.appendChild(
+      textEl("p", unknown.length + " " + noun + " in an unexpected stage: " + names.join(", ")),
+    );
+    lane.lastChild.className = "stage__fold";
+  }
   const empty = STAGES.filter(
     (stage) => !rows.some((row) => row.stage === stage),
   ).map((stage) => (STAGE_LABELS[stage] || stage) + " 0");
@@ -1039,7 +1068,7 @@ function whyAnswer(doc, rowsByKey, row, nowS) {
   const agent = agentFor(doc, row.repo, row.number);
   if (agent && agent.id !== null && agent.id !== undefined && agent.id !== "") {
     sentence([
-      textEl("span", "Worker " + agent.id + " is on this ticket. "),
+      textEl("span", agentNoun(agent, true) + " " + agent.id + " is on this ticket. "),
       linkEl("Open the agent pane.", "#/a/" + agent.id),
     ]);
   }
@@ -1116,7 +1145,7 @@ function renderFacts(doc, row) {
     facts.appendChild(
       factRow("Claim", [
         textEl("span", "held by "),
-        linkEl("worker " + agent.id, "#/a/" + agent.id),
+        linkEl(agentNoun(agent, false) + " " + agent.id, "#/a/" + agent.id),
       ]),
     );
   } else {
@@ -1211,10 +1240,11 @@ async function loadTimeline(token) {
 function refreshTimeline(pane, doc, row) {
   const key = row.repo + "#" + row.number;
   if (state.activity.key !== key || state.activity.status === "idle") {
-    state.activity = { key, status: "loading", entries: [] };
+    const seq = (timelineSeq += 1);
+    state.activity = { key, status: "loading", entries: [], seq };
     loadTimeline(readToken()).then(
       (data) => {
-        if (state.activity.key !== key) {
+        if (state.activity.key !== key || state.activity.seq !== seq) {
           return;
         }
         const entries = data && Array.isArray(data.entries) ? data.entries : [];
@@ -1224,16 +1254,17 @@ function refreshTimeline(pane, doc, row) {
           entries: entries.filter((entry) =>
             timelineMatches(entry, key, String(row.number), row.project),
           ),
+          seq,
         };
         if (!state.focusInside) {
           render();
         }
       },
       () => {
-        if (state.activity.key !== key) {
+        if (state.activity.key !== key || state.activity.seq !== seq) {
           return;
         }
-        state.activity = { key, status: "failed", entries: [] };
+        state.activity = { key, status: "failed", entries: [], seq };
         if (!state.focusInside) {
           render();
         }
@@ -2620,10 +2651,20 @@ function renderLogInto(section, route) {
     const filtersActive =
       (route.logProject !== null && route.logProject !== undefined) ||
       (route.logKind !== null && route.logKind !== undefined);
-    const matchCount = filtersActive ? shown.length : logState.total;
-    foot.appendChild(
-      textEl("p", "Showing " + String(windowed.length) + " of " + String(matchCount) + "."),
-    );
+    // A filter over a partial window cannot count the whole feed:
+    // older matches past the fetched window stay reachable through
+    // the pager, so the count admits more until the limit covers all.
+    const filtersPartial = filtersActive && logState.logLimit < logState.total;
+    if (filtersPartial) {
+      foot.appendChild(
+        textEl("p", "Showing " + String(windowed.length) + " matches so far."),
+      );
+    } else {
+      const matchCount = filtersActive ? shown.length : logState.total;
+      foot.appendChild(
+        textEl("p", "Showing " + String(windowed.length) + " of " + String(matchCount) + "."),
+      );
+    }
     if (
       logState.logLimit < logState.total &&
       logState.logLimit < ACTIVITY_LIMIT_MAX &&
@@ -2680,6 +2721,10 @@ async function refreshLog() {
   }
   if (reply.status === 401) {
     markOffline(true);
+    logState.failed = true;
+    if (parseRoute(window.location.hash).view === "log") {
+      render();
+    }
     return;
   }
   if (reply.status !== 200 || !reply.data || !Array.isArray(reply.data.entries)) {
@@ -2710,6 +2755,44 @@ function markOffline(needsToken) {
   renderOffline();
 }
 
+// Consecutive snapshot-poll failures, for the capped backoff in
+// api.js: a good poll resets, every other outcome counts, so a down
+// server or a wrong token polls less often until it recovers. The
+// last served ETag rides the next poll, so an unchanged snapshot
+// answers 304 with no body; a warming server (503 before the first
+// build lands) counts as neither success nor failure.
+let pollFailures = 0;
+let pollTimer = null;
+let snapshotEtag = null;
+
+function schedulePoll() {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+  }
+  pollTimer = window.setTimeout(() => {
+    void pollTick();
+  }, nextDelay(pollFailures));
+}
+
+async function pollTick() {
+  // A render throw below must never kill the loop: the next poll is
+  // always rescheduled, so the last good data stays under its banner.
+  try {
+    await poll();
+  } finally {
+    schedulePoll();
+  }
+}
+
+// The served build's age in whole seconds, from the `Age`
+// header the server stamps on every snapshot answer, so old builds
+// read as old instead of passing for current.
+function servedAge(res) {
+  const raw = res.headers.get("Age");
+  const age = Number.parseInt(raw, 10);
+  return Number.isFinite(age) && age >= 0 ? age : 0;
+}
+
 async function poll() {
   let res;
   try {
@@ -2718,17 +2801,40 @@ async function poll() {
     if (token) {
       headers["Authorization"] = "Bearer " + token;
     }
+    if (snapshotEtag !== null) {
+      headers["If-None-Match"] = snapshotEtag;
+    }
     res = await fetch("/v1/snapshot", { headers });
   } catch {
+    pollFailures += 1;
     markOffline(false);
     return;
   }
   if (res.status === 401) {
+    pollFailures += 1;
     markOffline(true);
     showToken("This server needs a token.");
     return;
   }
+  // Warming means the server is up but has no build yet: keep the
+  // waiting screen without counting a failure, exactly like the
+  // TUI keeps waiting instead of reading down.
+  if (res.status === 503) {
+    return;
+  }
+  // An unchanged snapshot keeps the screen: reset the failures,
+  // take the served age, and skip the body there is none of.
+  if (res.status === 304) {
+    pollFailures = 0;
+    state.ageS = servedAge(res);
+    state.offline = false;
+    state.needsToken = false;
+    renderFreshness();
+    renderOffline();
+    return;
+  }
   if (!res.ok) {
+    pollFailures += 1;
     markOffline(false);
     return;
   }
@@ -2736,17 +2842,24 @@ async function poll() {
   try {
     doc = await res.json();
   } catch {
+    pollFailures += 1;
     markOffline(false);
     return;
   }
   const nowS = snapshotNow(doc ? doc.fleet_header : null);
   if (nowS === null) {
+    pollFailures += 1;
     markOffline(false);
     return;
   }
+  pollFailures = 0;
+  const etag = res.headers.get("ETag");
+  if (typeof etag === "string" && etag !== "") {
+    snapshotEtag = etag;
+  }
   state.doc = doc;
   state.snapshotNowS = nowS;
-  state.ageS = 0;
+  state.ageS = servedAge(res);
   state.offline = false;
   state.needsToken = false;
   hideToken();
@@ -2756,13 +2869,13 @@ async function poll() {
   // freeze. Both wait for focus to leave: the render below is skipped
   // while focus sits inside the view.
   if (state.activity.status === "failed") {
-    state.activity = { key: null, status: "idle", entries: [] };
+    state.activity = { key: null, status: "idle", entries: [], seq: 0 };
   }
   if (
     parseRoute(window.location.hash).view === "ticket" &&
     state.activity.status === "ready"
   ) {
-    state.activity = { key: null, status: "idle", entries: [] };
+    state.activity = { key: null, status: "idle", entries: [], seq: 0 };
   }
   renderFreshness();
   renderOffline();
@@ -3048,7 +3161,7 @@ function paletteCandidates(query, scope) {
           ticketRefOf(row.repo, row.number) || "",
           "#/a/" + encodeURIComponent(row.id),
           { word: rowStatus(row), status: rowStatus(row) },
-          typeof row.doing === "string" ? row.doing : "",
+          typeof row.activity === "string" ? row.activity : "",
         ),
       );
     if (agentItems.length > 0) {
@@ -3538,6 +3651,5 @@ if (typeof window.matchMedia === "function") {
 }
 bindToken();
 render();
-poll();
-window.setInterval(poll, POLL_MS);
+void pollTick();
 window.setInterval(tick, TICK_MS);

@@ -29,18 +29,23 @@ generic stand-ins (`host-1`, `repo-a`, `provider-a`) come from the
 committed fixture.
 
 Built-for pair, one statement: `serve.API_VERSION` is 1 and
-`snapshot.SCHEMA_VERSION` is 11 in the tree (the fixture carries
-`schema_version` 11). Ticket T0, the first implementation ticket,
+`snapshot.SCHEMA_VERSION` is 13 in the tree (the fixture carries
+`schema_version` 13). Ticket T0, the first implementation ticket,
 adds one status word per agent row on the server and bumps the
-schema to 11; the TUI is built for API 1, schema 11, and every
+schema to 11; the TUI is built for API 1, schema 13, and every
 reference below to the per-agent status word assumes T0 has landed.
+Ticket 1402, the ledger Home prerequisite, adds the pipeline
+counts section and the parsed decision options, and bumps the schema
+again; the TUI reads the new fields and ignores the ones it does not
+know yet.
 
 ## 1. Scope of version 1 and the Home view
 
 The TUI is a single foreground program attached to a terminal. It
 opens on the Home view, polls the local dashboard API, and quits
 from Home with `q`. It is watch-only in version 1: it sends only
-GET requests and holds no write path at all (section 2). Actions
+GET requests and holds no write path except the `y` copy path
+named in section 2.1. Actions
 such as pause or cap changes are a later step with their own
 design, auth story and approval; version 1 reserves nothing for
 them beyond leaving the hint bar free.
@@ -55,8 +60,9 @@ section 1.3.
 
 ### 1.1 Home: what it shows, top to bottom
 
-Home is one screen, panes in snapshot order, each formatting only
-what the snapshot sent:
+Home is one screen, every pane a boxed table with its title in
+the top border, a header row of column names (upper case, bold)
+and an underline, each formatting only what the snapshot sent:
 
 - **Title bar with freshness.** The host, then `data as of
   HH:MM:SS, N s old` from the snapshot's own `now`, ticked by the
@@ -77,65 +83,139 @@ what the snapshot sent:
   `plan.next_pass_in_s`, the web's `loopChip` rule), plus the
   `limits.verdict[]` chips. Chips carry no counts the server did
   not send.
+- **Pipeline strip.** One ruled line of the server-sent counts in
+  stage order (`queued`, `blocked`, `working`, `in review`,
+  `fixing`, `shipping`, `merged`: the seven `tickets.STAGES`
+  words) from the one pipeline-counts object the snapshot
+  carries (`pipeline.total`, new in #1402), showing `merged`
+  where it fits, plus the drive day-cap count
+  (`drive.starts_today` over `drive.max_starts_per_day`, reading
+  `N/M starts today`) where it fits. The TUI never counts what
+  the server did not send: it never tallies ticket stages
+  itself, and the counts left the Limits table for this strip.
 - **Data-problem lines.** One line per unreadable source behind
   the verdict and limits cards (the per-card data-problem notes
   the snapshot carries), never hidden, never a spinner.
-- **Needs you.** The `needs_you.items` list in the order sent:
-  `kind`, `ref` (`repo#n`, or the check name for doctor items),
-  `title`, `why`, `do`, and the age from `since`. A doctor
-  finding arrives here as an item of kind `doctor`, with its
-  detail as `why` and its fix text as `do`; the TUI does no
-  doctor aggregation of its own. (The `attention` section keeps
-  carrying `doctor_failing` and `held_attention` rows for the
-  web; the TUI reads neither.) Empty reads `Nothing needs you.`
-  plus the rest of the verdict sentence.
-- **Running now.** The `agents` list in snapshot order with the
-  server-sent status word per row (new in T0, see the built-for
-  pair above; typed in section 2.3). Ended rows fold
-  into one line (`za` unfolds them). A worker and a reviewer on
-  one ticket are two rows, each with its own `role`.
+- **Needs you.** The `needs_you.items` list in the order sent as
+  a ledger table: `KIND`, `REF`, `TITLE`, `AGE` (plus `NEXT STEP`
+  at 120 columns, section 5). `kind` prints the title word from
+  section 2.5, `ref` is `repo#n` (or the check name for doctor
+  items), age counts from `since` with an empty age reading `·`.
+  Refs shorten from the left (`…tasks#35`) so the number, the
+  part the operator jumps on, always survives; the full ref goes
+  in the detail line. A doctor finding arrives here as an item of
+  kind `doctor`, with its detail as `why` and its fix text as
+  `do`; the TUI does no doctor aggregation of its own. (The
+  `attention` section keeps carrying `doctor_failing` and
+  `held_attention` rows for the web; the TUI reads neither.)
+  Empty reads `Nothing needs you.` plus the rest of the verdict
+  sentence. A Decision row's `do` names the answer step; the
+  row's ticket detail and its `options` list (new in #1402) go in
+  the detail line, where the Decision detail and answer tickets
+  build on them.
+- **Running now and Limits, side by side.** The `agents` list in
+  snapshot order with the server-sent status word per row (new in
+  T0, see the built-for pair above; typed in section 2.3) sits
+  left; the Limits table sits right, sharing one border row:
+  `NAME` and `READING` (plus `NOTE` at 120 columns, section 5).
+  A worker and a reviewer on one ticket are two rows, each with
+  its own `role`; at 120 columns a `DOING` column carries the
+  server-sent `activity` phrase (never the raw `doing` command
+  line, which may hold home paths or credentials; an older
+  server sends no `activity`, which reads as the empty dot).
+  Ended rows fold into one line (`za`
+  unfolds them) and the fold count lives in the bottom-border
+  label, as do the scroll counts (`N more`). A meter prints its
+  number and its allowance tick (`████░░░░╎░ 42% weekly`); a
+  sentence row (a card with no meter) spans `READING` (and `NOTE`
+  at 120 columns). When Limits holds focus its `so_what`
+  sentences move to the detail line; an unreadable source reads
+  as its data-problem note, never an error and never a guessed
+  number. The `so_what` sentences stay server-derived, computed by
+  `korapy.limits` from the snapshot's own sections.
+- **The fixed detail line.** The focused pane keeps one detail
+  line at its foot: the selected row's `why` and `do` (for a
+  Decision, the ticket detail and the options), so rows never
+  jump on `j` and `k`. Nothing else on Home moves with the
+  selection.
+- **Focus and selection.** Body rows drop column rules and align
+  on whitespace so the screen stays calm; the one focus rule is
+  the heavy underline (`┝━━┷━━┥`, `+====+` in ASCII) under the
+  focused pane's header, thin everywhere else. Selection is a
+  full-width reverse bar (reverse video is an attribute, so it
+  survives `NO_COLOR`), never a `>` marker. Colour uses the
+  existing tokens only (section 4): focus border and title
+  accent, unfocused borders dim, `◆` you, `✕` err, `▲` warn, `‖`
+  and `○` idle, `●` accent, `✓` ok. Meaning never lives only in
+  colour: every state is a glyph plus its word, the selection is
+  reverse video, the focus is the heavy underline, the meters
+  print their number and tick, an old reading prints `old data`.
 - **Peek.** `GET /v1/peek?repo=&number=&role=` for the selected
   row's ticket and role (section 2.1), plain text as returned,
-  scrolled with the movement keys while the pane holds focus.
-- **Limits.** The Limits view's `verdict` chips (also on the chip
-  line) with one `so_what` sentence per metered card, derived on
-  the server by `korapy.limits` from the snapshot's own sections.
-  An unreadable source reads as its data-problem note, never an
-  error and never a guessed number.
+  scrolled with the movement keys while the pane holds focus. At
+  120 columns Peek draws below the two tables (section 5); at
+  80x24 it is not drawn and draws no poll, while focus and
+  selection keep working on the tables.
 - **Hint bar.** The version 1 keys (section 3), generated from
   the same key table as the help overlay, so the two can never
-  disagree.
+  disagree. On Needs you and Running now the `Enter` pair names
+  what `Enter` does on the selected row (`details`, `open` or
+  `limits`), and stays out where `Enter` does nothing. On Needs
+  you the bar also names `y yank`, which copies the shown
+  ticket URL.
+
+What the ledger costs, stated plainly: at 80x24 the rules cost
+about six rows, so the live 17-item list shows about 7 rows where
+today's screen shows 10; the `why` of unselected rows is not
+visible at a glance, only the selected row's in the detail line;
+and Peek still has no room at 80x24.
 
 Deleted from the old design: the attention band, the board
-counts and the doctor-rows panel. There is no attention band: the
-verdict line plus Needs you carry what needs the human. There
-are no board counts: version 1 shows no board rows. There is no
-doctor-rows panel: doctor findings are needs-you items.
+counts, the doctor-rows panel, and the unboxed lists. There is no
+attention band: the verdict line plus Needs you carry what needs
+the human. There are no board counts: version 1 shows no board
+rows. There is no doctor-rows panel: doctor findings are
+needs-you items. The old unboxed lists are gone: every pane is a
+ruled table, and the pipeline counts and the decision options
+come from the server (new in #1402), never counted or parsed on
+the client.
 
 ### 1.2 The full-screen agent view
 
 `Enter` on an agent row opens the full-screen agent view for that
 agent id: the row's facts (status word, ticket, stage, run time),
-the pipeline counts for its ticket, and its peek text. `Enter` on
-a needs-you item jumps to its agent row first (doctor and limit
-items, which name no ticket, open the Limits pane instead).
-`Esc` closes overlays and the agent view and never quits. `q`
-backs out one level and quits on Home; `Ctrl-C` always quits at
-once. The Tickets, Limits and Log full views stay later work
-(section 1.3): version 1 has Home, the agent view, peek focus,
-search, the `:` line and help, and nothing else.
+the doing line from the screen-safe `activity` phrase (never the
+raw `doing` command line), the pipeline counts for its ticket,
+and its peek text. `Enter` on
+a needs-you item jumps to its agent row first; an item with no
+agent row (a decision, a stuck or failed-checks ticket with no
+live row, a doctor finding) opens the one-screen detail view
+instead: the full title, the ticket URL the server sent (only an
+`http(s)` one, never a built forge URL) above the dashboard URL
+for the route the snapshot sent (under the polled server
+address), the why and do lines in full, the label that put a
+decision here, its age, and the one command that answers it
+(`gh issue view <number> -R <repo>`, which pastes). A limit item, which names no
+ticket of its own, parks focus on the Limits pane that shows its
+sentence instead. `Esc` closes overlays, the agent view and the
+detail view and never quits. `q` backs out one level and quits on
+Home; `Ctrl-C` always quits at once. The Tickets, Limits and Log
+full views stay later work (section 1.3): version 1 has Home, the
+agent view, the detail view, peek focus, search, the `:` line and
+help, and nothing else.
 
 ### 1.3 Later, each with its own ticket when a user asks
 
 None of this is in version 1, and version 1 code must not
 half-build it: a text filter over the agent list, sort by a
 chosen column, mouse support (click to select, wheel over peek),
-OSC 52 copy over ssh (copy the selected ticket or peek lines
-through the terminal escape, which needs a capability probe and
-a fallback message where the terminal refuses it; UNVERIFIED
-until tested over a real ssh session with a terminal that claims
-OSC 52 support), the Tickets full view, the Limits full view,
-and the Log full view. Sort and filter are display operations
+copying the peek lines through the terminal escape, the Tickets
+full view, the Limits full view, and the Log full view. (Copying
+the ticket URL, `y`, is in version 1: inside tmux it pipes the
+URL into `tmux load-buffer -w -`, else it writes the OSC 52
+sequence with no capability probe, and the prompt row flashes
+the outcome for ten seconds where the terminal refuses the
+sequence.) Sort and filter are display operations
 over rows already received; when they land they must be labelled
 as a local view and must restore snapshot order on reset, so the
 default view never disagrees with the snapshot about urgency.
@@ -157,9 +237,35 @@ exactly these routes, all GET, all read-only:
 
 | Route | When | What the TUI does with it |
 | --- | --- | --- |
-| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 11 after T0) and compares with the pair it was built for |
+| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 13 after T0) and compares with the pair it was built for |
 | `GET /v1/snapshot` | every poll (default 5 s, section 2.2) | the one document Home formats |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; `last` at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
+
+The one exception to read-only is the copy key. `y` runs
+`tmux` (only inside tmux, only on `y`): first `tmux load-buffer
+-w -`, piping the shown URL on stdin, then (only after a
+`load-buffer` success) `tmux show-options -gv set-clipboard` to
+ask whether the server forwards it. Both run through the one
+injected clipboard seam (`tui/src/clipboard.rs`): argv only,
+never a shell string, with the child's stdin closed and its exit
+read on a bounded wait (1.5 s, killed on expiry), and the copy
+itself runs on a worker thread posting `CopyDone` back through
+the one channel, so a missing, old or wedged tmux fails the
+route instead of blocking keys, redraws or the flash. Each copy
+carries a sequence id, and an answer for an older `y` drops
+before the fold, so a slow copy never overwrites a fresh flash.
+When the
+tmux route fails the TUI still sends terminal OSC 52 writes
+(plain, then the DCS-wrapped passthrough, which needs
+`allow-passthrough` on); outside tmux only the plain OSC 52
+write runs, and a write is only ever a send, never a verified
+copy. Tmux owns the clipboard write on the first route, which
+works with the stock `allow-passthrough off` plus
+`set-clipboard` set on tmux 3.2 or newer (the `-w` flag needs
+3.2); a server reporting `set-clipboard off` still reads as
+unverified (`copied through tmux (clipboard off: unverified)`).
+A test pins this allowlist: no other spawn exists in
+`tui/src`.
 
 The filtered views (`/v1/agents`, `/v1/quota`, `/v1/capacity`,
 `/v1/disks`, `/v1/projects`, `/v1/events`, `/v1/journal`),
@@ -208,11 +314,22 @@ korapy setting, because the server already owns its cache TTL
 and a second resolver for the same fact would be a bug.
 
 Conditional requests: the TUI sends `If-None-Match` with the
-last `ETag`, and keeps its current screen on a `304`. A 304
-comes back only inside the server's snapshot TTL (the
-`serve.snapshot_ttl_s` setting, `SNAPSHOT_TTL_S_DEFAULT`, 2 s);
-each poll past it costs one snapshot build. The TUI treats a
-poll past the TTL as the normal case, not a failure to cache.
+last `ETag`, and keeps its current screen on a `304`. The server
+builds the snapshot in the background on its own interval (the
+`serve.snapshot_ttl_s` setting, `SNAPSHOT_TTL_S_DEFAULT`, 2 s)
+and every answer serves the last good build instantly with its
+age, so a poll past the interval reads stale data at once while
+the rebuild runs, never a blocked request. The TUI treats stale
+data as the normal case, not a failure to cache.
+
+Slow versus unreachable: the connect and read timeouts are flags
+with documented defaults (`--connect-timeout-s`, 3 s, and
+`--read-timeout-s`, 5 s). A failure before TCP connects reads as
+"cannot reach"; a failure after it connected reads as "slow"
+with the elapsed time, because the server answered but its reply
+never arrived. The header shows the TUI's own read time when a
+response took over 2 s. A 503 warming answer (no build yet) keeps
+the waiting state instead of reading down.
 
 There is no stream in version 1. A consumer that never opens the
 stream is fully correct, which is the same rule the API design
@@ -259,25 +376,42 @@ pins these variants with mutated fixtures (section 8).
 The never-derive rule, enforced there:
 
 - Every field the server sends arrives ready made and is only
-  formatted: the per-agent status word (new in T0, section 1.1),
-  `derived`, `idle_s`, `doing`, `command` and `command_age_s`
-  per agent, `stale` and confidence facts, `fleet_header.stale_s`
-  (the registry's quiet bound in seconds), the `needs_you`
+  formatted: the per-agent status word `status` (new in T0,
+  section 1.1; the only agent state word the TUI prints), `derived`,
+  `idle_s`, `doing`, `command` and `command_age_s` per agent,
+  `state` (which may read `stale`, read but never printed: `stale`
+  and `stalled` stay under the section 2.5 ban),
+  `fleet_header.stale_s` when the snapshot stamps it (the
+  registry's quiet bound in seconds; absent when the collector
+  passes None, as in the fixture header), the `needs_you`
   verdict and items, the `plan` waits and countdown, the `holds`
-  loop record, board `drift` is not shown in version 1. The TUI
-  contains no urgency table, no status classifier, no idle
-  computation, no staleness math beyond showing an age the
-  snapshot's own `now` anchors (an age is `now` minus a sent
-  timestamp, formatted on the monotonic clock; the verdict words
-  always come from the document). It never ports the web's
+  loop record, the pipeline-counts object and each Decision
+  item's `options` list (both new in #1402), board `drift` is not
+  shown in version 1. The TUI contains no urgency table, no
+  status classifier, no idle computation, no stage tally, no
+  ticket-options parser, and no staleness math beyond showing an
+  age the snapshot's own `now` anchors (an age is `now` minus a
+  sent timestamp, formatted on the monotonic clock; the verdict
+  words always come from the document). It never ports the web's
   `agentStatus` classifier: T0 moves that decision to the server
-  once, and both clients print the word it sends.
+  once, and both clients print the word it sends. It never counts
+  what the server did not send: the Running now title counts the
+  listed (server-sent) agent rows, and role tallies will come from
+  `agents_summary` in the Agents screen, never from row counting.
+- The schema-13 agent fields travel parsed, and the screen-safe
+  phrase `activity` prints in two places: the Running now `DOING`
+  cell and the agent view doing line (both fall back to the empty
+  dot on older servers). The starter `started_by`, the
+  long-runner verdict `typical_s` and `long`, and the
+  `agents_summary` counts stay parsed but unprinted: the model
+  carries them for the coming Agents screen, which renders them
+  in a follow-up.
 - Unknown fields are ignored (the additive-only rule in
   `05-dashboard-api.md` section 4), missing fields deserialize
   as null or absent and render as the no-reading wording in
   section 1.1, and no field is renamed on the way to the screen.
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
-  (schema version 11 in the tree) must deserialize into the model
+  (schema version 13 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
   (section 7).
 
@@ -311,8 +445,8 @@ Schema change, detected two ways and handled before rendering:
 1. At startup, and again whenever a snapshot's `schema_version`
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
-   against the pair it was built for (API 1, schema 11 after
-   T0, named as constants in `model.rs` beside the types).
+   against the pair it was built for (API 1, schema 13 after
+   T0, named as constants in `constants.rs`).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the
    server reports API N in the footer, and keeps polling the
@@ -335,8 +469,9 @@ SIGKILL, which cannot be caught, including a panic hook and a
 SIGTERM/SIGHUP/SIGINT watcher that exits with 128 plus the signal
 number, so a crash or a TERM/HUP/INT kill never leaves a broken
 terminal). A usage
-error (an unknown flag or a non-numeric
-`--poll-s`, or a non-loopback `--addr`) exits 4 at startup
+error (an unknown flag, a non-numeric `--poll-s`,
+`--connect-timeout-s` or `--read-timeout-s`, or a non-loopback
+`--addr`) exits 4 at startup
 before the UI loop starts, matching the korapy exit code
 convention that 4 is configuration or usage. An unreachable
 server, including at startup, is not an exit at all: section
@@ -383,11 +518,21 @@ internals, not what the operator sees; the TUI never prints
 them, including inside composed sentences. (The ban covers the
 screen, not this doc, which must name the list to enforce it.)
 
-TUI-only words, used nowhere on the web: `following` (a peek
-pinned to the selected row), `paused, G to follow` (peek held
-while the selection moves), and `terminal too small` (section
-5). Nothing else invents wording: a new screen word needs a
+Ledger words, used nowhere on the web: the Home titles
+(`Needs you`, `Running now`, `Limits`, `Peek`, each with its
+count in the top border), the column heads (`KIND`, `REF`,
+`TITLE`, `AGE`, `NEXT STEP`; `STATUS`, `ROLE`, `DOING`;
+`NAME`, `READING`, `NOTE`), `why` and `do` labelling the detail
+line, `Pipeline` naming the counts strip, and `Next starts`
+heading the empty-fleet next-start list in Running now.
+Nothing else invents wording: a new screen word needs a
 ticket that names it.
+
+TUI-only words, used nowhere on the web: `following` (a peek
+pinned to the selected row and scrolled to the tail),
+`scrolled, N above` (a pinned peek parked off the live tail),
+`paused, G to follow` (peek held while the selection moves),
+and `terminal too small` (section 5).
 
 Meters are neutral and change tone only from a state the server
 sent (a quota fraction colors against the allowance tick the
@@ -407,8 +552,9 @@ from the one key table in section 6, rule 3):
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | move pane focus (Needs you, Running now, Peek, Limits) |
-| `Enter` | open: a needs-you item jumps to its agent row; an agent row opens the full-screen agent view |
-| `Esc` | close overlays and the agent view; never quits |
+| `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view |
+| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds |
+| `Esc` | close overlays, the agent view and the detail view; never quits |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`) |
 | `za` | fold or unfold the ended rows |
 | `gn`, `ga`, `gp` | jump to Needs you, Running now, Peek (`n` stays `next match` as in vim) |
@@ -421,11 +567,18 @@ Later, each with its own ticket when a user asks for it (none is
 in version 1, and version 1 code must not half-build them):
 full vim-style counts beyond `j`/`k`, sort by a chosen column, a
 text filter over the agent list, mouse support (click to select,
-wheel over the peek pane), and OSC 52 copy over ssh.
+wheel over the peek pane), and copying the peek lines over ssh.
 
 Kept out of version 1: Alt chords, function keys, `Ctrl-s`,
 `Ctrl-q`, `Ctrl-z`, and mouse capture. `n` is never repurposed:
 it stays `next match` as in vim.
+
+The redesign changes no key: the ledger reuses the whole map.
+`Tab` (`h`/`l`) moves pane focus and the heavy underline follows
+it, marking the one focused pane; `j`/`k` move the reverse-bar
+selection and the detail line follows it. The hint bar wording in
+the section 5 mockups is generated from this table, not
+hand-written, so the two can never disagree.
 
 ## 4. Theme and glyphs
 
@@ -458,60 +611,114 @@ non-UTF-8 locale or `TERM=linux`):
 | ok | `✓` | `v` |
 | warning | `▲` | `^` |
 
+Ledger and meter marks, same fallback:
+
+| Mark | Unicode | ASCII |
+| --- | --- | --- |
+| thin rule and junctions | `─` `┬` `┴` `┼` `│` | `-` `+` |
+| heavy rule and junctions | `━` `┷` `┝` `┥` | `=` `+` |
+| box corners | `┌` `┐` `└` `┘` `├` `┤` | `+` |
+| empty age | `·` | `-` |
+| truncation | `…` | `~` |
+| meter fill and tick | `█` `░` `╎` | `#` `.` `:` |
+
+Box-drawing and `●◆▲` are East Asian ambiguous width: on a
+terminal that renders them wide the columns drift, and `--ascii`
+is the way out. All width math uses display width (section 8,
+#1403). A zero-width-joiner family emoji measures 2 columns in
+display width but some terminals draw 4, so a row carrying one
+can drift; `--ascii` is the way out (ticket 1547).
+
 ## 5. Layouts
 
-Breakpoints: under 40x12, under 60 columns, under 120 columns,
-120 columns and over. Under 40x12 the TUI shows only
-`terminal too small: needs 40x12, has WxH` with the real size,
-and still quits cleanly on `q` and `Ctrl-C`.
+The ledger rules from section 1.1 hold at every width. 80x24 is
+the floor for the full Home: the right-hand Running now and
+Limits tables split about 39 and 38 columns. 120x40 adds a NEXT
+STEP column to Needs you, DOING to Running now, a NOTE column
+(and the disk and github rows) to Limits, the Peek pane below
+the two tables, and the `merged` and `starts today` strip items.
+Between 60 and 79 columns the lower tables stack, under 60 the
+rows become two lines: the narrow-width ticket (#1405) owns those
+tiers, their thresholds and their screens. Under 40x12 the TUI
+shows only `terminal too small: needs 40x12, has WxH` with the
+real size, and still quits cleanly on `q` and `Ctrl-C`.
 
-80x24 Home (peek stacked under the list):
+All width math uses display width: box-drawing and `●◆▲` are
+East Asian ambiguous width (section 4), so a terminal that
+renders them wide drifts the rules and `--ascii` is the way out.
+Every bordered line below is exactly its stated width; the
+title, verdict, chip, strip and hint lines are unboxed and only
+need to fit.
 
-```
-+------------------------------------------------------------------+
-| host-1  data as of 19:42:16, 3 s old                    v1.0     |
-| Nothing needs you (0 running, 0 waiting, 0 held).                |
-| [Loop running, next pass in 4 min]                               |
-| Needs you                                     Running now        |
-| ◆ none yet                      ● repo-a#41 running      12 min |
-| Peek: repo-a#41 (following)                                      |
-| ready: 12 lines, old data                                        |
-| 19:40:02 curve summary written                                   |
-| :q :theme :ascii :help                       j/k move  r refetch |
-+------------------------------------------------------------------+
-```
-
-120x40 (agent detail, pipeline counts, limits beside the list):
-
-```
-+----------------------------------------------------------------------------------------------------------------------+
-| host-1  data as of 19:42:16, 3 s old                                                                        v1.0   |
-| 1 thing needs you (1 running, 0 waiting, 0 held).                                                                    |
-| [Loop running, next pass in 4 min] [provider-a ok] [slots 3 free] [disk ok]                                          |
-| Needs you (1)                  | Running now (2)              | Agent repo-a#41                              |
-| ◆ Decision repo-a#41           | ● repo-a#41 running 12 min   | ● running  status word from the server       |
-|   why: options need an answer  | ○ repo-a#38 ended            | stage: working (round 2)                     |
-|   do: pick an option           |                                | pipeline: queued 3 working 1 review 2        |
-| Peek: repo-a#41 worker (following)                                                          | Limits                 |
-| 19:40:02 curve summary written                                                              | provider-a 62% of cap  |
-| :42 go to ticket  q back  ? help                                                            | data-problem: none     |
-+----------------------------------------------------------------------------------------------------------------------+
-```
-
-60 columns (two-line rows, peek full screen when focused):
+80x24 Home, Needs you focused (the selected `Agent lost
+repo-a#41` row is a full-width reverse bar; text keeps no
+attribute, so the reference shows it plain and the bar lives in
+the words-and-attributes contract, section 4):
 
 ```
-+----------------------------------------------------------+
-| host-1  data as of 19:42:16, 3 s old                     |
-| 1 thing needs you (1 running, 0 waiting, 0 held).        |
-| Needs you (1)                                            |
-| ◆ Decision repo-a#41                                     |
-|   pick an option                                         |
-| Running now                                              |
-| ● repo-a#41 running                                      |
-|   12 min, stage working                                  |
-| Peek: full screen while focused (Tab to leave)           |
-+----------------------------------------------------------+
+ host-1  data as of 19:42:16, 3 s old        ● Loop running, next pass in 3 min
+ ◆ 7 things need you (2 running, 1 waiting, 1 held).
+ ▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
+ queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1
+┌─ Needs you (7) ┬───────────┬──────────────────────────────────────────┬──────┐
+│ KIND           │ REF       │ TITLE                                    │  AGE │
+┝━━━━━━━━━━━━━━━━┷━━━━━━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┷━━━━━━┥
+│ ◆ Decision       repo-a#38   Choose a cache layout                         · │
+│ ✕ Agent lost     repo-a#41   Sync the board twice                        16m │
+│ ✕ Agent failed   repo-a#40   Land the dashboard fix                       5m │
+│ ▲ Stuck          repo-a#44   Board says review, no pull open             30h │
+│ ✕ CI failed      repo-b#5    Ship the quota tile                         50m │
+│ ‖ Limit blocked  repo-a#41   Sync the board twice                          · │
+│ ▲ Doctor         deps:exam…  deps:example-tool                             · │
+│ why The process is gone and no exit was recorded.  do Resume it, or release… │
+├─ Running now (4) ────┬─────────┬──────┬─ Limits ────┬────────────────────────┤
+│ STATUS    │ REF      │ ROLE    │  AGE │ NAME        │ READING                │
+├───────────┴──────────┴─────────┴──────┼─────────────┴────────────────────────┤
+│ ✕ lost      repo-a#41  worker     50m │ ✓ provider-a  ████░░░░╎░ 42% weekly  │
+│ ● running   repo-b#7   worker     20m │ ▲ provider-b  ████████╎░ 88% daily   │
+│ ● running   repo-a#42  reviewer   30m │   github      Pacing is normal.      │
+│ ✕ failed    repo-a#40  worker    1h06 │   slots       Room for 4 more agent… │
+└─ ○ 1 ended, za to unfold ─────────────┴─ 1 more ─────────────────────────────┘
+ q quit  Tab panes  j/k move  Enter open  za fold  / search  : command  ? help
+```
+
+80x24 with `--ascii` (the same screen, rows abbreviated here;
+heavy underline `=`, meter tick `:`, truncation `~`):
+
+```
+ host-1  data as of 19:42:16, 3 s old        * Loop running, next pass in 3 min
+ ! 7 things need you (2 running, 1 waiting, 1 held).
+ ^ 2 tickets wait on a limit   ^ 1 reading too old to trust   = 1 ticket held
+ queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
++- Needs you (7) +-----------+------------------------------------------+------+
+| KIND           | REF       | TITLE                                    |  AGE |
++================+===========+==========================================+======+
+| ! Decision       repo-a#38   Choose a cache layout                         - |
+| x Agent lost     repo-a#41   Sync the board twice                        16m |
+| why The process is gone and no exit was recorded.  do Resume it, or release~ |
++- Running now (4) ----+---------+------+- Limits ----+------------------------+
+| x lost      repo-a#41  worker     50m | v provider-a  ####....:. 42% weekly  |
++- - 1 ended, za to unfold -------------+- 1 more -----------------------------+
+ q quit  Tab panes  j/k move  Enter open  za fold  / search  : command  ? help
+```
+
+120x40 (the column layout: the new `NEXT STEP`, `DOING` and
+`NOTE` columns; the full height keeps 40 rows, the Peek pane's
+11 rows under the two tables, and a ruled strip of pipeline
+counts under the verdict):
+
+```
+ queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1 │ merged 1 │ 4/50 starts today
+┌─ Needs you (7) ┬───────────┬─────────────────────────────────────┬──────┬────────────────────────────────────────────┐
+│ KIND           │ REF       │ TITLE                               │   AGE│ NEXT STEP                                  │
+┝━━━━━━━━━━━━━━━━┷━━━━━━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┷━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┥
+│ ◆ Decision       repo-a#38   Choose a cache layout                     ·  Answer on the ticket.                      │
+│ ✕ Agent lost     repo-a#41   Sync the board twice                    16m  Resume it, or release the claim.           │
+│ why The process is gone and no exit was recorded.   project proj-a   since 19:25:36                                  │
+├─ Running now (4) ────┬─────────┬───────────────────────┬──────┬─ Limits ────┬───────────────────────┬────────────────┤
+│ STATUS    │ REF      │ ROLE    │ DOING                 │  AGE │ NAME        │ READING               │ NOTE           │
+├─ Peek  repo-a#41 worker  following ───────────────────────────┴──────────────────────────────────────────────────────┤
+└─ ○ 1 ended, za to unfold ────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 Help overlay (`?`, generated from the key table, same source as
@@ -529,8 +736,8 @@ the hint bar):
 
 Empty state (text from `plan.next`): the Needs-you pane reads
 `Nothing needs you.` and the Running-now pane lists the next
-starts the plan section names, so an empty fleet still tells the
-operator what comes next.
+starts the plan section names under a `Next starts` head, so an
+empty fleet still tells the operator what comes next.
 
 Degraded state: after three missed polls the panes dim (amber)
 but nothing blanks and no row is dropped; the title bar reads
@@ -553,6 +760,10 @@ as-of title with no residue.
    `role`).
 5. Rendering is pure functions over `&App`, `&Theme`, `&Glyphs`,
    with one `layout` module mapping size and peek state to areas.
+   Every free-text server field passes through the one `clean`
+   sanitiser, which strips control bytes and scrubs absolute home
+   paths to `~` as a second line of defence behind the
+   server-side labels.
 6. A guard, a panic hook and a SIGTERM/SIGHUP/SIGINT watcher
    restore raw mode, the alternate screen and the cursor on every
    exit path except SIGKILL, which cannot be caught.
@@ -564,6 +775,11 @@ as-of title with no residue.
    word text, not only a style.
 9. Built-for constants are checked by a Python test against
    `serve.API_VERSION` and `snapshot.SCHEMA_VERSION`.
+10. The TUI spawns at most one subprocess binary, `tmux`
+    (`load-buffer -w -`, then `show-options -gv set-clipboard`
+    only after a `load-buffer` success), on `y` inside tmux,
+    through the one injected clipboard seam; a Python test pins
+    the spawn allowlist.
 
 ## 7. Build rules
 
@@ -572,8 +788,9 @@ real pull), `tui/.dockerignore`, the Makefile targets and
 `tui/target/` in `.gitignore`, with `target` added to the dist
 test's copy-ignore; the build context is `tui/` with the fixture
 plus the web words and home files brought in as named build
-contexts; the Rust build runs under the host test lane with at most
-two jobs, with a BuildKit cache mount for the registry only;
+contexts; the Rust build runs with at most two jobs and a
+BuildKit cache mount for the registry only, through the host test
+lane when the lane switch is set and with no lane queue by default;
 the crate target dir is deliberately not cached, so a build can
 never reuse compiled artifacts (or test binaries) from another
 worktree's sources: every image build compiles its own COPY'd
@@ -590,15 +807,20 @@ cache entries sat in the builder cache) ran the same test count as
 host `cargo test` for this tree (332 lib plus 20 bin, 352 total);
 the build-stage image is 2.05GB (toolchain plus its own target
 dir; only the release binary leaves the image via `make tui`); the registry mount stays shared because crates are
-content-addressed downloads; `make tui` and the image stage of
-`make tui-check` pass the same build contexts through one shared
-Makefile variable;
+content-addressed downloads; the `make tui` Docker fallback
+(inside `korapy.tuibuild`) and the image stage of `make tui-check`
+pass the same build contexts, pinned equal by a test;
 `cargo test --offline --locked` after the first fetch;
 `make tui-check` also runs `cargo fmt --check` and clippy with
 warnings as errors, plus the image's own test stage when Docker is
 available, so the container suite gates TUI work, and each TUI
-ticket pastes its `make tui-check` output in its `## Review`; the
-wheel and the sdist contain no `tui/` member (a test).
+ticket pastes its `make tui-check` output in its `## Review`; the wheel and the
+sdist contain no `tui/` member (a test); only the latest TUI image is kept:
+the `make tui` Docker fallback and the `make tui-check` image stage record
+the image ID the tag pointed to before the build and remove that ID after
+the retag, because one
+build would otherwise leave a 2 GB toolchain layer set behind on the host.
+A person's `make tui` builds natively with cargo when it is on PATH (DOCKER=1 forces the Docker build), with no lane queue unless `LANE=1` opts in.
 The reference-copy rule
 (section 9) stays an explicit review check; never copy any
 private project's code or text.
@@ -609,7 +831,8 @@ built binary to a directory already on the operator's PATH
 (`~/.local/bin/korapy-tui`, the directory the runtime
 installers already use), with the version it was built for shown
 by `korapy-tui --version` (the crate version plus the API and
-schema pair it was built against). One approval covers one
+schema pair it was built against, rendered from the `constants.rs`
+built-for constants with no separate string). One approval covers one
 install of one built binary on one host; a rebuilt binary is a
 new install. The install is a file copy and nothing else: no
 systemd unit, no change to any home config, no `system-deps.toml`
@@ -632,8 +855,8 @@ Gating, stated plainly so a reviewer can hold the line:
   TUI ticket's acceptance. In order it runs `cargo fmt --check`,
   clippy with warnings as errors, and the host test suite (all
   offline and locked), then the image's own test stage
-  (`docker buildx build --target build`, under the host test
-  lane) so the container suite gates TUI work. Without Docker on
+  (`docker buildx build --target build`, through the host test
+  lane when the lane switch is set) so the container suite gates TUI work. Without Docker on
   the host the image stage prints a skip note and the gate passes
   on the host suite; with Docker installed but its daemon
   unreachable the image stage fails. The gate ends with the pty
@@ -645,8 +868,9 @@ Gating, stated plainly so a reviewer can hold the line:
   maintainer decides the TUI is load-bearing.
 - `docs/commands.md` and `docs/configuration.md` do not change:
   the TUI adds no korapy verb, flag, setting or exit code. Its
-  own flags (`--addr`, `--poll-s`, `--stream` is not in version
-  1, `--plain`, `--ascii`, `--theme`) are documented in section
+  own flags (`--addr`, `--poll-s`, `--connect-timeout-s`,
+  `--read-timeout-s`, `--stream` is not in version 1, `--plain`,
+  `--ascii`, `--theme`) are documented in section
   8's tickets and in `tui/README.md` when it lands, not in the
   korapy reference. `README.md` (the front door) changes only if
   the pitch or quickstart gains the TUI; the design expects no
@@ -665,6 +889,15 @@ ticket says so. Every ticket ends with `make check` green (the
 Python gate, untouched) plus `make tui-check` green once ticket
 T1 creates it, and no ticket changes a public korapy interface
 (a verb, setting, schema or exit code) unless it says so.
+
+The ruled-ledger Home (this redesign, #1401) follows in this
+order: #1402 (the server sends the pipeline counts and the
+decision options), #1403 (the table helper with display-width
+math and the ASCII map), #1404 (the Home ledger layout on the
+helper, re-blessing the home, search and goto screens), #1405
+(the narrow widths and `--plain`: stacked tables, two-line
+rows, the Limits overlay). The Decision detail and answer
+tickets build on the detail line next.
 
 - **T0 (Python, the status word).** The server sends one status
   word per agent row: `snapshot` gains the `running` / `quiet` /
@@ -685,9 +918,11 @@ T1 creates it, and no ticket changes a public korapy interface
   reads as the no-reading value; mutated fixtures pin the
   degraded shapes (a section replaced with `{"error": ...}`,
   `attention` and `plan` in their `unknown` string shapes, an
-  `idle_s` of `unknown`); fake-server tests pin the down, 401,
-  304 and schema-warning footer states; the built-for Python
-  test pins the constants. Call count: 1 version call at
+  `idle_s` of `unknown`); fake-server tests bind `127.0.0.1` port
+  `0`, assert the bound address is loopback, and pin the down, 401,
+  304 and schema-warning footer states (`tests/suiteguard.py` guards
+  only the Python suite, so the Rust tests pin loopback themselves);
+  the built-for Python test pins the constants. Call count: 1 version call at
   startup, then 1 snapshot call per poll; the tests make 0
   external calls.
 - **T2: Home, motions, focus, help.** The title bar, verdict,
@@ -736,15 +971,17 @@ T1 creates it, and no ticket changes a public korapy interface
   status cell asserting glyph and word text. Call count:
   unchanged.
 - **T6: release export, `--version`, dist and wheel checks.**
-  `--version` naming the crate version plus the API and schema
-  pair it was built against, proof the korapy wheel and sdist
+  `--version` rendering the crate version plus the API and schema
+  pair it was built against from the `constants.rs` built-for constants
+  (no separate string), proof the korapy wheel and sdist
   contain no `tui/` member (a test in the Python suite), and
   the install documented in `tui/README.md` as a
   maintainer-approved file copy (the ticket documents it; it
   does not install anything on any host). T6 runs in parallel
   with T2 to T4 after T1. Tests: `make tui` and `make
   tui-check` pass on a clean checkout in Docker; the
-  wheel-contents check runs in the Python suite. Call count: 0
+  wheel-contents check runs in the Python suite; a Rust test asserts
+  `--version` output equals the `constants.rs` constants. Call count: 0
   (the build calls no korapy API; the first image pull is the
   only network the build ever needs, UNVERIFIED until T6 runs
   it).
@@ -752,7 +989,8 @@ T1 creates it, and no ticket changes a public korapy interface
 Review gate for every TUI ticket: a separate reviewer reads the
 diff against AGENTS.md and this doc, asked one question (does
 the TUI format only what the snapshot sends, derive nothing,
-and stay inside the opt-in gate), with the reference-copy rule
+make no outside-world call, and stay inside the opt-in gate),
+with the reference-copy rule
 in section 9 as an explicit check. Findings follow the fix in
 place or file rule in AGENTS.md.
 

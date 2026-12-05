@@ -67,9 +67,10 @@ every other setting and read in exactly one place. The bound is
 wall-clock around `run`, measured through the injected `now`, so
 it includes pacer `acquire` naps (each retried call runs
 `paced_run`, whose `acquire` can nap up to `GRAPHQL_MAX_WAIT_S`)
-as well as the reset sleeps and the calls themselves. An `acquire` raise inside a retried call propagates as that give-up (exit 3 naming the reset) and never re-enters the retry loop. Past the bound the verb gives up with
+as well as the reset sleeps and the calls themselves. An `acquire` raise inside a retried call is not a rate-limit answer, so it propagates unchanged (still exit 3) and never re-enters the retry loop: no reset is read for it and none is named, and the message stays the pacer's own. Past the bound the verb gives up with
 exit 3 (GitHub unreachable), and the message names the reset
-time, for example `rate limited until 2026-01-02T03:04:05Z;
+time (the last reset read for the tripped resource, or `an unread reset` when none was ever read),
+for example `rate limited until 2026-01-02T03:04:05Z;
 giving up after 1800s`. A give-up is never a bare exit 1: exit 1
 keeps meaning a gate said no, and scripts branch on the
 difference. Success after a wait is exit 0, with the waited
@@ -324,7 +325,8 @@ cache. `docs/commands.md` updates ride with the verb PRs.
    fake `run`, clock and sleep: reset read from `rate_limit`
    not guessed, bound honored as wall-clock around `run` (reset
    sleeps, calls, and pacer naps), an `acquire` raise
-   propagating as the give-up without re-entering the loop, give-up
+   propagating unchanged without re-entering the loop (no reset
+   read, none named), give-up
    exits 3 naming the reset, safe verbs retried, bare comment
    retry on rate-limit answers but `--expect` required past a
    timeout, merged-at-pinned-head returns the SHA, `merge_sha

@@ -276,11 +276,29 @@ class LogViewSources(unittest.TestCase):
         app = self.app()
         self.assertIn("(logState.loaded || logState.failed)", app)
 
+    def test_unauthorized_log_load_fails_and_rerenders(self):
+        app = self.app()
+        at = app.find("async function refreshLog()")
+        self.assertGreater(at, -1)
+        at = app.find("reply.status === 401", at)
+        self.assertGreater(at, -1)
+        branch = app[at : app.find("return;", at)]
+        self.assertIn("logState.failed = true", branch)
+        self.assertIn("render()", branch)
+
     def test_filtered_count_reports_the_match_count(self):
         app = self.app()
         at = app.find("matchCount = filtersActive ? shown.length")
         self.assertGreater(at, -1)
         self.assertIn("filtersActive", app[app.find("const filtersActive") : at])
+
+    def test_filtered_count_admits_more_while_paging(self):
+        app = self.app()
+        at = app.find("matches so far.")
+        self.assertGreater(at, -1)
+        window = app[max(0, at - 800) : at]
+        self.assertIn("filtersActive", window)
+        self.assertIn("logState.logLimit < logState.total", window)
 
     def test_log_view_keeps_landmarks_and_headings(self):
         app = self.app()

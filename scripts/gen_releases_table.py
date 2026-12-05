@@ -9,6 +9,9 @@ a due date:
 
     uv run --locked python scripts/gen_releases_table.py
 
+When a milestone opens or retitles, add its scope to `scope_of` below:
+unknown titles render a blank Scope cell and fail `--check` by name.
+
 With `--check` it exits nonzero and names the drift instead of writing.
 The repository (owner and name) is read from the checkout, so the doc
 never carries it.
@@ -44,7 +47,11 @@ def fetch_milestones():
 
 
 def scope_of(title):
-    """The one-line scope each milestone row carries, keyed by title."""
+    """The one-line scope each milestone row carries, keyed by title.
+
+    Extend this map for every new or retitled milestone: an unknown
+    title renders a blank Scope cell and fails `--check` by name.
+    """
     scopes = {
         "v0.2.0 Safe and cheap": "safe and cheap passes",
         "v0.3.0 Visible": "the visible dashboard",
@@ -53,6 +60,26 @@ def scope_of(title):
         "Housekeeping": "cleanup riding along",
     }
     return scopes.get(title, "")
+
+
+def unknown_titles(milestones):
+    """Titles with no scope entry, in tracker order without repeats.
+
+    A retitled milestone renders a blank Scope cell, so the caller warns
+    naming each one instead of shipping the blank silently. A milestone
+    with no title at all is a tracker-data problem, not a scope-mapping
+    gap, so blank titles are skipped.
+    """
+    unknowns = []
+    seen = set()
+    for entry in milestones:
+        title = entry.get("title") or ""
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        if not scope_of(title):
+            unknowns.append(title)
+    return unknowns
 
 
 def render(milestones, as_of=None):
@@ -103,8 +130,28 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     text = DOC.read_text(encoding="utf-8")
-    rendered = render(fetch_milestones())
+    if (
+        TABLE_START not in text
+        or TABLE_END not in text
+        or text.index(TABLE_START) > text.index(TABLE_END)
+    ):
+        print(
+            "docs/30-releases.md missing releases-table markers; not writing",
+            file=sys.stderr,
+        )
+        raise SystemExit(4)
+    milestones = fetch_milestones()
+    unknowns = unknown_titles(milestones)
+    for title in unknowns:
+        print(f"warning: no scope for milestone {title!r}; add it to scope_of", file=sys.stderr)
+    rendered = render(milestones)
     if args.check:
+        if unknowns:
+            names = ", ".join(repr(title) for title in unknowns)
+            raise SystemExit(
+                f"docs/30-releases.md has milestones with no scope entry: {names}; "
+                "add them to scope_of in scripts/gen_releases_table.py"
+            )
         if without_date(table_in(text)) != without_date(rendered):
             raise SystemExit(
                 "docs/30-releases.md milestone table drifted; run scripts/gen_releases_table.py"

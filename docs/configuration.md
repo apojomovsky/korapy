@@ -147,11 +147,38 @@ a wait past `lanes.wait_s` exits 75. `make check` and `make
 pre-pr-check` run their test phases through the lane, and one green
 proof per tree (the pinned interpreter locally, the matrix with
 `MATRIX=1` in CI) is written once and reused by the takeoff, the gate
-and the ship. No fresh agent starts while the one-minute load per cpu
-sits above `admission.max_load_factor` (default 1.2); the `load` skip
-reads like any other refusal in `drive --plan` and the pass summary.
+and the ship. The drive pass refuses fresh starts while the one-minute
+load per cpu sits above `admission.max_load_factor` (default 1.2);
+the `load` skip reads like any other refusal in `drive --plan` and
+the pass summary. The launch re-check enforces caps without
+re-reading load. Each distinct `--name` leaves its own lock files
+under `<state>/lanes/`: only the journal trims old rows, so ad-hoc
+names litter the state dir.
 `korapy doctor` carries a `test-lane` row saying whether the host can
-carry a higher agent count.
+carry a higher agent count. It also warns when a live agent unit's
+launch environment lacks the lane switch, since that unit's suites
+run outside the lane.
+
+The lane is opt-in: a command queues on the lane only when the lane
+switch is set (`LANE=1`, or `KORAPY_LANE=1` in the environment).
+Only the value `1` opts in, so `LANE=0` forces no lane; the make
+variable wins over the environment. The default is no lane: a
+person's command runs at once, with no queue, no wait limit and no
+timeout. Every agent unit's environment exports `KORAPY_LANE=1`
+(beside the `KORAPY_AGENT=1` marker with `KORAPY_PROJECT`, the
+registered project name else the unit prefix, and `KORAPY_TICKET`,
+`repo#number`), so agent runs queue while anything else runs at once:
+a person's shell, a coordinator shell outside a unit, or a stray
+direct `korapy lane run`, which prints one line saying it skipped
+the lane instead of queueing silently. This covers `make test`, `make
+test-pinned`, `make test-matrix`, `make tui`, `make tui-check` and the
+suite phase of `make pre-pr-check` (`TEST=1`).
+
+Every agent unit's environment also exports `KORAPY_STARTED_BY`
+(`loop`, `coordinator` or `hand`, from the launch's `--started-by`),
+so the agent's hooks can tell a loop start from a hand start without
+reading the registry; the same value is recorded in the registry entry
+and sent in the snapshot's agent rows as `started_by`.
 
 ## Private terms
 
@@ -255,12 +282,12 @@ row.
 
 ## Default-branch gate
 
-Each dispatch pass reads every driven repository's default-branch
-status once (the branch name, the combined commit status and the
-check-runs pages: one repo-object read, one combined-status read,
-and one check-runs page per 100 runs on the head) and pauses fresh
-starts and
-auto-merge for a repository while its default branch is red. The
+Each dispatch pass reads every driven repository with rows in the
+pass's default-branch status once (the branch name, the combined
+commit status and the check-runs pages: one repo-object read, one
+combined-status read, and one check-runs page per 100 runs on the
+head) and pauses fresh starts and auto-merge for a repository while
+its default branch is red. The
 head alone decides: earlier commits are never consulted, so a still
 running head reads as running even when the previous commit was red.
 The exact reading per case:
@@ -289,6 +316,59 @@ The exact reading per case:
 
 There is no setting for this gate: red always pauses, running and
 unknown never do.
+
+## Drive settings layers
+
+Which file layers the pass reads for each `drive.*` setting. The
+generic order is under Layers above: the host config first, then the
+ops root's shared tables, then the `[[repo]]` entry. Environment
+variables and flags override every file layer for every key below.
+The pass is the decider: where another reader resolves a wider layer
+than the pass, the reader is the one that is off.
+
+- `drive.backfill.*`: the host config, then the driven project's ops
+  root, which wins. The pass resolves once per driven project and the
+  driven projects must agree; `why`, `drive --plan` and `doctor` read
+  the same layers through the same resolver. A `[[repo]]` entry
+  setting one of these keys is a configuration error (exit 4): the
+  pass never reads the repo layer there. A ticket's priority class
+  resolves through one rule (`tracker.priority_class`): a
+  `priority:<class>` label wins, else a bare `low` label reads as
+  class `low`, else the class is empty; `doctor` warns on a ticket
+  carrying both a bare `low` and a different `priority:*` label.
+- Per project (host, then the project's ops root, which wins):
+  `drive.sync_order`, `drive.area_prefix`,
+  `drive.area_hold_until_merged`, `drive.area_fail_open`.
+- Host only (the pass ignores an ops-root value):
+  `drive.max_starts_per_day`, `drive.rest_max_calls`,
+  `drive.fix_round_threshold`, `drive.pulls_max_calls`,
+  `drive.agent_host`. `drive.period` is read by `install-timer`
+  from the host config; the pass never uses it.
+- `board.hold_label`: the pass resolves it per `[[repo]]` entry and
+  every entry driving one board repo must agree; the shared fallback
+  the pass reports under before the per-entry read comes from the
+  host config. `why` reads the driving project's top-level value
+  and `doctor` reads the entry for its per-repo rows.
+
+## Coordinator invariants (proposed)
+
+Doc [`29-coordinator-wake.md`](29-coordinator-wake.md) declares the
+fleet-fed invariant table and its self-heal, all PROPOSED: one
+`[[coord.invariant]]` row per invariant (`name`, `grace_s`, `heal`,
+`escalate_after_s`), plus `coord.notify_after_s` (default 7200
+seconds), `coord.pr_idle_after_s` (default 7200 seconds),
+`coord.review_wait_after_s` (default 43200 seconds),
+`coord.day_cap_warn_pct` (default 80 percent),
+`coord.self_heal_max_per_pass` (default 3),
+`coord.self_heal_max_per_day` (default 10), and
+`coord.protected_labels` (default `design`, `security`,
+`public-interface`). None of these is registered yet, so the generated
+table below carries none of them; the implementing tickets in doc 29
+section 10 register each key and this subsection goes away when they
+land. The invariants reuse existing readings already in the table
+(`disk.min_free_gb`, `disk.min_free_pct`,
+`drive.max_starts_per_day`, `board.hold_label`, `drive.area_prefix`),
+which stay the single source for those facts.
 
 ## Settings
 
@@ -323,16 +403,25 @@ what it means. Do not edit this table by hand.
 | `disk.min_free_gb` | `5` | free gigabytes under which the disk reads low |
 | `disk.min_free_pct` | `10` | free-space percent under which the disk reads low |
 | `disk.session_retention_days` | `14` | days before a finished ticket's session dir is a reclaim candidate |
+| `doctor.worker_stalled_after_s` | `1800` | seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it |
 | `drive.agent_host` | `''` | display name for the host segment of minted agent ids (empty hashes the hostname) |
 | `drive.area_fail_open` | `False` | area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets |
 | `drive.area_hold_until_merged` | `True` | area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked |
 | `drive.area_prefix` | `''` | label prefix naming ticket areas for the area lock (empty means off; for example "area:") |
+| `drive.backfill.classes` | `'low'` | comma-separated priority classes the backfill releases (default only the low class) |
+| `drive.backfill.enabled` | `False` | release held low tickets into the release room left after the pass's proceeding rows take their slots |
+| `drive.backfill.max_per_day` | `20` | held tickets one UTC day releases at most (0 means no daily cap) |
+| `drive.backfill.max_per_pass` | `3` | held tickets one pass releases at most (0 releases nothing) |
+| `drive.backfill.min_free_slots` | `1` | release room a project needs under its ceiling and the host cap before the backfill releases (free slots minus the pass's proceeding rows) |
+| `drive.backfill.require_green_default_branch` | `True` | release only when the ticket's default branch reads green |
 | `drive.fix_round_threshold` | `'normal'` | lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready |
 | `drive.max_starts_per_day` | `50` | fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes) |
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
 | `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
 | `drive.sync_order` | `0` | this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order) |
+| `drive.worker_resume_backoff_s` | `600` | seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead) |
+| `drive.worker_resume_max` | `3` | max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for a human |
 | `eligibility.milestone_first` | `False` | order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone |
 | `freeze.max_age_s` | `86400` | age in seconds after which a standing freeze warns in doctor instead of silently blocking starts |
 | `git.branch` | `'{type}/{issue}-{slug}'` | branch name template |
@@ -376,7 +465,7 @@ what it means. Do not edit this table by hand.
 | `serve.max_streams` | `20` | concurrent stream connections before the server sheds with 503 |
 | `serve.origins` | `[]` | dashboard origins allowed cross-origin (exact match, never *) |
 | `serve.port` | `8420` | port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance) |
-| `serve.snapshot_ttl_s` | `2` | seconds one built snapshot is shared between requests |
+| `serve.snapshot_ttl_s` | `2` | seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is |
 | `serve.tail_max` | `200` | maximum activity lines one tail read returns |
 | `starvation.passes` | `3` | consecutive pressuring passes before the watchdog calls the fleet starved (a pass pressures while startable work waits and the live count stays below the smaller of the cap and the waiting count) |
 | `starvation.renotify` | `7200` | seconds between starvation notifications while one episode stays active |

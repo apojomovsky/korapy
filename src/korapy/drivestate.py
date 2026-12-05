@@ -66,6 +66,7 @@ ARCHIVE_KEEP_DAYS = 14
 PAUSE_NAME = "drive.pause"
 HARD_PAUSE_NAME = "drive.pause.hard"
 DAY_NAME = "drive.starts.json"
+BACKFILL_DAY_NAME = "backfill-day.json"
 STARVE_NAME = "starve.jsonl"
 STARVE_STATE_NAME = "starve-state.json"
 READ_STARVATION_NAME = "read-starvation.json"
@@ -129,6 +130,11 @@ def read_starvation_path(base=None):
 def pacer_starvation_path(base=None):
     """The pacer-starvation record, under `base` or the drive dir."""
     return os.path.join(base if base is not None else drive_dir(), PACER_STARVATION_NAME)
+
+
+def backfill_day_path(base=None):
+    """The backfill release count, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), BACKFILL_DAY_NAME)
 
 
 def _day_string(now):

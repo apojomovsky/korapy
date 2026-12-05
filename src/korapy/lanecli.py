@@ -2,9 +2,13 @@
 
 `run` takes one of N slots (lock files under the state dir, released
 on exit or a dead holder) and runs the command, waiting in a queue
-otherwise. Past `lanes.wait_s` the waiter leaves with 75, keeping the
-public meaning (no free slot, try later). The command's own exit
-passes through unchanged, so `make check` sees the suite's verdict.
+otherwise, but only when the lane switch opts in (`LANE=1`, or
+`KORAPY_LANE=1` in the environment): without it the command runs at
+once with one line saying the lane was skipped, so a stray direct
+call never queues silently. Past `lanes.wait_s` the waiter leaves
+with 75, keeping the public meaning (no free slot, try later). The
+command's own exit passes through unchanged, so `make check` sees
+the suite's verdict.
 """
 
 import argparse
@@ -54,6 +58,14 @@ def cmd_run(
     if "/" in name or name in (".", ".."):
         _err(f"--name {name!r} must be a plain lane name")
         return USAGE
+    if not lane.use_lane(env if env is not None else os.environ):
+        runner = run or lane.live_run
+        code = runner(argv, root or os.getcwd())
+        print(
+            f"korapy lane: skipped the {name} lane "
+            f"(no LANE=1 or KORAPY_LANE=1), ran {' '.join(argv)} at once, exit {code}"
+        )
+        return code
     try:
         resolved = settings.load(root=root or os.getcwd())
         slots, wait_s = lane.resolve_lane(name, resolved)
@@ -123,7 +135,8 @@ def add_parser(sub) -> None:
     run.add_argument(
         "--name",
         default="tests",
-        help="the lane to queue on (default: tests)",
+        help="the lane to queue on (default: tests; each distinct name "
+        "leaves lock files under the state dir)",
     )
     run.add_argument(
         "--wait-s",

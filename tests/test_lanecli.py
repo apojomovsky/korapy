@@ -67,12 +67,19 @@ class CmdRun(unittest.TestCase):
         self.fake = FakeLane()
         self.env = {k: v for k, v in os.environ.items() if k.startswith("KORAPY_")}
 
-    def drive(self, *command, exit_code=0, **kwargs):
+    def drive(self, *command, exit_code=0, lane=True, **kwargs):
         self.fake.exit_code = exit_code
+        env = dict(self.env)
+        if lane:
+            # An agent run carries the lane switch, so it queues.
+            env["KORAPY_LANE"] = "1"
+        else:
+            env.pop("KORAPY_LANE", None)
+            env.pop("LANE", None)
         return lanecli.cmd_run(
             _args(list(command), **kwargs),
             root=self.tmp,
-            env=self.env,
+            env=env,
             run=self.fake.run,
             flock=self.fake.flock,
             release=self.fake.release,
@@ -114,6 +121,54 @@ class CmdRun(unittest.TestCase):
         self.assertIn("make check", out.getvalue())
         self.assertIn("exit 0", out.getvalue())
 
+    def test_a_run_without_the_switch_skips_the_lane(self):
+        import io
+        from contextlib import redirect_stdout
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = self.drive("--", "make", "check", exit_code=3, lane=False)
+        self.assertEqual(code, 3)
+        self.assertEqual(self.fake.seen, [(("make", "check"), self.tmp)])
+        self.assertIn("skipped the tests lane", out.getvalue())
+        self.assertIn("exit 3", out.getvalue())
+
+    def test_lane_zero_forces_no_lane(self):
+        env = dict(self.env, LANE="0", KORAPY_LANE="1")
+        code = lanecli.cmd_run(
+            _args(["--", "true"]),
+            root=self.tmp,
+            env=env,
+            run=self.fake.run,
+            flock=self.fake.flock,
+            release=self.fake.release,
+            sleep=self.fake.slept.append,
+            monotonic=lambda: 1000.0,
+            now=1700000000.0,
+            journal=lambda row: None,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.fake.seen, [(("true",), self.tmp)])
+
+    def test_lane_one_queues_without_the_environment_switch(self):
+        for index in range(3):
+            self.fake.flock(lane.slot_path("tests", index, self.env))
+        env = {k: v for k, v in self.env.items() if k != "KORAPY_LANE"}
+        env["LANE"] = "1"
+        code = lanecli.cmd_run(
+            _args(["--", "make", "check"], wait_s="0"),
+            root=self.tmp,
+            env=env,
+            run=self.fake.run,
+            flock=self.fake.flock,
+            release=self.fake.release,
+            sleep=self.fake.slept.append,
+            monotonic=lambda: 1000.0,
+            now=1700000000.0,
+            journal=lambda row: None,
+        )
+        self.assertEqual(code, 75)
+
     def test_a_missing_command_is_usage(self):
         self.assertEqual(self.drive(), 4)
 
@@ -125,6 +180,13 @@ class CmdRun(unittest.TestCase):
     def test_a_bad_wait_is_usage(self):
         self.assertEqual(self.drive("--", "make", "check", wait_s="-2"), 4)
         self.assertEqual(self.drive("--", "make", "check", wait_s="soon"), 4)
+
+    def test_a_non_plain_name_is_usage_and_runs_nothing(self):
+        for name in ("a/b", ".", ".."):
+            with self.subTest(name=name):
+                before = len(self.fake.seen)
+                self.assertEqual(self.drive("--", "make", "check", name=name), 4)
+                self.assertEqual(len(self.fake.seen), before)
 
 
 class Parser(unittest.TestCase):

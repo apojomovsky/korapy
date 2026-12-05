@@ -242,6 +242,53 @@ class R1HandlesInCode(unittest.TestCase):
         self.assertIn("account handle (line 5)", found["R1"].detail)
 
 
+class R1QuotaWindow(unittest.TestCase):
+    def test_an_adjacent_quota_percentage_fires(self):
+        body = "The quota sits at 87% after the backfill.\n\n## Acceptance\n"
+        found = findings_for(body)
+        self.assertIn("R1", found)
+        self.assertIn("quota", found["R1"].detail)
+
+    def test_a_reversed_adjacent_percentage_fires(self):
+        body = "The backfill hit 87% of quota today.\n\n## Acceptance\n"
+        found = findings_for(body)
+        self.assertIn("R1", found)
+        self.assertIn("quota", found["R1"].detail)
+
+    def test_an_unrelated_percentage_reads_as_prose(self):
+        body = "Usage notes for v2 at 50% coverage.\n\n## Acceptance\n"
+        self.assertNotIn("R1", findings_for(body))
+
+    def test_a_distant_percentage_reads_as_prose(self):
+        body = (
+            "Quota is documented in the launch plan and the value settled at 87% today.\n"
+            "\n"
+            "## Acceptance\n"
+        )
+        self.assertNotIn("R1", findings_for(body))
+
+    def test_a_distant_reversed_percentage_reads_as_prose(self):
+        body = (
+            "The backfill peaked at 87% after the long quota review cycle ended today.\n"
+            "\n"
+            "## Acceptance\n"
+        )
+        self.assertNotIn("R1", findings_for(body))
+
+    def test_multiple_percentages_fire_once(self):
+        body = "Quota at 87% and usage at 50% today.\n\n## Acceptance\n"
+        found = findings_for(body)
+        self.assertIn("R1", found)
+        self.assertEqual(found["R1"].detail.count("quota percentage"), 1)
+        mixed = (
+            "The backfill peaked at 87% after the long quota review cycle ended today,"
+            " yet usage sits at 50% now.\n"
+            "\n"
+            "## Acceptance\n"
+        )
+        self.assertIn("R1", findings_for(mixed))
+
+
 class R2BareRefs(unittest.TestCase):
     def test_a_pr_number_must_be_rewritten_and_a_missing_number_flagged(self):
         found = findings_for("Fix the regression from #2, see also #1 and #3.\n")
@@ -366,6 +413,18 @@ class R4Acceptance(unittest.TestCase):
         self.assertIn("R4", found)
         self.assertIn("TODO (line 6)", found["R4"].detail)
 
+    def test_acceptance_inside_a_fence_does_not_count(self):
+        body = "```\nacceptance\n```\nplain body\n"
+        found = findings_for(body)
+        self.assertIn("R4", found)
+        self.assertIn("acceptance", found["R4"].detail.lower())
+
+    def test_acceptance_inside_inline_code_does_not_count(self):
+        body = "See `acceptance` in the snippet.\n\nplain body\n"
+        found = findings_for(body)
+        self.assertIn("R4", found)
+        self.assertIn("acceptance", found["R4"].detail.lower())
+
 
 class R5Pickup(unittest.TestCase):
     def test_a_bare_draft_names_each_missing_piece(self):
@@ -393,6 +452,25 @@ class R5Pickup(unittest.TestCase):
             CLEAN_BODY, repo=REPO, labels=("bug",), priority="high", milestone="v3"
         )
         self.assertEqual([finding.rule for finding in found if finding.rule == "R5"], [])
+
+    def test_a_blank_milestone_title_counts_as_no_milestone(self):
+        from korapy import ordering
+
+        self.assertIsNone(ordering.milestone_title({"milestone": " "}))
+        self.assertIsNone(ordering.milestone_title({"milestone": ""}))
+        self.assertIsNone(ordering.milestone_title({}))
+        self.assertIsNone(ordering.milestone_title(None))
+        self.assertEqual(ordering.milestone_title({"milestone": "v3"}), "v3")
+
+    def test_a_blank_milestone_on_an_issue_reads_as_missing(self):
+        class BlankMilestoneTracker(FakeTracker):
+            def item(self, repo, number):
+                return issue_item(number, milestone=" ")
+
+        code, out = run_lint(lint_args("1", repo=REPO), BlankMilestoneTracker())
+        self.assertEqual(code, 1)
+        self.assertIn("R5", out)
+        self.assertIn("milestone", out)
 
 
 class CleanTicket(unittest.TestCase):
@@ -693,6 +771,15 @@ class DoctorRow(unittest.TestCase):
             checks = doctor.run_checks(env(**fields))
         row = next(check for check in checks if check.name == "ticket-lint")
         self.assertEqual(row.status, "ok")
+
+    def test_a_blank_milestone_title_flags_the_row(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory:
+            store_with(directory, (9, CLEAN_BODY, ("bug",), "high", " "))
+            fields = {"board_open_store": lambda: open_temp_store(directory)}
+            checks = doctor.run_checks(env(**fields))
+        row = next(check for check in checks if check.name == "ticket-lint")
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#9", row.detail)
 
     def test_a_clean_store_reads_ok(self):
         with tempfile.TemporaryDirectory(prefix="korapy-ticket-lint-") as directory:

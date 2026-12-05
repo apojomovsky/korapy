@@ -301,6 +301,8 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/syncli.py" = ["TID251"]
 # Injected run_cmd and ls-remote seams, no defaults.
 "src/korapy/takeoff.py" = ["TID251"]
+# The cargo and docker seam: run takes every command, tests inject.
+"src/korapy/tuibuild.py" = ["TID251"]
 # The subprocess seam: list_units and start take run.
 "src/korapy/units.py" = ["TID251"]
 # run injects the git call for tests.

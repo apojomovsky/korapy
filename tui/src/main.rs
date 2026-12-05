@@ -27,6 +27,8 @@ use korapy_tui::words;
 struct Config {
     addr: String,
     poll_s: u64,
+    connect_timeout_s: u64,
+    read_timeout_s: u64,
     plain: bool,
     ascii: bool,
     theme: String,
@@ -51,6 +53,14 @@ fn help_text() -> String {
             "  --poll-s SECS     snapshot poll interval in seconds (default {})",
             constants::POLL_S_DEFAULT
         ),
+        format!(
+            "  --connect-timeout-s SECS  connect timeout in seconds (default {})",
+            korapy_tui::client::CONNECT_TIMEOUT_S
+        ),
+        format!(
+            "  --read-timeout-s SECS    read timeout in seconds (default {})",
+            korapy_tui::client::READ_TIMEOUT_S
+        ),
         "  --plain           print Home once as plain lines and exit".to_string(),
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
@@ -62,10 +72,24 @@ fn help_text() -> String {
     .join("\n")
 }
 
+fn parse_timeout(argv: &[String], i: &mut usize, flag: &str) -> Result<u64, String> {
+    *i += 1;
+    let raw = argv.get(*i).ok_or(format!("missing value for {flag}"))?;
+    let value = raw
+        .parse::<u64>()
+        .map_err(|_| format!("{flag} must be a positive integer, got {raw:?}"))?;
+    if value == 0 {
+        return Err(format!("{flag} must be a positive integer, got \"0\""));
+    }
+    Ok(value)
+}
+
 fn parse_args(argv: &[String]) -> Result<Config, String> {
     let mut config = Config {
         addr: constants::DEFAULT_ADDR.to_string(),
         poll_s: POLL_S_DEFAULT,
+        connect_timeout_s: korapy_tui::client::CONNECT_TIMEOUT_S,
+        read_timeout_s: korapy_tui::client::READ_TIMEOUT_S,
         plain: false,
         ascii: false,
         theme: "auto".to_string(),
@@ -80,14 +104,13 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
                 config.addr = argv.get(i).ok_or("missing value for --addr")?.clone();
             }
             "--poll-s" => {
-                i += 1;
-                let raw = argv.get(i).ok_or("missing value for --poll-s")?;
-                config.poll_s = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("--poll-s must be a positive integer, got {raw:?}"))?;
-                if config.poll_s == 0 {
-                    return Err("--poll-s must be a positive integer, got \"0\"".to_string());
-                }
+                config.poll_s = parse_timeout(argv, &mut i, "--poll-s")?;
+            }
+            "--connect-timeout-s" => {
+                config.connect_timeout_s = parse_timeout(argv, &mut i, "--connect-timeout-s")?;
+            }
+            "--read-timeout-s" => {
+                config.read_timeout_s = parse_timeout(argv, &mut i, "--read-timeout-s")?;
             }
             "--plain" => config.plain = true,
             "--ascii" => config.ascii = true,
@@ -138,8 +161,9 @@ fn recheck_version(
             Effect::Quit(code) => quit = Some(code),
             // T3 owns peek fetching; a version answer never re-emits
             // a version fetch, and deeper re-checks wait for the next
-            // worker poll.
-            Effect::FetchPeek { .. } | Effect::FetchVersion => {}
+            // worker poll. A yank never arises here either: only a
+            // keypress emits it, and the loop below performs those.
+            Effect::FetchPeek { .. } | Effect::FetchVersion | Effect::Yank(_) => {}
         }
     }
     *etag_slot.lock().unwrap() = app.etag.clone();
@@ -262,6 +286,8 @@ fn version_fingerprint(answer: &Result<VersionDoc, ClientError>) -> String {
     match answer {
         Ok(doc) => format!("ok {} {}", doc.api, doc.schema_version),
         Err(ClientError::Down(_)) => "down".to_string(),
+        Err(ClientError::Slow { .. }) => "slow".to_string(),
+        Err(ClientError::Warming) => "warming".to_string(),
         Err(ClientError::Unauthorized) => "unauthorized".to_string(),
         Err(ClientError::Misdirected) => "misdirected".to_string(),
         Err(ClientError::UnexpectedNotModified) => "unexpected-304".to_string(),
@@ -538,6 +564,37 @@ fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
     })
 }
 
+/// Whether a finished copy still answers the latest `y`: the
+/// loop issues one sequence id per copy and only the newest
+/// answer folds, so a slow copy can never overwrite a fresh
+/// flash. Pure, so the stale-answer test shares it with the loop.
+fn copy_is_current(latest: u64, seq: u64) -> bool {
+    seq == latest
+}
+
+/// Copy one URL on a worker thread and post the outcome back as
+/// `CopyDone` through the one channel, like every other external
+/// call. The tmux child waits up to `TMUX_WAIT_TIMEOUT` on a
+/// wedged server before the seam kills it, so performing the copy
+/// on the event loop would freeze keys, redraws and the flash for
+/// that long; the thread owns the blocking wait and the loop stays
+/// on keys, folding the answer when it arrives. A `y` while a
+/// copy is still out only starts another thread: each posts its
+/// own `CopyDone` with its sequence id, and the loop keeps the
+/// newest one, dropping the stale rest.
+fn spawn_copy(tx: Sender<Event>, url: String, in_tmux: bool, seq: u64) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let outcome = korapy_tui::clipboard::copy_to_clipboard(
+            &url,
+            in_tmux,
+            &korapy_tui::clipboard::run_tmux_load_buffer,
+            &korapy_tui::clipboard::tmux_clipboard_setting,
+            &korapy_tui::clipboard::write_terminal_bytes,
+        );
+        let _ = tx.send(Event::CopyDone { url, outcome, seq });
+    })
+}
+
 /// The one snapshot poll behind `--plain`, sharing the interactive
 /// path's wiring exactly: a snapshot carrying a schema different
 /// from the last one seen re-reads `GET /v1/version` before anything
@@ -572,10 +629,13 @@ fn plain_result(app: &App, ascii: bool) -> (String, i32) {
     if matches!(app.footer, Some(Footer::WrongToken)) {
         return (words::WRONG_TOKEN.to_string(), 3);
     }
-    // No snapshot: the cold down footer names the tried address
+    // No snapshot: the cold outage footer names the tried address
     // when a poll failed; waiting (no poll answered yet) falls
     // back to the never line.
-    if matches!(app.footer, Some(Footer::Down { .. })) {
+    if matches!(
+        app.footer,
+        Some(Footer::Down { .. }) | Some(Footer::Slow { .. })
+    ) {
         return (footer_line(app), 3);
     }
     (words::down_line(words::NEVER), 3)
@@ -591,6 +651,7 @@ fn run_plain(client: &Client, ascii: bool, theme: Theme, auto_theme: Theme, poll
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        server_addr: client.addr().to_string(),
         poll_s,
         ascii,
         auto_ascii: theme::auto_ascii(),
@@ -647,7 +708,10 @@ fn main() {
         return;
     }
     let client = match Client::loopback(&config.addr) {
-        Ok(client) => client,
+        Ok(client) => client.with_timeouts(
+            Duration::from_secs(config.connect_timeout_s),
+            Duration::from_secs(config.read_timeout_s),
+        ),
         Err(message) => {
             eprintln!("korapy-tui: {message}");
             std::process::exit(4);
@@ -700,6 +764,7 @@ fn main() {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
         }),
+        server_addr: client.addr().to_string(),
         poll_s: config.poll_s,
         ascii: config.ascii,
         auto_ascii,
@@ -798,10 +863,27 @@ fn main() {
         Arc::clone(&snapshot_refetch),
     );
     let _input = spawn_input(tx.clone());
+    // Whether the copy route starts at tmux: resolved once at
+    // startup from the environment, like the theme and the ASCII
+    // fallback, so the loop never re-reads it per copy. An empty
+    // TMUX reads as unset, so a leaked empty variable never sends
+    // a copy down the tmux route.
+    let in_tmux = std::env::var("TMUX").is_ok_and(|v| !v.is_empty());
+    // The sequence id the latest `y` was issued with: every copy
+    // carries its own id back, and an answer for an older `y` is
+    // dropped before the fold, so a slow copy can never overwrite
+    // a fresh flash. No `CopyDone` carries 0: the first `y` issues
+    // 1, so nothing is current before the first copy.
+    let mut copy_seq: u64 = 0;
     // Quits break out of the loop so `TerminalGuard` drops (restoring
     // the terminal) before the process exits with the quit code.
     let mut quit_code: Option<i32> = None;
     'events: for event in rx {
+        if let Event::CopyDone { seq, .. } = &event {
+            if !copy_is_current(copy_seq, *seq) {
+                continue;
+            }
+        }
         let pending = render::step(&mut app, event, &mut terminal, config.ascii);
         // Mirror the authoritative tag into the worker's slot, so a
         // manual refetch is visible to the next worker poll, the
@@ -854,8 +936,14 @@ fn main() {
                 // `PeekFetched` path, so a silent server never
                 // freezes the input and ticker. The worker owns the
                 // follow cadence otherwise.
-                Effect::FetchPeek { repo, number, role } => {
+                Effect::FetchPeek {
+                    id,
+                    repo,
+                    number,
+                    role,
+                } => {
                     *peek_refresh.lock().unwrap() = Some(korapy_tui::peek::PeekTarget {
+                        id: id.clone(),
                         repo: repo.clone(),
                         number: *number,
                         role: role.clone(),
@@ -863,6 +951,20 @@ fn main() {
                     // Wake the worker so the parked refresh is picked
                     // up at once instead of waiting out the slice.
                     let _ = wake_tx.send(());
+                }
+                // `y` copies the shown URL through the one
+                // clipboard path on a worker thread: inside tmux
+                // `tmux load-buffer -w -` owns the write, else an
+                // OSC 52 sequence goes to the terminal. The tmux
+                // child can wait out its deadline on a wedged
+                // server, so running it here would freeze keys,
+                // redraws and the flash; the thread posts the
+                // outcome back as `CopyDone` through the same
+                // channel, like every other external call, and the
+                // pure core folds it into the prompt-row flash.
+                Effect::Yank(url) => {
+                    copy_seq += 1;
+                    spawn_copy(tx.clone(), url.clone(), in_tmux, copy_seq);
                 }
             }
             i += 1;
@@ -942,6 +1044,155 @@ mod tests {
         assert_eq!(decode_key(key(Char('j'), KeyModifiers::ALT)), None);
         assert_eq!(decode_key(key(KeyCode::F(1), plain)), None);
         assert_eq!(decode_key(key(KeyCode::Left, plain)), None);
+    }
+
+    /// A copy runner that blocks like a wedged tmux server: two
+    /// seconds asleep, then a success. A plain function item, so
+    /// the worker thread owns it with no captured state.
+    fn wedged_load(_: &str) -> std::io::Result<()> {
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(())
+    }
+
+    /// The setting answer behind a blocked load: external, so the
+    /// copy lands as a tmux copy once the wait ends.
+    fn external_setting() -> std::io::Result<String> {
+        Ok("external".to_string())
+    }
+
+    /// The terminal answer behind a blocked load: the sends go
+    /// out, but the tmux route wins first here.
+    fn ok_send(_: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// The test seam for [`spawn_copy`]: the same worker-thread
+    /// shape with injected runners and the same sequence id, so a
+    /// blocking fake proves the loop never waits on it and
+    /// overlapping fakes prove a stale answer drops.
+    #[cfg(test)]
+    fn spawn_copy_with(
+        tx: Sender<Event>,
+        url: String,
+        in_tmux: bool,
+        seq: u64,
+        run_load: fn(&str) -> std::io::Result<()>,
+        read_clipboard: fn() -> std::io::Result<String>,
+        write_terminal: fn(&[u8]) -> std::io::Result<()>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let outcome = korapy_tui::clipboard::copy_to_clipboard(
+                &url,
+                in_tmux,
+                &run_load,
+                &read_clipboard,
+                &write_terminal,
+            );
+            let _ = tx.send(Event::CopyDone { url, outcome, seq });
+        })
+    }
+
+    #[test]
+    fn a_blocked_copy_never_holds_the_key_loop() {
+        // The review's failing case: a wedged tmux server holds
+        // the copy for two seconds. Spawning returns at once, a
+        // key sent after it is received before the copy answers,
+        // and the answer still folds later.
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let _copy = spawn_copy_with(
+            tx.clone(),
+            "https://example.com/repo-a/38".to_string(),
+            true,
+            1,
+            wedged_load,
+            external_setting,
+            ok_send,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "spawning the copy never waits on the runner"
+        );
+        tx.send(Event::Key {
+            key: "j".to_string(),
+        })
+        .expect("the loop channel takes keys during a copy");
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(Event::Key { key }) => assert_eq!(key, "j"),
+            other => panic!("a key sent during a copy arrives first, got {other:?}"),
+        }
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Event::CopyDone { url, outcome, seq }) => {
+                assert_eq!(url, "https://example.com/repo-a/38");
+                assert_eq!(
+                    outcome,
+                    korapy_tui::clipboard::CopyOutcome::ViaTmux,
+                    "the blocked copy still folds once the wait ends"
+                );
+                assert!(copy_is_current(1, seq), "the lone copy is current");
+            }
+            other => panic!("the blocked copy answers after its wait, got {other:?}"),
+        }
+    }
+
+    /// A copy runner that answers slowly, like a loaded tmux
+    /// server: fast enough to keep the suite quick, slow enough
+    /// that a second `y` lands first.
+    fn slow_load(_: &str) -> std::io::Result<()> {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    }
+
+    /// A copy runner that answers at once, like a tmux server
+    /// with nothing else queued.
+    fn fast_load(_: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_copy_never_overwrites_a_fresh_flash() {
+        // The review's failing case: a slow copy for one `y`
+        // answers after a fast copy for the next `y`. The loop
+        // issues ids 1 then 2 and folds only the answer matching
+        // the latest, so the flash keeps the fresh copy.
+        use korapy_tui::app::{update, App};
+        let (tx, rx) = mpsc::channel();
+        let _slow = spawn_copy_with(
+            tx.clone(),
+            "https://example.com/slow".to_string(),
+            true,
+            1,
+            slow_load,
+            external_setting,
+            ok_send,
+        );
+        let _fast = spawn_copy_with(
+            tx.clone(),
+            "https://example.com/fresh".to_string(),
+            true,
+            2,
+            fast_load,
+            external_setting,
+            ok_send,
+        );
+        let latest = 2;
+        let mut app = App::default();
+        for _ in 0..2 {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Event::CopyDone { url, outcome, seq }) => {
+                    if !copy_is_current(latest, seq) {
+                        continue;
+                    }
+                    update(&mut app, Event::CopyDone { url, outcome, seq });
+                }
+                other => panic!("both copies answer, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            app.prompt_line().as_deref(),
+            Some("copied through tmux: https://example.com/fresh"),
+            "the stale answer never overwrites the fresh flash"
+        );
     }
 
     fn response(status: &str, body: &str) -> Vec<u8> {
@@ -1123,6 +1374,7 @@ mod tests {
             footer: Some(Footer::Waiting {
                 addr: client.addr().to_string(),
             }),
+            server_addr: client.addr().to_string(),
             poll_s: constants::POLL_S_DEFAULT,
             ..Default::default()
         };
@@ -1156,6 +1408,8 @@ mod tests {
         for flag in [
             "--addr",
             "--poll-s",
+            "--connect-timeout-s",
+            "--read-timeout-s",
             "--plain",
             "--ascii",
             "--theme",
@@ -1174,6 +1428,8 @@ mod tests {
         for flag in [
             "--addr HOST:PORT",
             "--poll-s SECS",
+            "--connect-timeout-s",
+            "--read-timeout-s",
             "--plain",
             "--ascii",
             "--theme",
@@ -1189,6 +1445,38 @@ mod tests {
             readme.contains("127.0.0.1:8420") && readme.contains("(default 5)"),
             "the README names the same defaults, got {readme:?}"
         );
+    }
+
+    #[test]
+    fn timeout_flags_parse_with_documented_defaults() {
+        // The connect and read timeouts are flags with documented
+        // defaults (3 s connect, 5 s read): a slow server reads as
+        // slow, and the operator tunes the bound without rebuilding.
+        let argv = vec!["korapy-tui".to_string()];
+        let config = parse_args(&argv).unwrap();
+        assert_eq!(config.connect_timeout_s, 3);
+        assert_eq!(config.read_timeout_s, 5);
+        let argv = vec![
+            "korapy-tui".to_string(),
+            "--connect-timeout-s".to_string(),
+            "1".to_string(),
+            "--read-timeout-s".to_string(),
+            "10".to_string(),
+        ];
+        let config = parse_args(&argv).unwrap();
+        assert_eq!(config.connect_timeout_s, 1);
+        assert_eq!(config.read_timeout_s, 10);
+        for argv in [
+            vec!["korapy-tui", "--connect-timeout-s", "0"],
+            vec!["korapy-tui", "--read-timeout-s", "0"],
+            vec!["korapy-tui", "--read-timeout-s", "abc"],
+        ] {
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            assert!(parse_args(&argv).is_err());
+        }
+        let text = help_text();
+        assert!(text.contains("--connect-timeout-s"));
+        assert!(text.contains("--read-timeout-s"));
     }
 
     #[test]
@@ -1458,7 +1746,10 @@ mod tests {
             }),
             ..Default::default()
         });
-        app.footer = Some(Footer::Ok { age_s: 40 });
+        app.footer = Some(Footer::Ok {
+            age_s: 40,
+            read_s: None,
+        });
         app
     }
 

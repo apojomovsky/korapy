@@ -301,6 +301,14 @@ class BackedItemTest(unittest.TestCase):
         backed_tracker(run).write(REPO, 7, "agent", "agent-1")
         self.assertEqual(len(run.graphql_variables("BoardWriteText")), 1)
 
+    def test_item_carries_the_rest_issue_url(self):
+        run = BoardFakeRun()
+        script_schema(run)
+        script_item(run, 7)
+        rest_issue(run, 7, repo=REPO)
+        found = backed_tracker(run).item(REPO, 7)
+        self.assertEqual(found.url, "https://example.com/acme/app/7")
+
 
 class BackedEnsureTest(unittest.TestCase):
     """A board repo bootstraps labels through the same REST adapter call."""
@@ -583,6 +591,78 @@ class AgentPriorityWiringTest(unittest.TestCase):
         with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
             run(["api", "x"])
         self.assertEqual(seen, [gh.LOOP_PRIORITY])
+
+    def test_paced_runner_honors_a_per_call_priority(self):
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        run = trackers._paced_over(lambda args, **kwargs: "{}")
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            run(["api", "x"], priority=gh.AGENT_PRIORITY)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+    def test_paced_runner_forwards_extra_keywords(self):
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        run = trackers._paced_over(lambda args, **kwargs: "{}")
+        with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+            run(["api", "x"], budget_s=5)
+        self.assertEqual(seen.get("budget_s"), 5)
+        self.assertEqual(seen.get("priority"), gh.LOOP_PRIORITY)
+
+    def test_selected_run_honors_an_explicit_agent_priority(self):
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                run = trackers._selected_run("labels", object(), priority=gh.AGENT_PRIORITY)
+        run(["api", "repos/acme/app/issues"])
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+    def test_selected_run_defaults_to_the_loop_class(self):
+        from korapy.github import transport as ghtransport
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            with mock.patch.object(trackers, "paced_run_with_reset_wait", side_effect=paced):
+                run = trackers._selected_run("labels", object())
+        run(["api", "repos/acme/app/issues"])
+        self.assertEqual(seen.get("priority"), gh.LOOP_PRIORITY)
+
+    def test_selected_run_board_mode_ignores_an_explicit_agent_priority(self):
+        from korapy.github import transport as ghtransport
+
+        carried = lambda args, **kwargs: "{}"  # noqa: E731 - one-line test fake
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            run = trackers._selected_run(
+                "board", object(), carried=carried, priority=gh.AGENT_PRIORITY
+            )
+        self.assertIs(run, carried)
+
+    def test_selected_run_board_mode_without_http_ignores_an_explicit_agent_priority(self):
+        from korapy.github import transport as ghtransport
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=False):
+            run = trackers._selected_run("board", object(), priority=gh.AGENT_PRIORITY)
+        self.assertIsNone(run)
 
 
 class CallerTagWiringTest(unittest.TestCase):

@@ -51,7 +51,10 @@ WHEEL_DATA = (
 #: Canned answers for the probes `korapy deps` runs that the suite guards
 #: (gh, docker, systemd, loginctl, omp, muse, tailscale): shell scripts
 #: that print a passing version and exit 0, so the scratch run touches no
-#: real service. uv, git, make and curl answer for themselves.
+#: real service. uv, git, make and curl answer for themselves. `systemctl`
+#: is not a deps probe: it fakes the empty manager instead, because the
+#: packaged server builds its snapshot in the background at startup and
+#: the unit listing must read an empty fleet, never the host's agents.
 FAKE_PROBES = {
     "gh": "gh version 2.102.0 (test-double)",
     "docker": "29.9.0",
@@ -70,6 +73,9 @@ def write_fake_probes(directory):
         script = directory / name
         script.write_text(f"#!/bin/sh\necho '{answer}'\n", encoding="utf-8")
         script.chmod(0o755)
+    script = directory / "systemctl"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
     return directory
 
 
@@ -125,6 +131,14 @@ class MakeDist(unittest.TestCase):
         head = run(["git", "rev-parse", "HEAD"], cls.copy)
         assert head.returncode == 0
         cls.head = head.stdout.strip()
+        stale_dist = cls.copy / "dist"
+        stale_dist.mkdir(parents=True, exist_ok=True)
+        cls.stale_names = [
+            "korapy-0.0.0-py3-none-any.whl",
+            "korapy-0.0.0.tar.gz",
+        ]
+        for name in (*cls.stale_names, "SHA256SUMS"):
+            (stale_dist / name).write_bytes(b"stale artifact from a previous version\n")
         text = (cls.copy / "pyproject.toml").read_text(encoding="utf-8")
         parsed = version.parse_version(text)
         assert parsed is not None
@@ -173,10 +187,20 @@ class MakeDist(unittest.TestCase):
         recipe = match.group(1)
         for token in ("uv build", "sha256sum", "SHA256SUMS", "_build_info"):
             self.assertIn(token, recipe)
+        self.assertIn("dist/korapy-", recipe)
 
     def test_the_wheel_and_sdist_are_built(self):
         self.assertTrue(self.wheel.is_file())
         self.assertTrue(self.sdist.is_file())
+
+    def test_stale_artifacts_do_not_survive_the_build(self):
+        """A previous version's artifacts left in `dist/` are cleaned first."""
+        for name in self.stale_names:
+            self.assertFalse((self.dist / name).exists(), name)
+        sums = (self.dist / "SHA256SUMS").read_bytes()
+        self.assertNotIn(b"stale artifact", sums)
+        names = sorted(p.name for p in self.dist.iterdir() if p.name != ".gitignore")
+        self.assertEqual(names, sorted([self.wheel.name, self.sdist.name, "SHA256SUMS"]))
 
     def test_sha256sums_verifies_both_artifacts(self):
         sums = (self.dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines()

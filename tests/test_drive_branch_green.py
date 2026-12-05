@@ -956,6 +956,23 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
         with self.assertRaises(forgeiface.ForgeError):
             ghforge.GithubForge(run).default_branch_green("acme/app")
 
+    def test_success_without_status_list_is_forge_error(self):
+        def run(args):
+            key = tuple(args)
+            if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
+                return "master"
+            if key == ("api", "repos/acme/app/commits/master/status"):
+                return json.dumps({"state": "success"})
+            if key == (
+                "api",
+                "repos/acme/app/commits/master/check-runs?per_page=100&page=1",
+            ):
+                return json.dumps(check_runs_payload())
+            raise AssertionError(f"unexpected call {args}")
+
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge.GithubForge(run).default_branch_green("acme/app")
+
     def test_full_first_page_reads_the_second(self):
         first = [("completed", "success")] * 100
         green, calls = self.run_branch(state="success", posted=1, pages=[first, []])

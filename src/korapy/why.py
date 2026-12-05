@@ -3,10 +3,12 @@
 Joins the ticket's plan row (the eligibility verdict and skip reason
 the dispatch pass would print), its store claim, its live agents, its
 newest session and its age, its latest review record, the merge gate
-rows and the last journal rows, each from its existing reader. Makes
-no GitHub calls by default: the plan row runs the pulls-less plan
-gate, the claim, agents, session, review and journal read local
-state, and the merge rows stay unavailable without a forge read.
+rows and the last journal rows, each from its existing reader. The
+plan row runs the pulls-less plan gate but reads the default-branch
+status through the pass forge, like `drive --plan`, so a red default
+branch shows the same skip reason here; the claim, agents, session,
+review and journal read local state, and the merge rows stay
+unavailable without a merge read.
 
 Exit codes: 0 the ticket is known to at least one reader, 1 it is
 well-formed but no reader knows it, 4 usage (a bad repo or number,
@@ -22,17 +24,28 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from korapy import board, drive, freeze, paths, prompts, registry, reviewrecord, settings
+from korapy import (
+    backfill,
+    board,
+    drive,
+    freeze,
+    needsyou,
+    paths,
+    prompts,
+    registry,
+    reviewrecord,
+    settings,
+)
 
 OK, NO, USAGE = 0, 1, 4
 
 #: Journal rows shown without `--last`.
 DEFAULT_LAST = 10
 
-#: What an unavailable merge section reports: no forge read by default.
+#: What an unavailable merge section reports: no merge read.
 MERGE_UNAVAILABLE = (
-    "no forge read; why makes no GitHub calls by default "
-    "(run `korapy merge REPO N --pr P --plan` for the gate rows)"
+    "no merge read; why reads the default-branch gate but never "
+    "the merge checks (run `korapy merge REPO N --pr P --plan` for the gate rows)"
 )
 
 
@@ -42,7 +55,14 @@ class SetupError(Exception):
 
 @dataclass(frozen=True)
 class Setup:
-    """The production handles `cmd_why` reads through, closed afterwards."""
+    """The production handles `cmd_why` reads through, closed afterwards.
+
+    `forge` is the pass forge the plan row gates through (None reads
+    nothing, disabling the default-branch check exactly like the
+    pass with no forge). `load_per_cpu`/`max_load_factor` are the
+    production load readings the plan row gates through, like
+    `drive --plan`, so a hot host reports the same load refusal here.
+    """
 
     store: object
     registered: list
@@ -50,6 +70,9 @@ class Setup:
     inputs: object = None
     note: object = None
     paused: object = None
+    forge: object = None
+    load_per_cpu: object = None
+    max_load_factor: object = None
     close: Callable[[], None] = lambda: None
 
 
@@ -82,6 +105,109 @@ def _age(value, now):
     return max(0, int(now - value))
 
 
+def waiting_from_journal(journal, number, now):
+    """The transient wait for one ticket from its journal rows, or None. Pure.
+
+    The journal rows are already filtered to the ticket's trackers, so
+    rows match on the exact `#N` tail (tracker spellings vary, but a
+    row for ticket 12 never matches ticket 2). A waiting event, or a
+    skip event with a transient gate or launch refusal (the one
+    classifier in `starve`), opens or extends the wait; any other row
+    for the ticket (a start, restart, release or give-up) ends it, so
+    an old wait cannot outlive the retry that cleared it. Returns
+    `{"reason", "age_s"}` from the latest note and the first note's
+    clock, with `age_s` None when neither clock reads.
+    """
+    from korapy import starve
+
+    want = str(number)
+    first_at = None
+    note = None
+    for row in journal or ():
+        if not isinstance(row, dict):
+            continue
+        ticket = row.get("ticket")
+        if not isinstance(ticket, str):
+            continue
+        _head, sep, tail = ticket.rpartition("#")
+        if not sep or tail != want:
+            continue
+        event = row.get("event")
+        if event == "waiting" and isinstance(row.get("reason"), str) and row["reason"]:
+            current = row["reason"]
+        elif event == "skip":
+            current = starve.transient_note(row.get("code"), row.get("reason"))
+            if current is None:
+                note = None
+                first_at = None
+                continue
+        else:
+            note = None
+            first_at = None
+            continue
+        at = row.get("at")
+        if first_at is None and isinstance(at, (int, float)) and not isinstance(at, bool):
+            first_at = float(at)
+        note = current
+    if note is None:
+        return None
+    age_s = None
+    if first_at is not None and isinstance(now, (int, float)) and not isinstance(now, bool):
+        age_s = max(0, int(now - first_at))
+    return {"reason": note, "age_s": age_s}
+
+
+def worker_section(
+    agents, worker_resumes, *, spellings, number, holder, resume_max, backoff_s, now
+):
+    """The worker-failure line data, or None. Pure.
+
+    `agents` are the ticket's agent rows (with outcome); `worker_resumes`
+    the resume state; `spellings` the repo spellings the saved keys may
+    use; `holder` the current claim holder (or ""). Returns
+    `{"outcome", "resumed", "of", "next_in_s"}` for the newest finished
+    non-reviewer run that ended failed work, else None. A count recorded
+    for another holder reads as no resume yet, like the gate. The worker
+    line never marks the ticket known: it explains a wait, like the
+    fleet and backfill lines.
+    """
+    newest = None
+    for entry in agents or ():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("state") != registry.FINISHED:
+            continue
+        if (entry.get("role") or "") == reviewrecord.REVIEWER_ROLE:
+            continue
+        if not drive.worker_failed_outcome(entry.get("outcome")):
+            continue
+        seen = entry.get("last_seen")
+        at = seen if isinstance(seen, (int, float)) and not isinstance(seen, bool) else 0
+        if newest is None or at > newest[0]:
+            newest = (at, entry.get("outcome"))
+    if newest is None:
+        return None
+    _, outcome = newest
+    resumed = 0
+    next_in_s = None
+    for spelling in spellings or ():
+        saved = (worker_resumes or {}).get((spelling, number))
+        if not isinstance(saved, dict):
+            continue
+        if holder and saved.get("agent") != holder:
+            continue
+        seen = saved.get("count")
+        if isinstance(seen, int) and not isinstance(seen, bool) and seen >= 1:
+            resumed = seen
+            stamped = saved.get("at")
+            if isinstance(stamped, (int, float)) and not isinstance(stamped, bool):
+                wait = float(stamped) + backoff_s - now
+                if resumed < resume_max and wait > 0:
+                    next_in_s = wait
+        break
+    return {"outcome": outcome, "resumed": resumed, "of": resume_max, "next_in_s": next_in_s}
+
+
 def explain(
     repo,
     number,
@@ -96,6 +222,8 @@ def explain(
     journal=(),
     now=0.0,
     fleet=None,
+    backfill=None,
+    worker=None,
 ):
     """The ticket's joined document from plain reader data. Pure.
 
@@ -106,10 +234,18 @@ def explain(
     but it is often why nothing moves. `fleet` is the starvation
     reading (the active episode, or the loader's error): it never
     marks the ticket known either, but names the fleet state when a
-    waiting ticket's reason is idle capacity.
+    waiting ticket's reason is idle capacity. `backfill` is the
+    backfill line for a held ticket (eligible-and-waiting or the one
+    reason it is not, with the numbers): the store holds a row for
+    the ticket, so it marks the ticket known. `worker` is the
+    worker-failure line data (`worker_section`): the terminal outcome
+    of the newest failed worker run plus the resumes spent of the host
+    budget and the next try when one waits; it never marks the ticket
+    known either.
     """
     agents = [dict(entry, age_s=_age(entry.get("last_seen"), now)) for entry in agents or ()]
     journal = list(journal or ())
+    waiting = waiting_from_journal(journal, number, now)
     if claim is not None:
         claim = dict(claim, age_s=_age(claim.get("claimed_at"), now))
     if session is not None:
@@ -125,6 +261,7 @@ def explain(
             or review is not None
             or merge is not None
             or journal
+            or backfill is not None
         ),
         "paused": paused,
         "plan": plan,
@@ -135,6 +272,9 @@ def explain(
         "merge": merge,
         "journal": journal,
         "fleet": fleet,
+        "backfill": backfill,
+        "worker": worker,
+        "waiting": waiting,
     }
     return doc
 
@@ -181,6 +321,15 @@ def render_text(doc):
         lines.append("plan: none")
     else:
         lines.append(f"plan: {plan['project']} {plan['verdict']} ({plan['reason']})")
+    backfill = doc.get("backfill")
+    if isinstance(backfill, str) and backfill:
+        lines.append(f"backfill: {backfill}")
+    waiting = doc.get("waiting")
+    if isinstance(waiting, dict) and waiting.get("reason"):
+        line = f"waiting: {waiting['reason']}, retried each pass"
+        if isinstance(waiting.get("age_s"), int) and not isinstance(waiting.get("age_s"), bool):
+            line += f" (waiting {waiting['age_s']}s)"
+        lines.append(line)
     claim = doc.get("claim")
     if claim is None:
         lines.append("claim: none")
@@ -200,6 +349,16 @@ def render_text(doc):
                 f"  {entry.get('id')} {entry.get('state')} {entry.get('role') or '-'}{note}"
                 f" (age {entry.get('age_s', '?')}s)"
             )
+    worker = doc.get("worker")
+    if isinstance(worker, dict) and worker.get("outcome"):
+        line = (
+            f"worker failed: {worker['outcome']}, "
+            f"resumed {worker.get('resumed', 0)} of {worker.get('of', '?')}"
+        )
+        wait = worker.get("next_in_s")
+        if isinstance(wait, (int, float)) and not isinstance(wait, bool):
+            line += f", next try in {needsyou.format_span(wait)}"
+        lines.append(line)
     session = doc.get("session")
     if session is None:
         lines.append("session: none")
@@ -288,11 +447,12 @@ def read_ticket_journal(trackers, number, last, *, directory=None, live_path=Non
 class Seams:
     """Every reader `cmd_why` joins, injected for tests.
 
-    `setup` opens the store, loads the projects and their
-    short-to-tracker pairs; each reader takes that setup plus the
-    resolved spellings. `now` stamps every age. The production merge
-    reader reports no rows: the gate needs a forge read, and `why`
-    makes no GitHub calls by default.
+    `setup` opens the store, loads the projects, their
+    short-to-tracker pairs and the pass forge; each reader takes that
+    setup plus the resolved spellings. `now` stamps every age. The
+    production plan row gates through the setup forge, like `--plan`;
+    the production merge reader still reports no rows: the merge
+    checks need their own read, which `why` never runs.
     """
 
     setup: Callable[[], Setup]
@@ -307,6 +467,31 @@ class Seams:
     #: The fleet starvation reading (`doctor.load_starvation_view` in
     #: production, plain data in tests): None reads as no fleet line.
     starvation: Callable[[], object] = lambda: None
+    #: The backfill line for a held ticket
+    #: (`_production_backfill` in production, plain data in tests):
+    #: None reads as no backfill line.
+    backfill: Callable[[Setup, list, int, object], object] = lambda _s, _t, _n, _p: None
+    #: The worker-failure line data for a ticket whose worker run ended
+    #: failed work (`_production_worker` in production, plain data in
+    #: tests): None reads as no worker line.
+    worker: Callable[[Setup, str, int, list, str], object] = lambda _s, _r, _n, _t, _l: None
+
+
+def _production_forge(resolved=None):
+    """The pass forge `drive --plan` gates the default branch through.
+
+    Built like the plan path's own forge, so `why` and `--plan` gate
+    the same rows on the same readings. `resolved` is the already
+    loaded host settings (None loads them): the forge shares the
+    setup's single settings read, so the branch gate and the load
+    gate never see different configs. A builder (not a value) so
+    tests inject a double without touching the network.
+    """
+    from korapy.drivehub import in_pass_forge
+
+    if resolved is None:
+        resolved = settings.load(root=None)
+    return in_pass_forge(resolved=resolved)
 
 
 def _production_setup():
@@ -328,6 +513,21 @@ def _production_setup():
     if problem is not None:
         store.close()
         raise SetupError(problem)
+    try:
+        resolved = settings.load(root=None)
+    except settings.SettingsError as problem:
+        store.close()
+        raise SetupError(str(problem)) from None
+    try:
+        forge = _production_forge(resolved)
+    except settings.SettingsError as problem:
+        store.close()
+        raise SetupError(str(problem)) from None
+    try:
+        load_per_cpu, max_load_factor = drive.production_load_inputs(resolved)
+    except (settings.SettingsError, drive.admission.LimitsError) as problem:
+        store.close()
+        raise SetupError(str(problem)) from None
     registered = inputs["registered"]
     pairs = [
         (short, tracker)
@@ -348,6 +548,9 @@ def _production_setup():
         inputs=inputs,
         note=note,
         paused=paused,
+        forge=forge,
+        load_per_cpu=load_per_cpu,
+        max_load_factor=max_load_factor,
         close=store.close,
     )
 
@@ -377,7 +580,11 @@ def _production_plan_row(setup, trackers, number):
         repo_map=inputs["repo_map"],
         review_reader=inputs["review_reader"],
         driven=inputs["driven"],
+        forge=setup.forge,
         held_worktrees=inputs["held_worktrees"],
+        load_per_cpu=getattr(setup, "load_per_cpu", None),
+        max_load_factor=getattr(setup, "max_load_factor", None),
+        worker_resumes=inputs.get("worker_resumes"),
     )
     if fatal is not None or table is None:
         detail = err.getvalue().strip() or out.getvalue().strip()
@@ -424,11 +631,70 @@ def _production_agents(setup, repo, number, trackers, local):
                     "id": entry.get("id"),
                     "state": state,
                     "role": entry.get("role"),
+                    "outcome": entry.get("outcome"),
                     "note": entry.get("note") or "",
                     "last_seen": entry.get("last_seen"),
                 }
             )
     return rows
+
+
+def _host_worker_limits():
+    """The host worker-resume limits, fail-soft. Reads only.
+
+    `why` never fails on resume settings: a broken host file reads as
+    the drive defaults, while the drive pass itself still fails closed
+    on the same values. Resolves through the one helper the drive
+    pass uses (`drive.worker_setting` over `settings.load`), so the
+    two readers never disagree on a customized host.
+    """
+    try:
+        resolved = settings.load(root=None)
+    except Exception:
+        resolved = None
+    return (
+        drive.worker_setting(resolved, "drive.worker_resume_max", drive.DEFAULT_WORKER_RESUME_MAX),
+        drive.worker_setting(
+            resolved,
+            "drive.worker_resume_backoff_s",
+            drive.DEFAULT_WORKER_RESUME_BACKOFF_S,
+        ),
+    )
+
+
+def _production_worker(setup, repo, number, trackers, local):
+    """The worker-failure line data, or None. Reads only.
+
+    Joins the ticket's finished registry entries (the newest failed
+    worker run), the worker-resume state and the host resume limits, so
+    `why` counts the retries the loop has spent. Any unreadable input
+    reads as no line, never failing `why`.
+    """
+    resume_max, backoff_s = _host_worker_limits()
+    try:
+        saved = drive.load_worker_resumes(drive.worker_resume_path())
+    except Exception:
+        saved = {}
+    try:
+        claim = _production_claim(setup, trackers, number)
+    except Exception:
+        claim = None
+    holder = claim.get("agent") if isinstance(claim, dict) else ""
+    try:
+        agents = _production_agents(setup, repo, number, trackers, local)
+    except Exception:
+        return None
+    moment = time.time()
+    return worker_section(
+        agents,
+        saved,
+        spellings=[repo, local, *trackers],
+        number=number,
+        holder=holder,
+        resume_max=resume_max,
+        backoff_s=backoff_s,
+        now=moment,
+    )
 
 
 def _production_session(setup, local, number):
@@ -451,7 +717,10 @@ def _production_session(setup, local, number):
 
 
 def _production_review(setup, local, number):
-    record = reviewrecord.latest_record(local, number)
+    try:
+        record = reviewrecord.latest_record(local, number)
+    except paths.PathError:
+        return None
     if record is None:
         return None
     kept = {
@@ -482,8 +751,209 @@ def _production_starvation():
         return {"error": f"starvation check unavailable: {problem}"}
 
 
+def _project_backfill_config(setup, repo):
+    """The backfill config for the project driving `repo`, else no line.
+
+    The one resolver (`backfill.resolve_config`) over the same layers
+    the pass reads for that project (the host config, then its ops
+    root), so `why` reports what the pass would act on. `why` never
+    fails on backfill settings: an undriven repo, an unloadable
+    project file or a mislayered key all read as no line, while the
+    drive pass itself fails closed on the same values.
+    """
+    inputs = getattr(setup, "inputs", None)
+    if not isinstance(inputs, dict):
+        return None, None
+    name = drive.driving_project(inputs.get("driven"), repo)
+    if not name:
+        return None, None
+    roots = {
+        getattr(project, "name", ""): getattr(project, "root", "")
+        for project in (getattr(setup, "registered", None) or [])
+    }
+    root = roots.get(name)
+    if not root:
+        return None, None
+    try:
+        resolved = settings.load(root=root)
+    except (settings.SettingsError, paths.PathError):
+        return None, None
+    try:
+        config = backfill.resolve_config(root=root, resolved=resolved)
+    except backfill.BackfillError:
+        return None, None
+    hold_label = resolved["board.hold_label"]
+    if not isinstance(hold_label, str) or not hold_label:
+        hold_label = None
+    return config, hold_label
+
+
+def _production_backfill(setup, trackers, number, plan):
+    """The backfill line for a held ticket from the store rows, else None.
+
+    Read-only: store rows plus local pass context (the registry
+    live set, the admission limits, the day count, the branch forge
+    and the last pass summary), never the tracker. Any unreadable
+    input reads as no line, and any unresolvable pass context falls
+    back to the static verdict, so a missing store or project file
+    never fails `why`.
+    """
+    try:
+        rows = setup.store.items(state="open")
+    except Exception:
+        return None
+    want = set(trackers or ())
+    mine = None
+    keys = []
+    for item in rows or ():
+        repo = getattr(item, "repo", "")
+        if repo not in want:
+            continue
+        try:
+            num = int(getattr(item, "number", 0))
+        except (TypeError, ValueError):
+            continue
+        title = getattr(item, "title", "")
+        body = getattr(item, "body", "")
+        keys.append(
+            backfill.OpenTicket(
+                repo=repo,
+                number=num,
+                title=title if isinstance(title, str) else "",
+                body_hash=backfill.body_hash(body),
+            )
+        )
+        if num == number and mine is None:
+            mine = item
+    if mine is None:
+        return None
+    config, hold_label = _project_backfill_config(setup, getattr(mine, "repo", ""))
+    if config is None or not config.enabled:
+        return None
+    labels = getattr(mine, "labels", None) or ()
+    if (hold_label or backfill.iface.HOLD_LABEL) not in list(labels):
+        return None
+    label_priority = getattr(mine, "priority", "")
+    extra = getattr(mine, "extra", None)
+    priority = backfill.iface.priority_class(
+        list(labels),
+        label_priority if isinstance(label_priority, str) else "",
+        extra if isinstance(extra, dict) else None,
+    )
+    title = getattr(mine, "title", "")
+    ticket = backfill.HeldTicket(
+        project="",
+        repo=mine.repo,
+        number=number,
+        priority=priority,
+        labels=tuple(labels),
+        areas=(),
+        title=title if isinstance(title, str) else "",
+        body_hash=backfill.body_hash(getattr(mine, "body", "")),
+    )
+    dup_keys = {group.key for group in backfill.duplicate_groups(keys)}
+    static = backfill.static_why_line(
+        ticket, config, duplicate_keys=dup_keys, hold_label=hold_label
+    )
+    try:
+        return _full_backfill_line(
+            setup, mine, rows, config, hold_label=hold_label, duplicate_keys=dup_keys
+        )
+    except Exception:
+        return static
+
+
+def _last_backfill_proceeding():
+    """The last pass's proceeding rows per project.
+
+    Reads the last `backfill-summary` journal event's proceeding
+    counts; anything unreadable (or an event written before the
+    proceeding counts existed) reads no proceeding rows, so the
+    verdict falls back to the other pass context instead of
+    claiming room it cannot see.
+    """
+    try:
+        from korapy import doctor
+
+        tail = doctor.load_journal_tail()
+    except Exception:
+        return {}
+    for entry in reversed(tail or ()):
+        if not isinstance(entry, dict) or entry.get("event") != backfill.SUMMARY_EVENT:
+            continue
+        proceeding = entry.get("proceeding")
+        if not isinstance(proceeding, dict):
+            return {}
+        return {
+            str(project): count
+            for project, count in proceeding.items()
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0
+        }
+    return {}
+
+
+def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys):
+    """The pass-context verdict for one held row, else raise to go static.
+
+    Resolves the free slots (registry live set against the admission
+    limits), the day count, the branch reading (through the pass
+    forge) and the claimed areas from local state, then reports the
+    same words the pass would log. Anything unresolvable raises, and
+    the caller reports the static verdict instead: a read-only
+    command never claims a slot, branch or area reading it cannot
+    see.
+    """
+    from korapy import eligibility
+
+    inputs = getattr(setup, "inputs", None)
+    if not isinstance(inputs, dict):
+        raise ValueError("no plan inputs to resolve the project")
+    project, free_slots, used, branch_ok, claimed, prefix = drive.backfill_ticket_context(
+        registered=setup.registered,
+        repo_map=inputs.get("repo_map"),
+        driven=inputs.get("driven"),
+        repo=getattr(mine, "repo", ""),
+        rows=rows,
+        forge=setup.forge,
+    )
+    labels = getattr(mine, "labels", None) or ()
+    title = getattr(mine, "title", "")
+    label_priority = getattr(mine, "priority", "")
+    extra = getattr(mine, "extra", None)
+    ticket = backfill.HeldTicket(
+        project=project,
+        repo=getattr(mine, "repo", ""),
+        number=int(getattr(mine, "number", 0)),
+        priority=backfill.iface.priority_class(
+            list(labels),
+            label_priority if isinstance(label_priority, str) else "",
+            extra if isinstance(extra, dict) else None,
+        ),
+        labels=tuple(labels),
+        areas=tuple(eligibility.area_paths(list(labels), prefix=prefix or "")),
+        title=title if isinstance(title, str) else "",
+        body_hash=backfill.body_hash(getattr(mine, "body", "")),
+        hold=hold_label if isinstance(hold_label, str) else "",
+    )
+    return backfill.why_line(
+        ticket,
+        config,
+        free_slots=free_slots,
+        proceeding=_last_backfill_proceeding(),
+        branch_ok=branch_ok,
+        claimed_areas=claimed,
+        used_today=used,
+        duplicate_keys=duplicate_keys,
+        hold_label=hold_label,
+    )
+
+
 def production_seams():
-    """The live readers: store and local state only, never GitHub."""
+    """The live readers: store, local state and the default-branch gate.
+
+    The plan row gates through the pass forge like `drive --plan`;
+    the merge reader still reads nothing.
+    """
     return Seams(
         setup=_production_setup,
         plan_row=_production_plan_row,
@@ -495,6 +965,8 @@ def production_seams():
         journal=_production_journal,
         now=time.time,
         starvation=_production_starvation,
+        backfill=_production_backfill,
+        worker=_production_worker,
     )
 
 
@@ -533,11 +1005,12 @@ def cmd_why(args, seams=None):
         if setup.note is not None:
             print(f"korapy why: {setup.note}", file=sys.stderr)
         moment = seams.now()
+        plan = seams.plan_row(setup, trackers, number)
         doc = explain(
             repo,
             number,
             paused=setup.paused,
-            plan=seams.plan_row(setup, trackers, number),
+            plan=plan,
             claim=seams.claim(setup, trackers, number),
             agents=seams.agents(setup, repo, number, trackers, local),
             session=seams.session(setup, local, number),
@@ -546,6 +1019,8 @@ def cmd_why(args, seams=None):
             journal=seams.journal(setup, trackers, number, last),
             now=moment,
             fleet=seams.starvation(),
+            backfill=seams.backfill(setup, trackers, number, plan),
+            worker=seams.worker(setup, repo, number, trackers, local),
         )
     except SetupError as problem:
         print(f"korapy why: {problem}", file=sys.stderr)
@@ -570,7 +1045,9 @@ def cmd_why(args, seams=None):
 
 def add_parser(sub, seams=None):
     """Register `why` on the top-level subparsers."""
-    p = sub.add_parser("why", help="explain why one ticket is stuck, from local state only")
+    p = sub.add_parser(
+        "why", help="explain why one ticket is stuck, from the plan gate and local state"
+    )
     p.add_argument("repo", help="the repository's name in korapy.toml")
     p.add_argument("number", type=int, help="the ticket number")
     p.add_argument("--json", action="store_true", help="print the machine-readable document")

@@ -216,6 +216,210 @@ def sort_key(row):
     return (rank, project, repo, number is None, number or 0, ident)
 
 
+#: The longest screen-safe activity phrase an agent row carries: a tool
+#: plus a file name always fits a narrow terminal column.
+ACTIVITY_MAX = 40
+
+#: Words that name a credential and swallow the next token too: the
+#: value after `Authorization:` or `Bearer` never reaches a screen.
+_SECRET_WORDS = frozenset({"authorization", "bearer", "token", "password", "secret"})
+
+#: `key=value` fragments that mark a credential (`?token=`, an
+#: `api-key=` header value, a bare `KEY=` assignment, a pasted secret
+#: assignment): the whole token is dropped, wherever it hides,
+#: including inside a URL. The bare `key` needs a non-word boundary
+#: before it, so `monkey=` stays a word while `KEY=` never reaches
+#: a screen.
+_SECRET_KV = _re.compile(
+    r"(?i)(token|secret|passwd|password|api[_-]?key|auth[_-]?token|(?<![\w-])key)\s*="
+)
+
+#: A Windows drive path (`C:\...`, `C:/...`): an absolute path that
+#: never reaches a screen, like any POSIX one.
+_WINDOWS_PATH = _re.compile(r"^[A-Za-z]:[\\/]")
+
+#: A long opaque blob: 32 or more base64-ish characters holding both
+#: letters and digits, the shape of a pasted credential, never of a
+#: tool or file name. Shorter hex (a commit SHA suffix) survives:
+#: capping at 32 keeps the check from eating file stems while
+#: dropping a 40-character deploy key whole, wherever it hides. A
+#: letters-only token still reads like a word and survives,
+#: truncated to `ACTIVITY_MAX`: the screen favors keeping SHAs over
+#: dropping them, and the digit mix is what marks a blob a secret.
+_BLOB_CHARS = _re.compile(r"[A-Za-z0-9+/=_-]+\Z")
+_BLOB_MIN = 32
+
+
+def _is_blob(word):
+    """Whether `word` looks like a pasted credential (pure)."""
+    if len(word) < _BLOB_MIN or _BLOB_CHARS.match(word) is None:
+        return False
+    return any(char.isdigit() for char in word) and any(char.isalpha() for char in word)
+
+
+def _is_home_dir(word):
+    """Whether `word` is a home directory itself, not a file under one (pure).
+
+    The basename of a home directory is a user name, so it is dropped
+    whole; anything deeper keeps its basename, which names no one.
+    """
+    if word in ("~",):
+        return True
+    if word.startswith("~") and "/" not in word and "\\" not in word:
+        return True
+    segments = [seg for seg in _re.split(r"[\\/]", word) if seg]
+    if len(segments) == 2 and segments[0] in ("home", "Users"):
+        return True
+    if len(segments) == 3 and not segments[0] and segments[1] in ("home", "Users"):
+        return True
+    if len(segments) == 3 and _WINDOWS_PATH.match(word) and segments[1] == "Users":
+        return True
+    return False
+
+
+def _screen_token(word):
+    """One doing token made screen-safe, or None to drop it (pure).
+
+    Path tokens keep only their basename (never an absolute path, never
+    a home directory); credential tokens (a secret word, a `key=value`
+    fragment, a credentialed URL, a long blob) are dropped whole.
+    """
+    if _SECRET_KV.search(word):
+        return None
+    if "://" in word and "@" in word:
+        return None
+    if _is_blob(word):
+        return None
+    if "/" in word or "\\" in word or word.startswith("~") or _WINDOWS_PATH.match(word):
+        if _is_home_dir(word):
+            return None
+        segments = [seg for seg in _re.split(r"[\\/]", word) if seg]
+        if not segments:
+            return None
+        base = segments[-1].split("?")[0].split("#")[0].split("::")[0]
+        if _SECRET_KV.search(base) or _is_blob(base):
+            return None
+        return base or None
+    return word
+
+
+def activity(doing):
+    """One short screen-safe phrase for a `doing` line (pure).
+
+    The tool or verb plus a basename, at most `ACTIVITY_MAX`
+    characters, never an absolute path, never a home directory, never
+    an argument that looks like a token or a URL with credentials. A
+    missing or empty line reads `unknown`, like the panel it derives
+    from; a line whose every token is dropped reads `unknown` too,
+    never a guess.
+    """
+    if not isinstance(doing, str):
+        return "unknown"
+    lines = doing.strip().splitlines()
+    text = lines[0].strip() if lines else ""
+    if not text:
+        return "unknown"
+    kept = []
+    swallow = False
+    for raw in text.split():
+        word = raw.strip("\"'`()[],;:")
+        if not word:
+            continue
+        if word.lower() in _SECRET_WORDS:
+            swallow = True
+            continue
+        if swallow:
+            swallow = False
+            continue
+        safe = _screen_token(word)
+        if safe:
+            kept.append(safe)
+    phrase = ""
+    for word in kept:
+        if not phrase:
+            phrase = word[:ACTIVITY_MAX]
+            continue
+        if len(phrase) + 1 + len(word) > ACTIVITY_MAX:
+            break
+        phrase += " " + word
+    return phrase if phrase else "unknown"
+
+
+#: Ended runs of history the long-runner verdict trusts for one project
+#: and role: below this the role's runs across all projects decide.
+LONG_RUN_MIN_HISTORY = 10
+
+#: The verdict only ever looks this far back per group: old regimes
+#: never judge today's run.
+LONG_RUN_HISTORY = 50
+
+#: The floor under every typical time: half an hour, so a fast role's
+#: first slow run never reads long on noise.
+LONG_RUN_FLOOR_S = 30 * 60
+
+
+def _percentile_ninetieth(sorted_values):
+    """The 90th percentile by nearest rank (pure, non-empty input)."""
+    rank = _math.ceil(0.9 * len(sorted_values)) - 1
+    return sorted_values[max(0, min(rank, len(sorted_values) - 1))]
+
+
+def long_running(running_s, own, wide, max_time_s):
+    """`(typical_s, long)`: whether this run has run unusually long (pure).
+
+    `running_s` is how long the agent has run; `own` holds the ended
+    durations of the same project and role, `wide` the role's across
+    all projects (both oldest first, over-long lists read last-first).
+    With at least `LONG_RUN_MIN_HISTORY` own runs the verdict trusts
+    them, else the wide ones; the typical time is the largest of twice
+    the median, the 90th percentile and `LONG_RUN_FLOOR_S`, and `long`
+    is true when the running time exceeds it. With no runs at all,
+    `typical_s` is None and `long` is true only past 80 percent of the
+    unit's maximum run time (`max_time_s`), false when that is missing
+    or the running time is unreadable.
+    """
+    own_runs = [run for run in list(own or ())[-LONG_RUN_HISTORY:] if _finite_number(run)]
+    wide_runs = [run for run in list(wide or ())[-LONG_RUN_HISTORY:] if _finite_number(run)]
+    history = own_runs if len(own_runs) >= LONG_RUN_MIN_HISTORY else wide_runs
+    typical_s = None
+    if history:
+        ordered = sorted(history)
+        median = (
+            ordered[len(ordered) // 2]
+            if len(ordered) % 2
+            else (ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]) / 2
+        )
+        typical_s = max(2 * median, _percentile_ninetieth(ordered), LONG_RUN_FLOOR_S)
+    if not _finite_number(running_s):
+        return typical_s, False
+    if history:
+        assert typical_s is not None  # a non-empty history always sets it
+        return typical_s, bool(running_s > typical_s)
+    if not _finite_number(max_time_s) or max_time_s < 1:
+        return None, False
+    return None, bool(running_s > 0.8 * max_time_s)
+
+
+def agents_summary(rows):
+    """`{"by_role", "by_status"}` counts over the present agents (pure).
+
+    Counts every row whose state is not `finished`: the live and stale
+    agents both dashboards list, so neither client counts rows itself.
+    A missing role or status counts as `unknown`, never dropped: the
+    two tallies always sum to the listed rows.
+    """
+    by_role: dict = {}
+    by_status: dict = {}
+    for row in rows or ():
+        if not isinstance(row, dict) or row.get("state") == "finished":
+            continue
+        role = row.get("role") or "unknown"
+        status = row.get("status") or "unknown"
+        by_role[role] = by_role.get(role, 0) + 1
+        by_status[status] = by_status.get(status, 0) + 1
+    return {"by_role": by_role, "by_status": by_status}
+
+
 def quota_honesty(provider):
     """One provider's honest panel fact (pure).
 

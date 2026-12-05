@@ -33,7 +33,15 @@ DRIVE_MERGE_BUDGET_S = 0
 
 
 def in_pass_gh_run(
-    args, *, caller="drive-merge", run=None, pacer=None, now=None, sleep=None, stop=None
+    args,
+    *,
+    caller="drive-merge",
+    run=None,
+    pacer=None,
+    now=None,
+    sleep=None,
+    stop=None,
+    **kwargs,
 ):
     """One `gh` call for the pass's own forge, with no reset wait.
 
@@ -46,18 +54,22 @@ def in_pass_gh_run(
     call-log tag the runner logs (the pass's own forge merges as
     `drive-merge`; the pass's linked-pull label reads as `drive`).
     `run`, `pacer`, `now`, `sleep` and `stop` are injected for tests
-    and default to the real ones.
+    and default to the real ones. Any other keyword passes through to
+    the paced runner, defaulting to the merge bound and class, so a
+    caller that names one (a `priority=` or `budget_s=` override)
+    paces instead of failing on the seam.
     """
+    kwargs.setdefault("budget_s", DRIVE_MERGE_BUDGET_S)
+    kwargs.setdefault("priority", gh.AGENT_PRIORITY)
     return paced_run_with_reset_wait(
         args,
         run=run,
         pacer=pacer,
-        budget_s=DRIVE_MERGE_BUDGET_S,
         now=now,
         sleep=sleep,
         stop=stop,
         caller=caller,
-        priority=gh.AGENT_PRIORITY,
+        **kwargs,
     )
 
 
@@ -80,7 +92,7 @@ def in_pass_forge(resolved=None, carried=None):
         if carried is None:
             carried = ghtransport.HttpTransport()
         return ghforge.GithubForge(
-            lambda args: in_pass_gh_run(args, run=carried),
+            lambda args, **kwargs: in_pass_gh_run(args, run=carried, **kwargs),
             graphql_run=carried,
             caller="drive-merge",
             priority=gh.AGENT_PRIORITY,
@@ -564,6 +576,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
             if note is not None:
                 print(f"korapy drive: {note}", file=sys.stderr)
             registered = inputs["registered"]
+            backfill_config, backfill_problem = drive.backfill_config_for_pass(
+                registered, inputs["driven"], host_settings
+            )
+            if backfill_problem is not None:
+                print(f"korapy drive: {backfill_problem}", file=sys.stderr)
+                return drive.USAGE
             return drive.run_pass(
                 plan=True,
                 store=store,
@@ -588,12 +606,18 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 held_worktrees=inputs["held_worktrees"],
                 load_per_cpu=load_per_cpu,
                 max_load_factor=max_load_factor,
+                worker_resumes=inputs.get("worker_resumes"),
+                worker_resume_max=host_settings["drive.worker_resume_max"],
+                worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
                 project_order=drive.ordered_projects(
                     [project.name for project in registered],
                     orders=drive.sync_order_for(registered),
                 ),
                 read_starvation_path=drive.read_starvation_path(),
                 pacer_starvation_path=drive.pacer_starvation_path(),
+                backfill_config=backfill_config,
+                backfill_day_path=drive.backfill_day_path(),
+                backfill_today=drivestate._day_string(moment),
             )
         try:
             registered = projects.load_all()
@@ -642,6 +666,12 @@ def cmd_drive(args: argparse.Namespace) -> int:
         driven = {
             project.name: drive.driven_repos(project, resolved=resolved) for project in registered
         }
+        backfill_config, backfill_problem = drive.backfill_config_for_pass(
+            registered, driven, host_settings
+        )
+        if backfill_problem is not None:
+            print(f"korapy drive: {backfill_problem}", file=sys.stderr)
+            return drive.USAGE
         by_name = {project.name: project for project in registered}
         active = {name for name, repos in driven.items() if repos}
         shares = drive.read_allowance_shares(
@@ -707,8 +737,9 @@ def cmd_drive(args: argparse.Namespace) -> int:
         # Each pull runner spends its own project's slice like every
         # entry runner, so linked-pull reads count toward
         # `drive.rest_max_calls` and stop early once the slice is spent.
-        def pull_run(args, run=pass_transport):
-            return in_pass_gh_run(args, run=run, caller="drive")
+        def pull_run(args, run=pass_transport, **kwargs):
+            kwargs.setdefault("caller", "drive")
+            return in_pass_gh_run(args, run=run, **kwargs)
 
         pull_trackers = {
             name: trackers.production_tracker(run=budget.wrap(pull_run))
@@ -796,6 +827,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             project_budgets=project_budgets,
             read_starvation_path=drive.read_starvation_path(),
             pacer_starvation_path=drive.pacer_starvation_path(),
+            backfill_config=backfill_config,
             reclaim_make_remove=diskcli.production_remove,
             reclaim_remove_image=diskcli.production_remove_image,
             reclaim_scan=diskcli.production_scan,
@@ -820,6 +852,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
             starve_state=drive.starve_state_path(),
             starve_passes=host_settings["starvation.passes"],
             starve_renotify_s=host_settings["starvation.renotify"],
+            worker_resume_max=host_settings["drive.worker_resume_max"],
+            worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
+            worker_resume_state_path=drive.worker_resume_path(),
+            resume_worktree_of=drive.production_resume_worktree_of(registered, driven, repo_map),
+            review_tip_of=drive.production_review_tip_of(registered, driven, repo_map),
         )
         if pass_transport is not None:
             # The pass owned its keep-alive set; drop it now rather

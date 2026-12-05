@@ -20,6 +20,8 @@ Label reads stay behind the injected ``read_labels(kind, repo, number)``
 seam, so this module never calls out to a tracker or forge itself.
 """
 
+import math
+
 from korapy import settings
 from korapy import tracker
 
@@ -50,7 +52,7 @@ def labels_held(labels, hold_label=HOLD_LABEL):
 
 
 def window_or_default(max_age_s):
-    """The hold window in seconds, or the default when unreadable, NaN, or non-positive. Pure.
+    """The hold window in seconds, or the default when unreadable, non-finite, or non-positive. Pure.
 
     The one normalization every attention layer shares: the snapshot
     collector, the dashboard derivation and `attention` below all read
@@ -60,7 +62,7 @@ def window_or_default(max_age_s):
     """
     if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
         return DEFAULT_HOLD_MAX_AGE_S
-    if not max_age_s > 0:
+    if not math.isfinite(max_age_s) or max_age_s <= 0:
         return DEFAULT_HOLD_MAX_AGE_S
     return max_age_s
 
@@ -70,20 +72,21 @@ def attention(items, *, hold_label=HOLD_LABEL, max_age_s=DEFAULT_HOLD_MAX_AGE_S,
 
     `items` are plain dicts with `repo`, `number`, `labels`, `priority`,
     `extra` and `tracker_updated_at`; malformed rows are skipped. The
-    priority read is the effective one: the board rank in `extra` wins
-    over the label-derived `priority` column through the one decider in
-    `board`, so a board-rank-only high ticket flags like a labeled one.
+    priority read is the one class: the board rank in `extra` wins,
+    else the label-derived `priority` column, else the bare `low`
+    label, through the one resolver in `tracker`, so a board-rank-only
+    high ticket flags like a labeled one.
     A held row carrying priority `"high"` or above flags at once; any
     other held row flags when its `tracker_updated_at` is older than
     `max_age_s` (the store records no hold start, so idle time stands
     in for held time), and an unreadable timestamp never flags. A row
     both high and old reads `"priority high"`. Returns `{"ref",
     "reason"}` dicts sorted by ref. An unreadable `max_age_s` reads as
-    the default window (see `window_or_default`); a zero, negative, or NaN
-    window reads as the default too. Without `now` only the high-priority
-    rows flag.
+    the default window (see `window_or_default`); a zero, negative, NaN,
+    or infinite window reads as the default too. Without `now` only the
+    high-priority rows flag.
     """
-    from korapy import board, tracker
+    from korapy import tracker
 
     max_age_s = window_or_default(max_age_s)
     bar = tracker.PRIORITIES.index("high")
@@ -111,7 +114,7 @@ def attention(items, *, hold_label=HOLD_LABEL, max_age_s=DEFAULT_HOLD_MAX_AGE_S,
         label_priority = item.get("priority")
         if not isinstance(label_priority, str):
             label_priority = ""
-        priority = board.effective_priority(label_priority, item.get("extra"))
+        priority = tracker.priority_class(labels, label_priority, item.get("extra"))
         if priority in tracker.PRIORITIES and tracker.PRIORITIES.index(priority) <= bar:
             found.append({"ref": f"{repo}#{number}", "reason": f"priority {priority}"})
             continue

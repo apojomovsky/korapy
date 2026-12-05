@@ -107,6 +107,8 @@ SEAMS = frozenset(
         "src/korapy/syncli.py",
         # Injected run_cmd and ls-remote seams, no defaults.
         "src/korapy/takeoff.py",
+        # The cargo and docker seam: run takes every command, tests inject.
+        "src/korapy/tuibuild.py",
         # The subprocess seam: list_units and start take run.
         "src/korapy/units.py",
         # run injects the git call for tests.
@@ -126,17 +128,18 @@ ALLOWED = {
     # The host caps live in settings; the admit verdict itself is pure.
     "admission": {"settings"},
     # The board hold label lives in settings; the predicate is pure.
-    # The held-ticket attention rows read the effective priority
-    # through board and the rank bar from the shared tracker
-    # vocabulary; both stay function-deferred, so hold still loads
+    # The held-ticket attention rows read the priority class through
+    # the one resolver in the shared tracker vocabulary (and the rank
+    # bar from it); both stay function-deferred, so hold still loads
     # without the GitHub adapters.
-    "hold": {"settings", "board", "tracker"},
+    "hold": {"settings", "tracker"},
     # The freshness default lives in accounts, the gate knobs in
     # settings; the provider and role states are pure.
     "quota": {"accounts", "settings"},
     # The loader seam runs through accounts; the policy view reads
-    # board items without calling the tracker.
-    "eligibility": {"accounts", "board"},
+    # board items through the one priority-class resolver in the
+    # shared tracker vocabulary, so bare-low labels resolve there.
+    "eligibility": {"accounts", "board", "tracker"},
     # Request types come from eligibility; ranks and labels follow the
     # shared tracker vocabulary.
     "policies": {"eligibility", "tracker"},
@@ -213,8 +216,9 @@ def banned_api_hits(source, banned):
 
     ``banned`` maps dotted names to messages, the ruff ``banned-api``
     table from ``pyproject.toml``. A module entry flags its import and
-    any from-import beneath it; a member entry (``shutil.rmtree``) flags
-    its from-import and its attribute use, while a plain import of the
+    any from-import beneath it, a star import included (which reports
+    the module itself); a member entry (``shutil.rmtree``) flags its
+    from-import and its attribute use, while a plain import of the
     parent stays clean. Mirrors TID251 at file level: a file needs a
     seam exemption exactly when this reports hits.
     """
@@ -230,6 +234,8 @@ def banned_api_hits(source, banned):
                 continue
             for alias in node.names:
                 if alias.name == "*":
+                    if node.module and _banned_import(node.module, banned):
+                        found.append((node.lineno, node.module))
                     continue
                 full = f"{node.module}.{alias.name}" if node.module else alias.name
                 if _banned_import(full, banned):
@@ -423,6 +429,16 @@ class BannedApiCollectorTest(unittest.TestCase):
     def test_a_banned_from_import_is_flagged(self):
         self.assertEqual(self.check("from subprocess import run\n"), [(1, "subprocess.run")])
         self.assertEqual(self.check("from shutil import rmtree\n"), [(1, "shutil.rmtree")])
+
+    def test_a_banned_star_import_is_flagged(self):
+        self.assertEqual(self.check("from subprocess import *\n"), [(1, "subprocess")])
+        self.assertEqual(self.check("from urllib.request import *\n"), [(1, "urllib.request")])
+        self.assertEqual(self.check("from http.client import *\n"), [(1, "http.client")])
+
+    def test_an_unbanned_star_import_is_clean(self):
+        self.assertEqual(self.check("from os import *\n"), [])
+        self.assertEqual(self.check("from shutil import *\n"), [])
+        self.assertEqual(self.check("from urllib.parse import *\n"), [])
 
     def test_a_plain_parent_import_is_clean(self):
         self.assertEqual(self.check("import shutil\n"), [])

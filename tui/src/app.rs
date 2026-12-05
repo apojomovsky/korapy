@@ -7,6 +7,7 @@
 //! index, and a worker and a reviewer on one ticket stay two rows.
 
 use crate::client::{ClientError, SnapshotFetch};
+use crate::clipboard::{CopyOutcome, CopyReason};
 use crate::constants::{retry_interval_s, BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
 use crate::home::HomeState;
 use crate::keys::{is_sequence_prefix, lookup, Action, Mode};
@@ -27,9 +28,29 @@ pub enum Screen {
     Home,
     /// The full-screen agent view for one agent id.
     Agent,
+    /// The one-screen detail view for one needs-you item.
+    Detail,
 }
 
-/// Footer state: ok (with the as-of age), down (with the last-good
+/// The copy-status flash: the prompt-row line plus the ticks it
+/// has left. A keypress clears it at once; the 1 Hz ticker clears
+/// it after ten ticks, so the outcome stays visible for ten
+/// seconds where the terminal ignores the OSC 52 sequence.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct YankFlash {
+    /// The prompt-row line, naming how the copy went and, when one
+    /// was copied, carrying the URL itself.
+    pub line: String,
+    /// Ticks left before the ticker clears the flash.
+    pub ticks_left: u8,
+}
+
+/// Ticks a yank flash survives: the ten-second fallback the ticket
+/// promises for terminals that refuse the OSC 52 sequence.
+pub const YANK_TICKS: u8 = 10;
+
+/// Footer state: ok (with the as-of age and the slow-read time
+/// when a response took over 2 s), down or slow (with the last-good
 /// as-of time, or the tried address before the first read), or a
 /// schema warning.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +64,8 @@ pub enum Footer {
     Ok {
         /// Seconds since the snapshot's own `now`.
         age_s: u64,
+        /// The last read time in seconds, set only past 2 s.
+        read_s: Option<u64>,
     },
     /// Down, retrying with backoff; keeps the last-good as-of time,
     /// or the tried address before the first read.
@@ -51,6 +74,18 @@ pub enum Footer {
         age_s: u64,
         /// The address being tried; set before the first read.
         addr: Option<String>,
+    },
+    /// Slow, retrying with backoff: the server answered TCP but its
+    /// reply never arrived, so the footer names the elapsed read
+    /// beside the last-good age (or the tried address before the
+    /// first read), never the cannot-reach sentence.
+    Slow {
+        /// Seconds since the last good snapshot's `now`.
+        age_s: u64,
+        /// The address being tried; set before the first read.
+        addr: Option<String>,
+        /// Seconds the timed-out read already spent.
+        elapsed_s: u64,
     },
     /// The schema moved under this binary, with the as-of age the
     /// ticker keeps fresh.
@@ -95,6 +130,17 @@ pub struct App {
     pub last_schema: Option<u32>,
     /// The selected agent id (never a row index).
     pub selected: Option<String>,
+    /// The `--addr` base the TUI polls (`HOST:PORT`): the detail view
+    /// prefixes it onto the snapshot's hash routes, so the shown and
+    /// yanked dashboard URLs open where this TUI reads. Set once at
+    /// startup from the client address; the draw paths never parse
+    /// flags or the environment themselves.
+    pub server_addr: String,
+    /// The needs-you item the detail view shows, by kind and ref so
+    /// a refetch never shows the wrong ticket behind the view.
+    pub need_detail: Option<home::NeedDetail>,
+    /// The yanked-URL flash on the prompt row, if one reads.
+    pub yank: Option<YankFlash>,
     /// Consecutive missed polls.
     pub missed: u32,
     /// The pending key sequence (count and multi-key prefix).
@@ -181,6 +227,20 @@ pub enum Event {
         /// The client answer for that target.
         result: Result<PeekDoc, ClientError>,
     },
+    /// A copy finished: the main loop performed `Yank` through
+    /// the clipboard routes and hands the outcome back, and the
+    /// core flashes the status line from it. The loop carries the
+    /// sequence id the copy was issued with and drops answers that
+    /// do not match the latest `y`, so a slow copy can never
+    /// overwrite a fresh flash.
+    CopyDone {
+        /// The copied (or refused) URL.
+        url: String,
+        /// How the copy went.
+        outcome: CopyOutcome,
+        /// The sequence id the loop issued this copy with.
+        seq: u64,
+    },
     /// The terminal size changed (or was read at startup): the
     /// Home half-screen motions derive from this, never from a
     /// hardcoded height.
@@ -200,8 +260,11 @@ pub enum Effect {
     /// Re-read `GET /v1/version`: a fresh snapshot carried a
     /// `schema_version` different from the last one seen.
     FetchVersion,
-    /// Fetch peek for one ticket and role.
+    /// Fetch peek for one ticket, role and agent id (the fetch sends
+    /// only repo, number and role; the id keys the fold).
     FetchPeek {
+        /// The agent id naming this peek.
+        id: String,
         /// The ticket repo.
         repo: String,
         /// The ticket number.
@@ -209,6 +272,11 @@ pub enum Effect {
         /// The agent role.
         role: Option<String>,
     },
+    /// Copy one URL through the clipboard routes (tmux inside
+    /// tmux, else OSC 52). The main loop performs the copy and folds
+    /// the outcome back as `CopyDone`; only that event sets the
+    /// prompt-row flash, so the line always names what happened.
+    Yank(String),
     /// Quit the program with this exit code.
     Quit(i32),
 }
@@ -239,16 +307,28 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             // screen until a better answer arrives.
             let age_s = app.as_of_age(now_epoch_s);
             match &mut app.footer {
-                Some(Footer::Ok { age_s: slot })
+                Some(Footer::Ok { age_s: slot, .. })
                 | Some(Footer::Down { age_s: slot, .. })
+                | Some(Footer::Slow { age_s: slot, .. })
                 | Some(Footer::SchemaWarning { age_s: slot, .. }) => *slot = age_s,
                 _ => {}
             }
             // The retry countdown ticks down with the same beat the
             // worker's timer runs on, so the header shows the
             // seconds left, not the bare interval.
-            if matches!(app.footer, Some(Footer::Down { .. })) {
+            if matches!(
+                app.footer,
+                Some(Footer::Down { .. }) | Some(Footer::Slow { .. })
+            ) {
                 app.retry_in_s = app.retry_in_s.saturating_sub(1);
+            }
+            // The copy-status flash ages out after ten ticks: a
+            // keypress clears it sooner.
+            if let Some(flash) = app.yank.as_mut() {
+                flash.ticks_left = flash.ticks_left.saturating_sub(1);
+                if flash.ticks_left == 0 {
+                    app.yank = None;
+                }
             }
             Vec::new()
         }
@@ -277,7 +357,10 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                     if matches!(check, VersionCheck::Current) {
                         let age_s = app.footer_age().unwrap_or(0);
                         app.footer = if app.snapshot.is_some() {
-                            Some(Footer::Ok { age_s })
+                            Some(Footer::Ok {
+                                age_s,
+                                read_s: None,
+                            })
                         } else {
                             None
                         };
@@ -311,6 +394,18 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             app.quit = true;
             vec![Effect::Quit(0)]
         }
+        Event::CopyDone { url, outcome, .. } => {
+            // The loop performed the copy; the flash names the
+            // outcome, so a copy never reads as silent. Stale
+            // answers never reach this fold: the loop drops any
+            // `CopyDone` whose sequence id is not the latest `y`
+            // before stepping.
+            app.yank = Some(YankFlash {
+                line: copy_status_line(&url, &outcome),
+                ticks_left: YANK_TICKS,
+            });
+            Vec::new()
+        }
         Event::PeekFetched { target, result } => {
             // The worker and the explicit refresh share the fold: a
             // stale answer for a moved selection is dropped, and the
@@ -327,8 +422,64 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             // the Tab cycle can skip a pane that draws no block.
             app.home.view_height = (height as usize).max(1);
             app.home.view_width = (width as usize).max(1);
+            // A resize can strand focus where no block draws (120 to
+            // 80 with Peek focused leaves no heavy underline until
+            // `Esc`): move focus to the nearest drawn pane, probed on
+            // the same lines the frame lays out. Home only: the agent
+            // view always draws the peek, so a Home-layout probe must
+            // never demote the focus it restores on return.
+            if app.screen == Screen::Home {
+                let peek = peek_probe_lines(app);
+                crate::home::ensure_focus_visible(
+                    &mut app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    &peek,
+                );
+            }
             Vec::new()
         }
+    }
+}
+
+/// The prompt-row line for a finished copy: the tmux word plus
+/// the URL when tmux owned it, the send word (never a copy word)
+/// plus the URL when bytes went out unverified, the failure lead
+/// plus the reason when nothing went out. Pure, so the core and
+/// its tests share it with the loop, which only performs the
+/// copy.
+fn copy_status_line(url: &str, outcome: &CopyOutcome) -> String {
+    match outcome {
+        CopyOutcome::ViaTmux => words::copied_line(words::COPIED_THROUGH_TMUX, url),
+        CopyOutcome::ViaTmuxClipboardOff => words::copied_tmux_off_line(url),
+        CopyOutcome::SentToTerminal => words::sent_line(url),
+        // A failed tmux route beside a terminal send names both
+        // steps, so the line never claims a copy it cannot prove.
+        // The combined line uses the short too-old word so the
+        // whole outcome fits in 80 columns; only the two tmux
+        // reasons arise here, the rest read through verbatim so no
+        // reason ever renders empty.
+        CopyOutcome::TmuxFailedSentToTerminal(reason) => {
+            let why = match reason {
+                CopyReason::TmuxTooOld => words::TMUX_TOO_OLD_SHORT,
+                CopyReason::TmuxNoAnswer => words::TMUX_DID_NOT_ANSWER,
+                CopyReason::NoRoute => words::COPY_NO_ROUTE,
+                CopyReason::TooLarge => words::COPY_TOO_LARGE,
+                CopyReason::Unsafe => words::COPY_UNSAFE,
+            };
+            words::tmux_failed_sent_line(why, url)
+        }
+        // A refused payload never reaches a route, so its line
+        // stands alone; a failed route carries the failure lead.
+        CopyOutcome::Failed(CopyReason::TooLarge) => words::COPY_TOO_LARGE.to_string(),
+        CopyOutcome::Failed(CopyReason::Unsafe) => words::COPY_UNSAFE.to_string(),
+        CopyOutcome::Failed(CopyReason::TmuxTooOld) => {
+            words::copy_failed_line(words::COPY_TMUX_TOO_OLD)
+        }
+        CopyOutcome::Failed(CopyReason::TmuxNoAnswer) => {
+            words::copy_failed_line(words::TMUX_DID_NOT_ANSWER)
+        }
+        CopyOutcome::Failed(CopyReason::NoRoute) => words::copy_failed_line(words::COPY_NO_ROUTE),
     }
 }
 
@@ -556,14 +707,16 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     if app.search.editing {
         return update_search_key(app, key);
     }
-    // Any key clears a shown go-to notice: the feedback reads until
-    // the operator acts again.
+    // Any key clears a shown go-to notice and the copy-status flash: the
+    // feedback reads until the operator acts again.
     app.command.notice = None;
-    // One table resolves every key: T2 adds the Agent rows, until
-    // then the Agent screen falls back to the Home rows.
+    app.yank = None;
+    // One table resolves every key: the detail screen falls back to
+    // the Home rows exactly like the agent view does.
     let mode = match app.screen {
         Screen::Home => Mode::Home,
         Screen::Agent => Mode::Agent,
+        Screen::Detail => Mode::Detail,
     };
     // Esc clears a pending count or prefix instead of closing.
     if key == "Esc" && (app.keys.prefix.is_some() || app.keys.count.is_some()) {
@@ -605,6 +758,35 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     dispatch(app, lookup(mode, key).or_else(|| lookup(Mode::Home, key)))
 }
 
+/// The peek body rows the current surface shows (title excluded):
+/// the agent view's rows under its header, else the Home frame's own
+/// number. Scroll keys never change the layout, so the pre-mutation
+/// frame reads exactly what the draw path paints; a hidden peek
+/// reads zero and the clamp keeps the offset inside the document
+/// until the pane draws.
+fn peek_visible_body(app: &App) -> usize {
+    if app.screen == Screen::Agent {
+        return crate::render::agent_peek_visible(app, app.home.view_height.max(1));
+    }
+    let width = app.home.view_width.min(u16::MAX as usize) as u16;
+    let height = app.home.view_height.min(u16::MAX as usize) as u16;
+    let peek = crate::render::peek_lines(app, width as usize, app.ascii);
+    crate::home::home_frame_with_scroll(
+        &app.home,
+        app.snapshot.as_ref(),
+        app.selected.as_deref(),
+        app.footer_age().unwrap_or(0),
+        crate::render::Outage::of(&app.footer, crate::render::cold_info(app)),
+        width,
+        height,
+        app.ascii,
+        &peek,
+        app.peek.scroll,
+        &app.search.query,
+    )
+    .peek_visible
+}
+
 /// The peek pane's current lines for the Home focus probe: the same
 /// text the frame lays out, so Tab skips exactly the panes the screen
 /// hides. Row counts never depend on the width or the glyph set, so
@@ -635,26 +817,36 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // only when the resolved target actually changed.
     if action == Some(Action::LastRow) {
         peek::refollow(&mut app.peek);
+        // `G` reaches the tail from any focus: park the request so
+        // a retarget fetch landing after it still reaches the new
+        // tail, and move the shown pane at once. The peek-focus arm
+        // below re-applies the same tail, idempotently.
+        let visible = peek_visible_body(app);
+        peek::goto_tail(&mut app.peek, visible);
     }
     // T3: movement keys scroll the peek pane while it holds focus
     // (design 1.1, key map section 3). A count rides along with its
     // direction intact, so `5k` climbs where `5j` descends; the Home
-    // motion arm below keeps its own count handoff untouched.
+    // motion arm below keeps its own count handoff untouched. The
+    // offset clamps into the visible window at once (the same
+    // number the draw path windows), so `G` parks exactly on the
+    // end and one `k` moves one line.
     if app.home.focus == Pane::Peek && action.is_some_and(peek::is_scroll_action) {
+        let visible = peek_visible_body(app);
         match (action.unwrap(), count) {
             (Action::MoveUp, Some(n)) => {
                 // A counted climb (`5k`) pauses like a plain `k`: the
                 // reader is leaving the live tail.
                 peek::pause_for_up_scroll(&mut app.peek);
-                peek::scroll_by(&mut app.peek, -(n as i64));
+                peek::scroll_by(&mut app.peek, -(n as i64), visible);
                 return Vec::new();
             }
             (Action::MoveDown, Some(n)) => {
-                peek::scroll_by(&mut app.peek, n as i64);
+                peek::scroll_by(&mut app.peek, n as i64, visible);
                 return Vec::new();
             }
             // Scroll motions never retarget: no re-follow comparison.
-            (other, _) => return peek::on_action(&mut app.peek, other, None),
+            (other, _) => return peek::on_action(&mut app.peek, other, None, visible),
         }
     }
     // The Home focus probe sizes these lines; rendering them once per
@@ -671,9 +863,12 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             } else if app.screen == Screen::Home {
                 app.quit = true;
                 vec![Effect::Quit(0)]
-            } else {
+            } else if app.screen == Screen::Agent {
                 app.screen = Screen::Home;
                 app.peek.open = app.peek.open_before_agent;
+                Vec::new()
+            } else {
+                app.screen = Screen::Home;
                 Vec::new()
             }
         }
@@ -684,14 +879,16 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         Some(Action::Close) => {
             // Esc closes the help overlay first and never quits;
             // with no overlay open it closes the agent view (restoring
-            // the pane's prior openness), and on the peek pane it
-            // returns focus to the list (the spec: Esc back to the
-            // list). The pane stays open on Home.
+            // the pane's prior openness) and the detail view, and on
+            // the peek pane it returns focus to the list (the spec:
+            // Esc back to the list). The pane stays open on Home.
             if app.home.show_help {
                 app.home.show_help = false;
             } else if app.screen == Screen::Agent {
                 app.screen = Screen::Home;
                 app.peek.open = app.peek.open_before_agent;
+            } else if app.screen == Screen::Detail {
+                app.screen = Screen::Home;
             } else if app.home.focus == crate::layout::Pane::Peek {
                 app.home.focus = crate::layout::Pane::Agents;
             }
@@ -700,13 +897,14 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         Some(Action::Open) => {
             // Enter on a needs-you item jumps to its agent row first
             // (a limit item, which names no ticket, focuses Limits
-            // instead; a doctor finding stays put, its why and do
-            // live on Needs you); Enter on a Running now row opens
-            // the full-screen agent view for the selected agent
-            // (which opens the peek pane too, so the view is live).
-            // Enter stays quiet on the peek pane and on the agent
-            // view itself. T3 owns peek fetching, so a peek focus
-            // stays quiet here.
+            // instead; an item with no agent row opens the detail
+            // view, which shows the ticket and how to answer it);
+            // Enter on a Running now row opens the full-screen agent
+            // view for the selected agent (which opens the peek pane
+            // too, so the view is live). Enter stays quiet on the
+            // peek pane and on the agent and detail views themselves.
+            // T3 owns peek fetching, so a peek focus stays quiet
+            // here.
             if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
                 match home::need_enter_target(
                     app.snapshot.as_ref(),
@@ -734,6 +932,17 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                             app.home.focus = crate::layout::Pane::Limits;
                         }
                     }
+                    // Items with no agent row open the detail view
+                    // for the cursor item, identified by kind and ref
+                    // so a refetch never shows the wrong ticket.
+                    home::NeedTarget::Detail => {
+                        if let Some(detail) =
+                            home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor)
+                        {
+                            app.need_detail = Some(detail);
+                            app.screen = Screen::Detail;
+                        }
+                    }
                     home::NeedTarget::None => {}
                 }
             } else if app.screen == Screen::Home
@@ -749,6 +958,40 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             }
             Vec::new()
         }
+        Some(Action::Yank) => {
+            // `y` copies the shown ticket URL: the server-sent ticket
+            // URL when one reads, else the cursor item's route on
+            // Needs you (the shown item's on the detail view) under
+            // the polled server address. The effect runs the
+            // clipboard routes; the loop folds the outcome back as
+            // `CopyDone`, which sets the prompt-row flash, so the
+            // line always names what happened. Anywhere else `y`
+            // stays quiet, and an item with no URL flashes that
+            // instead of copying nothing.
+            let detail = if app.screen == Screen::Detail {
+                app.need_detail.clone()
+            } else if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou
+            {
+                home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor)
+            } else {
+                None
+            };
+            match detail {
+                Some(detail) => {
+                    match home::need_link_for(app.snapshot.as_ref(), &detail, &app.server_addr) {
+                        Some(url) => vec![Effect::Yank(url)],
+                        None => {
+                            app.yank = Some(YankFlash {
+                                line: words::NOTHING_TO_YANK.to_string(),
+                                ticks_left: YANK_TICKS,
+                            });
+                            Vec::new()
+                        }
+                    }
+                }
+                None => Vec::new(),
+            }
+        }
         Some(Action::Refetch) => {
             // T3: an explicit refresh refetches the peek pane too,
             // but only while the pane is on screen: the worker
@@ -762,6 +1005,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             let mut effects = vec![Effect::FetchSnapshot];
             if let Some(target) = peek::ask_for(app) {
                 effects.push(Effect::FetchPeek {
+                    id: target.id,
                     repo: target.repo,
                     number: target.number,
                     role: target.role,
@@ -784,19 +1028,33 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 Vec::new()
             } else {
                 app.peek.open = true;
-                app.home.focus = crate::layout::Pane::Peek;
+                if crate::home::peek_focus_draws(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    &peek_probe_lines(app),
+                ) {
+                    app.home.focus = crate::layout::Pane::Peek;
+                }
                 let current = match (&app.snapshot, &app.selected) {
                     (Some(snapshot), Some(selected)) => peek::parse_selected(snapshot, selected),
                     _ => None,
                 };
-                peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref())
+                peek::on_action(&mut app.peek, Action::PeekFollow, current.as_ref(), 0)
             }
         }
         Some(Action::JumpPeek) => {
-            // `gp` sets focus to Peek while the pane is open and
+            // `gp` sets focus to Peek while the pane draws and
             // stays quiet otherwise, so focus never parks where no
             // pane shows.
-            if app.peek.open && app.screen == Screen::Home {
+            if app.screen == Screen::Home
+                && crate::home::peek_focus_draws(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    &peek_probe_lines(app),
+                )
+            {
                 app.home.focus = crate::layout::Pane::Peek;
             }
             Vec::new()
@@ -898,19 +1156,27 @@ impl App {
     }
 
     /// The search/command prompt line, when one is open, a query is
-    /// active, or a go-to notice reads: `:buffer` while the command
-    /// line edits, `/query` while search edits, `/query (i/N)` once
-    /// a query is kept for `n` / `N`, and the feedback line after a
-    /// go-to with no match. `None` keeps the screen exactly as
-    /// before T5. Every word comes from the words module; the
-    /// position clamps a kept index a refetch shrank under, so the
-    /// prompt never reads past the list.
+    /// active, a notice reads, or a copy-status flash reads:
+    /// `:buffer` while the command line edits, `/query` while
+    /// search edits, `/query (i/N)` once a query is kept for `n` /
+    /// `N`, the feedback line after a go-to with no match, and the
+    /// copy outcome for ten ticks after `y`. `None` keeps the
+    /// screen exactly as before T5.
+    /// Every word comes from the words module; the position clamps a
+    /// kept index a refetch shrank under, so the prompt never reads
+    /// past the list.
     pub fn prompt_line(&self) -> Option<String> {
         if self.command.editing {
             return Some(words::command_line(&self.command.buffer));
         }
         if let Some(notice) = &self.command.notice {
             return Some(notice.clone());
+        }
+        // The yank flash rides the prompt row above the hint bar, so
+        // the copied URL stays visible where the terminal refuses
+        // the OSC 52 sequence.
+        if let Some(flash) = &self.yank {
+            return Some(flash.line.clone());
         }
         if self.search.editing {
             return Some(words::search_line(&self.search.query));
@@ -937,8 +1203,9 @@ impl App {
     /// The as-of age the footer carries, when it carries one.
     pub fn footer_age(&self) -> Option<u64> {
         match &self.footer {
-            Some(Footer::Ok { age_s })
+            Some(Footer::Ok { age_s, .. })
             | Some(Footer::Down { age_s, .. })
+            | Some(Footer::Slow { age_s, .. })
             | Some(Footer::SchemaWarning { age_s, .. }) => Some(*age_s),
             _ => None,
         }
@@ -1030,12 +1297,76 @@ impl App {
     /// version answer arrived the first snapshot compares against
     /// the built-for schema, so down-at-startup then up at a newer
     /// schema still re-checks instead of absorbing the change.
+    /// Fold a failed poll into the footer: Slow and Down share it.
+    ///
+    /// `template` names the variant (Slow keeps its elapsed read);
+    /// the age and the cold address fill in from the current state.
+    /// A wrong token or a schema warning keeps its own sentence: a
+    /// later failed poll must not flip it back. Before the first read
+    /// the waiting line flips to the cold variant, carrying the tried
+    /// address so the honest empty screen names it; the first success
+    /// replaces the whole footer with ok, leaving no residue.
+    fn note_unreachable(&mut self, template: Footer) {
+        self.missed += 1;
+        // The countdown mirrors the scheduler's wait for this
+        // streak, so the header counts to the same retry.
+        self.arm_retry();
+        if self.snapshot.is_none() {
+            if let Some(Footer::Waiting { addr }) = self.footer.clone() {
+                let cold = match template {
+                    Footer::Slow { elapsed_s, .. } => Footer::Slow {
+                        age_s: 0,
+                        addr: Some(addr),
+                        elapsed_s,
+                    },
+                    _ => Footer::Down {
+                        age_s: 0,
+                        addr: Some(addr),
+                    },
+                };
+                self.footer = Some(cold);
+                return;
+            }
+        }
+        let sticky = matches!(
+            self.footer,
+            Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
+        );
+        if !sticky {
+            // Before the first read the tried address rides
+            // along across further misses, so the empty
+            // screen keeps naming it until the first success.
+            let addr = match &self.footer {
+                Some(Footer::Down { addr, .. }) | Some(Footer::Slow { addr, .. })
+                    if self.snapshot.is_none() =>
+                {
+                    addr.clone()
+                }
+                _ => None,
+            };
+            let age_s = self.footer_age().unwrap_or(0);
+            let next = match template {
+                Footer::Slow { elapsed_s, .. } => Footer::Slow {
+                    age_s,
+                    addr,
+                    elapsed_s,
+                },
+                _ => Footer::Down { age_s, addr },
+            };
+            self.footer = Some(next);
+        }
+    }
+
     pub fn note_fetch(&mut self, answer: Result<SnapshotFetch, ClientError>) -> Vec<Effect> {
         if matches!(self.footer, Some(Footer::ApiMismatch { .. })) {
             return Vec::new();
         }
         match answer {
-            Ok(SnapshotFetch::Fresh { snapshot, etag }) => {
+            Ok(SnapshotFetch::Fresh {
+                snapshot,
+                etag,
+                read_s,
+            }) => {
                 let changed = match self.last_schema {
                     Some(seen) => seen != snapshot.schema_version,
                     None => snapshot.schema_version != BUILT_SCHEMA_VERSION,
@@ -1066,8 +1397,14 @@ impl App {
                 } else {
                     self.search.current.min(hits.len() - 1)
                 };
+                // The header shows its own read time past 2 s, so a
+                // slow server reads as slow even on a good poll.
+                let read = if read_s > 2 { Some(read_s) } else { None };
                 if changed || !matches!(self.footer, Some(Footer::SchemaWarning { .. })) {
-                    self.footer = Some(Footer::Ok { age_s: 0 });
+                    self.footer = Some(Footer::Ok {
+                        age_s: 0,
+                        read_s: read,
+                    });
                 }
                 if changed {
                     return vec![Effect::FetchVersion];
@@ -1085,44 +1422,41 @@ impl App {
                 self.arm_retry();
                 self.footer = Some(Footer::WrongToken);
             }
-            Err(_) => {
-                self.missed += 1;
-                // The countdown mirrors the scheduler's wait for this
-                // streak, so the header counts to the same retry.
+            Err(ClientError::Warming) => {
+                // Warming proves the server is up: a cold down state
+                // flips back to waiting, the miss streak clears, and
+                // the next poll stays one interval out. Data keeps its
+                // footer; only the countdown restarts.
+                self.missed = 0;
                 self.arm_retry();
-                // A wrong token keeps its own sentence: a later failed
-                // poll must not flip it back to the down state. A
-                // schema warning survives a miss the same way, or the
-                // next same-schema success would settle on ok with no
-                // re-check and the warning would be lost. Before the
-                // first read the waiting line flips to the cold down
-                // state, carrying the tried address so the honest
-                // empty screen names it; the first success replaces
-                // the whole footer with ok, leaving no residue.
-                if self.snapshot.is_none() {
-                    if let Some(Footer::Waiting { addr }) = self.footer.clone() {
-                        self.footer = Some(Footer::Down {
-                            age_s: 0,
-                            addr: Some(addr),
-                        });
-                        return Vec::new();
-                    }
-                }
-                let sticky = matches!(
-                    self.footer,
-                    Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
-                );
-                if !sticky {
-                    // Before the first read the tried address rides
-                    // along across further misses, so the empty
-                    // screen keeps naming it until the first success.
-                    let addr = match &self.footer {
-                        Some(Footer::Down { addr, .. }) if self.snapshot.is_none() => addr.clone(),
-                        _ => None,
+                if self.snapshot.is_none()
+                    && !matches!(self.footer, Some(Footer::Waiting { .. }))
+                    && !matches!(
+                        self.footer,
+                        Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
+                    )
+                {
+                    let addr = match self.footer.clone() {
+                        Some(Footer::Down { addr, .. }) | Some(Footer::Slow { addr, .. }) => {
+                            addr.unwrap_or_else(|| self.server_addr.clone())
+                        }
+                        _ => self.server_addr.clone(),
                     };
-                    let age_s = self.footer_age().unwrap_or(0);
-                    self.footer = Some(Footer::Down { age_s, addr });
+                    self.footer = Some(Footer::Waiting { addr });
                 }
+            }
+            Err(ClientError::Slow { elapsed_s, .. }) => {
+                self.note_unreachable(Footer::Slow {
+                    age_s: 0,
+                    addr: None,
+                    elapsed_s,
+                });
+            }
+            Err(_) => {
+                self.note_unreachable(Footer::Down {
+                    age_s: 0,
+                    addr: None,
+                });
             }
         }
         Vec::new()
@@ -1136,8 +1470,14 @@ mod tests {
     fn app_with_snapshot() -> App {
         let mut app = App::default();
         app.snapshot = Some(Snapshot::default());
-        app.footer = Some(Footer::Ok { age_s: 0 });
+        app.footer = Some(Footer::Ok {
+            age_s: 0,
+            read_s: None,
+        });
         app.selected = Some("agent-a9".to_string());
+        // The test app polls the default base, like a real startup
+        // against the default `--addr`.
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
         app
     }
 
@@ -1225,11 +1565,276 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_doctor_item_stays_on_needs_you() {
-        // A doctor finding names no ticket, but its why and do live
-        // on Needs you and the Limits pane shows no doctor text, so
-        // Enter stays put instead of parking focus elsewhere.
+    fn enter_on_a_doctor_item_opens_the_detail_view() {
+        // A doctor finding names no agent row, so Enter opens the
+        // detail view that shows its full why and do.
         use crate::layout::Pane;
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("doctor".to_string()),
+                    ref_: Some("deps:example-tool".to_string()),
+                    link: Some("#/limits".to_string()),
+                    why: Some("example-tool is not installed".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Detail);
+        assert_eq!(
+            app.need_detail,
+            Some(home::NeedDetail {
+                kind: "doctor".to_string(),
+                ref_: "deps:example-tool".to_string(),
+            })
+        );
+        // Esc returns to Home; a following `q` quits from there.
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn enter_on_a_decision_opens_the_detail_and_q_backs_out() {
+        // The decision carries no agent row: Enter opens the detail
+        // view for the ticket, `q` backs out to Home, and the view
+        // stays read-only (no fetch, no write).
+        use crate::layout::Pane;
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Detail);
+        assert_eq!(
+            app.need_detail,
+            Some(home::NeedDetail {
+                kind: "decision".to_string(),
+                ref_: "repo-a#38".to_string(),
+            })
+        );
+        // Enter on the detail view itself stays quiet.
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Detail);
+        assert_eq!(press(&mut app, "q"), Vec::new());
+        assert_eq!(app.screen, Screen::Home);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn yank_copies_the_cursor_url_and_flashes_it_for_ten_ticks() {
+        // `y` on Needs you emits the copy effect for the cursor
+        // item's route with no flash yet; the loop folds the
+        // outcome back as `CopyDone`, which flashes the route word
+        // with the URL on the prompt row. Ten ticks clear it, and
+        // any key clears it sooner.
+        use crate::clipboard::CopyOutcome;
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let url = "http://127.0.0.1:8420/#/t/repo-a/38".to_string();
+        assert_eq!(press(&mut app, "y"), vec![Effect::Yank(url.clone())]);
+        assert_eq!(
+            app.prompt_line(),
+            None,
+            "the flash waits for the performed copy, never a guess"
+        );
+        update(
+            &mut app,
+            Event::CopyDone {
+                url: url.clone(),
+                outcome: CopyOutcome::SentToTerminal,
+                seq: 1,
+            },
+        );
+        assert_eq!(
+            app.prompt_line().as_deref(),
+            Some("sent, unverified: http://127.0.0.1:8420/#/t/repo-a/38")
+        );
+        for _ in 0..9 {
+            update(&mut app, Event::Tick { now_epoch_s: 0 });
+            assert!(app.prompt_line().is_some(), "the flash survives nine ticks");
+        }
+        update(&mut app, Event::Tick { now_epoch_s: 0 });
+        assert_eq!(app.prompt_line(), None, "the tenth tick clears the flash");
+        // A keypress clears the flash at once.
+        update(
+            &mut app,
+            Event::CopyDone {
+                url: url.clone(),
+                outcome: CopyOutcome::SentToTerminal,
+                seq: 1,
+            },
+        );
+        assert!(app.prompt_line().is_some());
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.prompt_line(), None, "a key clears the flash sooner");
+    }
+
+    #[test]
+    fn copy_done_flashes_every_outcome_with_its_word() {
+        // Every outcome lands on the prompt row in a word from
+        // `words`: the tmux copy with the URL, every send with
+        // its unverified word and the URL, every failure with its
+        // reason, so no copy ever reads as silent and no send
+        // ever reads as verified.
+        use crate::clipboard::{CopyOutcome, CopyReason};
+        let mut app = app_with_snapshot();
+        let url = "https://example.com/repo-a/38".to_string();
+        for (outcome, line) in [
+            (
+                CopyOutcome::ViaTmux,
+                "copied through tmux: https://example.com/repo-a/38",
+            ),
+            (
+                CopyOutcome::ViaTmuxClipboardOff,
+                "copied through tmux (clipboard off: unverified): https://example.com/repo-a/38",
+            ),
+            (
+                CopyOutcome::SentToTerminal,
+                "sent, unverified: https://example.com/repo-a/38",
+            ),
+            (
+                CopyOutcome::TmuxFailedSentToTerminal(CopyReason::TmuxTooOld),
+                "tmux too old; sent, unverified: https://example.com/repo-a/38",
+            ),
+            (
+                CopyOutcome::TmuxFailedSentToTerminal(CopyReason::TmuxNoAnswer),
+                "tmux did not answer; sent, unverified: https://example.com/repo-a/38",
+            ),
+            (
+                CopyOutcome::Failed(CopyReason::TmuxTooOld),
+                "copy failed: tmux is too old: needs 3.2 or newer",
+            ),
+            (
+                CopyOutcome::Failed(CopyReason::TmuxNoAnswer),
+                "copy failed: tmux did not answer",
+            ),
+            (
+                CopyOutcome::Failed(CopyReason::NoRoute),
+                "copy failed: no clipboard route",
+            ),
+            (
+                CopyOutcome::Failed(CopyReason::TooLarge),
+                "not copied: over 100 KB",
+            ),
+            (
+                CopyOutcome::Failed(CopyReason::Unsafe),
+                "not copied: control characters",
+            ),
+        ] {
+            update(
+                &mut app,
+                Event::CopyDone {
+                    url: url.clone(),
+                    outcome,
+                    seq: 1,
+                },
+            );
+            assert_eq!(app.prompt_line().as_deref(), Some(line));
+        }
+    }
+
+    #[test]
+    fn yank_on_the_detail_view_copies_the_shown_url() {
+        // `y` on the detail view copies the shown item's ticket URL,
+        // not the cursor's dashboard route: the two agree until a
+        // refetch moves the list. The loop reports the tmux route
+        // back, and the flash names it with the URL.
+        use crate::clipboard::CopyOutcome;
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    url: Some("https://example.com/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Detail);
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank("https://example.com/repo-a/38".to_string())]
+        );
+        update(
+            &mut app,
+            Event::CopyDone {
+                url: "https://example.com/repo-a/38".to_string(),
+                outcome: CopyOutcome::ViaTmux,
+                seq: 1,
+            },
+        );
+        assert_eq!(
+            app.prompt_line().as_deref(),
+            Some("copied through tmux: https://example.com/repo-a/38")
+        );
+    }
+
+    #[test]
+    fn yank_uses_the_polled_server_address() {
+        // The copied URL rides on the `--addr` base the app polls:
+        // a custom port lands in the yanked URL verbatim.
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.server_addr = "127.0.0.1:9999".to_string();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:9999/#/t/repo-a/38".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn yank_without_a_route_flashes_instead_of_copying_nothing() {
+        // An item with no route yanks nothing: the prompt row says
+        // so, and no effect reaches the terminal.
         use crate::model::Section;
         let mut app = app_with_snapshot();
         app.snapshot = Some(crate::model::Snapshot {
@@ -1242,10 +1847,22 @@ mod tests {
             })),
             ..Default::default()
         });
-        assert_eq!(app.home.focus, Pane::NeedsYou);
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
-        assert_eq!(app.home.focus, Pane::NeedsYou);
-        assert_eq!(app.screen, Screen::Home);
+        assert_eq!(press(&mut app, "y"), Vec::new());
+        assert_eq!(app.prompt_line().as_deref(), Some(words::NOTHING_TO_YANK));
+    }
+
+    #[test]
+    fn yank_stays_quiet_away_from_a_ticket() {
+        // `y` names a ticket URL: on Running now or the agent view,
+        // with no needs-you item addressed, it copies nothing.
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.home.focus = Pane::Agents;
+        assert_eq!(press(&mut app, "y"), Vec::new());
+        assert_eq!(app.prompt_line(), None);
+        app.screen = Screen::Agent;
+        assert_eq!(press(&mut app, "y"), Vec::new());
+        assert_eq!(app.prompt_line(), None);
     }
 
     fn limit_snapshot() -> crate::model::Snapshot {
@@ -1300,30 +1917,22 @@ mod tests {
 
     #[test]
     fn enter_on_a_limit_item_stays_put_when_limits_draws_nothing() {
-        // The overflow mirror of the Tab skip: thirty extra agent
-        // rows at 100x10 leave the body no Limits rows, so Enter
-        // stays on Needs you instead of parking focus where no
-        // title, rule and row can show.
+        // At 40x12 the narrow cascade leaves Limits its chrome
+        // only, with no row to park on, so Enter stays on Needs you
+        // instead of parking focus where no title, rule and row can
+        // show.
         use crate::layout::Pane;
         use crate::model::{AgentRow, Section};
         let mut app = app_with_snapshot();
         let mut doc = limit_snapshot();
-        let mut agents = vec![AgentRow {
+        doc.agents = Some(Section::Data(vec![AgentRow {
             id: Some("agent-a9".to_string()),
             status: Some("running".to_string()),
             ..Default::default()
-        }];
-        for n in 0..30 {
-            agents.push(AgentRow {
-                id: Some(format!("agent-overflow-{n}")),
-                status: Some("running".to_string()),
-                ..Default::default()
-            });
-        }
-        doc.agents = Some(Section::Data(agents));
+        }]));
         app.snapshot = Some(doc);
-        app.home.view_width = 100;
-        app.home.view_height = 10;
+        app.home.view_width = 40;
+        app.home.view_height = 12;
         assert!(!crate::home::limits_takes_focus(
             &app.home,
             app.snapshot.as_ref(),
@@ -1385,7 +1994,13 @@ mod tests {
         let mut app = app_with_now(1000.0);
         update(&mut app, Event::Tick { now_epoch_s: 1012 });
         assert!(app.snapshot.is_some());
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 12 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 12,
+                read_s: None
+            })
+        );
     }
 
     #[test]
@@ -1396,7 +2011,13 @@ mod tests {
         use crate::client::{ClientError, SnapshotFetch};
         let mut app = app_with_now(1000.0);
         update(&mut app, Event::Tick { now_epoch_s: 1040 });
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 40 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 40,
+                read_s: None
+            })
+        );
         app.note_fetch(Err(ClientError::Down("refused".to_string())));
         assert_eq!(
             app.footer,
@@ -1416,8 +2037,15 @@ mod tests {
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
             etag: None,
+            read_s: 0,
         }));
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
         assert_eq!(app.missed, 0);
         assert!(
             app.snapshot
@@ -1428,13 +2056,124 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_poll_says_slow_not_unreachable() {
+        // A read timeout means the server answered TCP: the footer
+        // names the elapsed time beside the last-good age, never
+        // the cannot-reach sentence.
+        use crate::client::{ClientError, SnapshotFetch};
+        let mut app = app_with_now(1000.0);
+        update(&mut app, Event::Tick { now_epoch_s: 1040 });
+        app.note_fetch(Err(ClientError::Slow {
+            elapsed_s: 6,
+            detail: "timed out".to_string(),
+        }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Slow {
+                age_s: 40,
+                addr: None,
+                elapsed_s: 6,
+            })
+        );
+        assert_eq!(app.missed, 1);
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+            read_s: 0,
+        }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_slow_poll_before_the_first_read_names_the_address() {
+        use crate::client::ClientError;
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.footer = Some(Footer::Waiting {
+            addr: app.server_addr.clone(),
+        });
+        app.note_fetch(Err(ClientError::Slow {
+            elapsed_s: 6,
+            detail: "timed out".to_string(),
+        }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Slow {
+                age_s: 0,
+                addr: Some(crate::constants::DEFAULT_ADDR.to_string()),
+                elapsed_s: 6,
+            })
+        );
+    }
+
+    #[test]
+    fn a_warming_server_keeps_waiting_instead_of_reading_down() {
+        use crate::client::ClientError;
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.footer = Some(Footer::Waiting {
+            addr: app.server_addr.clone(),
+        });
+        app.note_fetch(Err(ClientError::Warming));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Waiting {
+                addr: crate::constants::DEFAULT_ADDR.to_string(),
+            })
+        );
+        assert_eq!(app.missed, 0);
+    }
+
+    #[test]
+    fn a_slow_read_over_two_seconds_rides_the_ok_footer() {
+        use crate::client::SnapshotFetch;
+        let mut app = app_with_snapshot();
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+            read_s: 3,
+        }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: Some(3),
+            })
+        );
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+            read_s: 0,
+        }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
+    }
+
+    #[test]
     fn the_down_footer_keeps_counting_while_data_ages() {
         // Data 40 s old reads 40 s old, and the down age keeps
         // counting across ticks: the age always derives from the
         // snapshot's own `now`, never from the tick itself.
         let mut app = app_with_now(1000.0);
         update(&mut app, Event::Tick { now_epoch_s: 1040 });
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 40 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 40,
+                read_s: None
+            })
+        );
         app.note_fetch(Err(crate::client::ClientError::Down("refused".to_string())));
         assert_eq!(
             app.footer,
@@ -1587,7 +2326,10 @@ mod tests {
                 agents: Some(Section::Data(rows)),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-a1".to_string()),
             ..Default::default()
         };
@@ -1662,6 +2404,7 @@ mod tests {
 
     fn peek_target() -> PeekTarget {
         PeekTarget {
+            id: "agent-a9".to_string(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("worker".to_string()),
@@ -1754,6 +2497,36 @@ mod tests {
     }
 
     #[test]
+    fn g_from_another_focus_parks_a_tail_request() {
+        // `G` reaches the tail from any focus: away from Peek it
+        // still parks the tail request and moves the shown pane at
+        // once, so a retarget fetch landing after it reaches the new
+        // tail on its first `G`, not the second.
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..20)
+                .map(|i| PeekLine {
+                    at: "t".to_string(),
+                    text: format!("line {i}"),
+                })
+                .collect(),
+            truncated: false,
+        });
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(
+            app.peek.want_tail,
+            "`G` parks a tail request away from Peek"
+        );
+        assert_eq!(app.peek.scroll, 19, "`G` shows the tail at once");
+        assert!(app.peek.following, "`G` follows again away from Peek");
+    }
+
+    #[test]
     fn a_count_keeps_its_direction_in_the_peek_scroll() {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = app_with_snapshot();
@@ -1799,17 +2572,59 @@ mod tests {
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         app.peek.open = true;
         app.home.focus = Pane::Peek;
+        // The pane polls where it draws: size to the drawn pane.
+        app.home.view_width = 120;
+        app.home.view_height = 40;
         let effects = press(&mut app, "r");
         assert_eq!(effects.len(), 2);
         assert_eq!(effects[0], Effect::FetchSnapshot);
         match &effects[1] {
-            Effect::FetchPeek { repo, number, role } => {
+            Effect::FetchPeek {
+                id,
+                repo,
+                number,
+                role,
+            } => {
+                assert_eq!(id, "agent-a9");
                 assert_eq!(repo, "repo-a");
                 assert_eq!(*number, 41);
                 assert_eq!(role.as_deref(), Some("worker"));
             }
             other => panic!("an explicit refresh refetches peek, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_explicit_refresh_parks_the_id_keyed_target() {
+        // Ticket 1547 finding 1: the parked `r` refresh must carry the
+        // agent id, or the worker's answer folds as stale and drops.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.open = true;
+        app.home.focus = Pane::Peek;
+        // The Home peek pane polls at 120 columns and up.
+        app.home.view_width = 120;
+        let effects = press(&mut app, "r");
+        assert_eq!(effects.len(), 2);
+        let parked = match &effects[1] {
+            Effect::FetchPeek {
+                id,
+                repo,
+                number,
+                role,
+            } => crate::peek::PeekTarget {
+                id: id.clone(),
+                repo: repo.clone(),
+                number: *number,
+                role: role.clone(),
+            },
+            other => panic!("an explicit refresh refetches peek, got {other:?}"),
+        };
+        assert_eq!(
+            Some(parked),
+            crate::peek::ask_for(&app),
+            "the parked refresh matches the fold's current"
+        );
     }
 
     #[test]
@@ -1914,6 +2729,7 @@ mod tests {
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(snapshot_with_agent("agent-other", "repo-b", 7, "worker")),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert!(app.peek.shown.is_none(), "stale text never lingers");
@@ -1968,10 +2784,12 @@ mod tests {
     }
 
     #[test]
-    fn every_tab_p_gp_and_esc_leaves_exactly_one_focus_rule() {
+    fn every_key_leaves_exactly_one_focus_rule() {
         // The N1 rule at the App level: after every Tab, Shift-Tab,
-        // `p`, `gp` and Esc exactly one pane carries the heavy rule,
-        // so focus is never lost and never parks on a hidden peek.
+        // `p`, `gp`, Esc, `/` and `:` exactly one pane carries the
+        // heavy rule, so focus is never lost and never parks on a
+        // hidden peek. Search and command editing never touch focus,
+        // but the walk pins their flows too: open the line, Esc out.
         // The frame mirrors the draw path (peek lines ride along
         // while open, the lists alone while closed).
         // The walk repeats at every swept size, so the small
@@ -1989,30 +2807,46 @@ mod tests {
             let mut app = app_with_snapshot();
             app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
             app.selected = Some("agent-a9".to_string());
-            for key in ["p", "Tab", "Tab", "Tab", "g", "p", "Esc", "p", "Shift-Tab"] {
+            for key in [
+                "p",
+                "Tab",
+                "Tab",
+                "Tab",
+                "g",
+                "p",
+                "Esc",
+                "p",
+                "Shift-Tab",
+                "/",
+                "Esc",
+                ":",
+                "Esc",
+            ] {
                 press(&mut app, key);
                 let peek = if app.peek.open {
-                    peek::render(&app.peek, app.snapshot.as_ref(), width as usize, false)
+                    peek::render_full(&app.peek, app.snapshot.as_ref(), width as usize, false)
                 } else {
                     Vec::new()
                 };
-                let frame = home::home_frame(
+                // The offset rides with the unscrolled rows, the same
+                // pair the draw path assembles.
+                let frame = home::home_frame_with_scroll(
                     &app.home,
                     app.snapshot.as_ref(),
                     app.selected.as_deref(),
                     0,
-                    false,
-                    None,
+                    crate::render::Outage::Live { read_s: None },
                     width,
                     height,
                     false,
                     &peek,
+                    app.peek.scroll,
                     "",
                 );
-                let rules = usize::from(frame.needs_rule.is_some())
-                    + usize::from(frame.agents_rule.is_some())
-                    + usize::from(frame.limits_rule.is_some())
-                    + usize::from(frame.peek_rule.is_some());
+                let rules = usize::from(frame.needs_heavy)
+                    + usize::from(frame.agents_heavy)
+                    + usize::from(frame.limits_heavy)
+                    + usize::from(frame.peek_heavy);
                 assert_eq!(
                     rules, 1,
                     "{width}x{height} after {key:?}: one rule, focus {:?} open {}, got {frame:?}",
@@ -2021,6 +2855,10 @@ mod tests {
             }
             assert!(!app.peek.open, "the walk ends with the pane closed");
             assert_eq!(app.home.focus, crate::layout::Pane::NeedsYou);
+            assert!(
+                !app.search.editing && !app.command.editing,
+                "the walk ends with both lines closed"
+            );
         }
     }
 
@@ -2030,6 +2868,7 @@ mod tests {
         let mut app = app_with_snapshot();
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         let old = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -2105,6 +2944,18 @@ mod tests {
         // Ended rows fold by default; `za` unfolds them, `za` again
         // folds them back.
         let mut app = app_with_snapshot();
+        // The peek pane draws at 120 columns and up, so the focus
+        // walk sizes there.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 120,
+                    height: 40
+                }
+            ),
+            Vec::new()
+        );
         assert!(app.peek.following, "peek follows the selection by default");
         assert!(!app.peek.open, "the pane opens on `p`, not by default");
         assert!(app.home.fold_ended, "ended rows fold by default");
@@ -2135,6 +2986,18 @@ mod tests {
         // focus never parks where no pane shows.
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
+        // The peek pane draws at 120 columns and up, so the focus
+        // walk sizes there.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 120,
+                    height: 40
+                }
+            ),
+            Vec::new()
+        );
         assert_eq!(app.home.focus, Pane::NeedsYou);
         assert_eq!(press(&mut app, "g"), Vec::new());
         assert_eq!(app.keys.prefix, Some('g'));
@@ -2160,6 +3023,18 @@ mod tests {
         // is the view.
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
+        // The peek pane draws at 120 columns and up, so the focus
+        // walk sizes there.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 120,
+                    height: 40
+                }
+            ),
+            Vec::new()
+        );
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert_eq!(app.home.focus, Pane::Peek);
         assert_eq!(press(&mut app, "Esc"), Vec::new());
@@ -2207,12 +3082,18 @@ mod tests {
                 agents: Some(Section::Data(rows)),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-a1".to_string()),
             ..Default::default()
         };
         app.home.focus = Pane::Agents;
         app.home.fold_ended = false;
+        // The pane polls where it draws: size to the drawn pane.
+        app.home.view_width = 120;
+        app.home.view_height = 40;
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert!(app.peek.open);
         assert_eq!(press(&mut app, "Esc"), Vec::new());
@@ -2223,6 +3104,7 @@ mod tests {
         assert_eq!(
             ask,
             Some(crate::peek::PeekTarget {
+                id: "agent-a2".to_string(),
                 repo: "repo-b".to_string(),
                 number: 7,
                 role: Some("worker".to_string()),
@@ -2268,11 +3150,24 @@ mod tests {
 
     #[test]
     fn running_now_keeps_its_mark_while_peek_holds_focus() {
-        // The selection mark stays on the selected Running-now row
+        // The reverse bar stays on the selected Running-now row
         // while the Peek pane holds focus, so the open peek still
-        // reads as following the marked row.
+        // reads as following the selected row. Rows never carry a
+        // mark; the draw path reverses the selected row instead.
+        use crate::home::{HomeFrame, LineRole, TableTag};
         use crate::layout::Pane;
         use crate::model::{AgentRow, Section};
+        fn selected_rows(frame: &HomeFrame) -> Vec<String> {
+            frame
+                .body
+                .iter()
+                .flat_map(|line| line.halves.iter())
+                .filter(|half| {
+                    half.table == TableTag::Agents && half.role == LineRole::Row && half.selected
+                })
+                .map(|half| half.text.clone())
+                .collect()
+        }
         let rows = vec![AgentRow {
             id: Some("agent-a9".to_string()),
             repo: Some("repo-a".to_string()),
@@ -2288,13 +3183,31 @@ mod tests {
         for focus in [Pane::Agents, Pane::Peek] {
             let state = crate::home::HomeState {
                 focus,
+                view_width: 120,
+                view_height: 40,
                 ..crate::home::HomeState::default()
             };
-            let block =
-                crate::home::home_agents_block(&state, &doc, Some("agent-a9"), None, false, false);
+            let frame = crate::home::home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-a9"),
+                0,
+                crate::render::Outage::Live { read_s: None },
+                120,
+                40,
+                false,
+                &[],
+                "",
+            );
+            let selected = selected_rows(&frame);
+            assert_eq!(
+                selected.len(),
+                1,
+                "{focus:?} keeps the selection, got {selected:?}"
+            );
             assert!(
-                block.iter().any(|line| line.starts_with('>')),
-                "{focus:?} keeps the selection mark, got {block:?}"
+                selected[0].contains("repo-a#41"),
+                "{focus:?} selects the selected row, got {selected:?}"
             );
         }
     }
@@ -2345,7 +3258,10 @@ mod tests {
                 agents: Some(Section::Data(rows)),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-01".to_string()),
             ..Default::default()
         };
@@ -2386,6 +3302,60 @@ mod tests {
             app.selected.as_deref(),
             Some("agent-01"),
             "half of 40 rows clamps to the first row"
+        );
+    }
+
+    #[test]
+    fn a_resize_moves_a_stranded_peek_focus_to_a_drawn_pane() {
+        // Ticket 1547: 120 to 80 with Peek focused left no heavy
+        // underline until `Esc`. The resize probes the new size and
+        // parks focus on the nearest drawn pane instead.
+        let mut app = app_with_snapshot();
+        app.peek.open = false;
+        app.home.focus = crate::layout::Pane::Peek;
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 80,
+                    height: 24
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(app.home.view_width, 80);
+        assert_ne!(
+            app.home.focus,
+            crate::layout::Pane::Peek,
+            "a stranded Peek focus moves on resize"
+        );
+    }
+
+    #[test]
+    fn a_resize_on_the_agent_view_keeps_the_home_focus() {
+        // The agent view always draws the peek, so a resize there
+        // must never run the Home-layout probe: it would demote a
+        // Peek focus that Home restores on return.
+        let mut app = app_with_snapshot();
+        app.screen = Screen::Agent;
+        app.home.focus = crate::layout::Pane::Peek;
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 80,
+                    height: 24
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(app.home.view_width, 80);
+        assert_eq!(
+            app.home.focus,
+            crate::layout::Pane::Peek,
+            "an agent-view resize keeps the Home focus"
         );
     }
 
@@ -2441,6 +3411,7 @@ mod tests {
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
             etag: None,
+            read_s: 0,
         }));
         assert!(app.snapshot.is_none(), "refused fleet data is never stored");
         assert!(
@@ -2452,6 +3423,7 @@ mod tests {
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(Snapshot::default()),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert!(app.snapshot.is_none(), "worker answers are refused too");
@@ -2479,6 +3451,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert_eq!(same, Vec::new());
@@ -2491,6 +3464,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert_eq!(recheck, vec![Effect::FetchVersion]);
@@ -2504,6 +3478,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert_eq!(quiet, Vec::new());
@@ -2527,6 +3502,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
         assert!(app.snapshot.is_some());
@@ -2552,9 +3528,16 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(quiet, Vec::new());
-        assert_eq!(quiet_app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert_eq!(
+            quiet_app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
     }
 
     #[test]
@@ -2577,6 +3560,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
         assert_eq!(
@@ -2597,6 +3581,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(again, vec![Effect::FetchVersion]);
         update(
@@ -2627,6 +3612,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
             Vec::new()
         );
@@ -2641,6 +3627,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
             Vec::new(),
             "no spurious re-check at the built-for schema"
@@ -2659,6 +3646,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
             vec![Effect::FetchVersion]
         );
@@ -2675,6 +3663,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
             vec![Effect::FetchVersion],
             "the move survives a 401 between the polls"
@@ -2833,8 +3822,15 @@ mod tests {
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
             etag: None,
+            read_s: 0,
         }));
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
         assert_eq!(app.missed, 0);
         assert!(
             !footer_line(&app).contains("Cannot reach the server"),
@@ -2907,8 +3903,15 @@ mod tests {
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
             etag: None,
+            read_s: 0,
         }));
-        assert_eq!(app.footer, Some(Footer::Ok { age_s: 0 }));
+        assert_eq!(
+            app.footer,
+            Some(Footer::Ok {
+                age_s: 0,
+                read_s: None
+            })
+        );
         assert!(
             !footer_line(&app).contains("Cannot reach the server"),
             "the first success clears the sentence, got {:?}",
@@ -3001,6 +4004,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(effects, Vec::new());
         assert!(
@@ -3016,6 +4020,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
     }
@@ -3036,6 +4041,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
         );
         assert_eq!(effects, Vec::new());
@@ -3067,6 +4073,7 @@ mod tests {
                 ..Default::default()
             }),
             etag: None,
+            read_s: 0,
         }));
         assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
         assert_eq!(
@@ -3085,6 +4092,7 @@ mod tests {
                     ..Default::default()
                 }),
                 etag: None,
+                read_s: 0,
             })),
             Vec::new()
         );
@@ -3131,7 +4139,10 @@ mod tests {
                 ])),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             ..Default::default()
         };
         // `/` opens the search box; typing never reaches the key
@@ -3190,7 +4201,10 @@ mod tests {
                 ])),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-a1".to_string()),
             ..Default::default()
         };
@@ -3260,7 +4274,10 @@ mod tests {
                 agents: Some(Section::Data(rows)),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-w1".to_string()),
             ..Default::default()
         };
@@ -3289,6 +4306,7 @@ mod tests {
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(small),
             etag: None,
+            read_s: 0,
         }));
         assert_eq!(app.search.current, 0);
         assert_eq!(app.prompt_line().as_deref(), Some("/worker (1/1)"));
@@ -3323,7 +4341,10 @@ mod tests {
                 ])),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: Some("agent-a9".to_string()),
             ..Default::default()
         };
@@ -3493,7 +4514,10 @@ mod tests {
                 ])),
                 ..Default::default()
             }),
-            footer: Some(Footer::Ok { age_s: 0 }),
+            footer: Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            }),
             selected: None,
             ..Default::default()
         };

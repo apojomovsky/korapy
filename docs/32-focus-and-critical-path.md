@@ -1,4 +1,4 @@
-# 26: a declared top priority (focus) that shapes scheduling along the critical path
+# 32: a declared top priority (focus) that shapes scheduling along the critical path
 
 Status: design, awaiting maintainer approval (no product code ships with this doc).
 
@@ -16,8 +16,10 @@ into "work toward goal X as fast as the dependency graph allows".
 
 Conventions: module, function and file names quoted below were read from
 the tree at design time (`depends_blocked_by` in `github/gh.py`, the
-stored `blocked_by` field, `ordering.order` with `milestone_first_for`,
-`admission.admit`, `korapy decision record`, `korapy snapshot`). Behaviour
+stored `blocked_by` field, `GithubTracker._parse` in
+`github/tracker.py`, `BoardReader._concepts` in `github/board.py`,
+`ordering.order` with `milestone_first_for`, `admission.admit`,
+`korapy decision record`, `korapy snapshot`). Behaviour
 not yet implemented is marked PROPOSED; everything else describes the tree
 as it stands.
 
@@ -58,7 +60,10 @@ first (section 4), and the answer updates the kind to `detour` or
 path and milestone edits wait (section 6). A `detour` requires an
 expiry: `focus set --kind detour` without `--expires` exits 4 and
 changes nothing; a `scope` may carry an expiry but does not require
-one. Expiry is enforced where the records are read: `focus.current`
+one. A `set` names its target with at least one of ticket refs,
+`--milestone`, or `--goal`: a `set` with no target at all exits 4
+and changes nothing, the same fail-closed shape as a detour without
+an expiry. Expiry is enforced where the records are read: `focus.current`
 treats a slot whose expiry is past as null as of that read (section
 4). The `primary` slot holds the top priority; the optional
 `secondary` slot holds the short overlap while one goal lands and the
@@ -79,7 +84,23 @@ section 4), so a `focus set --slot primary` and a `focus set --slot
 secondary` never share a read-modify-write: each writes only its own
 file, both updates survive, and a half-written file never reads.
 Setting the same slot twice replaces: last write wins per slot, and
-the replaced record stays in the logbook.
+the replaced record stays in the focus logbook. That logbook is one
+host-level file in the shared state dir beside the slot files,
+resolved through `paths` (section 7, T1 names it); the per-project
+journals (`korapy coord log`, one journal per project root) never
+take focus lines, so a cross-project focus never audits into one
+project's journal where the other projects' readers never look.
+Clearing one slot goes through the same per-slot path as any other
+write: removing that
+slot's file (a missing file clears nothing) is per-slot atomic,
+races a concurrent `set` on the same slot
+with last write wins, and lands one logbook line naming the slot
+when it actually clears the slot (clearing an already-empty slot
+writes no line).
+`clear --slot all` clears primary then secondary as two such per-slot
+clears, one logbook line per slot actually cleared, so a concurrent
+`set` races only with its own slot's clear and the other slot stays
+cleared.
 
 A goal sentence does not resolve itself. The triage agent (doc 22
 section 4) maps it to tickets and asks back on the ticket when it
@@ -90,7 +111,7 @@ PROPOSED verb, usable by the maintainer and by a coordinator agent
 through the same verb and the same audit trail:
 
 ```bash
-korapy focus set REPO#N... [--milestone TITLE] [--goal TEXT] [--kind detour|scope|pending] [--expires HOURS] [--reason TEXT] [--slot primary|secondary]
+korapy focus set [REPO#N...] [--milestone TITLE] [--goal TEXT] [--kind detour|scope|pending] [--expires HOURS] [--reason TEXT] [--slot primary|secondary]
 korapy focus show [--json]
 korapy focus clear [--slot primary|secondary|all] [--reason TEXT]
 ```
@@ -100,8 +121,9 @@ primary is active leaves the primary untouched. `clear` defaults to
 `--slot all`. `set` with no kind stores `pending` and asks the
 scope-or-detour question first (section 4), and the answer updates the
 kind to `detour` or `scope`; an explicit kind still records the choice
-directly. Every set and clear lands one logbook line with who, when,
-what and why.
+directly. Every set and every clear that actually changes a slot lands
+one logbook line with who, when, what and why; clearing an
+already-empty slot writes no line (a missing file clears nothing).
 
 ## 2. The critical path
 
@@ -153,7 +175,8 @@ the critical path to a cross-project goal may run through several
 projects' tickets. Membership is not startability: a path ticket
 carrying any cross-repo `blocked_by` ref keeps normal order as
 `focus-unknown` and is never counted startable-on-path, matching the
-gate, until its `Depends on` line clears. No gate change ships in T2
+gate, until that cross-repo ref is removed from its `Depends on` line
+(the remote closing does not release it). No gate change ships in T2
 or T3; the path shows the cross-repo edge as what would unblock it
 (section 5) instead of starting around it.
 
@@ -178,9 +201,9 @@ non-list `blocked_by` value (a raw-text string or any other non-list,
 the same shape the gate fails closed on in `drive`) fails closed the
 same way here: the row is named `focus-unknown`, kept at normal order,
 and never counted startable-on-path, even when the marker is set. Both
-row builders write the marker on every listing: the tracker row builder
-in `src/korapy/github/tracker.py` beside `"blocked_by"`, and the board
-row-extra builder in `src/korapy/github/board.py` beside
+row builders write the marker on every listing: `GithubTracker._parse`
+in `src/korapy/github/tracker.py` beside `"blocked_by"`, and
+`BoardReader._concepts` in `src/korapy/github/board.py` beside
 `extra["blocked_by"]` (section 7, T2), including the empty list and the
 raw-text cases.
 
@@ -199,7 +222,8 @@ carries the slot rank: a startable primary-path row under a pending
 record ranks `focus`, a startable secondary-path row ranks
 `focus-secondary`; there is no separate pending rank. Cycle members
 (`focus-cycle`) and unknown-edge rows (`focus-unknown`, including
-cross-repo dependents per section 2) keep today's order and carry the
+dependents blocked on a cross-repo edge per section 2) keep today's
+order and carry the
 reason string without a rank, so the reorder is inspectable before
 anything starts.
 
@@ -247,8 +271,9 @@ record stops steering the scheduler. Expiry is enforced where the
 records are read, at snapshot time and on each pass: `focus.current`
 is the one place that does it, treating a slot whose expiry is past as
 null as of that read. The read never mutates or deletes the file, so a
-lapsed record stays on disk until cleared by hand; the doctor lists
-lapsed records for that cleanup, and the clearing `focus clear` writes
+lapsed record stays on disk until cleared by hand; `korapy doctor`
+lists lapsed records, one row per slot file on disk whose slot reads
+as null, for that cleanup, and the clearing `focus clear` writes
 the logbook line. There is no background expiry job. Nothing here invents a second decision
 path: every question and answer is recorded with `korapy decision
 record` (the file under the ops root's `decisions/` dir, the ticket
@@ -259,8 +284,11 @@ later reader finds the scope answer without reading chat.
 
 PROPOSED, all read-only and all in the same words:
 
-- `korapy focus show` prints the record: target, kind, expiry, who set
-  it and when, and the reason.
+- `korapy focus show` reads through `focus.current` and prints the
+  record: target, kind, expiry, who set it and when, and the reason.
+  A lapsed slot prints as empty, with a pointer to the `korapy
+  doctor` row that still names the stored record until `focus clear`
+  removes the file.
 - `korapy snapshot` (whose sections are the read-only view of the host)
   gains the focus rows: the record above, the critical path with each
   ticket's stage, how many slots the focus holds, and what would
@@ -319,19 +347,32 @@ any new GitHub call fails its test.
   per slot against a fake state dir; setting secondary leaves primary
   untouched; concurrent setters on different slots both survive;
   sequential setters on the same slot converge with last write wins
-  (write A, then B, assert B wins with A preserved in the logbook); a
-  half-written file never reads; set with no kind stores `pending`;
+  (write A, then B, assert B wins with A preserved in the logbook);
+  set-vs-clear on the same slot converges with last write wins both
+  orders (set then clear reads null, clear then set reads the set, both
+  lines in the logbook); clear-all against a concurrent set on one slot,
+  pinned as two deterministic interleavings through a sequencing hook
+  or sequential fault injection (never threads): set injected between
+  the two per-slot clears, and set after both clears, each converging
+  last-write-wins on the raced slot while the other slot stays cleared;
+  a half-written file never reads; clearing an already-empty slot
+  writes no line; set with no kind stores `pending`;
   `set --kind detour` without `--expires` exits 4 and changes nothing;
-  an expired slot reads as null while its file stays on disk, and the
-  clearing `focus clear` writes the logbook line. GitHub calls: none.
+  a `set` with no target at all (no refs, no `--milestone`, no
+  `--goal`) exits 4 and changes nothing; an expired slot reads as
+  null while its file stays on disk, and the clearing `focus clear`
+  writes the logbook line; `show` on a lapsed slot prints empty with
+  a pointer to the `korapy doctor` row, and the doctor names each
+  lapsed slot file; every set and clear line lands in the host-level
+  `focus-logbook.jsonl` beside the slot files. GitHub calls: none.
 - T2: the pure critical path plus the sync marker. `focus.critical_path`
   over stored rows: transitive blockers plus milestone members, the
   startable rule from section 2 (a row counts only with truthy
   `extra["blocked_by_seen"]`), chain lengths, cross-repo edges through
   the `repomaps` resolvers, cycles reported as `focus-cycle` with no
-  promotion, unknown refs kept at normal order as `focus-unknown`; the
-  tracker row builder (`src/korapy/github/tracker.py`, beside
-  `"blocked_by"`) and the board row-extra builder
+  promotion, unknown refs kept at normal order as `focus-unknown`;
+  `GithubTracker._parse` (`src/korapy/github/tracker.py`, beside
+  `"blocked_by"`) and `BoardReader._concepts`
   (`src/korapy/github/board.py`, beside `extra["blocked_by"]`) write
   `extra["blocked_by_seen"] = True` on every listing. Tests: canned
   rows for each shape (linear chain, diamond, cycle, unknown ref,
@@ -340,8 +381,9 @@ any new GitHub call fails its test.
   non-list `blocked_by` with the marker set (named `focus-unknown`,
   normal order kept, never startable-on-path), one cross-repo edge
   (membership follows it, the dependent keeps normal order as
-  `focus-unknown` and is never startable-on-path even when the remote
-  row reads closed, matching the gate), one set target (union
+  `focus-unknown` and is never startable-on-path even when a stored
+  row for the remote ticket reads closed, matching the gate), one set
+  target (union
   over members plus transitive blockers), one milestone title target
   (members plus transitive blockers), milestone member with no edges
   but with the marker).
