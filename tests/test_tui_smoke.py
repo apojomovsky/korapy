@@ -570,7 +570,9 @@ class TuiSmoke(unittest.TestCase):
         wait_for("data as of", timeout_s=30)
         tmux_run("send-keys", "-t", "popup", "j")
         tmux_run("send-keys", "-t", "popup", "Enter")
-        # Agent popups open on the Log tab; Tab round to Summary.
+        # Agent popups open on the Summary tab; Tab reaches Log.
+        seen = wait_for("Agent: agent-a9", timeout_s=15)
+        tmux_run("send-keys", "-t", "popup", "Tab")
         wait_for("no log yet", timeout_s=15)
         tmux_run("send-keys", "-t", "popup", "Tab")
         tmux_run("send-keys", "-t", "popup", "Tab")
@@ -780,8 +782,8 @@ class TuiSmoke(unittest.TestCase):
         (scratch socket, empty config, ``set-clipboard external``;
         the session is created before ``window-size manual``).
         Pressing ``y`` on a Decision lands the ticket URL in
-        ``tmux show-buffer`` and flashes `copied through tmux` on
-        the prompt row. Skipped with a message when tmux is not
+        ``tmux show-buffer`` and flashes a `copied ticket URL`
+        toast. Skipped with a message when tmux is not
         installed.
         """
         if shutil.which("tmux") is None:
@@ -838,7 +840,7 @@ class TuiSmoke(unittest.TestCase):
         tmux_run("send-keys", "-t", "copy", "Enter")
         wait_for("Ticket URL: ", timeout_s=15)
         tmux_run("send-keys", "-t", "copy", "y")
-        wait_for("copied through tmux", timeout_s=15)
+        wait_for("copied ticket URL", timeout_s=15)
         shown = tmux_run("show-buffer")
         self.assertEqual(shown.returncode, 0, f"show-buffer reads: {shown.stderr}")
         self.assertEqual(
@@ -854,8 +856,8 @@ class TuiSmoke(unittest.TestCase):
         (scratch socket, empty config) with ``set-clipboard off``;
         the session is created before ``window-size manual``.
         Pressing ``y`` on a Decision lands the ticket URL in
-        ``tmux show-buffer`` (the buffer fills regardless), but the
-        prompt row names ``clipboard off: unverified``
+        ``tmux show-buffer`` (the buffer fills regardless), but a
+        toast names ``copy sent, terminal did not answer``
         instead of claiming a copy. Skipped with a message when
         tmux is not installed.
         """
@@ -913,7 +915,7 @@ class TuiSmoke(unittest.TestCase):
         tmux_run("send-keys", "-t", "copy", "Enter")
         wait_for("Ticket URL: ", timeout_s=15)
         tmux_run("send-keys", "-t", "copy", "y")
-        wait_for("clipboard off: unverified", timeout_s=15)
+        wait_for("copy sent, terminal did not answer", timeout_s=15)
         shown = tmux_run("show-buffer")
         self.assertEqual(shown.returncode, 0, f"show-buffer reads: {shown.stderr}")
         self.assertEqual(

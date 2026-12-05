@@ -1795,11 +1795,11 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_copy_never_overwrites_a_fresh_flash() {
+    fn a_stale_copy_never_overwrites_a_fresh_toast() {
         // The review's failing case: a slow copy for one `y`
         // answers after a fast copy for the next `y`. The loop
         // issues ids 1 then 2 and folds only the answer matching
-        // the latest, so the flash keeps the fresh copy.
+        // the latest, so the toast keeps the fresh copy.
         use korapy_tui::app::{update, App};
         let (tx, rx) = mpsc::channel();
         let _slow = spawn_copy_with(
@@ -1833,10 +1833,13 @@ mod tests {
                 other => panic!("both copies answer, got {other:?}"),
             }
         }
+        assert_eq!(app.prompt_line(), None, "the prompt row stays clear");
         assert_eq!(
-            app.prompt_line().as_deref(),
-            Some("copied through tmux: https://example.com/fresh"),
-            "the stale answer never overwrites the fresh flash"
+            app.toast.as_ref().map(|toast| toast.message.clone()),
+            Some(korapy_tui::words::toast_copied_line(
+                "https://example.com/fresh"
+            )),
+            "the stale answer never overwrites the fresh toast"
         );
     }
 

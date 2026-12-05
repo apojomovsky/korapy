@@ -891,11 +891,11 @@ pub fn help_text() -> String {
     // or newer with `set-clipboard` set so tmux owns the
     // clipboard); a terminal write is only ever sent, never a
     // verified copy, and a silent tmux reports `tmux did not
-    // answer`. The prompt row says which step won.
+    // answer`. The toast says which step won.
     let mut out =
         String::from("Copy: `y` pipes the URL into `tmux load-buffer -w -` inside tmux\n");
     out.push_str(" (tmux 3.2 or newer, `set-clipboard` set), else an OSC 52 send\n");
-    out.push_str(" (sent, unverified; `tmux did not answer` when wedged)\n");
+    out.push_str(" (sent, unverified; `tmux did not answer` when wedged).\n");
     out.push_str("A toast bottom-right names which step won.\n");
     out.push_str("Help: every version 1 key (Esc steps back, never quits)\n");
     for binding in KEY_TABLE {

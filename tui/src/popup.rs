@@ -10,8 +10,8 @@ use crate::model::{NeedsYouItem, Snapshot};
 use crate::render::clean;
 
 /// The popup tabs in title-border order. A ticket opens on `Log`,
-/// a Decision on `Summary`; `Log` stays empty with `no log yet`
-/// until ticket 1568 feeds it.
+/// a Decision or an agent on `Summary`; `Log` stays empty with
+/// `no log yet` until ticket 1568 feeds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PopupTab {
     /// The item summary (the ticket content this ticket builds).
@@ -149,11 +149,12 @@ pub fn prev_tab(tab: PopupTab) -> PopupTab {
     }
 }
 
-/// Open on `Log` for tickets, on `Summary` for Decisions.
+/// Open on `Summary` for Decisions and agents (whose facts read
+/// there), on `Log` for the rest.
 pub fn initial_tab(kind: PopupKind) -> PopupTab {
     match kind {
-        PopupKind::Agent | PopupKind::Task | PopupKind::Generic => PopupTab::Log,
-        PopupKind::Decision => PopupTab::Summary,
+        PopupKind::Agent | PopupKind::Decision => PopupTab::Summary,
+        PopupKind::Task | PopupKind::Generic => PopupTab::Log,
     }
 }
 
@@ -184,7 +185,7 @@ pub fn popup_title(kind_word: &str, reference: &str, ascii: bool) -> String {
 
 /// The glyph for the popup title (glyph plus word, never alone).
 /// Decision `◆`, agent `●`, stuck/doctor `▲` like the Home ledger,
-/// failed/lost `✕`, held `▲`.
+/// failed/lost `✕`, ended `○`, held `▲`.
 pub fn popup_glyph(kind_word: &str, ascii: bool) -> String {
     let lowered = kind_word.to_lowercase();
     if lowered.contains("decision") {
@@ -198,6 +199,12 @@ pub fn popup_glyph(kind_word: &str, ascii: bool) -> String {
             "x".to_string()
         } else {
             "✕".to_string()
+        }
+    } else if lowered.contains("ended") {
+        if ascii {
+            "-".to_string()
+        } else {
+            "○".to_string()
         }
     } else if lowered.contains("stuck")
         || lowered.contains("doctor")
@@ -232,6 +239,16 @@ pub fn more_lines_mark(count: usize, ascii: bool) -> String {
         format!("v {count} more lines")
     } else {
         format!("↓ {count} more lines")
+    }
+}
+
+/// The more-lines marker for scrolled content above: the lines the
+/// scroll hid, so a scrolled box never hides rows silently.
+pub fn more_lines_mark_above(count: usize, ascii: bool) -> String {
+    if ascii {
+        format!("^ {count} more lines")
+    } else {
+        format!("↑ {count} more lines")
     }
 }
 
@@ -346,7 +363,9 @@ mod tests {
         assert_eq!(next_tab(PopupTab::Peek), PopupTab::Summary);
         assert_eq!(prev_tab(PopupTab::Summary), PopupTab::Peek);
         assert_eq!(initial_tab(PopupKind::Decision), PopupTab::Summary);
-        assert_eq!(initial_tab(PopupKind::Agent), PopupTab::Log);
+        assert_eq!(initial_tab(PopupKind::Agent), PopupTab::Summary);
+        assert_eq!(initial_tab(PopupKind::Task), PopupTab::Log);
+        assert_eq!(initial_tab(PopupKind::Generic), PopupTab::Log);
     }
 
     #[test]

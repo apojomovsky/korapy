@@ -14,7 +14,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ▲ Doctor  ┃Title: Sync the board twice                                                                   ┃l, then r… │
 │ why The pr┃Agent: agent-a9                                                                               ┃           │
 ├─ Running n┃Since: 50m ago                                                                                ┃┬──────────┤
-│ STATUS    ┃Running: 50m                                                                                  ┃│ NOTE     │
+│ STATUS    ┃Ran: 33m                                                                                      ┃│ NOTE     │
 ├───────────┃Role: worker                                                                                  ┃┴──────────┤
 │ ✕ lost    ┃Model: m1                                                                                     ┃  weekly   │
 │ ● running ┃Doing: waiting on checks                                                                      ┃  daily    │

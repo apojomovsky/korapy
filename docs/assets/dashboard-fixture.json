@@ -44,7 +44,7 @@
    "role": "worker",
    "profile": "default",
    "model": "m1",
-   "title": "Add the capacity meter",
+   "title": "Run the board sync",
    "state": "live",
    "derived": "working",
    "idle_s": 30,

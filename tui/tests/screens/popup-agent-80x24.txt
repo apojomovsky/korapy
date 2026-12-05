@@ -6,7 +6,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ┃Title: Sync the board twice                                               ┃ │
 ├─┃Agent: agent-a9                                                           ┃─┤
 │ ┃Since: 50m ago                                                            ┃ │
-│ ┃Running: 50m                                                              ┃ │
+│ ┃Ran: 33m                                                                  ┃ │
 │ ┃Role: worker                                                              ┃ │
 │ ┃Model: m1                                                                 ┃ │
 │ ┃Doing: waiting on checks                                                  ┃ │

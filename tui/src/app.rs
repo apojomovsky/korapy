@@ -8,7 +8,7 @@
 
 use crate::agents_view::{self, AgentsState};
 use crate::client::{ClientError, SnapshotFetch};
-use crate::clipboard::{CopyOutcome, CopyReason};
+use crate::clipboard::CopyOutcome;
 use crate::constants::{retry_interval_s, BUILT_API_VERSION, BUILT_SCHEMA_VERSION};
 use crate::home::HomeState;
 use crate::keys::{is_sequence_prefix, lookup, Action, Mode};
@@ -460,20 +460,15 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             vec![Effect::Quit(0)]
         }
         Event::CopyDone { url, outcome, .. } => {
-            // The loop performed the copy; the flash names the
+            // The loop performed the copy; the toast names the
             // outcome, so a copy never reads as silent. Stale
             // answers never reach this fold: the loop drops any
             // `CopyDone` whose sequence id is not the latest `y`
             // before stepping. The toast carries the acceptance
             // shape (`copied ticket URL, 42 chars`, `copy sent,
-            // terminal did not answer`, `copy failed: <reason>`)
-            // while the prompt row keeps the legacy line for ten
-            // seconds where the terminal refuses the sequence.
-            let line = copy_status_line(&url, &outcome);
-            app.yank = Some(YankFlash {
-                line,
-                ticks_left: YANK_TICKS,
-            });
+            // terminal did not answer`, `copy failed: <reason>`);
+            // the prompt row stays clear, so the outcome never
+            // reads twice.
             let (message, error) = match &outcome {
                 CopyOutcome::ViaTmux => (words::toast_copied_line(&url), false),
                 CopyOutcome::ViaTmuxClipboardOff
@@ -538,47 +533,6 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             }
             Vec::new()
         }
-    }
-}
-
-/// The prompt-row line for a finished copy: the tmux word plus
-/// the URL when tmux owned it, the send word (never a copy word)
-/// plus the URL when bytes went out unverified, the failure lead
-/// plus the reason when nothing went out. Pure, so the core and
-/// its tests share it with the loop, which only performs the
-/// copy.
-fn copy_status_line(url: &str, outcome: &CopyOutcome) -> String {
-    match outcome {
-        CopyOutcome::ViaTmux => words::copied_line(words::COPIED_THROUGH_TMUX, url),
-        CopyOutcome::ViaTmuxClipboardOff => words::copied_tmux_off_line(url),
-        CopyOutcome::SentToTerminal => words::sent_line(url),
-        // A failed tmux route beside a terminal send names both
-        // steps, so the line never claims a copy it cannot prove.
-        // The combined line uses the short too-old word so the
-        // whole outcome fits in 80 columns; only the two tmux
-        // reasons arise here, the rest read through verbatim so no
-        // reason ever renders empty.
-        CopyOutcome::TmuxFailedSentToTerminal(reason) => {
-            let why = match reason {
-                CopyReason::TmuxTooOld => words::TMUX_TOO_OLD_SHORT,
-                CopyReason::TmuxNoAnswer => words::TMUX_DID_NOT_ANSWER,
-                CopyReason::NoRoute => words::COPY_NO_ROUTE,
-                CopyReason::TooLarge => words::COPY_TOO_LARGE,
-                CopyReason::Unsafe => words::COPY_UNSAFE,
-            };
-            words::tmux_failed_sent_line(why, url)
-        }
-        // A refused payload never reaches a route, so its line
-        // stands alone; a failed route carries the failure lead.
-        CopyOutcome::Failed(CopyReason::TooLarge) => words::COPY_TOO_LARGE.to_string(),
-        CopyOutcome::Failed(CopyReason::Unsafe) => words::COPY_UNSAFE.to_string(),
-        CopyOutcome::Failed(CopyReason::TmuxTooOld) => {
-            words::copy_failed_line(words::COPY_TMUX_TOO_OLD)
-        }
-        CopyOutcome::Failed(CopyReason::TmuxNoAnswer) => {
-            words::copy_failed_line(words::TMUX_DID_NOT_ANSWER)
-        }
-        CopyOutcome::Failed(CopyReason::NoRoute) => words::copy_failed_line(words::COPY_NO_ROUTE),
     }
 }
 
@@ -1028,10 +982,6 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             return match popup_yank_url(app) {
                 Some(url) => vec![Effect::Yank(url)],
                 None => {
-                    app.yank = Some(YankFlash {
-                        line: words::NOTHING_TO_YANK.to_string(),
-                        ticks_left: YANK_TICKS,
-                    });
                     app.toast = Some(popup::Toast {
                         message: words::NOTHING_TO_YANK.to_string(),
                         error: true,
@@ -3199,12 +3149,12 @@ mod tests {
     }
 
     #[test]
-    fn yank_copies_the_cursor_url_and_flashes_it_for_ten_ticks() {
+    fn yank_copies_the_cursor_url_and_toasts_it() {
         // `y` on Needs you emits the copy effect for the cursor
-        // item's route with no flash yet; the loop folds the
-        // outcome back as `CopyDone`, which flashes the route word
-        // with the URL on the prompt row. Ten ticks clear it, and
-        // any key clears it sooner.
+        // item's route with no notice yet; the loop folds the
+        // outcome back as `CopyDone`, which toasts the acceptance
+        // shape while the prompt row stays clear. Ticks clear the
+        // toast, and the prompt row never names the copy.
         use crate::clipboard::CopyOutcome;
         use crate::model::Section;
         let mut app = app_with_snapshot();
@@ -3235,80 +3185,72 @@ mod tests {
                 seq: 1,
             },
         );
+        assert_eq!(app.prompt_line(), None, "the prompt row stays clear");
         assert_eq!(
-            app.prompt_line().as_deref(),
-            Some("sent, unverified: http://127.0.0.1:8420/#/t/repo-a/38")
+            app.toast.as_ref().map(|toast| toast.message.clone()),
+            Some("copy sent, terminal did not answer".to_string()),
+            "the toast names the send"
         );
-        for _ in 0..9 {
-            update(&mut app, Event::Tick { now_epoch_s: 0 });
-            assert!(app.prompt_line().is_some(), "the flash survives nine ticks");
-        }
         update(&mut app, Event::Tick { now_epoch_s: 0 });
-        assert_eq!(app.prompt_line(), None, "the tenth tick clears the flash");
-        // A keypress clears the flash at once.
-        update(
-            &mut app,
-            Event::CopyDone {
-                url: url.clone(),
-                outcome: CopyOutcome::SentToTerminal,
-                seq: 1,
-            },
-        );
-        assert!(app.prompt_line().is_some());
-        assert_eq!(press(&mut app, "j"), Vec::new());
-        assert_eq!(app.prompt_line(), None, "a key clears the flash sooner");
+        assert!(app.toast.is_some(), "the toast survives its first tick");
+        update(&mut app, Event::Tick { now_epoch_s: 0 });
+        assert_eq!(app.toast, None, "the second tick clears the toast");
     }
 
     #[test]
-    fn copy_done_flashes_every_outcome_with_its_word() {
-        // Every outcome lands on the prompt row in a word from
-        // `words`: the tmux copy with the URL, every send with
-        // its unverified word and the URL, every failure with its
-        // reason, so no copy ever reads as silent and no send
-        // ever reads as verified.
+    fn copy_done_toasts_every_outcome_with_its_word() {
+        // Every outcome lands on a toast in the acceptance shape:
+        // the tmux copy with its char count, every send with the
+        // unverified send word, every failure with its reason and
+        // the err border, so no copy ever reads as silent and no
+        // send ever reads as verified. The prompt row stays clear:
+        // the outcome never reads twice.
         use crate::clipboard::{CopyOutcome, CopyReason};
         let mut app = app_with_snapshot();
         let url = "https://example.com/repo-a/38".to_string();
-        for (outcome, line) in [
+        let sent = "copy sent, terminal did not answer";
+        for (outcome, message, error) in [
             (
                 CopyOutcome::ViaTmux,
-                "copied through tmux: https://example.com/repo-a/38",
+                "copied ticket URL, 29 chars".to_string(),
+                false,
             ),
-            (
-                CopyOutcome::ViaTmuxClipboardOff,
-                "copied through tmux (clipboard off: unverified): https://example.com/repo-a/38",
-            ),
-            (
-                CopyOutcome::SentToTerminal,
-                "sent, unverified: https://example.com/repo-a/38",
-            ),
+            (CopyOutcome::ViaTmuxClipboardOff, sent.to_string(), false),
+            (CopyOutcome::SentToTerminal, sent.to_string(), false),
             (
                 CopyOutcome::TmuxFailedSentToTerminal(CopyReason::TmuxTooOld),
-                "tmux too old; sent, unverified: https://example.com/repo-a/38",
+                sent.to_string(),
+                false,
             ),
             (
                 CopyOutcome::TmuxFailedSentToTerminal(CopyReason::TmuxNoAnswer),
-                "tmux did not answer; sent, unverified: https://example.com/repo-a/38",
+                sent.to_string(),
+                false,
             ),
             (
                 CopyOutcome::Failed(CopyReason::TmuxTooOld),
-                "copy failed: tmux is too old: needs 3.2 or newer",
+                "copy failed: tmux is too old: needs 3.2 or newer".to_string(),
+                true,
             ),
             (
                 CopyOutcome::Failed(CopyReason::TmuxNoAnswer),
-                "copy failed: tmux did not answer",
+                "copy failed: tmux did not answer".to_string(),
+                true,
             ),
             (
                 CopyOutcome::Failed(CopyReason::NoRoute),
-                "copy failed: no clipboard route",
+                "copy failed: no clipboard route".to_string(),
+                true,
             ),
             (
                 CopyOutcome::Failed(CopyReason::TooLarge),
-                "not copied: over 100 KB",
+                "copy failed: over 100 KB".to_string(),
+                true,
             ),
             (
                 CopyOutcome::Failed(CopyReason::Unsafe),
-                "not copied: control characters",
+                "copy failed: control characters".to_string(),
+                true,
             ),
         ] {
             update(
@@ -3319,7 +3261,10 @@ mod tests {
                     seq: 1,
                 },
             );
-            assert_eq!(app.prompt_line().as_deref(), Some(line));
+            assert_eq!(app.prompt_line(), None, "the prompt row stays clear");
+            let toast = app.toast.as_ref().expect("a toast names the outcome");
+            assert_eq!(toast.message, message, "the toast names the outcome");
+            assert_eq!(toast.error, error, "only failures read err");
         }
     }
 
@@ -3327,7 +3272,7 @@ mod tests {
     fn yank_in_the_popup_copies_the_shown_url() {
         // `y` in the popup copies the shown item's ticket URL and
         // never sends: the loop reports the tmux route back, and the
-        // flash plus the toast name it with the URL.
+        // toast names it while the prompt row stays clear.
         use crate::clipboard::CopyOutcome;
         use crate::model::Section;
         let mut app = app_with_snapshot();
@@ -3358,9 +3303,11 @@ mod tests {
                 seq: 1,
             },
         );
+        assert_eq!(app.prompt_line(), None, "the prompt row stays clear");
         assert_eq!(
-            app.prompt_line().as_deref(),
-            Some("copied through tmux: https://example.com/repo-a/38")
+            app.toast.as_ref().map(|toast| toast.message.clone()),
+            Some(words::toast_copied_line("https://example.com/repo-a/38")),
+            "the toast names the copy"
         );
     }
 

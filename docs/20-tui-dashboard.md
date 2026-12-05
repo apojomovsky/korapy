@@ -385,9 +385,9 @@ never a shell string, with the child's stdin closed and its exit
 read on a bounded wait (1.5 s, killed on expiry), and the copy
 itself runs on a worker thread posting `CopyDone` back through
 the one channel, so a missing, old or wedged tmux fails the
-route instead of blocking keys, redraws or the flash. Each copy
+route instead of blocking keys, redraws or the toast. Each copy
 carries a sequence id, and an answer for an older `y` drops
-before the fold, so a slow copy never overwrites a fresh flash.
+before the fold, so a slow copy never overwrites a fresh toast.
 When the
 tmux route fails the TUI still sends terminal OSC 52 writes
 (plain, then the DCS-wrapped passthrough, which needs
@@ -397,7 +397,7 @@ copy. Tmux owns the clipboard write on the first route, which
 works with the stock `allow-passthrough off` plus
 `set-clipboard` set on tmux 3.2 or newer (the `-w` flag needs
 3.2); a server reporting `set-clipboard off` still reads as
-unverified (`copied through tmux (clipboard off: unverified)`).
+unverified (the toast says `copy sent, terminal did not answer`).
 A test pins this allowlist: no other spawn exists in
 `tui/src`.
 

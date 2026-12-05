@@ -882,14 +882,28 @@ fn need_popup_words(app: &App) -> (String, String) {
             (kind_word, reference)
         }
     } else if let Some(id) = pop.agent_id.as_ref() {
+        let row = app
+            .snapshot
+            .as_ref()
+            .and_then(|doc| crate::peek::row_for_id(Some(doc), id));
         let agent_word = clean(
-            &app.snapshot
-                .as_ref()
-                .and_then(|doc| crate::peek::row_for_id(Some(doc), id))
+            &row.as_ref()
                 .and_then(|row| row.id.clone())
                 .unwrap_or_else(|| id.clone()),
         );
-        ("agent".to_string(), agent_word)
+        // A finished agent titles its real status (ended, failed,
+        // lost) so the glyph names the outcome; a live one titles
+        // `agent` as before.
+        let status = row
+            .as_ref()
+            .and_then(|row| row.status.as_deref())
+            .unwrap_or("");
+        let kind_word = if matches!(status, "ended" | "failed" | "lost") {
+            clean(status)
+        } else {
+            "agent".to_string()
+        };
+        (kind_word, agent_word)
     } else {
         ("needs you".to_string(), String::new())
     }
@@ -946,11 +960,21 @@ fn popup_body(
             if !shown {
                 return (plain(vec!["peek unavailable".to_string()]), Vec::new());
             }
-            let lines = crate::peek::render(
+            // A finished agent never writes again, so its Peek reads
+            // held instead of following.
+            let finished = pop
+                .agent_id
+                .as_deref()
+                .and_then(|id| crate::peek::row_for_id(app.snapshot.as_ref(), id))
+                .is_some_and(|row| {
+                    matches!(row.status.as_deref(), Some("ended" | "failed" | "lost"))
+                });
+            let lines = crate::peek::render_following(
                 &app.peek,
                 app.snapshot.as_ref(),
                 app.home.view_width.max(1),
                 app.ascii,
+                app.peek.following && !finished,
             );
             if lines.is_empty() {
                 (plain(vec!["peek unavailable".to_string()]), Vec::new())
@@ -1022,10 +1046,20 @@ fn agent_fact_lines(
             crate::home::format_age(Some(since), now)
         ));
     }
-    facts.push(format!(
-        "Running: {}",
-        crate::agents_view::format_running(row.started_at, now)
-    ));
+    // A finished row reads how long it ran (start to last sight),
+    // never a live `Running` word: the agent is gone, so the popup
+    // must not claim it still works.
+    if matches!(row.status.as_deref(), Some("ended" | "failed" | "lost")) {
+        facts.push(format!(
+            "Ran: {}",
+            crate::agents_view::format_running(row.started_at, row.last_seen)
+        ));
+    } else {
+        facts.push(format!(
+            "Running: {}",
+            crate::agents_view::format_running(row.started_at, now)
+        ));
+    }
     let role = clean(row.role.as_deref().unwrap_or(""));
     if !role.is_empty() {
         facts.push(format!("Role: {role}"));
@@ -1140,13 +1174,21 @@ fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
     } else if pop.kind == popup::PopupKind::Agent {
         if let Some(row) = agent_row.as_ref() {
             // The merged item's title wins; a pure agent popup with
-            // no item reads the tickets section's title for the
-            // row's ticket instead.
+            // no item reads the row's own title first (the word the
+            // Agents screen TITLE column already shows) and only
+            // then the tickets section's. The server files the row's
+            // ticket short while the section files the same ticket
+            // under its full owner/name, so the section lookup
+            // misses real rows.
             let mut title = item
                 .as_ref()
                 .and_then(|item| item.title.as_deref())
                 .map(clean)
                 .filter(|title| !title.is_empty());
+            if title.is_none() {
+                let row_title = clean(row.title.as_deref().unwrap_or(""));
+                title = (!row_title.is_empty()).then_some(row_title);
+            }
             if title.is_none() {
                 title = ticket_section_title(app.snapshot.as_ref(), row);
             }
@@ -1329,12 +1371,38 @@ fn help_key_row(key: &str, help: &str) -> String {
     format!(" {key:<10} {}", clean(help))
 }
 
+/// One key row folded to a column width: the 12-wide key head on
+/// the first line, the help words wrapped under a hanging indent,
+/// so a narrow column never cuts a description with a mark. Only a
+/// single word longer than the column still marks (the shared wrap
+/// rule); every help word fits every drawn column.
+fn wrap_help_cell(row: &str, col_w: usize, ascii: bool) -> Vec<String> {
+    if col_w <= 12 {
+        return wrap_detail_line(row.trim(), col_w.max(1) as u16, ascii);
+    }
+    let split = 12.min(row.len());
+    let (head, tail) = row.split_at(split);
+    let mut parts =
+        wrap_detail_line(tail.trim(), col_w.saturating_sub(12).max(1) as u16, ascii).into_iter();
+    let mut out = Vec::new();
+    if let Some(first) = parts.next() {
+        out.push(format!("{head}{first}").trim_end().to_string());
+        for rest in parts {
+            out.push(format!("{}{rest}", " ".repeat(12)));
+        }
+    } else {
+        out.push(row.trim_end().to_string());
+    }
+    out
+}
+
 /// The boxed-help key rows for the key table rows in `rows`: the
 /// warn head on its own full-width row, then the rows flowed into
 /// columns side by side within the drawn box inner width (three at
 /// 120, two at 80, one under 60). Prose blocks stay out of the
-/// columns in their own full-width area, so only genuinely long key
-/// rows ever cut with a mark.
+/// columns in their own full-width area. Every cell folds with a
+/// hanging indent instead of cutting, so no description ever ends
+/// in a mark.
 fn help_section(head: &str, rows: Vec<String>, term_w: usize, ascii: bool) -> Vec<HelpLine> {
     let cols = if term_w >= 120 {
         3
@@ -1349,48 +1417,48 @@ fn help_section(head: &str, rows: Vec<String>, term_w: usize, ascii: bool) -> Ve
         // One row per key, wrapped with a hanging indent instead of
         // cut: a long row folds under its own help words, so the key
         // column stays aligned and no description ends in a mark.
-        for row in rows {
-            let split = 12.min(row.len());
-            let (head, tail) = row.split_at(split);
-            let mut parts =
-                wrap_detail_line(tail.trim(), inner.saturating_sub(12).max(1) as u16, ascii)
-                    .into_iter();
-            if let Some(first) = parts.next() {
-                out.push(HelpLine::key(
-                    format!("{head}{first}").trim_end().to_string(),
-                ));
-                for rest in parts {
-                    out.push(HelpLine::key(format!("{}{rest}", " ".repeat(12))));
-                }
-            } else {
-                out.push(HelpLine::key(row.trim_end().to_string()));
-            }
+        for row in &rows {
+            out.extend(
+                wrap_help_cell(row, inner, ascii)
+                    .into_iter()
+                    .map(HelpLine::key),
+            );
         }
         return out;
     }
     // Flow the rows into columns within the box the draw path
     // paints: the popup module alone sizes the box, so this layout
-    // never recomputes it.
-    let per = rows.len().div_ceil(cols).max(1);
+    // never recomputes it. A wrapped cell spans grid rows, so each
+    // grid row reads as tall as its tallest cell and the columns
+    // stay aligned.
     let gutter = 2usize;
     let col_w = inner.saturating_sub(gutter * (cols - 1)) / cols.max(1);
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| wrap_help_cell(row, col_w, ascii))
+        .collect();
+    let per = rows.len().div_ceil(cols).max(1);
     for row in 0..per {
-        let mut line = String::new();
+        let mut grid: Vec<Vec<String>> = Vec::with_capacity(cols);
+        let mut height = 1usize;
         for col in 0..cols {
             let idx = col * per + row;
-            let cell = rows.get(idx).cloned().unwrap_or_default();
-            let cut = if crate::table::display_width(&cell) > col_w {
-                crate::table::truncate(&cell, col_w, crate::table::Cut::Right, ascii)
-            } else {
-                cell
-            };
-            line.push_str(&cut);
-            let pad = col_w.saturating_sub(crate::table::display_width(&cut));
-            if col + 1 < cols {
-                line.push_str(&" ".repeat(pad + gutter));
-            }
+            let wrapped = cells.get(idx).cloned().unwrap_or_default();
+            height = height.max(wrapped.len().max(1));
+            grid.push(wrapped);
         }
-        out.push(HelpLine::key(line.trim_end().to_string()));
+        for depth in 0..height {
+            let mut line = String::new();
+            for (col, wrapped) in grid.iter().enumerate() {
+                let cell = wrapped.get(depth).cloned().unwrap_or_default();
+                line.push_str(&cell);
+                let pad = col_w.saturating_sub(crate::table::display_width(&cell));
+                if col + 1 < cols {
+                    line.push_str(&" ".repeat(pad + gutter));
+                }
+            }
+            out.push(HelpLine::key(line.trim_end().to_string()));
+        }
     }
     out
 }
@@ -1569,26 +1637,34 @@ fn boxed_help_spans(line: &str, ascii: bool, key_row: bool) -> Vec<crate::table:
         return spans;
     }
     // Key tokens read accent bold: the row's own keys. Edge
-    // punctuation strips, never a key's own characters.
+    // punctuation strips, never a key's own characters. A `/`
+    // joining prose (`back / quit`) never highlights: only the
+    // leading search key reads as a key.
     let keys: Vec<&str> = crate::keys::KEY_TABLE.iter().map(|b| b.key).collect();
     let mut col = 0usize;
+    let mut first_token = true;
     for (index, part) in line.split(' ').enumerate() {
         if index > 0 {
             col += 1;
         }
+        if part.is_empty() {
+            continue;
+        }
         let width = display_width(part);
         let word = part.trim_matches(['`', '(', ')', '"', '\'', ',', ';', '.']);
-        if !word.is_empty() && keys.contains(&word) {
+        if !word.is_empty() && keys.contains(&word) && (word != "/" || first_token) {
             spans.extend(ToneSpan::of(col, col + width, Tone::Accent).map(ToneSpan::bold));
         }
+        first_token = false;
         col += width;
     }
     spans
 }
 
-/// Draw a heavy box (ASCII `+=`/`|` under `--ascii`) with the title
-/// and the tab strip in the top border and the keys in the bottom
-/// border. Returns the inner origin and size for the body rows.
+/// Draw a box (heavy by default, thin for the toast; ASCII `+=`/`|`
+/// heavy and `+-`/`|` thin under `--ascii`) with the title and the
+/// tab strip in the top border and the keys in the bottom border.
+/// Returns the inner origin and size for the body rows.
 #[allow(clippy::too_many_arguments)]
 fn draw_box(
     buffer: &mut ratatui::buffer::Buffer,
@@ -1602,8 +1678,15 @@ fn draw_box(
     border: Style,
     body: Style,
     ascii: bool,
+    thin: bool,
 ) -> (u16, u16, u16, u16) {
-    let (tl, tr, bl, br, hline, vline) = if ascii {
+    let (tl, tr, bl, br, hline, vline) = if thin {
+        if ascii {
+            ("+", "+", "+", "+", "-", "|")
+        } else {
+            ("┌", "┐", "└", "┘", "─", "│")
+        }
+    } else if ascii {
         ("+", "+", "+", "+", "=", "|")
     } else {
         ("┏", "┓", "┗", "┛", "━", "┃")
@@ -1764,7 +1847,7 @@ fn draw_popup_overlay(
     let border = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
     let body_style = palette.style(Tone::Text);
     let (ix, iy, iw, ih) = draw_box(
-        buffer, x, y, w, h, &title, &tabs, &keys, border, body_style, ascii,
+        buffer, x, y, w, h, &title, &tabs, &keys, border, body_style, ascii, false,
     );
     // Help rows paint their own spans (keys accent bold, heads warn,
     // glyphs their tone); every other tab reads plain.
@@ -1930,7 +2013,7 @@ fn draw_toast(
     let tone = if toast.error { Tone::Err } else { Tone::Accent };
     let border = palette.style(tone).add_modifier(Modifier::BOLD);
     let body = palette.style(Tone::Text);
-    draw_box(buffer, x, y, tw, th, "", "", "", border, body, ascii);
+    draw_box(buffer, x, y, tw, th, "", "", "", border, body, ascii, true);
     put(buffer, x + 1, y + 1, &msg, tw - 2, body, ascii, height);
 }
 
@@ -1971,6 +2054,7 @@ fn draw_boxed_help(
         border,
         body,
         ascii,
+        false,
     );
     // Keys read accent bold, section heads warn, legend glyphs
     // their status tone: meaning rides the words, never colour
@@ -2016,13 +2100,26 @@ fn draw_boxed_help(
         row += 1;
     }
     if need_marker {
+        // The marker names both sides: lines below while more read
+        // ahead, lines above once the help has scrolled, so a
+        // scrolled box never hides rows silently.
         let below = main.len().saturating_sub(scroll + content_rows);
-        if below > 0 && row < ih {
+        let mut mark = String::new();
+        if scroll > 0 {
+            mark.push_str(&popup::more_lines_mark_above(scroll, ascii));
+        }
+        if below > 0 {
+            if !mark.is_empty() {
+                mark.push_str(" · ");
+            }
+            mark.push_str(&popup::more_lines_mark(below, ascii));
+        }
+        if !mark.is_empty() && row < ih {
             put(
                 buffer,
                 ix,
                 iy + row as u16,
-                &popup::more_lines_mark(below, ascii),
+                &mark,
                 iw,
                 palette.style(Tone::Dim),
                 ascii,
@@ -3875,11 +3972,20 @@ mod tests {
             key: key.to_string(),
         };
         crate::app::update(&mut app, key("Enter"));
-        // Agent popups open on `Log`; Tab round to Summary for the
-        // merged content.
+        // Task and generic popups open on `Log`; Tab rounds to
+        // Summary for the merged content. Decisions and agents
+        // already open there.
         if to_summary {
-            crate::app::update(&mut app, key("Tab"));
-            crate::app::update(&mut app, key("Tab"));
+            for _ in 0..3 {
+                let on_summary = app
+                    .popup
+                    .as_ref()
+                    .is_some_and(|pop| pop.tab == popup::PopupTab::Summary);
+                if on_summary {
+                    break;
+                }
+                crate::app::update(&mut app, key("Tab"));
+            }
         }
         assert!(
             app.popup.is_some(),
@@ -3950,7 +4056,7 @@ mod tests {
             &[
                 "Agent: agent-a9",
                 "Title: Sync the board twice",
-                "Running: 50m",
+                "Ran: 33m",
                 "[Summary]",
                 "Stage: Working, round 1",
                 "Enter opens the full agent view",
@@ -3969,7 +4075,7 @@ mod tests {
             &[
                 "Agent: agent-a9",
                 "Title: Sync the board twice",
-                "Running: 50m",
+                "Ran: 33m",
                 "[Summary]",
                 "Stage: Working, round 1",
                 "Enter opens the full agent view",
@@ -4127,6 +4233,192 @@ mod tests {
         assert!(app.toast.is_none(), "no answer command toasts on the way");
     }
 
+    /// A snapshot shaped like the real server's: the agent row
+    /// files its ticket short while the tickets section files the
+    /// same ticket under its full owner/name, so the section lookup
+    /// misses the row. Finished rows carry their status with a last
+    /// sight after the start.
+    fn server_shaped_snapshot(status: &str, row_repo: &str, row_title: &str) -> Snapshot {
+        use crate::model::{AgentRow, FleetHeader, Section};
+        Snapshot {
+            fleet_header: Some(FleetHeader {
+                now: Some(2_000_000.0),
+                host: Some("host-1".to_string()),
+                ..Default::default()
+            }),
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some("agent-b9".to_string()),
+                repo: Some(row_repo.to_string()),
+                number: Some(7),
+                title: Some(row_title.to_string()),
+                status: Some(status.to_string()),
+                role: Some("worker".to_string()),
+                model: Some("m1".to_string()),
+                started_at: Some(1_999_000.0),
+                last_seen: Some(1_999_900.0),
+                activity: Some("waiting on checks".to_string()),
+                ..Default::default()
+            }])),
+            tickets: Some(Section::Data(serde_json::json!([{
+                "repo": "owner/repo-b",
+                "number": 7,
+                "title": "Section title",
+                "stage": "working",
+            }]))),
+            ..Default::default()
+        }
+    }
+
+    /// A pure agent popup over the server-shaped snapshot, drawn at
+    /// 120x40 with the popup open on its tab.
+    fn agent_popup_over(snapshot: Snapshot, tab: popup::PopupTab) -> String {
+        let mut app = App::default();
+        app.snapshot = Some(snapshot);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Agent,
+            tab,
+            need_cursor: None,
+            need_id: None,
+            agent_id: Some("agent-b9".to_string()),
+            scroll: 0,
+            option_idx: 0,
+            help_in_popup: false,
+            gone_announced: false,
+        });
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        rendered(&terminal)
+    }
+
+    /// The agent popup titles the row's own title when the tickets
+    /// section files the ticket under another repo spelling: the
+    /// row reads short, the section reads owner/name, so the lookup
+    /// misses and the popup still names the Agents screen word.
+    #[test]
+    fn agent_popup_titles_the_row_when_the_section_misses() {
+        // The short row repo misses the owner/name section entry:
+        // the popup titles the row, never the section.
+        let out = agent_popup_over(
+            server_shaped_snapshot("running", "repo-b", "Run the board sync"),
+            popup::PopupTab::Summary,
+        );
+        assert!(
+            out.contains("Title: Run the board sync"),
+            "the popup titles the row, got {out:?}"
+        );
+        assert!(
+            !out.contains("Section title"),
+            "the missed section never leaks in, got {out:?}"
+        );
+        // The owner/name row spelling hits the section entry, but
+        // the row still wins outright, like the Agents screen.
+        let out = agent_popup_over(
+            server_shaped_snapshot("running", "owner/repo-b", "Run the board sync"),
+            popup::PopupTab::Summary,
+        );
+        assert!(
+            out.contains("Title: Run the board sync"),
+            "the popup prefers the row, got {out:?}"
+        );
+        assert!(
+            !out.contains("Section title"),
+            "the section stays a fallback, got {out:?}"
+        );
+        // An empty row title falls back to the section title.
+        let out = agent_popup_over(
+            server_shaped_snapshot("running", "owner/repo-b", ""),
+            popup::PopupTab::Summary,
+        );
+        assert!(
+            out.contains("Title: Section title"),
+            "the section covers a titleless row, got {out:?}"
+        );
+    }
+
+    /// A finished agent's popup never claims it still runs: `Ran`
+    /// reads start to last sight, the title glyphs the real status,
+    /// and the Peek tab reads held instead of following. A live row
+    /// keeps `Running`, the agent glyph and following.
+    #[test]
+    fn finished_agent_popup_reads_ran_and_held() {
+        for (status, title, runtime) in [
+            ("ended", "○ ended agent-b9", "Ran: 15m"),
+            ("failed", "✕ failed agent-b9", "Ran: 15m"),
+            ("lost", "✕ lost agent-b9", "Ran: 15m"),
+            ("running", "● agent agent-b9", "Running: 16m"),
+        ] {
+            let out = agent_popup_over(
+                server_shaped_snapshot(status, "owner/repo-b", "Run the board sync"),
+                popup::PopupTab::Summary,
+            );
+            assert!(
+                out.contains(title),
+                "{status}: the popup titles {title:?}, got {out:?}"
+            );
+            assert!(
+                out.contains(runtime),
+                "{status}: the popup reads {runtime:?}, got {out:?}"
+            );
+            if status == "running" {
+                assert!(
+                    !out.contains("Ran:"),
+                    "a live agent never reads Ran, got {out:?}"
+                );
+            } else {
+                assert!(
+                    !out.contains("Running:"),
+                    "{status}: a finished agent never reads Running, got {out:?}"
+                );
+            }
+        }
+        // The Peek tab of a finished agent reads held: the agent
+        // will never write again, so following would lie.
+        let mut app = App::default();
+        app.snapshot = Some(server_shaped_snapshot(
+            "lost",
+            "owner/repo-b",
+            "Run the board sync",
+        ));
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Agent,
+            tab: popup::PopupTab::Peek,
+            need_cursor: None,
+            need_id: None,
+            agent_id: Some("agent-b9".to_string()),
+            scroll: 0,
+            option_idx: 0,
+            help_in_popup: false,
+            gone_announced: false,
+        });
+        app.peek.following = true;
+        app.peek.shown = Some(crate::peek::PeekTarget {
+            id: "agent-b9".to_string(),
+            repo: "owner/repo-b".to_string(),
+            number: 7,
+            role: Some("worker".to_string()),
+        });
+        let (body, _) = popup_body(&app, false, 120, popup::PopupTab::Peek);
+        let first = body
+            .first()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        assert!(
+            first.contains("paused, G to follow"),
+            "a finished Peek reads held, got {first:?}"
+        );
+        assert!(
+            !first.contains("(following)"),
+            "a finished Peek never reads following, got {first:?}"
+        );
+    }
+
     /// The boxed help pins its legend tail under the visible key
     /// rows at 80x24: the legend glyphs and the colour detection
     /// line read with the more-lines marker above them, both alone
@@ -4211,7 +4503,8 @@ mod tests {
                 "the 80x24 help opens on its first keys, got {out:?}"
             );
         }
-        // The end of the rows reads with no marker left, while the
+        // The end of the rows reads with no below marker left,
+        // while the above marker names the scrolled rows and the
         // legend and the detection line stay pinned.
         app.home.help_scroll = usize::MAX / 2;
         let mut terminal = backend(80, 24);
@@ -4232,8 +4525,12 @@ mod tests {
             );
         }
         assert!(
-            !out.contains("more lines"),
-            "no marker reads past the last row, got {out:?}"
+            !out.contains("↓"),
+            "no below marker reads past the last row, got {out:?}"
+        );
+        assert!(
+            out.contains("↑"),
+            "the scrolled help still marks the rows above, got {out:?}"
         );
         // At 60x20 the single column still shows keys at once.
         app.home.help_scroll = 0;
@@ -4257,6 +4554,18 @@ mod tests {
         assert!(
             !out.contains("back / quit on Home"),
             "the 60x20 first keys scroll off, got {out:?}"
+        );
+        assert!(
+            out.contains("↑"),
+            "the 60x20 help still marks the rows above, got {out:?}"
+        );
+        // The ASCII set marks above with its own caret line.
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, true).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("^ ") && out.contains("more lines"),
+            "the ascii help still marks the rows above, got {out:?}"
         );
     }
 
@@ -4551,6 +4860,7 @@ mod tests {
             Style::default().add_modifier(Modifier::BOLD),
             Style::default().fg(Color::White),
             false,
+            false,
         );
         let kept = terminal.current_buffer_mut().clone();
         let cell = &kept[(6u16, 3u16)];
@@ -4793,6 +5103,8 @@ mod tests {
                 .is_some_and(|pop| pop.agent_id.as_deref() == Some("agent-a9")),
             "cursor 1 merges the agent row"
         );
+        // The merged popup opens on `Summary`: two Tabs reach Peek.
+        crate::app::update(&mut app, key("Tab"));
         crate::app::update(&mut app, key("Tab"));
         draw_home(&mut terminal, &app, false).unwrap();
         let out = rendered(&terminal);
@@ -4950,6 +5262,51 @@ mod tests {
         );
     }
 
+    /// Boxed-help descriptions never cut: every cell folds with a
+    /// hanging indent instead of truncating, so no help row carries
+    /// a cut mark at any drawn size, in either glyph set. The column
+    /// counts stay put (three at 120, two at 80, one under 60).
+    #[test]
+    fn boxed_help_cuts_no_description() {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.home.help_color = "colour: 16 (no colour), theme dark".to_string();
+        for term_w in [120usize, 100, 80, 60] {
+            let lines = boxed_help_lines(&app, term_w, false);
+            for line in &lines {
+                assert!(
+                    !line.contains('…'),
+                    "{term_w}: a help description cuts, got {line:?}"
+                );
+            }
+            let ascii_lines = boxed_help_lines(&app, term_w, true);
+            for line in &ascii_lines {
+                assert!(
+                    !line.contains('~'),
+                    "{term_w}: an ascii help description cuts, got {line:?}"
+                );
+            }
+            let heads = lines
+                .iter()
+                .filter(|line| {
+                    [
+                        "Home:",
+                        "Popup:",
+                        "Agents screen:",
+                        "Search:",
+                        "Command line:",
+                    ]
+                    .iter()
+                    .any(|head| *line == *head)
+                })
+                .count();
+            assert_eq!(
+                heads, 5,
+                "{term_w}: every key section keeps its head, got {lines:?}"
+            );
+        }
+    }
+
     /// Boxed-help spans: keys accent bold on key rows only, section
     /// heads warn, legend glyphs their status tone, the colour line
     /// dim, and plain prose carries no span.
@@ -5003,6 +5360,22 @@ mod tests {
         assert!(
             boxed_help_spans("A toast bottom-right names which step won.", false, false).is_empty(),
             "plain prose carries no span"
+        );
+        // A `/` joining prose never highlights: only the leading
+        // search key reads as a key.
+        assert!(
+            boxed_help_spans(" q          back / quit on Home", false, true)
+                .iter()
+                .all(|span| span.tone != Tone::Accent || span.end <= 2),
+            "only the leading key highlights, never the prose slash"
+        );
+        let spans = boxed_help_spans(" /          search", false, true);
+        assert!(
+            spans.iter().any(|span| span.tone == Tone::Accent
+                && span.bold
+                && span.start == 1
+                && span.end == 2),
+            "the leading search key still reads accent bold, got {spans:?}"
         );
     }
 
