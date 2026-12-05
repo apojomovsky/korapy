@@ -755,5 +755,55 @@ class TuiSavedCopy(unittest.TestCase):
         )
 
 
+class TuiTimelineKeyContract(unittest.TestCase):
+    """The timeline step id wire word, named once on each side.
+
+    The server builder emits ``key`` (`timeline._step`); the Rust
+    model renames its `step` field to ``key`` with a `step` alias
+    for old saved copies. A rename on either side without the
+    other empties the Log ladder, so this pins both spellings and
+    parses a real builder document through the Rust shape.
+    """
+
+    def test_the_builder_emits_key_and_the_model_reads_key(self):
+        from korapy import timeline
+
+        self.assertEqual(timeline._step("filed", "done")["key"], "filed")
+        self.assertNotIn("step", timeline._step("filed", "done"))
+        model = (ROOT / "tui" / "src" / "model.rs").read_text(encoding="utf-8")
+        self.assertIn('rename = "key"', model)
+        self.assertIn('alias = "step"', model)
+        bundle = {
+            "ticket": {
+                "repo": "repo-a",
+                "number": 42,
+                "title": "Review the dashboard patch",
+                "state": "open",
+                "created_at": 1_794_086_336.0,
+                "updated_at": 1_794_091_336.0,
+                "close_reason": "",
+            },
+            "claim_at": 1_794_091_336.0,
+            "journal": [],
+            "agents": [],
+            "records": [],
+            "pull": None,
+            "checks": None,
+            "fix_threshold": "normal",
+            "ui_required": False,
+        }
+        doc = timeline.build_timeline(bundle, 1_794_091_436.0)
+        self.assertTrue(doc["steps"], "a builder document names steps")
+        for row in doc["steps"]:
+            with self.subTest(row=row):
+                self.assertIn("key", row)
+                self.assertNotIn("step", row)
+        import json
+
+        raw = json.loads(json.dumps(doc))
+        keys = [row["key"] for row in raw["steps"]]
+        self.assertEqual(keys, list(timeline.STEPS))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-host-1  data as of 19:42:16, 3 s old
+host-1  data as of 19:42:16, 3 s ago
 3 of 6 slots | 2 workers, 1 reviewer | proj-a 1, proj-b 1
 +- Agents (4) ----------+----------+---------+---------------------------------+
 | TICKET   | PROJECT    | ROLE     | RUNNING | TITLE                           |

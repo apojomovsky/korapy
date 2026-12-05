@@ -933,7 +933,7 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
             // The Log ladder fetches its timeline in `run_plain_log`
             // (this path has no client): 0 with the fallback ladder,
             // 1 with the unknown-ticket line, like the live path.
-            PlainView::Log(ref_) => match render::plain_log_lines(app, ascii, ref_, None) {
+            PlainView::Log(ref_) => match render::plain_log_lines(app, ascii, ref_, None, false) {
                 Some(lines) => return (lines.join("\n"), 0),
                 None => {
                     return (korapy_tui::popup::NO_LOG_YET.to_string(), 1);
@@ -1252,9 +1252,11 @@ fn run_plain_log(client: &Client, app: &App, ascii: bool, ref_: &str) -> i32 {
     };
     // One blocking fetch: `--plain` prints once and exits, so no
     // worker paces this. A miss or a failure falls back to step 1
-    // with the older-data note, never to invented steps.
+    // with the older-data note, never to invented steps. Bold reads
+    // only on a colour terminal: a pipe carries no escapes.
     let timeline = client.timeline(&repo, number).ok().flatten();
-    match render::plain_log_lines(app, ascii, ref_, timeline.as_ref()) {
+    let bold = std::io::stdout().is_terminal() && app.coloured();
+    match render::plain_log_lines(app, ascii, ref_, timeline.as_ref(), bold) {
         Some(lines) => {
             println!("{}", lines.join("\n"));
             0
@@ -2337,7 +2339,7 @@ mod tests {
             "the header names title and ref, got {text:?}"
         );
         assert!(
-            text.contains("Now now: Worker running, running the checks, started by loop"),
+            text.contains("Now: Worker running, running the checks, started by loop"),
             "the now line names the step, got {text:?}"
         );
         assert!(
@@ -2353,8 +2355,14 @@ mod tests {
             "a missing timeline reads the note, got {text:?}"
         );
         assert!(
-            text.contains("\u{1b}[1m"),
-            "the now step reads bold, got {text:?}"
+            !text.contains("\u{1b}"),
+            "a piped print carries no escapes, got {text:?}"
+        );
+        let bolded = korapy_tui::render::plain_log_lines(&app, false, "repo-a#41", None, true)
+            .expect("the ticket reads");
+        assert!(
+            bolded.iter().any(|line| line.contains("\u{1b}[1m")),
+            "the now step reads bold on a colour terminal, got {bolded:?}"
         );
         assert!(
             !text.contains("claim"),

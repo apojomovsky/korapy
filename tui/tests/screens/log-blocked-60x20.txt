@@ -1,20 +1,20 @@
-host-1  data as of 22:43:56, 3 s old
+host-1  data as of 22:43:56, 3 s ago
 ◆┏ ▲ Stuck repo-a#43  Summary [Log] Peek━━━━━━━━━━━━━━━━━━┓
 p┃Wait on the review round (repo-a#43)                    ┃
-┌┃project proj-a round 1 pull ? filed 1d01 ago            ┃┐
-│┃data as of 3 s old                                      ┃│
-├┃Now next: Ready, waiting: default branch red            ┃┤
-│┃STATE STEP WHEN FOR DETAIL                              ┃│
-│┃Filed ~21:43:56 1d01                                    ┃│
-└┃✓ done open                                             ┃┘
-┌┃Ready ~21:43:56 1d01                                    ┃┐
-│┃○ next waiting: default branch red                      ┃│
-├┃Taken by a worker ? ?                                   ┃┤
-│┃▲ waiting no worker yet                                 ┃│
-└┃Worker running ? ?                                      ┃┘
-┌┃▲ waiting no worker yet                                 ┃┐
-│┃Pull request ? ?                                        ┃│
-├┃? unknown no pull yet                                   ┃┤
-│┃↓ 12 more lines                                         ┃│
+┌┃project proj-a round 1 pull ? filed ? ago               ┃┐
+│┃data as of 3 s ago                                      ┃│
+├┃Now waiting: Ready, waiting: default branch red         ┃┤
+│┃loading timeline…                                       ┃│
+│┃STEP WHEN FOR                                           ┃│
+└┃STATE DETAIL                                            ┃┘
+┌┃Filed  ?  ?                                             ┃┐
+│┃? unknown  filed time not recorded                      ┃│
+├┃Ready  ?  ?                                             ┃┤
+│┃▲ waiting  waiting: default branch red                  ┃│
+└┃Taken by a worker  ?  ?                                 ┃┘
+┌┃○ next  no worker yet                                   ┃┐
+│┃Worker running  ?  ?                                    ┃│
+├┃○ next  no worker yet                                   ┃┤
+│┃↓ 14 more lines                                         ┃│
 └┗ Enter choose  y yank  Esc back  q close  ? help━━━━━━━━┛┘
 q Tab a j/k Enter y za / : r ?

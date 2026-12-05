@@ -19,6 +19,12 @@ pub const BODY_CAP: usize = 512 * 1024;
 pub const CONNECT_TIMEOUT_S: u64 = 3;
 /// Read timeout in seconds for every call (`--read-timeout-s`).
 pub const READ_TIMEOUT_S: u64 = 5;
+/// Read timeout for the timeline alone: the route builds the steps
+/// from the journal and the check rollup, which outlasts the 5 s
+/// snapshot budget on real tickets, so the Log tab waits longer
+/// here (with the loading mark and the snapshot ladder meanwhile)
+/// instead of falling back at once.
+pub const TIMELINE_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Connect timeout for every call.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(CONNECT_TIMEOUT_S);
 /// Read timeout for every call.
@@ -164,6 +170,15 @@ impl Client {
     }
 
     fn get(&self, path: &str, etag: Option<&str>) -> Result<RawResponse, ClientError> {
+        self.get_with_read_timeout(path, etag, self.read_timeout)
+    }
+
+    fn get_with_read_timeout(
+        &self,
+        path: &str,
+        etag: Option<&str>,
+        read_timeout: Duration,
+    ) -> Result<RawResponse, ClientError> {
         // Slow versus down splits on the connect: a refused or
         // unresolvable address never reached the server, while any
         // failure after TCP connected means the server is up but its
@@ -183,9 +198,7 @@ impl Client {
             .ok_or_else(|| ClientError::Down("no address".to_string()))?;
         let mut stream = TcpStream::connect_timeout(&sock, self.connect_timeout)
             .map_err(|e| ClientError::Down(e.to_string()))?;
-        stream
-            .set_read_timeout(Some(self.read_timeout))
-            .map_err(slow)?;
+        stream.set_read_timeout(Some(read_timeout)).map_err(slow)?;
         let host_header = self.addr.clone();
         let mut request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n"
@@ -336,7 +349,8 @@ impl Client {
             "/v1/timeline?repo={}&number={number}",
             Self::encode_query(repo)
         );
-        let (status, _, body) = self.get(&path, None)?;
+        let read_timeout = self.read_timeout.max(TIMELINE_READ_TIMEOUT);
+        let (status, _, body) = self.get_with_read_timeout(&path, None, read_timeout)?;
         match status {
             200 => {
                 let doc: TimelineDoc =
@@ -629,6 +643,20 @@ mod tests {
             .with_timeouts(Duration::from_secs(1), Duration::from_secs(2));
         assert_eq!(client.connect_timeout(), Duration::from_secs(1));
         assert_eq!(client.read_timeout(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_timeline_waits_past_the_snapshot_budget() {
+        // The timeline builds from the journal and the check rollup,
+        // past the 5 s snapshot budget on real tickets: its floor is
+        // 15 s, and an operator flag above it still wins.
+        assert_eq!(TIMELINE_READ_TIMEOUT, Duration::from_secs(15));
+        assert!(TIMELINE_READ_TIMEOUT > READ_TIMEOUT);
+        let client = Client::loopback("127.0.0.1:8420").unwrap();
+        assert_eq!(
+            client.read_timeout.max(TIMELINE_READ_TIMEOUT),
+            Duration::from_secs(15)
+        );
     }
 
     #[test]

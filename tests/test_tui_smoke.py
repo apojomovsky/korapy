@@ -629,8 +629,12 @@ class TuiSmoke(unittest.TestCase):
         self.assertIn("STATE", run.stdout)
         self.assertIn("Taken by a worker", run.stdout)
         self.assertIn("older data", run.stdout)
-        self.assertIn("\x1b[1m", run.stdout, "the now step reads bold")
+        self.assertNotIn("\x1b", run.stdout, "a piped print carries no escapes")
         self.assertNotIn("claim", run.stdout.lower())
+        ascii = plain("--plain", "--ascii", "log", "repo-a#42")
+        self.assertEqual(ascii.returncode, 0, f"ascii plain log exits 0: {ascii.stderr}")
+        self.assertNotIn("\x1b", ascii.stdout, "ascii piped carries no escapes")
+        self.assertNotIn("claim", ascii.stdout.lower())
         bad = plain("--plain", "log", "repo-a")
         self.assertEqual(bad.returncode, 4)
         missing = plain("--plain", "log", "repo-a#404")
@@ -651,46 +655,46 @@ class TuiSmoke(unittest.TestCase):
             "title": "Review the dashboard patch",
             "as_of": time.time(),
             "steps": [
-                {"step": "filed", "state": "done", "detail": "open"},
-                {"step": "ready", "state": "done", "detail": "no wait"},
+                {"key": "filed", "state": "done", "detail": "open"},
+                {"key": "ready", "state": "done", "detail": "no wait"},
                 {
-                    "step": "taken",
+                    "key": "taken",
                     "state": "done",
                     "detail": "claimed by worker 1",
                 },
                 {
-                    "step": "worker",
+                    "key": "worker",
                     "state": "now",
                     "detail": "worker 1 running",
                 },
                 {
-                    "step": "pull",
+                    "key": "pull",
                     "state": "done",
                     "detail": "pull 91 open",
                 },
                 {
-                    "step": "review",
+                    "key": "review",
                     "state": "now",
                     "detail": "waiting for review",
                 },
-                {"step": "fixes", "state": "now", "detail": "2 rounds"},
+                {"key": "fixes", "state": "now", "detail": "2 rounds"},
                 {
-                    "step": "fixes",
+                    "key": "fixes",
                     "state": "failed",
                     "detail": "round 1 of 2: 3 findings",
                 },
                 {
-                    "step": "ui_review",
+                    "key": "ui_review",
                     "state": "na",
                     "detail": "not required",
                 },
                 {
-                    "step": "checks",
+                    "key": "checks",
                     "state": "waiting",
                     "detail": "not read yet",
                 },
-                {"step": "merged", "state": "waiting", "detail": "open"},
-                {"step": "closed", "state": "waiting", "detail": "open"},
+                {"key": "merged", "state": "waiting", "detail": "open"},
+                {"key": "closed", "state": "waiting", "detail": "open"},
             ],
             "events": [
                 {
@@ -732,6 +736,7 @@ class TuiSmoke(unittest.TestCase):
         self.assertNotIn("UI review", run.stdout)
         self.assertNotIn("older data", run.stdout)
         self.assertNotIn("claim", run.stdout.lower())
+        self.assertNotIn("\x1b", run.stdout, "a piped print carries no escapes")
 
     def test_enter_on_a_stuck_item_shows_why_and_do(self):
         """Enter on a Stuck item opens its popup with why and do.

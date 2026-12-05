@@ -680,7 +680,7 @@ pub struct PeekResponse {
 /// Unknown fields are ignored; absent fields read as unknown.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct TimelineStep {
-    #[serde(default)]
+    #[serde(default, rename = "key", alias = "step")]
     pub step: String,
     #[serde(default)]
     pub state: String,
@@ -1041,6 +1041,29 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&unnamed).unwrap())
                 .expect("the unnamed error reads back");
         assert_eq!(back, Section::Error { error: None });
+    }
+
+    #[test]
+    fn a_timeline_doc_reads_the_server_key_shape() {
+        // The server sends `key` (`timeline._step`); `step` stays
+        // as an alias for old saved copies only.
+        let doc: TimelineDoc = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "ref": "repo-a#42",
+            "title": "Review the dashboard patch",
+            "as_of": 1_794_091_436.0,
+            "steps": [
+                {"key": "filed", "state": "done", "detail": "open"},
+                {"step": "ready", "state": "done", "detail": "no wait"},
+            ],
+            "events": [],
+            "truncated": false,
+        }))
+        .expect("both key and step read");
+        assert_eq!(doc.steps[0].step, "filed");
+        assert_eq!(doc.steps[1].step, "ready");
+        let value = serde_json::to_value(&doc).expect("timeline serializes");
+        assert_eq!(value["steps"][0]["key"], "filed");
     }
 
     #[test]

@@ -1297,6 +1297,14 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             return Vec::new();
         }
     }
+    // The scroll ceiling of the last drawn box: `G` lands on the
+    // real bottom offset and every motion clamps into it, so `G`
+    // then `k` moves up one line instead of sticking on a huge
+    // unclamped offset the draw silently clips.
+    let scroll_max = {
+        let ascii = crate::theme::resolve_ascii(app.ascii, app.ascii, app.auto_ascii);
+        crate::render::popup_max_scroll(app, ascii, app.home.view_width, app.home.view_height)
+    };
     match key {
         "j" | "Down" => {
             let total = popup_option_count(app);
@@ -1307,7 +1315,7 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 {
                     pop.option_idx = (pop.option_idx + count).min(total.saturating_sub(1));
                 } else {
-                    pop.scroll = pop.scroll.saturating_add(count);
+                    pop.scroll = pop.scroll.saturating_add(count).min(scroll_max);
                 }
             }
             Vec::new()
@@ -1321,20 +1329,20 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 {
                     pop.option_idx = pop.option_idx.saturating_sub(count);
                 } else {
-                    pop.scroll = pop.scroll.saturating_sub(count);
+                    pop.scroll = pop.scroll.saturating_sub(count).min(scroll_max);
                 }
             }
             Vec::new()
         }
         "Ctrl-d" | "PgDn" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_add(10 * count);
+                pop.scroll = pop.scroll.saturating_add(10 * count).min(scroll_max);
             }
             Vec::new()
         }
         "Ctrl-u" | "PgUp" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_sub(10 * count);
+                pop.scroll = pop.scroll.saturating_sub(10 * count).min(scroll_max);
             }
             Vec::new()
         }
@@ -1346,7 +1354,7 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         }
         "G" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = usize::MAX / 2;
+                pop.scroll = scroll_max;
             }
             Vec::new()
         }
@@ -3023,6 +3031,58 @@ mod tests {
             app.popup.as_ref().map(|pop| pop.tab),
             Some(popup::PopupTab::Log),
             "`L` jumps back to Log"
+        );
+    }
+
+    #[test]
+    fn g_then_k_moves_up_one_line_in_the_popup() {
+        // `G` clamps to the drawn box's maximum scroll, so `k`
+        // moves up one line from the bottom instead of sticking on
+        // an unclamped huge offset the draw silently clips.
+        let mut app = app_with_snapshot();
+        app.home.view_width = 60;
+        app.home.view_height = 20;
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(crate::model::Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            tickets: Some(crate::model::Section::Data(serde_json::json!([{
+                "repo": "repo-a",
+                "number": 38,
+                "title": "Dig out the slow test",
+                "project": "proj-a",
+                "stage": "working",
+                "round": 1,
+                "blocked_by": [],
+                "pull": null,
+                "since": 1_794_091_336.0,
+                "wait": null,
+            }]))),
+            ..Default::default()
+        });
+        assert_eq!(
+            press(&mut app, "L").len(),
+            1,
+            "`L` opens the Log tab and parks its fetch"
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Log)
+        );
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        let bottom = app.popup.as_ref().map(|pop| pop.scroll).unwrap_or(0);
+        assert!(bottom > 0, "the Log tab overflows 60x20, got {bottom}");
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(bottom.saturating_sub(1)),
+            "`k` moves up one line from `G`"
         );
     }
 
@@ -4806,7 +4866,7 @@ mod tests {
 
     #[test]
     fn the_down_footer_keeps_counting_while_data_ages() {
-        // Data 40 s old reads 40 s old, and the down age keeps
+        // Data 40 s ago reads 40 s ago, and the down age keeps
         // counting across ticks: the age always derives from the
         // snapshot's own `now`, never from the tick itself.
         let mut app = app_with_now(1000.0);

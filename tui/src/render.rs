@@ -955,6 +955,7 @@ fn log_rows(
     facts: &crate::logtab::TicketFacts,
     timeline: Option<&crate::model::TimelineDoc>,
     failed: bool,
+    loading: bool,
     ascii: bool,
     inner: usize,
 ) -> Vec<(String, Vec<crate::table::ToneSpan>)> {
@@ -983,7 +984,6 @@ fn log_rows(
             &facts.project,
             facts.round_known.then_some(facts.round),
             facts.pull,
-            facts.since,
             now,
             age_s,
         ),
@@ -1014,18 +1014,36 @@ fn log_rows(
         header.push(line);
     }
     let mut rows: Vec<(String, Vec<ToneSpan>)> = Vec::new();
+    // Every non-ladder row is pre-wrapped to the inner width here
+    // with its spans clipped to the first chunk; the ladder rows
+    // below already fit `inner` from `ladder_lines`, so they pass
+    // through untouched and their column padding survives.
+    let wrap_w = inner.min(u16::MAX as usize) as u16;
+    let push_wrapped =
+        |text: String, spans: Vec<ToneSpan>, rows: &mut Vec<(String, Vec<ToneSpan>)>| {
+            let mut first = true;
+            for chunk in wrap_detail_line(&text, wrap_w, ascii) {
+                let keep = if first {
+                    clip_spans(&spans, &chunk)
+                } else {
+                    Vec::new()
+                };
+                first = false;
+                rows.push((chunk, keep));
+            }
+        };
     for (index, line) in header.iter().enumerate() {
         let spans = if index + 1 == header.len() {
             age_span.clone()
         } else {
             Vec::new()
         };
-        rows.push((line.clone(), spans));
+        push_wrapped(line.clone(), spans, &mut rows);
     }
     if let Some(current) = crate::logtab::now_step(&steps) {
         let line = crate::logtab::now_line(&steps);
         let start = "Now ".len();
-        rows.push((
+        push_wrapped(
             line,
             vec![ToneSpan {
                 start,
@@ -1033,13 +1051,19 @@ fn log_rows(
                 tone: current.state.tone(),
                 bold: current.state.bold(),
             }],
-        ));
+            &mut rows,
+        );
     }
     // The older-data note rides above the ladder, never below
-    // the fold: a failed fetch must read on the first screen.
+    // the fold: a failed fetch must read on the first screen. While
+    // a fetch is still in flight the snapshot ladder reads meanwhile
+    // with a loading mark, never a blank tab.
+    if loading && timeline.is_none() {
+        push_wrapped("loading timeline…".to_string(), Vec::new(), &mut rows);
+    }
     if failed {
         let line = "older data (timeline unavailable)".to_string();
-        rows.push((
+        push_wrapped(
             line.clone(),
             vec![ToneSpan {
                 start: 0,
@@ -1047,14 +1071,15 @@ fn log_rows(
                 tone: crate::theme::Tone::Warn,
                 bold: false,
             }],
-        ));
+            &mut rows,
+        );
     }
     for line in crate::logtab::ladder_lines(&steps, inner, ascii) {
         rows.push((line.text, line.spans));
     }
     if let Some(doc) = timeline {
         for line in crate::logtab::render_events(doc, inner, ascii, facts.tz_offset_s) {
-            rows.push((line, Vec::new()));
+            push_wrapped(line, Vec::new(), &mut rows);
         }
     }
     rows
@@ -1091,23 +1116,24 @@ fn popup_log(app: &App, ascii: bool, term_w: usize) -> (Vec<HelpLine>, Vec<HelpL
         None => return none(),
     };
     let inner = popup::popup_width(term_w).saturating_sub(2).max(1);
-    let rows = log_rows(app, &facts, log.doc.as_ref(), log.failed, ascii, inner);
-    // Pre-wrap to the inner width with the spans on the first
-    // chunk: state cells open their rows, so the first chunk always
-    // carries them whole and the rest read plain.
-    let mut body = Vec::new();
-    for (text, spans) in rows {
-        let mut first = true;
-        for chunk in wrap_detail_line(&text, inner as u16, ascii) {
-            let keep = if first {
-                clip_spans(&spans, &chunk)
-            } else {
-                Vec::new()
-            };
-            first = false;
-            body.push(HelpLine::log_row(chunk, keep));
-        }
-    }
+    let loading = log.inflight && log.doc.is_none();
+    let rows = log_rows(
+        app,
+        &facts,
+        log.doc.as_ref(),
+        log.failed,
+        loading,
+        ascii,
+        inner,
+    );
+    // The rows already fit `inner` (`log_rows` pre-wraps the prose
+    // and `ladder_lines` fits the table), so they pass straight
+    // through: rewrapping here would split the padded columns on
+    // spaces and garble the table.
+    let body = rows
+        .into_iter()
+        .map(|(text, spans)| HelpLine::log_row(text, spans))
+        .collect();
     (body, Vec::new())
 }
 
@@ -2005,6 +2031,67 @@ fn recommended_span(line: &str, ascii: bool) -> Vec<crate::table::ToneSpan> {
     }
 }
 
+/// The popup's wrapped body rows plus its pinned footer for the
+/// drawn box: the draw path and the scroll ceiling share this, so
+/// keys and paint never disagree on the row count.
+fn popup_wrapped(app: &App, ascii: bool, width: usize) -> (Vec<HelpLine>, Vec<HelpLine>) {
+    let Some(pop) = app.popup.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    // The wrap width is the drawn box inner width, never the
+    // terminal: the box is narrower than the terminal, so wrapping
+    // at the terminal would truncate long lines with a mark
+    // instead of wrapping them. The width reads from the popup
+    // module alone, the one place sizing the box.
+    let wrap_w = popup::popup_width(width).saturating_sub(2).max(1);
+    let (body_lines, pinned) = popup_body(app, ascii, width, pop.tab);
+    // Wrap keeping the help key-row flags, so the spans land on the
+    // wrapped rows. Non-help rows draw plain (the recommended option
+    // excepted), so their flags never reach the painter.
+    let mut wrapped: Vec<HelpLine> = Vec::new();
+    for line in &body_lines {
+        if line.nowrap {
+            // The Log tab rows arrive pre-wrapped to the inner
+            // width with their state spans aligned: never rewrap
+            // them, or the padding and the spans would drift apart.
+            wrapped.push(line.clone());
+            continue;
+        }
+        let rows = wrap_detail_line(&line.text, wrap_w as u16, ascii);
+        if rows.is_empty() {
+            wrapped.push(HelpLine::prose(String::new()));
+        }
+        for row in rows {
+            wrapped.push(HelpLine {
+                text: row,
+                key_row: line.key_row,
+                spans: Vec::new(),
+                nowrap: false,
+            });
+        }
+    }
+    if wrapped.is_empty() {
+        wrapped.push(HelpLine::prose(String::new()));
+    }
+    (wrapped, pinned)
+}
+
+/// The popup scroll ceiling for the drawn box: the wrapped body
+/// rows past the visible body rows. The key handlers clamp to
+/// this, so `G` lands on a real bottom offset and `k` moves up
+/// from it instead of sticking on an unclamped huge offset.
+pub(crate) fn popup_max_scroll(app: &App, ascii: bool, width: usize, height: usize) -> usize {
+    if app.popup.is_none() {
+        return 0;
+    }
+    let (wrapped, pinned) = popup_wrapped(app, ascii, width);
+    let content_h = wrapped.len() + pinned.len() + usize::from(!pinned.is_empty());
+    let (_, _, _, h) = popup::popup_rect(width, height, content_h);
+    let pinned_h = pinned.len() + usize::from(!pinned.is_empty());
+    let body_h = (h as u16).saturating_sub(2).saturating_sub(pinned_h as u16);
+    wrapped.len().saturating_sub(body_h as usize)
+}
+
 /// Draw the Enter popup over a dimmed Home, plus the toast box above
 /// it when one reads. Never covering row 0; skipped sizing mirrors
 /// the popup module so draw and state agree.
@@ -2043,35 +2130,7 @@ fn draw_popup_overlay(
         rows + pinned.len() + usize::from(!pinned.is_empty())
     };
     let content_h = height_for(pop.tab);
-    let (body_lines, pinned) = popup_body(app, ascii, width as usize, pop.tab);
-    // Wrap keeping the help key-row flags, so the spans land on the
-    // wrapped rows. Non-help rows draw plain (the recommended option
-    // excepted), so their flags never reach the painter.
-    let mut wrapped: Vec<HelpLine> = Vec::new();
-    for line in &body_lines {
-        if line.nowrap {
-            // The Log tab rows arrive pre-wrapped to the inner
-            // width with their state spans aligned: never rewrap
-            // them, or the padding and the spans would drift apart.
-            wrapped.push(line.clone());
-            continue;
-        }
-        let rows = wrap_detail_line(&line.text, wrap_w as u16, ascii);
-        if rows.is_empty() {
-            wrapped.push(HelpLine::prose(String::new()));
-        }
-        for row in rows {
-            wrapped.push(HelpLine {
-                text: row,
-                key_row: line.key_row,
-                spans: Vec::new(),
-                nowrap: false,
-            });
-        }
-    }
-    if wrapped.is_empty() {
-        wrapped.push(HelpLine::prose(String::new()));
-    }
+    let (wrapped, pinned) = popup_wrapped(app, ascii, width as usize);
     // Visible body rows honour the scroll; the pinned footer never
     // scrolls and the more-lines marker reads above it. The rect is
     // the popup module's single geometry, never recomputed here.
@@ -2468,17 +2527,21 @@ pub fn plain_log_lines(
     ascii: bool,
     ref_: &str,
     timeline: Option<&crate::model::TimelineDoc>,
+    bold: bool,
 ) -> Option<Vec<String>> {
     let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
     let snapshot = app.snapshot.as_ref()?;
     let (repo, number) = crate::logtab::parse_ref(ref_)?;
     let facts = crate::logtab::facts_from_snapshot(snapshot, &repo, number)?;
     let failed = timeline.is_none();
-    let rows = log_rows(app, &facts, timeline, failed, ascii, usize::MAX);
+    // The bold current step reads only where the caller allows it: a
+    // pipe (or NO_COLOR) carries no escapes, like plain Home and
+    // plain Agents.
+    let rows = log_rows(app, &facts, timeline, failed, false, ascii, usize::MAX);
     Some(
         rows.into_iter()
             .map(|(text, spans)| {
-                if spans.iter().any(|span| span.bold) {
+                if bold && spans.iter().any(|span| span.bold) {
                     format!("\u{1b}[1m{text}\u{1b}[0m")
                 } else {
                     text
@@ -3332,7 +3395,7 @@ mod tests {
         let line = footer_line(&app);
         assert!(line.contains("host-1"), "footer names the host");
         assert!(
-            line.contains("data as of 19:42:16, 3 s old"),
+            line.contains("data as of 19:42:16, 3 s ago"),
             "footer names the as-of read and its age, got {line:?}"
         );
         app.footer = Some(Footer::Ok {
@@ -3340,8 +3403,8 @@ mod tests {
             read_s: None,
         });
         assert!(
-            footer_line(&app).contains("40 s old"),
-            "data 40 s old reads 40 s old"
+            footer_line(&app).contains("40 s ago"),
+            "data 40 s ago reads 40 s ago"
         );
     }
 
@@ -3450,7 +3513,7 @@ mod tests {
         });
         let line = footer_line(&app);
         assert!(
-            line.contains("data as of 19:42:16, 3 s old") && line.contains(&warning),
+            line.contains("data as of 19:42:16, 3 s ago") && line.contains(&warning),
             "warning keeps the as-of line beside it, got {line:?}"
         );
     }
@@ -4027,7 +4090,7 @@ mod tests {
         let text: Vec<String> = body.into_iter().map(|line| line.text).collect();
         let joined = text.join("\n");
         assert!(
-            joined.contains("taken by a worker, started by worker 1"),
+            joined.contains("taken by worker 1"),
             "the taken step rewords the server claim, got {joined:?}"
         );
         assert!(
@@ -4219,7 +4282,7 @@ mod tests {
     }
 
     /// One Home screen through the real draw path: the fixture
-    /// app (a live read, 3 s old) at a size and glyph set. Ended
+    /// app (a live read, 3 s ago) at a size and glyph set. Ended
     /// rows unfold so every status word the fixture sends reaches a
     /// cell, unless the screen stores the folded state the binary
     /// shows at start; each visible cell asserts its glyph beside
@@ -4342,12 +4405,12 @@ mod tests {
             );
         }
         assert!(
-            text.contains("data as of 19:42:16, 3 s old"),
+            text.contains("data as of 19:42:16, 3 s ago"),
             "{name}: freshness from the snapshot now, got {text:?}"
         );
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
-            "data as of 19:42:16, 3 s old",
+            "data as of 19:42:16, 3 s ago",
         ] {
             let head = truncate_line(marker, width, ascii);
             if shown.contains(&head) {
@@ -4485,7 +4548,7 @@ mod tests {
     }
 
     /// One Decision detail screen through the real draw path: the
-    /// fixture app (a live read, 3 s old) with the decision open, at
+    /// fixture app (a live read, 3 s ago) with the decision open, at
     /// a size. The buffer is the same `draw_home` the main loop
     /// calls, so the pinned screens show what the terminal shows. The
     /// detail carries no glyphs, so the unicode render is already
@@ -4594,7 +4657,7 @@ mod tests {
     }
 
     /// One Enter popup through the real draw path: the fixture app
-    /// (a live read, 3 s old) with `Enter` pressed on the cursor
+    /// (a live read, 3 s ago) with `Enter` pressed on the cursor
     /// item, at a size. The buffer is the same `draw_home` the main
     /// loop calls, so the pinned screens show what the terminal
     /// shows: the popup centred over a dimmed Home that never
@@ -6332,7 +6395,7 @@ mod tests {
     }
 
     /// One Agents screen through the real draw path: the fixture
-    /// app (a live read, 3 s old) with the table open, at a size and
+    /// app (a live read, 3 s ago) with the table open, at a size and
     /// glyph set. The buffer is the same `draw_home` the main loop
     /// calls, so the pinned screens show what the terminal shows.
     /// Stored under `tests/screens/` beside the Home matrix; the
@@ -7063,7 +7126,7 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(
-            first.starts_with("host-1  data as of 19:42:16, 3 s old"),
+            first.starts_with("host-1  data as of 19:42:16, 3 s ago"),
             "the as-of title redraws, got {first:?}"
         );
         assert!(
@@ -7223,7 +7286,7 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(
-            first.starts_with("host-1  data as of 19:42:16, 3 s old"),
+            first.starts_with("host-1  data as of 19:42:16, 3 s ago"),
             "the as-of title redraws, got {first:?}"
         );
         assert!(
@@ -7416,7 +7479,7 @@ mod tests {
         // working on the tables.
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
-            "data as of 19:42:16, 3 s old",
+            "data as of 19:42:16, 3 s ago",
             "Needs you",
             "Running now",
         ] {
@@ -7600,7 +7663,7 @@ mod tests {
         // selection keep working on the tables.
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
-            "data as of 19:42:16, 3 s old",
+            "data as of 19:42:16, 3 s ago",
             "Running now",
             "Limits",
         ] {
@@ -7800,7 +7863,7 @@ mod tests {
         let text = lines.join("\n");
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
-            "data as of 19:42:16, 3 s old",
+            "data as of 19:42:16, 3 s ago",
             "Needs you (7)",
             "Running now",
             "repo-a#41",
@@ -8601,7 +8664,7 @@ mod tests {
         );
         let out = rendered(&terminal);
         assert!(
-            out.contains("10 s old"),
+            out.contains("10 s ago"),
             "a tick redraws the as-of age, got {out:?}"
         );
     }

@@ -231,7 +231,7 @@ pub fn reword_claimed(text: &str) -> String {
         return "no worker yet".to_string();
     }
     if let Some(rest) = text.strip_prefix("claimed by ") {
-        return format!("taken by a worker, started by {rest}");
+        return format!("taken by {rest}");
     }
     let out = text
         .replace("gave up, claim released", "gave up, worker released")
@@ -407,37 +407,30 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
         None => "?".to_string(),
     };
     let worker = worker_of(facts);
-    let taken = worker.and_then(|agent| agent.started_at).is_some();
     let past_queue = !matches!(facts.stage.as_str(), "queued" | "blocked" | "");
+    let queued = matches!(facts.stage.as_str(), "queued" | "blocked");
+    let working = facts.stage == "working";
     let has_pull = facts.pull.is_some();
     let past_review = matches!(facts.stage.as_str(), "fixing" | "shipping" | "merged");
     let in_review = facts.stage == "in review";
+    let fixing = facts.stage == "fixing";
+    let shipping = facts.stage == "shipping";
     let done_stage = facts.stage == "merged";
 
     let mut steps = Vec::new();
-    // Filed: done while the tracker filed time reads.
-    match facts.since {
-        Some(_) => steps.push(Step {
-            id: "filed",
-            name: step_name("filed"),
-            state: StepState::Done,
-            when: when_of(facts.since),
-            for_dur: for_open(facts.since),
-            detail: "open".to_string(),
-            sub: Vec::new(),
-        }),
-        None => steps.push(Step {
-            id: "filed",
-            name: step_name("filed"),
-            state: StepState::Unknown,
-            when: "?".to_string(),
-            for_dur: "?".to_string(),
-            detail: "filed time not recorded".to_string(),
-            sub: Vec::new(),
-        }),
-    }
-    // Ready: done once the ticket left the queue; waiting names the
-    // wait, the hold or the blockers.
+    // Filed: the snapshot never names the filed time (`since` is
+    // when the ticket entered its current stage), so step 1 always
+    // reads unknown here; the timeline names the real filed time.
+    steps.push(Step {
+        id: "filed",
+        name: step_name("filed"),
+        state: StepState::Unknown,
+        when: "?".to_string(),
+        for_dur: "?".to_string(),
+        detail: "filed time not recorded".to_string(),
+        sub: Vec::new(),
+    });
+    // Ready: the wait, the hold or the blockers behind the stall.
     let mut ready_reason = String::new();
     if !facts.wait.is_empty() {
         ready_reason = facts.wait.clone();
@@ -451,21 +444,11 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             .collect();
         ready_reason = format!("blocked by {}", blockers.join(", "));
     }
-    if taken || (past_queue && has_pull) || (past_queue && facts.stage != "working") {
-        steps.push(Step {
-            id: "ready",
-            name: step_name("ready"),
-            state: StepState::Done,
-            when: when_of(facts.since),
-            for_dur: for_open(facts.since),
-            detail: if ready_reason.is_empty() {
-                "no wait".to_string()
-            } else {
-                format!("first wait: {ready_reason}")
-            },
-            sub: Vec::new(),
-        });
-    } else if !ready_reason.is_empty() || matches!(facts.stage.as_str(), "queued" | "blocked") {
+    // Ready: the stall reads on this step with its reason while the
+    // ticket queues; past the queue the wait is history. Times read
+    // `?`: `since` names the current stage's entry, never the ready
+    // time.
+    if queued {
         let detail = if ready_reason.is_empty() {
             "waiting".to_string()
         } else {
@@ -475,9 +458,23 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             id: "ready",
             name: step_name("ready"),
             state: StepState::Waiting,
-            when: when_of(facts.since),
-            for_dur: for_open(facts.since),
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
             detail,
+            sub: Vec::new(),
+        });
+    } else if past_queue {
+        steps.push(Step {
+            id: "ready",
+            name: step_name("ready"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: if ready_reason.is_empty() {
+                "no wait".to_string()
+            } else {
+                format!("first wait: {ready_reason}")
+            },
             sub: Vec::new(),
         });
     } else {
@@ -485,7 +482,7 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             id: "ready",
             name: step_name("ready"),
             state: StepState::Unknown,
-            when: when_of(facts.since),
+            when: "?".to_string(),
             for_dur: "?".to_string(),
             detail: "not seen yet".to_string(),
             sub: Vec::new(),
@@ -514,23 +511,42 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
                 sub: Vec::new(),
             });
         }
+        // The stage proves the take past the queue even when the
+        // worker row is gone; while queued the take is plain future
+        // (next), never the waiting step.
+        None if past_queue => steps.push(Step {
+            id: "taken",
+            name: step_name("taken"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "taken by a worker".to_string(),
+            sub: Vec::new(),
+        }),
+        None if queued => steps.push(Step {
+            id: "taken",
+            name: step_name("taken"),
+            state: StepState::Next,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no worker yet".to_string(),
+            sub: Vec::new(),
+        }),
         None => steps.push(Step {
             id: "taken",
             name: step_name("taken"),
-            state: if done_stage {
-                StepState::Skipped
-            } else {
-                StepState::Waiting
-            },
+            state: StepState::Unknown,
             when: "?".to_string(),
             for_dur: "?".to_string(),
             detail: "no worker yet".to_string(),
             sub: Vec::new(),
         }),
     }
-    // Worker running: the live row's state and activity.
+    // Worker running: the live row's state and activity while the
+    // ticket works; past that the work is history even when the row
+    // reads failed or is gone.
     match worker {
-        Some(agent) => {
+        Some(agent) if working => {
             let by = if agent.started_by.is_empty() {
                 String::new()
             } else {
@@ -572,21 +588,60 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
                 }),
             }
         }
+        Some(agent) => {
+            let by = if agent.started_by.is_empty() {
+                String::new()
+            } else {
+                format!(", started by {}", agent.started_by)
+            };
+            let doing = crate::render::clean(&agent.activity);
+            let doing = if doing.is_empty() {
+                "·".to_string()
+            } else {
+                doing
+            };
+            steps.push(Step {
+                id: "worker",
+                name: step_name("worker"),
+                state: StepState::Done,
+                when: when_of(agent.started_at),
+                for_dur: "?".to_string(),
+                detail: format!("worker {} ({doing}){by}", agent.status),
+                sub: Vec::new(),
+            });
+        }
+        // The stage proves the work past the queue even when the
+        // worker row is gone; while queued the run is plain future.
+        None if past_queue => steps.push(Step {
+            id: "worker",
+            name: step_name("worker"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "worker finished".to_string(),
+            sub: Vec::new(),
+        }),
+        None if queued => steps.push(Step {
+            id: "worker",
+            name: step_name("worker"),
+            state: StepState::Next,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no worker yet".to_string(),
+            sub: Vec::new(),
+        }),
         None => steps.push(Step {
             id: "worker",
             name: step_name("worker"),
-            state: if done_stage {
-                StepState::Skipped
-            } else {
-                StepState::Waiting
-            },
+            state: StepState::Unknown,
             when: "?".to_string(),
             for_dur: "?".to_string(),
             detail: "no worker yet".to_string(),
             sub: Vec::new(),
         }),
     }
-    // Pull request: done while a pull number reads.
+    // Pull request: done while a pull number reads. Times read
+    // `?`: the snapshot carries no pull clock, only the number.
     match facts.pull {
         Some(number) => steps.push(Step {
             id: "pull",
@@ -594,17 +649,47 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             state: StepState::Done,
             when: "?".to_string(),
             for_dur: "?".to_string(),
-            detail: format!("pull {number}"),
+            detail: if done_stage {
+                format!("pull {number} merged")
+            } else {
+                format!("pull {number}")
+            },
+            sub: Vec::new(),
+        }),
+        // The stage proves the pull past review even when its
+        // number never reached the snapshot; while working or queued
+        // it is plain future, never the waiting step.
+        None if done_stage => steps.push(Step {
+            id: "pull",
+            name: step_name("pull"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "merged".to_string(),
+            sub: Vec::new(),
+        }),
+        None if past_review || in_review => steps.push(Step {
+            id: "pull",
+            name: step_name("pull"),
+            state: StepState::Done,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "pull open".to_string(),
+            sub: Vec::new(),
+        }),
+        None if working || queued => steps.push(Step {
+            id: "pull",
+            name: step_name("pull"),
+            state: StepState::Next,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "no pull yet".to_string(),
             sub: Vec::new(),
         }),
         None => steps.push(Step {
             id: "pull",
             name: step_name("pull"),
-            state: if past_queue || past_review || done_stage {
-                StepState::Waiting
-            } else {
-                StepState::Unknown
-            },
+            state: StepState::Unknown,
             when: "?".to_string(),
             for_dur: "?".to_string(),
             detail: "no pull yet".to_string(),
@@ -632,11 +717,11 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             detail: "reviewed".to_string(),
             sub: Vec::new(),
         });
-    } else if has_pull {
+    } else if working && has_pull {
         steps.push(Step {
             id: "review",
             name: step_name("review"),
-            state: StepState::Waiting,
+            state: StepState::Next,
             when: "?".to_string(),
             for_dur: "?".to_string(),
             detail: "waiting for review".to_string(),
@@ -654,8 +739,10 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
         });
     }
     // Fix rounds: the round count the ticket row names; per-round
-    // rows need the timeline, so step 1 names only the count.
-    if facts.stage == "fixing" {
+    // rows need the timeline, so step 1 names only the count. Past
+    // rounds in review are history (done): the review itself is the
+    // live step, never two nows at once.
+    if fixing {
         steps.push(Step {
             id: "fixes",
             name: step_name("fixes"),
@@ -665,7 +752,7 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             detail: round_detail(facts),
             sub: Vec::new(),
         });
-    } else if past_review || done_stage {
+    } else if (in_review && facts.round_known && facts.round > 0) || past_review || done_stage {
         steps.push(Step {
             id: "fixes",
             name: step_name("fixes"),
@@ -675,21 +762,21 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             detail: round_detail(facts),
             sub: Vec::new(),
         });
-    } else if in_review && facts.round_known && facts.round > 0 {
+    } else if in_review {
         steps.push(Step {
             id: "fixes",
             name: step_name("fixes"),
-            state: StepState::Now,
+            state: StepState::Unknown,
             when: "?".to_string(),
             for_dur: "?".to_string(),
-            detail: round_detail(facts),
+            detail: "no fix rounds yet".to_string(),
             sub: Vec::new(),
         });
     } else if has_pull {
         steps.push(Step {
             id: "fixes",
             name: step_name("fixes"),
-            state: StepState::Waiting,
+            state: StepState::Next,
             when: "?".to_string(),
             for_dur: "?".to_string(),
             detail: "no review rounds yet".to_string(),
@@ -706,12 +793,10 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             sub: Vec::new(),
         });
     }
-    // Checks green: the activity names checks while a worker waits
-    // on them; the rollup itself needs the timeline.
-    let checks_wait = worker
-        .map(|agent| agent.activity.to_lowercase().contains("check"))
-        .unwrap_or(false);
-    if done_stage {
+    // Checks green: the snapshot never names the check rollup, so
+    // step 1 never guesses it from the activity text; the timeline
+    // names the real rollup.
+    if done_stage || shipping {
         steps.push(Step {
             id: "checks",
             name: step_name("checks"),
@@ -721,24 +806,11 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             detail: "passing".to_string(),
             sub: Vec::new(),
         });
-    } else if checks_wait {
-        let doing = worker
-            .map(|agent| crate::render::clean(&agent.activity))
-            .unwrap_or_default();
-        steps.push(Step {
-            id: "checks",
-            name: step_name("checks"),
-            state: StepState::Now,
-            when: "?".to_string(),
-            for_dur: "?".to_string(),
-            detail: doing,
-            sub: Vec::new(),
-        });
     } else if has_pull {
         steps.push(Step {
             id: "checks",
             name: step_name("checks"),
-            state: StepState::Waiting,
+            state: StepState::Next,
             when: "?".to_string(),
             for_dur: "?".to_string(),
             detail: "not read yet".to_string(),
@@ -756,7 +828,8 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
         });
     }
     // Approved: done past review; the approver needs the timeline.
-    if done_stage || facts.stage == "shipping" {
+    // Awaiting approval is plain future, never the waiting step.
+    if done_stage || shipping {
         steps.push(Step {
             id: "approved",
             name: step_name("approved"),
@@ -770,7 +843,7 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
         steps.push(Step {
             id: "approved",
             name: step_name("approved"),
-            state: StepState::Waiting,
+            state: StepState::Next,
             when: "?".to_string(),
             for_dur: "?".to_string(),
             detail: "not approved yet".to_string(),
@@ -787,7 +860,8 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             sub: Vec::new(),
         });
     }
-    // Merged: done on the merged stage.
+    // Merged: done on the merged stage; shipping waits on the
+    // merge itself, everything earlier plain future.
     if done_stage {
         let detail = match facts.pull {
             Some(number) => format!("pull {number} merged"),
@@ -802,11 +876,21 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             detail,
             sub: Vec::new(),
         });
-    } else if has_pull {
+    } else if shipping {
         steps.push(Step {
             id: "merged",
             name: step_name("merged"),
             state: StepState::Waiting,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "not merged yet".to_string(),
+            sub: Vec::new(),
+        });
+    } else if has_pull {
+        steps.push(Step {
+            id: "merged",
+            name: step_name("merged"),
+            state: StepState::Next,
             when: "?".to_string(),
             for_dur: "?".to_string(),
             detail: "not merged yet".to_string(),
@@ -831,19 +915,27 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
         state: StepState::Unknown,
         when: "?".to_string(),
         for_dur: "?".to_string(),
-        detail: "open".to_string(),
+        detail: "close not recorded".to_string(),
         sub: Vec::new(),
     });
-    // The first waiting step is the next one: an open ticket always
-    // names where it stands. The same promotion the server applies
-    // (`build_timeline` turns its first waiting row into next), so
-    // the step-1 ladder and the timeline ladder name the same step
-    // and the tab can switch sources without reordering states.
-    if !done_stage {
-        for step in &mut steps {
-            if step.state == StepState::Waiting {
+    // Exactly one current step: the first live, failing, waiting or
+    // upcoming row. Earlier rows are history (done or unknown); a
+    // later live or waiting row drops to plain future (next), so
+    // only the current row ever carries the accent or bold and the
+    // blocked reason stays on the step that waits.
+    let current = steps
+        .iter()
+        .position(|step| {
+            matches!(
+                step.state,
+                StepState::Now | StepState::Failed | StepState::Waiting | StepState::Next
+            )
+        })
+        .or_else(|| steps.iter().rposition(|step| step.state == StepState::Done));
+    if let Some(at) = current {
+        for (index, step) in steps.iter_mut().enumerate() {
+            if index != at && matches!(step.state, StepState::Now | StepState::Waiting) {
                 step.state = StepState::Next;
-                break;
             }
         }
     }
@@ -952,17 +1044,24 @@ pub fn now_step(steps: &[Step]) -> Option<&Step> {
         })
 }
 
-/// The `Now <state>: <step>, <reason>` line.
+/// The `Now <state>: <step>, <reason>` line. The live step reads
+/// without its state word (`Now: Worker running, ...`): `Now now:`
+/// repeats itself.
 pub fn now_line(steps: &[Step]) -> String {
     match now_step(steps) {
+        Some(step) if step.state == StepState::Now => {
+            format!("Now: {}, {}", step.name, step.detail)
+        }
         Some(step) => format!("Now {}: {}, {}", step.state.word(), step.name, step.detail),
         None => "Now unknown: no steps".to_string(),
     }
 }
 
 /// The header: title, project, round, pull number, time since filed
-/// and the `data as of` age.
-pub fn header_lines(facts: &TicketFacts, now: f64, age_s: u64) -> Vec<String> {
+/// and the `data as of` age. The filed age always reads `?`: the
+/// snapshot never names the filed time, only the current stage's
+/// entry, so step 1 never prints it as filed.
+pub fn header_lines(facts: &TicketFacts, _now: f64, age_s: u64) -> Vec<String> {
     let mut lines = Vec::new();
     let title = crate::render::clean(&facts.title);
     lines.push(format!("{} ({}#{})", title, facts.repo, facts.number));
@@ -974,23 +1073,20 @@ pub fn header_lines(facts: &TicketFacts, now: f64, age_s: u64) -> Vec<String> {
         Some(number) => meta.push_str(&format!("  pull {number}")),
         None => meta.push_str("  pull ?"),
     }
-    let since = match facts.since {
-        Some(since) => crate::agents_view::format_running(Some(since), Some(now)),
-        None => "?".to_string(),
-    };
-    meta.push_str(&format!("  filed {since} ago"));
+    meta.push_str("  filed ? ago");
     lines.push(meta);
     lines.push(format!("data as of {}", crate::words::age_old(age_s)));
     lines
 }
 
-/// The header from a timeline document.
+/// The header from a timeline document. The filed age reads the
+/// timeline's own filed step, never the snapshot's stage-entry
+/// stamp, so the two sources never disagree on the clock.
 pub fn timeline_header_lines(
     doc: &crate::model::TimelineDoc,
     project: &str,
     round: Option<u64>,
     pull: Option<u64>,
-    since: Option<f64>,
     now: f64,
     age_s: u64,
 ) -> Vec<String> {
@@ -1006,8 +1102,13 @@ pub fn timeline_header_lines(
         Some(number) => meta.push_str(&format!("  pull {number}")),
         None => meta.push_str("  pull ?"),
     }
-    let filed = match since {
-        Some(since) => crate::agents_view::format_running(Some(since), Some(now)),
+    let filed_at = doc
+        .steps
+        .iter()
+        .find(|row| row.step == "filed")
+        .and_then(|row| row.at);
+    let filed = match filed_at {
+        Some(at) => crate::agents_view::format_running(Some(at), Some(now)),
         None => "?".to_string(),
     };
     meta.push_str(&format!("  filed {filed} ago"));
@@ -1255,10 +1356,18 @@ fn fold_detail(detail: &str, width: usize) -> Vec<String> {
 }
 
 fn ladder_lines_narrow(steps: &[Step], ascii: bool) -> Vec<LadderLine> {
-    let mut lines = vec![LadderLine {
-        text: "STATE STEP WHEN FOR DETAIL".to_string(),
-        spans: Vec::new(),
-    }];
+    // The header mirrors the two-line rows below: when and for
+    // beside the step name, the state cell and detail beneath.
+    let mut lines = vec![
+        LadderLine {
+            text: "STEP WHEN FOR".to_string(),
+            spans: Vec::new(),
+        },
+        LadderLine {
+            text: "STATE DETAIL".to_string(),
+            spans: Vec::new(),
+        },
+    ];
     for step in steps {
         lines.push(LadderLine {
             text: format!("{}  {}  {}", step.name, step.when, step.for_dur),
@@ -1380,16 +1489,25 @@ mod tests {
     fn running_shape_marks_worker_now_and_pull_unknown() {
         let steps = ladder_from_facts(&running_facts(), 1_794_091_436.0);
         let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
-        assert_eq!(by_id("filed").state, StepState::Done);
+        // The snapshot never names the filed time, so Filed reads
+        // unknown even while the worker runs.
+        assert_eq!(by_id("filed").state, StepState::Unknown);
         assert_eq!(by_id("taken").state, StepState::Done);
         assert_eq!(by_id("worker").state, StepState::Now);
         assert!(by_id("worker").detail.contains("running the checks"));
-        // No pull reads yet: the first upcoming step, like the
-        // server's first-waiting promotion.
+        // No pull reads yet: plain future, never the waiting step.
+        // The activity word `checks` never promotes checks: without
+        // a pull the rollup reads unknown.
         assert_eq!(by_id("pull").state, StepState::Next);
         assert_eq!(by_id("pull").when_text(), "?");
+        assert_eq!(by_id("checks").state, StepState::Unknown);
         let now = now_step(&steps).unwrap();
         assert_eq!(now.id, "worker");
+        assert_eq!(
+            now_line(&steps),
+            format!("Now: Worker running, {}", by_id("worker").detail)
+        );
+        assert_single_current(&steps);
     }
 
     #[test]
@@ -1402,8 +1520,13 @@ mod tests {
         let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
         assert_eq!(by_id("pull").state, StepState::Done);
         assert!(by_id("pull").detail.contains("91"));
+        // The finished worker row is history, never failed: the
+        // ticket moved past the run.
+        assert_eq!(by_id("worker").state, StepState::Done);
         assert_eq!(by_id("review").state, StepState::Now);
-        assert_eq!(by_id("fixes").state, StepState::Now);
+        // Past rounds are history too: the review itself is the one
+        // live step, never two nows at once.
+        assert_eq!(by_id("fixes").state, StepState::Done);
         assert!(
             by_id("fixes").detail.contains("round 2"),
             "got {:?}",
@@ -1413,6 +1536,31 @@ mod tests {
             by_id("fixes").sub.is_empty(),
             "step 1 has no per-round rows: the snapshot names none"
         );
+        assert_single_current(&steps);
+    }
+
+    #[test]
+    fn review_shape_without_a_worker_row_still_waits_on_review() {
+        // The worker row is gone but the stage proves the run: every
+        // earlier step reads done, never next or waiting.
+        let mut facts = running_facts();
+        facts.stage = "in review".to_string();
+        facts.round = 1;
+        facts.pull = Some(91);
+        facts.agents.clear();
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        for id in ["ready", "taken", "worker", "pull"] {
+            assert!(
+                matches!(by_id(id).state, StepState::Done | StepState::Unknown),
+                "{id} reads {:?}, never next or waiting",
+                by_id(id).state
+            );
+        }
+        assert_eq!(by_id("review").state, StepState::Now);
+        let now = now_step(&steps).unwrap();
+        assert_eq!(now.id, "review");
+        assert_single_current(&steps);
     }
 
     #[test]
@@ -1425,9 +1573,57 @@ mod tests {
         let steps = ladder_from_facts(&facts, 1_794_091_436.0);
         let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
         assert_eq!(by_id("merged").state, StepState::Done);
+        assert!(by_id("merged").detail.contains("88"));
         assert_eq!(by_id("approved").state, StepState::Done);
         assert_eq!(by_id("checks").state, StepState::Done);
         assert_eq!(by_id("closed").state, StepState::Unknown);
+        // The finished ladder names its last done step, never a
+        // waiting pull or a failed worker.
+        let now = now_step(&steps).unwrap();
+        assert_eq!(now.id, "merged");
+        assert_single_current(&steps);
+    }
+
+    #[test]
+    fn merged_shape_without_a_pull_number_still_reads_done() {
+        // A real merged ticket carries no pull number in the
+        // snapshot: the stage proves the pull, so it reads done with
+        // an honest detail, never `Now waiting: Pull request`.
+        let mut facts = running_facts();
+        facts.stage = "merged".to_string();
+        facts.pull = None;
+        facts.agents.clear();
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("pull").state, StepState::Done);
+        let now = now_step(&steps).unwrap();
+        assert_eq!(now.id, "merged");
+        assert!(now_line(&steps).contains("Merged"));
+        assert_single_current(&steps);
+    }
+
+    #[test]
+    fn queued_shape_waits_on_ready_with_unknown_filed() {
+        let mut facts = running_facts();
+        facts.stage = "queued".to_string();
+        facts.since = Some(1_794_091_336.0);
+        facts.wait = "host load".to_string();
+        facts.agents.clear();
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        // `since` names the queue entry, never the filed time.
+        assert_eq!(by_id("filed").state, StepState::Unknown);
+        assert_eq!(by_id("filed").when_text(), "?");
+        assert_eq!(by_id("ready").state, StepState::Waiting);
+        assert!(by_id("ready").detail.contains("host load"));
+        let header = header_lines(&facts, 1_794_091_436.0, 60);
+        assert!(
+            header.iter().any(|line| line.contains("filed ? ago")),
+            "the header never prints the queue entry as filed: {header:?}"
+        );
+        let now = now_step(&steps).unwrap();
+        assert_eq!(now.id, "ready");
+        assert_single_current(&steps);
     }
 
     #[test]
@@ -1439,14 +1635,45 @@ mod tests {
         facts.blocked_by = vec![7];
         let steps = ladder_from_facts(&facts, 1_794_091_436.0);
         let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
-        // The blocked step is the next one (the server promotion);
-        // the detail still names the reason with its warn state.
-        assert_eq!(by_id("ready").state, StepState::Next);
+        // The reason stays on the waiting step; the future reads
+        // plain next, never warn.
+        assert_eq!(by_id("ready").state, StepState::Waiting);
         assert!(by_id("ready").detail.contains("default branch red"));
-        assert_eq!(by_id("taken").state, StepState::Waiting);
+        assert_eq!(by_id("taken").state, StepState::Next);
+        assert_eq!(by_id("worker").state, StepState::Next);
         let now = now_step(&steps).unwrap();
         assert_eq!(now.id, "ready");
         assert!(now_line(&steps).contains("Ready"));
+        assert_single_current(&steps);
+    }
+
+    /// Exactly one step is current and only it reads bold or accent:
+    /// the bold and the accent key on the now state, so a second now
+    /// or waiting row would paint a step the now line never names.
+    fn assert_single_current(steps: &[Step]) {
+        let current = now_step(steps).expect("a ladder always names a current step");
+        let live = steps
+            .iter()
+            .filter(|step| matches!(step.state, StepState::Now | StepState::Waiting))
+            .count();
+        assert!(
+            live <= 1,
+            "at most one live row, got {live}: {:?}",
+            steps
+                .iter()
+                .map(|step| (step.id, step.state))
+                .collect::<Vec<_>>()
+        );
+        for step in steps {
+            if step.id != current.id {
+                assert!(
+                    !step.state.bold(),
+                    "{:?} is bold beside the current step {:?}",
+                    step.id,
+                    current.id
+                );
+            }
+        }
     }
 
     #[test]
@@ -1459,7 +1686,12 @@ mod tests {
         assert_eq!(by_id("filed").state, StepState::Unknown);
         assert_eq!(by_id("filed").when_text(), "?");
         assert_eq!(by_id("filed").for_text(), "?");
-        assert_eq!(by_id("worker").state, StepState::Waiting);
+        // The stage still proves the take and the run even with no
+        // stamps: history reads done with `?`, never waiting.
+        assert_eq!(by_id("taken").state, StepState::Done);
+        assert_eq!(by_id("taken").when_text(), "?");
+        assert_eq!(by_id("worker").state, StepState::Done);
+        assert_single_current(&steps);
     }
 
     #[test]
@@ -1570,8 +1802,12 @@ mod tests {
             let lines = render_ladder(&steps, 1_794_091_436.0, 3, width, false);
             assert_eq!(
                 lines.len(),
-                steps.len() * 2 + 1,
+                steps.len() * 2 + 2,
                 "two rows per step at {width}"
+            );
+            assert!(
+                lines[0].contains("STEP") && lines[1].contains("STATE"),
+                "the narrow header mirrors the two-line rows at {width}: {lines:?}"
             );
         }
     }
@@ -1580,7 +1816,7 @@ mod tests {
     fn narrow_width_wraps_each_step_over_two_lines() {
         let steps = ladder_from_facts(&running_facts(), 1_794_091_436.0);
         let lines = render_ladder(&steps, 1_794_091_436.0, 3, 58, false);
-        let rows: Vec<&String> = lines.iter().skip(1).collect();
+        let rows: Vec<&String> = lines.iter().skip(2).collect();
         assert_eq!(rows.len(), steps.len() * 2);
         assert!(rows[1].contains("done") || rows[1].contains("now"));
     }
@@ -1679,13 +1915,10 @@ mod tests {
     fn claimed_server_phrasings_reword_to_taken() {
         assert_eq!(reword_claimed("claimed"), "taken by a worker");
         assert_eq!(reword_claimed("not claimed yet"), "no worker yet");
-        assert_eq!(
-            reword_claimed("claimed by worker 1"),
-            "taken by a worker, started by worker 1"
-        );
+        assert_eq!(reword_claimed("claimed by worker 1"), "taken by worker 1");
         assert_eq!(
             reword_claimed("claimed by worker 1, released"),
-            "taken by a worker, started by worker 1, released"
+            "taken by worker 1, released"
         );
         assert_eq!(reword_claimed("claim released"), "worker released");
         assert_eq!(
@@ -1768,7 +2001,7 @@ mod tests {
         let steps = ladder_from_timeline(&doc, Some(0));
         let lines = render_ladder(&steps, 1_794_091_436.0, 3, 94, false);
         let events = render_events(&doc, 94, false, Some(0));
-        assert!(lines.iter().any(|line| line.contains("taken by a worker")));
+        assert!(lines.iter().any(|line| line.contains("taken by worker 1")));
         for line in lines.iter().chain(events.iter()) {
             for banned in crate::words::BANNED {
                 assert!(
@@ -1823,13 +2056,22 @@ mod tests {
 
     #[test]
     fn approximate_times_carry_the_tilde() {
+        // Snapshot poll-time readings are approximate: the worker
+        // times step 1 still names carry the tilde, while the
+        // unknown stamps read `?`.
         let steps = ladder_from_facts(&running_facts(), 1_794_091_436.0);
         let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
         assert!(
-            by_id("filed").when_text().starts_with('~'),
+            by_id("taken").when_text().starts_with('~'),
             "snapshot times are approximate, got {:?}",
-            by_id("filed").when_text()
+            by_id("taken").when_text()
         );
+        assert!(
+            by_id("worker").when_text().starts_with('~'),
+            "snapshot times are approximate, got {:?}",
+            by_id("worker").when_text()
+        );
+        assert_eq!(by_id("filed").when_text(), "?");
     }
 
     #[test]

@@ -4321,7 +4321,7 @@ mod tests {
         let doc = fixture_doc();
         assert_eq!(
             title_line(Some(&doc), 3, crate::render::Outage::Live { read_s: None }),
-            "host-1  data as of 19:42:16, 3 s old"
+            "host-1  data as of 19:42:16, 3 s ago"
         );
     }
 
@@ -4350,7 +4350,7 @@ mod tests {
                 3,
                 crate::render::Outage::Live { read_s: Some(3) }
             ),
-            "host-1  data as of 19:42:16, 3 s old (read 3 s)"
+            "host-1  data as of 19:42:16, 3 s ago (read 3 s)"
         );
     }
 
@@ -7733,7 +7733,7 @@ mod tests {
                 "width {width}: verdict sentence verbatim, got {text:?}"
             );
             assert!(
-                text.contains("data as of 19:42:16, 3 s old"),
+                text.contains("data as of 19:42:16, 3 s ago"),
                 "width {width}: freshness from the snapshot now, got {text:?}"
             );
             // Scope to the Running-now block: the same refs appear

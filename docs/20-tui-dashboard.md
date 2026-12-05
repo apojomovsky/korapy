@@ -65,7 +65,7 @@ the top border, a header row of column names (upper case, bold)
 and an underline, each formatting only what the snapshot sent:
 
 - **Title bar with freshness.** The host, then `data as of
-  HH:MM:SS, N s old` from the snapshot's own `now`, ticked by the
+  HH:MM:SS, N s ago` from the snapshot's own `now`, ticked by the
   1 Hz ticker between polls so old data reads as old instead of
   passing for current. Freshness counts on a monotonic clock,
   never the wall clock. Down, the title bar keeps the host and
@@ -216,23 +216,35 @@ never the follow word (the full agent view reads the same). The
 `Ready`, `Taken by a worker`, `Worker running`, `Pull request`,
 `Code review`, `Fix rounds`, `UI review`, `Checks green`,
 `Approved`, `Merged`, `Closed`) with `STATE`, `STEP`, `WHEN`,
-`FOR` and `DETAIL` columns, a `Now <state>: <step>, <reason>`
-line above them, and the header (title, project, round, pull
-number, time since filed, the `data as of` age). Every state
-pairs its glyph with its word (`✓` done, `●` now, `▲` waiting
-with the reason, `✕` failed, `–` skipped, `·` n/a, `?` unknown,
-`○` next; `--ascii` maps them to `v`, `>`, `^`, `x`, `-`, `.`,
-`?`, `o`); an approximate time carries `~`. Step 1 derives the
-ladder only from the snapshot (the ticket row plus the agent
-rows), so every gap reads `?` and the UI review step stays
-hidden; when `GET /v1/timeline` answers, the tab maps its steps
-instead with the `Recent events (repeats folded)` list below,
-and a failed fetch falls back to step 1 with an `older data`
-note. The tab refetches when the snapshot generation changes
+`FOR` and `DETAIL` columns, a now line above them
+(`Now: <step>, <reason>` while a step runs,
+`Now <state>: <step>, <reason>` otherwise), and the header
+(title, project, round, pull number, filed age, the
+`data as of` age). Every state pairs its glyph with its word
+(`✓` done, `●` now, `▲` waiting with the reason, `✕` failed,
+`–` skipped, `·` n/a, `?` unknown, `○` next; `--ascii` maps
+them to `v`, `>`, `^`, `x`, `-`, `.`, `?`, `o`); an approximate
+time carries `~`. Step 1 derives the ladder only from the
+snapshot (the ticket row plus the agent rows): every gap reads
+`?`, the UI review step stays hidden, and `Filed` always reads
+`?` with `filed ? ago` in the header, because `since` names the
+current stage's entry, never the filed time. Past the queue no
+earlier step reads next or waiting (a missing worker row still
+reads done once the stage proves the run), the checks rollup is
+never guessed from the activity text, and exactly one step is
+current: the wait reason stays on the `▲` step that stalls while
+later steps read plain `○` next. When `GET /v1/timeline`
+answers, the tab maps its steps instead with the
+`Recent events (repeats folded)` list below, and a failed fetch
+falls back to step 1 with an `older data` note. The timeline
+fetch waits up to 15 s (past the 5 s snapshot budget) with a
+`loading timeline…` mark over the snapshot ladder meanwhile.
+The tab refetches when the snapshot generation changes
 and at most every 10 s while open; a saved copy reads
 `saved copy, 4m`, and a down server reads
 `server down, showing 14:05:31` with frozen durations. `j` `k`
-`g` `G` `Ctrl-d` `Ctrl-u` scroll, `y` copies the URL and `Y` the
+`g` `G` (`G` clamps to the drawn bottom, so `k` moves up from
+it) `Ctrl-d` `Ctrl-u` scroll, `y` copies the URL and `Y` the
 reference, `Esc` goes back one level and `q` closes. A limit
 item, which names no ticket of its own, parks focus on the
 Limits pane that shows its sentence instead. `Esc` steps back
@@ -243,8 +255,9 @@ later work (section 1.4): version 1 has Home, the Enter popup,
 the agent view, peek focus, search, the `:` line, help, the
 Agents screen, and nothing else. `korapy-tui --plain log <ref>`
 prints the same ladder without a box and without cutting text
-(a header line, the `now:` line and the table), with the now
-step bold; `NO_COLOR` keeps every glyph and word.
+(a header line, the now line and the table); the now step reads
+bold only on a colour terminal, and a pipe carries no escapes
+in any mode. `NO_COLOR` keeps every glyph and word.
 
 ### 1.3 The Agents screen: one table of every agent
 
@@ -415,7 +428,7 @@ exactly these routes, all GET, all read-only:
 | `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 13 after T0) and compares with the pair it was built for |
 | `GET /v1/snapshot` | every poll (default 5 s, section 2.2) | the one document Home formats |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; `last` at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
-| `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (a newer snapshot generation, at most every 10 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
+| `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (a newer snapshot generation, at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
 
 The one exception to read-only is the copy key. `y` runs
 `tmux` (only inside tmux, only on `y`): first `tmux load-buffer
@@ -682,7 +695,7 @@ from the web, unchanged:
   verdict sentence.
 - `Loop running, next pass in N min` and `Loop paused` for the
   chip line.
-- `data as of HH:MM:SS, N s old` for freshness, and `old data`
+- `data as of HH:MM:SS, N s ago` for freshness, and `old data`
   beside a card whose reading the server marked old.
 - `Cannot reach the server; showing data from N ago.` for the
   down state with data, and `Cannot reach the server at ADDR;
@@ -915,7 +928,7 @@ attribute, so the reference shows it plain and the bar lives in
 the words-and-attributes contract, section 4):
 
 ```
- host-1  data as of 19:42:16, 3 s old        ● Loop running, next pass in 3 min
+ host-1  data as of 19:42:16, 3 s ago        ● Loop running, next pass in 3 min
  ◆ 7 things need you (2 running, 1 waiting, 1 held).
  ▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
  queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1
@@ -945,7 +958,7 @@ the words-and-attributes contract, section 4):
 heavy underline `=`, meter tick `:`, truncation `~`):
 
 ```
- host-1  data as of 19:42:16, 3 s old        * Loop running, next pass in 3 min
+ host-1  data as of 19:42:16, 3 s ago        * Loop running, next pass in 3 min
  ! 7 things need you (2 running, 1 waiting, 1 held).
  ^ 2 tickets wait on a limit   ^ 1 reading too old to trust   = 1 ticket held
  queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
