@@ -307,6 +307,54 @@ class ShowMuse(unittest.TestCase):
         )
 
 
+class StreamFragments(unittest.TestCase):
+    """Streamed text fragments: the peek fold's building blocks.
+
+    `run.output.delta` records carry fragments of the visible reply,
+    not complete lines; the peek joins consecutive ones into a single
+    line instead of showing each fragment alone.
+    """
+
+    def test_delta_fragment_text_is_verbatim(self):
+        line = mline("run.output.delta", {"text": " on"})
+        self.assertEqual(tail.fragment_text(json.loads(line)), " on")
+
+    def test_whitespace_only_fragments_count_they_join_words(self):
+        line = mline("run.output.delta", {"text": " "})
+        self.assertEqual(tail.fragment_text(json.loads(line)), " ")
+
+    def test_empty_and_non_string_delta_text_is_no_fragment(self):
+        for text in ("", 5, None, ["x"]):
+            with self.subTest(text=text):
+                line = mline("run.output.delta", {"text": text})
+                self.assertIsNone(tail.fragment_text(json.loads(line)))
+
+    def test_only_delta_records_are_fragments(self):
+        for payload_type in ("run.lifecycle.started", "run.terminal.completed", "tool.result"):
+            with self.subTest(payload_type=payload_type):
+                line = mline(payload_type, {"text": "hi", "prompt": "hi"})
+                self.assertIsNone(tail.fragment_text(json.loads(line)))
+
+    def test_non_records_are_no_fragment(self):
+        for entry in (None, [], "hi", {"payload_type": None}, {"payload": {"text": "hi"}}):
+            with self.subTest(entry=entry):
+                self.assertIsNone(tail.fragment_text(entry))
+
+    def test_render_fragments_joins_into_one_line(self):
+        self.assertEqual(
+            tail.render_fragments(["Working", " on", " it."]),
+            ["   Working on it."],
+        )
+
+    def test_render_fragments_collapses_whitespace_and_caps(self):
+        self.assertEqual(tail.render_fragments(["a\n", " ", " b"]), ["   a b"])
+        self.assertLessEqual(len(tail.render_fragments(["y" * 500])[0]), 3 + tail.WIDTH)
+
+    def test_render_fragments_without_text_renders_nothing(self):
+        self.assertEqual(tail.render_fragments([]), [])
+        self.assertEqual(tail.render_fragments(["  ", "\n"]), [])
+
+
 class NonStringText(unittest.TestCase):
     """A text field that is not a string is no text: it renders as nothing, never a crash."""
 

@@ -24,6 +24,12 @@ def omp_line(text, **extra):
     return json.dumps(row)
 
 
+def muse_line(payload_type, payload, **extra):
+    row = {"payload_type": payload_type, "payload": payload, "sequence": 1}
+    row.update(extra)
+    return json.dumps(row)
+
+
 def omp_call(**extra):
     row = {
         "type": "message",
@@ -176,6 +182,109 @@ class PeekFile(unittest.TestCase):
         self.assertGreater(peek.MAX_LINES, 0)
         self.assertGreater(peek.MAX_BYTES, 0)
         self.assertLessEqual(peek.MAX_BYTES, 1024 * 1024)
+
+
+class PeekFragments(unittest.TestCase):
+    """Streamed text fragments fold into one peek line (ticket 1771).
+
+    Each `run.output.delta` record carries one fragment of the visible
+    reply and no timestamp, so showing every fragment alone floods the
+    bounded peek with one `unknown` line per fragment. The peek joins
+    each maximal run of fragments into a single line instead.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(self._clean)
+
+    def _clean(self):
+        import shutil
+
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def path(self, *lines, tail_text=""):
+        target = os.path.join(self.dir, "session.jsonl")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("".join(line + "\n" for line in lines) + tail_text)
+        return target
+
+    def test_consecutive_fragments_join_into_one_unknown_line(self):
+        target = self.path(
+            muse_line("run.output.delta", {"text": "Working"}),
+            muse_line("run.output.delta", {"text": " on"}),
+            muse_line("run.output.delta", {"text": " it."}),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual(len(got["lines"]), 1)
+        self.assertEqual(got["lines"][0]["text"], "Working on it.")
+        self.assertEqual(got["lines"][0]["at"], "unknown")
+
+    def test_a_rendered_line_between_fragments_starts_a_new_span(self):
+        target = self.path(
+            muse_line("run.output.delta", {"text": "Working"}),
+            muse_line("run.output.delta", {"text": " on it."}),
+            muse_line(
+                "tool.result",
+                {"correlation_facts": {"outcome": "success", "tool_name": "read"}},
+            ),
+            muse_line("run.output.delta", {"text": "Done"}),
+            muse_line("run.output.delta", {"text": " here."}),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(
+            [row["text"] for row in got["lines"]],
+            ["Working on it.", "-> read | success", "Done here."],
+        )
+
+    def test_skipped_records_do_not_split_a_span(self):
+        target = self.path(
+            muse_line("run.output.delta", {"text": "Working"}),
+            muse_line("task.lifecycle.status", {"event": {"message": "noise"}}),
+            muse_line("run.output.delta", {"text": " on it."}),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual([row["text"] for row in got["lines"]], ["Working on it."])
+
+    def test_whitespace_only_span_shows_nothing(self):
+        target = self.path(
+            muse_line("run.output.delta", {"text": " "}),
+            muse_line("run.output.delta", {"text": "\n"}),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual(got["lines"], [])
+
+    def test_a_fragment_still_being_written_waits_for_its_newline(self):
+        target = self.path(
+            muse_line("run.output.delta", {"text": "Working"}),
+            tail_text=muse_line("run.output.delta", {"text": " on it."}),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual([row["text"] for row in got["lines"]], ["Working"])
+
+    def test_a_trailing_span_flushes_at_the_end(self):
+        target = self.path(
+            muse_line("run.lifecycle.started", {"prompt": "Do the thing."}),
+            muse_line("run.output.delta", {"text": "Working"}),
+            muse_line("run.output.delta", {"text": " on it."}),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(
+            [row["text"] for row in got["lines"]],
+            ["Do the thing.", "Working on it."],
+        )
+
+    def test_a_joined_span_counts_as_one_line_and_is_capped(self):
+        target = self.path(
+            *[muse_line("run.output.delta", {"text": f"word{n} "}) for n in range(10)],
+            muse_line("run.output.delta", {"text": "y" * 500}),
+        )
+        got = peek.read_peek_file(target, max_lines=3)
+        self.assertEqual(len(got["lines"]), 1)
+        self.assertFalse(got["truncated"])
+        self.assertLessEqual(len(got["lines"][0]["text"]), peek.LINE_WIDTH)
+        self.assertTrue(got["lines"][0]["text"].startswith("word0 word1"))
 
 
 class DoctorRecord(unittest.TestCase):

@@ -630,9 +630,18 @@ pub fn body_for(state: &PeekState) -> Vec<String> {
     }
 }
 
-/// One peek line: the local-offset stamp and one capped line.
+/// One peek line: the local-offset stamp and one capped line. A line
+/// with no known stamp carries no time, so it reads as its text
+/// alone instead of leading with the word `unknown` (that word is
+/// the serve side's: `peek._stamp_of` owns it, and the serve seam
+/// maps every missing stamp to it, so matching it here is matching
+/// the contract, not a coincidence).
 fn render_line(line: &crate::model::PeekLine) -> String {
-    crate::render::clean(&format!("{} {}", line.at, line.text))
+    if line.at == "unknown" || line.at.is_empty() {
+        crate::render::clean(&line.text)
+    } else {
+        crate::render::clean(&format!("{} {}", line.at, line.text))
+    }
 }
 
 /// The pane text: the title plus the full unscrolled body, each line
@@ -2033,6 +2042,31 @@ mod tests {
         let text = render(&state, None, 80, false);
         assert_eq!(text[0], "Peek: repo-a#41 worker (following)");
         assert_eq!(text[1], "19:40:01 second");
+    }
+
+    #[test]
+    fn a_line_without_a_stamp_reads_as_its_text_alone() {
+        // Fragment lines carry no time (`at` is `unknown`): the pane
+        // shows their text, never a leading `unknown` word.
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![
+                PeekLine {
+                    at: "unknown".to_string(),
+                    text: "Working on it.".to_string(),
+                },
+                PeekLine {
+                    at: "19:40:01".to_string(),
+                    text: "second".to_string(),
+                },
+            ],
+            truncated: false,
+        });
+        let text = render(&state, None, 80, false);
+        assert_eq!(text[1], "Working on it.");
+        assert_eq!(text[2], "19:40:01 second");
     }
 
     #[test]

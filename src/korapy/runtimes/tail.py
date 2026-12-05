@@ -62,6 +62,47 @@ _MUSE_TEXT = {
     "run.terminal.completed": "text",
 }
 
+#: Record types whose text is one streamed fragment of the visible
+#: reply, not a complete line. `render` still shows each fragment
+#: alone (per-record lines for `korapy tail`); the peek joins each
+#: maximal run of fragments into a single line instead, so a long
+#: reply cannot flood its bounded window one fragment per line.
+FRAGMENT_TYPES = frozenset({"run.output.delta"})
+
+
+def fragment_text(entry):
+    """The verbatim streamed fragment of one fragment record, else None.
+
+    Only records in FRAGMENT_TYPES with a non-empty string payload
+    text count: the text key comes from the one `_MUSE_TEXT` table,
+    so the two can never disagree, and even a whitespace-only
+    fragment counts (it can join two words), so blankness is judged
+    on the joined span, not here. Anything else is not a fragment,
+    so the peek renders it through `render` as usual.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("payload_type") not in FRAGMENT_TYPES:
+        return None
+    key = _MUSE_TEXT.get(entry["payload_type"])
+    if key is None:
+        return None
+    text = _dict(entry.get("payload")).get(key)
+    return text if isinstance(text, str) and text else None
+
+
+def render_fragments(fragments):
+    """Display lines for joined streamed fragments: 0 or 1 line.
+
+    The concatenation one-lines exactly like a single delta record,
+    so the peek fold and the tail renderer shorten the same way. An
+    empty or all-blank span shows nothing.
+    """
+    if not fragments:
+        return []
+    text = _one_line("".join(fragments))
+    return ["   " + text] if text else []
+
 
 def _render_tool_result(payload):
     """One `tool.result` record: `-> <tool> | <outcome>`, collapsed to one line.

@@ -82,22 +82,45 @@ def _entries(data, max_lines):
     Only complete lines render (a line the agent is still writing
     waits for its newline, the tail's own rule), each through the one
     tail renderer so tool calls and results shorten identically, and
-    only the newest `max_lines` survive.
+    only the newest `max_lines` survive. Consecutive streamed text
+    fragments (muse `run.output.delta` records, which carry no
+    timestamp) join into one line per maximal run: showing each
+    fragment alone would flood the bounded peek with one `unknown`
+    line per fragment. A run ends at the next rendered line; skipped
+    records (roster noise, blank text) never split a run. The joined
+    line carries its newest fragment's stamp, the run's freshest time.
     """
     end = data.rfind(b"\n") + 1
     lines = []
+    pending = []
+    pending_stamp = "unknown"
+
+    def flush():
+        if not pending:
+            return
+        for text in runtime_tail.render_fragments(pending):
+            lines.append({"at": pending_stamp, "text": text.strip()[:LINE_WIDTH]})
+        pending.clear()
+
     for raw in data[:end].splitlines():
         text_line = raw.decode("utf-8", "replace")
-        rendered = runtime_tail.render(text_line)
-        if not rendered:
-            continue
         try:
             entry = json.loads(text_line)
         except ValueError:
             entry = None
+        fragment = runtime_tail.fragment_text(entry)
+        if fragment is not None:
+            pending_stamp = _stamp_of(entry)
+            pending.append(fragment)
+            continue
+        rendered = runtime_tail.render(text_line)
+        if not rendered:
+            continue
+        flush()
         stamp = _stamp_of(entry)
         for text in rendered:
             lines.append({"at": stamp, "text": text.strip()[:LINE_WIDTH]})
+    flush()
     truncated = len(lines) > max_lines
     if truncated:
         lines = lines[len(lines) - max_lines :]
