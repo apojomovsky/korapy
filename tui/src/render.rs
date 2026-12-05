@@ -2157,6 +2157,7 @@ mod tests {
         app.need_detail = Some(NeedDetail {
             kind: "decision".to_string(),
             ref_: "repo-a#38".to_string(),
+            link: "#/t/repo-a/38".to_string(),
         });
         let mut terminal = backend(width, height);
         draw_home(&mut terminal, &app, false).unwrap();
@@ -2218,6 +2219,7 @@ mod tests {
         app.need_detail = Some(NeedDetail {
             kind: "decision".to_string(),
             ref_: "repo-a#38".to_string(),
+            link: "#/t/repo-a/38".to_string(),
         });
         for (ascii, mark) in [(false, "…"), (true, "~")] {
             let mut terminal = backend(40, 12);

@@ -723,6 +723,11 @@ from the one key table in section 6, rule 3):
 | `r` | refetch the snapshot and the peek now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
 | `?` | help overlay, generated from the same key table as the hint bar |
 
+The full-width Needs-you hint bar omits `r refetch` for room at 80
+columns (the Enter verb and the yank pair stay instead); `r` still
+refetches with Needs-you focus, and every other bar, the compact
+bar and `?` name it.
+
 Later, each with its own ticket when a user asks for it (none is
 in version 1, and version 1 code must not half-build them):
 full vim-style counts beyond `j`/`k`, sort by a chosen column, a

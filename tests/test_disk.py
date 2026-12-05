@@ -3,9 +3,12 @@
 All seams are fakes. The real removal seam is parked behind
 `_REAL_PRODUCTION_REMOVE` and replaced at module level with
 `_forbidden_remove`, so any test reaching a real deletion by accident
-fails; `_apply` patches in a contained fake, and exactly one test named
-`test_real_production_remove_contained_to_temp_dir` exercises the real
-seam, only against temp dirs.
+fails; `_apply` patches in a contained fake, and exactly two tests
+call the real seam directly
+(`test_real_production_remove_contained_to_temp_dir` and
+`test_real_production_remove_refuses_a_sibling_prefix`); the
+`cmd_disk` apply tests reach it through the contained `run_disk`
+helper instead, all only against temp dirs.
 """
 
 import argparse
