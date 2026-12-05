@@ -776,6 +776,75 @@ class SliceDrift(unittest.TestCase):
         self.assertEqual(row.status, "ok")
         self.assertIn("borrowed idle share", row.detail)
 
+    def test_a_borrowed_slice_warns_when_every_lender_is_busy(self):
+        """Three busy projects: a 3x slice is drift, not borrowing."""
+        base = R.Usage(cpu_m=3000, memory_mb=5000, pids=1000)
+        state = readings(
+            host=R.Usage(cpu_m=9000, memory_mb=15000, pids=3000),
+            shares={
+                "a": R.Share(weight=1.0),
+                "b": R.Share(weight=1.0),
+                "c": R.Share(weight=1.0),
+            },
+            charged_by_project={"a": base, "b": base, "c": base},
+            slices={
+                "korapy.slice": props("15728640000", "9000000"),
+                "korapy-a.slice": props("5242880000", "3000000"),
+                "korapy-b.slice": props("15728640000", "9000000"),
+                "korapy-c.slice": props("5242880000", "3000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "warn")
+        self.assertIn("korapy-b.slice", row.detail)
+        self.assertIn("reconcile on the next launch", row.detail)
+
+    def test_a_slice_within_the_actually_unused_share_is_ok(self):
+        """Only the lender's unused share exempts, up to the slice it grants."""
+        state = readings(
+            shares=self.two_halves(),
+            charged_by_project={"a": R.Usage(cpu_m=2000, memory_mb=4000, pids=1024)},
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("12582912000", "6000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "ok")
+        self.assertIn("borrowed idle share", row.detail)
+
+    def test_a_slice_above_the_actually_unused_share_warns(self):
+        """Borrowing past what the lender left unused is still drift."""
+        state = readings(
+            shares=self.two_halves(),
+            charged_by_project={"a": R.Usage(cpu_m=2000, memory_mb=4000, pids=1024)},
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("16777216000", "8000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "warn")
+        self.assertIn("korapy-b.slice", row.detail)
+        self.assertIn("reconcile on the next launch", row.detail)
+
+    def test_unknown_charged_share_never_exempts_borrowing(self):
+        """An unreadable listing reads as unknown, never as idle lenders."""
+        state = readings(
+            shares=self.two_halves(),
+            charged_by_project=None,
+            slices={
+                "korapy.slice": props("16777216000", "8000000"),
+                "korapy-a.slice": props("8388608000", "4000000"),
+                "korapy-b.slice": props("16777216000", "8000000"),
+            },
+        )
+        row = by_name(resourcedoctor.check(state))["resources-slices"]
+        self.assertEqual(row.status, "warn")
+        self.assertIn("korapy-b.slice", row.detail)
+
     def test_a_slice_below_its_fair_share_still_warns(self):
         state = readings(
             shares=self.two_halves(),
@@ -818,6 +887,59 @@ class SliceDrift(unittest.TestCase):
         self.assertEqual(row.status, "warn")
         self.assertIn("korapy.slice", row.detail)
         self.assertNotIn("borrowed", row.detail)
+
+
+class ChargedProjects(unittest.TestCase):
+    def project(self, name, prefix):
+        from korapy import projects
+
+        return projects.Project(name=name, unit_prefix=prefix, root="/ops", resources={"weight": 1})
+
+    def test_an_unregistered_prefix_still_lists(self):
+        """The configured prefix lists even when no project owns it."""
+        from korapy import registry
+
+        seen = []
+
+        def list_fn(prefix):
+            seen.append(prefix)
+            if prefix == "other-":
+                return [("other-web-3", "active", "")]
+            return []
+
+        view = [
+            (
+                {
+                    "id": "other-web-3",
+                    "role": "worker",
+                    "ticket": {"project": "web"},
+                },
+                registry.LIVE,
+            )
+        ]
+        charged = resourcedoctor.charged_by_project(
+            [self.project("web", "korapy-agent-")], view, list_fn, {}, "other-"
+        )
+        self.assertEqual(charged, {"web": R.Usage(cpu_m=1000, memory_mb=2048, pids=100)})
+        self.assertIn("other-", seen)
+
+    def test_one_raising_prefix_fails_the_whole_listing(self):
+        """A partial listing reads as unknown, never as idle lenders."""
+        from korapy import units
+
+        def list_fn(prefix):
+            if prefix == "korapy-agent-":
+                raise units.Unreachable("no bus")
+            return []
+
+        charged = resourcedoctor.charged_by_project(
+            [self.project("web", "korapy-agent-"), self.project("api", "other-")],
+            [],
+            list_fn,
+            {},
+            "korapy-agent-",
+        )
+        self.assertIsNone(charged)
 
 
 class ParseShow(unittest.TestCase):
@@ -1212,6 +1334,8 @@ class ProductionGather(unittest.TestCase):
         drops=None,
         registered=None,
         claims_mode="ok",
+        list_fn=None,
+        visible=None,
     ):
         from korapy import host_ledger, paths, projects, settings
 
@@ -1243,7 +1367,7 @@ class ProductionGather(unittest.TestCase):
         resolved = settings.resolve(host={"resources": host_tables}, env={})
         with (
             mock.patch.object(projects, "load_all", return_value=list(registered or [])),
-            mock.patch.object(registry, "visible", return_value=[]),
+            mock.patch.object(registry, "visible", return_value=list(visible or [])),
             mock.patch.object(host_ledger, "ledger_path", return_value=ledger_path),
             mock.patch.object(paths, "state_dir", return_value=state),
         ):
@@ -1256,7 +1380,7 @@ class ProductionGather(unittest.TestCase):
 
             return doctor.load_resource_readings(
                 resolved,
-                list_fn=lambda prefix: [],
+                list_fn=list_fn or (lambda prefix: []),
                 run=lambda argv: SimpleNamespace(returncode=1, stdout="", stderr=""),
                 read=read,
                 now=1_000_000.0,
@@ -1324,6 +1448,54 @@ class ProductionGather(unittest.TestCase):
         row = rows["resources-foreign"]
         self.assertEqual(row.status, "warn")
         self.assertIn("desk.jsnm", row.detail)
+
+    def test_live_units_charge_their_projects(self):
+        from korapy import projects, registry
+
+        project = projects.Project(
+            name="web",
+            unit_prefix="korapy-agent-",
+            root="/ops",
+            resources={"weight": 1},
+        )
+        visible = [
+            (
+                {
+                    "id": "korapy-agent-web-3",
+                    "role": "worker",
+                    "ticket": {"project": "web"},
+                },
+                registry.LIVE,
+            )
+        ]
+        readings = self.gather(
+            self.HOST,
+            registered=[project],
+            list_fn=lambda prefix: [("korapy-agent-web-3", "active", "")],
+            visible=visible,
+        )
+        assert readings is not None
+        self.assertEqual(
+            dict(readings.charged_by_project or {}),
+            {"web": R.Usage(cpu_m=1000, memory_mb=2048, pids=100)},
+        )
+
+    def test_an_unreachable_listing_leaves_charged_unknown(self):
+        from korapy import projects, units
+
+        project = projects.Project(
+            name="web",
+            unit_prefix="korapy-agent-",
+            root="/ops",
+            resources={"weight": 1},
+        )
+
+        def list_fn(prefix):
+            raise units.Unreachable("no bus")
+
+        readings = self.gather(self.HOST, registered=[project], list_fn=list_fn)
+        assert readings is not None
+        self.assertIsNone(readings.charged_by_project)
 
 
 if __name__ == "__main__":
