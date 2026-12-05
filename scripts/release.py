@@ -510,10 +510,11 @@ def apply(actions, requested, cwd, seams, out):
     (`git reset HEAD --` to unstage, then
     `git checkout -- pyproject.toml uv.lock`) and says so; a failure
     after the commit cannot restore and instead prints the exact unwind
-    (`git reset --hard HEAD~1`). Either way the rerun refusal then
-    describes the real tree, not the half-applied one. When the restore
-    itself fails, the message says the tree may still be dirty and gives
-    the manual commands instead of claiming a restore.
+    (`git reset HEAD~1`, mixed so unrelated edits survive). Either way
+    the rerun refusal then describes the real tree, not the
+    half-applied one. When the restore itself fails, the message says
+    the tree may still be dirty and gives the manual commands instead
+    of claiming a restore.
     """
     push = ""
 
@@ -530,10 +531,15 @@ def apply(actions, requested, cwd, seams, out):
                 f"; ran git checkout -- {PYPROJECT_NAME} {UV_LOCK_NAME} "
                 "to restore the half-applied tree"
             )
-        problem = reset_detail if reset_code != 0 else detail
+        parts = []
+        if reset_code != 0:
+            parts.append(reset_detail.strip() or f"exit {reset_code}")
+        if code != 0:
+            parts.append(detail.strip() or f"exit {code}")
+        problem = "; ".join(parts)
         return (
             "; warning: the half-applied tree may still be dirty "
-            f"(restore failed: {problem.strip() or f'exit {code if code != 0 else reset_code}'}): "
+            f"(restore failed: {problem}): "
             f"run git reset HEAD -- {PYPROJECT_NAME} {UV_LOCK_NAME} "
             f"and git checkout -- {PYPROJECT_NAME} {UV_LOCK_NAME} to finish the restore"
         )
@@ -585,7 +591,7 @@ def apply(actions, requested, cwd, seams, out):
                     f"git tag {action.name} failed "
                     f"({detail.strip() or f'exit {code}'}): "
                     "the tag may have appeared mid-release"
-                    "; to unwind the release commit, run git reset --hard HEAD~1"
+                    "; to unwind the release commit, run git reset HEAD~1"
                 )
                 return 2
             out(f"release: tagged: {action.name}")
