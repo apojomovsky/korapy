@@ -1362,7 +1362,7 @@ def _default_live(registered, *, mapping=None, git=None):
     reads its own from the project roots through `git` (the origin
     seam, defaulting to the real runner).
     """
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     return {
         (project, *project_tracker_key(project, (repo, number), mapping))
         for project, repo, number in launch.admission_state(
@@ -3910,7 +3910,7 @@ def production_plan_inputs(*, now, git=None):
     (None reads the host default). Reads only: no sync, no lock, no
     tracker contact.
     """
-    run = syncli._git if git is None else git
+    run = syncli.git if git is None else git
     try:
         registered = projects.load_all()
     except projects.ProjectsError as problem:
@@ -5504,7 +5504,7 @@ def production_finished_for(
     the entry never recorded one); the missing-record check fires
     only on `ok`.
     """
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     found: dict = {}
     for entry, state in registry.visible(now, cfg, path):
         if state != registry.FINISHED:
@@ -6030,7 +6030,7 @@ def driven_repos(project, *, resolved=None, git=None):
                 f"{project.root}: no resolved [[repo]] entries for this root"
             ) from None
         return frozenset(tracker for _name, (tracker, _ops) in entries.items())
-    runner = syncli._git if git is None else git
+    runner = syncli.git if git is None else git
     return frozenset(syncli.root_short_map(project.root, runner).values())
 
 
@@ -6086,7 +6086,7 @@ def production_stuck_inputs(registered, *, now, path=None, git=None, mapping=Non
     settings.
     """
     cfg = registry.config()
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     states = {}
     tickets = {}
     for entry, state in registry.visible(now, cfg, path):
@@ -6134,7 +6134,7 @@ def production_stuck_project(registered, repo, *, mapping=None, git=None):
     reads, no subprocess when every entry names its tracker repo
     explicitly.
     """
-    runner = syncli._git if git is None else git
+    runner = syncli.git if git is None else git
     mapping = _resolved_maps(registered, mapping, runner)
     try:
         short = reviewrecord.local_repo(repo, _local_pairs(mapping))
@@ -6166,7 +6166,7 @@ def production_stopper(registered, *, mapping=None, git=None):
     resolves its own. `git` names the origin-lookup seam; None is the
     real runner.
     """
-    runner = syncli._git if git is None else git
+    runner = syncli.git if git is None else git
     listings = lambda prefix: units.list_units(prefix, run=units.default_run)
 
     def stop_unit(repo, number):
@@ -7468,7 +7468,7 @@ def production_orphan_inputs(registered, *, now, path=None, git=None, mapping=No
     listing fails.
     """
     cfg = registry.config()
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     present = {
         entry["id"]
         for entry, state in registry.visible(now, cfg, path)
