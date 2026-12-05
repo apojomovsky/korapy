@@ -231,8 +231,12 @@ overlap clears.
 Observed overlap. When two live branches begin to edit the same
 hunks, the later one is told to integrate the earlier one's branch
 now. Because worktrees share one object store the later agent merges
-the other local branch directly (`git merge <earlier-branch>`), with
-no fetch and no remote round trip. The ship order is made explicit at
+the other local branch directly (`git merge --no-ff
+<earlier-branch>`), with no fetch and no remote round trip, so the
+stack always lands as a merge commit even when the later branch is
+strictly behind: a fast-forward would leave the unwind below without
+the stack-merge commit its replay range anchors on. The ship order is
+made explicit at
 the same time through a separate `ships_after` edge stored beside the
 ticket state: earlier ships first, so the later branch never merges
 before the branch it contains. It is deliberately not the stored
@@ -263,7 +267,10 @@ not dropped: the agent lists its own non-merge first-parent commits
 strictly after the stack merge (`--no-merges`, so the stack merge
 commit itself is never replayed) and cherry-picks them onto the
 pre-stack head; a replay conflict is a precise task under section 2.
-Reworked (a new head): the later branch
+A stack merge that reports already-up-to-date stacked nothing: no
+commit is created, the edge still orders ship, and on rejection the
+edge clears with no reset and no replay, since there is nothing
+stacked to drop. Reworked (a new head): the later branch
 merges the new head; any new conflict is a precise task under section
 2. Squash merges compose with stacking without history rewriting.
 When the earlier branch lands via squash, the default branch holds
@@ -456,6 +463,10 @@ every ticket below: the radar and the integrator are all local git).
    only own non-merge first-parent commits strictly after the stack
    merge onto the pre-stack head (`--no-merges`, with stacked-in
    second-parent commits present and asserted excluded from the replay),
+   a strictly-behind stack lands as a merge commit under `--no-ff`
+   (assert no fast-forward; the unwind anchors on that commit), an
+   already-up-to-date stack creates no commit and unwinds by edge-clear
+   only (assert no reset, no replay),
    re-merge on rework, squash composition through the default branch.
    Zero GitHub calls.
 7. Ship step and CI auto-update. Merge-before-push ordering, the
