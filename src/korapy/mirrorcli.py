@@ -189,7 +189,7 @@ def cmd_mirror(args: argparse.Namespace) -> int:
     # exists to protect), so it draws the agent class instead of
     # failing fast at the loop reserve.
     mapping, problem = trackers.production_trackers(
-        root, args.repo or wanted, git=syncli._git, etags=store, priority=gh.AGENT_PRIORITY
+        root, args.repo or wanted, git=syncli.git, etags=store, priority=gh.AGENT_PRIORITY
     )
     if problem is not None:
         _err(problem, sys.stderr)
@@ -205,7 +205,7 @@ def cmd_mirror(args: argparse.Namespace) -> int:
             as_json=args.json,
             tracker=None,
             store=store,
-            git=syncli._git,
+            git=syncli.git,
             now=time.time(),
             out=sys.stdout,
             err=sys.stderr,
