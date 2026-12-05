@@ -72,8 +72,9 @@ send runs, and a send is never a verified copy. The prompt row
 says what happened (`copied through tmux`, `sent, unverified`,
 `tmux too old; sent, unverified`, `tmux did not answer; sent,
 unverified`, or `copy failed` with the reason: `tmux is too old:
-needs 3.2 or newer`, `no clipboard route`); the line stays for ten
-seconds and clears on the next key. Every status line fits in 80
+needs 3.2 or newer`, `no clipboard route`, `tmux did not answer`);
+the line stays for ten seconds and clears on the next key. Every
+status line fits in 80
 columns with a normal URL; a longer URL truncates at the draw
 layer, never the verdict words. The same copying notes live in
 the `?` help overlay. The payload is exactly the shown URL,

@@ -19,12 +19,14 @@ Changes section, which renders first. Entries sharing a scope render under
 one scope heading once the scope has three or more entries.
 
 Noise folds into the ticket it belongs to and never lists on its own: merge
-commits, `Revert "..."` wrappers, and review-findings follow-ups (a ticket
-with several commits appears once, under its most descriptive breaking
-commit when the ticket has one). A ticket whose commits are all review
-flavored still appears once, so no ticket is silently dropped; a ticket
-with only merge commits or only `Revert "..."` wrappers has no
-reader-facing change of its own and lists nothing.
+commits, `Revert "..."` wrappers, Unreleased-regen commits, and
+review-findings follow-ups (a ticket with several commits appears once,
+under its most descriptive breaking commit when the ticket has one). A
+ticket whose commits are all review flavored still appears once, so no
+ticket is silently dropped; a ticket with only merge commits, only
+`Revert "..."` wrappers, or only regen commits has no reader-facing change
+of its own and lists nothing, which keeps committing a regen from
+invalidating the file it just wrote.
 
 `render` prints one release. `update` regenerates only the Unreleased
 section of CHANGELOG.md, between the generated markers, and never touches
@@ -79,6 +81,7 @@ REVIEW_RE = re.compile(
     r"|\bround[-\s]?\d+\s+review\b"
     r"|\breview\s+round\b"
 )
+REGEN_RE = re.compile(r"(?i)\bregenerat\w*\s+unreleased\b")
 SECURITY_TEXT_RE = re.compile(r"(?i)\bsecurity\b|\bCVE-\d|\bvulnerab\w*\b")
 BREAKING_RE = re.compile(r"(?im)^breaking[ -]change\s*:")
 REMOTE_SSH_RE = re.compile(r"^(?:[^@:/]+@)?([^:/]+):(.*)$")
@@ -169,6 +172,15 @@ def is_review_flavored(summary: str) -> bool:
     return REVIEW_RE.search(summary) is not None
 
 
+def is_regen_flavored(summary: str) -> bool:
+    """Whether a summary regenerates Unreleased rather than changing it.
+
+    A regen rewrites the generated block the next `update` would write
+    anyway, so it carries no reader-facing change of its own.
+    """
+    return REGEN_RE.search(summary) is not None
+
+
 def is_breaking(parsed: Parsed, body: str) -> bool:
     """A `!` marker or a `BREAKING CHANGE` footer breaks the release."""
     return parsed.breaking or BREAKING_RE.search(body or "") is not None
@@ -197,6 +209,8 @@ def section_for(
     """The release section for one commit, or None when it never lists."""
     if parsed.kind in ("merge", "revert"):
         return None
+    if parsed.kind == "conventional" and is_regen_flavored(parsed.summary):
+        return None
     if is_breaking(parsed, body):
         return "breaking"
     if parsed.type in OTHER_TYPES:
@@ -224,8 +238,8 @@ def build_release(
     """Fold commits into one structured release.
 
     Commits group by their first ticket number (unticketed commits stand
-    alone keyed by sha). Each group yields at most one entry: merge and
-    revert wrappers never represent a group, breaking commits win over
+    alone keyed by sha). Each group yields at most one entry: merge, revert,
+    and regen commits never represent a group, breaking commits win over
     non-breaking ones, review-flavored commits lose to descriptive ones,
     and other-type commits count toward the collapsed line instead of
     listing. Groups are read in input order, so the representative is the

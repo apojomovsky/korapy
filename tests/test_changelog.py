@@ -333,6 +333,50 @@ class NoiseFolding(unittest.TestCase):
         self.assertTrue(changelog.is_review_flavored("close round-2 review gaps"))
         self.assertFalse(changelog.is_review_flavored("close round-1 gaps in the opt-in"))
 
+    def test_a_regen_summary_is_noise(self):
+        self.assertTrue(changelog.is_regen_flavored("regenerate Unreleased after the master merge"))
+        self.assertTrue(
+            changelog.is_regen_flavored("regenerate Unreleased past the 0.1.0 baseline")
+        )
+        self.assertFalse(changelog.is_regen_flavored("regenerate the board goldens"))
+        self.assertFalse(changelog.is_regen_flavored("revise the TUI design"))
+
+    def test_a_regen_commit_never_represents_its_ticket(self):
+        commits = [
+            commit("b", "docs(26): regenerate Unreleased after the master merge (#7)"),
+            commit("a", "docs(26): name the changelog design (#7)"),
+        ]
+        release = changelog.build_release(commits, version="Unreleased")
+        documentation = next(s for s in release.sections if s.title == "Documentation")
+        self.assertEqual(len(documentation.singles), 1)
+        text = changelog.render_release(release, relative_links=True)
+        self.assertIn("name the changelog design", text)
+        self.assertNotIn("regenerate Unreleased", text)
+
+    def test_a_regen_only_ticket_lists_no_line(self):
+        commits = [
+            commit("b", "docs(26): regenerate Unreleased after the master merge (#7)"),
+        ]
+        release = changelog.build_release(commits, version="Unreleased")
+        self.assertEqual(release.sections, ())
+        self.assertEqual(release.other_count, 0)
+
+    def test_regen_commits_never_represent_even_in_plural(self):
+        commits = [
+            commit("c", "docs(26): regenerate Unreleased after the master merge (#7)"),
+            commit("b", "docs(26): regenerate Unreleased past the 0.1.0 baseline (#7)"),
+            commit("a", "docs(26): name the changelog design (#7)"),
+        ]
+        release = changelog.build_release(commits, version="Unreleased")
+        documentation = next(s for s in release.sections if s.title == "Documentation")
+        self.assertEqual(len(documentation.singles), 1)
+        text = changelog.render_release(release, relative_links=True)
+        self.assertIn("name the changelog design", text)
+        self.assertNotIn("regenerate Unreleased", text)
+        solo = changelog.build_release(commits[:2], version="Unreleased")
+        self.assertEqual(solo.sections, ())
+        self.assertEqual(solo.other_count, 0)
+
     def test_a_solo_review_flavored_commit_still_gets_an_entry(self):
         commits = [commit("a", "fix(drive): review findings on the pass (#7)")]
         release = changelog.build_release(commits, version="Unreleased")
@@ -896,6 +940,23 @@ class UpdateCommand(ScratchRepo):
         path = self.repo / "CHANGELOG.md"
         self.assertEqual(self.run_main("update", "--file", str(path), "--relative-links"), 0)
         self.assertEqual(self.run_main("update", "--file", str(path), "--relative-links"), 1)
+
+    def test_a_regen_commit_keeps_update_converged(self):
+        self.commit("feat(api): add one thing (#1)")
+        path = self.repo / "CHANGELOG.md"
+        self.assertEqual(self.run_main("update", "--file", str(path), "--relative-links"), 0)
+        self.run_git(self.repo, "add", "CHANGELOG.md")
+        self.run_git(
+            self.repo,
+            "commit",
+            "-q",
+            "-m",
+            "docs(26): regenerate Unreleased after the master merge (#1)",
+        )
+        self.assertEqual(self.run_main("update", "--file", str(path), "--relative-links"), 1)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("add one thing", text)
+        self.assertNotIn("regenerate Unreleased", text)
 
     def test_an_unknown_from_ref_is_a_usage_error(self):
         self.commit("feat(api): add one thing (#1)")
