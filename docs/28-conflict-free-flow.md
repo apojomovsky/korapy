@@ -146,27 +146,35 @@ merges it in, each by the rule for its liveness.
 
 No live agent (the registry shows no live unit for the ticket): first
 prove a clean tree (`git status --porcelain` empty) or stash the
-uncommitted edits, then merge the new default tip into the branch in
-its worktree, with the merge drivers from `.gitattributes` (mergiraf
-for the languages it supports, `union` for append-only files) and
-rerere enabled, then run the fast check: the same gate a push runs
-(the type check plus the affected tests, planned through
-`affected.py`, never the whole suite). A dirty idle tree with no
-stash defers the merge-up for the pass: the branch stays untouched
-and the journal and snapshot row record `dirty-deferred`, distinct
-from an abort. The merge runs with `git merge --no-commit --no-ff`, so nothing
-is committed before the check and a strictly-behind branch never
-fast-forwards past it (`--no-commit` alone still moves the ref on a
-fast-forward, leaving no merge to abort). Only a merge that
-completes cleanly is kept: merge exit 0 and a green fast check
-commits the merge-up in the branch; a merge that starts and then
-fails or checks red is aborted (`git merge --abort`), the branch left
-byte-identical, and the abort recorded in the journal and the
-snapshot row as `aborted`, distinct from `dirty-deferred` (merge
-refused to start, branch untouched). A merge that reports
-already-up-to-date with no `MERGE_HEAD` is a no-op: it is kept
-without a commit (skip commit and abort), and the journal and the
-snapshot row record it as kept, trivially unchanged. A kept
+uncommitted edits (`git stash push`), then merge the new default tip
+into the branch in its worktree, with the merge drivers from
+`.gitattributes` (mergiraf for the languages it supports, `union` for
+append-only files) and rerere enabled, then run the fast check: the
+same gate a push runs (the type check plus the affected tests,
+planned through `affected.py`, never the whole suite). A dirty idle
+tree is always stashed first; only a failed `git stash push` defers
+the merge-up for the pass: the branch and its working tree stay
+untouched and the journal and snapshot row record `dirty-deferred`,
+distinct from an abort. The merge runs with `git merge --no-commit
+--no-ff`, so nothing is committed before the check and a
+strictly-behind branch never fast-forwards past it (`--no-commit`
+alone still moves the ref on a fast-forward, leaving no merge to
+abort). Only a merge that completes cleanly is kept: merge exit 0 and
+a green fast check commits the merge-up in the branch, then the loop
+pops the stash (`git stash pop`) to restore the in-progress edits; a
+merge that starts and then fails or checks red is aborted (`git merge
+--abort`), the branch head left byte-identical, then the stash is
+popped to restore the working tree, and the abort recorded in the
+journal and the snapshot row as `aborted`, distinct from
+`dirty-deferred` (the stash push failed so no merge started, branch
+and working tree untouched). A merge that reports already-up-to-date
+with no `MERGE_HEAD` is a no-op: it is kept without a commit (skip
+commit and abort) before the stash pop, and the journal and the
+snapshot row record it as kept, trivially unchanged. A conflicting
+pop on any stashed path stops the merge-up as a precise task under
+the exit below, never a silent loss, so no uncommitted work is lost,
+per the proof-before-removal rule. Pops apply only when the pass
+pushed a stash; a clean tree that never stashed pops nothing. A kept
 merge-up stays local until ship: pushing it now would spend a CI run
 per master move on every branch, and section 4 pushes the merged head
 anyway.
@@ -389,17 +397,24 @@ every ticket below: the radar and the integrator are all local git).
    m(m-1)/2 local merge-trees under the cap, zero GitHub calls.
 3. Idle-branch integrator. Merge-up with drivers and rerere, the fast
    check (type check plus affected tests), clean-tree proof or stash
-   before the merge, keep-or-abort with the branch byte-identical on
-   abort, `dirty-deferred` when the merge refuses to start on a dirty
-   tree versus `aborted` when a started merge is aborted, and the
-   journal plus snapshot record. The git runner is an injectable seam
-   shaped like `mergeup._git`, a required argument with no default
-   (fails closed). Tests in temp repos with a stubbed fast check:
-   clean merge kept, conflicting merge aborted with the record,
-   failing fast check aborts (including a strictly-behind branch where
-   the fast check fails: the head stays unmoved), an already-up-to-date
-   merge is a no-op kept without commit or abort, dirty idle tree
-   defers with no merge started and records `dirty-deferred`. Cost:
+   push before the merge with a stash pop after on every stashed path
+   (kept, aborted, and no-op all restore the working tree; a
+   conflicting pop stops as a precise task under section 2),
+   keep-or-abort with the branch head byte-identical and the working
+   tree restored on abort, `dirty-deferred` only when the stash push
+   itself fails (no merge started) versus `aborted` when a started
+   merge is aborted, and the journal plus snapshot record. The git
+   runner is an injectable seam shaped like `mergeup._git`, a required
+   argument with no default (fails closed). Tests in temp repos with a
+   stubbed fast check: clean merge kept, conflicting merge aborted
+   with the record, failing fast check aborts (including a
+   strictly-behind branch where the fast check fails: the head stays
+   unmoved), an already-up-to-date merge is a no-op kept without
+   commit or abort, dirty idle tree stashed then merged with the pop
+   restoring the edits on the kept path and on the aborted path (head
+   byte-identical, working tree restored), conflicting pop stops as a
+   precise task, failed stash push defers with no merge started and
+   records `dirty-deferred`. Cost:
    one
    local merge per idle branch per default-tip move, zero GitHub
    calls.
