@@ -184,6 +184,18 @@ class MissingMarkers(unittest.TestCase):
         fetch.assert_not_called()
         self.assertEqual(len(message.strip().splitlines()), 1)
 
+    def test_start_without_end_exits_4_before_fetch(self):
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False, encoding="utf-8")
+        tmp.write(f"before\n{TABLE_START}\nno end marker here\nafter\n")
+        tmp.close()
+        try:
+            code, message, fetch = self._run_main([], tmp.name)
+        finally:
+            Path(tmp.name).unlink()
+        self.assertEqual(code, 4)
+        fetch.assert_not_called()
+        self.assertEqual(len(message.strip().splitlines()), 1)
+
     def test_reversed_markers_exits_4_before_fetch(self):
         tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False, encoding="utf-8")
         tmp.write(f"before\n{TABLE_END}\n{TABLE_START}\nafter\n")
