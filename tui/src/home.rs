@@ -810,9 +810,12 @@ fn pane_draws(
         coloured,
     );
     // Limits takes focus only where it can show its title, its
-    // rule and a row: a collapsed Limits (title only, or nothing)
-    // keeps no Tab or Enter focus. The probe focuses the pane, so
-    // the rule rides along wherever the title and a row draw.
+    // rule and a row: a collapsed Limits (chrome only with its
+    // scroll counts, or nothing at all) keeps no Tab or Enter focus.
+    // A starved table never shrinks to its title alone: below its
+    // chrome it hides and clears its title instead. The probe
+    // focuses the pane, so the rule rides along wherever the title
+    // and a row draw.
     let limits_rows = frame
         .body
         .iter()
@@ -1230,7 +1233,9 @@ fn window_capped<T: Clone>(
 /// The bottom-border scroll label: both hidden counts when rows
 /// hide on both sides, else the one side that hides. Empty when the
 /// window shows every row, so a fitting table keeps a plain border.
-/// Above plus drawn plus below always equals the table total.
+/// Above plus drawn plus below always equals the table total. Limits
+/// and Peek keep these directional counts; T2's lists use
+/// [`hidden_marker`] instead, so both lists share one baseline.
 fn scroll_label(above: usize, below: usize) -> String {
     if above > 0 && below > 0 {
         words::more_above_below(above, below)
@@ -1238,6 +1243,20 @@ fn scroll_label(above: usize, below: usize) -> String {
         words::more_below(below)
     } else if above > 0 {
         words::more_above(above)
+    } else {
+        String::new()
+    }
+}
+/// The one-line hidden-rows marker for a T2 list footer: `+N more`
+/// for N hidden rows, empty when the list shows every row, so a
+/// fitting list keeps a plain border or title. Needs-you counts the
+/// windowed-out rows; Running-now adds the folded-ended rows the
+/// fold label names with their unfold key, so the folded line reads
+/// as hidden too. Both lists share this baseline in the ledger
+/// borders and the narrow titles.
+fn hidden_marker(hidden: usize) -> String {
+    if hidden > 0 {
+        words::more_hidden(hidden)
     } else {
         String::new()
     }
@@ -3061,6 +3080,7 @@ fn ledger_frame(
             run_fitted,
             run_selected,
             fold_label,
+            hidden_ended,
             &spec_l,
             lim_fitted,
             detail_l,
@@ -3124,6 +3144,7 @@ fn ledger_frame(
             run_fitted,
             run_selected,
             fold_label,
+            hidden_ended,
             cap_of[1],
             take_of[1],
             &spec_l,
@@ -3155,6 +3176,7 @@ fn assemble_pair_tables(
     run_fitted: Vec<FittedRow>,
     run_selected: Option<usize>,
     fold_label: String,
+    hidden_ended: usize,
     spec_l: &crate::ledger::Spec,
     lim_fitted: Vec<FittedRow>,
     detail_l: Option<FittedRow>,
@@ -3197,7 +3219,7 @@ fn assemble_pair_tables(
             None
         };
         let need_detail = if d_n > 0 && n_cap > 0 { detail_n } else { None };
-        let need_labels = vec![scroll_label(above_n, below_n)];
+        let need_labels = vec![hidden_marker(above_n + below_n)];
         share_needs = p_take > 0 && need_labels.iter().all(|label| label.is_empty());
         if share_needs {
             pair_extra = 1;
@@ -3255,11 +3277,14 @@ fn assemble_pair_tables(
         };
         // An empty pair bottom border is shared with the peek top
         // below; a labeled one keeps its row and peek opens
-        // detached, so the fold and scroll counts keep their border.
+        // detached, so the fold and hidden counts keep their border.
+        // The Running-now side reads its own marker: its footer
+        // names the folded rows too, while Limits keeps the
+        // directional counts.
         share_pair = peek_drawn
             && k_take > 0
             && fold_label.is_empty()
-            && scroll_label(above_r, below_r).is_empty()
+            && hidden_marker(above_r + below_r + hidden_ended).is_empty()
             && scroll_label(above_l, below_l).is_empty();
         if share_pair {
             peek_extra = 1;
@@ -3274,6 +3299,7 @@ fn assemble_pair_tables(
             run_fitted,
             run_selected,
             fold_label,
+            hidden_ended,
             run_rows,
             above_r,
             below_r,
@@ -3343,6 +3369,7 @@ fn assemble_pair_sides(
     run_fitted: Vec<FittedRow>,
     run_selected: Option<usize>,
     fold_label: String,
+    hidden_ended: usize,
     run_rows: Vec<FittedRow>,
     above_r: usize,
     below_r: usize,
@@ -3375,14 +3402,16 @@ fn assemble_pair_sides(
     let left_detail = None;
     // The fold label spans the left side to the shared junction
     // (the capping rule cuts it with `…` past the junction, never
-    // to the first column); a scroll count on the same side joins
-    // the fold label instead of squeezing beside it.
-    let scroll_r = scroll_label(above_r, below_r);
-    let left_labels: Vec<String> = match (fold_label.is_empty(), scroll_r.is_empty()) {
+    // to the first column); the hidden-rows marker on the same side
+    // joins the fold label instead of squeezing beside it. The
+    // marker counts the folded-ended rows too, so the folded line
+    // reads as hidden.
+    let hidden_r = hidden_marker(above_r + below_r + hidden_ended);
+    let left_labels: Vec<String> = match (fold_label.is_empty(), hidden_r.is_empty()) {
         (true, true) => Vec::new(),
         (false, true) => vec![fold_label],
-        (true, false) => vec![scroll_r],
-        (false, false) => vec![format!("{fold_label}  {scroll_r}")],
+        (true, false) => vec![hidden_r],
+        (false, false) => vec![format!("{fold_label}  {hidden_r}")],
     };
     let right_labels = vec![scroll_label(above_l, below_l)];
     frame.body.extend(assemble_pair(
@@ -3428,6 +3457,7 @@ fn assemble_stacked_tables(
     run_fitted: Vec<FittedRow>,
     run_selected: Option<usize>,
     fold_label: String,
+    hidden_ended: usize,
     r_cap: usize,
     r_take: usize,
     spec_l: &crate::ledger::Spec,
@@ -3473,7 +3503,7 @@ fn assemble_stacked_tables(
             need_rows,
             need_selected,
             if d_n > 0 && n_cap > 0 { detail_n } else { None },
-            &[scroll_label(above_n, below_n)],
+            &[hidden_marker(above_n + below_n)],
             false,
             ascii,
         ));
@@ -3500,14 +3530,16 @@ fn assemble_stacked_tables(
             ascii,
         );
         // The fold label spans the table to the edge (cutting with
-        // `…` past it, never to the first column); a scroll count
-        // joins it instead of squeezing beside it.
-        let scroll_r = scroll_label(above_r, below_r);
-        let run_labels: Vec<String> = match (fold_label.is_empty(), scroll_r.is_empty()) {
+        // `…` past it, never to the first column); the hidden-rows
+        // marker joins it instead of squeezing beside it. The marker
+        // counts the folded-ended rows too, so the folded line reads
+        // as hidden.
+        let hidden_r = hidden_marker(above_r + below_r + hidden_ended);
+        let run_labels: Vec<String> = match (fold_label.is_empty(), hidden_r.is_empty()) {
             (true, true) => Vec::new(),
             (false, true) => vec![fold_label],
-            (true, false) => vec![scroll_r],
-            (false, false) => vec![format!("{fold_label}  {scroll_r}")],
+            (true, false) => vec![hidden_r],
+            (false, false) => vec![format!("{fold_label}  {hidden_r}")],
         };
         frame.body.extend(assemble_table(
             &frame.agents_title,
@@ -3795,6 +3827,14 @@ fn narrow_frame(
     };
     // Sizing cascade: needs, running, limits.
     let d_l = usize::from(lim_detail.is_some());
+    // The folded-ended rows never reach the narrow Running-now rows,
+    // and the narrow path draws no fold label, so the title marker
+    // counts them: without it the folded line would hide silently.
+    let hidden_ended = if state.fold_ended {
+        ended_count(doc)
+    } else {
+        0
+    };
     let wants = [
         (need_rows.len(), 2usize, 2usize),
         (agent_rows.len(), 2usize, 2usize),
@@ -3828,7 +3868,7 @@ fn narrow_frame(
         let (need_shown, above_n, below_n) = window_capped(&need_rows, need_cursor, cap_of[0], 1);
         // A windowed list names its hidden rows in its title, so no
         // row is ever dropped silently on the narrow path either.
-        let label_n = scroll_label(above_n, below_n);
+        let label_n = hidden_marker(above_n + below_n);
         let need_title = if label_n.is_empty() {
             need_title
         } else {
@@ -3859,7 +3899,9 @@ fn narrow_frame(
             window_capped(&agent_rows, agent_cursor, cap_of[1], 2);
         // A windowed list names its hidden rows in its title, so no
         // row is ever dropped silently on the narrow path either.
-        let label_a = scroll_label(above_a, below_a);
+        // The marker counts the folded-ended rows too, which never
+        // reach these rows and draw no fold label here.
+        let label_a = hidden_marker(above_a + below_a + hidden_ended);
         let agent_title = if label_a.is_empty() {
             agent_title
         } else {
@@ -5142,7 +5184,7 @@ mod tests {
         );
         let needs = frame.needs_block().join("\n");
         assert!(
-            needs.contains("below") || needs.contains("above"),
+            needs.contains(&words::more_hidden(7)),
             "Needs you names its hidden rows, got {needs:?}"
         );
         assert!(
@@ -5209,8 +5251,10 @@ mod tests {
 
     /// Parse a bottom-border label into its hidden counts: `4 above,
     /// 19 below` names both sides, `3 more below` one side, and an
-    /// empty label neither. A joined fold label rides along without
-    /// an above or below word, so it contributes no count.
+    /// empty label neither. A T2 list footer names every hidden row
+    /// in one `+N more` marker instead, which reads as the below
+    /// count here (a joined fold label rides along without an above
+    /// or below word, so it contributes no count).
     fn parse_counts(label: &str) -> (usize, usize) {
         fn before(word: &str, label: &str) -> usize {
             let words: Vec<&str> = label.split_whitespace().collect();
@@ -5225,7 +5269,12 @@ mod tests {
             }
             0
         }
-        (before("above", label), before("below", label))
+        let (above, below) = (before("above", label), before("below", label));
+        if above == 0 && below == 0 {
+            (0, before("more", label))
+        } else {
+            (above, below)
+        }
     }
 
     /// The character at one display column, or `None` past the
@@ -5597,6 +5646,9 @@ mod tests {
                 Some(Section::Data(rows)) if rows.is_empty() => 1 + next_starts_entries(doc).len(),
                 _ => 1,
             };
+            // The footer marker counts the folded-ended rows too, so
+            // the conserved total spans every row, folded or shown.
+            let folded = if fold_ended { ended_count(doc) } else { 0 };
             let drawn = frame
                 .body
                 .iter()
@@ -5617,9 +5669,9 @@ mod tests {
                     let (above, below) = parse_counts(&border.text);
                     assert_eq!(
                         above + drawn + below,
-                        total,
+                        total + folded,
                         "{tag}: Running now counts stay exact, got {above} above, {drawn} drawn, \
-                         {below} below of {total} in {:?}",
+                         {below} below of {total} with {folded} folded in {:?}",
                         border.text
                     );
                 }
@@ -6476,7 +6528,7 @@ mod tests {
         state.view_height = 12;
         assert!(
             !limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
-            "40x12 leaves Limits a title only"
+            "40x12 hides Limits entirely"
         );
         assert!(
             !limits_takes_focus(&state, None, None, &[], true),
@@ -8312,7 +8364,7 @@ mod tests {
             );
         }
         assert!(
-            agents_text.contains("below") || agents_text.contains("above"),
+            names_hidden(&agents_text),
             "the pair names its hidden agent rows, got {agents_text:?}"
         );
         assert_eq!(
@@ -8486,7 +8538,7 @@ mod tests {
             "the focused narrow list stays drawn"
         );
         assert!(
-            frame.needs_title.contains("above") || frame.needs_title.contains("below"),
+            frame.needs_title.contains('+'),
             "the windowed narrow Needs-you names its hidden rows, got {:?}",
             frame.needs_title
         );
@@ -8835,7 +8887,7 @@ mod tests {
                     );
                 }
                 assert!(
-                    needs.contains("below") || needs.contains("above"),
+                    names_hidden(&needs),
                     "{tag}: Needs you names its hidden rows, got {needs:?}"
                 );
                 let agents = frame.agents_block().join("\n");
@@ -8844,7 +8896,7 @@ mod tests {
                     "{tag}: the selected row stays drawn, got {agents:?}"
                 );
                 assert!(
-                    agents.contains("below") || agents.contains("above"),
+                    names_hidden(&agents),
                     "{tag}: Running now names its hidden rows, got {agents:?}"
                 );
                 if fold {
@@ -8882,6 +8934,51 @@ mod tests {
                 assert_eq!(rules, 1, "{tag}: one focus rule only");
             }
         }
+    }
+
+    #[test]
+    fn hidden_rows_read_as_plus_n_more_at_60x20_with_a_long_peek() {
+        // Ticket 1340: at 60x20 with a long peek open and the ended
+        // rows folded, both T2 lists window and name every hidden row
+        // in one `+N more` footer marker. Running now counts the
+        // folded-ended row too, so the folded line reads as hidden
+        // beside the fold label that names its unfold key.
+        let doc = fixture_doc();
+        let mut peek = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        peek.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let state = HomeState {
+            focus: Pane::Agents,
+            ..HomeState::default()
+        };
+        assert!(state.fold_ended, "the binary starts folded");
+        let frame = home_frame(
+            &state,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            60,
+            20,
+            false,
+            &peek,
+            "",
+            true,
+        );
+        assert_eq!(frame.flatten().len(), 20, "no blank row and no overflow");
+        let needs = frame.needs_block().join("\n");
+        assert!(
+            needs.contains(&words::more_hidden(5)),
+            "Needs you names its five hidden rows, got {needs:?}"
+        );
+        let agents = frame.agents_block().join("\n");
+        assert!(
+            agents.contains(&words::more_hidden(4)),
+            "Running now names its windowed rows plus the folded one, got {agents:?}"
+        );
+        assert!(
+            agents.contains("1 ended"),
+            "the fold label keeps the unfold key, got {agents:?}"
+        );
     }
 
     #[test]
