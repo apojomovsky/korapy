@@ -209,6 +209,7 @@ No highlights recorded yet.
 - warn naming milestones with no scope entry ([#1021](../../issues/1021))
 - exit 4 with one line when table markers are missing ([#1026](../../issues/1026))
 - fail the table check on milestones with no scope entry ([#1030](../../issues/1030))
+- close 1505 review lows on the unwind paths Cover the write-failure restore, join both restore details, soften tag unwind. ([#1505](../../issues/1505))
 - close 1021 review lows on unknown scope titles skip blank titles, dedupe repeats with a set ([#1506](../../issues/1506))
 - fold regen commits into their ticket ([#1510](../../issues/1510))
 
