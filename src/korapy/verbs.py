@@ -707,6 +707,7 @@ VERBS: tuple[Verb, ...] = (
             "--pid",
             "--project",
             "--repo",
+            "--role",
             "--runtime",
             "--transcript",
         ],
