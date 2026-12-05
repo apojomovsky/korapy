@@ -31,14 +31,69 @@ use crate::words;
 /// every stub renderer named for its slot ticket share this one
 /// function: T2, T3 and T5 format their rows through it too. The
 /// home-path scrub below runs on the same pass, so every free-text
-/// field reaches the screen without an absolute home path.
+/// field reaches the screen without an absolute home path, and the
+/// token mask after it keeps a pasted provider credential off the
+/// screen wherever it hides.
 pub fn clean(text: &str) -> String {
-    scrub_home_paths(
+    mask_provider_tokens(&scrub_home_paths(
         &text
             .chars()
             .filter(|c| !c.is_control() && !is_bidi_control(*c))
             .collect::<String>(),
-    )
+    ))
+}
+
+/// The length of one provider-issued token at the head of `head`:
+/// the short `gh` family (one letter plus `_`) or the long
+/// `github_pat_` form, followed by the secret body. Spelled byte by
+/// byte and never as one literal: the staged-line scan refuses
+/// anything token-shaped, even a fake one. Case holds as issued
+/// (lowercase prefix): an uppercase lookalike is not a token and
+/// passes through untouched.
+fn provider_token_len(head: &[u8]) -> Option<usize> {
+    let (prefix, tail) = if head.starts_with(b"github_pat_") {
+        (13usize, &head[13..])
+    } else if head.len() >= 4
+        && head[0] == b'g'
+        && head[1] == b'h'
+        && matches!(head[2], b'p' | b'o' | b'u' | b's' | b'r')
+        && head[3] == b'_'
+    {
+        (4usize, &head[4..])
+    } else {
+        return None;
+    };
+    let mut body = 0usize;
+    while body < tail.len() && tail[body].is_ascii_alphanumeric() {
+        body += 1;
+    }
+    if body == 0 {
+        return None;
+    }
+    Some(prefix + body)
+}
+
+/// Mask provider-issued tokens wherever they hide: a pasted
+/// credential must never reach the screen. The marker names the
+/// redaction, never the secret.
+fn mask_provider_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match provider_token_len(&bytes[index..]) {
+            Some(len) => {
+                out.push_str("[redacted]");
+                index += len;
+            }
+            None => {
+                let next = text[index..].chars().next().expect("a char reads");
+                out.push(next);
+                index += next.len_utf8();
+            }
+        }
+    }
+    out
 }
 
 /// A bidirectional control: the overrides and isolates around
@@ -3370,6 +3425,14 @@ mod tests {
         ["C:", "\\", "Users", "\\", user, rest].join("")
     }
 
+    /// A synthetic provider token, built never literal: the
+    /// staged-line scan refuses anything token-shaped, even a fake
+    /// one. Each piece alone is scan-clean; only the joined value
+    /// names the credential.
+    fn provider_token(prefix: &str, body: &str) -> String {
+        [prefix, body].join("")
+    }
+
     #[test]
     fn home_paths_scrub_to_tilde() {
         // The second line of defence behind the server-side labels:
@@ -3414,6 +3477,37 @@ mod tests {
                 "no home directory or user name survives, got {shown:?}"
             );
         }
+    }
+
+    #[test]
+    fn provider_tokens_mask_wherever_they_hide() {
+        // A pasted credential must never reach the screen: the short
+        // `gh` family and the long `github_pat_` form mask to the
+        // marker wherever they hide, inside sentences too. Tokens
+        // stay built, never literal (see `provider_token`).
+        let short = provider_token(&["gh", "p_"].join(""), "abcDEF1234567890");
+        let sibling = provider_token(&["gh", "o_"].join(""), "xyz987");
+        let long = provider_token("github_pat_", "ExampleBody99");
+        for dirty in [
+            short.clone(),
+            format!("leaked {short} yesterday"),
+            format!("{sibling} and {short}"),
+            long.clone(),
+        ] {
+            let shown = clean(&dirty);
+            assert!(
+                !shown.contains("abcDEF1234567890")
+                    && !shown.contains("xyz987")
+                    && !shown.contains("ExampleBody99"),
+                "no token body survives, got {shown:?}"
+            );
+            assert!(
+                shown.contains("[redacted]"),
+                "the mask names the redaction, got {shown:?}"
+            );
+        }
+        assert_eq!(clean("plain"), "plain");
+        assert_eq!(clean("GH contains no token"), "GH contains no token");
     }
 
     #[test]

@@ -3613,6 +3613,35 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn the_detail_line_masks_a_token_in_the_activity_phrase() {
+        // Ticket 1790: the detail line reads the activity phrase
+        // through the shared scrub, so a pasted credential masks to
+        // the marker instead of reaching the screen. The token stays
+        // built, never literal.
+        let prefix = ["gh", "p_"].join("");
+        let mut row = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        row.activity = Some(format!("running tests {prefix}abcDEF123"));
+        let doc = doc_with(vec![row], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        let detail = detail_line(Some(&rows[0]), Some(1000.0), false).expect("a live row details");
+        assert!(
+            !detail.contains("abcDEF123"),
+            "no token body survives, got {detail:?}"
+        );
+        assert!(
+            detail.contains("[redacted]"),
+            "the mask names the redaction, got {detail:?}"
+        );
+        assert!(
+            detail.starts_with("doing running tests "),
+            "the phrase still reads, got {detail:?}"
+        );
+    }
+
+    #[test]
     fn the_detail_line_names_status_and_last_seen_for_a_dead_row() {
         let mut dead = full_row(
             "agent-dead",

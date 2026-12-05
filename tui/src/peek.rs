@@ -616,7 +616,7 @@ pub fn title_for(target: Option<&PeekTarget>, following: bool, row: Option<&Agen
 /// words read in the kind column. `unknown` is the serve side's for
 /// a diagnosed-unparseable record; matching it here is matching the
 /// contract, not a coincidence.
-pub const MISSING_STAMP: &str = "unknown";
+pub const MISSING_STAMP: &str = "--:--:--";
 /// The agent's own words.
 pub const KIND_SAYS: &str = "says";
 /// A tool result.
@@ -2729,11 +2729,11 @@ mod tests {
     }
 
     #[test]
-    fn a_line_without_a_stamp_reads_a_blank_time_never_unknown() {
+    fn a_line_without_a_stamp_reads_a_blank_time_never_a_word() {
         // Fragment lines carry no time (`at` is the serve contract's
         // missing word, pinned in `tests/test_peek.py::PeekKinds` and
         // mirrored by `MISSING_STAMP`): the time column reads blank,
-        // never the word `unknown`.
+        // never the missing word and never `unknown`.
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(PeekDoc {
@@ -2757,8 +2757,9 @@ mod tests {
         assert_eq!(text[2], "─".repeat(80));
         assert_eq!(text[3], "19:40:01 says     second");
         assert!(
-            text.iter().all(|line| !line.contains("unknown")),
-            "no row reads unknown, got {text:?}"
+            text.iter()
+                .all(|line| !line.contains(MISSING_STAMP) && !line.contains("unknown")),
+            "no row reads a missing-time word, got {text:?}"
         );
     }
 
@@ -3182,6 +3183,7 @@ mod tests {
         assert_eq!(wall_time("19:40:01"), Some("19:40:01".to_string()));
         for bad in [
             "unknown",
+            MISSING_STAMP,
             "",
             "t",
             "19:40",
@@ -3241,6 +3243,32 @@ mod tests {
                 "         result   -> bash | success +1 line".to_string(),
                 "\u{2500}".repeat(80),
                 "         result   -> edit | success +1 line".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn entries_fold_a_count_row_under_its_summary() {
+        // The serve side caps each entry at head, count, bounded body
+        // (ticket 1790): the count row is an ordinary output row, so
+        // it folds under the summary it follows instead of opening a
+        // new entry or splitting the record.
+        let doc = case_doc(&[
+            ("t", "result", "-> bash | success"),
+            ("t", "result", "+290 lines"),
+            ("t", "result", "line 299 ok"),
+            ("t", "says", "All done."),
+        ]);
+        let entries = entries_for(&doc);
+        assert_eq!(entries.len(), 2, "the count row joins its summary");
+        assert_eq!(entries[0].texts.len(), 3);
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        assert_eq!(
+            rows,
+            vec![
+                "         result   -> bash | success +2 lines".to_string(),
+                "\u{2500}".repeat(80),
+                "         says     All done.".to_string(),
             ]
         );
     }

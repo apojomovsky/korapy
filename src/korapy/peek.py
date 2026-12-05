@@ -20,27 +20,42 @@ from korapy.runtimes import tail as runtime_tail
 #: serve layer clamps any larger request to it.
 MAX_LINES = 50
 
-#: Bytes one peek reads at most, from the end of the session file.
-#: A session file can grow without bound while its agent works, so
-#: the peek never reads more than this however long it runs.
+#: Bytes one peek reads at first, from the end of the session file.
+#: A session file can grow without bound while its agent works, so one
+#: peek read never passes `WINDOW_MAX_BYTES` however long it runs.
 MAX_BYTES = 32768
+
+#: Entries one peek read reaches for before the line cap applies: the
+#: byte window holds mostly roster noise on real muse streams, so the
+#: read grows toward this many rendered entries.
+MIN_ENTRIES = 40
+
+#: Hard bound on one peek read in bytes: the window starts at
+#: `MAX_BYTES` and quadruples toward `MIN_ENTRIES`, never past this.
+WINDOW_MAX_BYTES = 1 << 20
 
 #: Characters one peek line keeps at most: the tail renderer's own
 #: width, so a peek line and a tail line shorten the same way.
 LINE_WIDTH = runtime_tail.WIDTH
 
+#: Output rows one record keeps behind its head row: the entry reads
+#: head, count, bounded body, so a 300-line result still leaves room
+#: for the previous messages in the window. The TUI folds every kept
+#: row under the head with the same `+N lines` words, so the count row
+#: reads like every other hidden-lines marker.
+MAX_ENTRY_BODY = 10
+
 #: Characters one peek timestamp keeps at most: an ISO stamp with an
 #: offset is far shorter, so anything longer is a corrupt stamp.
 STAMP_WIDTH = 64
 
-#: The stamp word for a line with no time, and the kind word for a
-#: genuinely unparseable record: two facts sharing one word. The
-#: stamp names no time (a fragment carries none, corruption none);
-#: the kind names no entry (the line is not a record the tail knows),
-#: and its text always says why. The TUI matches this word for the
-#: blank-time column, never for legitimate rows; the pin lives in
-#: `tests/test_peek.py::PeekKinds`.
-MISSING_STAMP = "unknown"
+#: The stamp word for a line with no time: a row with no time says
+#: this, never `unknown`. The kind word for a genuinely unparseable
+#: record stays `UNKNOWN_KIND` below: two facts, two words. The stamp
+#: names no time (a fragment carries none, corruption none). The TUI
+#: matches this word for the blank-time column, never for legitimate
+#: rows; the pin lives in `tests/test_peek.py::PeekKinds`.
+MISSING_STAMP = "--:--:--"
 UNKNOWN_KIND = runtime_tail.UNKNOWN
 
 #: Characters one peek kind keeps at most: kinds are the tail's own
@@ -56,6 +71,20 @@ DEFAULT_KIND = runtime_tail.SAYS
 #: Entry keys that carry the entry's own timestamp, in lookup order.
 _STAMP_KEYS = ("timestamp", "ts", "time", "at", "created_at")
 
+#: The envelope key carrying the record's own time on real muse streams
+#: (microseconds since the epoch, beside `payload_type`/`payload`). An
+#: explicit entry stamp above always wins; this is the fallback the
+#: stream guarantees on every record.
+ENVELOPE_STAMP_KEY = "recorded_at"
+
+#: Magnitude floors telling seconds apart from milliseconds,
+#: microseconds and nanoseconds since the epoch: real producers emit
+#: all four, and reading a millisecond stamp as seconds lands ten
+#: thousand years out (an invented time is worse than none).
+_MS_FLOOR = 1e11
+_US_FLOOR = 1e14
+_NS_FLOOR = 1e17
+
 NOT_AVAILABLE = {"state": "not-available", "lines": [], "truncated": False}
 
 
@@ -64,73 +93,156 @@ def _not_available():
     return {"state": "not-available", "lines": [], "truncated": False}
 
 
+def _epoch_seconds(value):
+    """`value` as epoch seconds, or None when it names no time (pure).
+
+    Integers and floats convert by magnitude (seconds, milliseconds,
+    microseconds, nanoseconds); digit strings convert the same way, so
+    a bare epoch never shows as a raw number; anything else (bools,
+    ISO stamps, blanks, other types) is not an epoch and reads None.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        plain = text.lstrip("+-")
+        if not plain or plain.count(".") > 1 or not plain.replace(".", "", 1).isdigit():
+            return None
+        value = float(text)
+    if not isinstance(value, (int, float)):
+        return None
+    magnitude = abs(float(value))
+    if magnitude >= _NS_FLOOR:
+        return float(value) / 1_000_000_000
+    if magnitude >= _US_FLOOR:
+        return float(value) / 1_000_000
+    if magnitude >= _MS_FLOOR:
+        return float(value) / 1_000
+    return float(value)
+
+
 def _stamp_of(entry):
     """One entry's timestamp as a local-offset ISO stamp, or `MISSING_STAMP`.
 
-    Numeric stamps (epoch seconds) convert through
-    `dashboard.now_iso`, the one local-time stamp; string stamps pass
-    through as recorded (they already carry their offset). Anything
-    else reads the missing word: a peek never invents a time.
+    Explicit stamps win in lookup order (an entry's own fields, then
+    its payload's): numerics convert through `dashboard.now_iso`, the
+    one local-time stamp, by magnitude, and ISO strings pass through
+    as recorded (they already carry their offset). With no explicit
+    stamp the stream envelope's `recorded_at` converts the same way.
+    Anything else reads the missing word: a peek never invents a time.
     """
     if not isinstance(entry, dict):
         return MISSING_STAMP
     value = None
     for key in _STAMP_KEYS:
-        if entry.get(key) is not None:
+        if entry.get(key) not in (None, ""):
             value = entry.get(key)
             break
     if value is None and isinstance(entry.get("payload"), dict):
         for key in _STAMP_KEYS:
-            if entry["payload"].get(key) is not None:
+            if entry["payload"].get(key) not in (None, ""):
                 value = entry["payload"].get(key)
                 break
+    if value is None:
+        value = entry.get(ENVELOPE_STAMP_KEY)
     if isinstance(value, bool):
         return MISSING_STAMP
-    if isinstance(value, (int, float)):
-        try:
-            return dashboard.now_iso(float(value))
-        except (TypeError, ValueError, OverflowError, OSError):
-            return MISSING_STAMP
-    if isinstance(value, str) and value.strip():
-        return value.strip()[:STAMP_WIDTH]
+    if isinstance(value, (int, float)) or (isinstance(value, str) and value.strip()):
+        seconds = _epoch_seconds(value)
+        if seconds is not None:
+            try:
+                return dashboard.now_iso(seconds)
+            except (TypeError, ValueError, OverflowError, OSError):
+                return MISSING_STAMP
+        if isinstance(value, str):
+            return value.strip()[:STAMP_WIDTH]
+        return MISSING_STAMP
     return MISSING_STAMP
 
 
-def _entries(data, max_lines):
-    """Peek lines from complete session bytes (pure).
+def _count_text(cut):
+    """The count row text for `cut` hidden output rows (pure)."""
+    return f"+{cut} lines" if cut != 1 else "+1 line"
+
+
+def _take_newest(groups, max_lines):
+    """Newest record rows within `max_lines`, each entry headed (pure).
+
+    Whole newest records survive in order; a record with more than
+    `MAX_ENTRY_BODY` output rows keeps its head row (the tool summary
+    naming the call), a count row naming the cut, and its newest body
+    rows, so a kept output row is never an orphan and a 300-line
+    result still leaves room for the previous messages. The bound
+    still holds: at most `max_lines` rows. `truncated` names whether
+    any row was cut.
+    """
+    total = sum(len(group) for group in groups)
+    if total <= max_lines:
+        return [row for group in groups for row in group], False
+    kept = []
+    remaining = max_lines
+    for group in reversed(groups):
+        if remaining <= 0:
+            break
+        if len(group) == 1:
+            kept.append(group)
+            remaining -= 1
+            continue
+        head, body = group[0], group[1:]
+        if len(group) <= remaining and len(body) <= MAX_ENTRY_BODY:
+            kept.append(group)
+            remaining -= len(group)
+            continue
+        keep_n = min(MAX_ENTRY_BODY, remaining - 2) if remaining >= 2 else 0
+        cut = len(body) - keep_n
+        rows = [head]
+        if cut > 0 and remaining >= 2:
+            rows.append({"at": head["at"], "kind": head["kind"], "text": _count_text(cut)})
+        rows.extend(body[len(body) - keep_n :] if keep_n else [])
+        kept.append(rows)
+        remaining -= len(rows)
+    return [row for group in reversed(kept) for row in group], True
+
+
+def _entry_groups(data):
+    """Record row-groups from complete session bytes (pure).
 
     Only complete lines render (a line the agent is still writing
     waits for its newline, the tail's own rule), each through the
-    tail's kind renderer so tool calls and results shorten identically,
-    and only the newest `max_lines` survive. Every line carries its
-    kind: `says` for the agent's words, the tool's own name for a tool
-    call, `result` (or `error` for a failing outcome) for a result with
-    its output lines behind the summary, and `unknown` only for a
-    genuinely unparseable line, with the reason as its text. Consecutive
-    streamed text fragments (muse `run.output.delta` records, which carry
-    no timestamp) join into one `says` line per maximal run: showing each
-    fragment alone would flood the bounded peek with one line per
-    fragment. A run ends at the next rendered line; skipped records
-    (roster noise, blank text) never split a run. The joined line carries
-    its newest fragment's stamp, the run's freshest time.
+    tail's kind renderer so tool calls and results shorten identically.
+    Every row carries its kind: `says` for the agent's words, the
+    tool's own name for a tool call, `result` (or `error` for a failing
+    outcome) for a result with its output lines behind the summary, and
+    `unknown` only for a genuinely unparseable line, with the reason as
+    its text. Consecutive streamed text fragments (muse
+    `run.output.delta` records) join into one `says` row per maximal
+    run: showing each fragment alone would flood the bounded peek with
+    one row per fragment. A run ends at the next rendered row; skipped
+    records (roster noise, blank text) never split a run. The joined
+    row carries its newest fragment's stamp, the run's freshest time.
+    The run's terminal record echoing the just-joined span shows once:
+    the span already carries the turn. Each group is one record's rows
+    (or one joined span), oldest first; capping to lines happens in
+    `_take_newest`.
     """
     end = data.rfind(b"\n") + 1
-    lines = []
+    groups = []
     pending = []
     pending_stamp = MISSING_STAMP
 
     def flush():
+        """The joined span row for the pending fragments, else None."""
         if not pending:
-            return
+            return None
+        row = None
         for text in runtime_tail.render_fragments(pending):
-            lines.append(
-                {
-                    "at": pending_stamp,
-                    "kind": runtime_tail.SAYS,
-                    "text": text.strip()[:LINE_WIDTH],
-                }
-            )
+            row = {
+                "at": pending_stamp,
+                "kind": runtime_tail.SAYS,
+                "text": text.strip()[:LINE_WIDTH],
+            }
         pending.clear()
+        return row
 
     for raw in data[:end].splitlines():
         text_line = raw.decode("utf-8", "replace")
@@ -146,49 +258,86 @@ def _entries(data, max_lines):
         rendered = runtime_tail.render_kinds(text_line)
         if not rendered:
             continue
-        flush()
+        span = flush()
+        if span is not None:
+            groups.append([span])
         stamp = _stamp_of(entry)
-        for kind, text in rendered:
-            lines.append({"at": stamp, "kind": kind, "text": text.strip()[:LINE_WIDTH]})
-    flush()
-    truncated = len(lines) > max_lines
-    if truncated:
-        lines = lines[len(lines) - max_lines :]
-    return lines, truncated
+        rows = [
+            {"at": stamp, "kind": kind, "text": text.strip()[:LINE_WIDTH]}
+            for kind, text in rendered
+        ]
+        if (
+            span is not None
+            and isinstance(entry, dict)
+            and entry.get("payload_type") == "run.terminal.completed"
+            and len(rows) == 1
+            and rows[0]["kind"] == runtime_tail.SAYS
+            and rows[0]["text"] == span["text"]
+        ):
+            continue
+        groups.append(rows)
+    span = flush()
+    if span is not None:
+        groups.append([span])
+    return groups
+
+
+def _entries(data, max_lines):
+    """Peek lines from complete session bytes (pure).
+
+    Row-groups from `_entry_groups`, then the newest `max_lines`
+    survive through `_take_newest`: newest records first, each kept
+    entry headed (summary, count, bounded body), never orphaned.
+    """
+    return _take_newest(_entry_groups(data), max_lines)
 
 
 def read_peek_file(path, max_lines=MAX_LINES, max_bytes=MAX_BYTES):
     """The peek document for one session file (read-only, bounded).
 
-    At most `max_bytes` are read, from the end of the file; past the
-    byte cap the first partial line drops out, so a shown line is
+    The window starts at `max_bytes` from the end of the file and
+    quadruples toward `MIN_ENTRIES` rendered entries, never past
+    `WINDOW_MAX_BYTES`: a 32 KiB window holds mostly roster noise on a
+    real stream, so the peek reaches for entries, not just bytes. Past
+    any window the first partial line drops out, so a shown line is
     always a whole entry. A missing or unreadable file reads
-    `not-available`. `truncated` names whether either cap cut the
-    view, so the page can say the peek is a tail, not the whole run.
-    The window resolves from one open handle: the offset comes from
-    the handle's own end, and the handle is measured again after the
-    read, so the window and the flag always agree even when the
-    session grows mid-read (a stale pre-stat would show the oldest
-    lines as current with no tail marker).
+    `not-available`. `truncated` names whether a cap cut the view, so
+    the page can say the peek is a tail, not the whole run. The window
+    resolves from one open handle: offsets come from the handle's own
+    end, and the handle is measured again after the last read, so the
+    window and the flag always agree even when the session grows
+    mid-read (a stale pre-stat would show the oldest lines as current
+    with no tail marker).
     """
     try:
         with open(path, "rb") as handle:
             handle.seek(0, os.SEEK_END)
-            start = max(0, handle.tell() - max_bytes)
-            handle.seek(start)
-            data = handle.read(max_bytes)
-            end = handle.tell()
-            handle.seek(0, os.SEEK_END)
-            grown = handle.tell() > end
+            file_size = handle.tell()
+            window = min(max(0, max_bytes), WINDOW_MAX_BYTES)
+            grown = False
+            groups = []
+            start = 0
+            while True:
+                start = max(0, file_size - window)
+                handle.seek(start)
+                data = handle.read(window)
+                end = start + len(data)
+                handle.seek(0, os.SEEK_END)
+                grown = grown or handle.tell() > end
+                if start > 0:
+                    # The window starts mid-line: drop the partial
+                    # head. Growth alone (start == 0) leaves whole
+                    # lines, nothing to drop.
+                    newline = data.find(b"\n")
+                    data = data[newline + 1 :] if newline >= 0 else b""
+                groups = _entry_groups(data)
+                if len(groups) >= MIN_ENTRIES or start == 0 or window >= WINDOW_MAX_BYTES:
+                    break
+                window = min(max(window, 1) * 4, WINDOW_MAX_BYTES)
     except OSError:
         return _not_available()
     truncated = start > 0 or grown
-    if start > 0:
-        # The window starts mid-line: drop the partial head. Growth
-        # alone (start == 0) leaves whole lines, nothing to drop.
-        newline = data.find(b"\n")
-        data = data[newline + 1 :] if newline >= 0 else b""
-    lines, cut = _entries(data, max_lines)
+    lines, cut = _take_newest(groups, max_lines)
     return {"state": "ready", "lines": lines, "truncated": truncated or cut}
 
 

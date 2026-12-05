@@ -1255,6 +1255,31 @@ fn window_capped<T: Clone>(
     window(rows, cursor, cap, row_lines)
 }
 
+/// Window the peek body into its visible budget: the clamped offset,
+/// the end, the rows hidden below, and whether the newest entry takes
+/// the rule row's place. A single hidden row below pins the tail
+/// instead of spending the pane on its marker; a starved pane with no
+/// body budget still shows the newest entry, so a marker-only pane
+/// never stands in for the text. Above plus drawn plus below still
+/// equals the whole document.
+fn peek_window(scroll: usize, len: usize, visible: usize) -> (usize, usize, usize, bool) {
+    let mut eff = crate::peek::clamp_visible(scroll, len, visible);
+    let mut end = (eff + visible).min(len);
+    let mut below = len - end;
+    if below == 1 && end < len {
+        eff += 1;
+        end += 1;
+        below = 0;
+    }
+    let skip_rule = end == eff && len > 0;
+    if skip_rule {
+        eff = len - 1;
+        end = len;
+        below = 0;
+    }
+    (eff, end, below, skip_rule)
+}
+
 /// The bottom-border scroll label: both hidden counts when rows
 /// hide on both sides, else the one side that hides. Empty when the
 /// window shows every row, so a fitting table keeps a plain border.
@@ -3353,10 +3378,9 @@ fn assemble_pair_tables(
         // visible window here so the end state fills the pane
         // instead of drawing no rows. Above plus drawn plus below
         // still equals the whole document.
-        let eff_scroll = crate::peek::clamp_visible(peek_scroll, peek_rows.len(), visible_k);
-        let end = (eff_scroll + visible_k).min(peek_rows.len());
+        let (eff_scroll, end, below_k, skip_rule) =
+            peek_window(peek_scroll, peek_rows.len(), visible_k);
         let rows: Vec<Vec<CellSeg>> = peek_rows[eff_scroll..end].to_vec();
-        let below_k = peek_rows.len() - end;
         // `following` shows at the fresh top and with the tail
         // visible: the rewrite applies only once the offset leaves
         // the top, so a retarget fetch landing at zero reads
@@ -3376,6 +3400,7 @@ fn assemble_pair_tables(
             share_pair,
             share_pair.then(|| pair_left.saturating_sub(1)),
             ascii,
+            skip_rule,
         );
     } else {
         frame.peek_title.clear();
@@ -3661,6 +3686,7 @@ fn push_peek_table(
     attached: bool,
     junction: Option<usize>,
     ascii: bool,
+    skip_rule: bool,
 ) {
     use crate::table::{
         body_row_spans, bottom_border, stamp_junction, top_border, top_border_attached, underline,
@@ -3705,16 +3731,21 @@ fn push_peek_table(
         dim: false,
         table: TableTag::Peek,
     }));
-    frame.body.push(BodyLine::full(BodyHalf {
-        text: underline(&widths, hot, ascii),
-        tone: if hot { Tone::Accent } else { Tone::Border },
-        spans: Vec::new(),
-        role: LineRole::Rule,
-        hot,
-        selected: false,
-        dim: false,
-        table: TableTag::Peek,
-    }));
+    // A starved pane with no body budget shows the newest entry in
+    // the rule row's place instead of a marker-only pane: the entry
+    // names the live tail where the marker only counted it.
+    if !skip_rule {
+        frame.body.push(BodyLine::full(BodyHalf {
+            text: underline(&widths, hot, ascii),
+            tone: if hot { Tone::Accent } else { Tone::Border },
+            spans: Vec::new(),
+            role: LineRole::Rule,
+            hot,
+            selected: false,
+            dim: false,
+            table: TableTag::Peek,
+        }));
+    }
     for row in rows {
         // Rules span the box inner width exactly: rebuilding them
         // here keeps the cut marker for real text, never for chrome.
@@ -5810,13 +5841,27 @@ mod tests {
             let (above, below) = parse_counts(&border.text);
             // The frame clamps the offset into its visible window, so
             // the named above never runs past the requested scroll;
-            // at the end it is the smaller, windowed count.
-            assert!(
-                above <= peek_scroll,
-                "{tag}: peek names at most its scrolled rows above, got {above} for scroll \
-                 {peek_scroll} in {:?}",
-                border.text
-            );
+            // at the end it is the smaller, windowed count. Ticket
+            // 1790 lets the pin pass the scroll: a single hidden row
+            // pins the tail (exactly one row past), and a starved
+            // pane shows the newest entry instead of a marker-only
+            // pane. Both land on the newest with nothing below.
+            if above > peek_scroll {
+                assert_eq!(
+                    below, 0,
+                    "{tag}: a pin shows the newest, got {above} above, {below} below in {:?}",
+                    border.text
+                );
+                if frame.peek_visible != 0 {
+                    assert_eq!(
+                        above,
+                        peek_scroll + 1,
+                        "{tag}: a pin moves one row past the scroll, got {above} for scroll \
+                         {peek_scroll} in {:?}",
+                        border.text
+                    );
+                }
+            }
             // `following` shows at the fresh top and with the
             // tail visible; a cut tail below the top on a tracking
             // pane reads scrolled with the rows hidden above
@@ -6305,6 +6350,61 @@ mod tests {
                 *line,
                 "the halves join back to the line"
             );
+        }
+    }
+
+    /// A single hidden row below pins the tail instead of spending
+    /// the pane on its marker; a starved pane with no body budget
+    /// shows the newest entry in the rule row's place.
+    #[test]
+    fn peek_window_pins_the_tail_and_never_strands_one_row() {
+        // A single hidden row below pins the tail instead of spending
+        // the pane on its marker; a starved pane with no body budget
+        // shows the newest entry in the rule row's place instead of a
+        // marker-only pane (ticket 1790).
+        assert_eq!(peek_window(0, 10, 5), (0, 5, 5, false));
+        assert_eq!(
+            peek_window(4, 10, 5),
+            (5, 10, 0, false),
+            "one hidden row pins to the tail"
+        );
+        assert_eq!(
+            peek_window(0, 6, 5),
+            (1, 6, 0, false),
+            "a following top with one row below shows the newest"
+        );
+        assert_eq!(
+            peek_window(0, 5, 0),
+            (4, 5, 0, true),
+            "a starved pane shows the newest entry, not only its count"
+        );
+        assert_eq!(peek_window(0, 0, 5), (0, 0, 0, false));
+        assert_eq!(peek_window(0, 5, 10), (0, 5, 0, false));
+        // Above plus drawn plus below still equals the total, and a
+        // lone hidden row never stands.
+        for len in 0..=20usize {
+            for visible in 0..=8usize {
+                for scroll in 0..=len.saturating_add(2) {
+                    let (eff, end, below, skip_rule) = peek_window(scroll, len, visible);
+                    assert_eq!(
+                        eff + (end - eff) + below,
+                        len,
+                        "len={len} visible={visible} scroll={scroll}"
+                    );
+                    assert_ne!(
+                        below, 1,
+                        "len={len} visible={visible} scroll={scroll}: one row pins"
+                    );
+                    if skip_rule {
+                        assert_eq!((eff, end), (len - 1, len));
+                    } else {
+                        assert!(
+                            end - eff <= visible,
+                            "len={len} visible={visible} scroll={scroll}"
+                        );
+                    }
+                }
+            }
         }
     }
 

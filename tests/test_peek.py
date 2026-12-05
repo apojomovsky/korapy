@@ -74,10 +74,10 @@ class PeekFile(unittest.TestCase):
         self.assertIn("T", got["lines"][0]["at"])
         self.assertRegex(got["lines"][0]["at"], r"[+-]\d{2}:\d{2}$")
 
-    def test_missing_stamp_reads_unknown_never_a_guess(self):
+    def test_missing_stamp_reads_missing_word_never_a_guess(self):
         target = self.path(omp_line("hello"))
         got = peek.read_peek_file(target)
-        self.assertEqual(got["lines"][0]["at"], "unknown")
+        self.assertEqual(got["lines"][0]["at"], "--:--:--")
 
     def test_long_stamp_is_capped(self):
         target = self.path(omp_line("hello", timestamp="2026-11-07T19:42:16-03:00" + "x" * 200))
@@ -103,22 +103,61 @@ class PeekFile(unittest.TestCase):
         self.assertEqual([row["text"] for row in got["lines"]], ["line 7", "line 8", "line 9"])
         self.assertTrue(got["truncated"])
 
-    def test_byte_cap_reads_only_the_tail_and_marks_truncation(self):
-        target = self.path(*[omp_line(f"line {n} " + "y" * 200) for n in range(10)])
-        got = peek.read_peek_file(target, max_bytes=400)
+    def test_byte_window_reads_the_tail_and_marks_truncation(self):
+        target = self.path(*[omp_line(f"line {n} " + "y" * 1200) for n in range(1000)])
+        got = peek.read_peek_file(target)
         self.assertTrue(got["truncated"])
-        self.assertLessEqual(len(got["lines"]), 3)
-        self.assertTrue(got["lines"][-1]["text"].startswith("line 9 "))
+        self.assertEqual(len(got["lines"]), peek.MAX_LINES)
+        self.assertTrue(got["lines"][-1]["text"].startswith("line 999 "))
         self.assertLessEqual(len(got["lines"][-1]["text"]), peek.LINE_WIDTH)
 
-    def test_stale_size_still_returns_the_tail_marked_truncated(self):
-        from unittest import mock
+    def test_window_grows_toward_forty_entries(self):
+        target = self.path(
+            *[
+                muse_line(
+                    "tool.result",
+                    {
+                        "correlation_facts": {
+                            "outcome": "success",
+                            "tool_name": "bash",
+                        },
+                        "text": "out " + "y" * 10000,
+                    },
+                )
+                for _ in range(10)
+            ]
+        )
+        got = peek.read_peek_file(target)
+        self.assertFalse(got["truncated"])
+        summaries = [row["text"] for row in got["lines"] if row["text"].startswith("-> ")]
+        self.assertEqual(len(summaries), 10)
 
-        target = self.path(*[omp_line(f"line {n} " + "y" * 200) for n in range(10)])
-        with mock.patch("os.path.getsize", return_value=10):
-            got = peek.read_peek_file(target, max_bytes=400)
+    def test_window_never_passes_its_hard_byte_bound(self):
+        target = self.path(
+            *[
+                muse_line(
+                    "tool.result",
+                    {
+                        "correlation_facts": {
+                            "outcome": "success",
+                            "tool_name": "bash",
+                        },
+                        "text": "out " + "y" * 15000,
+                    },
+                )
+                for _ in range(100)
+            ]
+        )
+        with open(target, "rb") as handle:
+            size = len(handle.read())
+        self.assertGreater(size, peek.WINDOW_MAX_BYTES)
+        got = peek.read_peek_file(target, max_bytes=peek.WINDOW_MAX_BYTES + 1)
         self.assertTrue(got["truncated"])
-        self.assertTrue(got["lines"][-1]["text"].startswith("line 9 "))
+        self.assertLessEqual(len(got["lines"]), peek.MAX_LINES)
+        self.assertTrue(
+            any(row["text"].startswith("-> ") for row in got["lines"]),
+            "the newest kept record keeps its summary",
+        )
 
     def test_growth_during_read_marks_truncated(self):
         from unittest import mock
@@ -307,6 +346,7 @@ class PeekKinds(unittest.TestCase):
     genuinely unparseable line, with the reason as its text. The
     missing-stamp and unknown-kind words are pinned here: the TUI
     matches them through the serve contract (see `tui/src/peek.rs`).
+    A row with no time says `--:--:--`, never `unknown` (ticket 1790).
     """
 
     def setUp(self):
@@ -339,7 +379,7 @@ class PeekKinds(unittest.TestCase):
             self.kinds(),
             {"says": "says", "result": "result", "error": "error", "unknown": "unknown"},
         )
-        self.assertEqual(peek.MISSING_STAMP, "unknown")
+        self.assertEqual(peek.MISSING_STAMP, "--:--:--")
         self.assertEqual(peek.UNKNOWN_KIND, "unknown")
         self.assertEqual(peek.DEFAULT_KIND, "says")
         self.assertGreater(peek.KIND_WIDTH, len("unknown"))
@@ -483,6 +523,283 @@ class PeekKinds(unittest.TestCase):
         self.assertEqual(rows[3]["text"], "line 0 ok")
         self.assertEqual(rows[-1]["kind"], "says")
         self.assertEqual(rows[-1]["text"], "Ship it.")
+
+
+def real_line(payload_type, payload, sequence=1, recorded_at=1796508340691011, **extra):
+    """One real muse `--json` stream record: the full observed envelope.
+
+    Every record carries `recorded_at` (microseconds since the epoch),
+    `sequence` and the schema around `payload_type`/`payload`; the
+    synthetic `muse_line` helper above carries none of those. Extra
+    keyword arguments land beside the envelope, like another stamp key.
+    Ticket 1790.
+    """
+    row = {
+        "schema_version": 1,
+        "id": "01a2483d-d297-7fe1-b256-df24bc3bb257",
+        "stream": {"kind": "session", "id": "11111111-2222-4333-8444-555555555555"},
+        "sequence": sequence,
+        "recorded_at": recorded_at,
+        "record_type": "event",
+        "durability": "durable",
+        "causation_id": "01a2483d-d18a-7ca0-9b6d-8a13826157b4",
+        "payload_type": payload_type,
+        "payload_schema_version": 1,
+        "payload": payload,
+    }
+    row.update(extra)
+    return json.dumps(row)
+
+
+class PeekRealEnvelope(unittest.TestCase):
+    """The peek over real muse stream records (ticket 1790).
+
+    Real records carry the full envelope: `recorded_at` in microseconds
+    (never the bare `timestamp` the old doubles used), a terminal record
+    echoing the streamed reply, and tool outputs long enough to cross
+    the line cap. The peek reads times, shows the echo once, and keeps
+    each kept record's summary row.
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(self._clean)
+
+    def _clean(self):
+        import shutil
+
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def path(self, *lines, tail_text=""):
+        target = os.path.join(self.dir, "session.jsonl")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("".join(line + "\n" for line in lines) + tail_text)
+        return target
+
+    def test_recorded_at_microseconds_read_as_local_time(self):
+        from datetime import datetime
+
+        target = self.path(real_line("run.output.delta", {"text": "Working on it."}))
+        got = peek.read_peek_file(target)
+        self.assertEqual(len(got["lines"]), 1)
+        at = got["lines"][0]["at"]
+        want_day = datetime.fromtimestamp(1796508340691011 / 1_000_000).astimezone()
+        self.assertNotEqual(at, peek.MISSING_STAMP)
+        self.assertTrue(at.startswith(want_day.date().isoformat()), at)
+        self.assertIn("T", at)
+        self.assertRegex(at, r"[+-]\d{2}:\d{2}$")
+
+    def test_recorded_at_milliseconds_and_seconds_convert(self):
+        from datetime import datetime
+
+        want_day = datetime.fromtimestamp(1796508340691011 / 1_000_000).astimezone()
+        for recorded_at in (1796508340691, 1796508340, 1796508340.0):
+            with self.subTest(recorded_at=recorded_at):
+                target = self.path(
+                    real_line("run.output.delta", {"text": "hi"}, recorded_at=recorded_at)
+                )
+                got = peek.read_peek_file(target)
+                self.assertTrue(
+                    got["lines"][0]["at"].startswith(want_day.date().isoformat()),
+                    (recorded_at, got["lines"][0]["at"]),
+                )
+
+    def test_an_explicit_timestamp_wins_over_recorded_at(self):
+        target = self.path(
+            real_line(
+                "run.output.delta",
+                {"text": "hi"},
+                recorded_at=1796508340691011,
+                timestamp=1800000000.0,
+            )
+        )
+        got = peek.read_peek_file(target)
+        from korapy import dashboard
+
+        self.assertEqual(got["lines"][0]["at"], dashboard.now_iso(1800000000.0))
+
+    def test_a_digit_string_recorded_at_converts(self):
+        from datetime import datetime
+
+        target = self.path(
+            real_line("run.output.delta", {"text": "hi"}, recorded_at="1796508340691011")
+        )
+        got = peek.read_peek_file(target)
+        want_day = datetime.fromtimestamp(1796508340691011 / 1_000_000).astimezone()
+        self.assertTrue(got["lines"][0]["at"].startswith(want_day.date().isoformat()))
+
+    def test_a_terminal_echo_of_the_joined_span_shows_once(self):
+        target = self.path(
+            real_line("run.output.delta", {"text": "Working"}, recorded_at=1796508340691011),
+            real_line("run.output.delta", {"text": " on it."}, recorded_at=1796508340691022),
+            real_line(
+                "run.terminal.completed",
+                {"terminal": "completed", "reason": "done", "text": "Working on it."},
+                recorded_at=1796508340691033,
+            ),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual([row["text"] for row in got["lines"]], ["Working on it."])
+        self.assertEqual(got["lines"][0]["kind"], "says")
+        self.assertFalse(got["truncated"])
+
+    def test_a_terminal_with_new_text_still_shows(self):
+        target = self.path(
+            real_line("run.output.delta", {"text": "Working"}),
+            real_line(
+                "run.terminal.completed",
+                {"terminal": "completed", "reason": "done", "text": "All green."},
+            ),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual([row["text"] for row in got["lines"]], ["Working", "All green."])
+
+    def test_a_terminal_alone_without_deltas_still_shows(self):
+        target = self.path(
+            real_line(
+                "run.terminal.completed",
+                {"terminal": "completed", "reason": "done", "text": "All green."},
+            ),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual([row["text"] for row in got["lines"]], ["All green."])
+
+    def test_only_the_just_flushed_span_dedupes(self):
+        target = self.path(
+            real_line("run.output.delta", {"text": "First"}),
+            muse_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "read"},
+                    "text": "one\n",
+                },
+            ),
+            real_line("run.output.delta", {"text": "Second"}),
+            real_line(
+                "run.terminal.completed",
+                {"terminal": "completed", "reason": "done", "text": "Second"},
+            ),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(
+            [(row["kind"], row["text"]) for row in got["lines"]],
+            [
+                ("says", "First"),
+                ("result", "-> read | success"),
+                ("result", "one"),
+                ("says", "Second"),
+            ],
+        )
+
+    def test_the_line_cap_keeps_head_count_and_bounded_body(self):
+        big = "\n".join(f"output line {n}" for n in range(100))
+        target = self.path(
+            real_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "bash"},
+                    "text": big,
+                },
+            ),
+            real_line("run.output.delta", {"text": "All done."}),
+        )
+        got = peek.read_peek_file(target, max_lines=50)
+        self.assertTrue(got["truncated"])
+        self.assertEqual(
+            [row["text"] for row in got["lines"]],
+            ["-> bash | success", "+90 lines"]
+            + [f"output line {n}" for n in range(90, 100)]
+            + ["All done."],
+        )
+        self.assertEqual(got["lines"][0]["kind"], "result")
+        self.assertEqual(got["lines"][1]["kind"], "result")
+
+    def test_a_single_huge_record_keeps_head_count_and_newest_tail(self):
+        big = "\n".join(f"output line {n}" for n in range(100))
+        target = self.path(
+            real_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "bash"},
+                    "text": big,
+                },
+            ),
+        )
+        got = peek.read_peek_file(target, max_lines=10)
+        self.assertTrue(got["truncated"])
+        self.assertEqual(
+            [row["text"] for row in got["lines"]],
+            ["-> bash | success", "+92 lines"] + [f"output line {n}" for n in range(92, 100)],
+        )
+
+    def test_a_300_line_result_still_shows_the_previous_messages(self):
+        big = "\n".join(f"output line {n}" for n in range(300))
+        target = self.path(
+            real_line("run.lifecycle.started", {"prompt": "Fix the login bug."}),
+            real_line("run.output.delta", {"text": "Looking at auth."}),
+            real_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "bash"},
+                    "text": big,
+                },
+            ),
+        )
+        got = peek.read_peek_file(target)
+        self.assertTrue(got["truncated"])
+        texts = [row["text"] for row in got["lines"]]
+        self.assertIn("Fix the login bug.", texts)
+        self.assertIn("Looking at auth.", texts)
+        self.assertIn("-> bash | success", texts)
+        head = texts.index("-> bash | success")
+        self.assertEqual(texts[head + 1], "+290 lines")
+        self.assertEqual(texts[head + 2 :], [f"output line {n}" for n in range(290, 300)])
+        self.assertLessEqual(len(got["lines"]), peek.MAX_LINES)
+
+    def test_a_blank_explicit_stamp_falls_back_to_recorded_at(self):
+        from datetime import datetime
+
+        target = self.path(
+            real_line(
+                "run.output.delta",
+                {"text": "hi"},
+                recorded_at=1796508340691011,
+                timestamp="",
+            )
+        )
+        got = peek.read_peek_file(target)
+        want_day = datetime.fromtimestamp(1796508340691011 / 1_000_000).astimezone()
+        self.assertTrue(got["lines"][0]["at"].startswith(want_day.date().isoformat()))
+
+    def test_two_delta_runs_each_dedupe_their_own_echo(self):
+        target = self.path(
+            real_line("run.output.delta", {"text": "First"}),
+            real_line(
+                "run.terminal.completed",
+                {"terminal": "completed", "reason": "done", "text": "First"},
+            ),
+            real_line("run.output.delta", {"text": "Second"}),
+            real_line(
+                "run.terminal.completed",
+                {"terminal": "completed", "reason": "done", "text": "Second"},
+            ),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual([row["text"] for row in got["lines"]], ["First", "Second"])
+
+    def test_the_cap_still_keeps_the_newest_single_row_records(self):
+        target = self.path(
+            *[
+                real_line(
+                    "run.terminal.completed",
+                    {"terminal": "completed", "reason": "done", "text": f"line {n}"},
+                )
+                for n in range(10)
+            ]
+        )
+        got = peek.read_peek_file(target, max_lines=3)
+        self.assertEqual([row["text"] for row in got["lines"]], ["line 7", "line 8", "line 9"])
+        self.assertTrue(got["truncated"])
 
 
 class DoctorRecord(unittest.TestCase):
