@@ -34,6 +34,9 @@ Search and the command line:
 - `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
   `TERM=linux` falls back to it automatically. The fallback resolves
   once at startup, alongside the theme and the colour depth.
+  A zero-width-joiner family emoji measures 2 columns in display
+  width but some terminals draw 4, so its row can drift;
+  `--ascii` is the way out.
 - `--color auto|16|256|truecolor` picks the colour depth
   (default `auto`: the 16 named colours, following the user's
   terminal theme; `truecolor` on `COLORTERM=truecolor` or `24bit`).

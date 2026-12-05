@@ -1574,6 +1574,7 @@ mod tests {
         });
         app.selected = Some("agent-a9".to_string());
         app.peek.shown = Some(crate::peek::PeekTarget {
+            id: String::new(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("worker".to_string()),
@@ -1680,6 +1681,7 @@ mod tests {
         use crate::peek::PeekTarget;
         let mut app = App::default();
         app.peek.shown = Some(PeekTarget {
+            id: String::new(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("worker".to_string()),
@@ -2617,6 +2619,7 @@ mod tests {
             ..HomeState::default()
         };
         app.peek.shown = Some(crate::peek::PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: Some("worker".to_string()),
@@ -2712,6 +2715,7 @@ mod tests {
             ..HomeState::default()
         };
         app.peek.shown = Some(crate::peek::PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: Some("worker".to_string()),
@@ -2802,6 +2806,7 @@ mod tests {
         app.screen = Screen::Agent;
         app.peek.open = true;
         app.peek.shown = Some(crate::peek::PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: Some("worker".to_string()),
@@ -3746,6 +3751,7 @@ mod tests {
         assert!(app.peek.open, "`p` opens the pane");
         assert_eq!(app.home.focus, crate::layout::Pane::Peek);
         let want = crate::peek::PeekTarget {
+            id: "agent-b2".to_string(),
             repo: "repo-b".to_string(),
             number: 7,
             role: Some("worker".to_string()),

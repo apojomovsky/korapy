@@ -561,11 +561,49 @@ pub fn top_border(
     let starts = segment_starts(widths);
     let mut marks = Vec::new();
     if let Some(&start) = starts.first() {
+        // Keep one fill before every junction (ticket 1547): a title
+        // ending exactly on a junction would otherwise touch it
+        // (`┌─ Needs you (39) ┬`), so its trailing space is promoted
+        // to a fill below. A fitting title spans freely and keeps its
+        // fills; a single segment has no junction to keep.
         let limit = line.len().saturating_sub(1);
-        let (_, mark) = overlay_label(&mut line, start, limit, title, fill, ascii);
+        let (shift, mark) = overlay_label(&mut line, start, limit, title, fill, ascii);
+        promote_touching_fill(&mut line, &starts, shift, mid, fill);
         marks.extend(mark);
     }
     (line.iter().collect(), marks)
+}
+
+/// Promote a label's touching space to a fill: when a title ends
+/// exactly at a junction, its trailing space would read as touching
+/// (`┌─ Needs you (39) ┬`), so the space becomes a fill instead.
+/// Only exact fits change: short titles never reach, and a junction
+/// a spanning label overwrote is gone by now. `shift` is the
+/// overlay's own character-count change, so a double-width title
+/// (emoji) that moved the junction still promotes: a junction
+/// right of the overlay rides the same shift, while a drained one
+/// lands inside the new text and fails the check below.
+fn promote_touching_fill(line: &mut [char], starts: &[usize], shift: isize, mid: char, fill: char) {
+    for start in starts.iter().skip(1) {
+        promote_one_touching_fill(line, start.saturating_sub(1), shift, mid, fill);
+    }
+}
+
+/// Promote the space before one junction to a fill when the
+/// junction still reads there: a no-op for short titles (no space
+/// before the junction) and for junctions a spanning label
+/// overwrote (no junction at the shifted index).
+fn promote_one_touching_fill(
+    line: &mut [char],
+    junction_col: usize,
+    shift: isize,
+    mid: char,
+    fill: char,
+) {
+    let junction = junction_col.saturating_add_signed(shift);
+    if junction < line.len() && line[junction] == mid && junction > 0 && line[junction - 1] == ' ' {
+        line[junction - 1] = fill;
+    }
 }
 
 /// Overlay one label per leading segment, shifting each later
@@ -989,17 +1027,27 @@ pub fn pair_top(
     let starts = segment_starts(&widths);
     // The left title never invades the right side: it caps at the
     // first right segment's start minus one rule cell (the shared
-    // junction survives), cutting with `…` like a bottom label.
+    // junction survives), cutting with `…` like a bottom label. A
+    // left title ending exactly on the shared junction gets its
+    // touching space promoted to a fill below, so one fill stays
+    // (ticket 1547).
     let right_at = starts[shared + 1];
     let right_cap = line.len().saturating_sub(1);
     let left_fill = fills[0];
     let (shift, left_mark) = overlay_label(
         &mut line,
         starts[0],
-        right_at.saturating_sub(1),
+        right_at.saturating_sub(1).max(starts[0]),
         left_title,
         left_fill,
         ascii,
+    );
+    promote_one_touching_fill(
+        &mut line,
+        right_at.saturating_sub(1),
+        shift,
+        mids[shared],
+        fills[shared],
     );
     let at = starts[shared + 1].saturating_add_signed(shift);
     let cap = right_cap.saturating_add_signed(shift);
@@ -1164,6 +1212,9 @@ pub fn pair_bottom(
     // Left labels never cross the shared junction; every label caps
     // at the next non-empty label's segment start minus one rule
     // cell, so a long label cuts instead of overwriting its neighbour.
+    // Only the shared junction is real here (the rest read plain),
+    // and a label ending exactly on it gets its touching space
+    // promoted to a fill below, so one fill stays (ticket 1547).
     let mut shift = 0isize;
     for k in 0..left_labels.len() {
         let at = starts[k].saturating_add_signed(shift);
@@ -1183,6 +1234,9 @@ pub fn pair_bottom(
         shift += moved;
         marks.extend(mark);
     }
+    // The right labels all start at or past the shared segment, so
+    // they never move the junction: only the left shift applies.
+    let left_shift = shift;
     for k in 0..right_labels.len() {
         let at = starts[shared + 1 + k].saturating_add_signed(shift);
         let mut cap = line.len().saturating_sub(1);
@@ -1205,6 +1259,16 @@ pub fn pair_bottom(
         shift += moved;
         marks.extend(mark);
     }
+    // Only the shared junction is real; a label ending exactly on
+    // it gets its touching space promoted to a fill, riding the
+    // left shift so a double-width label still promotes.
+    promote_one_touching_fill(
+        &mut line,
+        starts[shared + 1].saturating_sub(1),
+        left_shift,
+        mids[shared],
+        fills[shared],
+    );
     (line.iter().collect(), marks)
 }
 
@@ -1548,7 +1612,11 @@ mod tests {
                 assert!(heavy.contains("=="), "{heavy:?}");
                 assert!(!thin.contains('='), "{thin:?}");
             } else {
-                assert!(top.starts_with("┌─ Needs you (7) "), "{top:?}");
+                // Ticket 1547 keeps one fill before the first junction,
+                // so a long count truncates with `…` instead of touching
+                // it: the title still opens the border and a junction
+                // still survives.
+                assert!(top.starts_with("┌─ Needs you"), "{top:?}");
                 assert!(top.contains('┬') && top.ends_with('┐'), "{top:?}");
                 assert!(heavy.starts_with('┝') && heavy.ends_with('┥'), "{heavy:?}");
                 assert!(heavy.contains('┷') && heavy.contains('━'), "{heavy:?}");
@@ -1745,6 +1813,128 @@ mod tests {
         );
         assert!(ascii.is_ascii(), "{ascii:?}");
         assert!(ascii.contains('~'), "{ascii:?}");
+    }
+
+    #[test]
+    fn a_long_title_keeps_one_fill_before_every_junction() {
+        // Ticket 1547: `┌─ Needs you (39) ┬` once touched the
+        // junction. An exact-fit title gets its touching space
+        // promoted to a fill instead, in both glyph sets, and the
+        // pair titles keep their dash before the shared junction
+        // too.
+        for ascii in [false, true] {
+            // An exact fit: `─ Needs you (39) ` is 17 columns, and the
+            // first segment holds exactly 17, so the title used to
+            // touch the junction (`┌─ Needs you (39) ┬`). The touch
+            // becomes a fill instead, and the full count still reads.
+            let widths = vec![15, 10];
+            let top = top_border("Needs you (39)", &widths, false, ascii).0;
+            let fill = if ascii { '-' } else { '─' };
+            assert!(
+                top.contains("Needs you (39)"),
+                "the full count still reads, got {top:?}"
+            );
+            let chars: Vec<char> = top.chars().collect();
+            assert_eq!(
+                chars[1 + 17 - 1],
+                fill,
+                "one fill before the junction, got {top:?}"
+            );
+            if !ascii {
+                assert_eq!(chars[1 + 17], '┬', "the junction survives, got {top:?}");
+            }
+            assert_eq!(display_width(top.as_str()), 15 + 10 + 7, "{top:?}");
+            let pair = pair_top(
+                "Needs you (39)",
+                &[10],
+                "Limits",
+                &[10],
+                false,
+                false,
+                false,
+                ascii,
+            )
+            .0;
+            let chars: Vec<char> = pair.chars().collect();
+            assert_eq!(
+                chars[1 + 12 - 1],
+                fill,
+                "one fill before the shared junction, got {pair:?}"
+            );
+            // The pair bottom keeps the same dash on its one real
+            // junction: a left label ending exactly on the shared
+            // junction gets its touching space promoted to a fill.
+            // (Single bottom borders read plain by design, so only
+            // the shared pair junction applies.)
+            let bottom = pair_bottom(&["123456789"], &[10], &["R"], &[10], false, false, ascii).0;
+            let chars: Vec<char> = bottom.chars().collect();
+            assert_eq!(
+                chars[1 + 12 - 1],
+                fill,
+                "one fill before the shared junction, got {bottom:?}"
+            );
+            if !ascii {
+                assert_eq!(chars[1 + 12], '┴', "the junction survives, got {bottom:?}");
+            }
+            assert_eq!(display_width(bottom.as_str()), 27, "{bottom:?}");
+        }
+    }
+
+    #[test]
+    fn a_wide_title_keeps_one_fill_before_every_junction() {
+        // A double-width title shifts the characters behind it, so
+        // the shift-blind promotion once skipped it and the title
+        // touched the junction. The promotion rides the overlay's
+        // own character-count change, so a zero-width-joiner family
+        // ending exactly on a junction still keeps its fill. Unicode
+        // only: the ASCII path only ever sees mirrored text.
+        let family = "👨\u{200D}👩\u{200D}👧";
+        assert_eq!(display_width(family), 2, "setup: the family is two columns");
+        // `─ ` + family + 12 letters + ` ` spans 17 columns, ending
+        // exactly on the junction past a 15-wide first segment, so
+        // the trailing space promotes to a fill before it.
+        let top = top_border(&format!("{family}abcdefghijkl"), &[15, 10], false, false).0;
+        assert_eq!(display_width(top.as_str()), 32, "{top:?}");
+        assert!(
+            top.contains("abcdefghijkl─\u{252c}"),
+            "one fill before the junction, got {top:?}"
+        );
+        // The pair top keeps the same dash before the shared
+        // junction: `─ ` + family + 7 letters + ` ` spans 12
+        // columns, ending exactly on it past a 10-wide left side.
+        let pair = pair_top(
+            &format!("{family}abcdefg"),
+            &[10],
+            "Limits",
+            &[10],
+            false,
+            false,
+            false,
+            false,
+        )
+        .0;
+        assert_eq!(display_width(pair.as_str()), 27, "{pair:?}");
+        assert!(
+            pair.contains("abcdefg─\u{252c}"),
+            "one fill before the shared junction, got {pair:?}"
+        );
+        // The pair bottom keeps the same dash on its one real
+        // junction for the same label geometry.
+        let bottom = pair_bottom(
+            &[&format!("{family}abcdefg")],
+            &[10],
+            &["R"],
+            &[10],
+            false,
+            false,
+            false,
+        )
+        .0;
+        assert_eq!(display_width(bottom.as_str()), 27, "{bottom:?}");
+        assert!(
+            bottom.contains("abcdefg─\u{2534}"),
+            "one fill before the shared junction, got {bottom:?}"
+        );
     }
 
     #[test]

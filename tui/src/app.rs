@@ -260,8 +260,11 @@ pub enum Effect {
     /// Re-read `GET /v1/version`: a fresh snapshot carried a
     /// `schema_version` different from the last one seen.
     FetchVersion,
-    /// Fetch peek for one ticket and role.
+    /// Fetch peek for one ticket, role and agent id (the fetch sends
+    /// only repo, number and role; the id keys the fold).
     FetchPeek {
+        /// The agent id naming this peek.
+        id: String,
         /// The ticket repo.
         repo: String,
         /// The ticket number.
@@ -419,6 +422,21 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             // the Tab cycle can skip a pane that draws no block.
             app.home.view_height = (height as usize).max(1);
             app.home.view_width = (width as usize).max(1);
+            // A resize can strand focus where no block draws (120 to
+            // 80 with Peek focused leaves no heavy underline until
+            // `Esc`): move focus to the nearest drawn pane, probed on
+            // the same lines the frame lays out. Home only: the agent
+            // view always draws the peek, so a Home-layout probe must
+            // never demote the focus it restores on return.
+            if app.screen == Screen::Home {
+                let peek = peek_probe_lines(app);
+                crate::home::ensure_focus_visible(
+                    &mut app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    &peek,
+                );
+            }
             Vec::new()
         }
     }
@@ -799,6 +817,12 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // only when the resolved target actually changed.
     if action == Some(Action::LastRow) {
         peek::refollow(&mut app.peek);
+        // `G` reaches the tail from any focus: park the request so
+        // a retarget fetch landing after it still reaches the new
+        // tail, and move the shown pane at once. The peek-focus arm
+        // below re-applies the same tail, idempotently.
+        let visible = peek_visible_body(app);
+        peek::goto_tail(&mut app.peek, visible);
     }
     // T3: movement keys scroll the peek pane while it holds focus
     // (design 1.1, key map section 3). A count rides along with its
@@ -981,6 +1005,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             let mut effects = vec![Effect::FetchSnapshot];
             if let Some(target) = peek::ask_for(app) {
                 effects.push(Effect::FetchPeek {
+                    id: target.id,
                     repo: target.repo,
                     number: target.number,
                     role: target.role,
@@ -2379,6 +2404,7 @@ mod tests {
 
     fn peek_target() -> PeekTarget {
         PeekTarget {
+            id: "agent-a9".to_string(),
             repo: "repo-a".to_string(),
             number: 41,
             role: Some("worker".to_string()),
@@ -2471,6 +2497,36 @@ mod tests {
     }
 
     #[test]
+    fn g_from_another_focus_parks_a_tail_request() {
+        // `G` reaches the tail from any focus: away from Peek it
+        // still parks the tail request and moves the shown pane at
+        // once, so a retarget fetch landing after it reaches the new
+        // tail on its first `G`, not the second.
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..20)
+                .map(|i| PeekLine {
+                    at: "t".to_string(),
+                    text: format!("line {i}"),
+                })
+                .collect(),
+            truncated: false,
+        });
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(
+            app.peek.want_tail,
+            "`G` parks a tail request away from Peek"
+        );
+        assert_eq!(app.peek.scroll, 19, "`G` shows the tail at once");
+        assert!(app.peek.following, "`G` follows again away from Peek");
+    }
+
+    #[test]
     fn a_count_keeps_its_direction_in_the_peek_scroll() {
         use crate::model::{PeekDoc, PeekLine};
         let mut app = app_with_snapshot();
@@ -2523,13 +2579,52 @@ mod tests {
         assert_eq!(effects.len(), 2);
         assert_eq!(effects[0], Effect::FetchSnapshot);
         match &effects[1] {
-            Effect::FetchPeek { repo, number, role } => {
+            Effect::FetchPeek {
+                id,
+                repo,
+                number,
+                role,
+            } => {
+                assert_eq!(id, "agent-a9");
                 assert_eq!(repo, "repo-a");
                 assert_eq!(*number, 41);
                 assert_eq!(role.as_deref(), Some("worker"));
             }
             other => panic!("an explicit refresh refetches peek, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_explicit_refresh_parks_the_id_keyed_target() {
+        // Ticket 1547 finding 1: the parked `r` refresh must carry the
+        // agent id, or the worker's answer folds as stale and drops.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.open = true;
+        app.home.focus = Pane::Peek;
+        // The Home peek pane polls at 120 columns and up.
+        app.home.view_width = 120;
+        let effects = press(&mut app, "r");
+        assert_eq!(effects.len(), 2);
+        let parked = match &effects[1] {
+            Effect::FetchPeek {
+                id,
+                repo,
+                number,
+                role,
+            } => crate::peek::PeekTarget {
+                id: id.clone(),
+                repo: repo.clone(),
+                number: *number,
+                role: role.clone(),
+            },
+            other => panic!("an explicit refresh refetches peek, got {other:?}"),
+        };
+        assert_eq!(
+            Some(parked),
+            crate::peek::ask_for(&app),
+            "the parked refresh matches the fold's current"
+        );
     }
 
     #[test]
@@ -2773,6 +2868,7 @@ mod tests {
         let mut app = app_with_snapshot();
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         let old = PeekTarget {
+            id: String::new(),
             repo: "repo-b".to_string(),
             number: 7,
             role: None,
@@ -3008,6 +3104,7 @@ mod tests {
         assert_eq!(
             ask,
             Some(crate::peek::PeekTarget {
+                id: "agent-a2".to_string(),
                 repo: "repo-b".to_string(),
                 number: 7,
                 role: Some("worker".to_string()),
@@ -3205,6 +3302,60 @@ mod tests {
             app.selected.as_deref(),
             Some("agent-01"),
             "half of 40 rows clamps to the first row"
+        );
+    }
+
+    #[test]
+    fn a_resize_moves_a_stranded_peek_focus_to_a_drawn_pane() {
+        // Ticket 1547: 120 to 80 with Peek focused left no heavy
+        // underline until `Esc`. The resize probes the new size and
+        // parks focus on the nearest drawn pane instead.
+        let mut app = app_with_snapshot();
+        app.peek.open = false;
+        app.home.focus = crate::layout::Pane::Peek;
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 80,
+                    height: 24
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(app.home.view_width, 80);
+        assert_ne!(
+            app.home.focus,
+            crate::layout::Pane::Peek,
+            "a stranded Peek focus moves on resize"
+        );
+    }
+
+    #[test]
+    fn a_resize_on_the_agent_view_keeps_the_home_focus() {
+        // The agent view always draws the peek, so a resize there
+        // must never run the Home-layout probe: it would demote a
+        // Peek focus that Home restores on return.
+        let mut app = app_with_snapshot();
+        app.screen = Screen::Agent;
+        app.home.focus = crate::layout::Pane::Peek;
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Resize {
+                    width: 80,
+                    height: 24
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(app.home.view_width, 80);
+        assert_eq!(
+            app.home.focus,
+            crate::layout::Pane::Peek,
+            "an agent-view resize keeps the Home focus"
         );
     }
 
