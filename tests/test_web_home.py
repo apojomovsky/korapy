@@ -219,9 +219,18 @@ class HomeSourceDiscipline(unittest.TestCase):
     def test_home_imports_the_shared_helpers(self):
         text = self.text()
         self.assertIn("isErrorSection", text)
-        self.assertIn("formatAge", text)
+        self.assertIn("stampAgo", text)
+        self.assertNotIn("formatAge", text)
         self.assertIn("formatDuration", text)
         self.assertIn("export function renderHome(", text)
+
+    def test_home_ages_share_the_pane_wording(self):
+        text = self.text()
+        fmt = resources.files("korapy").joinpath("web/fmt.js").read_bytes().decode("utf-8")
+        self.assertNotIn("formatAge", fmt)
+        self.assertNotIn("formatAge", text)
+        agent = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', text)
+        self.assertTrue(any("stampAgo" in chunk for chunk in agent))
 
     def test_in_page_anchors_stay_on_home(self):
         shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
@@ -337,12 +346,12 @@ class HomeSourceDiscipline(unittest.TestCase):
         literals = re.findall(r'return\s+"([^"]*)"', body)
         # Every invented note word is pinned here: a new word or a
         # reworded one fails instead of slipping past the suite. The
-        # merged age delegates to formatAge, so it pins no word.
+        # merged age delegates to stampAgo, so it pins no word.
         self.assertEqual(
             sorted(set(literals)),
             sorted(["", "waiting", "by #", "round ", "pull #"]),
         )
-        self.assertIn("formatAge(", body)
+        self.assertIn("stampAgo(", body)
 
     def test_pipeline_stage_names_are_pinned(self):
         words = resources.files("korapy").joinpath("web/next/words.js").read_bytes().decode("utf-8")
