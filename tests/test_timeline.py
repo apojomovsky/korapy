@@ -10,7 +10,9 @@ systemd, no network beyond loopback, no real state dirs.
 import io
 import json
 import os
+import shutil
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr
 from types import SimpleNamespace
@@ -76,6 +78,8 @@ def sub_rows(doc):
 def check_shape(test, doc, now=NOW):
     """The reply contract every timeline document keeps."""
     test.assertEqual(doc["schema"], timeline.TIMELINE_SCHEMA)
+    test.assertIn("partial", doc)
+    test.assertIsInstance(doc["partial"], bool)
     test.assertEqual(doc["ref"], "app#7")
     test.assertIsInstance(doc["title"], str)
     test.assertEqual(doc["as_of"], now)
@@ -435,13 +439,25 @@ class RepeatFolding(unittest.TestCase):
         self.assertEqual(event["at"], T + 39)
         self.assertFalse(doc["truncated"])
 
-    def test_different_reasons_do_not_fold(self):
+    def test_same_code_folds_whatever_the_reason_says(self):
         journal = [
             journal_event("skip", T1, code="cap", reason="one"),
             journal_event("skip", T2, code="cap", reason="two"),
         ]
         doc = timeline.build_timeline(bundle(journal=journal), NOW)
+        self.assertEqual(len(doc["events"]), 1)
+        self.assertEqual(doc["events"][0]["kind"], "wait")
+        self.assertEqual(doc["events"][0]["text"], "wait: cap")
+        self.assertEqual(doc["events"][0]["count"], 2)
+
+    def test_different_codes_do_not_fold(self):
+        journal = [
+            journal_event("skip", T1, code="cap", reason="one"),
+            journal_event("skip", T2, code="hold", reason="one"),
+        ]
+        doc = timeline.build_timeline(bundle(journal=journal), NOW)
         self.assertEqual([event["count"] for event in doc["events"]], [1, 1])
+        self.assertEqual([event["text"] for event in doc["events"]], ["wait: cap", "wait: hold"])
 
     def test_release_and_restart_rows_keep_their_own_shape(self):
         journal = [
@@ -536,12 +552,25 @@ class PrivacyScan(unittest.TestCase):
         # Built at runtime, never as a literal: the staged scan
         # refuses home-path literals even in fixtures.
         hostile_home = os.sep + "home" + os.sep + "alice"
+        hostile_path = hostile_home + os.sep + "work" + os.sep + "out.log"
+        unit_name = "demo-" + "9f31ac" + ".service"
         journal = [
             journal_event(
-                "skip",
+                "start",
                 T1,
+                kind="start",
+                reason="started " + unit_name,
+            ),
+            journal_event(
+                "skip",
+                T1 + 1.0,
                 code="cap",
-                reason=f"acme/app#7: cap, {worker_id} waiting",
+                reason=f"acme/app#7: cap, {worker_id} waiting at {hostile_path}",
+            ),
+            journal_event(
+                "waiting",
+                T1 + 2.0,
+                reason="stuck on host-2 for " + reviewer_id,
             ),
             journal_event("release", T2, agent=reviewer_id),
         ]
@@ -578,18 +607,30 @@ class PrivacyScan(unittest.TestCase):
         for secret in (
             worker_id,
             reviewer_id,
+            unit_name,
             "host-2",
             hostile_home,
             hostile_home + "/",
+            hostile_path,
             ".local/share",
             "alice",
+            "out.log",
         ):
             with self.subTest(secret=secret):
                 self.assertNotIn(secret, payload)
         self.assertIn("worker 1", payload)
         self.assertIn("reviewer r1", payload)
-        text = doc["events"][0]["text"]
-        self.assertIn("worker 1", text)
+        texts = [(event["kind"], event["text"]) for event in doc["events"]]
+        self.assertEqual(
+            texts,
+            [
+                ("start", "started"),
+                ("wait", "wait: cap"),
+                ("wait", "wait"),
+                ("release", "claim released"),
+                ("review", "block by reviewer r1, 1 finding"),
+            ],
+        )
         steps = main_steps(doc)
         self.assertEqual(steps["taken"]["detail"], "claimed by worker 1")
         self.assertIn("reviewer r1", steps["review"]["detail"])
@@ -952,6 +993,7 @@ class TimelineRoute(ServeCase):
         server = self.start_server(FakeBuilder(healthy_doc()))[0]
         self.assertEqual(server.state.timeline_created, {})
         self.assertEqual(server.state.timeline_checks, {})
+        self.assertEqual(server.state.timeline_pulls, {})
         with mock.patch.object(
             timeline, "assemble_bundle", side_effect=timeline.RepoUnknown("nope")
         ) as assemble:
@@ -962,6 +1004,8 @@ class TimelineRoute(ServeCase):
         _, kwargs = assemble.call_args
         self.assertIs(kwargs["created_cache"], server.state.timeline_created)
         self.assertIs(kwargs["checks_cache"], server.state.timeline_checks)
+        self.assertIs(kwargs["pulls_cache"], server.state.timeline_pulls)
+        self.assertFalse(kwargs["wait_for_forge"])
 
 
 class FakeTrackerItem:
@@ -1050,6 +1094,7 @@ class TimelineFromBareCwd(ServeCase):
                     status, headers, body = self.fetch(
                         server, "GET", "/v1/timeline?repo=app&number=7"
                     )
+                    server.state.join_timeline_threads(timeout=10)
                 finally:
                     os.chdir(old)
         self.assertEqual(status, 200)
@@ -1111,6 +1156,7 @@ class TimelineFromBareCwd(ServeCase):
                         tracker_status, _, tracker_body = self.fetch(
                             server, "GET", "/v1/timeline?repo=acme/other&number=7"
                         )
+                        server.state.join_timeline_threads(timeout=10)
                     finally:
                         os.chdir(old)
         self.assertEqual(short_status, 200)
@@ -1804,3 +1850,344 @@ class ProductionForge(unittest.TestCase):
         forge.pull_request.side_effect = forge_iface.ForgeError("down")
         with mock.patch.object(timeline.trackers, "production_forge", return_value=forge):
             self.assertIsNone(timeline.production_forge("acme/app", 12))
+
+
+def cold_params(**over):
+    """An assemble bundle over local fakes plus refusing network readers."""
+    params = {
+        "resolve": lambda repo: ("app", "acme/app"),
+        "store": lambda tracker_repo, number: {
+            "issue": {"title": "Fix the thing", "state": "open", "updated_at": T7},
+            "pulls": [],
+            "claim": None,
+        },
+        "journal": lambda tracker_repo, number: [],
+        "registry": lambda tracker_repo, number: [],
+        "records": lambda short_repo, number: [],
+        "tracker": lambda tracker_repo, number: (_ for _ in ()).throw(
+            AssertionError("tracker ran on a cold cache")
+        ),
+        "pulls": lambda tracker_repo, number, stored: (_ for _ in ()).throw(
+            AssertionError("pulls listing ran on a cold cache")
+        ),
+        "forge": lambda tracker_repo, number: (_ for _ in ()).throw(
+            AssertionError("forge ran on a cold cache")
+        ),
+        "limits": lambda short_repo: {
+            "resume_max": 3,
+            "resume_backoff_s": 600.0,
+            "fix_threshold": "normal",
+        },
+        "created_cache": {},
+        "checks_cache": {},
+        "pulls_cache": {},
+        "wait_for_forge": False,
+    }
+    params.update(over)
+    return params
+
+
+def warm_caches():
+    """Forge-fed caches as a background refresh would leave them."""
+    return (
+        {("acme/app", 7): T},
+        {("acme/app", 12): ("abc123", T3, "passing", 0, NOW)},
+        {("acme/app", 7): ({"number": 12, "state": "open", "merged_at": None}, NOW)},
+    )
+
+
+class AssembleColdCache(unittest.TestCase):
+    def test_cold_cache_never_calls_network(self):
+        found = timeline.assemble_bundle("app", 7, now=NOW, **cold_params())
+        self.assertTrue(found["partial"])
+        doc = timeline.build_timeline(found, NOW)
+        check_shape(self, doc)
+        self.assertTrue(doc["partial"])
+        steps = main_steps(doc)
+        self.assertEqual(steps["filed"]["state"], "unknown")
+        self.assertEqual(steps["checks"]["state"], "unknown")
+        self.assertEqual(steps["pull"]["state"], "unknown")
+
+    def test_unknown_ticket_still_404s_on_a_cold_cache(self):
+        params = cold_params(
+            store=lambda tracker_repo, number: {
+                "issue": None,
+                "pulls": [],
+                "claim": None,
+            },
+            tracker=lambda tracker_repo, number: None,
+            pulls=lambda tracker_repo, number, stored: None,
+        )
+        self.assertRaises(
+            timeline.TicketUnknown, timeline.assemble_bundle, "app", 7, now=NOW, **params
+        )
+
+    def test_tracker_only_known_answers_partial(self):
+        seen = []
+        params = cold_params(
+            store=lambda tracker_repo, number: {
+                "issue": None,
+                "pulls": [],
+                "claim": None,
+            },
+            tracker=lambda tracker_repo, number: (
+                seen.append((tracker_repo, number))
+                or {"title": "Fix the thing", "state": "open", "created_at": T}
+            ),
+        )
+        found = timeline.assemble_bundle("app", 7, now=NOW, **params)
+        self.assertEqual(seen, [("acme/app", 7)])
+        self.assertTrue(found["partial"])
+        doc = timeline.build_timeline(found, NOW)
+        self.assertEqual(main_steps(doc)["filed"]["state"], "done")
+
+    def test_warm_cache_needs_no_network(self):
+        created, checks, pulls = warm_caches()
+        params = cold_params(created_cache=created, checks_cache=checks, pulls_cache=pulls)
+        found = timeline.assemble_bundle("app", 7, now=NOW, **params)
+        self.assertFalse(found["partial"])
+        doc = timeline.build_timeline(found, NOW)
+        check_shape(self, doc)
+        steps = main_steps(doc)
+        self.assertEqual(steps["filed"]["state"], "done")
+        self.assertEqual(steps["pull"]["detail"], "pull 12 open")
+        self.assertEqual(steps["checks"]["state"], "done")
+
+    def test_refresh_fills_caches_for_the_next_poll(self):
+        created, checks, pulls = {}, {}, {}
+        full = timeline.assemble_bundle(
+            "app",
+            7,
+            now=NOW,
+            **cold_params(
+                tracker=lambda tracker_repo, number: {
+                    "title": "Fix the thing",
+                    "state": "open",
+                    "created_at": T,
+                },
+                pulls=lambda tracker_repo, number, stored: {
+                    "number": 12,
+                    "state": "open",
+                    "merged_at": None,
+                },
+                forge=lambda tracker_repo, number: {
+                    "state": "open",
+                    "head_sha": "abc123",
+                    "opened_at": T3,
+                    "checks_state": "passing",
+                    "checks_pending": 0,
+                },
+                created_cache=created,
+                checks_cache=checks,
+                pulls_cache=pulls,
+                wait_for_forge=True,
+            ),
+        )
+        self.assertFalse(full["partial"])
+        self.assertEqual(created, {("acme/app", 7): T})
+        self.assertIn(("acme/app", 12), checks)
+        self.assertIn(("acme/app", 7), pulls)
+        params = cold_params(created_cache=created, checks_cache=checks, pulls_cache=pulls)
+        found = timeline.assemble_bundle("app", 7, now=NOW, **params)
+        self.assertFalse(found["partial"])
+
+    def test_stale_checks_are_served_while_the_refresh_runs(self):
+        stale = {("acme/app", 12): ("abc123", T3, "passing", 0, NOW - 600.0)}
+        store = dict(cold_params()["store"]("acme/app", 7))
+        store["pulls"] = [{"number": 12, "state": "open", "updated_at": T3}]
+        params = cold_params(store=lambda tracker_repo, number: store, checks_cache=stale)
+        found = timeline.assemble_bundle("app", 7, now=NOW, **params)
+        self.assertTrue(found["partial"])
+        self.assertEqual(found["checks"], {"state": "passing", "pending": 0})
+
+
+class TimelineRouteSpelling(ServeCase):
+    def get_json(self, server, target):
+        status, headers, body = self.fetch(server, "GET", target)
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+        return status, json.loads(body)
+
+    def ops(self, entries):
+        ops = tempfile.mkdtemp(prefix="korapy-timeline-ops-")
+        self.addCleanup(shutil.rmtree, ops, True)
+        clone = os.path.join(ops, "clone")
+        os.makedirs(os.path.join(clone, ".git"))
+        lines = "".join(
+            f'[[repo]]\nname = "{name}"\nclone = {{ path = "clone" }}\n' for name in entries
+        )
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(lines)
+        return ops
+
+    def test_short_and_tracker_spellings_answer_the_same_document(self):
+        ops = self.ops(["app"])
+        owned = [projects.Project(name="demo", unit_prefix="demo", root=ops)]
+        tracker = QuietTracker({("acme/app", 7): FakeTrackerItem()})
+        with (
+            mock.patch.object(timeline.projects, "load_all", return_value=owned),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value={"demo": {"app": "acme/app"}},
+            ),
+            mock.patch.object(timeline.trackers, "production_tracker", return_value=tracker),
+            mock.patch.object(
+                timeline.trackers,
+                "production_forge",
+                side_effect=RuntimeError("no forge in this test"),
+            ),
+        ):
+            server, _ = self.start_server(FakeBuilder(healthy_doc()))
+            short_status, short_doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+            self.assertEqual(short_status, 200)
+            self.assertEqual(short_doc["ref"], "app#7")
+            self.assertTrue(short_doc["partial"])
+            server.state.join_timeline_threads(timeout=10)
+            warm_status, warm_doc = self.get_json(server, "/v1/timeline?repo=app&number=7")
+            tracker_status, tracker_doc = self.get_json(
+                server, "/v1/timeline?repo=acme/app&number=7"
+            )
+            server.state.join_timeline_threads(timeout=10)
+            self.assertEqual(warm_status, 200)
+            self.assertEqual(tracker_status, 200)
+        self.assertEqual(warm_doc["partial"], False)
+        self.assertEqual(tracker_doc, warm_doc)
+        self.assertEqual(tracker_doc["ref"], "app#7")
+        self.addCleanup(release_threads, server)
+
+    def test_checkout_spelling_answers_partial_without_registration(self):
+        ops = self.ops(["local"])
+        tracker = QuietTracker({("local", 7): FakeTrackerItem()})
+        old = os.getcwd()
+        os.chdir(ops)
+        try:
+            with (
+                mock.patch.object(timeline.projects, "load_all", return_value=[]),
+                mock.patch.object(timeline.trackers, "production_tracker", return_value=tracker),
+                mock.patch.object(
+                    timeline.trackers,
+                    "production_forge",
+                    side_effect=RuntimeError("no forge in this test"),
+                ),
+            ):
+                server, _ = self.start_server(FakeBuilder(healthy_doc()))
+                status, doc = self.get_json(server, "/v1/timeline?repo=local&number=7")
+                server.state.join_timeline_threads(timeout=10)
+        finally:
+            os.chdir(old)
+        self.assertEqual(status, 200)
+        self.assertEqual(doc["ref"], "local#7")
+        self.assertTrue(doc["partial"])
+        self.addCleanup(release_threads, server)
+
+
+def release_threads(server):
+    """Drain any timeline refresh the test left behind (cleanup order)."""
+    try:
+        server.state.join_timeline_threads(timeout=10)
+    except Exception:  # noqa: BLE001 - cleanup never fails the test
+        pass
+
+
+class TimelineSlowForgeBudget(ServeCase):
+    def test_cold_request_answers_partial_without_touching_the_slow_forge(self):
+        calls = []
+        release = threading.Event()
+        timer = threading.Timer(8.0, release.set)
+        timer.daemon = True
+        timer.start()
+        self.addCleanup(timer.cancel)
+
+        def slow_pull_request(repo, number):
+            self.assertTrue(release.wait(timeout=10))
+            calls.append((repo, number))
+            return SimpleNamespace(
+                state="open",
+                head_sha="abc123",
+                opened_at=T3,
+                checks_state="passing",
+                checks_pending=0,
+            )
+
+        forge = mock.Mock()
+        forge.pull_request.side_effect = slow_pull_request
+        tracker = QuietTracker({("acme/app", 7): FakeTrackerItem()})
+        board_store = {
+            "issue": {"title": "Fix the thing", "state": "open", "updated_at": T7},
+            "pulls": [{"number": 12, "state": "open", "updated_at": T3}],
+            "claim": None,
+        }
+
+        with tempfile.TemporaryDirectory(prefix="korapy-timeline-ops-") as ops:
+            clone = os.path.join(ops, "clone")
+            os.makedirs(os.path.join(clone, ".git"))
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[[repo]]\nname = "app"\nclone = { path = "clone" }\n')
+            owned = [projects.Project(name="demo", unit_prefix="demo", root=ops)]
+            with (
+                mock.patch.object(timeline.projects, "load_all", return_value=owned),
+                mock.patch.object(
+                    timeline.repomaps,
+                    "production_repo_maps",
+                    return_value={"demo": {"app": "acme/app"}},
+                ),
+                mock.patch.object(timeline, "production_store", return_value=board_store),
+                mock.patch.object(timeline.trackers, "production_tracker", return_value=tracker),
+                mock.patch.object(timeline.trackers, "production_forge", return_value=forge),
+            ):
+                server, _ = self.start_server(FakeBuilder(healthy_doc()))
+                status, headers, body = self.fetch(server, "GET", "/v1/timeline?repo=app&number=7")
+                self.assertEqual(status, 200)
+                doc = json.loads(body)
+                self.assertTrue(doc["partial"])
+                self.assertEqual(calls, [])
+                release.set()
+                server.state.join_timeline_threads(timeout=10)
+                status, _, body = self.fetch(server, "GET", "/v1/timeline?repo=app&number=7")
+        self.assertEqual(status, 200)
+        doc = json.loads(body)
+        self.assertFalse(doc["partial"])
+        self.assertEqual(calls, [("acme/app", 12)])
+
+
+GOLDEN_NOW = NOW
+
+
+def golden_bundle():
+    """The canonical bundle behind the API doc's golden example."""
+    journal = [
+        journal_event("start", T1, kind="start", reason="started"),
+        journal_event("release", T2, agent="worker-1"),
+    ]
+    agents = [agent("worker-1", "worker", T1, ended=T2, outcome="ok")]
+    records = [
+        record("reviewer-a", "block", T4, ["normal", "normal"]),
+        record("reviewer-b", "block", T5, ["high"]),
+    ]
+    return bundle(
+        claim_at=T1,
+        claim_agent="worker-1",
+        journal=journal,
+        agents=agents,
+        records=records,
+        pull={"number": 12, "state": "open", "opened_at": T3},
+        checks={"state": "pending", "pending": 2},
+    )
+
+
+class TimelineGolden(unittest.TestCase):
+    def test_docs_golden_matches_the_builder_shape(self):
+        doc = timeline.build_timeline(golden_bundle(), GOLDEN_NOW)
+        check_shape(self, doc)
+        with open("docs/05-dashboard-api.md", encoding="utf-8") as handle:
+            text = handle.read()
+        marker = "#### Timeline golden example"
+        self.assertIn(marker, text)
+        fence = text.index("```json", text.index(marker))
+        golden = json.loads(text[fence + len("```json") : text.index("```", fence + 1)])
+        self.assertEqual(set(golden), set(doc))
+        self.assertEqual(
+            [(row["key"], row["state"]) for row in golden["steps"]],
+            [(row["key"], row["state"]) for row in doc["steps"]],
+        )
+        self.assertEqual(golden, doc)

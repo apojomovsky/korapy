@@ -13,10 +13,12 @@ S5 adds the background snapshot build, the generation counter with
 `ETag`/`304`, the `Age` and staleness headers, the 503 warming answer,
 and the request counters in `/v1/health`.
 S6 adds `/v1/timeline`: one ticket's twelve progress steps with real
-times from `timeline.build`, folded journal events, and per-round
-review rows; the created-time, pull and check reads pace through the
-tracker and forge and cache (created forever, checks per head SHA),
-everything else reads local files.
+times from `timeline.build_timeline`, code-folded journal events, and
+per-round review rows; the created-time, pull-discovery and check
+reads pace through the tracker and forge and cache (created forever,
+pulls per ticket, checks per head SHA) with a background refresh, so
+a cold view answers from local files with `partial` true instead of
+blocking, and everything else reads local files.
 Every endpoint reads local files through injected readers, so the API
 can never disagree with the CLI. No `gh`, no network, no service
 control in this module, except the timeline's own paced and cached
@@ -867,6 +869,9 @@ class _State:
         self.timeline_fn = timeline_fn
         self.timeline_created: dict = {}
         self.timeline_checks: dict = {}
+        self.timeline_pulls: dict = {}
+        self.timeline_refreshing: set = set()
+        self.timeline_threads: list = []
         self.activity_fixture = dict(activity_fixture) if activity_fixture is not None else None
         self.max_streams = max_streams
         self.live_streams = 0
@@ -977,19 +982,82 @@ class _State:
         """The production timeline bundle for one ticket, caches shared.
 
         The injected `timeline_fn` wins when set (tests); otherwise
-        the bundle assembles live with this server's created-time and
-        check-rollup caches, so repeated polls cost no new GitHub
-        reads while a head stays put.
+        the bundle assembles from local sources plus this server's
+        created-time, pull-discovery and check-rollup caches, so a
+        cold first view answers instantly with the forge-fed steps
+        unknown (`partial` true) instead of blocking on the tracker
+        and forge seams. A partial answer triggers one background
+        refresh that fills the caches for the next poll.
         """
         if self.timeline_fn is not None:
             return self.timeline_fn(repo, number)
-        return timeline.assemble_bundle(
+        bundle = timeline.assemble_bundle(
             repo,
             number,
             now=self.clock(),
             created_cache=self.timeline_created,
             checks_cache=self.timeline_checks,
+            pulls_cache=self.timeline_pulls,
+            wait_for_forge=False,
         )
+        if bundle.get("partial"):
+            self.refresh_timeline(repo, number)
+        return bundle
+
+    def refresh_timeline(self, repo: str, number: int) -> None:
+        """Fill one ticket's forge-fed caches in the background.
+
+        Single-flight per ticket: concurrent cold polls share the one
+        refresh instead of stacking GitHub reads. Returns at once; the
+        request already answered from the caches. A refresh that finds
+        nothing (or fails) leaves the caches cold, so the next poll
+        answers partial again and retries the refresh.
+        """
+        key = (repo, number)
+        with self.lock:
+            if key in self.timeline_refreshing:
+                return
+            self.timeline_refreshing.add(key)
+            self.timeline_threads = [t for t in self.timeline_threads if t.is_alive()]
+            thread = threading.Thread(
+                target=self._refresh_timeline, args=(repo, number, key), daemon=True
+            )
+            self.timeline_threads.append(thread)
+        thread.start()
+
+    def _refresh_timeline(self, repo: str, number: int, key) -> None:
+        """One blocking timeline assembly, for the caches only."""
+        try:
+            timeline.assemble_bundle(
+                repo,
+                number,
+                now=self.clock(),
+                created_cache=self.timeline_created,
+                checks_cache=self.timeline_checks,
+                pulls_cache=self.timeline_pulls,
+                wait_for_forge=True,
+            )
+        except (timeline.RepoUnknown, timeline.TicketUnknown):
+            pass
+        except Exception as exc:  # noqa: BLE001 - a refresh never fails a request
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+        finally:
+            with self.lock:
+                self.timeline_refreshing.discard(key)
+
+    def join_timeline_threads(self, timeout: float = 10.0) -> None:
+        """Wait for in-flight timeline refreshes, pruning the list.
+
+        Tests drain the background refresh before their seam fakes go
+        away; production never calls this (daemons die with the
+        process).
+        """
+        with self.lock:
+            threads = [t for t in self.timeline_threads if t.is_alive()]
+        for thread in threads:
+            thread.join(timeout=max(0.0, timeout))
+        with self.lock:
+            self.timeline_threads = [t for t in self.timeline_threads if t.is_alive()]
 
     def _serve_doc(self) -> tuple:
         """The snapshot for this request: the last good build, instantly.
@@ -1518,7 +1586,9 @@ class _Handler(BaseHTTPRequestHandler):
         board route's pattern, never a silent 404. A source outage
         with a local trace degrades the steps to unknown instead of
         failing, while an outage with no local trace at all answers
-        the generic 500 body the same way.
+        the generic 500 body the same way. A cold cache answers from
+        local sources with the forge-fed steps `unknown` and `partial`
+        true while one background refresh fills the caches.
         """
         query = self._query()
         repo = query.get("repo") or None
