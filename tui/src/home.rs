@@ -7110,7 +7110,7 @@ mod tests {
             "blank verdict texts add no chip, got {line:?} vs {plain:?}"
         );
         assert!(
-            line.contains("1 ticket held"),
+            line.text.contains("1 ticket held"),
             "real chips keep their place, got {line:?}"
         );
     }
