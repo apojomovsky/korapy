@@ -46,8 +46,13 @@ def _err(text, err):
     print(f"korapy sync: {text}", file=err)
 
 
-def _git(args, cwd):
-    """A local git seam for the origin lookup. None when git cannot run."""
+def git(args, cwd):
+    """The origin-lookup runner. None when git cannot run.
+
+    The one seam for the origin lookup: modules outside `syncli`
+    read it as `syncli.git`. Tests inject a fake through the
+    `git` parameter instead.
+    """
     try:
         return subprocess.run(
             ["git", *args],
@@ -59,12 +64,6 @@ def _git(args, cwd):
         )
     except (OSError, subprocess.SubprocessError):
         return None
-
-
-#: The public origin-lookup runner: the same seam as `_git`, so modules
-#: outside `syncli` never reach a private name. Tests inject a fake
-#: through the `git` parameter instead.
-git = _git
 
 
 def _operators(configured, tracker_repo):
@@ -656,7 +655,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     # The sync reads are productive operator calls, so they draw the
     # agent class, spending the reserve the loop's own reads stop at.
     mapping, problem = trackers.production_trackers(
-        root, args.repo or wanted, git=_git, etags=store, priority=gh.AGENT_PRIORITY
+        root, args.repo or wanted, git=git, etags=store, priority=gh.AGENT_PRIORITY
     )
     if problem is not None:
         _err(problem, sys.stderr)
@@ -673,7 +672,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             as_json=args.json,
             tracker=None,
             store=store,
-            git=_git,
+            git=git,
             now=time.time(),
             out=sys.stdout,
             err=sys.stderr,

@@ -48,14 +48,14 @@ def cmd_answer(args, *, tracker_factory=None) -> int:
         _err(str(err))
         return USAGE
     try:
-        ticket_repo = reviewrecord.local_repo(repo_part, syncli.short_to_tracker(root, syncli._git))
+        ticket_repo = reviewrecord.local_repo(repo_part, syncli.short_to_tracker(root, syncli.git))
     except ValueError as err:
         _err(f"korapy answer: {err}")
         return USAGE
     factory = tracker_factory if tracker_factory is not None else trackers.production_trackers
     # The answer write is productive, so it draws the agent class,
     # spending the reserve the loop's own reads stop at.
-    mapping, problem = factory(root, [ticket_repo], git=syncli._git, priority=gh.AGENT_PRIORITY)
+    mapping, problem = factory(root, [ticket_repo], git=syncli.git, priority=gh.AGENT_PRIORITY)
     if problem is not None:
         _err(f"korapy answer: {problem}")
         return USAGE
