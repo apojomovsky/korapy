@@ -9139,4 +9139,76 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn no_size_collapses_limits_to_its_title() {
+        // Ticket 1341: the seventh UI-review pass on #1176 asked
+        // for a stored screen with Limits collapsed to its title,
+        // or a note why no size reaches it. Sizing hands out
+        // all-or-nothing chrome (`share`): a table that cannot
+        // afford its top border, header, rule and bottom border
+        // hides instead (its title clears, so Tab skips it). The
+        // collapsed form is therefore always the full chrome with
+        // a scroll count, blessed at 60x20 in both glyph sets,
+        // short and long peek. Sweep the supported sizes: a drawn
+        // Limits always carries its rule, and a hidden Limits draws
+        // nothing at all.
+        let doc = fixture_doc();
+        let mut long = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        long.extend((0..40).map(|n| format!("19:40:{n:02} tail line {n}")));
+        let mut short = vec!["Peek: repo-b#7 worker running (following)".to_string()];
+        short.extend((0..3).map(|n| format!("19:40:0{n} tail line {n}")));
+        let empty: Vec<String> = Vec::new();
+        for width in [40u16, 50, 60, 70, 79, 80, 99, 100, 119, 120] {
+            for height in 12..=24u16 {
+                for focus in [Pane::NeedsYou, Pane::Agents, Pane::Limits, Pane::Peek] {
+                    for fold in [false, true] {
+                        for (kind, peek) in [("closed", &empty), ("short", &short), ("long", &long)]
+                        {
+                            let state = HomeState {
+                                focus,
+                                fold_ended: fold,
+                                view_width: width as usize,
+                                view_height: height as usize,
+                                ..HomeState::default()
+                            };
+                            let frame = home_frame(
+                                &state,
+                                Some(&doc),
+                                Some("agent-b2"),
+                                3,
+                                crate::render::Outage::Live { read_s: None },
+                                width,
+                                height,
+                                false,
+                                peek,
+                                "",
+                                true,
+                            );
+                            let tag = format!("{width}x{height} {focus:?} fold={fold} {kind}");
+                            let halves: Vec<_> = frame
+                                .body
+                                .iter()
+                                .flat_map(|line| line.halves.iter())
+                                .filter(|half| half.table == TableTag::Limits)
+                                .collect();
+                            if frame.limits_title.is_empty() {
+                                assert!(
+                                    halves.is_empty(),
+                                    "{tag}: a hidden Limits draws nothing, got {:?}",
+                                    frame.limits_block()
+                                );
+                            } else {
+                                assert!(
+                                    !table_rule(&frame, TableTag::Limits).is_empty(),
+                                    "{tag}: a drawn Limits keeps its rule, never title-only, got {:?}",
+                                    frame.limits_block()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

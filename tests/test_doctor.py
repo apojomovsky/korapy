@@ -1556,6 +1556,32 @@ class BranchUnknownTest(unittest.TestCase):
             "drive-branches", names(doctor.run_checks(env(pass_view=view), now=self.T0))
         )
 
+    def test_a_malformed_unknown_list_keeps_the_running_row(self):
+        view = {
+            "pending_since": None,
+            "unknown_branches": "acme/app",
+            "running_branches": ["acme/other"],
+        }
+        checks = doctor.run_checks(env(pass_view=view), now=self.T0)
+        found = [check for check in checks if check.name == "drive-branches"]
+        self.assertEqual([check.status for check in found], ["warn"])
+        self.assertIn("still running", found[0].detail)
+        self.assertIn("acme/other", found[0].detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
+    def test_a_malformed_running_list_keeps_the_unknown_row(self):
+        view = {
+            "pending_since": None,
+            "unknown_branches": ["acme/app"],
+            "running_branches": "acme/other",
+        }
+        checks = doctor.run_checks(env(pass_view=view), now=self.T0)
+        found = [check for check in checks if check.name == "drive-branches"]
+        self.assertEqual([check.status for check in found], ["warn"])
+        self.assertIn("no signal on the default branch", found[0].detail)
+        self.assertIn("acme/app", found[0].detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
 
 class LoadPassViewTest(unittest.TestCase):
     """`load_pass_view` reads the last unfinished pass off the journal."""

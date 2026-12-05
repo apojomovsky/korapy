@@ -8220,8 +8220,9 @@ def _worktree_ticket(repo, branch):
     """`(repo, number)` the ticket branch names, else None.
 
     Only a `<type>/<n>-<slug>` branch proves its ticket: a worktree on
-    any other branch never reads as a ticket's, so the live-unit check
-    below cannot misfire on it.
+    any other branch never reads as a ticket's, so the live-unit hold
+    check below cannot misfire on it. The hold check is ticket-scoped;
+    an unreadable live set keeps every planned row instead.
     """
     match = worktrees.TICKET_BRANCH_RE.match(branch or "")
     if match is None:
@@ -8250,9 +8251,13 @@ def sweep_worktree_rows(
     is kept, and so is a merged-but-dirty or unpushed worktree, with
     its `gc` reason, reported once instead of retried silently; rows
     that were never candidates (the main checkout, open branches) stay
-    silent. `roots` holds the worktree roots the remover is contained
-    to. A repo the sweep cannot read is noted and skipped, never
-    fatal: other repos still sweep.
+    silent. The live-unit hold check is ticket-scoped: only a
+    ticket-named branch can read as held, while an unreadable live
+    set (`live is None`) keeps every planned row with the
+    "live units unreadable" reason, ticket-named or not. `roots`
+    holds the worktree roots the remover is contained to. A repo the
+    sweep cannot read is noted and skipped, never fatal: other repos
+    still sweep.
     """
     removable = []
     kept = []
@@ -8297,19 +8302,18 @@ def sweep_worktree_rows(
             continue
         for row in plan.registered:
             if row.planned:
+                if live is None:
+                    kept.append((row.path, "live units unreadable"))
+                    continue
                 ticket = _worktree_ticket(name, row.branch)
-                if ticket is not None:
-                    if live is None:
-                        kept.append((row.path, "live units unreadable"))
-                        continue
-                    if ticket in live:
-                        kept.append(
-                            (
-                                row.path,
-                                f"a live unit holds ticket {ticket[0]}-{ticket[1]}",
-                            )
+                if ticket is not None and ticket in live:
+                    kept.append(
+                        (
+                            row.path,
+                            f"a live unit holds ticket {ticket[0]}-{ticket[1]}",
                         )
-                        continue
+                    )
+                    continue
                 removable.append((clone, row.path, row.reason, _worktree_size(row.path)))
             elif row.category in gc.SAFE:
                 kept.append((row.path, row.reason))

@@ -605,10 +605,12 @@ mod tests {
 
     #[test]
     fn flags_win_and_unreadable_picks_dark() {
+        assert_eq!(resolve_theme("dark", Theme::Dark), Theme::Dark);
         assert_eq!(resolve_theme("dark", Theme::Light), Theme::Dark);
         assert_eq!(resolve_theme("light", Theme::Dark), Theme::Light);
-        assert_eq!(resolve_theme("auto", Theme::Light), Theme::Light);
+        assert_eq!(resolve_theme("light", Theme::Light), Theme::Light);
         assert_eq!(resolve_theme("auto", Theme::Dark), Theme::Dark);
+        assert_eq!(resolve_theme("auto", Theme::Light), Theme::Light);
     }
 
     /// The one lock for every test that mutates process-global

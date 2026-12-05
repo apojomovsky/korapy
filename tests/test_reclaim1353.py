@@ -446,7 +446,7 @@ class WorktreeSweepTest(unittest.TestCase):
             list_containers=lambda: [],
             resolve_tags=lambda script, checkouts: set(),
             entries=[finished_entry("acme", 1102)],
-            live=set(live),
+            live=None if live is None else set(live),
             list_worktrees=lambda root, setting: empty_listing(),
             worktrees_setting=".worktrees/",
             env=self.env,
@@ -559,6 +559,107 @@ class WorktreeSweepTest(unittest.TestCase):
         )
         self.assertEqual(removed, [])
         self.assertFalse(any(path == kept for kept, _reason in outcome.kept))
+
+    def test_non_ticket_open_pr_worktree_stays_silent(self):
+        ops = self.write_ops()
+        path = os.path.join(ops, "main", ".worktrees", "hotfix-foo")
+        os.makedirs(path, exist_ok=True)
+        plan = gc.Plan(
+            repo="clone",
+            base="main",
+            base_ok=True,
+            root=os.path.dirname(path),
+            audits=[],
+            registered=[
+                gc.RegisteredRow(
+                    path=path,
+                    branch="hotfix/foo",
+                    category=gc.LIVE_REMOTE,
+                    planned=False,
+                    reason="branch is live-remote",
+                )
+            ],
+        )
+        outcome, removed = self.sweep(
+            ops,
+            gc_plan=lambda clone, **kwargs: plan,
+            pr_index_fn=lambda clone: ({"hotfix/foo": "open"}, None),
+            git_run=lambda args, cwd: None,
+        )
+        self.assertEqual(removed, [])
+        self.assertFalse(any(path == kept for kept, _reason in outcome.kept))
+
+    def test_non_ticket_planned_row_removed_without_a_live_unit(self):
+        ops = self.write_ops()
+        path = os.path.join(ops, "main", ".worktrees", "hotfix-foo")
+        os.makedirs(path, exist_ok=True)
+        plan = gc.Plan(
+            repo="clone",
+            base="main",
+            base_ok=True,
+            root=os.path.dirname(path),
+            audits=[],
+            registered=[
+                gc.RegisteredRow(
+                    path=path,
+                    branch="hotfix/foo",
+                    category=gc.MERGED_PR,
+                    planned=True,
+                    reason="branch merged-pr, clean",
+                )
+            ],
+        )
+        outcome, removed = self.sweep(
+            ops,
+            gc_plan=lambda clone, **kwargs: plan,
+            pr_index_fn=lambda clone: ({"hotfix/foo": "merged"}, None),
+            git_run=lambda args, cwd: None,
+            live=frozenset(),
+        )
+        self.assertIn(path, removed)
+
+    def test_non_ticket_planned_row_kept_when_live_unreadable(self):
+        ops = self.write_ops()
+        path = os.path.join(ops, "main", ".worktrees", "hotfix-foo")
+        os.makedirs(path, exist_ok=True)
+        plan = gc.Plan(
+            repo="clone",
+            base="main",
+            base_ok=True,
+            root=os.path.dirname(path),
+            audits=[],
+            registered=[
+                gc.RegisteredRow(
+                    path=path,
+                    branch="hotfix/foo",
+                    category=gc.MERGED_PR,
+                    planned=True,
+                    reason="branch merged-pr, clean",
+                )
+            ],
+        )
+        outcome, removed = self.sweep(
+            ops,
+            gc_plan=lambda clone, **kwargs: plan,
+            pr_index_fn=lambda clone: ({"hotfix/foo": "merged"}, None),
+            git_run=lambda args, cwd: None,
+            live=None,
+        )
+        self.assertEqual(removed, [])
+        self.assertIn((path, "live units unreadable"), outcome.kept)
+
+    def test_ticket_planned_row_kept_when_live_unreadable(self):
+        ops = self.write_ops()
+        path = self.wt_path(ops)
+        outcome, removed = self.sweep(
+            ops,
+            gc_plan=lambda clone, **kwargs: self.merged_plan(path),
+            pr_index_fn=lambda clone: ({"feat/1102-slug": "merged"}, None),
+            git_run=lambda args, cwd: None,
+            live=None,
+        )
+        self.assertEqual(removed, [])
+        self.assertIn((path, "live units unreadable"), outcome.kept)
 
     def test_unpushed_merged_worktree_is_kept_with_its_reason(self):
         ops = self.write_ops()

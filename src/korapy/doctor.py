@@ -1400,11 +1400,11 @@ def check_branch_unknown(view: Mapping[str, object] | None) -> list[Check]:
         repos = []
     if running is None:
         running = []
-    if not repos and not running:
-        return []
     if not isinstance(repos, list) or not all(isinstance(repo, str) and repo for repo in repos):
-        return []
+        repos = []
     if not isinstance(running, list) or not all(isinstance(repo, str) and repo for repo in running):
+        running = []
+    if not repos and not running:
         return []
     parts = []
     if repos:
