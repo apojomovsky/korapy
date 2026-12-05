@@ -238,13 +238,17 @@ def _disk_sentence(disk):
 
 
 def _waiting_chips(drive):
-    """The waiting chip: how many tickets a limit held back."""
+    """The waiting chip: how many tickets a limit held back.
+
+    Only entries with a string ticket count: the waiting card skips
+    anything else, so the chip and the card agree on the number.
+    """
     if _is_error(drive) or not isinstance(drive, dict):
         return []
     waits = drive.get("waits")
     if not isinstance(waits, list):
         return []
-    count = sum(1 for row in waits if isinstance(row, dict))
+    count = sum(1 for row in waits if isinstance(row, dict) and isinstance(row.get("ticket"), str))
     if count == 0:
         return [{"tone": "ok", "text": "Nothing waits on a limit"}]
     if count == 1:
@@ -268,7 +272,11 @@ def _old_data_chips(quota_view):
 
 
 def _held_chips(holds):
-    """The held chips: a paused or frozen loop, and held tickets."""
+    """The held chips: a paused or frozen loop, and held tickets.
+
+    Only tickets with a string ref count: the held card skips anything
+    else, so the chip and the card agree on the number.
+    """
     if _is_error(holds) or not isinstance(holds, dict):
         return []
     chips = []
@@ -280,7 +288,9 @@ def _held_chips(holds):
             chips.append({"tone": "held", "text": "Loop frozen"})
     tickets = holds.get("tickets")
     if isinstance(tickets, list):
-        count = sum(1 for row in tickets if isinstance(row, dict))
+        count = sum(
+            1 for row in tickets if isinstance(row, dict) and isinstance(row.get("ref"), str)
+        )
         if count == 1:
             chips.append({"tone": "held", "text": "1 ticket held"})
         elif count > 1:
