@@ -128,6 +128,7 @@ FAIL_SERVICE_NAME = drivestate.FAIL_SERVICE_NAME
 TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
 timer_state = drivestate.timer_state
 production_repo_maps = repomaps.production_repo_maps
+resolved_entries = repomaps.resolved_entries
 is_project_maps = repomaps.is_project_maps
 tracker_key = repomaps.tracker_key
 project_tracker_key = repomaps.project_tracker_key
@@ -2949,7 +2950,9 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
     does not load, contributes no claim: the project, repo and quota
     rows already carry those failures. `resolved` maps each registered
     root to its already-resolved entries (every root in `registered`
-    must have one); with none, the builder resolves its own.
+    must have one; a root with no entry is the problem string naming
+    it, never a bare KeyError; with none, the builder resolves its
+    own.
     """
     claims = []
     for project in registered:
@@ -2962,7 +2965,10 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
             if problem is not None or entries is None:
                 return None
         else:
-            entries = resolved[project.root]
+            try:
+                entries = repomaps.resolved_entries(resolved, project.root)
+            except settings.SettingsError as err:
+                return str(err)
         for name, (tracker_repo, _ops) in entries.items():
             try:
                 label = settings.load(root=project.root, repo=name)["board.hold_label"]
@@ -3860,7 +3866,9 @@ def production_operators(registered, git, *, resolved=None):
     registered root to its already-resolved `{name: (tracker repo,
     operators)}` entries: with it the pass shares its one resolution
     instead of resolving again (every root in `registered` must have
-    an entry); with none, the builder resolves its own. Returns
+    an entry; a root with no entry is `(None, problem)` naming it,
+    never a bare KeyError; with none, the builder resolves its own.
+    Returns
     (mapping, None), or (None, problem) on the first configuration
     error: a root that does not resolve, or two projects mapping one
     tracker repo with different operator lists (judged through the
@@ -3883,7 +3891,10 @@ def production_operators(registered, git, *, resolved=None):
             if problem is not None:
                 return None, problem
         else:
-            entries = resolved[project.root]
+            try:
+                entries = repomaps.resolved_entries(resolved, project.root)
+            except settings.SettingsError as err:
+                return None, str(err)
         for name, (tracker_repo, ops) in entries.items():
             claims.append((project.name, name, tracker_repo, ops))
             if tracker_repo not in mapping:
@@ -6023,12 +6034,7 @@ def driven_repos(project, *, resolved=None, git=None):
     against a guess. A root with no entries drives nothing.
     """
     if resolved is not None:
-        try:
-            entries = resolved[project.root]
-        except KeyError:
-            raise settings.SettingsError(
-                f"{project.root}: no resolved [[repo]] entries for this root"
-            ) from None
+        entries = repomaps.resolved_entries(resolved, project.root)
         return frozenset(tracker for _name, (tracker, _ops) in entries.items())
     runner = syncli._git if git is None else git
     return frozenset(syncli.root_short_map(project.root, runner).values())
