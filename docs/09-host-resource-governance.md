@@ -310,9 +310,9 @@ korapy per machine the host budget divides directly between projects.
 
 Defaults: no host budget configured means no enforcement. The budget gate
 passes everything and the doctor warns that host limits are unset while
-more than one project is registered (one or no project registered
-stays ok). This is
-the one place the design does not fail closed, deliberately: every existing
+more than one project is registered (with one or no project registered
+it stays ok). This is the one place the design does not fail closed,
+deliberately: every existing
 single-instance host runs today with no budget configured, and inventing a
 cap from machine totals would either throttle working hosts or pretend to
 protect them. Enforcement starts the moment the operator sets
