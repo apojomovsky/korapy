@@ -1135,8 +1135,8 @@ def _per_cpu(load, ncpu):
 def load_per_cpu(loadavg_text, cpu_count):
     """The one-minute average divided by the CPU count, None when unknown.
 
-    The one resolver for this fact: the snapshot reader below and the
-    launch-time pressure reading both divide from here, so one loadavg
+    Thin adapter over `_per_cpu`, the one division for this fact: the
+    launch-time pressure reading divides from here, so one loadavg
     and one CPU count cannot give two verdicts.
     """
     return _per_cpu(_first_float(loadavg_text), _valid_ncpu(cpu_count))
