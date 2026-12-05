@@ -569,7 +569,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 return drive.USAGE
         if args.plan:
             moment = time.time()
-            inputs, note, problem = drive.production_plan_inputs(now=moment, git=syncli._git)
+            inputs, note, problem = drive.production_plan_inputs(now=moment, git=syncli.git)
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
                 return drive.USAGE
@@ -631,16 +631,16 @@ def cmd_drive(args: argparse.Namespace) -> int:
             except settings.SettingsError as err:
                 print(f"korapy drive: {err}", file=sys.stderr)
                 return drive.USAGE
-            entries, problem = syncli.repo_operators(project.root, names, syncli._git)
+            entries, problem = syncli.repo_operators(project.root, names, syncli.git)
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
                 return drive.USAGE
             resolved[project.root] = entries
-        operators, problem = drive.production_operators(registered, syncli._git, resolved=resolved)
+        operators, problem = drive.production_operators(registered, syncli.git, resolved=resolved)
         if problem is not None:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
-        problem = drive.shared_hold_label_problem(registered, syncli._git, resolved=resolved)
+        problem = drive.shared_hold_label_problem(registered, syncli.git, resolved=resolved)
         if problem is not None:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
@@ -691,7 +691,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             mapping, problem = trackers.production_trackers(
                 project.root,
                 list(root_entries),
-                git=syncli._git,
+                git=syncli.git,
                 entries=root_entries,
                 etags=store,
                 carried=pass_transport,
@@ -715,7 +715,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             finished_for = drive.production_finished_for(registered, now=moment, mapping=repo_map)
             agent_roles = drive.production_agent_roles(now=moment)
             review_reader = drive.production_review_reader(
-                registered, git=syncli._git, mapping=repo_map
+                registered, git=syncli.git, mapping=repo_map
             )
         except settings.SettingsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
