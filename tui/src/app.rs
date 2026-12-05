@@ -992,6 +992,7 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
             let mut effects = vec![Effect::FetchSnapshot];
             if let Some(target) = peek::ask_for(app) {
                 effects.push(Effect::FetchPeek {
+                    id: target.id,
                     repo: target.repo,
                     number: target.number,
                     role: target.role,
