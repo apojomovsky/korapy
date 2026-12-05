@@ -848,6 +848,24 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
         )
         self.assertIs(green, forgeiface.RUNNING)
 
+    def test_known_in_flight_statuses_read_as_running(self):
+        for status in ("queued", "in_progress", "waiting", "requested", "pending"):
+            with self.subTest(status=status):
+                self.assertIsNone(
+                    ghforge._check_runs_green(check_runs_payload((status, None)), "acme/app")
+                )
+
+    def test_bogus_run_status_is_forge_error(self):
+        with self.assertRaises(forgeiface.ForgeError):
+            self.run_branch(state="success", posted=1, runs=[("bogus", None)])
+
+    def test_mixed_bogus_and_red_page_pauses_either_way(self):
+        red_first = check_runs_payload(("completed", "failure"), ("bogus", None))
+        self.assertFalse(ghforge._check_runs_green(red_first, "acme/app"))
+        bogus_first = check_runs_payload(("bogus", None), ("completed", "failure"))
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge._check_runs_green(bogus_first, "acme/app")
+
     def test_success_with_failing_run_is_red(self):
         green, _ = self.run_branch(
             state="success",
@@ -965,6 +983,18 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
                 return "master"
             if key == ("api", "repos/acme/app/commits/master/status"):
                 return json.dumps({"state": "pending"})
+            raise AssertionError(f"unexpected call {args}")
+
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge.GithubForge(run).default_branch_green("acme/app")
+
+    def test_pending_with_opaque_total_count_is_forge_error(self):
+        def run(args):
+            key = tuple(args)
+            if key == ("api", "repos/acme/app", "--jq", ".default_branch"):
+                return "master"
+            if key == ("api", "repos/acme/app/commits/master/status"):
+                return json.dumps({"state": "pending", "total_count": 2})
             raise AssertionError(f"unexpected call {args}")
 
         with self.assertRaises(forgeiface.ForgeError):
