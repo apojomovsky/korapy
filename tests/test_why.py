@@ -993,6 +993,21 @@ def static_pass_context():
         yield
 
 
+@contextlib.contextmanager
+def isolated_host_config():
+    """An empty host config, so resolver snapshot reads stay in the test.
+
+    `why` fakes its own settings load, but the one resolver reads the
+    host and project tables from disk: point the host read at a temp
+    dir so no test ever opens the real home config.
+    """
+    with tempfile.TemporaryDirectory(prefix="korapy-why-host-") as config_dir:
+        env = {key: value for key, value in os.environ.items() if not key.startswith("KORAPY_")}
+        env["KORAPY_CONFIG"] = config_dir
+        with mock.patch.dict(os.environ, env, clear=True):
+            yield
+
+
 class BackfillLineTest(unittest.TestCase):
     def test_explain_carries_a_backfill_line(self):
         doc = why.explain("app", 13, plan=held_doc()["plan"], now=T0, backfill="held: x")
@@ -1032,6 +1047,7 @@ class BackfillLineTest(unittest.TestCase):
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
         with (
+            isolated_host_config(),
             mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
             static_pass_context(),
         ):
@@ -1046,6 +1062,7 @@ class BackfillLineTest(unittest.TestCase):
             [("owner/app", 13, ["hold", "priority:low", "design"], "low", "Finding", "body 13")],
         )
         with (
+            isolated_host_config(),
             mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
             static_pass_context(),
         ):
@@ -1063,6 +1080,7 @@ class BackfillLineTest(unittest.TestCase):
             ],
         )
         with (
+            isolated_host_config(),
             mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
             static_pass_context(),
         ):
@@ -1076,7 +1094,10 @@ class BackfillLineTest(unittest.TestCase):
             tmp.name,
             [("owner/app", 13, ["priority:low"], "low", "Finding", "body 13")],
         )
-        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()):
+        with (
+            isolated_host_config(),
+            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+        ):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
         self.assertIsNone(line)
 
@@ -1087,7 +1108,10 @@ class BackfillLineTest(unittest.TestCase):
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
         )
-        with mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_off()):
+        with (
+            isolated_host_config(),
+            mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_off()),
+        ):
             line = why._production_backfill(backfill_setup(store), ["owner/app"], 13, None)
         self.assertIsNone(line)
 
@@ -1107,6 +1131,7 @@ class BackfillLineTest(unittest.TestCase):
             return host_backfill_on()
 
         with (
+            isolated_host_config(),
             mock.patch.object(why.settings, "load", fake_load),
             static_pass_context(),
         ):
@@ -1137,6 +1162,7 @@ class BackfillLineTest(unittest.TestCase):
             return host_backfill_off()
 
         with (
+            isolated_host_config(),
             mock.patch.object(why.settings, "load", fake_load),
             static_pass_context(),
         ):
@@ -1144,6 +1170,29 @@ class BackfillLineTest(unittest.TestCase):
                 backfill_setup(store, root=ops), ["owner/app"], 13, None
             )
         self.assertEqual(line, "held: eligible for backfill, waiting for slot")
+
+    def test_project_config_survives_a_concurrent_settings_repair(self):
+        """A resolver re-read racing a save reads as no line, never a traceback."""
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-race-")
+        self.addCleanup(tmp.cleanup)
+        ops = os.path.join(tmp.name, "ops")
+        os.makedirs(ops)
+        store = backfill_store(
+            tmp.name,
+            [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
+        )
+        setup = backfill_setup(store, root=ops)
+        problems = (
+            settings.SettingsError("korapy.toml: busy"),
+            why.paths.PathError("KORAPY_CONFIG='relative' must be an absolute path"),
+        )
+        for problem in problems:
+            with (
+                self.subTest(problem=problem),
+                mock.patch.object(why.settings, "load", lambda **kwargs: host_backfill_on()),
+                mock.patch.object(why.backfill, "resolve_config", side_effect=problem),
+            ):
+                self.assertEqual(why._project_backfill_config(setup, "owner/app"), (None, None))
 
     def test_production_line_absent_for_an_undriven_repo(self):
         tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
