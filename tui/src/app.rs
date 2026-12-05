@@ -4404,6 +4404,32 @@ mod tests {
             "the warning stands after the same-schema recovery, got {:?}",
             app.footer
         );
+        // A timeout misses through the Slow template, and the worker
+        // path folds the same way: both keep the warning too.
+        assert_eq!(
+            app.note_fetch(Err(ClientError::Slow {
+                elapsed_s: 3,
+                detail: "timeout".to_string(),
+            })),
+            Vec::new()
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the warning survives a slow poll, got {:?}",
+            app.footer
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::Fetched(Err(ClientError::Down("restart".to_string()))),
+            ),
+            Vec::new()
+        );
+        assert!(
+            matches!(app.footer, Some(Footer::SchemaWarning { .. })),
+            "the warning survives a worker miss, got {:?}",
+            app.footer
+        );
     }
 
     #[test]

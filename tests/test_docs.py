@@ -734,5 +734,32 @@ class DocLinks(unittest.TestCase):
                         self.assertIn(anchor, other, f"{path.name}: no heading for {target}")
 
 
+class TuiReference(unittest.TestCase):
+    """The Terminal dashboard section names the TUI flags and exit codes.
+
+    `korapy-tui` ships outside the `korapy` verb table, so an operator
+    reading only the reference learns its flags and exit codes here.
+    """
+
+    FLAGS = ("--addr", "--poll-s", "--plain", "--ascii", "--theme", "--version")
+
+    def section(self):
+        """The Terminal dashboard section of `docs/commands.md`, as text."""
+        text = COMMANDS.read_text(encoding="utf-8")
+        start = text.index("## Terminal dashboard")
+        end = text.index("## Release")
+        return text[start:end]
+
+    def test_terminal_section_names_the_tui_flags(self):
+        section = self.section()
+        for flag in self.FLAGS:
+            with self.subTest(flag=flag):
+                self.assertIn(flag, section)
+
+    def test_terminal_section_names_the_tui_exit_codes(self):
+        section = self.section()
+        self.assertEqual(sorted(set(exit_codes_mentioned(section))), [0, 3, 4])
+
+
 if __name__ == "__main__":
     unittest.main()
