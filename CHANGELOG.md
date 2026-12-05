@@ -62,6 +62,7 @@ No highlights recorded yet.
 - freeze: cover fdopen-failure cleanup, note empty-pause scope ([#1246](../../issues/1246))
 - new: fail fast on deterministic hold-label read errors ([#1303](../../issues/1303))
 - answer: build verb trackers on the agent share ([#1406](../../issues/1406))
+- ticketlint: read body prose through prose, not gh ([#1475](../../issues/1475))
 - make: pass the TUI build contexts as argv from the Makefile ([#1497](../../issues/1497))
 
 #### api
@@ -194,6 +195,7 @@ No highlights recorded yet.
 - share the resources load-per-CPU resolver ([#747](../../issues/747))
 - reject non-finite MemAvailable as unknown ([#1107](../../issues/1107))
 - share the resources load-per-CPU resolver ([#1114](../../issues/1114))
+- share the resources load-per-CPU resolver ([#1471](../../issues/1471))
 
 #### release
 
@@ -286,7 +288,10 @@ No highlights recorded yet.
 - clear the stale memory token and back off failing polls ([#1138](../../issues/1138))
 - harden the 401 banner test against swapped branches ([#1269](../../issues/1269))
 - draw the palette focus ring inset to survive dialog clipping ([#1468](../../issues/1468))
+- drop the dead POLL_MS import the backoff rework left ([#1469](../../issues/1469))
+- close the 1487 review lows on timeline comment and harness pointer ([#1487](../../issues/1487))
 - match defer/async case-insensitively on next theme script ([#1539](../../issues/1539))
+- close the 1487 review lows on timeline comment and harness pointer ([#1710](../../issues/1710))
 
 #### why
 
@@ -329,7 +334,6 @@ No highlights recorded yet.
 - 27: close the review lows from #840 ([#875](../../issues/875))
 - tui: sync dashboard schema version to 6 ([#886](../../issues/886))
 - onboarding: add stop row to getting-started stage table ([#923](../../issues/923))
-- 09: conditional unset-budget doctor warning after 819 ([#937](../../issues/937))
 - 990: address review lows on the notifier design ([#990](../../issues/990))
 - 992: close review lows from #795 on focus design doc ([#992](../../issues/992))
 - 31: fix round-4 review findings on trust design ([#1029](../../issues/1029))
@@ -337,13 +341,18 @@ No highlights recorded yet.
 - 1035: scope remote-tip resolver claim to drive.py in docs/17 ([#1035](../../issues/1035))
 - 1037: close review lows from #795 on focus design doc ([#1037](../../issues/1037))
 - 1040: close review lows from #795 on focus cross-repo startability ([#1040](../../issues/1040))
-- 09: name the zero-project case in the unset-budget warning ([#1055](../../issues/1055))
 - guide: state the fresh-starts-only day-cap rule ([#1059](../../issues/1059))
 - architecture: keep the #739 pointer in AR-17 evidence ([#1166](../../issues/1166))
 - 21: recount totals after master merge ([#1217](../../issues/1217))
 - 1526: close review lows from #992 on focus design doc ([#1526](../../issues/1526))
 - 1035: scope remote-tip resolver claim to drive.py in docs/17 ([#1573](../../issues/1573))
 - guide: close review lows from #1133 on the load-gate wording Refs #1462.
+
+#### 09
+
+- conditional unset-budget doctor warning after 819 ([#937](../../issues/937))
+- name the zero-project case in the unset-budget warning ([#1055](../../issues/1055))
+- close review lows from #1055 on the unset-budget ok case Refs #1484
 
 #### 17
 
@@ -391,7 +400,7 @@ No highlights recorded yet.
 - use absolute theme script path in ui-redesign headers ([#894](../../issues/894))
 - cite the alias-removal follow-up in the redesign spec Refs #1251.
 
-- 67 test, build, chore and ci commits.
+- 68 test, build, chore and ci commits.
 <!-- changelog:generated:end -->
 
 ## [0.1.0] - 2026-11-30
