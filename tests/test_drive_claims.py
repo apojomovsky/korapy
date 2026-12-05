@@ -1213,6 +1213,41 @@ class OutageTest(unittest.TestCase):
         self.assertEqual(started, {("app", 7), ("other", 9)})
         self.assertIsNone(store.get_cursor("other", sync.CURSOR_NAME))
 
+    def test_a_failed_repo_marks_the_skip_for_its_stale_row_unverified(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        store.claim("other", 9, "drive-deadbeef-9", "host-1", now=1000.0)
+
+        class OneRepoDownTracker(FakeTracker):
+            def changes(self, repo, cursor):
+                if repo == "other":
+                    raise tracker.TrackerError("connection refused")
+                return super().changes(repo, cursor)
+
+        fake = OneRepoDownTracker(
+            [
+                reading(repo="app", number=7, updated_at=1900.0),
+                reading(repo="other", number=9, updated_at=1900.0),
+            ]
+        )
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "start"), ("other", 9, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("connection refused", err.getvalue())
+        self.assertIn("orphan recovery refused other: sync failed, claims kept", out.getvalue())
+        self.assertIn("other#9: skip", out.getvalue())
+        self.assertIn("sync failed, row unverified", out.getvalue())
+
     def test_stale_row_with_a_healthy_reread_claims_and_starts(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
