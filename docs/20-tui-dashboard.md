@@ -590,7 +590,7 @@ from the one key table in section 6, rule 3):
 | `Tab`, `Shift-Tab`, `h`, `l` | move pane focus (Needs you, Running now, Peek, Limits) |
 | `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside it opens the full-screen agent view |
 | `y` | yank the shown ticket's URL, never sending (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; a toast bottom-right names the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason), success 2 s and error 4 s, a new toast replacing the old |
-| `Esc` | step back (confirm line, help in place, closed popup), else close overlays and the agent view; never quits |
+| `Esc` | step back (help in place, then the closed popup), else close overlays and the agent view; never quits |
 | `q` | close the popup, back out one level elsewhere, quit on Home |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`) |
 | `za` | fold or unfold the ended rows |

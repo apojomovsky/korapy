@@ -406,6 +406,88 @@ class TuiSmoke(unittest.TestCase):
         self.assertEqual(code, 0, "q quits from Home after q closed the popup")
         self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
 
+    def test_enter_on_an_agent_row_opens_the_merged_popup(self):
+        """Enter on a needs-you item with an agent row merges both.
+
+        The binary runs in a pane of a real private tmux server so
+        the popup reads as screen text: ``j`` moves to the lost
+        agent, ``Enter`` opens one popup with the agent facts and
+        the ticket URL, a second ``Enter`` opens the full agent
+        view, and ``Esc`` then ``q`` leave cleanly. Skipped with a
+        message when tmux is not installed.
+        """
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux not installed: tmux popup test skipped")
+        port = self._stub_port()
+        socket_name = f"korapy-tui-test-popup-{os.getpid()}"
+        tmux = ["tmux", "-L", socket_name, "-f", "/dev/null"]
+        self.addCleanup(subprocess.run, tmux + ["kill-server"], capture_output=True)
+
+        def tmux_run(*argv):
+            return subprocess.run(tmux + list(argv), capture_output=True, text=True, timeout=30)
+
+        new = tmux_run(
+            "new-session",
+            "-d",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "-s",
+            "popup",
+            "--",
+            str(BINARY),
+            "--addr",
+            f"127.0.0.1:{port}",
+        )
+        self.assertEqual(new.returncode, 0, f"the private server starts: {new.stderr}")
+
+        def pane_text():
+            return tmux_run("capture-pane", "-p", "-t", "popup").stdout
+
+        def wait_for(needle, timeout_s):
+            deadline = time.monotonic() + timeout_s
+            while True:
+                seen = pane_text()
+                if needle in seen:
+                    return seen
+                if time.monotonic() > deadline:
+                    self.fail(f"timed out waiting for {needle!r}; pane showed {seen[-500:]!r}")
+                time.sleep(0.3)
+
+        wait_for("data as of", timeout_s=30)
+        tmux_run("send-keys", "-t", "popup", "j")
+        tmux_run("send-keys", "-t", "popup", "Enter")
+        # Agent popups open on the Log tab; Tab round to Summary.
+        wait_for("no log yet", timeout_s=15)
+        tmux_run("send-keys", "-t", "popup", "Tab")
+        tmux_run("send-keys", "-t", "popup", "Tab")
+        seen = wait_for("Agent: agent-a9", timeout_s=15)
+        self.assertIn(
+            "Ticket URL: https://example.com/repo-a/41",
+            seen,
+            "the merged popup pins the ticket URL",
+        )
+        # Enter in the popup opens the full agent view, whose bar
+        # names no Enter; Esc closes the view back to Home.
+        tmux_run("send-keys", "-t", "popup", "Enter")
+        time.sleep(1.0)
+        seen = pane_text()
+        self.assertNotIn(
+            "Enter choose",
+            seen,
+            "Enter leaves the popup for the agent view",
+        )
+        tmux_run("send-keys", "-t", "popup", "Escape")
+        time.sleep(0.5)
+        seen = pane_text()
+        self.assertIn("data as of", seen, "Esc closes the agent view to Home")
+        self.assertNotIn(
+            "Enter choose",
+            seen,
+            "no popup box reads after Esc",
+        )
+
     def test_y_inside_tmux_routes_through_load_buffer(self):
         """y inside tmux copies through ``tmux load-buffer -w -``.
 

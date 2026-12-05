@@ -875,13 +875,13 @@ fn need_popup_words(app: &App) -> (String, String) {
 }
 
 /// The popup body (scrollable) and pinned footer lines, unwrapped.
-fn popup_body(app: &App) -> (Vec<String>, Vec<String>) {
+fn popup_body(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
     let pop = match app.popup.as_ref() {
         Some(pop) => pop,
         None => return (Vec::new(), Vec::new()),
     };
     if pop.help_in_popup {
-        return (boxed_help_lines(app, 80, false), Vec::new());
+        return (boxed_help_lines(app, 80, ascii), Vec::new());
     }
     if !popup::item_still_listed(app.snapshot.as_ref(), pop.need_cursor, pop.need_id.as_ref())
         && pop.need_id.is_some()
@@ -903,14 +903,14 @@ fn popup_body(app: &App) -> (Vec<String>, Vec<String>) {
                 (lines, Vec::new())
             }
         }
-        popup::PopupTab::Summary => popup_summary(app),
+        popup::PopupTab::Summary => popup_summary(app, ascii),
     }
 }
 
 /// The Summary tab: scrollable facts plus the pinned footer
 /// (options, confirm line and URL stay pinned with the more-lines
 /// marker above them).
-fn popup_summary(app: &App) -> (Vec<String>, Vec<String>) {
+fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
     let pop = match app.popup.as_ref() {
         Some(pop) => pop,
         None => return (Vec::new(), Vec::new()),
@@ -950,10 +950,13 @@ fn popup_summary(app: &App) -> (Vec<String>, Vec<String>) {
                 crate::home::format_age(item.since, now)
             ));
             body.push(format!("Label: {}", words::NEEDS_DECISION_LABEL));
-            let why = clean(item.why.as_deref().unwrap_or(""));
-            if !why.is_empty() {
+            // Split before cleaning: `clean` strips control bytes
+            // including newlines, so cleaning first would glue the
+            // question into one wrapped blob.
+            let why_raw = item.why.as_deref().unwrap_or("");
+            if !why_raw.is_empty() {
                 body.push(String::new());
-                for line in why.lines() {
+                for line in why_raw.lines() {
                     body.push(clean(line));
                 }
             }
@@ -964,18 +967,11 @@ fn popup_summary(app: &App) -> (Vec<String>, Vec<String>) {
                     i + 1,
                     &text,
                     opt.recommended == Some(true),
-                    false,
+                    ascii,
                 ));
             }
             if !item.options.is_empty() {
                 pinned.push(popup::OTHER_LINE.to_string());
-            }
-            if pop.confirm_armed {
-                pinned.push(format!(
-                    "{}: option {}",
-                    popup::CONFIRM_WORD,
-                    pop.option_idx + 1
-                ));
             }
             pinned.append(&mut url_lines);
         }
@@ -1002,18 +998,42 @@ fn popup_summary(app: &App) -> (Vec<String>, Vec<String>) {
                 activity_text(row.activity.as_deref(), false)
             ));
             if let Some(item) = item.as_ref() {
-                let why = clean(item.why.as_deref().unwrap_or(""));
-                if !why.is_empty() {
-                    body.push(format!("Why: {why}"));
+                // Split before cleaning so a multi-line why keeps
+                // its lines instead of gluing into one blob.
+                let mut why_lines = item.why.as_deref().unwrap_or("").lines();
+                if let Some(first) = why_lines.next() {
+                    let first = clean(first);
+                    if !first.is_empty() {
+                        body.push(format!("Why: {first}"));
+                    }
+                    for line in why_lines {
+                        body.push(clean(line));
+                    }
                 }
-                let task = clean(item.do_.as_deref().unwrap_or(""));
-                if !task.is_empty() {
-                    body.push(format!("Do: {task}"));
+                let mut task_lines = item.do_.as_deref().unwrap_or("").lines();
+                if let Some(first) = task_lines.next() {
+                    let first = clean(first);
+                    if !first.is_empty() {
+                        body.push(format!("Do: {first}"));
+                    }
+                    for line in task_lines {
+                        body.push(clean(line));
+                    }
                 }
             }
             pinned.push("Enter opens the full agent view".to_string());
             if let Some(item) = item.as_ref() {
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
+            } else if let Some(row) = agent_row.as_ref() {
+                // A pure agent popup names no needs-you item: pin
+                // the ticket's dashboard route, the URL `y` yanks.
+                if let (Some(repo), Some(number)) = (row.repo.as_deref(), row.number) {
+                    pinned.push(format!(
+                        "{}{}",
+                        words::DETAIL_DASHBOARD_LABEL,
+                        words::dashboard_url(&app.server_addr, &format!("#/t/{repo}/{number}"))
+                    ));
+                }
             }
         } else if let Some(item) = item.as_ref() {
             body.push(format!(
@@ -1032,13 +1052,29 @@ fn popup_summary(app: &App) -> (Vec<String>, Vec<String>) {
             clean(words::kind_title(item.kind.as_deref().unwrap_or(""))),
             clean(item.ref_.as_deref().unwrap_or(""))
         ));
-        let why = clean(item.why.as_deref().unwrap_or(""));
-        if !why.is_empty() {
-            body.push(format!("Why: {why}"));
+        // Split before cleaning for the same newline reason as the
+        // Decision question above; the labels ride the first lines.
+        let why_raw = item.why.as_deref().unwrap_or("");
+        let mut why_lines = why_raw.lines();
+        if let Some(first) = why_lines.next() {
+            let first = clean(first);
+            if !first.is_empty() {
+                body.push(format!("Why: {first}"));
+            }
+            for line in why_lines {
+                body.push(clean(line));
+            }
         }
-        let task = clean(item.do_.as_deref().unwrap_or(""));
-        if !task.is_empty() {
-            body.push(format!("Do: {task}"));
+        let task_raw = item.do_.as_deref().unwrap_or("");
+        let mut task_lines = task_raw.lines();
+        if let Some(first) = task_lines.next() {
+            let first = clean(first);
+            if !first.is_empty() {
+                body.push(format!("Do: {first}"));
+            }
+            for line in task_lines {
+                body.push(clean(line));
+            }
         }
         pinned.append(&mut popup_url_lines(item, &app.server_addr));
     }
@@ -1071,7 +1107,7 @@ fn popup_url_lines(item: &crate::model::NeedsYouItem, addr: &str) -> Vec<String>
 /// The boxed-help lines for a width: section heads, the key rows
 /// and the legend plus the colour detection line. Column counts
 /// follow the ticket: three at 120, two at 80, one under 60.
-fn boxed_help_lines(app: &App, width: usize, _ascii: bool) -> Vec<String> {
+fn boxed_help_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
     use crate::keys::help_text;
     let cols = if width >= 120 {
         3
@@ -1083,7 +1119,8 @@ fn boxed_help_lines(app: &App, width: usize, _ascii: bool) -> Vec<String> {
     let mut lines: Vec<String> = help_text().lines().map(clean).collect();
     lines.push("legend: glyph plus word, never colour alone".to_string());
     for (status, glyph) in crate::glyphs::GLYPHS {
-        lines.push(format!("{} {}", glyph.unicode, status));
+        let mark = if ascii { glyph.ascii } else { glyph.unicode };
+        lines.push(format!("{mark} {status}"));
     }
     if !app.home.help_color.is_empty() {
         lines.push(clean(&app.home.help_color));
@@ -1205,7 +1242,7 @@ fn draw_popup_overlay(
         None => return,
     };
     let palette = app.palette;
-    let (body_lines, pinned) = popup_body(app);
+    let (body_lines, pinned) = popup_body(app, ascii);
     let wrap_w = (width as usize).saturating_sub(6).max(1);
     let mut wrapped: Vec<String> = Vec::new();
     for line in &body_lines {
@@ -1215,17 +1252,11 @@ fn draw_popup_overlay(
         wrapped.push(String::new());
     }
     // Visible body rows honour the scroll; the pinned footer never
-    // scrolls and the more-lines marker reads above it.
+    // scrolls and the more-lines marker reads above it. The rect is
+    // the popup module's single geometry, never recomputed here.
     let content_h = wrapped.len() + pinned.len() + usize::from(!pinned.is_empty());
-    let (_, _, w, h) = popup::popup_rect(width as usize, height as usize, content_h);
-    let w = w as u16;
-    let h = h as u16;
-    let x = width.saturating_sub(w) / 2;
-    let y = if (height as usize) <= (h as usize) + 1 {
-        1
-    } else {
-        1 + (height - 1 - h) / 2
-    };
+    let (x, y, w, h) = popup::popup_rect(width as usize, height as usize, content_h);
+    let (x, y, w, h) = (x as u16, y as u16, w as u16, h as u16);
     let (title, tabs, keys) = popup_chrome(app, ascii);
     let border = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
     let body_style = palette.style(Tone::Text);
@@ -1333,15 +1364,9 @@ fn draw_boxed_help(
     let palette = app.palette;
     let lines = boxed_help_lines(app, width as usize, ascii);
     let content_h = lines.len();
-    let (_, _, w, h) = popup::popup_rect(width as usize, height as usize, content_h);
-    let w = w as u16;
-    let h = h as u16;
-    let x = width.saturating_sub(w) / 2;
-    let y = if (height as usize) <= (h as usize) + 1 {
-        1
-    } else {
-        1 + (height - 1 - h) / 2
-    };
+    // The popup module owns the geometry; this draw never recomputes it.
+    let (x, y, w, h) = popup::popup_rect(width as usize, height as usize, content_h);
+    let (x, y, w, h) = (x as u16, y as u16, w as u16, h as u16);
     use ratatui::style::Modifier;
     let border = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
     let body = palette.style(Tone::Text);
@@ -2919,6 +2944,7 @@ mod tests {
         height: u16,
         cursor: usize,
         to_summary: bool,
+        ascii: bool,
         name: &str,
         markers: &[&str],
     ) {
@@ -2951,7 +2977,7 @@ mod tests {
             app.screen
         );
         let mut terminal = backend(width, height);
-        draw_home(&mut terminal, &app, false).unwrap();
+        draw_home(&mut terminal, &app, ascii).unwrap();
         let out = rendered(&terminal);
         let first = out.lines().next().unwrap_or("");
         assert!(
@@ -2977,6 +3003,7 @@ mod tests {
             40,
             0,
             false,
+            false,
             "popup-decision-120x40.txt",
             &[
                 "Decision repo-a#38",
@@ -2995,6 +3022,7 @@ mod tests {
             24,
             0,
             false,
+            false,
             "popup-decision-80x24.txt",
             &[
                 "Decision repo-a#38",
@@ -3007,6 +3035,7 @@ mod tests {
             40,
             1,
             true,
+            false,
             "popup-agent-120x40.txt",
             &[
                 "Agent: agent-a9",
@@ -3021,6 +3050,7 @@ mod tests {
             24,
             1,
             true,
+            false,
             "popup-agent-80x24.txt",
             &[
                 "Agent: agent-a9",
@@ -3033,6 +3063,7 @@ mod tests {
             40,
             3,
             true,
+            false,
             "popup-task-120x40.txt",
             &[
                 "Stuck repo-a#44",
@@ -3047,8 +3078,138 @@ mod tests {
             24,
             3,
             true,
+            false,
             "popup-task-80x24.txt",
             &["Stuck repo-a#44", "[Summary]", "Why:"],
+        );
+        popup_screen(
+            120,
+            40,
+            6,
+            true,
+            false,
+            "popup-generic-120x40.txt",
+            &[
+                "Doctor deps:example-tool",
+                "[Summary]",
+                "Why:",
+                "Dashboard: http://127.0.0.1:8420/#/limits",
+            ],
+        );
+        popup_screen(
+            80,
+            24,
+            6,
+            true,
+            false,
+            "popup-generic-80x24.txt",
+            &["Doctor deps:example-tool", "[Summary]", "Why:"],
+        );
+        popup_screen(
+            80,
+            24,
+            0,
+            false,
+            true,
+            "popup-decision-80x24-ascii.txt",
+            &[
+                "! Decision repo-a#38",
+                "[Summary]",
+                "2) cache in memory (recommended)",
+                "Ticket URL: https://example.com/repo-a/38",
+            ],
+        );
+        popup_screen(
+            80,
+            24,
+            1,
+            true,
+            true,
+            "popup-agent-80x24-ascii.txt",
+            &["Agent: agent-a9", "[Summary]"],
+        );
+        popup_screen(
+            80,
+            24,
+            3,
+            true,
+            true,
+            "popup-task-80x24-ascii.txt",
+            &["x Stuck repo-a#44", "[Summary]", "Why:"],
+        );
+    }
+
+    /// A tall popup scrolls the body under a pinned footer: the
+    /// scrolled-out rows read as the more-lines marker while the
+    /// option list and the URL stay pinned at the foot.
+    #[test]
+    fn popup_scroll_pins_the_footer() {
+        use crate::app::{Event, Screen};
+        use crate::layout::Pane;
+        use crate::model::{NeedsYou, NeedsYouItem, Section};
+        let mut doc = fixture_snapshot();
+        // A twenty-line question overflows the short popup, while
+        // `Ctrl-d` pages the body without touching the options.
+        let why = (0..20)
+            .map(|i| format!("question line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        doc.needs_you = Some(Section::Data(NeedsYou {
+            items: vec![NeedsYouItem {
+                kind: Some("decision".to_string()),
+                ref_: Some("repo-a#38".to_string()),
+                link: Some("#/t/repo-a/38".to_string()),
+                url: Some("https://example.com/repo-a/38".to_string()),
+                title: Some("Choose a cache layout".to_string()),
+                why: Some(why),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let mut app = App::default();
+        app.snapshot = Some(doc);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = Screen::Home;
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 80;
+        app.home.view_height = 14;
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(app.popup.is_some());
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Ctrl-d".to_string(),
+            },
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(10),
+            "Ctrl-d pages the body by ten rows"
+        );
+        let mut terminal = backend(80, 14);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("more lines"),
+            "the scrolled body names its hidden rows, got {out:?}"
+        );
+        assert!(
+            !out.contains("Title: Choose a cache layout"),
+            "the scrolled-off title leaves the window, got {out:?}"
+        );
+        assert!(
+            out.contains("Ticket URL: https://example.com/repo-a/38"),
+            "the URL stays pinned at the foot, got {out:?}"
         );
     }
 

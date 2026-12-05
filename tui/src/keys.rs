@@ -296,7 +296,7 @@ pub const KEY_TABLE: &[KeyBinding] = &[
     KeyBinding {
         mode: Mode::Popup,
         key: "Esc",
-        help: "step back (confirm, help, closed)",
+        help: "step back (help in place, closed)",
         action: Action::Close,
     },
     KeyBinding {

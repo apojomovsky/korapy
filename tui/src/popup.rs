@@ -54,12 +54,8 @@ pub struct Popup {
     pub scroll: usize,
     /// The selected option index on a Decision.
     pub option_idx: usize,
-    /// Whether `Enter` armed the confirm line (`Esc` steps back).
-    pub confirm_armed: bool,
     /// Whether `?` shows help in place of the popup (`Esc` returns).
     pub help_in_popup: bool,
-    /// Whether the Other line holds focus (Tab cycles body/options/Other).
-    pub other_focus: bool,
     /// Whether the gone toast already fired for this popup (so polls
     /// do not re-fire it every 5 s while the item stays gone).
     pub gone_announced: bool,
@@ -87,8 +83,6 @@ pub const NO_LOG_YET: &str = "no log yet";
 pub const OTHER_LINE: &str = "Other";
 /// The gone line when the item leaves Needs you (the popup stays open).
 pub const POPUP_GONE: &str = "This item left Needs you.";
-/// The pinned-confirm word before the answer-flow ticket lands.
-pub const CONFIRM_WORD: &str = "confirm";
 
 /// The popup rectangle: centred, never covering row 0.
 ///
