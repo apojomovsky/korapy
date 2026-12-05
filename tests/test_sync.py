@@ -1449,11 +1449,46 @@ class SyncAllTest(StoreCase):
 
         self.assertEqual(
             drive.sync_all(self.store, factory, operators=["alice"], now=T0, rest_budget=budget),
-            (0, [], [], [], [], [], (), (), (), ()),
+            (0, [], [], [], [], [], (), (), (), ("acme/api", "acme/app")),
         )
         self.assertEqual(consulted, [])
         self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
         self.assertIsNone(self.store.get_cursor(self.OTHER, sync.CURSOR_NAME))
+
+    def test_partially_spent_budget_marks_the_skipped_repo_failed(self):
+        from korapy import trackers
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        budget = trackers.RestBudget(2)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app/issues"])
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)]),
+        }
+
+        def factory(repo):
+            if repo == self.OTHER:
+                budget.wrap(lambda args: "{}")(["api", "repos/acme/api/issues"])
+            return table[repo]
+
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(self.store, factory, operators=["alice"], now=T0, rest_budget=budget)
+        self.assertEqual(errors, [])
+        self.assertEqual(seen, 1)
+        self.assertEqual(failed, (REPO,))
+        self.assertIsNotNone(self.store.get_cursor(self.OTHER, sync.CURSOR_NAME))
+        self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
 
 
 class StoreErrorKindTest(StoreCase):

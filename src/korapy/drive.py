@@ -3085,6 +3085,7 @@ def _gate_all(
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
+    sync_failed_repos=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -3171,6 +3172,12 @@ def _gate_all(
     lookups on its rows, and the main loop reports the conflict and
     skips the project, so no row is selected or gated under the
     shared fallback label. None reads as no disputes.
+    `sync_failed_repos` (None gates every row, as the plan pass
+    does: it syncs nothing) names the repos whose rows are
+    unverified this pass: permits still gate so a fresh row can prove
+    itself through the fail-closed claim path, but every skip verdict
+    for such a row carries an unverified marker, so no skip reads as
+    current for a row the pass refused to decide from.
     Nothing is written.
     """
     if driven is None:
@@ -3480,6 +3487,15 @@ def _gate_all(
         )
         if suffix:
             verdict = replace(verdict, reason=verdict.reason + suffix)
+        if verdict.verdict == "skip" and _repo_unverified(
+            (
+                candidate.request.repo
+                if candidate.request is not None
+                else (candidate.row.repo if candidate.row is not None else "")
+            ),
+            sync_failed_repos,
+        ):
+            verdict = replace(verdict, reason=f"{verdict.reason}; sync failed, row unverified")
         if verdict.code == admission.TOTAL_FULL:
             stop_starts = True
         gated_rows.append(verdict)
@@ -4086,10 +4102,9 @@ def sync_all(
     (None spends uncapped) stops the walk
     between repos once the pass spent its ``drive.rest_max_calls``
     budget: skipped repos keep their rows and their cursors, so the
-    rest carries to the next pass. A budget-skipped repo is not marked
-    failed, so the scans still decide from its kept rows that pass;
-    under chronic saturation those trailing repos age without bound
-    while the scans decide on them. ``driven`` (None walks every repo
+    rest carries to the next pass. A budget-skipped repo counts as
+    failed, so the scans refuse its kept rows that pass instead of
+    deciding from them. ``driven`` (None walks every repo
     with cached rows in name order, exactly as before) switches the
     walk to project mode: ``{project name: tracker repos it drives}``
     through the one ``driven_repos`` resolver, visited project by
@@ -4122,12 +4137,15 @@ def sync_all(
     store and refused kinds alike, printed but never counted toward an
     exit, like adopt and status errors). The tenth element names the
     repos whose feed or board step failed with a tracker outage, whose
-    feed or board read was refused, or that have no tracker at all: a
+    feed or board read was refused, that have no tracker at all, or
+    that the spent REST budget skipped: a
     failed repo keeps its rows and its
     cursor (that
     is `sync_repo`'s contract) and the pass moves on to the next repo,
-    so those rows are unverified this pass and the release and stuck
-    steps refuse them instead of deciding from them. A refused read
+    so those rows are unverified this pass: the release and stuck
+    steps refuse them instead of deciding from them, and the gate
+    marks their skips unverified instead of printing them as
+    current. A refused read
     still exits 1, never 3: the tracker answered. But a refused feed
     or board read verifies nothing, so its repo counts as failed; a
     listing that rejects every pass would otherwise age rows without
@@ -4182,8 +4200,9 @@ def sync_all(
     for project, _repo in targets:
         outstanding[project] = outstanding.get(project, 0) + 1
     skipped: set = set()
-    for project, repo in targets:
+    for index, (project, repo) in enumerate(targets):
         if rest_budget is not None and rest_budget.exhausted:
+            failed.update(other for _, other in targets[index:])
             break
         slice_budget = (project_budgets or {}).get(project)
         if project in skipped:
@@ -4424,32 +4443,36 @@ def _repo_unverified(repo, sync_failed_repos) -> bool:
     """Whether `repo`'s rows are unverified this pass.
 
     The one predicate every non-claim decision reads: a repo whose
-    sync step failed (a tracker outage, or no tracker to sync from)
-    keeps its old rows and its old cursor, so orphan release, stuck
-    handling and the finished-holder capture refuse those rows
-    instead of deciding from a world that may have changed. Fresh
-    claims need no check here: `refresh_row` already fails closed on
-    a stale row.
+    sync step failed (a tracker outage, a refused feed or board read,
+    no tracker to sync from, or a REST budget that ran out before its
+    turn) keeps its old rows and its old cursor, so orphan release,
+    stuck handling and the finished-holder capture refuse those rows
+    instead of deciding from a world that may have changed, while the
+    gate marks their skips unverified instead of printing them as
+    current. Fresh claims need no check here: `refresh_row` already
+    fails closed on a stale row.
     """
     return sync_failed_repos is not None and repo in sync_failed_repos
 
 
-def _refused_repos_with_rows(store, sync_failed_repos) -> list:
-    """Sorted failed repos still holding rows, for the refusal lines.
+def _refused_repos_with_claims(store, sync_failed_repos) -> list:
+    """Sorted failed repos still holding claims, for the refusal lines.
 
     One resolver for which unverified repos a step actually refused:
-    the intersection of the failed set with the repos holding rows.
-    The listing parses no row JSON, so one corrupt row cannot hide
-    the healthy repos; when even the listing fails, every failed repo
-    is reported so the step still fails visibly.
+    the intersection of the failed set with the repos holding decided
+    claims. A failed repo with rows but no claims has nothing kept,
+    so the step stays silent for it instead of printing a "claims
+    kept" line over nothing at stake. One statement reads the whole
+    claim table; when even that listing fails, every failed repo is
+    reported so the step still fails visibly.
     """
     if not sync_failed_repos:
         return []
     try:
-        present = set(store.repos())
+        held = {repo for (repo, _number) in store.claims_all()}
     except (board.StoreError, sqlite3.Error):
         return sorted(sync_failed_repos)
-    return sorted(set(sync_failed_repos) & present)
+    return sorted(set(sync_failed_repos) & held)
 
 
 def _orphan_claims(
@@ -4520,8 +4543,9 @@ def release_orphans(
     """Release every provably-dead claim, one logbook line each.
 
     Rows in `sync_failed_repos` are refused with one logbook line per
-    repo, claims kept: their repo's sync step failed, so the rows are
-    unverified this pass. Returns the released count. The scan runs first, through the
+    claim-holding repo, claims kept: their repo's sync step failed, so
+    the rows are unverified this pass. Returns the released count. The
+    scan runs first, through the
     shared retry policy; each found claim's agent and epoch then go
     straight from the scan into `Store.release`, which releases
     only on a matching agent plus epoch and raises `Claimed`
@@ -4551,7 +4575,7 @@ def release_orphans(
         finished=finished,
         sync_failed_repos=sync_failed_repos,
     )
-    for repo in _refused_repos_with_rows(store, sync_failed_repos):
+    for repo in _refused_repos_with_claims(store, sync_failed_repos):
         print(f"orphan recovery refused {repo}: sync failed, claims kept", file=out)
     released = 0
     for claim in orphans:
@@ -5307,7 +5331,7 @@ def _capture_finished_holders(
     Both passes read this capture: the launching pass before any
     reviewer takes over, the plan pass to show the verdicts the real
     pass would print. Rows in `sync_failed_repos` are refused with one
-    log line per repo, so the reviewer takeover waits for a later pass
+    log line per claim-holding repo, so the reviewer takeover waits for a later pass
     instead of deciding from unverified rows. A missing state map reads
     as nothing finished.
     A persistent store failure skips the capture with one log line and
@@ -5326,7 +5350,7 @@ def _capture_finished_holders(
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: finished holder capture skipped ({problem})", file=err)
         return {}
-    for repo in _refused_repos_with_rows(store, sync_failed_repos):
+    for repo in _refused_repos_with_claims(store, sync_failed_repos):
         print(f"korapy drive: finished holder capture refused {repo}: sync failed", file=err)
     return captured
 
@@ -5605,7 +5629,8 @@ def handle_stuck(
     with a dead unit releases through the eligibility re-check above.
     Rows in `sync_failed_repos` never enter the sweep: their repo's
     sync step failed, so the rows are unverified this pass and one
-    logbook line per repo reports the refusal with every claim kept.
+    logbook line per claim-holding repo reports the refusal with every
+    claim kept.
     In hub mode `hub_epoch_of` maps
     (repo, number) to the hub row's fencing epoch (None when the hub
     shows no row); a local epoch the hub superseded skips instead of
@@ -5649,7 +5674,7 @@ def handle_stuck(
     budgets = load_restarts(restarts_path) if restarts_path is not None else {}
     restarted = 0
     capped = False
-    for repo in _refused_repos_with_rows(store, sync_failed_repos):
+    for repo in _refused_repos_with_claims(store, sync_failed_repos):
         print(f"{repo}: sync failed, stuck handling refused, claim kept", file=out)
     for item in _stuck_rows(store, sync_failed_repos=sync_failed_repos):
         try:
@@ -10516,6 +10541,7 @@ def _launching_pass_body(
             worker_resumes=worker_resumes,
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
+            sync_failed_repos=failed_repos,
         )
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
