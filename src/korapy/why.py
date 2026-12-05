@@ -780,7 +780,7 @@ def _project_backfill_config(setup, repo):
         return None, None
     try:
         config = backfill.resolve_config(root=root, resolved=resolved)
-    except backfill.BackfillError:
+    except (backfill.BackfillError, settings.SettingsError, paths.PathError):
         return None, None
     hold_label = resolved["board.hold_label"]
     if not isinstance(hold_label, str) or not hold_label:
