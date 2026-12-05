@@ -15,7 +15,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from korapy import admission, backfill, board, doctor, drive, projects, settings, why
+from korapy import admission, backfill, board, doctor, drive, paths, projects, settings, why
 from korapy import tracker as iface
 from tests.test_tracker import FakeTracker, reading
 
@@ -131,17 +131,86 @@ class ResolveConfigTest(unittest.TestCase):
         self.assertTrue(config.enabled)
         self.assertEqual(config.max_per_pass, 7)
 
+    def isolated(self, config_dir):
+        """Settings env reading only the temp host config, never outside."""
+        env = {key: value for key, value in os.environ.items() if not key.startswith("KORAPY_")}
+        env["KORAPY_CONFIG"] = config_dir
+        return mock.patch.dict(os.environ, env, clear=True)
+
     def test_passing_roots_loads_that_project(self):
-        seen = {}
-
-        def fake_load(**kwargs):
-            seen.update(kwargs)
-            return self.resolved(host=self.backfill_table())
-
-        with tempfile.TemporaryDirectory(prefix="korapy-backfill-root-") as ops:
-            with mock.patch.object(backfill.settings, "load", fake_load):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-root-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write("[drive.backfill]\nenabled = true\n")
+            with open(os.path.join(config_dir, "config.toml"), "w", encoding="utf-8") as handle:
+                handle.write("[drive.backfill]\nenabled = false\n")
+            with self.isolated(config_dir):
                 config = backfill.resolve_config(root=ops)
-            self.assertEqual(seen, {"root": ops})
+        self.assertTrue(config.enabled)
+
+    def test_root_path_resolves_without_settings_load(self):
+        """The one resolver reads its snapshot, never a per-layer reload."""
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-once-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write("[drive.backfill]\nenabled = true\n")
+            with self.isolated(config_dir):
+                with mock.patch.object(
+                    backfill.settings, "load", side_effect=AssertionError("must not reload")
+                ):
+                    config = backfill.resolve_config(root=ops)
+        self.assertTrue(config.enabled)
+
+    def test_root_path_reads_the_project_file_once(self):
+        """One pass never mixes tables from a concurrent edit."""
+        calls = []
+        real_read = settings.read_project
+
+        def counting(root):
+            calls.append(root)
+            return real_read(root)
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-once-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[[repo]]\nname = "app"\n\n[drive.backfill]\nenabled = true\n')
+            with self.isolated(config_dir):
+                with mock.patch.object(backfill.settings, "read_project", counting):
+                    config = backfill.resolve_config(root=ops)
+        self.assertTrue(config.enabled)
+        self.assertEqual(calls, [ops])
+
+    def test_concurrent_repo_key_add_reads_the_first_snapshot(self):
+        """A save mid-pass cannot spuriously refuse on a repo-layer key."""
+        clean = {
+            "drive": {"backfill": {"enabled": True}},
+            "repo": [{"name": "app"}],
+        }
+        dirty = {
+            "drive": {"backfill": {"enabled": True}},
+            "repo": [{"name": "app", "drive": {"backfill": {"enabled": True}}}],
+        }
+        reads = []
+
+        def racing(root):
+            reads.append(root)
+            return clean if len(reads) == 1 else dirty
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-race-") as tmp:
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(config_dir)
+            with self.isolated(config_dir):
+                with mock.patch.object(backfill.settings, "read_project", racing):
+                    config = backfill.resolve_config(root=os.path.join(tmp, "ops"))
         self.assertTrue(config.enabled)
 
     def test_repo_scoped_settings_are_a_backfill_error(self):
@@ -275,11 +344,11 @@ class ConfigForPassTest(unittest.TestCase):
 
     def test_undriven_projects_resolve_nothing(self):
         seen = []
-        real_load = settings.load
+        real_read = settings.read_project
 
-        def recording(**kwargs):
-            seen.append(kwargs.get("root"))
-            return real_load(**kwargs)
+        def recording(root):
+            seen.append(root)
+            return real_read(root)
 
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-idle-") as tmp:
             ops = os.path.join(tmp, "ops")
@@ -288,7 +357,7 @@ class ConfigForPassTest(unittest.TestCase):
             os.makedirs(config_dir)
             self.write(os.path.join(ops, "korapy.toml"), "[drive.backfill]\nenabled = true\n")
             with self.isolated(config_dir):
-                with mock.patch.object(settings, "load", recording):
+                with mock.patch.object(settings, "read_project", recording):
                     config, problem = drive.backfill_config_for_pass(
                         [self.project("p", ops), self.project("idle", "/nonexistent")],
                         {"p": ["owner/app"]},
@@ -330,6 +399,27 @@ class ConfigForPassTest(unittest.TestCase):
                 config, problem = drive.backfill_config_for_pass([], {})
         self.assertIsNone(config)
         self.assertIn("min_free_slots", problem)
+
+    def test_unusable_path_state_per_project_is_a_problem(self):
+        """A PathError refuses with exit 4 like doctor, never tracebacks."""
+        refusal = paths.PathError("KORAPY_CONFIG='relative' must be an absolute path")
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-path-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            os.makedirs(ops)
+            with mock.patch.object(backfill, "resolve_config", side_effect=refusal):
+                config, problem = drive.backfill_config_for_pass(
+                    [self.project("p", ops)], {"p": ["owner/app"]}
+                )
+        self.assertIsNone(config)
+        self.assertIn("KORAPY_CONFIG", problem)
+
+    def test_unusable_path_state_with_no_driven_project_is_a_problem(self):
+        """The host-only clause refuses on PathError like the per-project one."""
+        refusal = paths.PathError("KORAPY_CONFIG='relative' must be an absolute path")
+        with mock.patch.object(backfill, "resolve_config", side_effect=refusal):
+            config, problem = drive.backfill_config_for_pass([], {})
+        self.assertIsNone(config)
+        self.assertIn("KORAPY_CONFIG", problem)
 
 
 class OneResolverAgreementTest(unittest.TestCase):
@@ -414,7 +504,9 @@ class OneResolverAgreementTest(unittest.TestCase):
         self.assertTrue(config.enabled)
         self.assertTrue(view["enabled"])
         self.assertEqual(line, "held: eligible for backfill, waiting for slot")
-        self.assertEqual(seen, [ops, ops, ops])
+        # The pass and doctor resolve from one snapshot without settings.load;
+        # only why loads once more, for the hold label it reads beside the config.
+        self.assertEqual(seen, [ops])
 
 
 class EligibilityTest(unittest.TestCase):
@@ -668,6 +760,37 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(
             backfill.release_comment_text("bad", "worse"),
             "released by backfill with 0 release room (0 free slots minus 0 proceeding rows)",
+        )
+
+    def test_release_comment_subtracts_earlier_releases_in_the_same_pass(self):
+        self.assertEqual(
+            backfill.release_comment_text(5, 2, released_here=1),
+            "released by backfill with 2 release room (5 free slots minus 2 proceeding rows)",
+        )
+        self.assertEqual(
+            backfill.release_comment_text(5, 2, released_here=2),
+            "released by backfill with 1 release room (5 free slots minus 2 proceeding rows)",
+        )
+        self.assertEqual(
+            backfill.release_comment_text(5, 2, released_here=9),
+            "released by backfill with 0 release room (5 free slots minus 2 proceeding rows)",
+        )
+
+    def test_release_posts_the_net_room_after_earlier_releases(self):
+        tracker = FakeTracker(items=[reading(number=7, labels=["hold", "priority:low"])])
+        outcome = backfill.release(
+            tracker,
+            "acme/app",
+            7,
+            hold_label="hold",
+            free_slots=5,
+            proceeding=2,
+            released_here=1,
+        )
+        self.assertEqual(outcome, "released")
+        self.assertEqual(
+            tracker.posted_comments[("acme/app", 7)],
+            ["released by backfill with 2 release room (5 free slots minus 2 proceeding rows)"],
         )
 
     def test_rerun_without_the_hold_is_a_noop(self):
@@ -1137,6 +1260,80 @@ class RunBackfillTest(unittest.TestCase):
             self.assertEqual(
                 backfill.read_used(os.path.join(tmp, "backfill-day.json"), "2026-12-03"), 1
             )
+
+    def test_later_releases_name_the_room_net_of_earlier_releases(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
+            items = [bitem(n) for n in (7, 8, 9)]
+            tracker = FakeTracker(
+                items=[btracker(n, title=f"Finding {n}", body=f"body {n}") for n in (7, 8, 9)]
+            )
+            released, out, _, events = self.run_step(
+                tmp,
+                items=items,
+                gated=[bskip(verdict="start", code=""), bskip(8, verdict="start", code="")],
+                limits=blimits(total=10, ceiling=5),
+                tracker_factory=lambda repo: tracker,
+            )
+        self.assertEqual(released, 3)
+        self.assertIn("backfill: released acme/app#7 with 3 release room", out)
+        self.assertIn("backfill: released acme/app#8 with 2 release room", out)
+        self.assertIn("backfill: released acme/app#9 with 1 release room", out)
+        self.assertEqual(
+            tracker.posted_comments[("acme/app", 7)],
+            ["released by backfill with 3 release room (5 free slots minus 2 proceeding rows)"],
+        )
+        self.assertEqual(
+            tracker.posted_comments[("acme/app", 8)],
+            ["released by backfill with 2 release room (5 free slots minus 2 proceeding rows)"],
+        )
+        self.assertEqual(
+            tracker.posted_comments[("acme/app", 9)],
+            ["released by backfill with 1 release room (5 free slots minus 2 proceeding rows)"],
+        )
+        rooms = [entry["room"] for entry in events if entry.get("event") == "backfill-release"]
+        self.assertEqual(rooms, [3, 2, 1])
+
+    def test_projects_count_earlier_releases_independently(self):
+        other = lambda n: bitem(n, repo="acme/other", title=f"Finding {n}", body=f"body {n}")
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
+            items = [bitem(7), other(8), bitem(9), other(10)]
+            tracker = FakeTracker(
+                items=[
+                    btracker(7),
+                    btracker(8, repo="acme/other", title="Finding 8", body="body 8"),
+                    btracker(9),
+                    btracker(10, repo="acme/other", title="Finding 10", body="body 10"),
+                ]
+            )
+            limits = admission.Limits(
+                total=10,
+                projects={"acme": {"floor": 0, "ceiling": 5}, "other": {"floor": 0, "ceiling": 3}},
+            )
+            released, out, _, events = self.run_step(
+                tmp,
+                items=items,
+                gated=[bskip(verdict="start", code=""), bskip(8, verdict="start", code="")],
+                limits=limits,
+                driven={"acme": ["acme/app"], "other": ["acme/other"]},
+                branch_green={"acme/app": True, "acme/other": True},
+                tracker_factory=lambda repo: tracker,
+                config=config(max_per_pass=10),
+            )
+        self.assertEqual(released, 4)
+        self.assertIn("backfill: released acme/app#7 with 3 release room", out)
+        self.assertIn("backfill: released acme/other#8 with 3 release room", out)
+        self.assertIn("backfill: released acme/app#9 with 2 release room", out)
+        self.assertIn("backfill: released acme/other#10 with 2 release room", out)
+        self.assertEqual(
+            tracker.posted_comments[("acme/other", 8)],
+            ["released by backfill with 3 release room (3 free slots minus 0 proceeding rows)"],
+        )
+        self.assertEqual(
+            tracker.posted_comments[("acme/other", 10)],
+            ["released by backfill with 2 release room (3 free slots minus 0 proceeding rows)"],
+        )
+        rooms = [entry["room"] for entry in events if entry.get("event") == "backfill-release"]
+        self.assertEqual(rooms, [3, 3, 2, 2])
 
     def test_disabled_config_releases_nothing(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-step-") as tmp:
@@ -1694,6 +1891,49 @@ class PlanPreviewTest(unittest.TestCase):
             [ticket.number for ticket in found.picked],
             [row["number"] for row in doc["would_release"]],
         )
+
+    def test_plan_preview_names_the_net_room_per_release(self):
+        from korapy import projects as projects_mod
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-plan-") as tmp:
+            store = stored_backfill(tmp, [bitem(n) for n in (7, 8, 9)])
+            out, err = io.StringIO(), io.StringIO()
+            gated = [bskip(verdict="start", code=""), bskip(8, verdict="start", code="")]
+            result = drive.plan_backfill_preview(
+                store=store,
+                out=out,
+                err=err,
+                now=1796236800.0,
+                gated=gated,
+                projects_fn=lambda: [
+                    projects_mod.Project(
+                        name="acme",
+                        unit_prefix="acme-agent-",
+                        root=os.path.join(tmp, "ops"),
+                        eligibility=None,
+                    )
+                ],
+                live=frozenset(),
+                limits=blimits(total=10, ceiling=5),
+                quotas={},
+                ledger={},
+                read_labels=lambda kind, repo, number: [],
+                hold_label="hold",
+                pool={},
+                repo_map=None,
+                driven={"acme": ["acme/app"]},
+                branch_green={"acme/app": True},
+                config=config(),
+                day_path=os.path.join(tmp, "backfill-day.json"),
+                today="2026-12-03",
+            )
+            store.close()
+        self.assertIsNotNone(result)
+        lines, _ = result
+        text = "\n".join(lines)
+        self.assertIn("would release acme/app#7 class low with 3 release room", text)
+        self.assertIn("would release acme/app#8 class low with 2 release room", text)
+        self.assertIn("would release acme/app#9 class low with 1 release room", text)
 
     def test_plan_with_disabled_backfill_shows_disabled_preview(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-plan-") as tmp:
