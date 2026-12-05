@@ -1244,8 +1244,10 @@ def fail_service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
     it only ever runs after a pass failed. It reads the last pass end
     from the journal and records a failed-pass episode through the
     same announce path as a starved fleet; a pass end of 0 or 1 (or no
-    newer pass end at all) exits 1 with nothing recorded. No `[Install]`
-    section: nothing ever enables it, only the failure hook starts it.
+    newer pass end at all) exits 1 with nothing recorded, as does a
+    lock-contended pass (exit 2 writes no pass end) whose holder still
+    runs. No `[Install]` section: nothing ever enables it, only the
+    failure hook starts it.
     """
     return (
         "[Unit]\n"
@@ -11316,10 +11318,15 @@ def cmd_note_failure(
     fleet (a stale pass start older than the pass start timeout with no
     newer pass end reads as a death with no exit); 0 or 1 clears a
     failed-pass episode and stays quiet, like any other pass end with
-    nothing new. Returns 0 when an episode was recorded, 1 when there
-    was nothing to do, 4 when the journal or the notify state cannot be
-    read. `send` (None prints the text to stderr) and `now` are the
-    test seams; production resolves the journal, the state file and the
+    nothing new. A lock-contended pass (exit 2) writes no pass end, so
+    when the hook fires for one while the lock holder still runs (a
+    pass start newer than the last end, still inside the start
+    timeout), the hook stays quiet without touching the episode
+    instead of re-announcing a stale failure end. Returns 0 when an
+    episode was recorded, 1 when there was nothing to do, 4 when the
+    journal or the notify state cannot be read. `send` (None prints
+    the text to stderr) and `now` are the test seams; production
+    resolves the journal, the state file and the
     `starvation.renotify` window from the host.
     """
     _ = args
@@ -11344,7 +11351,12 @@ def cmd_note_failure(
             renotify_s = starve.DEFAULT_RENOTIFY_S
     outcome = None
     if end is not None:
-        outcome = ("failed", end) if end["exit"] not in (0, 1) else ("quiet", end)
+        if end["exit"] not in (0, 1):
+            if dangling is not None and moment - dangling <= drivestate.SERVICE_TIMEOUT_START_SEC:
+                return NO
+            outcome = ("failed", end)
+        else:
+            outcome = ("quiet", end)
     elif dangling is not None and moment - dangling > drivestate.SERVICE_TIMEOUT_START_SEC:
         outcome = ("died", {"at": dangling, "exit": None})
     if outcome is None:
