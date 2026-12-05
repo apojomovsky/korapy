@@ -36,6 +36,10 @@ pub struct HomeState {
     pub view_width: usize,
     /// Whether the `?` help overlay is open.
     pub show_help: bool,
+    /// The boxed help scroll offset in rows: `j`/`k` and the page
+    /// keys scroll the key rows under the pinned legend tail while
+    /// the overlay is open.
+    pub help_scroll: usize,
     /// The `?` help line naming what the startup detection picked
     /// (`colour: 16 (COLORTERM unset), theme dark`), resolved once
     /// beside the palette and stored: the help overlay shows what
@@ -52,6 +56,7 @@ impl Default for HomeState {
             view_height: 20,
             view_width: 80,
             show_help: false,
+            help_scroll: 0,
             help_color: String::new(),
         }
     }
@@ -1065,7 +1070,12 @@ pub fn on_action(
                 state.focus = Pane::Peek;
             }
         }
-        Action::Help => state.show_help = !state.show_help,
+        Action::Help => {
+            state.show_help = !state.show_help;
+            if state.show_help {
+                state.help_scroll = 0;
+            }
+        }
         _ => {}
     }
     Vec::new()

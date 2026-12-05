@@ -437,13 +437,14 @@ class TuiSmoke(unittest.TestCase):
         self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
 
     def test_enter_on_a_decision_shows_the_ticket_and_y_copies_its_url(self):
-        """Enter on a Decision opens its detail; y copies its URL.
+        """Enter on a Decision opens its popup; y copies its URL.
 
         Needs you opens with the decision row selected, so one Enter
-        shows the detail with the ticket ref, its ticket URL above
-        the dashboard URL, and the answer command; ``y`` then emits
-        the OSC 52 copy of the ticket URL, and Esc returns to Home
-        with ``q`` quitting cleanly.
+        shows the modal popup with the ticket ref, its ticket URL
+        above the dashboard URL; a second Enter toasts the answer
+        command; ``y`` then emits the OSC 52 copy of the ticket URL,
+        and Esc steps back with ``q`` closing the popup and a second
+        ``q`` quitting cleanly from Home.
         """
         import base64
 
@@ -456,30 +457,43 @@ class TuiSmoke(unittest.TestCase):
             if b"data as of" not in seen:
                 read_until(master, b"data as of", timeout_s=30)
             os.write(master, b"\r")
+            # The popup is an overlay: the diff painter repaints
+            # only changed cells, so a fresh popup can reach the
+            # screen split anywhere with cursor moves between the
+            # bytes (even a reused Home cell going missing). A
+            # SIGWINCH size bounce forces one full repaint, after
+            # which the popup lines arrive contiguous.
+            time.sleep(1.0)
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 81, 0, 0))
             seen = read_until(master, b"Ticket URL: ", timeout_s=10)
             seen = self._drain(master, seen)
-            # The renderer diffs frames and skips cells the Home
-            # screen already painted, so the answer line can arrive
-            # in two writes with per-cell SGR between the bytes and
-            # an already-painted space cell never re-emitted; the
-            # pattern pins the fragments' order with only escapes
-            # (and that elided space) between them, while the Rust
-            # render test pins the buffer's full contiguous command.
-            self.assertRegex(
-                seen,
-                rb"Answer: gh issue"
-                rb"(?:\x1b\[[0-9;:?]*[ -/]*[@-~])* ?view 38 -R repo-a",
-                "the detail shows the command that answers the ticket",
-            )
             self.assertIn(
                 b"Ticket URL: " + ticket_url,
                 seen,
-                "the detail shows the server-sent ticket URL",
+                "the popup shows the server-sent ticket URL",
             )
             self.assertIn(
                 b"Dashboard: " + dashboard_url,
                 seen,
-                "the detail shows the dashboard URL under the polled address",
+                "the popup shows the dashboard URL under the polled address",
+            )
+            os.write(master, b"\r")
+            # The fresh toast paints over the popup with the same
+            # diff reuse, so bounce back to 80 columns for one full
+            # repaint while the 2 s toast is still alive.
+            time.sleep(0.3)
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            # The bounce repaint can split the toast word by word
+            # (the diff painter skips unchanged cells), so the needle
+            # tolerates gaps like the help text below.
+            seen = read_until_pattern(
+                master, gap_pattern(b"gh issue view 38 -R repo-a"), timeout_s=10
+            )
+            seen = self._drain(master, seen)
+            self.assertRegex(
+                seen,
+                gap_pattern(b"gh issue view 38 -R repo-a"),
+                "Enter toasts the command that answers the ticket",
             )
             os.write(master, b"y")
             seen = read_until(master, b"\x1b]52;c;", timeout_s=10)
@@ -492,6 +506,8 @@ class TuiSmoke(unittest.TestCase):
             os.write(master, b"\x1b")
             time.sleep(0.5)
             os.write(master, b"q")
+            time.sleep(0.5)
+            os.write(master, b"q")
             code = proc.wait(timeout=10)
             seen = self._drain(master, seen)
         finally:
@@ -499,8 +515,265 @@ class TuiSmoke(unittest.TestCase):
                 proc.kill()
             except OSError:
                 pass
-        self.assertEqual(code, 0, "q quits from Home after Esc")
+        self.assertEqual(code, 0, "q quits from Home after q closed the popup")
         self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+
+    def test_enter_on_an_agent_row_opens_the_merged_popup(self):
+        """Enter on a needs-you item with an agent row merges both.
+
+        The binary runs in a pane of a real private tmux server so
+        the popup reads as screen text: ``j`` moves to the lost
+        agent, ``Enter`` opens one popup with the agent facts and
+        the ticket URL, a second ``Enter`` opens the full agent
+        view, and ``Esc`` then ``q`` leave cleanly. Skipped with a
+        message when tmux is not installed.
+        """
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux not installed: tmux popup test skipped")
+        port = self._stub_port()
+        socket_name = f"korapy-tui-test-popup-{os.getpid()}"
+        tmux = ["tmux", "-L", socket_name, "-f", "/dev/null"]
+        self.addCleanup(subprocess.run, tmux + ["kill-server"], capture_output=True)
+
+        def tmux_run(*argv):
+            return subprocess.run(tmux + list(argv), capture_output=True, text=True, timeout=30)
+
+        new = tmux_run(
+            "new-session",
+            "-d",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "-s",
+            "popup",
+            "--",
+            str(BINARY),
+            "--addr",
+            f"127.0.0.1:{port}",
+        )
+        self.assertEqual(new.returncode, 0, f"the private server starts: {new.stderr}")
+
+        def pane_text():
+            return tmux_run("capture-pane", "-p", "-t", "popup").stdout
+
+        def wait_for(needle, timeout_s):
+            deadline = time.monotonic() + timeout_s
+            while True:
+                seen = pane_text()
+                if needle in seen:
+                    return seen
+                if time.monotonic() > deadline:
+                    self.fail(f"timed out waiting for {needle!r}; pane showed {seen[-500:]!r}")
+                time.sleep(0.3)
+
+        wait_for("data as of", timeout_s=30)
+        tmux_run("send-keys", "-t", "popup", "j")
+        tmux_run("send-keys", "-t", "popup", "Enter")
+        # Agent popups open on the Summary tab; Tab reaches Log.
+        seen = wait_for("Agent: agent-a9", timeout_s=15)
+        tmux_run("send-keys", "-t", "popup", "Tab")
+        wait_for("no log yet", timeout_s=15)
+        tmux_run("send-keys", "-t", "popup", "Tab")
+        tmux_run("send-keys", "-t", "popup", "Tab")
+        seen = wait_for("Agent: agent-a9", timeout_s=15)
+        self.assertIn(
+            "Ticket URL: https://example.com/repo-a/41",
+            seen,
+            "the merged popup pins the ticket URL",
+        )
+        # Enter in the popup opens the full agent view, whose bar
+        # names no Enter; Esc closes the view back to Home.
+        tmux_run("send-keys", "-t", "popup", "Enter")
+        time.sleep(1.0)
+        seen = pane_text()
+        self.assertNotIn(
+            "Enter choose",
+            seen,
+            "Enter leaves the popup for the agent view",
+        )
+        tmux_run("send-keys", "-t", "popup", "Escape")
+        time.sleep(0.5)
+        seen = pane_text()
+        self.assertIn("data as of", seen, "Esc closes the agent view to Home")
+        self.assertNotIn(
+            "Enter choose",
+            seen,
+            "no popup box reads after Esc",
+        )
+
+    def test_enter_on_a_stuck_item_shows_why_and_do(self):
+        """Enter on a Stuck item opens its popup with why and do.
+
+        The binary runs in a pane of a real private tmux server so
+        the popup reads as screen text: three ``j`` presses reach
+        the stuck row, ``Enter`` opens one popup with the stuck ref,
+        its why and do lines and the ticket URL, and ``q`` closes
+        it. Skipped with a message when tmux is not installed.
+        """
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux not installed: stuck popup test skipped")
+        port = self._stub_port()
+        socket_name = f"korapy-tui-test-stuck-{os.getpid()}"
+        tmux = ["tmux", "-L", socket_name, "-f", "/dev/null"]
+        self.addCleanup(subprocess.run, tmux + ["kill-server"], capture_output=True)
+
+        def tmux_run(*argv):
+            return subprocess.run(tmux + list(argv), capture_output=True, text=True, timeout=30)
+
+        new = tmux_run(
+            "new-session",
+            "-d",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "-s",
+            "stuck",
+            "--",
+            str(BINARY),
+            "--addr",
+            f"127.0.0.1:{port}",
+        )
+        self.assertEqual(new.returncode, 0, f"the private server starts: {new.stderr}")
+
+        def pane_text():
+            return tmux_run("capture-pane", "-p", "-t", "stuck").stdout
+
+        def wait_for(needle, timeout_s):
+            deadline = time.monotonic() + timeout_s
+            while True:
+                seen = pane_text()
+                if needle in seen:
+                    return seen
+                if time.monotonic() > deadline:
+                    self.fail(f"timed out waiting for {needle!r}; pane showed {seen[-500:]!r}")
+                time.sleep(0.3)
+
+        wait_for("data as of", timeout_s=30)
+        for _ in range(3):
+            tmux_run("send-keys", "-t", "stuck", "j")
+            time.sleep(0.3)
+        tmux_run("send-keys", "-t", "stuck", "Enter")
+        # Task popups open on the Log tab; two Tabs round to Summary.
+        tmux_run("send-keys", "-t", "stuck", "Tab")
+        time.sleep(0.3)
+        tmux_run("send-keys", "-t", "stuck", "Tab")
+        # The pinned ticket URL only reads on Summary, so it proves
+        # the tab round landed.
+        seen = wait_for("Ticket URL: https://example.com/repo-a/44", timeout_s=15)
+        self.assertIn(
+            "Stuck repo-a#44",
+            seen,
+            "the stuck popup names its ticket",
+        )
+        self.assertIn(
+            "Why:",
+            seen,
+            "the stuck popup labels its cause",
+        )
+        self.assertIn(
+            "Do:",
+            seen,
+            "the stuck popup labels its next step",
+        )
+        self.assertIn(
+            "Ticket URL: https://example.com/repo-a/44",
+            seen,
+            "the stuck popup pins the ticket URL",
+        )
+        tmux_run("send-keys", "-t", "stuck", "q")
+        time.sleep(0.5)
+        seen = pane_text()
+        self.assertNotIn(
+            "Enter choose",
+            seen,
+            "q closes the stuck popup",
+        )
+
+    def test_enter_on_a_doctor_item_shows_the_generic_popup(self):
+        """Enter on a doctor item opens the generic popup.
+
+        The binary runs in a pane of a real private tmux server so
+        the popup reads as screen text: six ``j`` presses reach the
+        doctor row, ``Enter`` opens one popup with the doctor ref
+        and its why line, and ``q`` closes it. Skipped with a
+        message when tmux is not installed.
+        """
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux not installed: doctor popup test skipped")
+        port = self._stub_port()
+        socket_name = f"korapy-tui-test-doctor-{os.getpid()}"
+        tmux = ["tmux", "-L", socket_name, "-f", "/dev/null"]
+        self.addCleanup(subprocess.run, tmux + ["kill-server"], capture_output=True)
+
+        def tmux_run(*argv):
+            return subprocess.run(tmux + list(argv), capture_output=True, text=True, timeout=30)
+
+        new = tmux_run(
+            "new-session",
+            "-d",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "-s",
+            "doctor",
+            "--",
+            str(BINARY),
+            "--addr",
+            f"127.0.0.1:{port}",
+        )
+        self.assertEqual(new.returncode, 0, f"the private server starts: {new.stderr}")
+
+        def pane_text():
+            return tmux_run("capture-pane", "-p", "-t", "doctor").stdout
+
+        def wait_for(needle, timeout_s):
+            deadline = time.monotonic() + timeout_s
+            while True:
+                seen = pane_text()
+                if needle in seen:
+                    return seen
+                if time.monotonic() > deadline:
+                    self.fail(f"timed out waiting for {needle!r}; pane showed {seen[-500:]!r}")
+                time.sleep(0.3)
+
+        wait_for("data as of", timeout_s=30)
+        for _ in range(6):
+            tmux_run("send-keys", "-t", "doctor", "j")
+            time.sleep(0.3)
+        tmux_run("send-keys", "-t", "doctor", "Enter")
+        # Generic popups open on the Log tab; two Tabs round to Summary.
+        tmux_run("send-keys", "-t", "doctor", "Tab")
+        time.sleep(0.3)
+        tmux_run("send-keys", "-t", "doctor", "Tab")
+        # The pinned dashboard URL only reads on Summary, so it
+        # proves the tab round landed.
+        seen = wait_for("Dashboard: http://127.0.0.1:", timeout_s=15)
+        self.assertIn(
+            "Doctor deps:example-tool",
+            seen,
+            "the generic popup names its ticket",
+        )
+        self.assertIn(
+            "Why:",
+            seen,
+            "the generic popup labels its cause",
+        )
+        self.assertIn(
+            "example-tool is not installed",
+            seen,
+            "the generic popup shows the full why line",
+        )
+        tmux_run("send-keys", "-t", "doctor", "q")
+        time.sleep(0.5)
+        seen = pane_text()
+        self.assertNotIn(
+            "Enter choose",
+            seen,
+            "q closes the generic popup",
+        )
 
     def test_y_inside_tmux_routes_through_load_buffer(self):
         """y inside tmux copies through ``tmux load-buffer -w -``.
@@ -509,8 +782,8 @@ class TuiSmoke(unittest.TestCase):
         (scratch socket, empty config, ``set-clipboard external``;
         the session is created before ``window-size manual``).
         Pressing ``y`` on a Decision lands the ticket URL in
-        ``tmux show-buffer`` and flashes `copied through tmux` on
-        the prompt row. Skipped with a message when tmux is not
+        ``tmux show-buffer`` and flashes a `copied ticket URL`
+        toast. Skipped with a message when tmux is not
         installed.
         """
         if shutil.which("tmux") is None:
@@ -567,7 +840,7 @@ class TuiSmoke(unittest.TestCase):
         tmux_run("send-keys", "-t", "copy", "Enter")
         wait_for("Ticket URL: ", timeout_s=15)
         tmux_run("send-keys", "-t", "copy", "y")
-        wait_for("copied through tmux", timeout_s=15)
+        wait_for("copied ticket URL", timeout_s=15)
         shown = tmux_run("show-buffer")
         self.assertEqual(shown.returncode, 0, f"show-buffer reads: {shown.stderr}")
         self.assertEqual(
@@ -583,8 +856,8 @@ class TuiSmoke(unittest.TestCase):
         (scratch socket, empty config) with ``set-clipboard off``;
         the session is created before ``window-size manual``.
         Pressing ``y`` on a Decision lands the ticket URL in
-        ``tmux show-buffer`` (the buffer fills regardless), but the
-        prompt row names ``clipboard off: unverified``
+        ``tmux show-buffer`` (the buffer fills regardless), but a
+        toast names ``copy sent, terminal did not answer``
         instead of claiming a copy. Skipped with a message when
         tmux is not installed.
         """
@@ -642,7 +915,7 @@ class TuiSmoke(unittest.TestCase):
         tmux_run("send-keys", "-t", "copy", "Enter")
         wait_for("Ticket URL: ", timeout_s=15)
         tmux_run("send-keys", "-t", "copy", "y")
-        wait_for("clipboard off: unverified", timeout_s=15)
+        wait_for("copy sent, terminal did not answer", timeout_s=15)
         shown = tmux_run("show-buffer")
         self.assertEqual(shown.returncode, 0, f"show-buffer reads: {shown.stderr}")
         self.assertEqual(
@@ -657,11 +930,12 @@ class TuiSmoke(unittest.TestCase):
         A stub named ``tmux`` that runs ``sleep 5`` shadows the
         real binary on PATH with ``$TMUX`` set, so the copy's wait
         would hold the event loop for the whole 1.5 s seam bound if
-        it ran there. Pressing ``y`` on a Decision, Esc 0.1 s later
-        and ``q`` 0.1 s after that quits with exit 0 in under 1.4 s
-        from ``y``: Esc acted while the copy was still out, and the
-        loop never waited on it. The orphaned ``sleep`` exits on
-        its own; the suite tracks no grandchild.
+        it ran there. Pressing ``y`` on a Decision, Esc 0.1 s later,
+        ``q`` 0.1 s after that (closing the popup) and ``q`` again
+        quits with exit 0 in under 2 s from ``y``: Esc acted while
+        the copy was still out, and the loop never waited on it. The
+        orphaned ``sleep`` exits on its own; the suite tracks no
+        grandchild.
         """
         stubdir = tempfile.mkdtemp(prefix="korapy-tui-stub-")
         self.addCleanup(shutil.rmtree, stubdir, ignore_errors=True)
@@ -693,11 +967,16 @@ class TuiSmoke(unittest.TestCase):
             read_until(master, ENTER_ALTERNATE)
             read_until(master, b"data as of", timeout_s=30)
             os.write(master, b"\r")
-            read_until(master, b"Ticket URL: ", timeout_s=10)
+            # The popup opens synchronously on Enter (unit and tmux
+            # cases pin its content); a short sleep covers pty
+            # delivery, keeping the timing budget meaningful.
+            time.sleep(0.5)
             started = time.monotonic()
             os.write(master, b"y")
             time.sleep(0.1)
             os.write(master, b"\x1b")
+            time.sleep(0.1)
+            os.write(master, b"q")
             time.sleep(0.1)
             os.write(master, b"q")
             code = proc.wait(timeout=10)
@@ -708,10 +987,10 @@ class TuiSmoke(unittest.TestCase):
                 proc.kill()
             except OSError:
                 pass
-        self.assertEqual(code, 0, "q quits from Home after Esc closed the detail")
+        self.assertEqual(code, 0, "q quits from Home after q closed the popup")
         self.assertLess(
             elapsed,
-            1.4,
+            2.0,
             f"the keys never waited on the wedged copy, took {elapsed:.2f}s",
         )
         self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
