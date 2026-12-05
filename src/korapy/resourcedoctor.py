@@ -113,6 +113,13 @@ class ResourceReadings(NamedTuple):
     #: Listed live units with no usable sample (never registered,
     #: started outside the window, or unreadable counters).
     units_excluded: int = 0
+    #: Charged usage per project for the slice-drift borrowed cap: the
+    #: same sum the launch gate admits from, so the row exempts only
+    #: the share a launch could actually have borrowed. None when the
+    #: listing was unreadable (unknown, never zero, and the row then
+    #: exempts nothing); empty when nothing is charged. Tests building
+    #: readings directly default to empty; only production passes None.
+    charged_by_project: Mapping[str, object] | None = {}
 
 
 class ResourceRow(NamedTuple):
@@ -660,24 +667,63 @@ def slice_drift(expected: resources.Usage, props: Mapping[str, str]) -> list[str
     return drifts
 
 
+def charged_by_project(registered, view, list_fn, roles, own_prefix=""):
+    """Charged usage per project for the slice-drift borrowed cap.
+
+    The same sum the launch gate admits from: live units intersected
+    with the registry through `live_units_by_owner`, priced through
+    `charge_live_units`, so the doctor exempts only the share a launch
+    could actually have borrowed. `{}` when no project is registered
+    (nothing to charge); None when the listing itself is unreadable:
+    unknown, never zero, and the slices row then exempts nothing. A
+    configured prefix no registered project owns still lists, like the
+    snapshot; only an unknown prefix falls back to the first
+    registered one. Pure over `list_fn` and `view`.
+    """
+    pairs = [(entry.name, entry.unit_prefix) for entry in registered or ()]
+    if not pairs:
+        return {}
+    if not own_prefix:
+        own_prefix = pairs[0][1]
+    local = next((name for name, prefix in pairs if prefix == own_prefix), own_prefix)
+    try:
+        listing = resources.live_units_by_owner(pairs, local, own_prefix, list_fn)
+    except (units.Unreachable, units.UnitsError):
+        return None
+    try:
+        charged, _per_unit = resources.charge_live_units(
+            view, listing, {name for name, _prefix in pairs}, roles
+        )
+    except resources.LimitsError:
+        return None
+    return dict(charged.by_project)
+
+
 def _borrowed_cap(limits: resources.Limits, project: str, state: ResourceReadings):
     """The most `project`'s slice may hold through idle-share borrowing.
 
-    Every other registered project lending its full unused share on
-    top of the fair share, the project's own ceiling capping the sum:
-    the same formula a launch writes into the slice, with nothing
-    charged, so any slice a launch could have written reads within it.
+    Every other registered project lending its actually-unused share
+    on top of the fair share, the project's own ceiling capping the
+    sum: the same formula a launch writes into the slice, read from
+    the charged map, so only a slice a launch could have written
+    reads within it. Unknown charged usage exempts nothing: a slice
+    above its fair share then drifts instead of hiding behind a
+    lender that may be busy.
     """
+    if state.charged_by_project is None:
+        return resources.share_cap(limits, project, state.now)
     others = [name for name in state.shares if name != project]
-    return resources.share_cap(limits, project, state.now, idle=others)
+    return resources.share_cap(
+        limits, project, state.now, used=dict(state.charged_by_project), idle=others
+    )
 
 
 def _within_borrowed(base: resources.Usage, top, props: Mapping[str, str]) -> bool:
     """Whether kernel limits sit between the fair share and the borrowed cap.
 
     A launch writes the borrowed cap while a lender stays idle, so a
-    slice above its fair share is no drift while idle lending could
-    grant it. Below the fair share, or above what lending grants,
+    slice above its fair share is no drift while unused lending
+    grants it. Below the fair share, or above what lending grants,
     still drifts: the next launch of that project reconciles it. A
     zero share borrows nothing (its ceiling caps the sum at zero), so
     any limit set there still drifts.
@@ -1062,15 +1108,18 @@ def load_unit_samples(prefixes, entries, *, list_fn, run, now):
     role and start from the registry entries, dumps its accounting
     through `run` and samples what prices a rate. `excluded` counts the
     listed units with no usable sample (never registered, started
-    outside the window, or unreadable counters). None means no dump
-    succeeded: unknown, never zero. Pure over `list_fn` and `run`.
+    outside the window, or unreadable counters). None means no listing
+    succeeded, or no dump succeeded after one did: unknown, never
+    zero. Pure over `list_fn` and `run`.
     """
     wanted = {}
+    listed = False
     for prefix in prefixes:
         try:
             found = list_fn(prefix)
         except (units.Unreachable, units.UnitsError):
             continue
+        listed = True
         for name, active, _sub in found:
             try:
                 parsed = units.parse_unit(prefix, name)
@@ -1083,6 +1132,8 @@ def load_unit_samples(prefixes, entries, *, list_fn, run, now):
             if name not in wanted:
                 wanted[name] = (role, entry.get("started_at"))
     if not wanted:
+        if prefixes and not listed:
+            return None
         return UnitSamples(samples=(), excluded=0)
     props = load_unit_accounting(tuple(sorted(wanted)), run=run)
     if props is None:

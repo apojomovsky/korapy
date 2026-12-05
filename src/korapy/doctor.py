@@ -433,6 +433,10 @@ class Env(NamedTuple):
     #: caller has no reading, and then known short spellings never match
     #: their tracker rows.
     repo_maps: Mapping[str, object] | None = None
+    #: The TUI saved-copy check failure, resolved once by production.
+    #: None means the caller has no reading, and then the report
+    #: carries no `tui-saved-copy` row.
+    tui_saved_copy_error: str | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -487,6 +491,52 @@ def _check_state_dirs(error: str | None) -> Check:
             "",
         )
     return Check("state-dir", "fail", error, "create the directory or fix its permissions")
+
+
+def check_tui_saved_copy(env: Mapping[str, str] | None = None) -> str | None:
+    """None when the TUI saved-copy dir and files are owner-only.
+
+    The saved-copy root resolves through `paths` (never built here),
+    one file per server address. A missing dir is None (no copy saved
+    yet); an existing group- or world-writable dir or saved-copy file
+    fails, and the `state-dir` owner-only rule applies: the operator
+    fixes it by hand with `chmod`. Unreadable entries fail closed like
+    the state-dir probe does.
+    """
+    try:
+        target = paths.tui_saved_copy_dir(env)
+    except paths.PathError as err:
+        return str(err)
+    if not os.path.exists(target):
+        return None
+    if not os.path.isdir(target):
+        return f"{target} is not a directory: remove it so the TUI can save a copy"
+    if paths.is_group_or_world_writable(target):
+        return f"{target} is group- or world-writable: run `chmod 700` on the TUI saved-copy dir"
+    try:
+        names = sorted(os.listdir(target))
+    except OSError as err:
+        return f"{target} is not readable: {err}"
+    for name in names:
+        if not name.startswith(paths.TUI_SAVED_COPY_PREFIX) or not name.endswith(".json"):
+            continue
+        full = os.path.join(target, name)
+        if os.path.isfile(full) and paths.is_group_or_world_writable(full):
+            return f"{full} is group- or world-writable: run `chmod 600` on the TUI saved-copy file"
+    return None
+
+
+def _check_tui_saved_copy(error: str | None) -> Check:
+    if error is None:
+        return Check(
+            "tui-saved-copy",
+            "ok",
+            "the TUI saved-copy dir and files are owner-only",
+            "",
+        )
+    return Check(
+        "tui-saved-copy", "fail", error, "fix the named mode so only the owner can read it"
+    )
 
 
 def _check_linger(user: str, run: Callable[[Sequence[str]], object]) -> Check:
@@ -2815,6 +2865,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         _check_accounts(env.account_problems),
         _check_settings(env.settings_error),
         _check_state_dirs(env.state_error),
+        _check_tui_saved_copy(env.tui_saved_copy_error),
         _check_linger(env.user, env.run),
         _check_manager(env.unit_prefix, env.list_fn),
         *_check_drive_timer(env.timer_state, env.drive_unit_stale),
@@ -3767,14 +3818,17 @@ def load_resource_readings(
     slices = resourcedoctor.load_slice_actual(names, run=run)
     prefixes = {entry.unit_prefix for entry in registered}
     try:
-        prefixes.add(str(resolved["agents.unit_prefix"]))
+        own_prefix = str(resolved["agents.unit_prefix"])
     except KeyError:
-        pass
+        own_prefix = ""
+    if own_prefix:
+        prefixes.add(own_prefix)
     try:
         registry_cfg = registry.config(resolved)
     except (settings.SettingsError, paths.PathError):
         registry_cfg = None
     entries: dict = {}
+    listed: list = []
     if registry_cfg is not None:
         try:
             listed = registry.visible(moment, registry_cfg)
@@ -3815,6 +3869,13 @@ def load_resource_readings(
             pressure.DEFAULT_MIN_MEM_AVAILABLE_PCT,
         )
     heavy_lane, heavy_error, heavy_path, heavy_bytes, heavy_mtime = _load_heavy_lane()
+    charged = resourcedoctor.charged_by_project(
+        registered,
+        listed,
+        list_fn,
+        limits.roles if limits is not None else {},
+        own_prefix,
+    )
     loaded = resourcedoctor.load_unit_samples(
         prefixes, entries, list_fn=list_fn, run=run, now=moment
     )
@@ -3857,6 +3918,7 @@ def load_resource_readings(
         role_charges=dict(tables.roles) if tables is not None else {},
         unit_samples=unit_samples,
         units_excluded=units_excluded,
+        charged_by_project=charged,
     )
 
 
@@ -4834,6 +4896,7 @@ def production_env() -> Env:
         account_problems=account_problems,
         settings_error=settings_error,
         state_error=check_state_dirs(),
+        tui_saved_copy_error=check_tui_saved_copy(),
         user=user,
         unit_prefix=prefix,
         run=production_run,

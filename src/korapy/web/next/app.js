@@ -2006,6 +2006,10 @@ function numberOrNull(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function hasStr(row, key) {
+  return row !== null && typeof row === "object" && typeof row[key] === "string";
+}
+
 function reservedShare(charged, total) {
   const part = numberOrNull(charged);
   const whole = numberOrNull(total);
@@ -2247,7 +2251,7 @@ function renderHeldCard(holds, drive, nowMs) {
   const tickets =
     holds !== null && typeof holds === "object" && Array.isArray(holds.tickets) ? holds.tickets : [];
   for (const ticket of tickets) {
-    if (ticket === null || typeof ticket !== "object" || typeof ticket.ref !== "string") {
+    if (!hasStr(ticket, "ref")) {
       continue;
     }
     const row = document.createElement("li");
@@ -2304,7 +2308,8 @@ function renderWaitingCard(drive, plan, nowMs) {
     card.appendChild(dataNote("The waiting list is unreadable."));
     return card;
   }
-  if (waits.length === 0) {
+  const shown = waits.filter((entry) => hasStr(entry, "ticket"));
+  if (shown.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty";
     const mark = document.createElement("span");
@@ -2326,10 +2331,7 @@ function renderWaitingCard(drive, plan, nowMs) {
     return card;
   }
   const rows = limitRows(card);
-  for (const entry of waits) {
-    if (entry === null || typeof entry !== "object" || typeof entry.ticket !== "string") {
-      continue;
-    }
+  for (const entry of shown) {
     const row = document.createElement("li");
     row.className = "row";
     const ref = textEl("span", entry.ticket);
