@@ -134,6 +134,14 @@ export function formatAgo(totalS) {
   return span === "not reported" ? span : span + " ago";
 }
 
+// An epoch-millis stamp in pane words.
+export function stampAgo(stampMs, nowMs) {
+  if (typeof stampMs !== "number" || typeof nowMs !== "number") {
+    return "not reported";
+  }
+  return formatAgo(Math.max(0, Math.round((nowMs - stampMs) / 1000)));
+}
+
 // One peek stamp as wall-clock hours, minutes and seconds. The server
 // stamps the machine offset; the pane only slices its fields, never
 // converting through Date, so the reading stays in machine time.
