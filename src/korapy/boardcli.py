@@ -447,14 +447,14 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     return sweep_root(
         root,
         args.repo,
-        entry_factory=functools.partial(trackers.setup_entry, root, git=syncli._git),
+        entry_factory=functools.partial(trackers.setup_entry, root, git=syncli.git),
         tracker_factory=functools.partial(trackers.setup_tracker, caller="board"),
         open_store=board.open_store,
         out=sys.stdout,
         err=sys.stderr,
         now=time.time(),
         plan=not args.apply,
-        git=syncli._git,
+        git=syncli.git,
         lock=drivestate.drive_lock,
         lock_path=drivestate.lock_path(),
     )

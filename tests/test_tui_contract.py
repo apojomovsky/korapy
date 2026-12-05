@@ -22,6 +22,7 @@ WORDS = ROOT / "tui" / "src" / "words.rs"
 DOCKERFILE = ROOT / "tui" / "Dockerfile"
 MAKEFILE = ROOT / "Makefile"
 TUI_README = ROOT / "tui" / "README.md"
+CARGO_TOML = ROOT / "tui" / "Cargo.toml"
 TUI = ROOT / "tui"
 
 
@@ -32,6 +33,13 @@ def read_built_pair(text):
     assert api is not None, "BUILT_API_VERSION missing in constants.rs"
     assert schema is not None, "BUILT_SCHEMA_VERSION missing in constants.rs"
     return int(api.group(1)), int(schema.group(1))
+
+
+def read_crate_version(text):
+    """The crate version from tui/Cargo.toml."""
+    match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    assert match is not None, "version missing in Cargo.toml"
+    return match.group(1)
 
 
 class TuiReleaseExport(unittest.TestCase):
@@ -67,6 +75,23 @@ class TuiReleaseExport(unittest.TestCase):
         """The documented install copies the file `make tui` leaves."""
         text = TUI_README.read_text(encoding="utf-8")
         self.assertIn("tui/target/korapy-tui", text)
+
+    def test_the_readme_shows_the_current_built_pair(self):
+        """The documented `--version` line names the current crate and pair."""
+        built_api, built_schema = read_built_pair(CONSTANTS.read_text(encoding="utf-8"))
+        crate_version = read_crate_version(CARGO_TOML.read_text(encoding="utf-8"))
+        text = TUI_README.read_text(encoding="utf-8")
+        self.assertIn(f"korapy-tui {crate_version} (api {built_api} schema {built_schema})", text)
+
+    def test_a_staled_readme_line_disagrees_with_the_pair(self):
+        """The ticket's failing scenario: a bump leaves the README behind."""
+        built_api, built_schema = read_built_pair(CONSTANTS.read_text(encoding="utf-8"))
+        crate_version = read_crate_version(CARGO_TOML.read_text(encoding="utf-8"))
+        current = f"korapy-tui {crate_version} (api {built_api} schema {built_schema})"
+        stale = TUI_README.read_text(encoding="utf-8").replace(
+            str(built_schema), str(built_schema - 1)
+        )
+        self.assertNotIn(current, stale)
 
 
 class TuiLane(unittest.TestCase):

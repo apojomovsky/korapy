@@ -100,7 +100,7 @@ through; neither answers which tracker repo an entry feeds.
   required keyword-only `git` seam (no default; tests pass a
   fake). The production value arrives through the
   `load_board_sites` threading below (`production_git`), so
-  one runner reaches the helper, not two. `syncli._git` and
+  one runner reaches the helper, not two. `syncli.git` and
   `doctor.production_git` share that shape today; the
   implementation either collapses them or justifies keeping
   both. A problem returns `([], error)` naming the entry,
