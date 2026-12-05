@@ -954,7 +954,7 @@ fn draw_agents(
     } else {
         Vec::new()
     };
-    let fr = crate::agents_view::agents_frame(
+    let mut fr = crate::agents_view::agents_frame(
         app.agents.sort,
         app.agents.reverse,
         app.home.fold_ended,
@@ -971,6 +971,29 @@ fn draw_agents(
         &app.search.query,
         &peek,
     );
+    // A saved copy marks the Agents frame after assembly, like Home
+    // does: the header names the copy and its age, and a failed or
+    // timed-out first request adds the outage sentence below the
+    // saved title, so the copy on screen never passes for live
+    // state. The inserted sentence shifts the table header and the
+    // selection down one row, so both indices ride along.
+    if app.is_saved && !fr.lines.is_empty() {
+        fr.lines[0] = saved_title(app);
+        if let Some(sentence) = saved_outage_sentence(app) {
+            fr.lines.insert(1, sentence);
+            fr.tones.insert(1, Tone::Err);
+            if let Some(selected_at) = fr.selected.as_mut() {
+                if *selected_at >= 1 {
+                    *selected_at += 1;
+                }
+            }
+            if let Some(header_at) = fr.header_row.as_mut() {
+                if *header_at >= 1 {
+                    *header_at += 1;
+                }
+            }
+        }
+    }
     let buffer = frame.buffer_mut();
     let palette = app.palette;
     let text = palette.style(Tone::Text);
@@ -2918,6 +2941,103 @@ mod tests {
         assert!(
             !first.contains("Cannot reach"),
             "no down tail survives recovery, got {first:?}"
+        );
+    }
+
+    #[test]
+    fn the_agents_screen_labels_a_saved_copy() {
+        // The Agents screen carries the same saved label as Home:
+        // the first line names the saved copy and its age in the
+        // compact form (`saved copy, 1h`), never the live as-of
+        // line and never the down title, at both pinned sizes.
+        use crate::app::Screen;
+        for (width, height) in [(80u16, 24u16), (120u16, 40u16)] {
+            let mut app = App::default();
+            app.poll_s = 5;
+            app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+            app.apply_saved(fixture_snapshot(), 0, 3659);
+            app.screen = Screen::Agents;
+            app.selected = Some("agent-b2".to_string());
+            let mut terminal = backend(width, height);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out = rendered(&terminal);
+            let first = out.lines().next().unwrap_or_default();
+            assert!(
+                first.contains("saved copy, 1h"),
+                "{width}x{height}: the Agents title labels the saved age, got {first:?}"
+            );
+            assert!(
+                !first.contains("Cannot reach"),
+                "{width}x{height}: the saved title never reads as down, got {first:?}"
+            );
+            assert!(
+                !out.contains("data as of"),
+                "{width}x{height}: no live as-of line survives on a saved Agents screen, got {out:?}"
+            );
+            assert!(
+                out.contains("Agents"),
+                "{width}x{height}: the table still draws under the saved title, got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_agents_screen_with_a_down_server_keeps_the_saved_title() {
+        // With the server down after a live start the Agents screen
+        // keeps the saved title on the first line and names the
+        // outage below it, exactly like Home does: the copy never
+        // passes for live data.
+        use crate::app::Screen;
+        use crate::client::ClientError;
+        for (width, height) in [(80u16, 24u16), (120u16, 40u16)] {
+            let mut app = saved_app();
+            app.note_fetch(Err(ClientError::Down("refused".to_string())));
+            app.screen = Screen::Agents;
+            app.selected = Some("agent-b2".to_string());
+            let mut terminal = backend(width, height);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out = rendered(&terminal);
+            let mut lines = out.lines();
+            let first = lines.next().unwrap_or_default();
+            let second = lines.next().unwrap_or_default();
+            assert!(
+                first.contains("saved copy, 4m"),
+                "{width}x{height}: the Agents title keeps the saved label, got {first:?}"
+            );
+            assert!(
+                !first.contains("Cannot reach"),
+                "{width}x{height}: the first line never reads as down, got {first:?}"
+            );
+            assert!(
+                second.contains("Cannot reach the server at 127.0.0.1:8420; retrying in 5 s."),
+                "{width}x{height}: the outage sentence rides below the saved title, got {second:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_agents_screen_without_a_saved_copy_stays_live() {
+        // A live snapshot draws the as-of title with no saved
+        // label, so the saved mark never leaks onto live data.
+        use crate::app::Screen;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = Screen::Agents;
+        app.selected = Some("agent-b2".to_string());
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("data as of"),
+            "a live Agents screen names the as-of read, got {out:?}"
+        );
+        assert!(
+            !out.contains("saved copy"),
+            "no saved label reaches a live Agents screen, got {out:?}"
         );
     }
 

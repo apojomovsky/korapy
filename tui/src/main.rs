@@ -2100,7 +2100,7 @@ mod tests {
             "a refused startup keeps the refusal footer, got {:?}",
             app.footer
         );
-        let (line, code) = plain_result(&app, false);
+        let (line, code) = plain_result(&app, false, PlainView::Home);
         assert_eq!(
             line,
             words::api_mismatch_line(constants::BUILT_API_VERSION, server_api)
@@ -2137,7 +2137,7 @@ mod tests {
             app.footer
         );
         assert!(app.snapshot.is_none(), "refused fleet data never renders");
-        let (line, code) = plain_result(&app, false);
+        let (line, code) = plain_result(&app, false, PlainView::Home);
         assert_eq!(
             line,
             words::api_mismatch_line(constants::BUILT_API_VERSION, server_api)

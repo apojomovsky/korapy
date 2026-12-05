@@ -3576,7 +3576,6 @@ pub fn home_plain_lines_at_width(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::hint_bar;
     use crate::layout::Pane;
     use std::path::PathBuf;
 
