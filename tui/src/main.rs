@@ -1367,6 +1367,66 @@ mod tests {
         (addr, handle)
     }
 
+    /// A fake server scripting an API-major pair: the first version
+    /// read reports `first_api` at the built schema, the snapshot
+    /// carries `snapshot_schema`, and the second version read reports
+    /// `later_api` at that same snapshot schema. The re-check fires
+    /// only when the snapshot schema differs from the startup one,
+    /// so a mid-poll mismatch test moves the schema exactly like the
+    /// schema-move test does.
+    fn fake_api_major_pair(
+        first_api: u32,
+        later_api: u32,
+        snapshot_schema: u32,
+        calls: usize,
+    ) -> (String, thread::JoinHandle<()>) {
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = thread::spawn(move || {
+            let mut version_calls = 0;
+            for _ in 0..calls {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let answer = if first.starts_with("GET /v1/version ") {
+                    version_calls += 1;
+                    let (api, schema) = if version_calls == 1 {
+                        (first_api, built)
+                    } else {
+                        (later_api, snapshot_schema)
+                    };
+                    response(
+                        "200 OK",
+                        &format!("{{\"api\":{api},\"schema_version\":{schema}}}"),
+                    )
+                } else {
+                    response(
+                        "200 OK",
+                        &format!("{{\"schema_version\":{snapshot_schema}}}"),
+                    )
+                };
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
     /// The `--plain` wiring short of printing: startup check, then
     /// the one poll with its version re-check folded in.
     fn plain_app(client: &Client) -> App {
@@ -1535,6 +1595,79 @@ mod tests {
             ),
             other => panic!("the startup warning stands, got {other:?}"),
         }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_startup_refusal_reports_the_api_mismatch() {
+        // The version route reports an API major past the built one:
+        // the startup check refuses fleet data at once, and the
+        // finished state is the refusal line (exit 0), never a
+        // snapshot poll or the down line.
+        let server_api = constants::BUILT_API_VERSION + 1;
+        let (addr, handle) =
+            fake_api_major_pair(server_api, server_api, constants::BUILT_SCHEMA_VERSION, 1);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            server_addr: client.addr().to_string(),
+            poll_s: constants::POLL_S_DEFAULT,
+            ..Default::default()
+        };
+        assert!(matches!(
+            startup_version(&client, &mut app),
+            Startup::Refused(_)
+        ));
+        assert!(
+            matches!(app.footer, Some(Footer::ApiMismatch { .. })),
+            "a refused startup keeps the refusal footer, got {:?}",
+            app.footer
+        );
+        let (line, code) = plain_result(&app, false);
+        assert_eq!(
+            line,
+            words::api_mismatch_line(constants::BUILT_API_VERSION, server_api)
+        );
+        assert_eq!(code, 0);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn plain_mid_poll_api_major_mismatch_refuses() {
+        // Startup matches the built pair but the snapshot carries a
+        // newer schema, so `--plain` re-checks the version route like
+        // the interactive loop: the re-check reports a new API major,
+        // the stored fleet data is dropped, and the finished state is
+        // the refusal line (exit 0), never the panes the poll stored.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let server_api = constants::BUILT_API_VERSION + 1;
+        let (addr, handle) =
+            fake_api_major_pair(constants::BUILT_API_VERSION, server_api, built + 1, 3);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::Waiting {
+                addr: client.addr().to_string(),
+            }),
+            server_addr: client.addr().to_string(),
+            poll_s: constants::POLL_S_DEFAULT,
+            ..Default::default()
+        };
+        assert!(matches!(startup_version(&client, &mut app), Startup::Go));
+        run_plain_poll(&client, &mut app);
+        assert!(
+            matches!(app.footer, Some(Footer::ApiMismatch { .. })),
+            "a mid-poll API-major change refuses, got {:?}",
+            app.footer
+        );
+        assert!(app.snapshot.is_none(), "refused fleet data never renders");
+        let (line, code) = plain_result(&app, false);
+        assert_eq!(
+            line,
+            words::api_mismatch_line(constants::BUILT_API_VERSION, server_api)
+        );
+        assert_eq!(code, 0);
         handle.join().unwrap();
     }
 
