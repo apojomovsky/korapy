@@ -481,7 +481,7 @@ class ResolverGuard(unittest.TestCase):
         self.assertEqual(_default_offenders(tree, "snippet"), ["snippet:1"])
         self.assertEqual(_or_offenders(tree, "snippet"), [])
 
-    def test_get_with_keyword_none_default_passes(self):
+    def test_get_with_positional_key_and_keyword_none_default_passes(self):
         tree = ast.parse('repo = resolved.get("tracker.repo", default=None)\n')
         self.assertEqual(_default_offenders(tree, "snippet"), [])
 

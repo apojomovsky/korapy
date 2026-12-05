@@ -20,7 +20,7 @@ presses ``y`` on a Decision and proves ``tmux show-buffer``
 holds the ticket URL. A second private-server case sets
 ``set-clipboard off`` and proves the prompt row says unverified
 while the buffer still holds the URL. A wedged-server
-case puts a ``sleep 30`` stub named ``tmux`` on PATH with
+case puts a ``sleep 5`` stub named ``tmux`` on PATH with
 ``$TMUX`` set and proves an Esc 0.1 s after ``y`` still quits
 through ``q`` in under 1.4 s, below the 1.5 s seam bound.
 Three startup-query cases pin the OSC 11 background detection:
@@ -647,7 +647,7 @@ class TuiSmoke(unittest.TestCase):
     def test_y_with_wedged_tmux_keeps_keys_working(self):
         """y against a wedged tmux server never freezes the keys.
 
-        A stub named ``tmux`` that runs ``sleep 30`` shadows the
+        A stub named ``tmux`` that runs ``sleep 5`` shadows the
         real binary on PATH with ``$TMUX`` set, so the copy's wait
         would hold the event loop for the whole 1.5 s seam bound if
         it ran there. Pressing ``y`` on a Decision, Esc 0.1 s later
@@ -660,7 +660,7 @@ class TuiSmoke(unittest.TestCase):
         self.addCleanup(shutil.rmtree, stubdir, ignore_errors=True)
         stub = os.path.join(stubdir, "tmux")
         with open(stub, "w", encoding="utf-8") as handle:
-            handle.write("#!/bin/sh\nexec sleep 30\n")
+            handle.write("#!/bin/sh\nexec sleep 5\n")
         os.chmod(stub, 0o755)
         port = self._stub_port()
         master, slave = pty.openpty()

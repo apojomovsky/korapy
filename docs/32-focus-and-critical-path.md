@@ -348,13 +348,15 @@ any new GitHub call fails its test.
   untouched; concurrent setters on different slots both survive;
   sequential setters on the same slot converge with last write wins
   (write A, then B, assert B wins with A preserved in the logbook);
-  set-vs-clear on the same slot converges with last write wins both
-  orders (set then clear reads null, clear then set reads the set, both
-  lines in the logbook); clear-all against a concurrent set on one slot,
-  pinned as two deterministic interleavings through a sequencing hook
-  or sequential fault injection (never threads): set injected between
-  the two per-slot clears, and set after both clears, each converging
-  last-write-wins on the raced slot while the other slot stays cleared;
+  set-vs-clear on the same slot from a slot holding a record
+  converges with last write wins both orders (set then clear reads
+  null, clear then set reads the set, both lines in the logbook);
+  clear-all against a concurrent set on secondary, pinned as two
+  deterministic interleavings through a sequencing hook or sequential
+  fault injection (never threads): set injected between the two
+  per-slot clears converging cleared on secondary, and set after both
+  clears converging set on secondary, each converging last-write-wins
+  on the raced slot while primary stays cleared;
   a half-written file never reads; clearing an already-empty slot
   writes no line; set with no kind stores `pending`;
   `set --kind detour` without `--expires` exits 4 and changes nothing;

@@ -374,7 +374,9 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertEqual(len(scripts), 2)
         theme, app = scripts
         self.assertIn('src="/ui/next/theme.js"', theme)
-        self.assertNotIn("type=", theme)
+        self.assertIsNone(
+            re.search(r"\btype\s*=", theme, re.IGNORECASE), "the theme script must block: no type"
+        )
         # A deferred theme script runs after first paint, flashing
         # stored-dark users with the light theme it exists to prevent.
         self.assertIsNone(
@@ -393,9 +395,15 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertLess(text.find('<script src="/ui/next/theme.js"'), body_start)
         for match in re.finditer(r"<script\b[^>]*>(.*?)</script>", text, re.S):
             self.assertEqual(match.group(1).strip(), "")
-        self.assertNotIn("<style", text)
-        self.assertNotIn("style=", text)
-        self.assertIsNone(re.search(r"\son\w+\s*=", text))
+        self.assertIsNone(
+            re.search(r"<style", text, re.IGNORECASE), "no inline style element in the shell"
+        )
+        self.assertIsNone(
+            re.search(r"style=", text, re.IGNORECASE), "no inline style attribute in the shell"
+        )
+        self.assertIsNone(
+            re.search(r"\son\w+\s*=", text, re.IGNORECASE), "no inline handler in the shell"
+        )
 
     def test_stylesheets_load_before_the_theme_script(self):
         text = next_bytes("index.html").decode("utf-8")
@@ -448,11 +456,20 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertIn(f'{view_id}: "{title}"', titles, view_id)
             self.assertIn(f'"{hash_}"', routes, hash_)
         # Reverse: a view added to the navs but not to VIEWS must fail
-        # too, so neither copy can drift on its own. (PLACEHOLDERS keeps
-        # its own extra "ticket" key and parseRoute its detail routes,
-        # so neither joins this exact equality.)
+        # too, so neither copy can drift on its own. The placeholderView
+        # titles map joins the same pin with its one known extra,
+        # "ticket" (parseRoute keeps its detail routes, so only it stays
+        # out of this exact equality).
         nav_ids = re.findall(r'data-view="([^"]+)"', shell)
         self.assertEqual(sorted(set(nav_ids)), sorted(view_id for view_id, _, _ in entries))
+        titles_map = re.search(r"const titles = \{(.*?)\};", titles, re.S)
+        self.assertIsNotNone(titles_map, "the placeholderView titles map")
+        assert titles_map is not None
+        title_ids = re.findall(r'(\w+):\s*"[^"]*"', titles_map.group(1))
+        self.assertEqual(
+            sorted(title_ids),
+            sorted([view_id for view_id, _, _ in entries] + ["ticket"]),
+        )
         keys = re.search(r"export const KEYS = \[(.*?)\];", app, re.S)
         self.assertIsNotNone(keys, "the KEYS table")
         assert keys is not None
