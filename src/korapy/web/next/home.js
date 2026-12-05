@@ -6,12 +6,11 @@
 // clock. Data reaches the DOM as text nodes only.
 
 import { STAGES } from "./words.js";
-import { rowStatus } from "./agent.js";
+import { rowStatus, stampAgo } from "./agent.js";
 import { isErrorSection } from "../api.js";
 import {
   bandFor,
   cleanText,
-  formatAge,
   formatBytes,
   formatDuration,
   formatResetLine,
@@ -322,7 +321,7 @@ function needsSection(doc, nowMs) {
     side.setAttribute("class", "need__side");
     const age =
       typeof item.since === "number"
-        ? formatAge(parseEpoch(item.since), nowMs)
+        ? stampAgo(parseEpoch(item.since), nowMs)
         : "not reported";
     side.appendChild(textEl("span", age, "need__age"));
     side.appendChild(linkEl(safeHash(item.link, "#/"), openLabel(item), "btn"));
@@ -406,21 +405,21 @@ function doingSub(status, row, nowMs) {
     if (typeof row.idle_s === "number" && Number.isFinite(row.idle_s)) {
       return "no output for " + formatSpan(row.idle_s);
     }
-    return seenMs === null ? "silence unreported" : "quiet since " + formatAge(seenMs, nowMs);
+    return seenMs === null ? "silence unreported" : "quiet since " + stampAgo(seenMs, nowMs);
   }
   if (status === "lost") {
     return seenMs === null
       ? "gone, no exit recorded"
-      : "gone " + formatAge(seenMs, nowMs) + ", no exit recorded";
+      : "gone " + stampAgo(seenMs, nowMs) + ", no exit recorded";
   }
   if (status === "failed") {
     return seenMs === null
       ? "ended with an error"
-      : "ended " + formatAge(seenMs, nowMs) + " with an error";
+      : "ended " + stampAgo(seenMs, nowMs) + " with an error";
   }
   return seenMs === null
     ? "output time not reported"
-    : "last output " + formatAge(seenMs, nowMs);
+    : "last output " + stampAgo(seenMs, nowMs);
 }
 
 // Running now: every running, quiet, lost and failed agent as a row
@@ -641,7 +640,7 @@ function tileNote(stage, tickets, nowMs) {
       .map((row) => parseEpoch(row.since))
       .filter((stamp) => typeof stamp === "number");
     if (latest.length > 0) {
-      return formatAge(Math.max(...latest), nowMs);
+      return stampAgo(Math.max(...latest), nowMs);
     }
     return "";
   }
