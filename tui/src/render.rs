@@ -2787,6 +2787,88 @@ mod tests {
         }
     }
 
+    /// One short Home screen with a one-line peek tail through the
+    /// real draw path: 120x15 with the pane open and Agents focused.
+    /// The lists size first, so the pair keeps every row while Needs
+    /// you gives way entirely and the starved peek stays undrawn;
+    /// the screen pins that order at the short size. Stored under
+    /// `tests/screens/` beside the peek matrix; the author reads the
+    /// stored screen.
+    fn home_peek_short_screen(width: u16, height: u16, ascii: bool, name: &str) {
+        use crate::home::HomeState;
+        use crate::model::{PeekDoc, PeekLine};
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.selected = Some("agent-b2".to_string());
+        app.peek.open = true;
+        // Ticket 1340 pins Agents focus: the pair takes every body
+        // row, so Needs you hides and the one-line peek stays
+        // undrawn.
+        app.home = HomeState {
+            focus: crate::layout::Pane::Agents,
+            ..HomeState::default()
+        };
+        app.peek.shown = Some(crate::peek::PeekTarget {
+            id: String::new(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: Some("worker".to_string()),
+        });
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![PeekLine {
+                at: "19:40:00".to_string(),
+                text: "curve summary written".to_string(),
+            }],
+            truncated: true,
+        });
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        // The verdict and the pair hold at the short size; Needs you
+        // and the starved peek draw nothing, while focus and
+        // selection keep working on the tables.
+        for marker in [
+            "7 things need you (2 running, 1 waiting, 1 held).",
+            "data as of 19:42:16, 3 s old",
+            "Running now",
+            "Limits",
+        ] {
+            let head = truncate_line(marker, width, ascii);
+            assert!(
+                out.contains(&head),
+                "{name}: the buffer keeps {head:?}, got {out:?}"
+            );
+        }
+        for gone in ["Needs you", "Peek: repo-"] {
+            assert!(
+                !out.contains(gone),
+                "{name}: no {gone:?} at the short size, got {out:?}"
+            );
+        }
+        assert!(
+            out.contains("Tab") && out.contains('?'),
+            "{name}: the hint bar stays fixed on the bottom row, got {out:?}"
+        );
+        check_screen(name, &out);
+    }
+
+    /// Ticket 1340: the peek-open matrix at the short sizes. At 80x22
+    /// the lists window with the pane open but undrawn; at 120x15
+    /// with a one-line tail and Agents focused the pair takes every
+    /// body row. The author reads each stored screen.
+    #[test]
+    fn home_peek_short_screens_pin_the_small_sizes() {
+        home_peek_screen(80, 22, false, "home-peek-80x22-unicode.txt");
+        home_peek_screen(80, 22, true, "home-peek-80x22-ascii.txt");
+        home_peek_short_screen(120, 15, false, "home-peek-120x15-unicode.txt");
+        home_peek_short_screen(120, 15, true, "home-peek-120x15-ascii.txt");
+    }
+
     /// One full-screen agent view through the real draw path: the
     /// fixture app on the selected agent, with the pane open and a
     /// ready answer. The header names the ticket, the role, the
