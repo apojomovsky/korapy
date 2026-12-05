@@ -56,7 +56,7 @@ Dropped from version 1: `GET /v1/health`, `GET /v1/board` and
 roll-ups are not shown anywhere, and the stream is not opened.
 Moved, with the text filter, sort, mouse, OSC 52 copy and the
 Tickets, Limits and Log full views, to the "Later" list in
-section 1.3.
+section 1.4.
 
 ### 1.1 Home: what it shows, top to bottom
 
@@ -200,11 +200,138 @@ ticket of its own, parks focus on the Limits pane that shows its
 sentence instead. `Esc` closes overlays, the agent view and the
 detail view and never quits. `q` backs out one level and quits on
 Home; `Ctrl-C` always quits at once. The Tickets, Limits and Log
-full views stay later work (section 1.3): version 1 has Home, the
-agent view, the detail view, peek focus, search, the `:` line and
-help, and nothing else.
+full views stay later work (section 1.4): version 1 has Home, the
+agent view, the detail view, peek focus, search, the `:` line,
+help, the Agents screen, and nothing else.
 
-### 1.3 Later, each with its own ticket when a user asks
+### 1.3 The Agents screen: one table of every agent
+
+`a` opens the Agents screen from Home (`:agents` does the same,
+as does a bare `korapy-tui agents` at startup);
+`Esc` and `q` go back Home, never quitting. It is one ruled table
+of every agent, answering what every agent is doing right now and
+since when:
+
+- **Header.** The title words Home uses (same host, freshness and
+  outage wording, including the saved-copy and server-down
+  titles), then one counts line from the server: the slots part,
+  the role parts, then the project parts (`3 of 6 slots`,
+  `2 workers, 1 reviewer`, `proj-a 1, proj-b 1`, joined on screen
+  with ` | `). The TUI counts
+  nothing itself: roles read `agents_summary.by_role`, projects
+  read `capacity.by_project` (the only server-sent per-project
+  tally; `agents_summary` carries roles and statuses, never
+  projects), the leading total sums the role counts, and the slots
+  read `capacity.total_cap`. A part the snapshot does not carry
+  is left out: no cap reads `3 agents | ...`, and no summary
+  reads the slots only (`2 of 10 slots` from `capacity.live`).
+  The summary covers only rows whose state is not finished, so
+  its total can sit below the rows the table lists (failed rows
+  show, ended rows fold but count); the header reports the
+  server's accounting either way. Rows the server marks
+  running-long append `▲ 2 running long` (`^` under `--ascii`).
+  Failed and lost agents are rows too;
+  ended agents fold under `za` exactly like on Home.
+- **Columns.** `TICKET` (8, the short ref, cut from the left so the
+  number survives), `PROJECT` (10, cut at the end), `ROLE` (8),
+  `STARTED BY` (11), `RUNNING` (7, right-aligned, `▲ ` plus at
+  most five characters when the server marks the row long, `^ `
+  under `--ascii`), `MODEL` (12,
+  the provider prefix stripped), `DOING` (flex, min 14, the last
+  activity note, `·` when empty, `-` under `--ascii`), `TITLE`
+  (flex, min 20). As the screen narrows the columns drop in this
+  order: `MODEL` under 132, `DOING` under 100, `STARTED BY` under
+  86, `PROJECT` under 72, keeping `TICKET`, `ROLE`, `RUNNING`
+  and `TITLE` down to 60 columns; under 60 each row becomes two
+  lines (ticket, role and running on the first, title on the
+  second). `RUNNING` reads `45s`, `41m`, `2h05`, `3d04`, then
+  `99d+`. A column the snapshot does not carry is hidden, not
+  filled with `?`: `STARTED BY` drops when every id is unknown,
+  `DOING` drops when every activity note is empty.
+- **Rows.** One divider group per status word with its count
+  (`● running (2)`, `◐ quiet (1)`, `✕ lost (1)`, `✕ failed (1)`),
+  then the ended rows unless folded (`○ 41 ended, za to unfold`
+  in the bottom border); the sort applies within each group and
+  `s` cycles it through running, ticket, project and role while
+  `S` reverses whichever one shows (ties keep snapshot order
+  either way; the sort label sits in the bottom border, e.g.
+  `sort: RUNNING`). Lost and failed rows carry the glyph and
+  word Home uses. Only the group glyph, the dead-row prefix and
+  the running-long mark carry a status tone (ok for a running
+  group, err for lost and failed, warn for the mark, dim for
+  ended rows); every other cell reads the text tier, and the
+  selection bar reverses a neutral row with the glyph keeping
+  its hue, as on Home. Every field comes from the snapshot's
+  agent items; running time counts the snapshot's own `now`
+  minus `started_at`, never the machine clock; no value is
+  invented.
+- **Detail line.** The fixed foot of the table follows the
+  selection: a live row names its doing, model and id
+  (`doing <activity>   model <model>   id <id>`), led by
+  `why running long: <project> <roles> typically take <dur>`
+  when the server marks the row long (the typical time only
+  when the server sends it); a lost, failed
+  or ended row names its status word and when it was last seen
+  (`✕ failed, last seen 3d04`, `?` with no reading). The
+  running-long clause reads only when the server sends the
+  verdict, so it stays out on older schemas.
+- **Peek.** Below the table on wide, tall screens (120x40 and
+  up) `p` opens the peek and pins follow to the selection,
+  exactly like Home; under that the table owns every row. The
+  worker fetches only while the pane is open, so a closed pane
+  costs zero calls.
+- **Empty.** Zero agents reads `No agents running.` plus the
+  `Next starts` list from the plan (the counts line reads
+  `0 of 10 slots`, slots only without a summary).
+- **STARTED BY.** The starter word prefers the snapshot's
+  `started_by` word when it sends one (schema 13), else one prefix
+  table over the agent id: the longest matching prefix wins, and an
+  id no prefix opens (with no server word) reads `?`:
+
+  | Prefix | Starter |
+  | --- | --- |
+  | `korapy-coord-`, `coord-` | coordinator |
+  | `korapy-hand-`, `hand-` | hand |
+  | `korapy-agent-`, `agent-` | loop |
+
+  The maintainer edits this table and its copy in
+  `tui/src/agents_view.rs` when a new launcher arrives.
+- **`DOING`.** The server's `activity` phrase only, never the
+  raw `doing` word (a path or credential could ride there): with
+  no `activity` the row reads empty (`·`, `-` under `--ascii`),
+  and with no `activity` anywhere the whole column drops instead
+  of printing a marker under every row. `tui/src/model.rs` keeps
+  the one optional field; every other reader goes through it.
+- **Keys.** The selection is the full-width reverse bar; `Enter`
+  opens the existing per-agent view for that row (`Esc` there
+  returns to Agents); `p` opens the peek below the table and pins
+  follow to the selection; `/` searches ticket, title, role,
+  project and started-by (highlight and jump, never hiding rows,
+  `n` and `N`); `y` yanks the row's ticket URL (the dashboard
+  address for the row's ticket under the polled address) and `Y`
+  yanks its reference (`repo#n`), one meaning per key on both
+  screens; a ticketless row flashes instead of copying; `s`
+  cycles the sort and `S` reverses it; `za`
+  folds the ended rows; `r` refetches; `?` help is generated from
+  the key table. One focus only: `Tab` and the `g` jumps stay
+  quiet on this screen. The Home hint bar names `a` at every
+  width (`a agents` at 100 columns and up, the bare key below
+  that) and `?` help names it too.
+- **`--plain agents`.** `korapy-tui --plain agents` prints the
+  same table once with no box: lowercase heads
+  (`ticket project role started by running model doing title`),
+  every column but the last padded to its widest cell by display
+  width (so CJK titles keep the grid), titles never cut, one
+  blank-free line per agent and no trailing blanks, so it pastes
+  into a chat or a terminal without the
+  full-screen UI. With no agents the print names `No agents
+  running.` plus the `Next starts` lines instead of bare heads.
+  The print keeps the screen's groups (one
+  divider per status word) and its counts line; `▲` becomes `^`
+  under `--ascii`. Glyphs mirror to ASCII as on screen
+  (section 4).
+
+### 1.4 Later, each with its own ticket when a user asks
 
 None of this is in version 1, and version 1 code must not
 half-build it: a text filter over the agent list, sort by a
@@ -378,7 +505,9 @@ The never-derive rule, enforced there:
 - Every field the server sends arrives ready made and is only
   formatted: the per-agent status word `status` (new in T0,
   section 1.1; the only agent state word the TUI prints), `derived`,
-  `idle_s`, `doing`, `command` and `command_age_s` per agent,
+  `idle_s`, `doing`, `activity` (schema 13), the running-long
+  verdict `long` with its `typical_s` (schema 13),
+  `command` and `command_age_s` per agent,
   `state` (which may read `stale`, read but never printed: `stale`
   and `stalled` stay under the section 2.5 ban),
   `fleet_header.stale_s` when the snapshot stamps it (the
@@ -396,16 +525,17 @@ The never-derive rule, enforced there:
   `agentStatus` classifier: T0 moves that decision to the server
   once, and both clients print the word it sends. It never counts
   what the server did not send: the Running now title counts the
-  listed (server-sent) agent rows, and role tallies will come from
-  `agents_summary` in the Agents screen, never from row counting.
+  listed (server-sent) agent rows, and the Agents screen reads its
+  role tallies from `agents_summary` and its project tallies from
+  `capacity.by_project`, never from row counting.
 - The schema-13 agent fields travel parsed, and the screen-safe
-  phrase `activity` prints in two places: the Running now `DOING`
-  cell and the agent view doing line (both fall back to the empty
-  dot on older servers). The starter `started_by`, the
+  phrase `activity` prints in three places: the Running now `DOING`
+  cell, the agent view doing line, and the Agents screen DOING column
+  (each falls back to the empty dot on older servers). The starter
+  `started_by`, the
   long-runner verdict `typical_s` and `long`, and the
-  `agents_summary` counts stay parsed but unprinted: the model
-  carries them for the coming Agents screen, which renders them
-  in a follow-up.
+  `agents_summary` counts render on the Agents screen; Running now
+  keeps its current columns and title.
 - Unknown fields are ignored (the additive-only rule in
   `05-dashboard-api.md` section 4), missing fields deserialize
   as null or absent and render as the no-reading wording in
@@ -578,20 +708,24 @@ from the one key table in section 6, rule 3):
 
 | Key | What it does |
 | --- | --- |
-| `q` | back out one level; quit on Home (restores the terminal first) |
+| `q` | back out one level; quit on Home (restores the terminal first); on the Agents screen, back Home |
 | `Ctrl-C` | always quit at once (restores the terminal first) |
+| `a` | open the Agents screen from Home (does nothing on Agents) |
+| `s` | on the Agents screen, cycle the table sort (running longest first, ticket, project, role); the sort label sits in the bottom border |
+| `S` | on the Agents screen, reverse the sort (ties keep snapshot order) |
 | `j`, `k`, Down, Up | move the selection by one row; counts work (`5j`) |
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
-| `Tab`, `Shift-Tab`, `h`, `l` | move pane focus (Needs you, Running now, Peek, Limits) |
-| `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view |
-| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds |
+| `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
+| `Enter` | open what the row names: a needs-you item with an agent row jumps to it first (`Enter open`); an item with no agent row opens the detail view (`Enter details`); a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the full-screen agent view, and an Agents-screen row opens it too (`Esc` there returns to Agents) |
+| `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address; on an agent row, the row's ticket route under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds; a ticketless row flashes instead of copying |
+| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; a missing ref flashes like a missing URL |
 | `Esc` | close overlays, the agent view and the detail view; never quits |
-| `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`) |
+| `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`); on the Agents screen, open the peek below the table (120x40 and up) and pin follow |
 | `za` | fold or unfold the ended rows |
-| `gn`, `ga`, `gp` | jump to Needs you, Running now, Peek (`n` stays `next match` as in vim) |
+| `gn`, `ga`, `gp` | on Home, jump to Needs you, Running now, Peek (`n` stays `next match` as in vim); quiet on the Agents screen, which keeps the one focus |
 | `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match |
-| `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
+| `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:agents`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
 | `r` | refetch the snapshot and the peek now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
 | `?` | help overlay, generated from the same key table as the hint bar |
 
@@ -794,6 +928,15 @@ counts under the verdict):
 └─ ○ 1 ended, za to unfold ────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+Agents screen (`a`, `:agents`): the ruled table from section
+1.3 at 120x40 and 80x24, pinned from the fixture under
+`tui/tests/screens/agents-*.txt` and read against the
+maintainer's table (ticket, project, role, started-by, running,
+title) instead of a drawn mockup. The 80x24 screen drops
+`MODEL`, `DOING` and `STARTED BY` by the section 1.3 order and
+keeps the sort, the folded ended line and the hint bar; under 60
+columns the rows go two-line.
+
 Help overlay (`?`, generated from the key table, same source as
 the hint bar):
 
@@ -970,7 +1113,11 @@ math and the ASCII map), #1404 (the Home ledger layout on the
 helper, re-blessing the home, search and goto screens), #1405
 (the narrow widths and `--plain`: stacked tables, two-line
 rows, the Limits overlay). The Decision detail and answer
-tickets build on the detail line next.
+tickets build on the detail line next. The Agents screen
+(#1541) builds on the helper in its own module, touching the
+Home layout as little as possible: the table, its sort, the
+`a` / `:agents` entry, `--plain agents`, the screens and this
+doc.
 
 - **T0 (Python, the status word).** The server sends one status
   word per agent row: `snapshot` gains the `running` / `quiet` /

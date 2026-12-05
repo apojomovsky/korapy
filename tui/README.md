@@ -10,6 +10,27 @@ for the help overlay.
 
 ## Keys
 
+The Agents screen:
+
+- `a` opens the Agents screen from Home (`:agents` does the same):
+  one ruled table of every agent with its ticket, project, role,
+  starter, running time, model, doing and title, grouped by status
+  with a divider and a count per group. Rows sort by running time
+  longest first; `s` cycles the sort, `S` reverses it, and the
+  bottom border names the sort. `Esc` and `q` go back Home, never
+  quitting. `Enter` opens the per-agent view for the row, `p`
+  opens the peek below the table (120x40 and up) and pins follow,
+  `y` yanks the row's ticket URL and `Y` yanks its reference
+  (`repo#n`), `za` folds the ended rows, and
+  `/` searches ticket, title, role, project and started-by. A
+  detail line at the foot of the table follows the selection;
+  zero agents reads `No agents running.` plus the `Next starts`
+  list. Under 60 columns each row becomes two lines.
+  `korapy-tui --plain agents` prints the same table once with
+  lowercase heads, columns padded to the widest cell, group
+  dividers and uncut values, for pasting
+  into a chat. `korapy-tui agents` opens the table instead of Home.
+
 Search and the command line:
 
 - `/` starts incremental search, `Enter` keeps the query, `n` / `N`
@@ -30,7 +51,8 @@ Search and the command line:
 
 - `--plain` (or a stdout that is not a tty) prints the Home view once
   as plain lines, with no hint bar, and exits: 0 with data, 3 when
-  the server is unreachable.
+  the server is unreachable. `--plain agents` prints the Agents
+  table instead, with lowercase heads and uncut values.
 - `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
   `TERM=linux` falls back to it automatically. The fallback resolves
   once at startup, alongside the theme and the colour depth.
@@ -56,7 +78,15 @@ Search and the command line:
 
 `y` on a needs-you row (or on its detail view) copies the shown
 ticket URL: the server-sent ticket URL when one reads, else the
-dashboard URL under the polled address. Inside tmux (`$TMUX`
+dashboard URL under the polled address. On an agent row (the
+Agents screen, the Home Running-now focus, or the agent view)
+`y` copies the dashboard address for the row's ticket under the
+polled address instead. `Y` copies the reference (`repo#n`)
+wherever a ticket reads: the needs-you cursor's (or the detail
+view's) ref, else the selected agent row's. A ticketless row
+(or a missing ref) flashes `nothing to yank: this item names no
+link` instead of copying.
+Inside tmux (`$TMUX`
 set and non-empty) the URL is piped into `tmux load-buffer -w -`
 on stdin on a worker thread, so tmux owns the clipboard write
 without ever freezing keys; that route works with the stock
@@ -88,7 +118,7 @@ Every flag, as `korapy-tui --help` prints:
 ```text
 korapy-tui: the read-only terminal dashboard for `korapy serve`
 
-Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]
+Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents]
                    [--theme dark|light|auto] [--color auto|16|256|truecolor]
                    [--no-saved-copy] [--verbose] [--version] [--help]
 
@@ -97,7 +127,10 @@ Flags:
   --poll-s SECS     snapshot poll interval in seconds (default 5)
   --connect-timeout-s SECS  connect timeout in seconds (default 3)
   --read-timeout-s SECS    read timeout in seconds (default 5)
-  --plain           print Home once as plain lines and exit
+  --plain           print once as plain lines and exit (Home, or the
+                    agents table with `agents`)
+  agents            open the Agents screen instead of Home (with
+                    `--plain`, print its table and exit)
   --ascii           use the ASCII glyph set
   --theme dark|light|auto
                     pick the theme (default auto)

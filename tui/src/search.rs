@@ -66,6 +66,8 @@ pub enum Command {
     Theme(String),
     /// `:ascii`: switch to the ASCII glyph set.
     Ascii,
+    /// `:agents`: open the Agents screen.
+    Agents,
     /// `:help`: open the help overlay.
     Help,
     /// A go-to query (`:42`, `:repo-a#41`): jump to that ticket.
@@ -92,14 +94,17 @@ fn need_haystack(item: &crate::model::NeedsYouItem) -> String {
 
 /// Lowercased haystack for one agent row, built from the cleaned,
 /// displayed text: the server-sent status word the cell prints, the
-/// ticket ref and the role. The id is not displayed and not
-/// searched; the run time changes every second and is not searched
-/// either.
+/// ticket ref, the project, the role, the starter word and the
+/// title. The id is not displayed and not searched; the run time
+/// changes every second and is not searched either.
 fn agent_haystack(row: &crate::model::AgentRow) -> String {
     [
         crate::render::clean(crate::home::row_status(row)),
         crate::render::clean(&crate::home::ticket_ref(row)),
+        crate::render::clean(row.project.as_deref().unwrap_or("")),
         crate::render::clean(row.role.as_deref().unwrap_or("")),
+        crate::agents_view::resolve_started_by(row.started_by.as_deref(), row.id.as_deref()),
+        crate::render::clean(row.title.as_deref().unwrap_or("")),
     ]
     .join(" ")
     .to_lowercase()
@@ -234,6 +239,9 @@ pub fn parse_command(input: &str) -> Command {
     }
     if text == "ascii" {
         return Command::Ascii;
+    }
+    if text == "agents" {
+        return Command::Agents;
     }
     if text == "help" {
         return Command::Help;
@@ -516,6 +524,77 @@ mod tests {
     }
 
     #[test]
+    fn agents_match_on_project_and_starter_word() {
+        let doc = Snapshot {
+            agents: Some(Section::Data(vec![
+                AgentRow {
+                    id: Some("hand-3".to_string()),
+                    project: Some("proj-hand".to_string()),
+                    repo: Some("repo-a".to_string()),
+                    number: Some(41),
+                    role: Some("worker".to_string()),
+                    status: Some("running".to_string()),
+                    ..Default::default()
+                },
+                AgentRow {
+                    id: Some("agent-9".to_string()),
+                    project: Some("proj-loop".to_string()),
+                    repo: Some("repo-b".to_string()),
+                    number: Some(7),
+                    role: Some("worker".to_string()),
+                    status: Some("running".to_string()),
+                    ..Default::default()
+                },
+            ])),
+            ..Default::default()
+        };
+        assert_eq!(
+            matches_for(Some(&doc), "proj-hand", true),
+            vec![Hit::Agent("hand-3".to_string())],
+            "the ticket's project is searchable"
+        );
+        assert_eq!(
+            matches_for(Some(&doc), "hand", true),
+            vec![Hit::Agent("hand-3".to_string())],
+            "the starter word is searchable"
+        );
+        assert_eq!(
+            matches_for(Some(&doc), "mystery", true),
+            Vec::new(),
+            "an unknown starter matches no row"
+        );
+    }
+
+    #[test]
+    fn the_server_starter_word_is_searchable_over_the_prefix() {
+        // A hand launch under a loop-shaped id answers to "hand",
+        // the snapshot's word, not the prefix the id suggests.
+        let doc = Snapshot {
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some("agent-a9".to_string()),
+                project: Some("proj-a".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                started_by: Some("hand".to_string()),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        };
+        assert_eq!(
+            matches_for(Some(&doc), "hand", true),
+            vec![Hit::Agent("agent-a9".to_string())],
+            "the server starter word matches over the id prefix"
+        );
+        assert_eq!(
+            matches_for(Some(&doc), "loop", true),
+            Vec::new(),
+            "the misleading prefix word matches nothing"
+        );
+    }
+
+    #[test]
     fn matching_hides_nothing_and_keeps_snapshot_order() {
         let before: Vec<_> = home::agent_rows(&doc(), true)
             .iter()
@@ -601,6 +680,8 @@ mod tests {
         );
         assert_eq!(parse_command("ascii"), Command::Ascii);
         assert_eq!(parse_command("help"), Command::Help);
+        assert_eq!(parse_command("agents"), Command::Agents);
+        assert_eq!(parse_command(":agents"), Command::Agents);
         assert_eq!(
             parse_command("42"),
             Command::GoTo("42".to_string()),

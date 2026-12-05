@@ -37,4 +37,4 @@ Is the dashboard server running, or the SSH tunnel up?
 
 
 
-q quit Tab panes j/k move y yank / search : command ? help
+q quit Tab panes a agents j/k move y yank / search : command ? help

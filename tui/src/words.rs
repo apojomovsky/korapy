@@ -290,6 +290,19 @@ pub const NO_TICKET: &str = "no ticket";
 /// The role fallback when a row names none (the web's running-row
 /// fallback, reused verbatim).
 pub const ROLE_NOT_RECORDED: &str = "role not recorded";
+/// The project fallback when a row names no ticket project: an agent
+/// on an unknown ticket is never grouped under a guessed name.
+pub const NO_PROJECT: &str = "no project";
+/// The Agents screen title: the ruled table of every agent.
+pub const AGENTS_SCREEN_TITLE: &str = "Agents";
+/// The empty Agents screen: no live, lost, failed or ended row reads.
+pub const NO_AGENTS_RUNNING: &str = "No agents running.";
+/// The hint-bar word for the key opening the Agents screen.
+pub const AGENTS_WORD: &str = "agents";
+/// The hint-bar word for the key cycling the Agents sort.
+pub const SORT_WORD: &str = "sort";
+/// The hint-bar word for the keys leaving the Agents screen for Home.
+pub const HOME_WORD: &str = "home";
 /// The needs-you fallback when the section failed to build (the
 /// web's needs-section fallback, reused verbatim).
 pub const LIST_FAILED: &str = "The list failed to build.";

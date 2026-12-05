@@ -264,6 +264,21 @@ pub fn ticket_ref(row: &AgentRow) -> String {
     }
 }
 
+/// The dashboard URL for one agent row: the ticket route under the
+/// polled server address, built from the row's repo and number.
+/// `None` with no ticket: the screen flashes instead of yanking an
+/// invented address. The TUI never builds forge URLs itself; the
+/// dashboard address is the only URL it can show or yank.
+pub fn agent_link_for(snapshot: Option<&Snapshot>, id: &str, addr: &str) -> Option<String> {
+    let row = crate::peek::row_for_id(snapshot, id)?;
+    let repo = crate::render::clean(row.repo.as_deref().unwrap_or(""));
+    if repo.is_empty() {
+        return None;
+    }
+    let number = row.number?;
+    Some(words::dashboard_url(addr, &format!("#/t/{repo}/{number}")))
+}
+
 /// The head line for one needs-you item: glyph, kind title in title
 /// words, ref, title and age, every part cleaned. An unknown kind
 /// renders under its own cleaned text, never an invented word and
@@ -4185,7 +4200,7 @@ pub fn home_plain_lines_at_width(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::hint_bar;
+    use crate::keys::hint_text;
     use crate::layout::Pane;
     use std::path::PathBuf;
 
@@ -7186,7 +7201,7 @@ mod tests {
         .join("\n");
         assert!(shown.contains("every version 1 key"), "got {shown:?}");
         assert!(shown.contains("refetch"), "got {shown:?}");
-        assert!(shown.contains(&hint_bar(state.focus, Some(words::DETAILS_WORD))));
+        assert!(shown.contains(&hint_text(state.focus, 80, Some(words::DETAILS_WORD))));
         on_action(
             &mut state,
             &mut selected,
@@ -7728,7 +7743,7 @@ mod tests {
                 "width {width}: snapshot order, got {running:?}"
             );
             assert!(
-                text.contains(&hint_bar(state.focus, Some(words::OPEN_WORD))),
+                text.contains(&hint_text(state.focus, width, Some(words::OPEN_WORD))),
                 "width {width}: hint bar, got {text:?}"
             );
             let frame = home_frame(

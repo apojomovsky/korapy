@@ -21,4 +21,4 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 |                                          |   disk         The state disk is~ |
 |                                          | 4 of 50 starts today              |
 += - 1 ended, za to unfold  +1 more =======+-----------------------------------+
-q quit Tab panes j/k move Enter open za fold / search : command r refetch ? help
+q quit Tab panes a j/k move Enter open za fold / search : command ? help
