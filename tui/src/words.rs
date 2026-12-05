@@ -245,6 +245,14 @@ pub fn more_above(count: usize) -> String {
 pub fn more_above_below(above: usize, below: usize) -> String {
     format!("{above} above, {below} below")
 }
+/// The one-line hidden-rows marker for a T2 list footer: `+N more`
+/// naming every hidden row in one short line, so a windowed list
+/// names its hidden rows even where the bottom border already
+/// carries the fold label. The count covers windowed-out rows plus
+/// folded-ended rows, so the folded line reads as hidden too.
+pub fn more_hidden(count: usize) -> String {
+    format!("+{count} more")
+}
 /// The empty-fleet next-start list head in Running now (design 1.1):
 /// an empty fleet still names what comes next from `plan.next`.
 pub const NEXT_STARTS: &str = "Next starts";
@@ -1137,6 +1145,8 @@ mod tests {
         assert_eq!(ended_fold_label(2, true), "- 2 ended, za to unfold");
         assert_eq!(more_below(1), "1 more below");
         assert_eq!(more_above(2), "2 more above");
+        assert_eq!(more_hidden(1), "+1 more");
+        assert_eq!(more_hidden(4), "+4 more");
         assert_eq!(strip_sep(false), " \u{2502} ");
         assert_eq!(strip_sep(true), " | ");
     }
