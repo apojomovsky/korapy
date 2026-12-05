@@ -159,7 +159,9 @@ class NextDocumentServing(NextCase):
 
     def test_each_asset_returns_table_bytes_with_security_headers(self):
         server = self.start_server(self.trivial_doc)
-        for name in ("app.js", "home.js", "words.js", "tokens.css", "components.css", "theme.js"):
+        # Every shipped asset, index.html aside (it answers /next):
+        # a file in the table but missing here could 404 or mistype.
+        for name in [n for n in NEXT_FILES if n != "index.html"]:
             status, headers, body = self.fetch(server, "GET", f"/ui/next/{name}")
             self.assertEqual(status, 200, name)
             self.assertEqual(body, next_bytes(name), name)
@@ -251,7 +253,9 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertNotIn("https://", text, name)
 
     def test_snapshot_now_is_the_only_clock_in_next_js(self):
-        for name in ("app.js", "home.js", "words.js"):
+        # Every shipped script: a Date.now() in a file this loop
+        # skips would read the wall clock instead of the snapshot.
+        for name in [n for n in NEXT_FILES if n.endswith(".js")]:
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn("Date.now()", text, name)
         app = next_bytes("app.js").decode("utf-8")
@@ -346,7 +350,9 @@ class NextSourceDiscipline(unittest.TestCase):
         # so must turning the single token read into a write.
         found = set()
         direct = {}
-        for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js", "index.html"):
+        # Every shipped file: a key or call site in a file this loop
+        # skips would read or write storage behind this guard.
+        for name in NEXT_FILES:
             text = next_bytes(name).decode("utf-8")
             found.update(re.findall(r"korapy\.[A-Za-z_]+", text))
             for method, arg in re.findall(
@@ -374,7 +380,9 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertEqual(len(scripts), 2)
         theme, app = scripts
         self.assertIn('src="/ui/next/theme.js"', theme)
-        self.assertNotIn("type=", theme)
+        self.assertIsNone(
+            re.search(r"\btype\s*=", theme, re.IGNORECASE), "the theme script must block: no type"
+        )
         # A deferred theme script runs after first paint, flashing
         # stored-dark users with the light theme it exists to prevent.
         self.assertIsNone(
@@ -393,9 +401,15 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertLess(text.find('<script src="/ui/next/theme.js"'), body_start)
         for match in re.finditer(r"<script\b[^>]*>(.*?)</script>", text, re.S):
             self.assertEqual(match.group(1).strip(), "")
-        self.assertNotIn("<style", text)
-        self.assertNotIn("style=", text)
-        self.assertIsNone(re.search(r"\son\w+\s*=", text))
+        self.assertIsNone(
+            re.search(r"<style", text, re.IGNORECASE), "no inline style element in the shell"
+        )
+        self.assertIsNone(
+            re.search(r"style=", text, re.IGNORECASE), "no inline style attribute in the shell"
+        )
+        self.assertIsNone(
+            re.search(r"\son\w+\s*=", text, re.IGNORECASE), "no inline handler in the shell"
+        )
 
     def test_stylesheets_load_before_the_theme_script(self):
         text = next_bytes("index.html").decode("utf-8")
@@ -454,6 +468,11 @@ class NextSourceDiscipline(unittest.TestCase):
         # out of this exact equality).
         nav_ids = re.findall(r'data-view="([^"]+)"', shell)
         self.assertEqual(sorted(set(nav_ids)), sorted(view_id for view_id, _, _ in entries))
+        # Reverse, titles side: a key added to the placeholderView
+        # titles map but not to VIEWS must fail too. "ticket" is the
+        # one documented extra: a detail route with a parseRoute
+        # branch and a PLACEHOLDERS line, but no nav entry and no
+        # VIEWS row.
         titles_map = re.search(r"const titles = \{(.*?)\};", titles, re.S)
         self.assertIsNotNone(titles_map, "the placeholderView titles map")
         assert titles_map is not None
@@ -461,6 +480,26 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertEqual(
             sorted(title_ids),
             sorted([view_id for view_id, _, _ in entries] + ["ticket"]),
+        )
+        # Reverse, routes side: a branch for a view outside the known
+        # set must fail too. "#/log" delegates to parseLogQuery, so
+        # "log" lives there, not in this body; "ticket" and "agent"
+        # are detail routes with no nav entry and no VIEWS row.
+        route_views = re.findall(r'view:\s*"([^"]+)"', routes)
+        self.assertEqual(sorted(set(route_views)), ["agent", "home", "limits", "ticket", "tickets"])
+        log_query = function_body(app, "parseLogQuery")
+        self.assertIn('view: "log"', log_query)
+        # Reverse, hashes side: a hash added to parseRoute but not to
+        # VIEWS must fail too. "#" is the empty-hash edge, #needs,
+        # #running and #ended are legacy home aliases, and #/t/ and
+        # #/a/ are the detail routes with no VIEWS row.
+        route_hashes = re.findall(r'"(#[^"]*)"', routes)
+        self.assertEqual(
+            sorted(set(route_hashes)),
+            sorted(
+                ["#", "#/", "#/tickets", "#/limits", "#/log", "#/t/", "#/a/"]
+                + ["#needs", "#running", "#ended"]
+            ),
         )
         keys = re.search(r"export const KEYS = \[(.*?)\];", app, re.S)
         self.assertIsNotNone(keys, "the KEYS table")

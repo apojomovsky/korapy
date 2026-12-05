@@ -333,10 +333,11 @@ than the pass, the reader is the one that is off.
   the same layers through the same resolver. A `[[repo]]` entry
   setting one of these keys is a configuration error (exit 4): the
   pass never reads the repo layer there. A ticket's priority class
-  resolves through one rule (`tracker.priority_class`): a
-  `priority:<class>` label wins, else a bare `low` label reads as
-  class `low`, else the class is empty; `doctor` warns on a ticket
-  carrying both a bare `low` and a different `priority:*` label.
+  resolves through one rule (`tracker.priority_class`): the board
+  rank in `extra` wins when set, else a `priority:<class>` label
+  wins, else a bare `low` label reads as class `low`, else the class
+  is empty; `doctor` warns on a ticket carrying both a bare `low`
+  and a different `priority:*` label.
 - Per project (host, then the project's ops root, which wins):
   `drive.sync_order`, `drive.area_prefix`,
   `drive.area_hold_until_merged`, `drive.area_fail_open`.
