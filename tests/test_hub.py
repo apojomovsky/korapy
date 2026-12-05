@@ -366,6 +366,13 @@ class LoopbackHostTest(ServerCase):
         self.assertEqual(status, 405)
         self.assertEqual(payload, {"error": "hub v1 takes GET and POST only"})
 
+    def test_connect_with_loopback_host_is_405(self):
+        status, payload = self.raw_host_call(
+            "CONNECT", "/v1/version", host=f"127.0.0.1:{self.port}"
+        )
+        self.assertEqual(status, 405)
+        self.assertEqual(payload, {"error": "hub v1 takes GET and POST only"})
+
 
 class ClaimRouteTest(ServerCase):
     def test_grant_returns_the_receipt_with_epoch_one(self):
