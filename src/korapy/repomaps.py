@@ -14,6 +14,24 @@ from collections.abc import Mapping
 from korapy import settings, syncli
 
 
+def resolved_entries(resolved, root):
+    """The already-resolved entries for one registry root. Pure.
+
+    The one lookup for a pass's shared `resolved` map (`{root:
+    {name: (tracker repo, operators)}}`): a root with no entry is a
+    SettingsError naming the root, never a silent empty map or a bare
+    KeyError, so the pass refuses with exit 4 instead of joining
+    against a guess. Every reader of the shared map goes through
+    here, so the four sites cannot drift apart again.
+    """
+    try:
+        return resolved[root]
+    except KeyError:
+        raise settings.SettingsError(
+            f"{root}: no resolved [[repo]] entries for this root"
+        ) from None
+
+
 def production_repo_maps(registered, *, git=None, resolved=None):
     """`{project name: {short [[repo]] name: tracker repo}}` over the roots.
 
@@ -42,12 +60,7 @@ def production_repo_maps(registered, *, git=None, resolved=None):
         if resolved is None:
             shorts = syncli.root_short_map(project.root, git)
         else:
-            try:
-                entries = resolved[project.root]
-            except KeyError:
-                raise settings.SettingsError(
-                    f"{project.root}: no resolved [[repo]] entries for this root"
-                ) from None
+            entries = resolved_entries(resolved, project.root)
             shorts = {name: tracker_repo for name, (tracker_repo, _ops) in entries.items()}
         maps[project.name] = shorts
     return maps

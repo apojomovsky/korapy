@@ -1353,6 +1353,24 @@ class BoardCallerDefaultTest(unittest.TestCase):
     across two tags; these pin each default the call sites rely on.
     """
 
+    def test_paced_rest_default_tags_board(self):
+        from korapy.github import board as boardmod
+        from korapy.github import gh
+
+        seen = {}
+
+        def paced(args, **kwargs):
+            seen.update(kwargs)
+            return "[]"
+
+        rest = boardmod._paced_rest(
+            lambda args, **kwargs: self.fail("the paced runner owns the call"),
+            FakePacer(),
+        )
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=paced):
+            rest(["api", "repos/acme/app/issues"])
+        self.assertEqual(seen.get("caller"), "board")
+
     def test_two_alias_default_tags_board(self):
         from korapy.github import board as boardmod
         from korapy.github import gh

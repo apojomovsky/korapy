@@ -1955,9 +1955,10 @@ class RoleConstantsAgreeTest(unittest.TestCase):
     """Facts the shim repeats have one owner; the copies agree by test."""
 
     def test_role_names_match_prompts(self):
-        from korapy import prompts
+        from korapy import prompts, reviewrecord
 
         self.assertEqual(ghshim.REVIEWER_ROLE, "reviewer")
+        self.assertEqual(ghshim.REVIEWER_ROLE, reviewrecord.REVIEWER_ROLE)
         self.assertIn(ghshim.REVIEWER_ROLE, prompts.ROLES)
         self.assertEqual(ghshim.DEFAULT_ROLE, prompts.DEFAULT_ROLE)
         self.assertEqual(set(ghshim.AGENT_ROLES), set(prompts.ROLES))
