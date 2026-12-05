@@ -37,16 +37,20 @@ Search and the command line:
   A zero-width-joiner family emoji measures 2 columns in display
   width but some terminals draw 4, so its row can drift;
   `--ascii` is the way out.
-- `--theme dark|light|auto` picks the theme (`auto` reads
-  `COLORFGBG`, defaulting to dark). The theme really recolors the
-  screen: status hues, the focused title and the needs-you rows
-  draw in the theme's foreground tokens, running and the selection
-  in the accent. `NO_COLOR` (when set and non-empty; an empty one
-  does not disable colour) drops colour entirely; the meaning stays
-  carried by glyphs, words, bold and reverse. `COLORTERM=truecolor`
-  or `24bit` is truecolor, anything else is the 256 palette.
-  Nothing is persisted: every launch re-reads the flag and the
-  environment.
+- `--color auto|16|256|truecolor` picks the colour depth
+  (default `auto`: the 16 named colours, following the user's
+  terminal theme; `truecolor` on `COLORTERM=truecolor` or `24bit`).
+  Body text is the terminal default foreground, never forced, and
+  the screen paints per cell: the glyph plus kind word in the tone,
+  counts bold in theirs. `NO_COLOR` (when set and non-empty; an
+  empty one does not disable colour) drops colour entirely; the
+  meaning stays carried by glyphs, words, bold and reverse.
+- `--theme dark|light|auto` picks the theme at truecolor and 256
+  (`auto` reads `COLORFGBG`, then asks the terminal with an OSC 11
+  background query, defaulting to dark). Nothing is persisted:
+  every launch re-reads the flags and the environment. The `?`
+  help overlay ends with the detected line (`colour: 16 (COLORTERM
+  unset), theme dark`).
 
 ## Copying
 
@@ -84,8 +88,8 @@ Every flag, as `korapy-tui --help` prints:
 korapy-tui: the read-only terminal dashboard for `korapy serve`
 
 Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]
-                   [--theme dark|light|auto] [--no-saved-copy] [--verbose]
-                   [--version] [--help]
+                   [--theme dark|light|auto] [--color auto|16|256|truecolor]
+                   [--no-saved-copy] [--verbose] [--version] [--help]
 
 Flags:
   --addr HOST:PORT  the loopback server to poll (default 127.0.0.1:8420)
@@ -96,6 +100,9 @@ Flags:
   --ascii           use the ASCII glyph set
   --theme dark|light|auto
                     pick the theme (default auto)
+  --color auto|16|256|truecolor
+                    colour depth (default auto: 16 named colours,
+                    truecolor on COLORTERM=truecolor or 24bit)
   --no-saved-copy   never read or write the saved copy
   --verbose         one debug line per ignored saved copy
   --version         print the crate version and the built-for pair
