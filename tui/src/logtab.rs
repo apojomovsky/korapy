@@ -220,9 +220,9 @@ pub struct TimelineTarget {
 /// tab says `taken by a worker`, never the claim word. Covers every
 /// phrasing `timeline.build_timeline` emits today (`claimed by X`,
 /// `claimed`, `not claimed yet`, `claim released`, `gave up, claim
-/// released`); anything else passes through, and the banned-word
-/// test pins the full list so a new server phrasing fails loudly
-/// instead of reaching the screen.
+/// released`); anything else falls back to a closed rewording, so a
+/// future server phrasing still loses the claim word instead of
+/// reaching the screen.
 pub fn reword_claimed(text: &str) -> String {
     if text == "claimed" {
         return "taken by a worker".to_string();
@@ -233,17 +233,50 @@ pub fn reword_claimed(text: &str) -> String {
     if let Some(rest) = text.strip_prefix("claimed by ") {
         return format!("taken by a worker, started by {rest}");
     }
-    text.replace("gave up, claim released", "gave up, worker released")
-        .replace("claim released", "worker released")
+    let out = text
+        .replace("gave up, claim released", "gave up, worker released")
+        .replace("claim released", "worker released");
+    let out = replace_ci(&out, "claimed", "taken");
+    replace_ci(&out, "claim", "take")
+}
+
+/// Replace an ASCII needle case-insensitively with a fixed
+/// replacement, so a residual server phrasing (`claim pending`,
+/// `re-claimed`, capitalised `Claimed`) still loses the claim word
+/// instead of passing through to the screen.
+fn replace_ci(haystack: &str, needle: &str, replacement: &str) -> String {
+    let hay = haystack.as_bytes();
+    let want = needle.as_bytes();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0;
+    while i + want.len() <= hay.len() {
+        let hits = hay[i..i + want.len()]
+            .iter()
+            .zip(want.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b);
+        if hits {
+            out.push_str(replacement);
+            i += want.len();
+        } else {
+            let next = haystack[i..].chars().next().expect("char boundary holds");
+            out.push(next);
+            i += next.len_utf8();
+        }
+    }
+    out.push_str(&haystack[i..]);
+    out
 }
 
 /// Parse a `repo#number` reference; anything else reads `None`.
+/// Split in `words::ticket_parts` (the one place splitting ticket
+/// refs), with the popup and `--plain log` entry policy on top: the
+/// repo names no whitespace and carries no extra `#`, and the number
+/// is never zero.
 pub fn parse_ref(text: &str) -> Option<(String, u64)> {
-    let (repo, number) = text.split_once('#')?;
-    if repo.is_empty() || repo.contains(char::is_whitespace) {
+    let (repo, number) = crate::words::ticket_parts(text)?;
+    if repo.is_empty() || repo.contains(char::is_whitespace) || repo.contains('#') {
         return None;
     }
-    let number: u64 = number.parse().ok()?;
     if number == 0 {
         return None;
     }
@@ -1666,6 +1699,28 @@ mod tests {
     }
 
     #[test]
+    fn unlisted_claim_phrasings_still_lose_the_claim_word() {
+        // The fallback is closed: a future server phrasing reaches
+        // the screen reworded, never with the claim word.
+        for text in [
+            "claim pending",
+            "Claim pending",
+            "CLAIM PENDING",
+            "claim holding for review",
+            "re-claimed",
+            "Claimed",
+            "Claimed by worker 1",
+            "worker 1 claims the ticket",
+        ] {
+            let out = reword_claimed(text);
+            assert!(
+                !out.to_lowercase().contains("claim"),
+                "claim word survives in {out:?} from {text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn timeline_server_phrasings_carry_no_banned_word() {
         // Every claim phrasing `build_timeline` emits, through the
         // timeline ladder and the events list.
@@ -1734,6 +1789,36 @@ mod tests {
         assert_eq!(parse_ref("repo-a42"), None);
         assert_eq!(parse_ref("repo-a#0"), None);
         assert_eq!(parse_ref("#42"), None);
+    }
+
+    #[test]
+    fn ref_parsing_agrees_with_ticket_parts() {
+        // The split lives in `words::ticket_parts`; `parse_ref`
+        // only adds the entry policy, so canonical and broken refs
+        // read the same through both, and only the policy cases
+        // diverge on purpose.
+        for text in [
+            "repo-a#42",
+            "my-org/my-repo#12",
+            "repo-a42",
+            "#42",
+            "repo-a#",
+            "repo-a#x",
+            "a#b#c",
+            "deps:example-tool",
+            "",
+        ] {
+            assert_eq!(
+                parse_ref(text),
+                crate::words::ticket_parts(text).map(|(repo, number)| (repo.to_string(), number)),
+                "drift on {text:?}",
+            );
+        }
+        // The stricter entry policy: a nonzero number, no
+        // whitespace in the repo, no extra `#`.
+        for text in ["repo-a#0", " repo-a#42", "repo-a #42", "a#1#2"] {
+            assert_eq!(parse_ref(text), None, "entry policy slips on {text:?}");
+        }
     }
 
     #[test]
