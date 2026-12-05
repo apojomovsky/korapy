@@ -211,6 +211,8 @@ class GuideTest(unittest.TestCase):
         flat = " ".join(self.text.split())
         for snippet in (
             "The shipped service also starts the failure reporter through `OnFailure=`",
+            "so a loop that keeps failing records a failed-pass episode "
+            "even when the loop cannot report itself",
             "Units installed before that reporter existed still "
             "start passes but never report their failures",
             "`korapy doctor` warns on the `drive-timer` row, and a reinstall fixes it",
