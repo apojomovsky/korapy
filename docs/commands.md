@@ -122,7 +122,9 @@ the suite).
 only GET requests, never opens a browser, and quits from Home with
 `q`, except the `y` copy path named in section 2.1. `korapy-tui agents`
 opens the Agents screen instead of Home; with `--plain` it prints the
-Agents table and exits. The full key map
+Agents table and exits. `korapy-tui --plain peek` prints the
+selected agent's peek pane rows once (the same laid-out rows, no
+box) and exits. The full key map
 lives in the design doc's section 3; these
 rows name the keys that act on a ticket:
 
@@ -139,15 +141,17 @@ The flags are `--addr HOST:PORT` (default `127.0.0.1:8420`),
 `--version` and `--help`; the same list
 with defaults lives in [`tui/README.md`](../tui/README.md)'s Flags
 section, which `--help` also prints. `--plain` (or a non-tty stdout)
-prints Home once and exits: 0 with data or on the API-major refusal
-line, 3 when the server is unreachable or the token is wrong, 4 on a
-usage error.
+prints Home once and exits (the Agents table with `agents`, the
+selected agent's peek rows with `peek`): 0 with data or on the
+API-major refusal line, 3 when the server is unreachable or the token
+is wrong, 4 on a usage error.
 
 Startup flags: `korapy-tui --help` prints the full list. `--addr HOST:PORT`
 names the loopback server to poll (default `127.0.0.1:8420`; a non-loopback
 address is refused), `--poll-s SECS` sets the snapshot poll interval in
-seconds (default `5`), `--plain` prints Home once as plain lines and exits,
-`--ascii` uses the ASCII glyph set, `--theme dark|light|auto` picks the theme
+seconds (default `5`), `--plain` prints Home once as plain lines and exits
+(the Agents table with `agents`, the selected agent's peek rows with
+`peek`), `--ascii` uses the ASCII glyph set, `--theme dark|light|auto` picks the theme
 (default `auto`), `--color auto|16|256|truecolor` picks the colour depth
 (default `auto`), and `--version` prints the crate version and the built-for
 pair. Startup exits 0 on success (including `--help`, `--version`, and a

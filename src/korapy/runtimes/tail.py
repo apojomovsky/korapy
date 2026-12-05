@@ -62,6 +62,69 @@ _MUSE_TEXT = {
     "run.terminal.completed": "text",
 }
 
+#: Record types whose text is one streamed fragment of the visible
+#: reply, not a complete line. `render` still shows each fragment
+#: alone (per-record lines for `korapy tail`); the peek joins each
+#: maximal run of fragments into a single line instead, so a long
+#: reply cannot flood its bounded window one fragment per line.
+FRAGMENT_TYPES = frozenset({"run.output.delta"})
+
+#: The peek row kinds: the agent's own words, a tool call (whose kind
+#: is the tool's own name), a tool result, a failing result, and a
+#: diagnosed-unparseable record. The peek pane shows the kind word in
+#: its own column, so `unknown` never stands in for a real entry: it
+#: reads only here, with the reason as the text.
+SAYS = "says"
+RESULT = "result"
+ERROR = "error"
+UNKNOWN = "unknown"
+
+#: Tool-result outcomes that read as errors, matched case-insensitively
+#: on the stripped outcome: anything else (including a missing outcome)
+#: reads as a plain result.
+ERROR_OUTCOMES = frozenset({"error", "failed", "failure"})
+
+#: Why one record reads `unknown`: never JSON, JSON but not an object,
+#: or an object of neither known shape. Fixed strings, never echoed
+#: record bytes, so a corrupt line cannot leak a path or a token.
+NOT_JSON = "not JSON"
+NOT_A_RECORD = "not a record"
+UNKNOWN_SHAPE = "unknown record shape"
+
+
+def fragment_text(entry):
+    """The verbatim streamed fragment of one fragment record, else None.
+
+    Only records in FRAGMENT_TYPES with a non-empty string payload
+    text count: the text key comes from the one `_MUSE_TEXT` table,
+    so the two can never disagree, and even a whitespace-only
+    fragment counts (it can join two words), so blankness is judged
+    on the joined span, not here. Anything else is not a fragment,
+    so the peek renders it through `render` as usual.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("payload_type") not in FRAGMENT_TYPES:
+        return None
+    key = _MUSE_TEXT.get(entry["payload_type"])
+    if key is None:
+        return None
+    text = _dict(entry.get("payload")).get(key)
+    return text if isinstance(text, str) and text else None
+
+
+def render_fragments(fragments):
+    """Display lines for joined streamed fragments: 0 or 1 line.
+
+    The concatenation one-lines exactly like a single delta record,
+    so the peek fold and the tail renderer shorten the same way. An
+    empty or all-blank span shows nothing.
+    """
+    if not fragments:
+        return []
+    text = _one_line("".join(fragments))
+    return ["   " + text] if text else []
+
 
 def _render_tool_result(payload):
     """One `tool.result` record: `-> <tool> | <outcome>`, collapsed to one line.
@@ -98,6 +161,107 @@ def _render_muse(entry):
     if text is None:
         return []
     return ["   " + _one_line(text)]
+
+
+def _result_kind(outcome):
+    """`ERROR` for a failing tool-result outcome, else `RESULT` (pure).
+
+    The outcome is the stream's own word, matched case-insensitively
+    on the stripped text; a missing or unrecognized outcome is a plain
+    result, never an error and never a guess.
+    """
+    if isinstance(outcome, str) and outcome.strip().lower() in ERROR_OUTCOMES:
+        return ERROR
+    return RESULT
+
+
+def _result_kinds(payload):
+    """`(kind, text)` rows for one `tool.result` payload (pure).
+
+    The head row is the one-line `-> <tool> | <outcome>` summary the
+    tail shows, so the two agree; each non-blank output line follows
+    as its own row, so the peek can fold them under the summary with
+    a `+N lines` marker and unfold them in full elsewhere. A record
+    without `correlation_facts` is not a result yet and shows nothing.
+    """
+    facts = _dict(payload.get("correlation_facts"))
+    if not facts:
+        return []
+    tool = facts.get("tool_name") or "tool"
+    outcome = facts.get("outcome") or UNKNOWN
+    rows = [(_result_kind(facts.get("outcome")), _one_line(f"-> {tool} | {outcome}"))]
+    text = payload.get("text")
+    if isinstance(text, str):
+        for raw in text.splitlines():
+            one = _one_line(raw)
+            if one:
+                rows.append((rows[0][0], one))
+    return rows
+
+
+def _kinds_muse(entry):
+    """`(kind, text)` rows for one muse `--json` record (pure).
+
+    Text records read `SAYS`, results read `RESULT` (or `ERROR` for a
+    failing outcome, with their output lines behind the summary), and
+    anything else shows nothing: roster noise, thinking, usage and
+    future record types never split a peek span and never misrender.
+    """
+    if entry["payload_type"] == "tool.result":
+        return _result_kinds(_dict(entry.get("payload")))
+    key = _MUSE_TEXT.get(entry["payload_type"])
+    if key is None:
+        return []
+    text = _text(_dict(entry.get("payload")).get(key))
+    if text is None:
+        return []
+    return [(SAYS, _one_line(text))]
+
+
+def _kinds_omp(entry):
+    """`(kind, text)` rows for one omp session message (pure).
+
+    The agent's text reads `SAYS`; a tool call reads the tool's own
+    name (the `name`, never the intent) with the one-line arguments as
+    its target. Anything but an assistant message shows nothing.
+    """
+    message = _dict(entry.get("message"))
+    if message.get("role") != "assistant":
+        return []
+    content = message.get("content")
+    out = []
+    for item in content if isinstance(content, list) else ():
+        kind = _dict(item).get("type")
+        if kind == "toolCall":
+            args = json.dumps(_dict(item).get("arguments") or {})
+            out.append((_text(item.get("name")) or "tool", _one_line(args)))
+        elif kind == "text" and _text(item.get("text")):
+            out.append((SAYS, _one_line(item["text"])))
+    return out
+
+
+def render_kinds(line):
+    """`(kind, text)` rows for one session line; [] to skip it (pure).
+
+    The peek's structured read: text lines carry their kind (`says`,
+    a tool name, `result`, `error`) and a genuinely unparseable line
+    carries `unknown` with the reason as its text, so the pane can
+    reserve the `unknown` word for real corruption. Blank lines are
+    no record and skip; valid but uninteresting records (roster noise,
+    non-assistant messages, future types) skip too, so they never
+    split a fragment span.
+    """
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return [] if not line.strip() else [(UNKNOWN, NOT_JSON)]
+    if not isinstance(entry, dict):
+        return [(UNKNOWN, NOT_A_RECORD)]
+    if isinstance(entry.get("payload_type"), str):
+        return _kinds_muse(entry)
+    if isinstance(entry.get("message"), dict):
+        return _kinds_omp(entry)
+    return [(UNKNOWN, UNKNOWN_SHAPE)]
 
 
 def show(path, last=None, out=None, offset=0):

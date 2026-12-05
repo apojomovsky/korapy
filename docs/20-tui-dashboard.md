@@ -428,16 +428,23 @@ own ticket.
 The peek document is `{peek: {state, lines, truncated}}`
 (`peek_for_ticket` through the one bounded reader in `peek.py`):
 at most 50 lines and 32 KiB read from the end of the newest
-session file of the ticket and role, each line `{at, text}` with
-the entry's local-offset stamp and the tool call or text
-shortened to one capped line. A missing or unreadable session
-answers 200 with `state: not-available` (the pane states the
-miss, never an empty pane); a peek never answers 404 for a
-missing session, and the TUI never retries in a loop (one fetch
-per selection change or explicit refresh). The TUI strips
-control and escape characters from peek text before rendering,
-so a control byte in agent output can never move the cursor or
-the terminal state.
+session file of the ticket and role, each line `{at, kind, text}`
+with the entry's local-offset stamp, its kind (`says`, a tool
+name, `result`, `error`, or `unknown` for a diagnosed-unparseable
+record) and the one-line text. Streamed text fragments join into
+one `says` line per message; a tool result carries its output
+lines behind the one-line summary so the pane can fold them. A
+missing or unreadable session answers 200 with
+`state: not-available` (the pane states the miss, never an empty
+pane); a peek never answers 404 for a missing session, and the
+TUI never retries in a loop (one fetch per selection change or
+explicit refresh). The TUI strips control and escape characters
+from peek text, stamps and kinds before rendering, so a control
+byte in agent output can never move the cursor or the terminal
+state. The pane lays one entry per event row (`HH:MM:SS`, kind,
+text with wrapped continuations indented), rules between entries,
+folded results (`+N lines`), and the activity-led title in the
+agent view.
 
 Auth: version 1 talks only to a loopback server. On a loopback
 bind the server requires no token: every request must carry a

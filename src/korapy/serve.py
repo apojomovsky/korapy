@@ -1476,19 +1476,31 @@ class _Handler(BaseHTTPRequestHandler):
         for row in kept:
             if isinstance(row, dict):
                 at = row.get("at")
+                kind = row.get("kind")
                 text = row.get("text")
                 lines.append(
                     {
-                        "at": (at if isinstance(at, str) and at else "unknown")[
+                        "at": (at if isinstance(at, str) and at else peek_module.MISSING_STAMP)[
                             : peek_module.STAMP_WIDTH
                         ],
-                        "text": (text if isinstance(text, str) and text else "unknown")[
-                            : peek_module.LINE_WIDTH
-                        ],
+                        "kind": (
+                            kind.strip()
+                            if isinstance(kind, str) and kind.strip()
+                            else peek_module.DEFAULT_KIND
+                        )[: peek_module.KIND_WIDTH],
+                        "text": (
+                            text if isinstance(text, str) and text else peek_module.UNKNOWN_KIND
+                        )[: peek_module.LINE_WIDTH],
                     }
                 )
             else:
-                lines.append({"at": "unknown", "text": "unknown"})
+                lines.append(
+                    {
+                        "at": peek_module.MISSING_STAMP,
+                        "kind": peek_module.UNKNOWN_KIND,
+                        "text": peek_module.UNKNOWN_KIND,
+                    }
+                )
         state = (
             doc.get("state") if doc.get("state") in ("ready", "not-available") else "not-available"
         )
@@ -2280,9 +2292,13 @@ def fixture_peek(path: str) -> Callable[[str, int, int, "str | None"], dict]:
         if not isinstance(found, dict) or not isinstance(found.get("lines"), list):
             return peek_module._not_available()
         lines = [
-            {"at": row.get("at"), "text": row.get("text")}
+            {"at": row.get("at"), "kind": row.get("kind"), "text": row.get("text")}
             if isinstance(row, dict)
-            else {"at": "unknown", "text": "unknown"}
+            else {
+                "at": peek_module.MISSING_STAMP,
+                "kind": peek_module.UNKNOWN_KIND,
+                "text": peek_module.UNKNOWN_KIND,
+            }
             for row in found["lines"]
         ]
         kept = lines[-last:] if last else []
