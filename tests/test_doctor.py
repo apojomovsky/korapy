@@ -2056,6 +2056,21 @@ class PriorityLabels(unittest.TestCase):
         self.assertIn("resolves to 'high'", row.detail)
         self.assertEqual(doctor.exit_code(checks), 0)
 
+    def test_board_rank_beats_prefixed_label_in_the_detail(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-conflict-") as directory:
+            conflict_store_with(
+                directory,
+                (9, ["hold", "priority:normal", "low"], "normal", {"priority": "high"}),
+            )
+            checks = doctor.run_checks(held_env(directory), now=NOW)
+        row = conflict_row(checks)
+        self.assertEqual(row.status, "warn")
+        self.assertIn("app#9", row.detail)
+        self.assertIn("board rank 'high'", row.detail)
+        self.assertIn("resolves to 'high'", row.detail)
+        self.assertNotIn("carries both 'priority:normal'", row.detail)
+        self.assertEqual(doctor.exit_code(checks), 0)
+
     def test_unreadable_store_fails(self):
         def broken():
             raise OSError("no store")

@@ -1050,6 +1050,16 @@ class ActivityPhrase(unittest.TestCase):
                 self.assertNotIn("someone", got)
                 self.assertNotIn("~", got)
 
+    def test_home_directories_match_case_insensitively(self):
+        sep = "/"
+        # Built, never literal, like the canonical spellings above: a
+        # non-canonical case must still read as a home directory, so
+        # the user name never survives as a basename.
+        upper = sep + "HOME" + sep + "someone"
+        got = dashboard.activity(f"ls {upper}")
+        self.assertEqual(got, "ls")
+        self.assertNotIn("someone", got)
+
     def test_authorization_headers_are_dropped_with_their_value(self):
         got = dashboard.activity('gh api --header "Authorization: Bearer hunter2" repos')
         self.assertNotIn("Authorization", got)
