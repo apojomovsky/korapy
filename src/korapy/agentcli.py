@@ -1,6 +1,6 @@
 """`korapy agent`: register, heartbeat, finish and list agents on this host.
 
-Exit codes: 0 ok, 4 usage (a bad id, runtime, ticket or outcome, an
+Exit codes: 0 ok, 4 usage (a bad id, runtime, role, ticket or outcome, an
 unknown agent, an unusable registry setting).
 """
 
@@ -43,6 +43,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
                 args.runtime,
                 ticket=_ticket(args),
                 model=args.model,
+                role=args.role,
                 parent=args.parent,
                 pid=args.pid,
                 transcript=args.transcript,
@@ -82,7 +83,7 @@ def _ticket_args(p):
 
 def add_parser(sub) -> None:
     """Register `agent` and its verbs on the top-level subparsers."""
-    from korapy import registry
+    from korapy import prompts, registry
 
     agent = sub.add_parser("agent", help="the agent registry: who is running on this host")
     verbs = agent.add_subparsers(dest="agent_verb", required=True)
@@ -90,6 +91,12 @@ def add_parser(sub) -> None:
     p.add_argument("agent_id", help="a stable id for this agent")
     p.add_argument("--runtime", required=True, choices=registry.RUNTIMES, help="the agent runtime")
     _ticket_args(p)
+    p.add_argument(
+        "--role",
+        default=None,
+        choices=list(prompts.ROLES),
+        help="the prompt role it runs (default: none, shown as unknown)",
+    )
     p.add_argument("--model", default=None, help="the model it runs")
     p.add_argument("--parent", default=None, help="the agent that started it")
     p.add_argument("--pid", type=int, default=None, help="its process id on this host")
