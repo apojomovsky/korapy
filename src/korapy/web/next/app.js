@@ -27,7 +27,6 @@ import {
   ACTIVITY_CAP,
   ACTIVITY_LIMIT_MAX,
   ACTIVITY_PAGE,
-  POLL_MS,
   TOKEN_KEY,
   capActivity,
   forgetToken,

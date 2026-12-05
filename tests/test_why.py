@@ -769,18 +769,21 @@ class ProductionPlanRowBranchGreenTest(unittest.TestCase):
     def test_production_setup_forge_error_closes_store(self):
         store = mock.Mock()
         inputs = {"registered": [], "repo_map": {}}
+        resolved = object()
         with (
             mock.patch.object(board, "open_store", return_value=store),
             mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
+            mock.patch.object(why.settings, "load", return_value=resolved),
             mock.patch.object(
                 why,
                 "_production_forge",
                 side_effect=settings.SettingsError("bad host settings"),
-            ),
+            ) as forge,
         ):
             with self.assertRaises(why.SetupError):
                 why._production_setup()
         store.close.assert_called_once_with()
+        forge.assert_called_once_with(resolved)
 
 
 class ProductionSessionTest(unittest.TestCase):
