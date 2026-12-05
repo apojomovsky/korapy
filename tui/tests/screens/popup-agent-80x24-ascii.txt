@@ -3,13 +3,13 @@ host-1  data as of 19:42:16, 3 s old          * Loop running, next pass in 3 min
 ^ 2 tickets wait on a limit   ^ 1 reading too old to trust   = 1 ticket held
 pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 += Needs you (7) =+============+=======================================+=======+
-| KIND            | REF        | TITLE                                 |   AGE |
-+=+ x Agent lost repo-a#41  [Summary] Log Peek===============================+=+
-| |Agent: agent-a9                                                           | |
+| + x Agent lost repo-a#41  [Summary] Log Peek===============================+ |
++=|Agent: agent-a9                                                           |=+
 | |Since: 50m ago                                                            | |
 | |Role: worker                                                              | |
 | |Model: m1                                                                 | |
 | |Doing: waiting on checks                                                  | |
+| |Stage: Working, round 1                                                   | |
 | |Why: The process is gone and no exit was recorded.                        | |
 | |Do: Resume it, or release the claim.                                      | |
 | |Enter opens the full agent view                                           | |

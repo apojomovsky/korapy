@@ -495,6 +495,179 @@ class TuiSmoke(unittest.TestCase):
             "no popup box reads after Esc",
         )
 
+    def test_enter_on_a_stuck_item_shows_why_and_do(self):
+        """Enter on a Stuck item opens its popup with why and do.
+
+        The binary runs in a pane of a real private tmux server so
+        the popup reads as screen text: three ``j`` presses reach
+        the stuck row, ``Enter`` opens one popup with the stuck ref,
+        its why and do lines and the ticket URL, and ``q`` closes
+        it. Skipped with a message when tmux is not installed.
+        """
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux not installed: stuck popup test skipped")
+        port = self._stub_port()
+        socket_name = f"korapy-tui-test-stuck-{os.getpid()}"
+        tmux = ["tmux", "-L", socket_name, "-f", "/dev/null"]
+        self.addCleanup(subprocess.run, tmux + ["kill-server"], capture_output=True)
+
+        def tmux_run(*argv):
+            return subprocess.run(tmux + list(argv), capture_output=True, text=True, timeout=30)
+
+        new = tmux_run(
+            "new-session",
+            "-d",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "-s",
+            "stuck",
+            "--",
+            str(BINARY),
+            "--addr",
+            f"127.0.0.1:{port}",
+        )
+        self.assertEqual(new.returncode, 0, f"the private server starts: {new.stderr}")
+
+        def pane_text():
+            return tmux_run("capture-pane", "-p", "-t", "stuck").stdout
+
+        def wait_for(needle, timeout_s):
+            deadline = time.monotonic() + timeout_s
+            while True:
+                seen = pane_text()
+                if needle in seen:
+                    return seen
+                if time.monotonic() > deadline:
+                    self.fail(f"timed out waiting for {needle!r}; pane showed {seen[-500:]!r}")
+                time.sleep(0.3)
+
+        wait_for("data as of", timeout_s=30)
+        for _ in range(3):
+            tmux_run("send-keys", "-t", "stuck", "j")
+            time.sleep(0.3)
+        tmux_run("send-keys", "-t", "stuck", "Enter")
+        # Task popups open on the Log tab; two Tabs round to Summary.
+        tmux_run("send-keys", "-t", "stuck", "Tab")
+        time.sleep(0.3)
+        tmux_run("send-keys", "-t", "stuck", "Tab")
+        # The pinned ticket URL only reads on Summary, so it proves
+        # the tab round landed.
+        seen = wait_for("Ticket URL: https://example.com/repo-a/44", timeout_s=15)
+        self.assertIn(
+            "Stuck repo-a#44",
+            seen,
+            "the stuck popup names its ticket",
+        )
+        self.assertIn(
+            "Why:",
+            seen,
+            "the stuck popup labels its cause",
+        )
+        self.assertIn(
+            "Do:",
+            seen,
+            "the stuck popup labels its next step",
+        )
+        self.assertIn(
+            "Ticket URL: https://example.com/repo-a/44",
+            seen,
+            "the stuck popup pins the ticket URL",
+        )
+        tmux_run("send-keys", "-t", "stuck", "q")
+        time.sleep(0.5)
+        seen = pane_text()
+        self.assertNotIn(
+            "Enter choose",
+            seen,
+            "q closes the stuck popup",
+        )
+
+    def test_enter_on_a_doctor_item_shows_the_generic_popup(self):
+        """Enter on a doctor item opens the generic popup.
+
+        The binary runs in a pane of a real private tmux server so
+        the popup reads as screen text: six ``j`` presses reach the
+        doctor row, ``Enter`` opens one popup with the doctor ref
+        and its why line, and ``q`` closes it. Skipped with a
+        message when tmux is not installed.
+        """
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux not installed: doctor popup test skipped")
+        port = self._stub_port()
+        socket_name = f"korapy-tui-test-doctor-{os.getpid()}"
+        tmux = ["tmux", "-L", socket_name, "-f", "/dev/null"]
+        self.addCleanup(subprocess.run, tmux + ["kill-server"], capture_output=True)
+
+        def tmux_run(*argv):
+            return subprocess.run(tmux + list(argv), capture_output=True, text=True, timeout=30)
+
+        new = tmux_run(
+            "new-session",
+            "-d",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "-s",
+            "doctor",
+            "--",
+            str(BINARY),
+            "--addr",
+            f"127.0.0.1:{port}",
+        )
+        self.assertEqual(new.returncode, 0, f"the private server starts: {new.stderr}")
+
+        def pane_text():
+            return tmux_run("capture-pane", "-p", "-t", "doctor").stdout
+
+        def wait_for(needle, timeout_s):
+            deadline = time.monotonic() + timeout_s
+            while True:
+                seen = pane_text()
+                if needle in seen:
+                    return seen
+                if time.monotonic() > deadline:
+                    self.fail(f"timed out waiting for {needle!r}; pane showed {seen[-500:]!r}")
+                time.sleep(0.3)
+
+        wait_for("data as of", timeout_s=30)
+        for _ in range(6):
+            tmux_run("send-keys", "-t", "doctor", "j")
+            time.sleep(0.3)
+        tmux_run("send-keys", "-t", "doctor", "Enter")
+        # Generic popups open on the Log tab; two Tabs round to Summary.
+        tmux_run("send-keys", "-t", "doctor", "Tab")
+        time.sleep(0.3)
+        tmux_run("send-keys", "-t", "doctor", "Tab")
+        # The pinned dashboard URL only reads on Summary, so it
+        # proves the tab round landed.
+        seen = wait_for("Dashboard: http://127.0.0.1:", timeout_s=15)
+        self.assertIn(
+            "Doctor deps:example-tool",
+            seen,
+            "the generic popup names its ticket",
+        )
+        self.assertIn(
+            "Why:",
+            seen,
+            "the generic popup labels its cause",
+        )
+        self.assertIn(
+            "example-tool is not installed",
+            seen,
+            "the generic popup shows the full why line",
+        )
+        tmux_run("send-keys", "-t", "doctor", "q")
+        time.sleep(0.5)
+        seen = pane_text()
+        self.assertNotIn(
+            "Enter choose",
+            seen,
+            "q closes the generic popup",
+        )
+
     def test_y_inside_tmux_routes_through_load_buffer(self):
         """y inside tmux copies through ``tmux load-buffer -w -``.
 

@@ -6,7 +6,7 @@
 //! text, so no absolute home path or personal data reaches the
 //! screen. The `Log` tab reads `no log yet` until ticket 1568.
 
-use crate::model::Snapshot;
+use crate::model::{NeedsYouItem, Snapshot};
 use crate::render::clean;
 
 /// The popup tabs in title-border order. A ticket opens on `Log`,
@@ -84,14 +84,11 @@ pub const OTHER_LINE: &str = "Other";
 /// The gone line when the item leaves Needs you (the popup stays open).
 pub const POPUP_GONE: &str = "This item left Needs you.";
 
-/// The popup rectangle: centred, never covering row 0.
-///
-/// Width 96 at 100 columns or more, terminal width minus 4 at 80
-/// to 99, minus 2 at 60 to 79, fullscreen under 60. Height is
-/// content plus 2, capped at terminal height minus 4 (minus 2 at
-/// 24 rows), at least 8.
-pub fn popup_rect(term_w: usize, term_h: usize, content_h: usize) -> (usize, usize, usize, usize) {
-    let width = if term_w >= 100 {
+/// The popup width for a terminal width: the one place sizing
+/// the box. 96 at 100 columns or more, terminal width minus 4 at
+/// 80 to 99, minus 2 at 60 to 79, fullscreen under 60.
+pub fn popup_width(term_w: usize) -> usize {
+    if term_w >= 100 {
         96.min(term_w)
     } else if term_w >= 80 {
         term_w.saturating_sub(4).max(1)
@@ -99,7 +96,16 @@ pub fn popup_rect(term_w: usize, term_h: usize, content_h: usize) -> (usize, usi
         term_w.saturating_sub(2).max(1)
     } else {
         term_w.max(1)
-    };
+    }
+}
+
+/// The popup rectangle: centred, never covering row 0.
+///
+/// Width follows [`popup_width`]. Height is content plus 2,
+/// capped at terminal height minus 4 (minus 2 at 24 rows), at
+/// least 8.
+pub fn popup_rect(term_w: usize, term_h: usize, content_h: usize) -> (usize, usize, usize, usize) {
+    let width = popup_width(term_w);
     let cap_sub = if term_h <= 24 { 2 } else { 4 };
     let max_h = term_h.saturating_sub(cap_sub).max(8);
     let height = (content_h.saturating_add(2)).clamp(8, max_h.max(8));
@@ -276,6 +282,24 @@ pub fn item_still_listed(
         return items.get(cursor).is_some();
     }
     false
+}
+
+/// The item the popup shows: the needs-you row matching the
+/// open-time identity (kind/ref/link), wherever a refetch moved
+/// it. `None` when the popup names no item or the item left, so
+/// the body, the options and the answer command never read the
+/// stale open-time cursor.
+pub fn popup_item(snapshot: Option<&Snapshot>, pop: &Popup) -> Option<NeedsYouItem> {
+    let (kind, ref_, link) = pop.need_id.as_ref()?;
+    let doc = snapshot?;
+    crate::home::needs_items(doc)
+        .into_iter()
+        .find(|item| {
+            item.kind.as_deref().unwrap_or_default() == kind
+                && item.ref_.as_deref().unwrap_or_default() == ref_
+                && item.link.as_deref().unwrap_or_default() == link
+        })
+        .cloned()
 }
 
 #[cfg(test)]

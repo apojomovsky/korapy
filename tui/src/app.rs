@@ -892,20 +892,9 @@ fn popup_option_count(app: &App) -> usize {
     if pop.kind != popup::PopupKind::Decision {
         return 0;
     }
-    let Some(cursor) = pop.need_cursor else {
-        return 0;
-    };
-    let Some(doc) = app.snapshot.as_ref() else {
-        return 0;
-    };
-    match &doc.needs_you {
-        Some(crate::model::Section::Data(needs)) => needs
-            .items
-            .get(cursor)
-            .map(|item| item.options.len())
-            .unwrap_or(0),
-        _ => 0,
-    }
+    popup::popup_item(app.snapshot.as_ref(), pop)
+        .map(|item| item.options.len())
+        .unwrap_or(0)
 }
 
 /// The URL the popup's `y` yanks: the shown ticket URL when one
@@ -943,10 +932,6 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         None => return Vec::new(),
     };
     match key {
-        "Ctrl-C" => {
-            app.quit = true;
-            return vec![Effect::Quit(0)];
-        }
         "Esc" => {
             // `Esc` steps back: help in place returns to the popup,
             // else the popup closes.
@@ -964,6 +949,24 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         "?" => {
             pop.help_in_popup = true;
             return Vec::new();
+        }
+        _ => {}
+    }
+    // While `?` help shows in place of the popup only `Esc` (back
+    // to the popup), `q` (close) and `?` act: every other key must
+    // not move the option or scroll behind the help. `Esc`, `q`
+    // and `?` already returned above.
+    if app.popup.as_ref().is_some_and(|p| p.help_in_popup) {
+        return Vec::new();
+    }
+    let pop = match app.popup.as_mut() {
+        Some(pop) => pop,
+        None => return Vec::new(),
+    };
+    match key {
+        "Ctrl-C" => {
+            app.quit = true;
+            return vec![Effect::Quit(0)];
         }
         "Tab" => {
             pop.tab = popup::next_tab(pop.tab);
@@ -1010,7 +1013,7 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         let n = key.parse::<usize>().unwrap_or(0);
         if (1..=9).contains(&n) {
             let total = popup_option_count(app);
-            if n <= total.max(1)
+            if n <= total
                 && app
                     .popup
                     .as_ref()
@@ -1082,18 +1085,13 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 Some(popup::PopupKind::Decision) => {
                     // Before the answer-flow ticket lands, `Enter`
                     // on an option shows the `gh issue view` command
-                    // to yank instead of a confirm line.
+                    // to yank instead of a confirm line. The ref
+                    // follows the open-time identity, never the
+                    // stale cursor, so a reorder cannot toast the
+                    // wrong ticket's command.
                     if let Some(pop) = app.popup.as_ref() {
-                        let cursor = pop.need_cursor.unwrap_or(usize::MAX);
-                        let reference = app
-                            .snapshot
-                            .as_ref()
-                            .and_then(|doc| match &doc.needs_you {
-                                Some(crate::model::Section::Data(needs)) => {
-                                    needs.items.get(cursor).and_then(|item| item.ref_.clone())
-                                }
-                                _ => None,
-                            })
+                        let reference = popup::popup_item(app.snapshot.as_ref(), pop)
+                            .and_then(|item| item.ref_.clone())
                             .unwrap_or_default();
                         if let Some(command) = words::answer_command(&reference) {
                             app.toast = Some(popup::Toast {
@@ -2272,6 +2270,208 @@ mod tests {
         assert!(app.popup.is_some(), "the popup stays open, no confirm line");
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert!(app.popup.is_none(), "Esc closes the popup");
+    }
+
+    #[test]
+    fn popup_follows_the_identity_after_a_reorder() {
+        // Two decisions listed: the popup opens on cursor 0, then a
+        // refetch swaps the rows. The option count, the digit pick
+        // and the toasted answer command still name the open-time
+        // ticket, never the row the cursor now sits on.
+        use crate::model::{DecisionOption, NeedsYouItem, Section};
+        let first = NeedsYouItem {
+            kind: Some("decision".to_string()),
+            ref_: Some("repo-a#38".to_string()),
+            link: Some("#/t/repo-a/38".to_string()),
+            options: vec![
+                DecisionOption {
+                    number: Some(1),
+                    text: Some("cache on disk".to_string()),
+                    recommended: Some(true),
+                },
+                DecisionOption {
+                    number: Some(2),
+                    text: Some("cache in memory".to_string()),
+                    recommended: Some(false),
+                },
+            ],
+            ..Default::default()
+        };
+        let second = NeedsYouItem {
+            kind: Some("decision".to_string()),
+            ref_: Some("repo-a#39".to_string()),
+            link: Some("#/t/repo-a/39".to_string()),
+            options: vec![DecisionOption {
+                number: Some(1),
+                text: Some("something else".to_string()),
+                recommended: Some(true),
+            }],
+            ..Default::default()
+        };
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![first.clone(), second.clone()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert!(app.popup.is_some());
+        // The refetch reorders: cursor 0 now names the other ticket.
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![second.clone(), first.clone()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(
+            popup_option_count(&app),
+            2,
+            "the count follows the identity, not the cursor row"
+        );
+        assert_eq!(press(&mut app, "2"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.option_idx),
+            Some(1),
+            "the digit picks the open-time ticket's option"
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            crate::words::answer_command("repo-a#38").as_deref(),
+            "the toasted command names the open-time ticket"
+        );
+    }
+
+    #[test]
+    fn popup_digit_past_the_option_count_picks_nothing() {
+        // Two options: `9` leaves the pre-select alone. A Decision
+        // with no options takes no pick either: `1` is not `<= 0`.
+        use crate::model::{DecisionOption, NeedsYouItem, Section};
+        let option = |text: &str, recommended: bool| DecisionOption {
+            number: Some(1),
+            text: Some(text.to_string()),
+            recommended: Some(recommended),
+        };
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    options: vec![
+                        option("cache on disk", false),
+                        option("cache in memory", true),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.popup.as_ref().map(|pop| pop.option_idx), Some(1));
+        assert_eq!(press(&mut app, "9"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.option_idx),
+            Some(1),
+            "a digit past the count picks nothing"
+        );
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.option_idx),
+            Some(1),
+            "a digit with no options picks nothing"
+        );
+    }
+
+    #[test]
+    fn popup_help_swallows_option_and_scroll_keys() {
+        // `?` help in place: `j`, `k`, `Tab`, digits, `g`, `G`,
+        // `Ctrl-d` and `r` do nothing (no move, no scroll, no
+        // refetch, no toast); only `Esc`, `?` and `q` act.
+        use crate::model::{DecisionOption, NeedsYouItem, Section};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    options: vec![
+                        DecisionOption {
+                            number: Some(1),
+                            text: Some("cache on disk".to_string()),
+                            recommended: Some(false),
+                        },
+                        DecisionOption {
+                            number: Some(2),
+                            text: Some("cache in memory".to_string()),
+                            recommended: Some(true),
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(press(&mut app, "?"), Vec::new());
+        assert!(
+            app.popup.as_ref().is_some_and(|pop| pop.help_in_popup),
+            "help shows in place"
+        );
+        for key in [
+            "j",
+            "k",
+            "Tab",
+            "Shift-Tab",
+            "1",
+            "g",
+            "G",
+            "Ctrl-d",
+            "Ctrl-u",
+            "r",
+        ] {
+            assert_eq!(
+                press(&mut app, key),
+                Vec::new(),
+                "{key} rests while help shows"
+            );
+        }
+        assert_eq!(
+            app.popup.as_ref().map(|pop| (pop.option_idx, pop.scroll)),
+            Some((1, 0)),
+            "no key moved the option or the scroll behind the help"
+        );
+        assert!(app.toast.is_none(), "`r` refetched nothing behind the help");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert!(
+            app.popup.as_ref().is_some_and(|pop| !pop.help_in_popup),
+            "Esc returns to the popup"
+        );
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.option_idx),
+            Some(0),
+            "digits work again once help leaves"
+        );
     }
 
     #[test]

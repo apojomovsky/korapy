@@ -875,13 +875,14 @@ fn need_popup_words(app: &App) -> (String, String) {
 }
 
 /// The popup body (scrollable) and pinned footer lines, unwrapped.
-fn popup_body(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
+/// `term_w` sizes the in-place help columns for the drawn box.
+fn popup_body(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<String>) {
     let pop = match app.popup.as_ref() {
         Some(pop) => pop,
         None => return (Vec::new(), Vec::new()),
     };
     if pop.help_in_popup {
-        return (boxed_help_lines(app, 80, ascii), Vec::new());
+        return (boxed_help_lines(app, term_w, ascii), Vec::new());
     }
     if !popup::item_still_listed(app.snapshot.as_ref(), pop.need_cursor, pop.need_id.as_ref())
         && pop.need_id.is_some()
@@ -891,6 +892,17 @@ fn popup_body(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
     match pop.tab {
         popup::PopupTab::Log => (vec![popup::NO_LOG_YET.to_string()], Vec::new()),
         popup::PopupTab::Peek => {
+            // The Peek tab shows the popup agent's peek only: a
+            // popup naming no agent (or one the peek pane does not
+            // show) reads unavailable instead of Home's peek.
+            let shown = app
+                .peek
+                .shown
+                .as_ref()
+                .is_some_and(|target| Some(target.id.as_str()) == pop.agent_id.as_deref());
+            if !shown {
+                return (vec!["peek unavailable".to_string()], Vec::new());
+            }
             let lines = crate::peek::render(
                 &app.peek,
                 app.snapshot.as_ref(),
@@ -920,13 +932,10 @@ fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
         .as_ref()
         .and_then(|doc| doc.fleet_header.as_ref())
         .and_then(|header| header.now);
-    let item: Option<crate::model::NeedsYouItem> = pop.need_cursor.and_then(|cursor| {
-        let doc = app.snapshot.as_ref()?;
-        match &doc.needs_you {
-            Some(crate::model::Section::Data(needs)) => needs.items.get(cursor).cloned(),
-            _ => None,
-        }
-    });
+    // The body follows the open-time identity, never the stale
+    // cursor: a refetch reorder shows the same ticket the title
+    // names, and a mismatch reads the gone line above.
+    let item: Option<crate::model::NeedsYouItem> = popup::popup_item(app.snapshot.as_ref(), pop);
     let agent_row = pop.agent_id.as_deref().and_then(|id| {
         app.snapshot
             .as_ref()
@@ -997,6 +1006,27 @@ fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
                 "Doing: {}",
                 activity_text(row.activity.as_deref(), false)
             ));
+            // The ticket stage from the snapshot's tickets section,
+            // with its round while it counts; absent when the
+            // section names nothing for the ticket.
+            let target = row
+                .repo
+                .as_deref()
+                .filter(|repo| !repo.is_empty())
+                .zip(row.number)
+                .map(|(repo, number)| crate::peek::PeekTarget {
+                    id: row.id.as_deref().unwrap_or_default().to_string(),
+                    repo: repo.to_string(),
+                    number,
+                    role: row.role.clone(),
+                });
+            if let Some(stage) = target
+                .as_ref()
+                .and_then(|target| crate::peek::stage_for(app.snapshot.as_ref(), target))
+                .map(|(stage, round)| crate::words::stage_text(&stage, round))
+            {
+                body.push(format!("Stage: {stage}"));
+            }
             if let Some(item) = item.as_ref() {
                 // Split before cleaning so a multi-line why keeps
                 // its lines instead of gluing into one blob.
@@ -1104,23 +1134,25 @@ fn popup_url_lines(item: &crate::model::NeedsYouItem, addr: &str) -> Vec<String>
     lines
 }
 
-/// The boxed-help lines for a width: section heads, the key rows
-/// and the legend plus the colour detection line. Column counts
-/// follow the ticket: three at 120, two at 80, one under 60.
-fn boxed_help_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
+/// The boxed-help lines for a terminal width: section heads, the
+/// key rows and the legend plus the colour detection line. Column
+/// counts follow the ticket: three at 120, two at 80, one under
+/// 60. The columns lay out against the drawn box inner width, so
+/// the rows never clip inside the narrower box.
+fn boxed_help_lines(app: &App, term_w: usize, ascii: bool) -> Vec<String> {
     use crate::keys::help_text;
-    let cols = if width >= 120 {
+    let cols = if term_w >= 120 {
         3
-    } else if width >= 80 {
+    } else if term_w >= 80 {
         2
     } else {
         1
     };
     let mut lines: Vec<String> = help_text().lines().map(clean).collect();
     lines.push("legend: glyph plus word, never colour alone".to_string());
-    for (status, glyph) in crate::glyphs::GLYPHS {
+    for (_, glyph) in crate::glyphs::GLYPHS {
         let mark = if ascii { glyph.ascii } else { glyph.unicode };
-        lines.push(format!("{mark} {status}"));
+        lines.push(format!("{mark} {}", glyph.word));
     }
     if !app.home.help_color.is_empty() {
         lines.push(clean(&app.home.help_color));
@@ -1128,10 +1160,13 @@ fn boxed_help_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
     if cols == 1 {
         return lines;
     }
-    // Flow the lines into columns side by side.
+    // Flow the lines into columns side by side within the box the
+    // draw path paints: the popup module alone sizes the box, so
+    // this layout never recomputes it.
+    let inner = popup::popup_width(term_w).saturating_sub(2).max(1);
     let per = lines.len().div_ceil(cols);
     let gutter = 2usize;
-    let col_w = width.saturating_sub(gutter * (cols - 1)) / cols.max(1);
+    let col_w = inner.saturating_sub(gutter * (cols - 1)) / cols.max(1);
     let mut out = Vec::new();
     for row in 0..per {
         let mut line = String::new();
@@ -1152,6 +1187,69 @@ fn boxed_help_lines(app: &App, width: usize, ascii: bool) -> Vec<String> {
         out.push(line.trim_end().to_string());
     }
     out
+}
+
+/// The tone for a boxed-help legend status: the status tone the
+/// Home rows read, accent for the needs-you UI cell.
+fn legend_tone(status: &str) -> Tone {
+    match status {
+        "ok" => Tone::Ok,
+        "warning" | "quiet" | "held" => Tone::Warn,
+        "lost" | "failed" => Tone::Err,
+        "needs-you" => Tone::Accent,
+        _ => crate::theme::tone_for_status(status),
+    }
+}
+
+/// The tone spans for one boxed-help row: section heads warn, key
+/// tokens from the key table accent bold, legend glyphs their
+/// status tone, the colour detection line dim. The key set reads
+/// from the key table, so the help and the hint bar name the same
+/// keys.
+fn boxed_help_spans(line: &str, ascii: bool) -> Vec<crate::table::ToneSpan> {
+    use crate::table::{display_width, ToneSpan};
+    let mut spans = Vec::new();
+    if line.starts_with("colour:") {
+        spans.extend(ToneSpan::of(0, display_width(line), Tone::Dim));
+        return spans;
+    }
+    for head in ["Copy:", "Help:", "Saved copies:", "legend:"] {
+        if let Some(pos) = line.find(head) {
+            let start = display_width(&line[..pos]);
+            spans.extend(ToneSpan::of(start, start + display_width(head), Tone::Warn));
+        }
+    }
+    // One span per legend cell: the glyph in its status tone
+    // beside its word.
+    for (status, glyph) in crate::glyphs::GLYPHS {
+        let mark = if ascii { glyph.ascii } else { glyph.unicode };
+        let cell = format!("{mark} {}", glyph.word);
+        if let Some(pos) = line.find(&cell) {
+            let start = display_width(&line[..pos]);
+            spans.extend(ToneSpan::of(
+                start,
+                start + display_width(&mark.to_string()),
+                legend_tone(status),
+            ));
+        }
+    }
+    // Key tokens read accent bold: the row's own keys plus any key
+    // the prose mentions (`` `r` refetches ``). Edge punctuation
+    // strips, never a key's own characters.
+    let keys: Vec<&str> = crate::keys::KEY_TABLE.iter().map(|b| b.key).collect();
+    let mut col = 0usize;
+    for (index, part) in line.split(' ').enumerate() {
+        if index > 0 {
+            col += 1;
+        }
+        let width = display_width(part);
+        let word = part.trim_matches(['`', '(', ')', '"', '\'', ',', ';', '.']);
+        if !word.is_empty() && keys.contains(&word) {
+            spans.extend(ToneSpan::of(col, col + width, Tone::Accent).map(ToneSpan::bold));
+        }
+        col += width;
+    }
+    spans
 }
 
 /// Draw a heavy box (ASCII `+=`/`|` under `--ascii`) with the title
@@ -1242,8 +1340,13 @@ fn draw_popup_overlay(
         None => return,
     };
     let palette = app.palette;
-    let (body_lines, pinned) = popup_body(app, ascii);
-    let wrap_w = (width as usize).saturating_sub(6).max(1);
+    // The wrap width is the drawn box inner width, never the
+    // terminal: the box is narrower than the terminal, so wrapping
+    // at the terminal would truncate long lines with a mark
+    // instead of wrapping them. The width reads from the popup
+    // module alone, the one place sizing the box.
+    let wrap_w = popup::popup_width(width as usize).saturating_sub(2).max(1);
+    let (body_lines, pinned) = popup_body(app, ascii, width as usize);
     let mut wrapped: Vec<String> = Vec::new();
     for line in &body_lines {
         wrapped.extend(wrap_detail_line(line, wrap_w as u16, ascii));
@@ -1300,13 +1403,26 @@ fn draw_popup_overlay(
             );
             py += 1;
         }
-        for line in &pinned {
+        // The selected Decision option reads as a reverse bar (and
+        // underlined where no colour reaches, the shared selection
+        // convention); everything else reads plain.
+        let mut selected_style = body_style.add_modifier(Modifier::REVERSED);
+        if palette.depth == theme::ColorDepth::None {
+            selected_style = selected_style.add_modifier(Modifier::UNDERLINED);
+        }
+        let is_option_row = pop.kind == popup::PopupKind::Decision
+            && pop.tab == popup::PopupTab::Summary
+            && !pop.help_in_popup;
+        for (index, line) in pinned.iter().enumerate() {
             if py >= iy + ih {
                 break;
             }
-            // The selected Decision option reads as a reverse bar;
-            // everything else reads plain.
-            put(buffer, ix, py, line, iw, body_style, ascii, height);
+            let style = if is_option_row && index == pop.option_idx {
+                selected_style
+            } else {
+                body_style
+            };
+            put(buffer, ix, py, line, iw, style, ascii, height);
             py += 1;
         }
     }
@@ -1362,6 +1478,8 @@ fn draw_boxed_help(
     ascii: bool,
 ) {
     let palette = app.palette;
+    // The columns lay out against the drawn box inner width, so the
+    // rows never clip inside the narrower box.
     let lines = boxed_help_lines(app, width as usize, ascii);
     let content_h = lines.len();
     // The popup module owns the geometry; this draw never recomputes it.
@@ -1383,8 +1501,30 @@ fn draw_boxed_help(
         body,
         ascii,
     );
+    // Keys read accent bold, section heads warn, legend glyphs
+    // their status tone: meaning rides the words, never colour
+    // alone.
+    let pick = |span: &crate::table::ToneSpan| {
+        let mut style = palette.style(span.tone);
+        if span.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        style
+    };
     for (row, line) in lines.iter().take(ih as usize).enumerate() {
-        put(buffer, ix, iy + row as u16, line, iw, body, ascii, height);
+        let spans = boxed_help_spans(line, ascii);
+        put_spans(
+            buffer,
+            ix,
+            iy + row as u16,
+            line,
+            iw,
+            body,
+            &spans,
+            &pick,
+            ascii,
+            height,
+        );
     }
 }
 
@@ -3040,6 +3180,7 @@ mod tests {
             &[
                 "Agent: agent-a9",
                 "[Summary]",
+                "Stage: Working, round 1",
                 "Enter opens the full agent view",
                 "Ticket URL: https://example.com/repo-a/41",
                 "Dashboard: http://127.0.0.1:8420/#/a/agent-a9",
@@ -3055,6 +3196,7 @@ mod tests {
             &[
                 "Agent: agent-a9",
                 "[Summary]",
+                "Stage: Working, round 1",
                 "Enter opens the full agent view",
             ],
         );
@@ -3210,6 +3352,361 @@ mod tests {
         assert!(
             out.contains("Ticket URL: https://example.com/repo-a/38"),
             "the URL stays pinned at the foot, got {out:?}"
+        );
+    }
+
+    /// The recommended Decision option pre-selects and reads as a
+    /// reverse bar; `j` moves the bar to the next option while the
+    /// rest read plain.
+    #[test]
+    fn popup_selection_reads_as_a_reverse_bar() {
+        use crate::layout::Pane;
+        use ratatui::style::Modifier;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        // The fixture recommends option 2, so the bar starts there.
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        assert!(app.popup.is_some());
+        let bar_on = |terminal: &Terminal<TestBackend>, needle: &str| -> bool {
+            let out: Vec<String> = rendered(terminal).lines().map(str::to_string).collect();
+            let buffer = terminal.backend().buffer().clone();
+            let row = out
+                .iter()
+                .position(|line| line.contains(needle))
+                .expect("the option reads");
+            let line = &out[row];
+            let pos = line.find(needle).unwrap_or(0);
+            let start = crate::table::display_width(&line[..pos]);
+            let width = crate::table::display_width(needle);
+            (0..width).any(|i| {
+                buffer[((start + i) as u16, row as u16)]
+                    .modifier
+                    .contains(Modifier::REVERSED)
+            })
+        };
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        assert!(
+            bar_on(&terminal, "cache in memory"),
+            "the pre-selected option reads reversed"
+        );
+        assert!(
+            !bar_on(&terminal, "cache on disk"),
+            "the other options read plain"
+        );
+        crate::app::update(&mut app, key("j"));
+        draw_home(&mut terminal, &app, false).unwrap();
+        assert!(
+            bar_on(&terminal, "no cache"),
+            "`j` moves the bar to the next option"
+        );
+        assert!(
+            !bar_on(&terminal, "cache in memory"),
+            "the old option loses the bar"
+        );
+    }
+
+    /// A question line longer than the box inner width wraps onto
+    /// the next rows instead of truncating with a mark: at 120
+    /// columns the box is 96 wide, so a 108-cell line wraps where
+    /// the terminal width would have kept it whole.
+    #[test]
+    fn popup_wrap_uses_the_box_inner_width() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::{NeedsYou, NeedsYouItem, Section};
+        let why = format!("firstword {} lastword", vec!["question"; 10].join(" "));
+        assert!(
+            (95..=114).contains(&crate::table::display_width(&why)),
+            "the line splits the two widths under test"
+        );
+        let mut doc = fixture_snapshot();
+        doc.needs_you = Some(Section::Data(NeedsYou {
+            items: vec![NeedsYouItem {
+                kind: Some("decision".to_string()),
+                ref_: Some("repo-a#38".to_string()),
+                link: Some("#/t/repo-a/38".to_string()),
+                title: Some("Choose a cache layout".to_string()),
+                why: Some(why),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let mut app = App::default();
+        app.snapshot = Some(doc);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(app.popup.is_some());
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out: Vec<String> = rendered(&terminal).lines().map(str::to_string).collect();
+        // The Home table row above the popup names the same words:
+        // only the rows under the popup title count.
+        let top = out
+            .iter()
+            .position(|line| line.contains("◆ Decision repo-a#38"))
+            .expect("the popup title reads");
+        let first = out[top..]
+            .iter()
+            .position(|line| line.contains("firstword"))
+            .expect("the question head reads");
+        let last = out[top..]
+            .iter()
+            .position(|line| line.contains("lastword"))
+            .expect("the question tail reads");
+        assert_ne!(first, last, "the long line wraps across rows, got {out:?}");
+    }
+
+    /// The Peek tab shows the popup agent's peek only: a Decision
+    /// popup (naming no agent) reads unavailable instead of the
+    /// Home pane's lines, while a merged popup reads its own
+    /// agent's landed lines.
+    #[test]
+    fn popup_peek_names_only_the_popup_agent() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::PeekLine;
+        let plant = |app: &mut App, id: &str, text: &str| {
+            app.peek.following = false;
+            app.peek.shown = Some(crate::peek::PeekTarget {
+                id: id.to_string(),
+                repo: "repo-a".to_string(),
+                number: 41,
+                role: Some("worker".to_string()),
+            });
+            app.peek.doc = Some(crate::model::PeekDoc {
+                state: "ready".to_string(),
+                lines: vec![PeekLine {
+                    at: String::new(),
+                    text: text.to_string(),
+                }],
+                truncated: false,
+            });
+        };
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.selected = Some("agent-b2".to_string());
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        // The Home peek pane holds another agent's landed lines.
+        plant(&mut app, "agent-b2", "home peek line");
+        let key = |key: &str| Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        crate::app::update(&mut app, key("Tab"));
+        crate::app::update(&mut app, key("Tab"));
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("peek unavailable"),
+            "a popup naming no agent reads unavailable, got {out:?}"
+        );
+        assert!(
+            !out.contains("home peek line"),
+            "Home's peek never leaks into the popup, got {out:?}"
+        );
+        // A merged popup reads its own agent's landed lines.
+        crate::app::update(&mut app, key("Esc"));
+        app.home.need_cursor = 1;
+        plant(&mut app, "agent-a9", "agent peek line");
+        crate::app::update(&mut app, key("Enter"));
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|pop| pop.agent_id.as_deref() == Some("agent-a9")),
+            "cursor 1 merges the agent row"
+        );
+        crate::app::update(&mut app, key("Tab"));
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("agent peek line"),
+            "the merged popup reads its own agent's peek, got {out:?}"
+        );
+        assert!(
+            !out.contains("home peek line"),
+            "the other agent's peek never leaks in, got {out:?}"
+        );
+    }
+
+    /// A refetch reorder keeps the popup on its ticket: the title,
+    /// the body and the pinned options name the open-time identity.
+    #[test]
+    fn popup_stays_on_the_identity_after_a_reorder() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::{NeedsYou, NeedsYouItem, Section};
+        let item = |title: &str, reference: &str| NeedsYouItem {
+            kind: Some("decision".to_string()),
+            ref_: Some(reference.to_string()),
+            link: Some(format!("#/t/{reference}")),
+            title: Some(title.to_string()),
+            why: Some("which cache?".to_string()),
+            ..Default::default()
+        };
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        if let Some(doc) = app.snapshot.as_mut() {
+            doc.needs_you = Some(Section::Data(NeedsYou {
+                items: vec![
+                    item("First decision", "repo-a#38"),
+                    item("Second decision", "repo-a#39"),
+                ],
+                ..Default::default()
+            }));
+        }
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        crate::app::update(
+            &mut app,
+            Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(app.popup.is_some());
+        // The refetch swaps the rows: cursor 0 now names ticket 39.
+        if let Some(doc) = app.snapshot.as_mut() {
+            doc.needs_you = Some(Section::Data(NeedsYou {
+                items: vec![
+                    item("Second decision", "repo-a#39"),
+                    item("First decision", "repo-a#38"),
+                ],
+                ..Default::default()
+            }));
+        }
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("Decision repo-a#38"),
+            "the title keeps the open-time ticket, got {out:?}"
+        );
+        assert!(
+            out.contains("Title: First decision"),
+            "the body keeps the open-time ticket, got {out:?}"
+        );
+        assert!(
+            !out.contains("Title: Second decision"),
+            "the cursor row never leaks into the popup, got {out:?}"
+        );
+    }
+
+    /// The boxed help fits the drawn box inner width at every size:
+    /// at 120 the three columns fit 94, at 80 the two fit 74, and
+    /// under 60 the single column stops flowing into columns.
+    #[test]
+    fn boxed_help_fits_the_box_inner_width() {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.home.help_color = "colour: 16 (no colour), theme dark".to_string();
+        let raw = crate::keys::help_text().lines().count() + 1 + crate::glyphs::GLYPHS.len() + 1;
+        for (term_w, inner) in [(120usize, 94usize), (80, 74)] {
+            let lines = boxed_help_lines(&app, term_w, false);
+            assert!(
+                lines.len() < raw,
+                "{term_w}: the help still flows into columns"
+            );
+            for line in &lines {
+                assert!(
+                    crate::table::display_width(line) <= inner,
+                    "{term_w}: a help row escapes the box inner {inner}, got {line:?}"
+                );
+            }
+        }
+        let small = boxed_help_lines(&app, 59, false);
+        assert_eq!(
+            small.len(),
+            raw,
+            "under 60 the help reads one unflowed column"
+        );
+    }
+
+    /// Boxed-help spans: keys accent bold, section heads warn,
+    /// legend glyphs their status tone, the colour line dim, and
+    /// plain prose carries no span.
+    #[test]
+    fn boxed_help_spans_name_keys_heads_and_glyphs() {
+        use crate::theme::Tone;
+        let spans = boxed_help_spans(" q          quit", false);
+        assert!(
+            spans.iter().any(|span| span.tone == Tone::Accent
+                && span.bold
+                && span.start == 1
+                && span.end == 2),
+            "the key reads accent bold, got {spans:?}"
+        );
+        let spans = boxed_help_spans("Help: every version 1 key", false);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.tone == Tone::Warn && span.start == 0 && span.end == 5),
+            "the section head reads warn, got {spans:?}"
+        );
+        let spans = boxed_help_spans("colour: 16 (no colour), theme dark", false);
+        assert_eq!(
+            spans.len(),
+            1,
+            "the colour line reads one span, got {spans:?}"
+        );
+        assert_eq!(spans[0].tone, Tone::Dim);
+        let spans = boxed_help_spans("● running", false);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.start == 0 && span.end == 1 && span.tone == Tone::Ok),
+            "the glyph reads its status tone, got {spans:?}"
+        );
+        let spans = boxed_help_spans("* running", true);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.start == 0 && span.end == 1 && span.tone == Tone::Ok),
+            "the ASCII glyph reads its status tone, got {spans:?}"
+        );
+        assert!(
+            boxed_help_spans("A toast bottom-right names which step won.", false).is_empty(),
+            "plain prose carries no span"
         );
     }
 

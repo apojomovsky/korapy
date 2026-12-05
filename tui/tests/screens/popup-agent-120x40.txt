@@ -11,13 +11,13 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ▲ Stuck           repo-a#44    Board says review, no pull open                   30h   Open the ticket's timeline f… │
 │ ✕ CI failed       repo-b#5     Ship the quota tile                               50m   Fix the failing checks, then… │
 │ ‖ Limit blocked   repo-a#41    Sync the board twice                                ·   Free the limit or wait for t… │
-│ ▲ Doctor          deps:exam…   deps:example-tool                                   ·   install example-tool, then r… │
-│ why The pr┏ ✕ Agent lost repo-a#41  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓           │
-├─ Running n┃Agent: agent-a9                                                                               ┃┬──────────┤
-│ STATUS    ┃Since: 50m ago                                                                                ┃│ NOTE     │
-├───────────┃Role: worker                                                                                  ┃┴──────────┤
-│ ✕ lost    ┃Model: m1                                                                                     ┃  weekly   │
-│ ● running ┃Doing: waiting on checks                                                                      ┃  daily    │
+│ ▲ Doctor  ┏ ✕ Agent lost repo-a#41  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓l, then r… │
+│ why The pr┃Agent: agent-a9                                                                               ┃           │
+├─ Running n┃Since: 50m ago                                                                                ┃┬──────────┤
+│ STATUS    ┃Role: worker                                                                                  ┃│ NOTE     │
+├───────────┃Model: m1                                                                                     ┃┴──────────┤
+│ ✕ lost    ┃Doing: waiting on checks                                                                      ┃  weekly   │
+│ ● running ┃Stage: Working, round 1                                                                       ┃  daily    │
 │ ● running ┃Why: The process is gone and no exit was recorded.                                            ┃ The tick… │
 │ ✕ failed  ┃Do: Resume it, or release the claim.                                                          ┃           │
 │           ┃Enter opens the full agent view                                                               ┃           │
