@@ -100,6 +100,27 @@ class GarbageMemTotal(unittest.TestCase):
         found = P.read(LOADAVG, total + good + bad, 4)
         self.assertIsNone(found.mem_available_pct)
 
+    def test_nonfinite_available_reads_unknown_and_never_saturates(self):
+        meminfos = [
+            "MemTotal: 8000000 kB\nMemAvailable: inf kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: -inf kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: nan kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: 1e999 kB\n",
+        ]
+        for meminfo in meminfos:
+            with self.subTest(meminfo=meminfo):
+                found = P.read(LOADAVG, meminfo, 4)
+                self.assertIsNone(found.mem_available_pct)
+                saturated, _detail = P.saturated(
+                    found, max_load_per_cpu=2.0, min_mem_available_pct=10.0
+                )
+                self.assertFalse(saturated)
+                snapshot = R.parse_pressure(LOADAVG, meminfo, 4)
+                self.assertIsNone(snapshot.mem_available_pct)
+                self.assertIsNone(snapshot.mem_total_mb)
+                self.assertIsNone(snapshot.mem_available_mb)
+                self.assertFalse(snapshot.saturated)
+
     def test_percent_agrees_with_resources_on_valid_and_garbage_input(self):
         meminfos = [
             MEMINFO,
@@ -110,6 +131,10 @@ class GarbageMemTotal(unittest.TestCase):
             "MemTotal: 0 kB\nMemAvailable: 4400000 kB\n",
             "MemTotal: 8000000.5 kB\nMemAvailable: 4400000 kB\n",
             "MemTotal: 8000000 kB\nMemAvailable: -4 kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: inf kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: -inf kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: nan kB\n",
+            "MemTotal: 8000000 kB\nMemAvailable: 1e999 kB\n",
             "MemTotal: nope kB\nMemTotal: 8000000 kB\nMemAvailable: 4400000 kB\n",
             "MemTotal: 8000000 kB\nMemTotal: nope kB\nMemAvailable: 4400000 kB\n",
             "MemTotal: 8000000 kB\nMemAvailable: 4400000 kB\nMemAvailable: nope kB\n",

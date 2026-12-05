@@ -130,6 +130,16 @@ rows name the keys that act on a ticket:
 | the detail view | shows the full title, the ticket ref, the ticket URL the server sends (only `http(s)`, never a built forge URL) above the dashboard URL (under the polled address), the why and do lines in full, the label that put a decision here, its age, and `gh issue view <number> -R <repo>`; `Enter` stays quiet there, `Esc` returns |
 | `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds |
 
+The flags are `--addr HOST:PORT` (default `127.0.0.1:8420`),
+`--poll-s SECS` (default 5), `--connect-timeout-s SECS` (default 3),
+`--read-timeout-s SECS` (default 5), `--plain`, `--ascii`,
+`--theme dark|light|auto`, `--version` and `--help`; the same list
+with defaults lives in [`tui/README.md`](../tui/README.md)'s Flags
+section, which `--help` also prints. `--plain` (or a non-tty stdout)
+prints Home once and exits: 0 with data or on the API-major refusal
+line, 3 when the server is unreachable or the token is wrong, 4 on a
+usage error.
+
 ## Release
 
 `korapy --version` prints the installed version and the commit it was

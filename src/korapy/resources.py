@@ -1147,8 +1147,9 @@ def mem_total_mb(text):
 
     The one resolver for this fact for total-only readers: the heavy
     ledger host descriptor reads through here, and the snapshot
-    absolutes below reuse it, so a non-positive or unparsable `MemTotal`
-    reads as unknown everywhere, never as a negative or zero total.
+    absolutes below reuse it, so a non-finite, non-positive or
+    unparsable `MemTotal` reads as unknown everywhere, never as a
+    negative or zero total.
     """
     return pressure.mem_total_mb(text)
 
