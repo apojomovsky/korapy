@@ -155,17 +155,22 @@ class DriveSplitTest(unittest.TestCase):
     def test_repomaps_takes_the_public_git_runner(self):
         from korapy import syncli
 
-        self.assertIs(syncli.git, syncli._git)
-        tree = ast.parse((SRC / "repomaps.py").read_text(encoding="utf-8"))
-        hits = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "syncli"
-            and node.attr.startswith("_")
-        ]
-        self.assertEqual(hits, [])
+        self.assertTrue(callable(syncli.git))
+        self.assertFalse(hasattr(syncli, "_git"))
+        for path in sorted(SRC.glob("*.py")):
+            if path.name == "syncli.py":
+                continue
+            with self.subTest(module=path.stem):
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                hits = [
+                    node.lineno
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "syncli"
+                    and node.attr.startswith("_")
+                ]
+                self.assertEqual(hits, [])
 
     def test_pass_reads_the_canonical_day_string(self):
         from korapy import drive
