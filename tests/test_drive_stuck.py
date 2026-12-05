@@ -3163,6 +3163,15 @@ class RestartEligibilityTest(unittest.TestCase):
         assert found is not None
         self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
 
+    def test_a_failed_repo_with_rows_but_no_claims_stays_silent(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        (restarted, capped), text, _err, _stop, _launcher = self.sweep(
+            store, sync_failed_repos=frozenset({"app"})
+        )
+        self.assertEqual((restarted, capped), (0, False))
+        self.assertNotIn("sync failed", text)
+
     def test_unreadable_labels_keep_the_claim_without_a_restart(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
