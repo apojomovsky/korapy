@@ -7,15 +7,15 @@ artifacts (and test binaries) of another worktree's sources. The
 fix drops the target mount entirely: each image build compiles
 from its own COPY'd sources, and only the crate registry stays
 cached (content-addressed downloads, safe to share). The guards
-below pin that: no mount may touch the crate target dir, and both
-Docker recipes keep passing the same build contexts.
+below pin that: no mount may touch the crate target dir, and only
+the registry stays cached. The shared build contexts the Docker
+recipes take live in `test_tui_contract.py` (`TuiImageGate`) and
+`test_tuibuild.py` (`ContextSourceTest`), not here.
 """
 
 import re
 import unittest
 from pathlib import Path
-
-from tests import test_tui_contract as contract
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = ROOT / "tui" / "Dockerfile"
@@ -40,8 +40,17 @@ def cache_mounts(text):
 
 
 def target_mounts(text):
-    """Cache mounts touching the crate target dir, if any."""
-    return [mount for mount in cache_mounts(text) if mount.get("target") == TARGET_DIR]
+    """Cache mounts touching the crate target dir, if any.
+
+    The target spelling is normalized: a trailing slash names the
+    same directory to BuildKit but a different string, so compare
+    without it.
+    """
+    return [
+        mount
+        for mount in cache_mounts(text)
+        if (mount.get("target") or "").rstrip("/") == TARGET_DIR
+    ]
 
 
 class TuiCacheIsolation(unittest.TestCase):
@@ -55,12 +64,17 @@ class TuiCacheIsolation(unittest.TestCase):
     def test_a_readded_target_mount_fails(self):
         """The ticket's failing scenario: the mount comes back."""
         text = DOCKERFILE.read_text(encoding="utf-8")
-        poisoned = text.replace(
-            f"--mount=type=cache,target={REGISTRY_DIR}",
-            f"--mount=type=cache,target={REGISTRY_DIR} \\\n"
-            f"    --mount=type=cache,target={TARGET_DIR}",
-        )
-        self.assertNotEqual(target_mounts(poisoned), [])
+        anchor = f"--mount=type=cache,target={REGISTRY_DIR}"
+        self.assertIn(anchor, text)
+        for suffix in ("", "/"):
+            with self.subTest(spelling=f"target={TARGET_DIR}{suffix}"):
+                poisoned = text.replace(
+                    anchor,
+                    f"{anchor} \\\n    --mount=type=cache,target={TARGET_DIR}{suffix}",
+                    1,
+                )
+                self.assertNotEqual(poisoned, text)
+                self.assertNotEqual(target_mounts(poisoned), [])
 
     def test_the_registry_cache_stays_shared(self):
         """Only the registry is cached; crates are content-addressed."""
@@ -81,26 +95,6 @@ class TuiCacheIsolation(unittest.TestCase):
             for name in ("TUI_TARGET_CACHE_ID", "TUI_IMAGE_INPUTS", "TUI_BUILD_ARGS"):
                 with self.subTest(path=path.name, name=name):
                     self.assertNotIn(name, text)
-
-
-class TuiCacheArgs(unittest.TestCase):
-    """Both Docker recipes build from the one shared context variable."""
-
-    def test_both_docker_recipes_pass_the_shared_build_contexts(self):
-        """One Makefile variable, so the two recipes cannot drift."""
-        from korapy import tuibuild
-
-        text = MAKEFILE.read_text(encoding="utf-8")
-        match = re.search(r"^TUI_BUILD_CONTEXTS\s*=\s*(.+)$", text, re.MULTILINE)
-        self.assertIsNotNone(match)
-        assert match is not None
-        self.assertIn("--build-context fixture=", match.group(1))
-        self.assertIn("--build-context words=", match.group(1))
-        self.assertIn("$(TUI_BUILD_CONTEXTS)", contract.make_recipe("tui-check"))
-        self.assertIn(
-            "python -m korapy.tuibuild $(TUI_BUILD_CONTEXTS)", contract.make_recipe("tui")
-        )
-        self.assertFalse(hasattr(tuibuild, "TUI_BUILD_CONTEXTS"))
 
 
 if __name__ == "__main__":
