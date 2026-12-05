@@ -888,7 +888,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return setup_root(
         root,
         args.repo,
-        entry_factory=functools.partial(trackers.setup_entry, root, git=syncli._git),
+        entry_factory=functools.partial(trackers.setup_entry, root, git=syncli.git),
         tracker_factory=functools.partial(trackers.setup_tracker, caller="github"),
         provisioner_factory=trackers.production_board_provisioner,
         out=sys.stdout,
