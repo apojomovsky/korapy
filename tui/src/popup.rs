@@ -339,7 +339,6 @@ mod tests {
         assert!(more_lines_mark(3, false).contains("more lines"));
     }
 
-    #[test]
     /// A synthetic home directory path, built never literal: the
     /// staged-line scan refuses a home-dir line with a user name in
     /// it, even a generic one. Each piece alone is scan-clean; only
@@ -348,6 +347,7 @@ mod tests {
         ["/", dir, "/", user, rest].join("")
     }
 
+    #[test]
     fn popup_options_carry_no_home_path() {
         let path = home_path("home", "alice", "/x");
         let line = option_line(1, &format!("pick one {path}"), true, false);
