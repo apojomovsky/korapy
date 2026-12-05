@@ -825,10 +825,20 @@ legible text instead of NaN ages.
 and `Last-Modified` but no `Cache-Control`, so a browser's
 heuristic cache could otherwise serve a fresh-looking stale
 body (UNVERIFIED per browser; `no-store` is correct either
-way); and the generation ETag only yields 304s within the
-server's 2s snapshot TTL anyway (each rebuild past the TTL
-bumps the generation in `serve._cached_doc`), so a JS-side
-conditional-request dance would buy almost nothing. Change
+way). Snapshot polls are conditional: the client sends the
+last served `ETag` as `If-None-Match` and an unchanged
+snapshot answers `304` with no body, keeping the current
+screen. The server builds the snapshot in the background on
+its own interval (the `serve.snapshot_ttl_s` setting, 2 s
+default) and every snapshot answer serves the last good
+build instantly with its age in the `Age` header, so a poll
+past the interval reads stale data at once while the
+rebuild runs, never a blocked request (each successful
+rebuild bumps the generation served as the `ETag` in
+`serve._serve_doc`); the very first poll before a build
+lands answers `503` warming with a `Retry-After`, which the
+poll loop treats as waiting rather than failure, exactly
+like the TUI does. Change
 detection compares canonical JSON with the volatile stamps
 removed: every rebuild restamps `now` and per-reading
 `read_at`, so raw response bytes nearly always differ and
