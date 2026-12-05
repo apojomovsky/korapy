@@ -3767,14 +3767,17 @@ def load_resource_readings(
     slices = resourcedoctor.load_slice_actual(names, run=run)
     prefixes = {entry.unit_prefix for entry in registered}
     try:
-        prefixes.add(str(resolved["agents.unit_prefix"]))
+        own_prefix = str(resolved["agents.unit_prefix"])
     except KeyError:
-        pass
+        own_prefix = ""
+    if own_prefix:
+        prefixes.add(own_prefix)
     try:
         registry_cfg = registry.config(resolved)
     except (settings.SettingsError, paths.PathError):
         registry_cfg = None
     entries: dict = {}
+    listed: list = []
     if registry_cfg is not None:
         try:
             listed = registry.visible(moment, registry_cfg)
@@ -3815,6 +3818,13 @@ def load_resource_readings(
             pressure.DEFAULT_MIN_MEM_AVAILABLE_PCT,
         )
     heavy_lane, heavy_error, heavy_path, heavy_bytes, heavy_mtime = _load_heavy_lane()
+    charged = resourcedoctor.charged_by_project(
+        registered,
+        listed,
+        list_fn,
+        limits.roles if limits is not None else {},
+        own_prefix,
+    )
     loaded = resourcedoctor.load_unit_samples(
         prefixes, entries, list_fn=list_fn, run=run, now=moment
     )
@@ -3857,6 +3867,7 @@ def load_resource_readings(
         role_charges=dict(tables.roles) if tables is not None else {},
         unit_samples=unit_samples,
         units_excluded=units_excluded,
+        charged_by_project=charged,
     )
 
 
