@@ -84,6 +84,33 @@ class FinishedHoldersTest(unittest.TestCase):
         )
         self.assertEqual(holders, {("app", 7): WORKER})
 
+    def test_a_failed_repo_with_rows_but_no_claims_stays_silent(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        err = io.StringIO()
+        captured = drive._capture_finished_holders(
+            store,
+            agent_states={WORKER: (FINISHED, NOW)},
+            err=err,
+            sync_failed_repos=frozenset({"app"}),
+        )
+        self.assertEqual(captured, {})
+        self.assertEqual(err.getvalue(), "")
+
+    def test_a_failed_repo_holding_a_claim_still_names_the_refusal(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        err = io.StringIO()
+        captured = drive._capture_finished_holders(
+            store,
+            agent_states={WORKER: (FINISHED, NOW)},
+            err=err,
+            sync_failed_repos=frozenset({"app"}),
+        )
+        self.assertEqual(captured, {})
+        self.assertIn("finished holder capture refused app: sync failed", err.getvalue())
+
     def test_live_stale_gone_foreign_and_unknown_holders_are_ignored(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 8, "open"), ("app", 9, "open")])
         self.addCleanup(store.close)
