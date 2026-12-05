@@ -256,9 +256,15 @@ since when:
   `S` reverses whichever one shows (ties keep snapshot order
   either way; the sort label sits in the bottom border, e.g.
   `sort: RUNNING`). Lost and failed rows carry the glyph and
-  word Home uses. Every field comes from the snapshot's agent
-  items; running time counts the snapshot's own `now` minus
-  `started_at`, never the machine clock; no value is invented.
+  word Home uses. Only the group glyph, the dead-row prefix and
+  the running-long mark carry a status tone (ok for a running
+  group, err for lost and failed, warn for the mark, dim for
+  ended rows); every other cell reads the text tier, and the
+  selection bar reverses a neutral row with the glyph keeping
+  its hue, as on Home. Every field comes from the snapshot's
+  agent items; running time counts the snapshot's own `now`
+  minus `started_at`, never the machine clock; no value is
+  invented.
 - **Detail line.** The fixed foot of the table follows the
   selection: a live row names its doing, model and id
   (`doing <activity>   model <model>   id <id>`), led by

@@ -12,7 +12,7 @@
 //! Home.
 
 use crate::model::{Section, Snapshot};
-use crate::table::{self, Align, Cut, Size};
+use crate::table::{self, Align, CellSeg, Cut, Size, ToneSpan};
 use crate::theme::Tone;
 use crate::{glyphs, words};
 
@@ -776,6 +776,57 @@ impl ColumnId {
             }
         }
     }
+
+    /// The toned runs for one row cell: every cell reads the text
+    /// tier, except the running-long mark (warn) and the dead-row
+    /// glyph prefix (the row's status tone, dim for ended rows).
+    /// Whitespace gaps join the runs they separate and paint no
+    /// tone of their own, so the mark and the prefix end where the
+    /// gap starts. The `TICKET` cell stays single-tone: a left cut
+    /// keeps the tail, whose segments no longer align.
+    fn segments(self, line: &AgentLine, ascii: bool) -> Vec<CellSeg> {
+        match self {
+            ColumnId::Running if line.long => vec![
+                CellSeg::plain(
+                    Self::long_mark(line, ascii).trim_end().to_string(),
+                    Tone::Warn,
+                ),
+                CellSeg::plain(format!(" {}", line.running), Tone::Text),
+            ],
+            ColumnId::Title if !line.live => vec![
+                CellSeg::plain(
+                    glyphs::cell(&line.status, ascii),
+                    crate::theme::tone_for_status(&line.status),
+                ),
+                CellSeg::plain(format!(" {}", line.title), Tone::Text),
+            ],
+            _ => vec![CellSeg::plain(self.cell(line, ascii), Tone::Text)],
+        }
+    }
+}
+
+/// The tone span for one group divider's glyph: the mark reads the
+/// group's tone (ok for a running group, err for lost and failed,
+/// dim for idle), the word and the count stay neutral. A word with
+/// no glyph carries no span. `offset` is the display column where
+/// the divider text starts.
+fn divider_glyph_span(status: &str, offset: usize, ascii: bool) -> Vec<ToneSpan> {
+    let Some(glyph) = glyphs::glyph(status) else {
+        return Vec::new();
+    };
+    let mark = if ascii {
+        glyph.ascii.to_string()
+    } else {
+        glyph.unicode.to_string()
+    };
+    let width = table::display_width(&mark);
+    ToneSpan::of(
+        offset,
+        offset + width,
+        crate::theme::tone_for_status(status),
+    )
+    .into_iter()
+    .collect()
 }
 
 /// The columns the table shows at a width: all eight at 132 and
@@ -830,8 +881,14 @@ pub fn two_line(width: usize) -> bool {
 pub struct AgentsFrame {
     /// Every screen line in order, hint bar last.
     pub lines: Vec<String>,
-    /// One tone per line, parallel to `lines`.
+    /// One tone per line, parallel to `lines`: the base the gaps
+    /// read. Row and divider lines read neutral here; the glyph and
+    /// the long mark ride along as spans below, so the selection
+    /// bar reverses a neutral row with the glyph keeping its hue.
     pub tones: Vec<Tone>,
+    /// The tone spans per line, parallel to `lines`: empty for every
+    /// line but agent rows and group dividers.
+    pub spans: Vec<Vec<ToneSpan>>,
     /// The display-line index of the selected row's first line, when
     /// the selection shows on screen.
     pub selected: Option<usize>,
@@ -845,12 +902,14 @@ pub struct AgentsFrame {
     pub header_row: Option<usize>,
 }
 
-/// One body row before flattening: its display lines, its tone and
-/// its agent id.
+/// One body row before flattening: its display lines, the tone
+/// spans each line carries and its agent id. Divider blocks carry
+/// no id, so the overflow count names hidden agents, never hidden
+/// rules.
 #[derive(Clone)]
 struct RowBlock {
     lines: Vec<String>,
-    tone: Tone,
+    spans: Vec<Vec<ToneSpan>>,
     id: String,
 }
 
@@ -1076,6 +1135,7 @@ pub fn agents_frame(
         lines.push(hint);
         tones.push(Tone::Text);
         return AgentsFrame {
+            spans: vec![Vec::new(); lines.len()],
             lines,
             tones,
             selected: None,
@@ -1093,6 +1153,7 @@ pub fn agents_frame(
         lines.push(hint);
         tones.push(Tone::Text);
         return AgentsFrame {
+            spans: vec![Vec::new(); lines.len()],
             lines,
             tones,
             selected: None,
@@ -1123,6 +1184,7 @@ pub fn agents_frame(
         lines.push(hint);
         tones.push(Tone::Text);
         return AgentsFrame {
+            spans: vec![Vec::new(); lines.len()],
             lines,
             tones,
             selected: None,
@@ -1139,9 +1201,14 @@ pub fn agents_frame(
     .map(|detail| crate::table::truncate(&detail, width_usize, Cut::Right, ascii));
     let chrome = 1 + 1 + if narrow { 1 } else { 4 } + usize::from(detail.is_some());
     let cap = (height as usize).saturating_sub(chrome + reserved as usize);
+    // The spans ride alongside the lines from here: every push to
+    // `lines` and `tones` below pushes the line's spans too, so the
+    // three stay parallel without a second pass.
+    let mut spans: Vec<Vec<ToneSpan>> = vec![Vec::new(); lines.len()];
     if narrow {
         lines.push(crate::home::focus_rule(width_usize, ascii));
         tones.push(Tone::Text);
+        spans.push(Vec::new());
         let mut blocks: Vec<RowBlock> = Vec::new();
         let mut group = String::new();
         for line in &rows {
@@ -1150,26 +1217,47 @@ pub fn agents_frame(
                 let count = rows.iter().filter(|row| row.status == group).count();
                 blocks.push(RowBlock {
                     lines: vec![divider_text(&group, count, ascii)],
-                    tone: crate::theme::tone_for_status(&group),
+                    spans: vec![divider_glyph_span(&group, 0, ascii)],
                     id: String::new(),
                 });
             }
-            let tone = crate::theme::tone_for_status(&line.status);
-            let first = format!(
-                "{} {} {}{}",
-                line.ticket,
-                line.role,
-                ColumnId::long_mark(line, ascii),
-                line.running
-            );
+            // The first line reads neutral with only the long mark
+            // in warn; the dead-row title prefix below reads the
+            // row's status tone (dim for ended rows).
+            let mark = ColumnId::long_mark(line, ascii);
+            let first = format!("{} {} {}{}", line.ticket, line.role, mark, line.running);
+            let mut first_spans = Vec::new();
+            if line.long {
+                // The gap after the mark paints no tone of its own.
+                let start =
+                    table::display_width(&line.ticket) + 1 + table::display_width(&line.role) + 1;
+                first_spans.extend(ToneSpan::of(
+                    start,
+                    start + table::display_width(mark.trim_end()),
+                    Tone::Warn,
+                ));
+            }
+            let prefix = if line.live {
+                String::new()
+            } else {
+                glyphs::cell(&line.status, ascii)
+            };
             let title = if line.live {
                 line.title.clone()
             } else {
-                format!("{} {}", glyphs::cell(&line.status, ascii), line.title)
+                format!("{prefix} {}", line.title)
             };
+            let mut title_spans = Vec::new();
+            if !line.live {
+                title_spans.extend(ToneSpan::of(
+                    4,
+                    4 + table::display_width(&prefix),
+                    crate::theme::tone_for_status(&line.status),
+                ));
+            }
             blocks.push(RowBlock {
                 lines: vec![first, format!("    {title}")],
-                tone,
+                spans: vec![first_spans, title_spans],
                 id: line.id.clone(),
             });
         }
@@ -1184,30 +1272,37 @@ pub fn agents_frame(
             {
                 selected_at = Some(lines.len());
             }
-            for line in &block.lines {
+            for (line, line_spans) in block.lines.iter().zip(block.spans.iter()) {
                 lines.push(line.clone());
-                tones.push(block.tone);
+                tones.push(Tone::Text);
+                spans.push(line_spans.clone());
             }
         }
         if fold_ended && hidden > 0 {
             lines.push(folded_label(hidden, ascii));
             tones.push(Tone::Idle);
+            spans.push(Vec::new());
         }
         if more > 0 {
             lines.push(format!("{more} more"));
             tones.push(Tone::Text);
+            spans.push(Vec::new());
         }
         lines.push(sort_label(sort, reverse));
         tones.push(Tone::Text);
+        spans.push(Vec::new());
         if let Some(detail) = detail {
             lines.push(detail);
             tones.push(Tone::Text);
+            spans.push(Vec::new());
         }
         lines.push(hint);
         tones.push(Tone::Text);
+        spans.push(Vec::new());
         return AgentsFrame {
             lines,
             tones,
+            spans,
             selected: selected_at,
             highlight: highlight.to_string(),
             header_row: None,
@@ -1232,17 +1327,19 @@ pub fn agents_frame(
     } else {
         format!("{} ({})", words::AGENTS_SCREEN_TITLE, rows.len())
     };
-    // The frame carries one tone per line, never spans, so the
-    // title's own range reads as plain text like every Home title
-    // does through its own tone.
+    // The title's own range reads as plain text like every Home
+    // title does through its own tone.
     let (top, _) = table::top_border(&table_title, &widths, false, ascii);
     lines.push(top);
     tones.push(Tone::Text);
+    spans.push(Vec::new());
     lines.push(table::header_row(&headers, &widths, &aligns, ascii));
     tones.push(Tone::Text);
+    spans.push(Vec::new());
     let header_row = Some(lines.len() - 1);
     lines.push(table::underline(&widths, true, ascii));
     tones.push(Tone::Text);
+    spans.push(Vec::new());
     let mut blocks: Vec<RowBlock> = Vec::new();
     let mut group = String::new();
     for line in &rows {
@@ -1255,16 +1352,20 @@ pub fn agents_frame(
                     &widths,
                     ascii,
                 )],
-                tone: crate::theme::tone_for_status(&group),
+                // The divider edge and padding put the glyph at
+                // display column 2, like every table body row.
+                spans: vec![divider_glyph_span(&group, 2, ascii)],
                 id: String::new(),
             });
         }
-        let tone = crate::theme::tone_for_status(&line.status);
-        let cells: Vec<String> = cols.iter().map(|c| c.cell(line, ascii)).collect();
-        let refs: Vec<&str> = cells.iter().map(String::as_str).collect();
+        // The row fits through the shared span writer: only the
+        // long mark and the dead-row prefix keep a tone, every
+        // other cell reads the text tier.
+        let cells: Vec<Vec<CellSeg>> = cols.iter().map(|c| c.segments(line, ascii)).collect();
+        let (text, row_spans) = table::body_row_spans(&cells, &widths, &aligns, &cuts, ascii);
         blocks.push(RowBlock {
-            lines: vec![table::body_row(&refs, &widths, &aligns, &cuts, ascii)],
-            tone,
+            lines: vec![text],
+            spans: vec![row_spans],
             id: line.id.clone(),
         });
     }
@@ -1280,7 +1381,8 @@ pub fn agents_frame(
             selected_at = Some(lines.len());
         }
         lines.push(block.lines[0].clone());
-        tones.push(block.tone);
+        tones.push(Tone::Text);
+        spans.push(block.spans[0].clone());
     }
     // The sort label opens the border and the folded line closes
     // it: each reads from its own end, so the folded count and the
@@ -1300,9 +1402,11 @@ pub fn agents_frame(
     let (bottom, _) = table::bottom_border(&refs, &widths, false, ascii);
     lines.push(bottom);
     tones.push(Tone::Text);
+    spans.push(Vec::new());
     if let Some(detail) = detail.as_deref() {
         lines.push(detail.to_string());
         tones.push(Tone::Text);
+        spans.push(Vec::new());
     }
     if width_usize >= 120 && (height as usize) >= 40 && !peek.is_empty() {
         let used: usize = shown.iter().map(|block| block.lines.len()).sum::<usize>()
@@ -1312,13 +1416,16 @@ pub fn agents_frame(
         for peek_line in peek.iter().take(leftover) {
             lines.push(peek_line.clone());
             tones.push(Tone::Text);
+            spans.push(Vec::new());
         }
     }
     lines.push(hint);
     tones.push(Tone::Text);
+    spans.push(Vec::new());
     AgentsFrame {
         lines,
         tones,
+        spans,
         selected: selected_at,
         highlight: highlight.to_string(),
         header_row,
@@ -2018,6 +2125,286 @@ mod tests {
         }
     }
 
+    /// The display-column start of a needle in a frame line: the
+    /// width of everything before its first appearance, so span
+    /// offsets assert against the drawn text, never the cell math.
+    fn needle_start(line: &str, needle: &str) -> usize {
+        let byte = line
+            .find(needle)
+            .unwrap_or_else(|| panic!("the {needle:?} needle draws, got {line:?}"));
+        crate::table::display_width(&line[..byte])
+    }
+
+    #[test]
+    fn row_cells_tone_only_the_long_mark_and_the_dead_prefix() {
+        // Only the glyph-bearing runs keep a status tone: the
+        // running-long mark reads warn, the dead-row prefix reads
+        // the row's status tone (dim for ended rows); every other
+        // cell reads the text tier, so a plain running row is all
+        // text.
+        let mut long = full_row(
+            "agent-long",
+            "proj-a",
+            "repo-a",
+            1,
+            "worker",
+            "running",
+            100.0,
+            "A",
+        );
+        long.long = Some(true);
+        let doc = doc_with(
+            vec![
+                long,
+                full_row(
+                    "agent-dead",
+                    "proj-a",
+                    "repo-a",
+                    2,
+                    "worker",
+                    "failed",
+                    10.0,
+                    "Old",
+                ),
+                full_row(
+                    "agent-gone",
+                    "proj-a",
+                    "repo-a",
+                    3,
+                    "worker",
+                    "ended",
+                    10.0,
+                    "Gone",
+                ),
+                full_row(
+                    "agent-ok", "proj-a", "repo-a", 4, "worker", "running", 200.0, "New",
+                ),
+            ],
+            1000.0,
+        );
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, false);
+        let by_id = |id: &str| {
+            rows.iter()
+                .find(|line| line.id == id)
+                .unwrap_or_else(|| panic!("the {id} row builds, got {rows:?}"))
+                .clone()
+        };
+        let cols = [
+            ColumnId::Ticket,
+            ColumnId::Project,
+            ColumnId::Role,
+            ColumnId::StartedBy,
+            ColumnId::Running,
+            ColumnId::Model,
+            ColumnId::Doing,
+            ColumnId::Title,
+        ];
+        let running = ColumnId::Running;
+        let title = ColumnId::Title;
+        assert_eq!(
+            running.segments(&by_id("agent-long"), false),
+            vec![
+                CellSeg::plain("▲".to_string(), Tone::Warn),
+                CellSeg::plain(" 15m".to_string(), Tone::Text),
+            ],
+            "the long mark reads warn beside a neutral run time"
+        );
+        assert_eq!(
+            running.segments(&by_id("agent-long"), true),
+            vec![
+                CellSeg::plain("^".to_string(), Tone::Warn),
+                CellSeg::plain(" 15m".to_string(), Tone::Text),
+            ],
+            "the ascii long mark reads warn too"
+        );
+        assert_eq!(
+            title.segments(&by_id("agent-dead"), false),
+            vec![
+                CellSeg::plain("✕ failed".to_string(), Tone::Err),
+                CellSeg::plain(" Old".to_string(), Tone::Text),
+            ],
+            "the failed prefix reads err beside a neutral title"
+        );
+        assert_eq!(
+            title.segments(&by_id("agent-gone"), false),
+            vec![
+                CellSeg::plain("○ ended".to_string(), Tone::Idle),
+                CellSeg::plain(" Gone".to_string(), Tone::Text),
+            ],
+            "the ended prefix reads idle beside a neutral title"
+        );
+        for col in cols {
+            if col == running || col == title {
+                continue;
+            }
+            for id in ["agent-long", "agent-dead", "agent-gone", "agent-ok"] {
+                let runs = col.segments(&by_id(id), false);
+                assert!(
+                    runs.iter().all(|run| run.tone == Tone::Text),
+                    "the {id} {col:?} cell stays neutral, got {runs:?}"
+                );
+            }
+        }
+        for col in cols {
+            for run in col.segments(&by_id("agent-ok"), false) {
+                assert_eq!(
+                    run.tone,
+                    Tone::Text,
+                    "a plain running row carries no status tone, got {run:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frames_span_only_the_glyph_and_the_long_mark() {
+        // The wide table and the two-line rows agree: the divider
+        // glyph keeps the group tone (ok for a running group), the
+        // long mark reads warn, the dead prefix reads err, and a
+        // word with no glyph carries no span.
+        let mut long = full_row(
+            "agent-long",
+            "proj-a",
+            "repo-a",
+            1,
+            "worker",
+            "running",
+            100.0,
+            "A",
+        );
+        long.long = Some(true);
+        let doc = doc_with(
+            vec![
+                long,
+                full_row(
+                    "agent-dead",
+                    "proj-a",
+                    "repo-a",
+                    2,
+                    "worker",
+                    "failed",
+                    10.0,
+                    "Old",
+                ),
+                full_row(
+                    "agent-new",
+                    "proj-a",
+                    "repo-a",
+                    3,
+                    "worker",
+                    "mystery",
+                    100.0,
+                    "New",
+                ),
+            ],
+            1000.0,
+        );
+        let frame_at = |width: u16| {
+            agents_frame(
+                SortKey::Running,
+                false,
+                true,
+                Some(&doc),
+                Some("agent-long"),
+                3,
+                crate::render::Outage::Live { read_s: None },
+                width,
+                40,
+                1,
+                false,
+                false,
+                "hint".to_string(),
+                "",
+                &[],
+                false,
+            )
+        };
+        for width in [50u16, 140u16] {
+            let frame = frame_at(width);
+            assert_eq!(frame.lines.len(), frame.spans.len());
+            let tag = format!("{width}");
+            // The running divider glyph keeps ok; the unknown word
+            // groups bare with no span.
+            let at = frame
+                .lines
+                .iter()
+                .position(|line| line.contains("running (1)"))
+                .unwrap_or_else(|| panic!("{tag}: the running divider draws"));
+            assert_eq!(
+                frame.tones[at],
+                Tone::Text,
+                "{tag}: the divider reads neutral"
+            );
+            let start = needle_start(&frame.lines[at], "●");
+            assert_eq!(
+                frame.spans[at],
+                vec![ToneSpan {
+                    start,
+                    end: start + crate::table::display_width("●"),
+                    tone: Tone::Ok,
+                    bold: false,
+                }],
+                "{tag}: only the running glyph keeps ok"
+            );
+            let at = frame
+                .lines
+                .iter()
+                .position(|line| line.contains("mystery (1)"))
+                .unwrap_or_else(|| panic!("{tag}: the unknown divider draws"));
+            assert!(
+                frame.spans[at].is_empty(),
+                "{tag}: the glyphless divider carries no span"
+            );
+            // The long mark reads warn on the row's first line
+            // (the counts line carries its own `▲` clause, so the
+            // ticket pins the row). The fitted table row also spans
+            // its neutral runs; only the toned run asserts.
+            let at = frame
+                .lines
+                .iter()
+                .position(|line| line.contains("repo-a#1") && line.contains("▲"))
+                .unwrap_or_else(|| panic!("{tag}: the long mark draws"));
+            let start = needle_start(&frame.lines[at], "▲");
+            let toned: Vec<&ToneSpan> = frame.spans[at]
+                .iter()
+                .filter(|span| span.tone != Tone::Text)
+                .collect();
+            assert_eq!(
+                toned,
+                vec![&ToneSpan {
+                    start,
+                    end: start + crate::table::display_width("▲"),
+                    tone: Tone::Warn,
+                    bold: false,
+                }],
+                "{tag}: only the long mark reads warn"
+            );
+            // The dead prefix reads err on the title line (the
+            // divider names the group without the row's title, so
+            // the title pins the row).
+            let at = frame
+                .lines
+                .iter()
+                .position(|line| line.contains("✕ failed") && line.contains("Old"))
+                .unwrap_or_else(|| panic!("{tag}: the failed row draws"));
+            let start = needle_start(&frame.lines[at], "✕");
+            let toned: Vec<&ToneSpan> = frame.spans[at]
+                .iter()
+                .filter(|span| span.tone != Tone::Text)
+                .collect();
+            assert_eq!(
+                toned,
+                vec![&ToneSpan {
+                    start,
+                    end: start + crate::table::display_width("✕ failed"),
+                    tone: Tone::Err,
+                    bold: false,
+                }],
+                "{tag}: only the dead prefix reads err"
+            );
+        }
+    }
+
     #[test]
     fn ticket_project_and_role_sorts_keep_snapshot_order_on_ties() {
         let doc = doc_with(
@@ -2371,6 +2758,7 @@ mod tests {
                 );
             }
             assert_eq!(frame.lines.len(), frame.tones.len());
+            assert_eq!(frame.lines.len(), frame.spans.len());
             let at = frame.selected.expect("the selection shows");
             assert!(
                 frame.lines[at].contains("repo-a#1"),

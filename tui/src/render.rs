@@ -1091,6 +1091,7 @@ fn draw_agents(
         if let Some(sentence) = saved_outage_sentence(app) {
             fr.lines.insert(1, sentence);
             fr.tones.insert(1, Tone::Err);
+            fr.spans.insert(1, Vec::new());
             if let Some(selected_at) = fr.selected.as_mut() {
                 if *selected_at >= 1 {
                     *selected_at += 1;
@@ -1130,13 +1131,19 @@ fn draw_agents(
         {
             style = palette.style(Tone::Accent);
         }
-        if Some(index) == fr.selected {
-            style = palette.style(tone).add_modifier(Modifier::REVERSED);
+        // The selection bar reverses a neutral row, as on Home:
+        // every other cell reads the text tier, so only the spans
+        // (the glyph, the long mark) keep their hue on the bar.
+        let is_selected = Some(index) == fr.selected;
+        if is_selected {
+            style = palette.style(Tone::Text).add_modifier(Modifier::REVERSED);
         }
-        // The frame carries one tone per line, never spans: a match
-        // reads in the row's own style, bold and reversed, exactly
-        // as the ruled-ledger rework's shared writer expects.
+        // A match reads bold and reversed in the row's own style,
+        // exactly as the ruled-ledger rework's shared writer
+        // expects; a search hit on a span paints over it.
         let highlight = style.add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        let spans: &[crate::table::ToneSpan] =
+            fr.spans.get(index).map(Vec::as_slice).unwrap_or(&[]);
         put_row(
             buffer,
             0,
@@ -1144,8 +1151,17 @@ fn draw_agents(
             line,
             width,
             style,
-            &[],
-            &|span| palette.style(span.tone),
+            spans,
+            &|span| {
+                let mut span_style = palette.style(span.tone);
+                if span.bold {
+                    span_style = span_style.add_modifier(Modifier::BOLD);
+                }
+                if is_selected {
+                    span_style = span_style.add_modifier(Modifier::REVERSED);
+                }
+                span_style
+            },
             highlight,
             &fr.highlight,
             ascii,
@@ -2736,6 +2752,250 @@ mod tests {
             assert!(
                 !buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                 "no reversed cell reaches an unselected row, got {plain:?}"
+            );
+        }
+    }
+
+    /// One Agents screen through the real draw path at a depth: the
+    /// buffer and its text, so the palette test asserts escapes per
+    /// cell. The fixture's `agent-b2` row reads running-long, and
+    /// the ended rows unfold, so every status word reaches a cell.
+    fn agents_screen_at(
+        theme: crate::theme::Theme,
+        depth: crate::theme::ColorDepth,
+        width: u16,
+        height: u16,
+        selected: &str,
+    ) -> (ratatui::buffer::Buffer, String) {
+        use crate::theme::Palette;
+        let mut app = App::default();
+        let mut doc = fixture_snapshot();
+        if let Some(crate::model::Section::Data(rows)) = doc.agents.as_mut() {
+            if let Some(row) = rows
+                .iter_mut()
+                .find(|row| row.id.as_deref() == Some("agent-b2"))
+            {
+                row.long = Some(true);
+            }
+        }
+        app.snapshot = Some(doc);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some(selected.to_string());
+        app.home = crate::home::HomeState {
+            fold_ended: false,
+            ..crate::home::HomeState::default()
+        };
+        app.palette = Palette::resolve(theme, depth);
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        (terminal.backend().buffer().clone(), out)
+    }
+
+    #[test]
+    fn agents_screens_paint_per_cell_at_every_depth() {
+        // The palette on the Agents screen, step 1: only the status
+        // glyph and the long mark keep a status tone; every other
+        // cell reads the text tier, and the selection bar reverses
+        // a neutral row with the glyph keeping its hue. Two sizes
+        // (80x24, 120x40) at 16 colours, truecolor dark and light,
+        // and NO_COLOR: escape sequences asserted per cell (the
+        // divider glyph, the long mark, the dead prefix, the
+        // selected row), with NO_COLOR keeping reverse for the
+        // selection, and the 16-colour default staying inside the
+        // named palette (never blue, white or black).
+        use crate::theme::{ColorDepth, Theme};
+        use ratatui::style::{Color, Modifier};
+        for (width, height) in [(80u16, 24u16), (120, 40)] {
+            let tag = format!("{width}x{height}");
+            let x_of = |row: &str, needle: &str| {
+                let byte = row
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("{tag}: the {needle:?} needle draws, got {row:?}"));
+                row[..byte].chars().count() as u16
+            };
+            // Per-cell escapes at 16 colours (the default): the
+            // running divider glyph ok, the long mark warn, the
+            // dead prefix err, the ended prefix idle dim, and a
+            // plain running row all default.
+            let (buffer, out) =
+                agents_screen_at(Theme::Dark, ColorDepth::Ansi16, width, height, "agent-b2");
+            let y_of = |needle: &str| {
+                out.lines()
+                    .position(|row| row.contains(needle))
+                    .unwrap_or_else(|| panic!("{tag}: the {needle:?} line draws"))
+                    as u16
+            };
+            let y = y_of("● running (2)");
+            let row = out.lines().nth(y as usize).unwrap();
+            assert_eq!(
+                buffer[(x_of(row, "●"), y)].fg,
+                Color::Green,
+                "{tag}: the running glyph reads ok"
+            );
+            // The 80-column table left-cuts the ticket
+            // (`…po-a#42`), so the tail pins the row at both
+            // widths.
+            let y = y_of("po-a#42");
+            let row = out.lines().nth(y as usize).unwrap();
+            assert_eq!(
+                buffer[(x_of(row, "po-a#42"), y)].fg,
+                Color::Reset,
+                "{tag}: a plain running ticket never forced"
+            );
+            for x in 0..row.chars().count() as u16 {
+                assert_eq!(
+                    buffer[(x, y)].fg,
+                    Color::Reset,
+                    "{tag}: a plain running row carries no status tone"
+                );
+            }
+            // The long mark reads warn on the selected row's bar:
+            // the hue survives the reverse, the rest stays neutral.
+            let y = y_of("repo-b#7");
+            let row = out.lines().nth(y as usize).unwrap();
+            let mx = x_of(row, "▲");
+            assert_eq!(
+                buffer[(mx, y)].fg,
+                Color::Yellow,
+                "{tag}: the long mark reads warn"
+            );
+            assert!(
+                buffer[(mx, y)].modifier.contains(Modifier::REVERSED),
+                "{tag}: the mark keeps its hue on the bar"
+            );
+            for x in 0..row.chars().count() as u16 {
+                assert!(
+                    buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                    "{tag}: every selected cell reverses, got {row:?}"
+                );
+                if x != mx {
+                    assert_eq!(
+                        buffer[(x, y)].fg,
+                        Color::Reset,
+                        "{tag}: the bar stays neutral past the mark"
+                    );
+                }
+            }
+            // The dead rows read err on their prefix only (the
+            // dividers name the group without the row's title, so
+            // the title pins the row).
+            let y = y_of("Fix the board");
+            let row = out.lines().nth(y as usize).unwrap();
+            assert_eq!(
+                buffer[(x_of(row, "✕"), y)].fg,
+                Color::Red,
+                "{tag}: the lost prefix reads err"
+            );
+            assert_eq!(
+                buffer[(x_of(row, "Fix the board"), y)].fg,
+                Color::Reset,
+                "{tag}: the lost title stays neutral"
+            );
+            let y = y_of("Land the dashboard");
+            let row = out.lines().nth(y as usize).unwrap();
+            assert_eq!(
+                buffer[(x_of(row, "✕"), y)].fg,
+                Color::Red,
+                "{tag}: the failed prefix reads err"
+            );
+            // The ended row reads idle: the default with dim.
+            let y = y_of("Stop misreading");
+            let row = out.lines().nth(y as usize).unwrap();
+            let ex = x_of(row, "○");
+            assert_eq!(
+                buffer[(ex, y)].fg,
+                Color::Reset,
+                "{tag}: the ended prefix never forced"
+            );
+            assert!(
+                buffer[(ex, y)].modifier.contains(Modifier::DIM),
+                "{tag}: the ended prefix dims"
+            );
+            // The 16-colour default stays inside the named palette:
+            // the tones above plus accent hint keys, never blue,
+            // white or black.
+            for cell in buffer.content.iter() {
+                assert!(
+                    matches!(
+                        cell.fg,
+                        Color::Reset
+                            | Color::Red
+                            | Color::Green
+                            | Color::Yellow
+                            | Color::Magenta
+                            | Color::Cyan
+                    ),
+                    "{tag}: no 16-colour cell leaves the palette, got {:?}",
+                    cell.fg
+                );
+            }
+            // Truecolor dark and light: the same mark in the theme
+            // hexes, never white or beige.
+            for (theme, hex) in [(Theme::Dark, "#f0b429"), (Theme::Light, "#9a6700")] {
+                let (buffer, out) =
+                    agents_screen_at(theme, ColorDepth::Truecolor, width, height, "agent-b2");
+                let y = out
+                    .lines()
+                    .position(|row| row.contains("repo-b#7"))
+                    .unwrap_or_else(|| panic!("{tag}: the long row draws"))
+                    as u16;
+                let row = out.lines().nth(y as usize).unwrap();
+                let x = x_of(row, "▲");
+                let (r, g, b) = crate::theme::hex_to_rgb(hex).unwrap();
+                assert_eq!(
+                    buffer[(x, y)].fg,
+                    Color::Rgb(r, g, b),
+                    "{tag}: the long mark follows the theme"
+                );
+            }
+            // NO_COLOR: no foreground anywhere, but the selection
+            // bar still reverses every cell it covers.
+            let (buffer, out) =
+                agents_screen_at(Theme::Dark, ColorDepth::None, width, height, "agent-b2");
+            let y = out
+                .lines()
+                .position(|row| row.contains("repo-b#7"))
+                .unwrap_or_else(|| panic!("{tag}: the selected row draws"))
+                as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            assert!(
+                row.contains("▲"),
+                "{tag}: the glyph carries the meaning without colour"
+            );
+            for x in 0..row.chars().count() as u16 {
+                assert_eq!(
+                    buffer[(x, y)].fg,
+                    Color::Reset,
+                    "{tag}: NO_COLOR paints no foreground"
+                );
+                assert!(
+                    buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                    "{tag}: the selection keeps reverse without colour"
+                );
+            }
+            // A dead row's bar keeps the glyph hue under colour: the
+            // prefix still reads err while reversed.
+            let (buffer, out) =
+                agents_screen_at(Theme::Dark, ColorDepth::Ansi16, width, height, "agent-a9");
+            let y = out
+                .lines()
+                .position(|row| row.contains("Fix the board"))
+                .unwrap_or_else(|| panic!("{tag}: the lost row draws")) as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            let x = x_of(row, "✕");
+            assert_eq!(
+                buffer[(x, y)].fg,
+                Color::Red,
+                "{tag}: the lost glyph keeps its hue on the bar"
+            );
+            assert!(
+                buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                "{tag}: the lost glyph reverses on the bar"
             );
         }
     }
