@@ -404,15 +404,18 @@ def long_running(running_s, own, wide, max_time_s):
 
 
 def agents_summary(rows):
-    """`{"by_role", "by_status"}` counts over the present agents (pure).
+    """`{"by_role", "by_status", "long"}` counts over the present agents (pure).
 
     Counts every row whose state is not `finished`: the live and stale
     agents both dashboards list, so neither client counts rows itself.
     A missing role or status counts as `unknown`, never dropped: the
-    two tallies always sum to the listed rows.
+    two tallies always sum to the listed rows. `long` counts only the
+    running or quiet rows the server marked long, so the header's
+    running-long clause never tallies an ended, failed or lost row.
     """
     by_role: dict = {}
     by_status: dict = {}
+    long = 0
     for row in rows or ():
         if not isinstance(row, dict) or row.get("state") == "finished":
             continue
@@ -420,7 +423,9 @@ def agents_summary(rows):
         status = row.get("status") or "unknown"
         by_role[role] = by_role.get(role, 0) + 1
         by_status[status] = by_status.get(status, 0) + 1
-    return {"by_role": by_role, "by_status": by_status}
+        if row.get("long") and status in ("running", "quiet"):
+            long += 1
+    return {"by_role": by_role, "by_status": by_status, "long": long}
 
 
 def quota_honesty(provider):
