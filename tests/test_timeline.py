@@ -2150,6 +2150,60 @@ class TimelineSlowForgeBudget(ServeCase):
         self.assertEqual(calls, [("acme/app", 12)])
 
 
+class TimelineRefreshSingleFlight(ServeCase):
+    def test_concurrent_cold_polls_share_one_refresh(self):
+        release = threading.Event()
+        tracker = mock.Mock()
+        tracker.calls = []
+
+        def blocking_item(repo, number):
+            tracker.calls.append((repo, number))
+            assert release.wait(timeout=10)
+            return FakeTrackerItem()
+
+        tracker.item.side_effect = blocking_item
+        tracker.pulls_index.side_effect = AssertionError("listing ran with a stored pull")
+        forge = mock.Mock()
+        forge.pull_request.return_value = SimpleNamespace(
+            state="open",
+            head_sha="abc123",
+            opened_at=T3,
+            checks_state="passing",
+            checks_pending=0,
+        )
+        board_store = {
+            "issue": {"title": "Fix the thing", "state": "open", "updated_at": T7},
+            "pulls": [{"number": 12, "state": "open", "updated_at": T3}],
+            "claim": None,
+        }
+        with tempfile.TemporaryDirectory(prefix="korapy-timeline-ops-") as ops:
+            clone = os.path.join(ops, "clone")
+            os.makedirs(os.path.join(clone, ".git"))
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[[repo]]\nname = "app"\nclone = { path = "clone" }\n')
+            owned = [projects.Project(name="demo", unit_prefix="demo", root=ops)]
+            with (
+                mock.patch.object(timeline.projects, "load_all", return_value=owned),
+                mock.patch.object(
+                    timeline.repomaps,
+                    "production_repo_maps",
+                    return_value={"demo": {"app": "acme/app"}},
+                ),
+                mock.patch.object(timeline, "production_store", return_value=board_store),
+                mock.patch.object(timeline.trackers, "production_tracker", return_value=tracker),
+                mock.patch.object(timeline.trackers, "production_forge", return_value=forge),
+            ):
+                server, _ = self.start_server(FakeBuilder(healthy_doc()))
+                first = server.state.timeline_bundle("app", 7)
+                second = server.state.timeline_bundle("app", 7)
+                self.assertTrue(first["partial"])
+                self.assertTrue(second["partial"])
+                release.set()
+                server.state.join_timeline_threads(timeout=10)
+                self.assertEqual(tracker.calls, [("acme/app", 7)])
+                self.assertFalse(server.state.timeline_bundle("app", 7)["partial"])
+
+
 GOLDEN_NOW = NOW
 
 

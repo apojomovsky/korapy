@@ -721,11 +721,13 @@ design in `08-hub-multihost.md`.
   seconds per head SHA (`CHECKS_TTL_S`, the read cache's PR-state
   TTL). A dashboard that polls one open ticket forever costs no new
   GitHub read once the caches land; a cold first view costs no
-  GitHub read at all, answering from local sources with the
-  forge-fed steps `unknown` and `partial: true` while one background
-  refresh fills the caches for the next poll. A dashboard that polls
-  forever cannot pace-limit the fleet. The `github` section is the
-  one place budget numbers appear, and it still makes no call: it
+  GitHub read at all when any local source already knows the ticket,
+  answering from local sources with the forge-fed steps `unknown`
+  and `partial: true` while one background refresh fills the caches
+  for the next poll (when no local source knows it, one tracker read
+  tells a missing ticket from an unfetched one). A dashboard that
+  polls forever cannot pace-limit the fleet. The `github` section is
+  the one place budget numbers appear, and it still makes no call: it
   reads the cache file the seam maintains (`github-budget.json` in
   the state dir, resolved through `paths`), which holds only the
   numbers, never a token, login or header.
