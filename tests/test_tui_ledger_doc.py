@@ -285,7 +285,7 @@ class LedgerDocContent(unittest.TestCase):
         self.assertNotIn("stale_s", fixture["fleet_header"])
         build = (ROOT / "src" / "korapy" / "snapshot.py").read_text(encoding="utf-8")
         self.assertIn("if stale_s is not None:", build)
-        self.assertIn('header["stale_s"] = stale_s', build)
+        self.assertIn('header["stale_s"] = bound', build)
         self.assertIn("when the snapshot stamps it", self.flat)
 
     def test_state_and_derived_are_read_but_never_printed(self):
