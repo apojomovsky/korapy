@@ -1232,7 +1232,11 @@ pub fn agents_frame(
     } else {
         format!("{} ({})", words::AGENTS_SCREEN_TITLE, rows.len())
     };
-    lines.push(table::top_border(&table_title, &widths, ascii));
+    // The frame carries one tone per line, never spans, so the
+    // title's own range reads as plain text like every Home title
+    // does through its own tone.
+    let (top, _) = table::top_border(&table_title, &widths, false, ascii);
+    lines.push(top);
     tones.push(Tone::Text);
     lines.push(table::header_row(&headers, &widths, &aligns, ascii));
     tones.push(Tone::Text);
@@ -1293,7 +1297,7 @@ pub fn agents_frame(
         labels[last] = folded_label(hidden, ascii);
     }
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let bottom = table::bottom_border(&refs, &widths, ascii);
+    let (bottom, _) = table::bottom_border(&refs, &widths, false, ascii);
     lines.push(bottom);
     tones.push(Tone::Text);
     if let Some(detail) = detail.as_deref() {

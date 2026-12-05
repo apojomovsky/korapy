@@ -402,9 +402,13 @@ class TuiSmoke(unittest.TestCase):
                 seen,
                 "the counts line names the server slot accounting",
             )
-            self.assertIn(
-                b"proj-a 1, proj-b 1",
+            # The renderer diffs frames and repaints only changed
+            # cells, so the header's last count can arrive in its own
+            # cursor-addressed write; the gap pattern pins the words
+            # with escapes between the bytes, as elsewhere in this file.
+            self.assertRegex(
                 seen,
+                gap_pattern(b"proj-a 1, proj-b 1"),
                 "the counts line names the per-project counts",
             )
             self.assertIn(

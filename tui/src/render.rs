@@ -1120,6 +1120,10 @@ fn draw_agents(
         if Some(index) == fr.selected {
             style = palette.style(tone).add_modifier(Modifier::REVERSED);
         }
+        // The frame carries one tone per line, never spans: a match
+        // reads in the row's own style, bold and reversed, exactly
+        // as the ruled-ledger rework's shared writer expects.
+        let highlight = style.add_modifier(Modifier::BOLD | Modifier::REVERSED);
         put_row(
             buffer,
             0,
@@ -1127,6 +1131,9 @@ fn draw_agents(
             line,
             width,
             style,
+            &[],
+            &|span| palette.style(span.tone),
+            highlight,
             &fr.highlight,
             ascii,
             height,
