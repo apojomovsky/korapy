@@ -372,8 +372,10 @@ def _scan_offenders(root):
     only expression-level fallbacks (`or`, `.get` defaults, ternaries)
     are covered.
 
-    Will-not-cover: mutating reads in `or` position (as in
-    `resolved.pop("tracker.repo", name) or other`) are not flagged.
+    Will-not-cover: mutating reads in any fallback position (as in
+    `resolved.pop("tracker.repo", name) or other`, a standalone
+    `resolved.pop("tracker.repo", name)`, or
+    `x if resolved.pop("tracker.repo") else fallback`) are not flagged.
     Only `.get` and `__getitem__` reads count, so a mutating fallback
     passes the gate silently.
 
@@ -616,6 +618,26 @@ class ResolverGuard(unittest.TestCase):
             'repo = resolved.setdefault("tracker.repo", name) or other\n',
         ):
             tree = ast.parse(snippet)
+            self.assertEqual(_or_offenders(tree, "snippet"), [])
+            self.assertEqual(_default_offenders(tree, "snippet"), [])
+
+    def test_get_default_with_mutating_read_is_will_not_cover(self):
+        for snippet in (
+            'repo = resolved.pop("tracker.repo", name)\n',
+            'repo = resolved.setdefault("tracker.repo", name)\n',
+        ):
+            tree = ast.parse(snippet)
+            self.assertEqual(_default_offenders(tree, "snippet"), [])
+            self.assertEqual(_or_offenders(tree, "snippet"), [])
+            self.assertEqual(_ternary_offenders(tree, "snippet"), [])
+
+    def test_ternary_with_mutating_read_is_will_not_cover(self):
+        for snippet in (
+            'repo = x if resolved.pop("tracker.repo") else fallback\n',
+            'repo = x if resolved.setdefault("tracker.repo") else fallback\n',
+        ):
+            tree = ast.parse(snippet)
+            self.assertEqual(_ternary_offenders(tree, "snippet"), [])
             self.assertEqual(_or_offenders(tree, "snippet"), [])
             self.assertEqual(_default_offenders(tree, "snippet"), [])
 
