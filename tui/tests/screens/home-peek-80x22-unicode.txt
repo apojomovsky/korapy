@@ -19,4 +19,4 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │                                          │   slots        Room for 4 more a… │
 │                                          │   disk         The state disk is… │
 └─ ○ 1 ended, za to unfold  +1 more ───────┴─ 1 more below ────────────────────┘
-q quit Tab panes j/k move Enter open za fold / search : command r refetch ? help
+q quit Tab panes a j/k move Enter open za fold / search : command ? help
