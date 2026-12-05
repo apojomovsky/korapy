@@ -120,16 +120,39 @@ def named_in(spelling, text):
     return re.search(r"(?<![\w-])" + re.escape(spelling) + r"(?![\w-])", text) is not None
 
 
+def description_flag_text(description):
+    """The prose a flags pin reads: bare text plus flag-mention spans.
+
+    The reference writes flags as `` `--flag` `` spans, so a span that
+    reads as a flag mention keeps its inner text. A `` `korapy ...` ``
+    span names another verb's flags and a command-line or sentence span
+    (`` `git branch -d` ``) names none, so neither contributes.
+    """
+
+    def repl(match):
+        inner = match.group(1)
+        if inner == "korapy" or inner.startswith("korapy "):
+            return ""
+        if inner.startswith("--") or SHORT_FLAG_RE.match(inner):
+            return inner
+        return ""
+
+    return SPAN_RE.sub(repl, description)
+
+
 def exit_codes_mentioned(text):
     """Every exit code an `exit N, M ...` claim states, in order.
 
     The reference states several codes in one breath (`exit 0 listed,
     4 on a usage error`; `exit 75 when full, 2 when live, 4 on usage`),
     so a comma- or semicolon-joined number after an explicit `exit`
-    claim in the same sentence counts too. Numbers before any claim
-    (the profile row's `layer 6, 4, 5`) stay out, as do counts and
-    versions elsewhere in the prose.
+    claim in the same sentence counts too. Backtick spans go first: a
+    dotted key like `merge.method` must not end the sentence mid-claim
+    (the `merge` row's `, 2 ... , 3` lives past one). Numbers before
+    any claim (the profile row's `layer 6, 4, 5`) stay out, as do
+    counts and versions elsewhere in the prose.
     """
+    text = SPAN_RE.sub("", text)
     found = []
     for fragment in text.split("."):
         seen_exit = False
@@ -286,11 +309,11 @@ class CommandsTable(unittest.TestCase):
                     self.assertIn(flag, allowed, f"{flag} in {command.strip()[:60]}")
 
     def test_description_flags_are_manifest_flags(self):
-        """Every bare flag in a row's prose belongs to that verb's manifest row.
+        """Every flag a row's prose claims belongs to that verb's manifest row.
 
-        Spans are command references, not claims about the row's verb
-        (``korapy sync --push`` names another verb's flag), so only the
-        bare prose outside backticks is checked. A bare flag the
+        Flags are written as `` `--flag` `` spans; `korapy ...` spans
+        name another verb's flags and command-line spans name none, so
+        `description_flag_text` leaves both out. A claimed flag the
         manifest does not list is a wrong flag with the suite green.
         """
         unions = {}
@@ -299,9 +322,9 @@ class CommandsTable(unittest.TestCase):
         for command, description, tokens in command_rows(self.text):
             with self.subTest(row=command.strip()[:60]):
                 allowed = set().union(*(unions[token] for token in tokens))
-                bare = SPAN_RE.sub("", description)
-                flags = LONG_FLAG_RE.findall(bare)
-                flags.extend("-" + match for match in SHORT_FLAG_RE.findall(bare))
+                text = description_flag_text(description)
+                flags = LONG_FLAG_RE.findall(text)
+                flags.extend("-" + match for match in SHORT_FLAG_RE.findall(text))
                 for flag in flags:
                     self.assertIn(flag, allowed, f"{flag} in {command.strip()[:60]}")
 
@@ -324,6 +347,38 @@ class CommandsTable(unittest.TestCase):
                 allowed = set().union(*(codes[token] for token in tokens | refs))
                 for code in exit_codes_mentioned(description):
                     self.assertIn(code, allowed, f"exit {code} in {command.strip()[:60]}")
+
+    def test_a_wrong_backticked_flag_is_seen(self):
+        """A `` `--bogus` `` mention must reach the manifest check."""
+        text = description_flag_text("writes nothing; `--bogus` flushes the cache")
+        self.assertIn("--bogus", LONG_FLAG_RE.findall(text))
+
+    def test_command_spans_are_not_flag_claims(self):
+        """`korapy ...` and command-line spans contribute no flags."""
+        text = description_flag_text(
+            "names `korapy sync --push` and runs `git branch -d`; `--apply` stays"
+        )
+        flags = LONG_FLAG_RE.findall(text)
+        flags.extend("-" + match for match in SHORT_FLAG_RE.findall(text))
+        self.assertEqual(flags, ["--apply"])
+
+    def test_lane_row_states_its_usage_exit(self):
+        row = table_row(self.text, "lane")
+        self.assertEqual([75, 4], exit_codes_mentioned(row))
+
+    def test_merge_row_states_its_lock_and_forge_exits(self):
+        row = table_row(self.text, "merge")
+        self.assertEqual([4, 1, 1, 2, 3], exit_codes_mentioned(row))
+
+    def test_exit_parsing_survives_dotted_spans(self):
+        self.assertEqual(
+            [75, 4],
+            exit_codes_mentioned("exit 75 past `lanes.wait_s`, 4 on usage"),
+        )
+        self.assertEqual(
+            [1, 2, 3],
+            exit_codes_mentioned("exit 1 names X (see `merge.method`), 2 when Y, 3 when Z"),
+        )
 
     def test_single_leaf_rows_name_every_flag(self):
         """A row over one runnable verb names each of its options once.
