@@ -500,6 +500,22 @@ class DayCapCountsFreshStarts(unittest.TestCase):
         self.assertNotIn("daily start cap", flat[start:end])
 
 
+class MergedListingBound(unittest.TestCase):
+    """The dispatch loop qualifies the newer-than-claim listing claim.
+
+    The closed-pull listing never reaches past the hard maximum
+    behind the pass, so a merge newer than a live claim lists except
+    when it is older than that maximum; the doc once claimed it
+    always lists.
+    """
+
+    def test_newer_than_claim_lists_names_the_hard_maximum_exception(self):
+        flat = " ".join(DISPATCH_LOOP.read_text(encoding="utf-8").split())
+        self.assertIn("a merge newer than a live claim lists", flat)
+        self.assertIn("except merges older than the hard maximum", flat)
+        self.assertNotIn("always lists", flat)
+
+
 class SnapshotSections(unittest.TestCase):
     def test_document_keys_match_the_error_sections(self):
         self.assertEqual(

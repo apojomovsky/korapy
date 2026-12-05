@@ -71,7 +71,7 @@ import shlex
 import sys
 import time
 
-from korapy import paths
+from korapy import paths, reviewrecord
 from korapy.github import gh
 from korapy.reviewcli import AGENT_ID_ENV
 
@@ -112,8 +112,10 @@ SESSION_ENV = "KORAPY_SESSION"
 ROLE_FILE = "role"
 #: Every prompt role the shim knows (`prompts.ROLES` by test).
 AGENT_ROLES = ("worker", "reviewer", "triage", "research", "coordinator")
-#: The role limited to commenting and reviewing (`prompts.ROLES` by test).
-REVIEWER_ROLE = "reviewer"
+#: The role limited to commenting and reviewing. `reviewrecord` owns the
+#: spelling; this alias keeps the shim's call sites short, and the role
+#: test pins the two together.
+REVIEWER_ROLE = reviewrecord.REVIEWER_ROLE
 #: The role a session without a readable known role runs as
 #: (`prompts.DEFAULT_ROLE` by test).
 DEFAULT_ROLE = "worker"
