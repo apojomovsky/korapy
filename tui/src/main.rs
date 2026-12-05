@@ -2326,10 +2326,7 @@ mod tests {
         let (text, code) = plain_result(&app, false, PlainView::Peek);
         assert_eq!(code, 0);
         let rows: Vec<&str> = text.lines().collect();
-        assert_eq!(
-            rows[0],
-            "Peek: repo-a#41 worker running model-x (following)"
-        );
+        assert_eq!(rows[0], "Peek: running the board sync (following)");
         assert_eq!(rows[1], "19:40:00 says     Working on it.");
         assert_eq!(rows[2], "\u{2500}".repeat(80));
         assert_eq!(rows[3], "19:40:01 bash     {\"command\": \"make test\"}");

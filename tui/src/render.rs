@@ -3461,6 +3461,7 @@ mod tests {
                 role: Some("worker".to_string()),
                 status: Some("running".to_string()),
                 model: Some("model-x".to_string()),
+                activity: Some("running the board sync".to_string()),
                 ..Default::default()
             }])),
             ..Default::default()
@@ -3644,8 +3645,8 @@ mod tests {
         });
         let text = render_peek(&app, 80, false);
         assert!(
-            text.contains("Peek: repo-a#41 worker (following)"),
-            "the pane names its target and follow word, got {text:?}"
+            text.contains("Peek: \u{b7} (following)"),
+            "a shown document titles the activity phrase (the empty dot with no listed row), got {text:?}"
         );
         assert!(
             text.contains("19:40:02 says     curve summary written"),
@@ -6932,7 +6933,7 @@ mod tests {
         }
         if width >= 120 {
             for marker in [
-                "Peek: repo-b#7 worker running m1 (following)",
+                "Peek: running the board sync (following)",
                 "19:40:00 says     curve summary written",
                 "Older lines are in the session file.",
             ] {
@@ -7014,7 +7015,7 @@ mod tests {
         }
         if width >= 120 {
             assert!(
-                out.contains("Peek: repo-b#7"),
+                out.contains("Peek: running the board sync"),
                 "{name}: the long peek draws at 120 columns, got {out:?}"
             );
         } else {
@@ -8191,7 +8192,7 @@ mod tests {
         );
         let out = rendered(&terminal);
         assert!(
-            out.contains("Peek: repo-b#7 worker running m1 (following)"),
+            out.contains("Peek: running the board sync (following)"),
             "the buffer shows the live pane, got {out:?}"
         );
         assert!(

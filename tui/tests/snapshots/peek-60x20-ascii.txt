@@ -1,4 +1,4 @@
-Peek: repo-a#41 worker running model-x (following)
+Peek: running the board sync (following)
 19:40:00 says     The cache layout is ready for review now
 ------------------------------------------------------------
 19:40:01 bash     {"command": "make check xxxxxxxxxxxxxxxxx~

@@ -401,6 +401,41 @@ class PeekKinds(unittest.TestCase):
             [("result", "-> read | success"), ("result", "one"), ("result", "two")],
         )
 
+    def test_consecutive_results_keep_one_summary_per_record(self):
+        """Two back-to-back results keep both summaries (ticket 1771).
+
+        The serve side renders one `-> tool | outcome` summary line
+        per `tool.result` record with the output behind it; the pane
+        folds on that boundary, so the second summary must survive as
+        its own line instead of merging into the first record.
+        """
+        target = self.path(
+            muse_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "bash"},
+                    "text": "line 0 ok\n",
+                },
+            ),
+            muse_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "edit"},
+                    "text": "applied\n",
+                },
+            ),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(
+            [(row["kind"], row["text"]) for row in got["lines"]],
+            [
+                ("result", "-> bash | success"),
+                ("result", "line 0 ok"),
+                ("result", "-> edit | success"),
+                ("result", "applied"),
+            ],
+        )
+
     def test_a_captured_stream_coalesces_with_kinds(self):
         """Token-sized deltas, a tool call, a long result, a final message."""
         words = "The cache layout is ready for review now".split()

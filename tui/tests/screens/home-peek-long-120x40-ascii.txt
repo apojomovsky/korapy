@@ -18,7 +18,7 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | * running   repo-a#42   reviewer   reviewing the dash~     30m |   provider     New starts use provider-a. The tick~ |
 | x failed    repo-a#40   worker     running the checks       1h |   github       Pacing is normal.                    |
 +- - 1 ended, za to unfold  +1 more -----------------------------+- 2 more below --------------------------------------+
-+= Peek: repo-b#7 worker running m1 (following) =======================================================================+
++= Peek: running the board sync (following) ===========================================================================+
 +======================================================================================================================+
 | 19:40:00 says     tail line 0                                                                                        |
 | -------------------------------------------------------------------------------------------------------------------- |

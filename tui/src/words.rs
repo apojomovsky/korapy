@@ -686,8 +686,10 @@ pub fn peek_activity_title(activity: &str, following: bool, ended: bool) -> Stri
 /// the following or held word. A finished agent is never followed.
 pub const PEEK_ENDED: &str = "ended";
 
-/// The peek pane title for a target: `Peek: repo-a#41 worker
-/// running model-x (following)` or the paused word (T3). The status
+/// The target-naming peek title: `Peek: repo-a#41 worker running
+/// model-x (following)` or the paused word. It names where a failed,
+/// missed or undocumented peek points; a shown document titles the
+/// activity phrase instead (see [`crate::peek`] title). The status
 /// word and the model come from the snapshot row and ride along so
 /// the title names what the pane shows. A finished agent reads
 /// `ended` and drops the following state entirely: neither

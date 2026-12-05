@@ -708,7 +708,15 @@ fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
             crate::render::clean(&line.kind)
         };
         let folds = kind == KIND_RESULT || kind == KIND_ERROR;
+        // Each result record opens with its one-line summary (the
+        // `-> tool | outcome` shape the serve side renders per
+        // record): a summary always starts a new entry, so two
+        // consecutive records never fold into one and the second
+        // summary is never buried as another output line. Output
+        // lines join the entry their own summary opened.
+        let summary = line.text.starts_with("-> ");
         let joins = folds
+            && !summary
             && entries
                 .last()
                 .is_some_and(|prev: &Entry| prev.kind == kind && prev.at == line.at);
@@ -1122,8 +1130,12 @@ fn title_line(state: &PeekState, snapshot: Option<&Snapshot>, width: usize, asci
 /// The pane title line with an explicit follow word instead of the
 /// state's: the popup Peek passes its own pin so the title tracks
 /// the popup, not the Home pane. A finished agent reads `ended`
-/// there through [`crate::words::peek_title`], never following for
-/// an agent that will never write again.
+/// there, never following for an agent that will never write again.
+/// Every surface reads this one title: while the pane shows a live
+/// document it leads with the activity phrase (never the raw doing
+/// and never a repeat of the role the header above already names),
+/// and only failures, misses and undocumented targets keep the
+/// target-naming title that states where the pane failed.
 fn title_line_following(
     state: &PeekState,
     snapshot: Option<&Snapshot>,
@@ -1145,8 +1157,23 @@ fn title_line_following(
         .shown
         .as_ref()
         .and_then(|target| row_for_target(snapshot, target));
+    if state.miss || state.unknown || state.doc.is_none() {
+        return truncate(
+            &crate::render::clean(&title_for(state.shown.as_ref(), following, row)),
+            width,
+            ascii,
+        );
+    }
+    let activity = row.and_then(|row| row.activity.as_deref());
+    let ended = row
+        .and_then(|row| row.status.as_deref())
+        .is_some_and(|status| matches!(status, "ended" | "failed" | "lost"));
     truncate(
-        &crate::render::clean(&title_for(state.shown.as_ref(), following, row)),
+        &crate::render::clean(&crate::words::peek_activity_title(
+            &crate::render::activity_text(activity, ascii),
+            following,
+            ended,
+        )),
         width,
         ascii,
     )
@@ -1213,39 +1240,15 @@ pub fn render_following_rows(
     out
 }
 
-/// The agent view's peek title: the activity phrase first, never a
-/// repeat of the ref, role, status or model the header above already
-/// names. Failures and misses keep their target-naming titles: they
-/// state where the pane failed, not what the agent does.
+/// The agent view's peek title: the one shared title every surface
+/// reads, pinned to the state's own follow word here.
 fn agent_title_line(
     state: &PeekState,
     snapshot: Option<&Snapshot>,
     width: usize,
     ascii: bool,
 ) -> String {
-    if state.shown.is_none() && state.doc.is_none() && !state.miss {
-        return title_line(state, snapshot, width, ascii);
-    }
-    if state.miss || state.unknown || state.doc.is_none() {
-        return title_line(state, snapshot, width, ascii);
-    }
-    let row = state
-        .shown
-        .as_ref()
-        .and_then(|target| row_for_target(snapshot, target));
-    let activity = row.and_then(|row| row.activity.as_deref());
-    let ended = row
-        .and_then(|row| row.status.as_deref())
-        .is_some_and(|status| matches!(status, "ended" | "failed" | "lost"));
-    truncate(
-        &crate::render::clean(&crate::words::peek_activity_title(
-            &crate::render::activity_text(activity, ascii),
-            state.following,
-            ended,
-        )),
-        width,
-        ascii,
-    )
+    title_line_following(state, snapshot, width, ascii, state.following)
 }
 
 /// The pane text windowed into the visible rows: the title plus the
@@ -2713,13 +2716,15 @@ mod tests {
     #[test]
     fn the_body_shows_columns_and_text_from_the_scroll() {
         // Two entries read three rows with the rule between them; the
-        // scrolled body windows from the offset, title excluded.
+        // scrolled body windows from the offset, title excluded. A
+        // shown document titles the activity phrase on every surface,
+        // never the ref and role the header already names.
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["first", "second"]));
         state.scroll = 2;
-        let text = render(&state, None, 80, false);
-        assert_eq!(text[0], "Peek: repo-a#41 worker (following)");
+        let text = render(&state, Some(&snapshot_for(&target())), 80, false);
+        assert_eq!(text[0], "Peek: running the board sync (following)");
         assert_eq!(text[1], "19:40:01 says     second");
     }
 
@@ -3213,25 +3218,30 @@ mod tests {
     }
 
     #[test]
-    fn two_results_sharing_a_stamp_fold_as_one_entry() {
-        // Adjacent same-stamp, same-kind result lines are one entry:
-        // the pane cannot tell where one tool result ends and the
-        // next begins, so it folds them under one head. Millisecond
-        // stamps keep real results apart; the fold only joins what
-        // shares a stamp.
+    fn two_results_sharing_a_stamp_fold_as_two_entries() {
+        // Adjacent same-stamp, same-kind result lines split on the
+        // record boundary: each record opens with its `-> tool |
+        // outcome` summary, so the second summary starts a new entry
+        // instead of folding into the first. Output lines still join
+        // the entry their own summary opened.
         let doc = case_doc(&[
             ("t", "result", "-> bash | success"),
             ("t", "result", "line 0 ok"),
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "line 1 ok"),
+            ("t", "result", "-> edit | success"),
+            ("t", "result", "applied"),
         ]);
         let entries = entries_for(&doc);
-        assert_eq!(entries.len(), 1, "same stamp and kind fold together");
-        assert_eq!(entries[0].texts.len(), 4);
+        assert_eq!(entries.len(), 2, "one entry per record summary");
+        assert_eq!(entries[0].texts.len(), 2);
+        assert_eq!(entries[1].texts.len(), 2);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
         assert_eq!(
             rows,
-            vec!["         result   -> bash | success +3 lines".to_string()]
+            vec![
+                "         result   -> bash | success +1 line".to_string(),
+                "\u{2500}".repeat(80),
+                "         result   -> edit | success +1 line".to_string(),
+            ]
         );
     }
 
@@ -3496,6 +3506,94 @@ mod tests {
         assert_eq!(
             text[0],
             "Peek: running the board sync (paused, G to follow)"
+        );
+    }
+
+    #[test]
+    fn consecutive_results_start_a_new_entry_at_each_summary() {
+        // Two unstamped `tool.result` records share one stamp, so the
+        // old fold read them as one entry and buried the second
+        // summary as another output line. Each record opens with its
+        // `-> tool | outcome` summary: summaries never join, so the
+        // pane folds each record under its own head with its own
+        // `+N lines` marker.
+        let line = |text: &str| PeekLine {
+            at: MISSING_STAMP.to_string(),
+            kind: KIND_RESULT.to_string(),
+            text: text.to_string(),
+        };
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![
+                line("-> bash | success"),
+                line("line 0 ok"),
+                line("-> edit | success"),
+                line("applied"),
+            ],
+            truncated: false,
+        });
+        let text = render(&state, None, 80, false);
+        assert_eq!(text[1], "         result   -> bash | success +1 line");
+        assert_eq!(text[2], "\u{2500}".repeat(80));
+        assert_eq!(text[3], "         result   -> edit | success +1 line");
+    }
+
+    #[test]
+    fn a_first_fetch_marks_nothing_new() {
+        // A retarget opens with no `new` marks even though the whole
+        // document is new: the marks name entries that arrived since
+        // the last scroll, not the first paint.
+        let shown = target();
+        let mut state = PeekState::default();
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(ready_doc(&["first", "second"])),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 0);
+    }
+
+    #[test]
+    fn a_refresh_marks_only_the_arrivals() {
+        // A same-target refresh grows `fresh` by the entries that
+        // arrived, so the layout marks exactly the new tail.
+        let shown = target();
+        let mut state = PeekState::default();
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(ready_doc(&["first", "second"])),
+            Some(&shown),
+        );
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(ready_doc(&["first", "second", "third"])),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 1);
+    }
+
+    #[test]
+    fn a_new_mark_rides_the_head_row_only() {
+        // The mark names the entry, never the wrap: with one fresh
+        // entry exactly the last head row carries it.
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["first", "second"]));
+        state.fresh = 1;
+        let text = render(&state, None, 80, false);
+        assert_eq!(
+            text.iter().filter(|line| line.ends_with(" new")).count(),
+            1,
+            "one mark on one head row, got {text:?}"
+        );
+        assert!(
+            text.last().is_some_and(|line| line.ends_with(" new")),
+            "the mark reads on the newest entry, got {text:?}"
         );
     }
 

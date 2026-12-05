@@ -1480,7 +1480,7 @@ class _Handler(BaseHTTPRequestHandler):
                 text = row.get("text")
                 lines.append(
                     {
-                        "at": (at if isinstance(at, str) and at else "unknown")[
+                        "at": (at if isinstance(at, str) and at else peek_module.MISSING_STAMP)[
                             : peek_module.STAMP_WIDTH
                         ],
                         "kind": (
@@ -1488,9 +1488,9 @@ class _Handler(BaseHTTPRequestHandler):
                             if isinstance(kind, str) and kind.strip()
                             else peek_module.DEFAULT_KIND
                         )[: peek_module.KIND_WIDTH],
-                        "text": (text if isinstance(text, str) and text else "unknown")[
-                            : peek_module.LINE_WIDTH
-                        ],
+                        "text": (
+                            text if isinstance(text, str) and text else peek_module.UNKNOWN_KIND
+                        )[: peek_module.LINE_WIDTH],
                     }
                 )
             else:
@@ -1498,7 +1498,7 @@ class _Handler(BaseHTTPRequestHandler):
                     {
                         "at": peek_module.MISSING_STAMP,
                         "kind": peek_module.UNKNOWN_KIND,
-                        "text": "unknown",
+                        "text": peek_module.UNKNOWN_KIND,
                     }
                 )
         state = (
@@ -2294,7 +2294,11 @@ def fixture_peek(path: str) -> Callable[[str, int, int, "str | None"], dict]:
         lines = [
             {"at": row.get("at"), "kind": row.get("kind"), "text": row.get("text")}
             if isinstance(row, dict)
-            else {"at": "unknown", "kind": "unknown", "text": "unknown"}
+            else {
+                "at": peek_module.MISSING_STAMP,
+                "kind": peek_module.UNKNOWN_KIND,
+                "text": peek_module.UNKNOWN_KIND,
+            }
             for row in found["lines"]
         ]
         kept = lines[-last:] if last else []
