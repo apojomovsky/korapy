@@ -498,8 +498,10 @@ function runningSection(doc, nowMs) {
   }
   head.appendChild(textEl("span", meta, "card__meta"));
   if (ended.length > 0) {
-    const action = linkEl(
-      "#ended",
+    // Text, never a link: no ended section exists, so a self-anchor
+    // would promise navigation that lands back on this line.
+    const action = textEl(
+      "span",
       ended.length === 1 ? "1 ended today" : ended.length + " ended today",
       "card__action",
     );
