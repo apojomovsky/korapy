@@ -205,7 +205,7 @@ the snapshot only summarizes:
   maximum (default 200 lines, see section 6). This is activity lines
   only, the same output `korapy tail` prints. `?repo=` takes the
   short entry name or the snapshot's tracker spelling, through the
-  one route-repo resolver (`timeline.resolve_repo`) the peek and
+  one route-repo resolver (`timeline.resolve_route_repo`) the peek and
   timeline routes share.
 - `GET /v1/peek?repo=&number=&role=&last=`: the selected agent's
   peek document via the one bounded reader in `peek`: at most 50
@@ -213,7 +213,7 @@ the snapshot only summarizes:
   each line with its entry's timestamp carrying the local offset
   and its tool call or text shortened to one capped line. `?repo=`
   takes the short entry name or the snapshot's tracker spelling,
-  through the one route-repo resolver (`timeline.resolve_repo`)
+  through the one route-repo resolver (`timeline.resolve_route_repo`)
   the tail and timeline routes share. A missing or unreadable
   session answers 200 with `state: not-available`
   (the pane states the miss, never an empty pane); in fixture mode
@@ -234,7 +234,7 @@ the snapshot only summarizes:
   (`wait: hold`), starts read as `started`, and no event repeats a
   raw journal sentence. `?repo=` takes the short entry name or the
   snapshot's tracker spelling, through the one route-repo resolver
-  (`timeline.resolve_repo`) the tail and peek routes share; a
+  (`timeline.resolve_route_repo`) the tail and peek routes share; a
   spelling no project owns falls back to the checkout at the working
   directory, the tail route's rule. Missing `?repo=` or
   `?number=`, a non-integer number, or a number below 1 is a `400`;
@@ -248,7 +248,8 @@ the snapshot only summarizes:
   warm. Agent ids render as `worker N` and `reviewer rN`; no unit
   name, session path, claim host, absolute path or user name ever
   reaches the wire. Every string goes through the shared
-  external-text cleaner, capped, for a reply of about 6 KiB at most.
+  external-text cleaner, capped at a word boundary with an ellipsis,
+  for a reply of about 6 KiB at most.
 
 #### Timeline golden example
 
@@ -903,7 +904,7 @@ matters: each ticket builds on the previous one's tests.
   review record; a README Commands row for `korapy serve` (a new
   user-visible verb, so README freshness applies), with the reason
   recorded in the PR body.
-- S7: ticket timeline. Add `GET /v1/timeline` from `timeline.build`
+- S7: ticket timeline. Add `GET /v1/timeline` from `timeline.build_timeline`
   over plain data with fakes for the tracker, registry, review
   records, journal and pull info, plus the paced, cached production
   readers and the created/opened stamps on the tracker and forge

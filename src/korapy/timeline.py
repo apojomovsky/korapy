@@ -93,6 +93,11 @@ STATES = ("done", "now", "waiting", "failed", "skipped", "na", "unknown", "next"
 #: At most this many characters in any step detail or event text.
 DETAIL_MAX = 120
 
+#: The marker ending a capped string: the cut backs up to the last
+#: word boundary inside the limit, so a capped detail never ends
+#: mid-word without saying it was cut.
+ELLIPSIS = "..."
+
 #: At most this many characters in the reply title.
 TITLE_MAX = 200
 
@@ -149,10 +154,10 @@ _NOT_FOUND_RE = re.compile(r"\(HTTP 404\)", re.IGNORECASE)
 def resolve_repo(repo):
     """The ``(project, short repo, tracker repo)`` owning repo ``repo``.
 
-    The one route-repo resolver behind ``GET /v1/timeline``,
-    ``/v1/tail`` and ``/v1/peek``: every route reads the ``?repo=``
-    spelling through here, so the three can never disagree on which
-    project owns a ticket. The owner lookup runs through
+    The one repo-map rule behind ``GET /v1/timeline``, ``/v1/tail``
+    and ``/v1/peek``: `resolve_route_repo` reads every route's
+    ``?repo=`` spelling through here, so the three can never disagree
+    on which project owns a ticket. The owner lookup runs through
     `repomaps.production_repo_maps`, the one tracker-map resolver
     the snapshot's title join reads, so the routes and the snapshot
     can never attribute a ticket to different projects. Both
@@ -230,10 +235,20 @@ def _clean(text, limit=DETAIL_MAX):
     Every timeline string goes through the shared external-text
     cleaner, so control and override bytes never reach the dashboard;
     newlines fold to spaces and the result caps at ``limit`` so one
-    hostile journal reason cannot blow the size bound.
+    hostile journal reason cannot blow the size bound. A capped
+    result backs up to the last word boundary inside the limit and
+    ends with the ellipsis, so it never ends mid-word without saying
+    it was cut.
     """
     cleaned = needsyou.clean_text(text)
-    return " ".join(cleaned.split())[:limit]
+    single = " ".join(cleaned.split())
+    if len(single) <= limit:
+        return single
+    head = single[: limit - len(ELLIPSIS)]
+    space = head.rfind(" ")
+    if space > 0:
+        head = head[:space]
+    return head + ELLIPSIS
 
 
 def _findings_text(count):
@@ -804,9 +819,19 @@ def build_timeline(bundle, now):
 
     if checks_state == "passing":
         steps.append(_step("checks", "done", "passing"))
-    elif checks_state == "pending":
+    elif checks_state == "pending" and not (pull_merged or closed):
         detail = f"{pending} pending" if pending is not None else "pending"
         steps.append(_step("checks", "now", detail, at=now, approx=True))
+    elif checks_state == "pending":
+        # The pull already landed (or the ticket closed): no more check
+        # runs are coming, so a stale pending rollup reads as done at
+        # the merge time, or unknown when the merge time is missing,
+        # never as now at the request time.
+        detail = f"{pending} pending" if pending is not None else "pending"
+        if pull_merged_at is not None:
+            steps.append(_step("checks", "done", detail, at=pull_merged_at))
+        else:
+            steps.append(_step("checks", "unknown", detail))
     elif checks_state == "failing":
         steps.append(_step("checks", "failed", "failing"))
     elif pull_open:
@@ -898,44 +923,21 @@ def _first_wanted_at(rounds, wanted):
     return None
 
 
-def production_resolve(repo):
-    """``(short repo, tracker repo)`` for a timeline repo, or ``RepoUnknown``.
-
-    Either spelling resolves: the short entry name or the tracker
-    repo from the snapshot's tracker-spelled rows. The owning
-    project resolves first through the registered projects' repo
-    maps, the same maps the tickets section reads, so the installed
-    service (whose working directory is outside any checkout)
-    answers for every repo the snapshot lists; then a single
-    `launch.target` validates the short entry in the owning root, so
-    a known repo with a broken clone or configuration propagates for
-    the route's 500 instead of reading as the next project's miss.
-    The tracker spelling comes from the owning project's own map, so
-    two projects naming the same short name never collapse onto one
-    repo the way a flattened map would; an ambiguous short for
-    different tracker repos itself reads as unknown.
-    """
-    owner, short_repo, tracker_repo = resolve_repo(repo)
-    launch.target(owner.root, short_repo)
-    return short_repo, tracker_repo
-
-
 def resolve_route_repo(repo):
     """``(root, short repo, tracker repo)`` for a route ``?repo=``.
 
-    The one spelling rule behind every timeline route: registered
-    spellings (the short entry name or the snapshot's tracker
-    spelling) resolve through `resolve_repo`, the same resolver the
-    tail and peek routes read, then validate in the owning root, so a
-    known repo with a broken clone propagates for the route's 500
-    instead of reading as the next project's miss. A spelling no
-    project owns falls back to the checkout at the working
-    directory, the tail route's rule, so a checkout-relative spelling
-    reaches the same document there and here; when that checkout is
-    missing or broken the spelling reads as unknown. The tracker
-    spelling is the wanted spelling there, so journal and board keys
-    still match for projects whose tracker spelling is the entry
-    name.
+    The one spelling rule behind the timeline, tail and peek routes:
+    registered spellings (the short entry name or the snapshot's
+    tracker spelling) resolve through `resolve_repo`, the one repo-map
+    rule, then validate in the owning root, so a known repo with a
+    broken clone propagates for the route's 500 instead of reading as
+    the next project's miss. A spelling no project owns falls back to
+    the checkout at the working directory, the tail route's rule, so a
+    checkout-relative spelling reaches the same document there and
+    here; when that checkout is missing or broken the spelling reads
+    as unknown. The tracker spelling is the wanted spelling there, so
+    journal and board keys still match for projects whose tracker
+    spelling is the entry name.
     """
     try:
         owner, short_repo, tracker_repo = resolve_repo(repo)
@@ -1052,17 +1054,22 @@ def production_journal(tracker_repo, number):
     return [entry for entry in entries if entry.get("ticket") == ref]
 
 
-def production_registry(tracker_repo, number):
+def production_registry(short_repo, tracker_repo, number):
     """The ticket's registry entries, oldest start first.
 
-    Each entry carries the agent id (for the display-name mapping),
-    role, start, end and outcome. An unreadable registry reads as no
-    entries: the worker step then reads unknown, never invented.
+    Registry rows name the short entry (never a tracker's reference
+    syntax), while the timeline looks the ticket up by tracker repo,
+    so the read unions both spellings: a running worker finds its
+    step however the ticket was spelled. Each entry carries the agent
+    id (for the display-name mapping), role, start, end and outcome.
+    An unreadable registry reads as no entries: the worker step then
+    reads unknown, never invented.
     """
     try:
         found = registry.load_all()
     except Exception:  # noqa: BLE001 - a broken registry degrades the step, never the route
         return []
+    spellings = {short_repo, tracker_repo}
     entries = []
     for entry in found or ():
         if not isinstance(entry, dict):
@@ -1070,7 +1077,7 @@ def production_registry(tracker_repo, number):
         ticket = entry.get("ticket")
         if not isinstance(ticket, dict):
             continue
-        if ticket.get("repo") != tracker_repo or ticket.get("number") != number:
+        if ticket.get("repo") not in spellings or ticket.get("number") != number:
             continue
         entries.append(
             {
@@ -1127,7 +1134,7 @@ def production_limits(short_repo):
     """The resume budget, backoff and fix threshold for one repo (either spelling).
 
     The drive's own settings keys, read from the owning project's
-    root (the same owner `production_resolve` validates), with the
+    root (the same owner `resolve_route_repo` validates), with the
     registry defaults when the settings cannot be read: the timeline
     never refuses for a configuration it does not need to enforce,
     and the installed service reads the owning project's settings
@@ -1304,6 +1311,12 @@ PULLS_TTL_S = 60
 #: cannot grow the server.
 PULLS_CACHE_MAX = 1000
 
+#: Seconds an inconclusive pull discovery (an incomplete listing, a
+#: failed read) is served without a new listing: short, so a ticket
+#: whose index is struggling stops relisting on every poll but still
+#: retries soon.
+PULLS_NEGATIVE_TTL_S = 10
+
 
 def _stored_pull(stored):
     """The board's stored open pull, else its stored merged one, else None. Pure.
@@ -1326,10 +1339,15 @@ def _stored_pull(stored):
     return None
 
 
-def _remember_pulls(pulls_cache, key, pull, now):
-    """Cache one ticket's pull discovery, bounded. Pure except for the store."""
+def _remember_pulls(pulls_cache, key, discovery, now):
+    """Cache one ticket's pull discovery, bounded. Pure except for the store.
+
+    The discovery is the raw read (a dict, or None when the listing
+    was inconclusive): the reader applies the full TTL to a dict and
+    the short negative TTL to None.
+    """
     try:
-        pulls_cache[key] = (pull, now)
+        pulls_cache[key] = (discovery, now)
         while len(pulls_cache) > PULLS_CACHE_MAX:
             pulls_cache.pop(next(iter(pulls_cache)))
     except Exception:  # noqa: BLE001 - a hostile cache mapping never fails the read
@@ -1339,10 +1357,9 @@ def _remember_pulls(pulls_cache, key, pull, now):
 def _default_resolve(repo):
     """``(short repo, tracker repo)`` for a route ``?repo=``, or ``RepoUnknown``.
 
-    The one spelling rule behind every timeline route, shared with
-    the tail and peek routes through `resolve_route_repo`: either
-    spelling resolves, with the tail route's checkout fallback for a
-    spelling no project owns.
+    The one spelling rule behind the timeline, tail and peek routes
+    through `resolve_route_repo`: either spelling resolves, with the
+    tail route's checkout fallback for a spelling no project owns.
     """
     _root, short_repo, tracker_repo = resolve_route_repo(repo)
     return short_repo, tracker_repo
@@ -1372,7 +1389,9 @@ def assemble_bundle(
     Every source is an injectable seam defaulting to the production
     reader: ``resolve`` maps the repo spelling, ``store`` reads the
     board row, pulls and claim, ``journal`` the ticket's drive-journal
-    entries, ``registry`` its agent entries, ``records`` its review
+    entries, ``registry`` its agent entries (taking both repo
+    spellings, short and tracker, and unioning them, since registry
+    rows file under the short entry), ``records`` its review
     records, ``tracker`` the live item (created time, cached forever),
     ``pulls`` the linked pull, ``forge`` the single pull read (head
     and check rollup, cached per head SHA; a failing read serves the
@@ -1414,8 +1433,11 @@ def assemble_bundle(
     if wait_for_forge:
         raw_pull = pulls(tracker_repo, number, stored_pulls)
         pull = _valid_pull(raw_pull)
-        if not stored_pulls and isinstance(raw_pull, dict):
-            _remember_pulls(pulls_cache, (tracker_repo, number), pull, now)
+        if not stored_pulls:
+            # An inconclusive read (an incomplete listing, a failed
+            # read) caches as a short negative: the next polls answer
+            # from it instead of relisting on every poll, then retry.
+            _remember_pulls(pulls_cache, (tracker_repo, number), raw_pull, now)
     else:
         pull = _valid_pull(_stored_pull(stored_pulls))
         if pull is None:
@@ -1427,16 +1449,17 @@ def assemble_bundle(
                 isinstance(discovered, tuple)
                 and len(discovered) == 2
                 and isinstance(discovered[1], (int, float))
-                and now - discovered[1] < PULLS_TTL_S
+                and now - discovered[1]
+                < (PULLS_TTL_S if isinstance(discovered[0], dict) else PULLS_NEGATIVE_TTL_S)
             )
             if fresh_pull:
                 remembered = discovered[0]
-                pull = _valid_pull(remembered) if remembered is not None else None
-                raw_pull = {} if remembered is None else pull if pull is not None else None
+                pull = _valid_pull(remembered)
+                raw_pull = remembered if isinstance(remembered, dict) else None
             else:
                 skipped.add("pulls")
                 raw_pull = None
-    agents = (registry or production_registry)(tracker_repo, number)
+    agents = (registry or production_registry)(short_repo, tracker_repo, number)
     rounds = (records or production_records)(short_repo, number)
     entries = (journal or production_journal)(tracker_repo, number)
     local_known = any([issue, entries, agents, rounds, pull])
