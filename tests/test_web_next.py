@@ -347,7 +347,12 @@ class NextSourceDiscipline(unittest.TestCase):
         # here would be a second resolver. Pin the direct localStorage
         # call sites by method and key too: a later read through another
         # imported constant must fail here instead of staying green, and
-        # so must turning the single token read into a write.
+        # so must turning the single token read into a write. The pin
+        # alone fails open on keyless or aliased access, so also deny
+        # the shapes it cannot see: another storage area, a keyless
+        # wipe, a bracketed method, and any other localStorage use.
+        # Line comments are stripped before the last check because
+        # theme.js documents its key in prose ("localStorage key ...").
         found = set()
         direct = {}
         # Every shipped file: a key or call site in a file this loop
@@ -359,6 +364,12 @@ class NextSourceDiscipline(unittest.TestCase):
                 r"localStorage\.(getItem|setItem|removeItem)\(([^),]+)", text
             ):
                 direct.setdefault(name, []).append((method, arg.strip()))
+            self.assertNotIn("sessionStorage", text, name)
+            self.assertIsNone(re.search(r"\.clear\s*\(", text), name)
+            self.assertIsNone(re.search(r"localStorage\s*\[", text), name)
+            code = re.sub(r"//[^\n]*", "", text)
+            code = re.sub(r"localStorage\.(?:getItem|setItem|removeItem)\(", "", code)
+            self.assertNotIn("localStorage", code, name)
         self.assertEqual(found, {"korapy.theme"})
         self.assertEqual(
             direct,

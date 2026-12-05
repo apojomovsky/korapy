@@ -284,6 +284,7 @@ class LogViewSources(unittest.TestCase):
         self.assertGreater(at, -1)
         branch = app[at : app.find("return;", at)]
         self.assertIn("logState.failed = true", branch)
+        self.assertIn('view === "log"', branch)
         self.assertIn("render()", branch)
 
     def test_filtered_count_reports_the_match_count(self):
