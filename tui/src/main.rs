@@ -757,63 +757,68 @@ struct OscRead {
 }
 
 /// Read the OSC 11 reply with a 100 ms budget over the injected
-/// input: one unbuffered byte per ready poll, stopping at the
-/// completed reply, at the timeout, or at the first byte that cannot
-/// continue one (a mid-query keypress, decided by
-/// [`theme::osc11_continues`]). That byte and its same-burst tail are
-/// stashed, never appended: the query falls back to dark and the
-/// event loop still sees the keypress.
+/// input: one byte at a time, stopping at the completed reply, at
+/// the timeout, or at the first byte that cannot continue one (a
+/// mid-query keypress, decided by [`theme::osc11_continues`]). That
+/// byte and its same-burst tail are stashed, never appended: the
+/// query falls back to dark and the event loop still sees the
+/// keypress. `read_byte` reports instead of waiting (`Ok(None)`
+/// when nothing arrived yet, `Err` when the handle is dead), so the
+/// budget is kept by the loop; `sleep_tick` yields between empty
+/// reads and the tests inject a no-op for it.
 fn read_osc11_reply_with(
     timeout: Duration,
-    poll: &dyn Fn(Duration) -> bool,
-    read_byte: &dyn Fn() -> Option<u8>,
+    read_byte: &mut dyn FnMut() -> std::io::Result<Option<u8>>,
+    sleep_tick: &dyn Fn(),
 ) -> OscRead {
     let deadline = std::time::Instant::now() + timeout;
     let mut out: Vec<u8> = Vec::new();
     let mut stashed: Vec<u8> = Vec::new();
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
+        if std::time::Instant::now() >= deadline {
             break;
         }
-        if !poll(remaining) {
-            break;
-        }
-        let Some(byte) = read_byte() else {
-            break;
-        };
-        if !theme::osc11_continues(&out, byte) {
-            // A keypress, not a reply byte: a trailing ESC the read
-            // already holds opened it (a genuine reply holds an ESC
-            // only before its `\` close, which `byte` would have
-            // continued), so both ride to the event loop and no reply
-            // parses from the fragment.
-            if out.last() == Some(&0x1b) {
-                stashed.push(0x1b);
-                out.pop();
+        match read_byte() {
+            Err(_) => break,
+            Ok(None) => {
+                sleep_tick();
+                continue;
             }
-            stashed.push(byte);
-            // The rest of the same keypress burst (an arrow's tail)
-            // is already waiting when the burst arrived together:
-            // only immediately-ready bytes join, capped, so a paste
-            // can never stall startup. Anything later stays in the
-            // tty buffer for the input thread.
-            while stashed.len() < 8 && poll(Duration::ZERO) {
-                match read_byte() {
-                    Some(tail) => stashed.push(tail),
-                    None => break,
+            Ok(Some(byte)) => {
+                if !theme::osc11_continues(&out, byte) {
+                    // A keypress, not a reply byte: a trailing ESC the read
+                    // already holds opened it (a genuine reply holds an ESC
+                    // only before its `\` close, which `byte` would have
+                    // continued), so both ride to the event loop and no reply
+                    // parses from the fragment.
+                    if out.last() == Some(&0x1b) {
+                        stashed.push(0x1b);
+                        out.pop();
+                    }
+                    stashed.push(byte);
+                    // The rest of the same keypress burst (an arrow's tail)
+                    // is already waiting when the burst arrived together:
+                    // only immediately-ready bytes join, capped, so a paste
+                    // can never stall startup. Anything later stays in the
+                    // tty buffer for the input thread.
+                    while stashed.len() < 8 {
+                        match read_byte() {
+                            Ok(Some(tail)) => stashed.push(tail),
+                            _ => break,
+                        }
+                    }
+                    out.clear();
+                    break;
+                }
+                out.push(byte);
+                let text = String::from_utf8_lossy(&out);
+                if text.contains('\x07') || text.contains("\x1b\\") {
+                    break;
+                }
+                if out.len() > 64 {
+                    break;
                 }
             }
-            out.clear();
-            break;
-        }
-        out.push(byte);
-        let text = String::from_utf8_lossy(&out);
-        if text.contains('\x07') || text.contains("\x1b\\") {
-            break;
-        }
-        if out.len() > 64 {
-            break;
         }
     }
     let reply = if out.is_empty() {
@@ -824,29 +829,70 @@ fn read_osc11_reply_with(
     OscRead { reply, stashed }
 }
 
-/// The production OSC 11 read: `Stdin`'s own buffer would read ahead
-/// past the reply and eat a keypress meant for the event loop, so
-/// the bytes come straight off fd 0 instead, polled through
-/// crossterm like the event loop polls them.
+/// `O_NONBLOCK | O_NOCTTY` on Linux: the query handle reports
+/// instead of waiting, and opening it never acquires a controlling
+/// terminal. Both values are stable Linux constants (`std` exposes
+/// neither toggle). A unit test below pins the `O_NONBLOCK` bit
+/// against the `O_APPEND` typo that once left the handle blocking
+/// and hung every queried startup past its budget.
+const QUERY_FLAGS: i32 = 0o4000 | 0o400;
+
+/// Open the private tty handle for the OSC 11 read: fd 0's own
+/// device first (which works with or without a controlling
+/// terminal), falling back to `/dev/tty`.
+fn open_query_tty() -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut last = None;
+    for path in ["/proc/self/fd/0", "/dev/tty"] {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(QUERY_FLAGS)
+            .open(path)
+        {
+            Ok(opened) => return Ok(opened),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("at least one path was tried"))
+}
+
+/// The production OSC 11 read: the bytes come off a private tty
+/// handle opened non-blocking, never through fd 0 and never through
+/// crossterm. `crossterm::event::poll` consumes what it sees into
+/// its own reader buffer, so pairing it with a raw `read(fd 0)`
+/// would strand the reply inside crossterm and block the raw read
+/// forever; and fd 0 itself cannot go non-blocking without
+/// disturbing the event loop that runs later. The private handle
+/// carries its own flags, closes with the read, and leaves fd 0
+/// exactly as found. A tty that cannot be opened at all skips the
+/// read, like a raw mode that cannot be held: the query falls back
+/// to dark.
 fn read_osc11_reply(timeout: Duration) -> OscRead {
-    use std::os::unix::io::FromRawFd;
+    let mut tty = match open_query_tty() {
+        Ok(tty) => tty,
+        Err(_) => {
+            return OscRead {
+                reply: None,
+                stashed: Vec::new(),
+            };
+        }
+    };
     read_osc11_reply_with(
         timeout,
-        &|wait| crossterm::event::poll(wait).unwrap_or(false),
-        &|| {
+        &mut || {
+            use std::io::Read;
             let mut byte = [0u8; 1];
-            let read = unsafe {
-                let mut fd = std::fs::File::from_raw_fd(0);
-                let read = std::io::Read::read(&mut fd, &mut byte).unwrap_or(0);
-                std::mem::forget(fd);
-                read
-            };
-            if read == 0 {
-                None
-            } else {
-                Some(byte[0])
+            match (&mut tty as &mut dyn Read).read(&mut byte) {
+                Ok(1) => Ok(Some(byte[0])),
+                Ok(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the tty closed mid-query",
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
             }
         },
+        &|| std::thread::sleep(Duration::from_millis(1)),
     )
 }
 
@@ -855,11 +901,19 @@ fn read_osc11_reply(timeout: Duration) -> OscRead {
 /// the theme still undecided) the OSC 11 background query before
 /// the event loop starts, then the final decision with the answer.
 /// The query runs only when both standard streams are terminals, so
-/// a pipe or a test run never waits on it. Returns the decision, the
-/// stored `:theme auto` answer beside it, and any keypress bytes the
-/// query stashed (the interactive loop replays them first, so a key
-/// typed mid-query is never eaten; `--plain` drops them with the
-/// loop it never runs).
+/// a pipe or a test run never waits on it. The query holds raw mode
+/// around the write and the read: in cooked mode the tty echoes the
+/// terminal's reply onto the main screen (caret notation on a pty)
+/// and canonical mode withholds reply bytes until a newline, so the
+/// read would time out and the leftover bytes would land in the
+/// event loop as keypresses (a `:` opening the command line). The
+/// guard drops on every path below, leaving the terminal exactly as
+/// found; a terminal that cannot enter raw mode skips the query and
+/// falls back to dark instead of risking a cooked read. Returns the
+/// decision, the stored `:theme auto` answer beside it, and any
+/// keypress bytes the query stashed (the interactive loop replays
+/// them first, so a key typed mid-query is never eaten; `--plain`
+/// drops them with the loop it never runs).
 fn startup_color(color_flag: &str, theme_flag: &str) -> (theme::ColorChoice, Theme, Vec<u8>) {
     let env = theme::ColorEnv::from_std();
     let first = theme::decide_color(&env, color_flag, theme_flag, theme::OscAnswer::Unknown);
@@ -868,11 +922,16 @@ fn startup_color(color_flag: &str, theme_flag: &str) -> (theme::ColorChoice, The
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
     {
-        theme::query_background_color(&poll_input_pending, &write_osc11_query, &|wait| {
-            let read = read_osc11_reply(wait);
-            stashed.borrow_mut().extend(read.stashed);
-            read.reply
-        })
+        match terminal::RawModeGuard::take() {
+            Ok(_raw) => {
+                theme::query_background_color(&poll_input_pending, &write_osc11_query, &|wait| {
+                    let read = read_osc11_reply(wait);
+                    stashed.borrow_mut().extend(read.stashed);
+                    read.reply
+                })
+            }
+            Err(_) => theme::OscAnswer::Unknown,
+        }
     } else {
         theme::OscAnswer::Unknown
     };
@@ -972,7 +1031,23 @@ fn main() {
     // truecolor or 256 with the theme still undecided), and the
     // ASCII fallback with it. Nothing is persisted: every launch
     // re-reads the flags and the environment, then the stored `App`
-    // facts carry the session.
+    // facts carry the session. The panic hook and the signal watcher
+    // install before the colour query, not after it: the query holds
+    // raw mode for up to 100 ms, and a panic or a signal inside that
+    // window must still restore the terminal instead of leaving raw
+    // mode on.
+    terminal::install_panic_hook();
+    // SIGTERM, SIGHUP and SIGINT kill without running `Drop`, so the
+    // watcher restores the terminal first and the process exits with
+    // 128 plus the signal number. A failed watch leaves that exact
+    // reported bug in place, so it exits like a failed take below.
+    let _signal_restore = match terminal::spawn_signal_restore() {
+        Ok(handle) => handle,
+        Err(e) => {
+            eprintln!("korapy-tui: cannot watch for signals: {e}");
+            std::process::exit(3);
+        }
+    };
     let (choice, auto_theme, stash) = startup_color(&config.color, &config.theme);
     let auto_ascii = theme::auto_ascii();
     let plain = config.plain || !std::io::stdout().is_terminal();
@@ -986,18 +1061,6 @@ fn main() {
         ));
     }
 
-    terminal::install_panic_hook();
-    // SIGTERM, SIGHUP and SIGINT kill without running `Drop`, so the
-    // watcher restores the terminal first and the process exits with
-    // 128 plus the signal number. A failed watch leaves that exact
-    // reported bug in place, so it exits like a failed take below.
-    let _signal_restore = match terminal::spawn_signal_restore() {
-        Ok(handle) => handle,
-        Err(e) => {
-            eprintln!("korapy-tui: cannot watch for signals: {e}");
-            std::process::exit(3);
-        }
-    };
     let _guard = match TerminalGuard::take() {
         Ok(guard) => guard,
         Err(e) => {
@@ -1333,25 +1396,37 @@ mod tests {
         }
     }
 
-    /// Script the reader's two seams: `polls` answers each readiness
-    /// poll in order, `bytes` each byte read. The timeout never fires
-    /// (a long budget, scripted answers), so the script fully decides.
-    fn scripted_read(polls: Vec<bool>, bytes: Vec<u8>) -> OscRead {
+    /// Script the reader's seams: `steps` answers each non-blocking
+    /// read in order (`Ok` a byte, `Ok(None)` nothing yet, `Err` a
+    /// dead handle), and the sleep between empty reads is a no-op.
+    /// The timeout never fires (a long budget, scripted answers), so
+    /// the script fully decides.
+    fn scripted_read(steps: Vec<std::io::Result<Option<u8>>>) -> OscRead {
         use std::cell::RefCell;
-        let polls = RefCell::new(polls);
-        let bytes = RefCell::new(bytes);
+        let steps = RefCell::new(steps);
         read_osc11_reply_with(
             Duration::from_secs(60),
-            &|_| polls.borrow_mut().remove(0),
-            &|| {
-                let mut held = bytes.borrow_mut();
+            &mut || {
+                let mut held = steps.borrow_mut();
                 if held.is_empty() {
-                    None
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "the script ran out",
+                    ))
                 } else {
-                    Some(held.remove(0))
+                    held.remove(0)
                 }
             },
+            &|| {},
         )
+    }
+
+    /// Script one reply burst: each byte arrives at once, then the
+    /// handle dies (a closed reply reads whole, nothing more).
+    fn burst_read(bytes: &[u8]) -> OscRead {
+        let steps: Vec<std::io::Result<Option<u8>>> =
+            bytes.iter().map(|byte| Ok(Some(*byte))).collect();
+        scripted_read(steps)
     }
 
     #[test]
@@ -1359,14 +1434,12 @@ mod tests {
         // A genuine burst (`ESC ] 1 1 ; rgb:...` closed by BEL)
         // parses whole and stashes nothing.
         let burst = b"\x1b]11;rgb:ffff/ffff/ffff\x07".to_vec();
-        let polls = vec![true; burst.len() + 1];
-        let read = scripted_read(polls, burst.clone());
+        let read = burst_read(&burst);
         assert_eq!(read.reply, Some(String::from_utf8(burst).unwrap()));
         assert!(read.stashed.is_empty(), "a clean reply stashes nothing");
         // The `ESC \` close reads the same way.
         let burst = b"\x1b]11;rgb:0000/0000/0000\x1b\\".to_vec();
-        let polls = vec![true; burst.len() + 1];
-        let read = scripted_read(polls, burst.clone());
+        let read = burst_read(&burst);
         assert_eq!(read.reply, Some(String::from_utf8(burst).unwrap()));
         assert!(read.stashed.is_empty(), "a clean reply stashes nothing");
     }
@@ -1375,29 +1448,65 @@ mod tests {
     fn a_mid_query_keypress_is_stashed_not_eaten() {
         // The review's failing case: `q` within the query window, no
         // reply bytes at all. Nothing parses; the byte rides along.
-        let read = scripted_read(vec![true, false], vec![b'q']);
+        let read = scripted_read(vec![Ok(Some(b'q')), Err(io_error())]);
         assert_eq!(read.reply, None);
         assert_eq!(read.stashed, vec![b'q']);
         assert_eq!(stashed_keys(&read.stashed), vec!["q"]);
         // An arrow landing on an idle line: the burst reads whole
-        // through the zero-wait drain, and decodes to its key.
-        let read = scripted_read(vec![true, true, true, false], vec![0x1b, b'[', b'A']);
+        // through the drain, and decodes to its key.
+        let read = scripted_read(vec![
+            Ok(Some(0x1b)),
+            Ok(Some(b'[')),
+            Ok(Some(b'A')),
+            Err(io_error()),
+        ]);
         assert_eq!(read.reply, None);
         assert_eq!(read.stashed, vec![0x1b, b'[', b'A']);
         assert_eq!(stashed_keys(&read.stashed), vec!["Up"]);
         // A keypress corrupting a partial reply: the reply fragment
         // drops (no parse from it) and the keypress still rides.
-        let mut bytes = b"\x1b]11;rgb:ff".to_vec();
-        bytes.push(b'q');
-        let mut polls = vec![true; 12];
-        polls.push(false);
-        let read = scripted_read(polls, bytes);
+        let mut steps: Vec<std::io::Result<Option<u8>>> = b"\x1b]11;rgb:ff"
+            .iter()
+            .map(|byte| Ok(Some(*byte)))
+            .collect();
+        steps.push(Ok(Some(b'q')));
+        steps.push(Err(io_error()));
+        let read = scripted_read(steps);
         assert_eq!(read.reply, None);
         assert_eq!(read.stashed, vec![b'q']);
-        // A silent terminal: no poll ever fires, nothing stashes.
-        let read = scripted_read(vec![false], vec![]);
+        // A silent terminal: empty reads, then the handle dies;
+        // nothing parses and nothing stashes.
+        let read = scripted_read(vec![Ok(None), Ok(None), Err(io_error())]);
         assert_eq!(read.reply, None);
         assert!(read.stashed.is_empty());
+    }
+
+    /// The dead handle behind an exhausted script: the test analogue
+    /// of a tty that closed mid-query.
+    fn io_error() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the script ran out")
+    }
+
+    #[test]
+    fn the_query_handle_is_non_blocking() {
+        // `QUERY_FLAGS` once named `O_APPEND` (`0o2000`) instead of
+        // `O_NONBLOCK` (`0o4000`): the read loop's first empty read
+        // then blocked forever, hanging every queried startup. The
+        // kernel reports the live flags through fdinfo, so this pins
+        // the bit itself instead of the spelling.
+        let tty = open_query_tty().expect("a query handle opens in the test too");
+        use std::os::unix::io::AsRawFd;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", tty.as_raw_fd()))
+            .expect("fdinfo reads on Linux");
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .expect("fdinfo names the flags");
+        let flags = u32::from_str_radix(flags.trim(), 8).expect("the flags print in octal");
+        assert!(
+            flags & 0o4000 != 0,
+            "the query handle is non-blocking, got flags {flags:o}"
+        );
     }
 
     /// A copy runner that blocks like a wedged tmux server: two

@@ -23,6 +23,12 @@ while the buffer still holds the URL. A wedged-server
 case puts a ``sleep 30`` stub named ``tmux`` on PATH with
 ``$TMUX`` set and proves an Esc 0.1 s after ``y`` still quits
 through ``q`` in under 1.4 s, below the 1.5 s seam bound.
+Three startup-query cases pin the OSC 11 background detection:
+a terminal that answers with a light background selects the
+light theme with no search line opening and no echoed reply
+bytes on the screen, a terminal that never answers still starts
+on the query budget and falls back to dark, and a ``j`` typed
+inside the query window acts exactly once.
 Standard library only (``pty``, ``os``
 and friends).
 
@@ -55,6 +61,7 @@ FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 ENTER_ALTERNATE = b"\x1b[?1049h"
 LEAVE_ALTERNATE = b"\x1b[?1049l"
 SHOW_CURSOR = b"\x1b[?25h"
+OSC11_QUERY = b"\x1b]11;?"
 
 
 class StubHandler(http.server.BaseHTTPRequestHandler):
@@ -173,12 +180,18 @@ class TuiSmoke(unittest.TestCase):
         self.addCleanup(server.server_close)
         return server
 
-    def _spawn_tui(self, port, poll_s=None):
+    def _spawn_tui(self, port, poll_s=None, env_extra=None):
         """Spawn the binary on an 80x24 pty against the stub server.
 
         The outside-tmux route is pinned here, so any inherited
         ``TMUX`` (from a suite run inside tmux) is dropped: the
-        tmux route has its own private-server case below.
+        tmux route has its own private-server case below. ``env_extra``
+        overrides the colour environment per case (a ``None`` value
+        scrubs the key): the query cases pass ``COLORTERM=truecolor``
+        with ``NO_COLOR`` and ``COLORFGBG`` scrubbed so the suite's
+        own terminal never leaks into the detection. A missing
+        ``env_extra`` keeps the inherited colour environment exactly,
+        as the older cases do.
         """
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
@@ -186,6 +199,12 @@ class TuiSmoke(unittest.TestCase):
         env = dict(os.environ, TERM="xterm-256color")
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
+        if env_extra:
+            for key, value in env_extra.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
         argv = [str(BINARY), "--addr", f"127.0.0.1:{port}"]
         if poll_s is not None:
             argv += ["--poll-s", str(poll_s)]
@@ -751,6 +770,147 @@ class TuiSmoke(unittest.TestCase):
             self.assertLess(delay, 1.0, "`r` refetches within one second")
         finally:
             _stop()
+
+    def test_osc11_reply_selects_light_theme_without_touching_the_screen(self):
+        """A terminal that answers OSC 11 picks the light theme cleanly.
+
+        The stub terminal answers the background query with white, so
+        the needs-you tone paints the light ``you`` token
+        (``38;2;138;63;184``) and never the dark one. No search or
+        command line opens (the old cooked read leaked the reply into
+        the event loop as ``:ffff/...``), no caret-notation echo
+        (``^[``) and no reply fragment reaches the screen, and the
+        first ``q`` quits cleanly.
+        """
+        port = self._stub_port()
+        query_env = {"NO_COLOR": None, "COLORTERM": "truecolor", "COLORFGBG": None}
+        proc, master = self._spawn_tui(port, env_extra=query_env)
+        try:
+            seen = read_until(master, OSC11_QUERY, timeout_s=10)
+            # A light terminal answers: white, closed with BEL.
+            os.write(master, b"\x1b]11;rgb:ffff/ffff/ffff\x07")
+            seen += read_until(master, ENTER_ALTERNATE, timeout_s=10)
+            if b"data as of" not in seen:
+                seen += read_until(master, b"data as of", timeout_s=30)
+            seen = self._drain(master, seen)
+            self.assertNotIn(b"^[", seen, "the reply is never echoed to the screen")
+            self.assertNotIn(b"rgb:", seen, "no reply fragment reaches the screen")
+            self.assertNotIn(b"(no matches)", seen, "no search or command line opened")
+            self.assertIn(
+                b"38;2;138;63;184",
+                seen,
+                "the light reply paints the light you token",
+            )
+            self.assertNotIn(
+                b"38;2;199;146;234",
+                seen,
+                "no dark token leaks into the light screen",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            seen = self._drain(master, seen)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        self.assertEqual(code, 0, "q quits with exit 0 without needing Enter")
+        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+
+    def test_silent_terminal_starts_on_the_query_budget(self):
+        """A terminal that never answers still starts, falling back dark.
+
+        Nothing is written back to the query, so the 100 ms read times
+        out; the query still goes out first and the alternate screen
+        still arrives promptly, and the needs-you tone paints the
+        dark ``you`` token (``38;2;199;146;234``).
+        """
+        port = self._stub_port()
+        query_env = {"NO_COLOR": None, "COLORTERM": "truecolor", "COLORFGBG": None}
+        proc, master = self._spawn_tui(port, env_extra=query_env)
+        try:
+            started = time.monotonic()
+            seen = read_until(master, OSC11_QUERY, timeout_s=10)
+            seen += read_until(master, ENTER_ALTERNATE, timeout_s=10)
+            self.assertLess(
+                time.monotonic() - started,
+                8.0,
+                "startup never waits out a silent terminal",
+            )
+            if b"data as of" not in seen:
+                seen += read_until(master, b"data as of", timeout_s=30)
+            seen = self._drain(master, seen)
+            self.assertIn(
+                b"38;2;199;146;234",
+                seen,
+                "the silent terminal paints the dark you token",
+            )
+            self.assertNotIn(
+                b"38;2;138;63;184",
+                seen,
+                "no light token leaks into the dark fallback",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            seen = self._drain(master, seen)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        self.assertEqual(code, 0, "q quits with exit 0 without needing Enter")
+        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+
+    def test_keypress_during_the_query_window_acts_once(self):
+        """A ``j`` typed inside the query window moves exactly once.
+
+        The mid-query byte is stashed, never eaten and never doubled:
+        the reverse selection bar paints at row 9 (the lost agent),
+        never at row 8 (an eaten keypress leaves the first row
+        selected) or row 10 (a doubled one moves two rows down). The
+        waiting frames paint no bar at any of these rows, so the whole
+        capture decides.
+        """
+        port = self._stub_port()
+        query_env = {"NO_COLOR": None, "COLORTERM": "truecolor", "COLORFGBG": None}
+        proc, master = self._spawn_tui(port, env_extra=query_env)
+        try:
+            seen = read_until(master, OSC11_QUERY, timeout_s=10)
+            # No reply follows: the window times out and the byte
+            # rides into the event loop ahead of every live key.
+            os.write(master, b"j")
+            seen += read_until(master, ENTER_ALTERNATE, timeout_s=10)
+            if b"data as of" not in seen:
+                seen += read_until(master, b"data as of", timeout_s=30)
+            seen = self._drain(master, seen)
+            self.assertIn(
+                b"\x1b[9;1H\x1b[7m",
+                seen,
+                "the stashed j moved once, onto the lost agent",
+            )
+            self.assertNotIn(
+                b"\x1b[8;1H\x1b[7m",
+                seen,
+                "the first row lost its selection bar",
+            )
+            self.assertNotIn(
+                b"\x1b[10;1H\x1b[7m",
+                seen,
+                "the stashed keypress never acted twice",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            seen = self._drain(master, seen)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        self.assertEqual(code, 0, "q quits with exit 0 without needing Enter")
+        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
 
     def test_signals_restore_the_terminal(self):
         """SIGTERM, SIGHUP and SIGINT restore the terminal first.
