@@ -1053,8 +1053,7 @@ mod tests {
     fn the_answer_command_refuses_a_non_ticket_ref() {
         // `gh issue view` rejects a bare `owner/repo#N`, and a
         // doctor ref names a tool rather than a ticket: the one
-        // caller gates on `ticket_parts`, and the `pub` fallback
-        // must never format an unpunnable command, so a non-ticket
+        // caller gates on the returned `Option`, so a non-ticket
         // ref answers nothing instead of a pasted failure.
         for reference in ["deps:example-tool", "", "repo-a#", "repo-a#x", "#38"] {
             assert_eq!(
