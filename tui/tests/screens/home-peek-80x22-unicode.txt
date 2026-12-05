@@ -9,7 +9,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ✕ Agent lost      repo-a#41    Sync the board twice                      16m │
 │ ✕ Agent failed    repo-a#40    Land the dashboard fix                     5m │
 └─ +4 more ────────────────────────────────────────────────────────────────────┘
-┌─ Running now (4) ─────┬──────────┬───────┬─ Limits ─────┬────────────────────┐
+┏━ Running now (4) ━━━━━┳━━━━━━━━━━┳━━━━━━━┬─ Limits ─────┬────────────────────┐
 │ STATUS    │ REF       │ ROLE     │   AGE │ NAME         │ READING            │
 ┝━━━━━━━━━━━┷━━━━━━━━━━━┷━━━━━━━━━━┷━━━━━━━┼──────────────┴────────────────────┤
 │ ✕ lost      repo-a#41   worker       50m │ ✓ provider-a   ████░░░░╎░ 42% we… │
@@ -18,5 +18,5 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ✕ failed    repo-a#40   worker        1h │   github       Pacing is normal.  │
 │                                          │   slots        Room for 4 more a… │
 │                                          │   disk         The state disk is… │
-└─ ○ 1 ended, za to unfold  +1 more ───────┴─ 1 more below ────────────────────┘
+┗━ ○ 1 ended, za to unfold  +1 more ━━━━━━━┴─ 1 more below ────────────────────┘
 q quit Tab panes j/k move Enter open za fold / search : command r refetch ? help

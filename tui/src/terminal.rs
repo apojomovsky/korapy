@@ -86,6 +86,58 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// The raw-mode-only guard for the OSC 11 background query: raw mode
+/// on while it lives, off when it drops. The query holds this, never
+/// the full take: in cooked mode the tty echoes the terminal's reply
+/// onto the main screen and canonical mode withholds reply bytes
+/// until a newline, so the reply must be asked for and read in raw
+/// mode. The alternate screen still opens after the theme lands.
+pub struct RawModeGuard {
+    active: bool,
+    backend: Option<Box<dyn RestoreBackend + Send>>,
+}
+
+impl RawModeGuard {
+    /// Hold raw mode through the real backend.
+    pub fn take() -> std::io::Result<Self> {
+        Self::take_with(Box::new(CrosstermBackend))
+    }
+
+    /// Hold raw mode through an injected backend. Tests use this to
+    /// prove the hold and the restore; production uses `take`.
+    pub fn take_with(mut backend: Box<dyn RestoreBackend + Send>) -> std::io::Result<Self> {
+        backend.enable_raw_mode()?;
+        Ok(RawModeGuard {
+            active: true,
+            backend: Some(backend),
+        })
+    }
+
+    /// Whether the guard currently holds raw mode.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Give raw mode back early: the same restore drop runs. A
+    /// second call (including the one `Drop` makes) is a no-op, so an
+    /// explicit `restore` followed by `Drop` restores once.
+    pub fn restore(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(backend) = self.backend.as_mut() {
+            backend.disable_raw_mode();
+        }
+        self.active = false;
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
 /// The injected seam behind `take` and `restore_terminal`:
 /// the real backend runs crossterm, and tests inject a recording
 /// fake. The enter steps mirror the restore steps one for one.
@@ -386,6 +438,59 @@ mod tests {
         // injected backend proves the guard starts active instead.
         let guard = TerminalGuard::with_backend(Box::new(Recording::ok()));
         assert!(guard.is_active());
+    }
+
+    #[test]
+    fn raw_guard_holds_raw_mode_then_drop_restores_it() {
+        // `take` is never called: no test touches the real
+        // terminal. The injected backend proves the raw-only hold
+        // enters raw mode and nothing else, and the drop restores
+        // exactly that.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let guard = RawModeGuard::take_with(Box::new(SharedRecording::with_calls(&calls)));
+            let guard = guard.expect("take holds raw mode");
+            assert!(guard.is_active());
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["enable_raw"],
+                "the raw hold enters raw mode and opens no screen"
+            );
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["enable_raw", "raw"],
+            "drop leaves raw mode again and nothing else"
+        );
+    }
+
+    #[test]
+    fn raw_guard_restore_then_drop_restores_exactly_once() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut guard = RawModeGuard::take_with(Box::new(SharedRecording::with_calls(&calls)))
+                .expect("take holds raw mode");
+            guard.restore();
+            assert!(!guard.is_active());
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["enable_raw", "raw"],
+            "explicit restore plus drop restores exactly once"
+        );
+    }
+
+    #[test]
+    fn raw_guard_failing_enable_restores_nothing() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let result =
+            RawModeGuard::take_with(Box::new(SharedRecording::failing(&calls, "enable_raw")));
+        assert!(result.is_err());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["enable_raw"],
+            "a failed hold undoes nothing: raw mode never engaged"
+        );
     }
 
     #[test]
