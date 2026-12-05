@@ -44,6 +44,7 @@ struct Config {
     plain_view: PlainView,
     ascii: bool,
     theme: String,
+    color: String,
     version: bool,
     help: bool,
     /// `--no-saved-copy`: never read or write the saved copy (shared
@@ -61,8 +62,8 @@ fn help_text() -> String {
         String::new(),
         "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents]"
             .to_string(),
-        "                   [--theme dark|light|auto] [--no-saved-copy] [--verbose]".to_string(),
-        "                   [--version] [--help]".to_string(),
+        "                   [--theme dark|light|auto] [--color auto|16|256|truecolor]".to_string(),
+        "                   [--no-saved-copy] [--verbose] [--version] [--help]".to_string(),
         String::new(),
         "Flags:".to_string(),
         format!(
@@ -88,6 +89,9 @@ fn help_text() -> String {
         "  --ascii           use the ASCII glyph set".to_string(),
         "  --theme dark|light|auto".to_string(),
         "                    pick the theme (default auto)".to_string(),
+        "  --color auto|16|256|truecolor".to_string(),
+        "                    colour depth (default auto: 16 named colours,".to_string(),
+        "                    truecolor on COLORTERM=truecolor or 24bit)".to_string(),
         "  --no-saved-copy   never read or write the saved copy".to_string(),
         "  --verbose         one debug line per ignored saved copy".to_string(),
         "  --version         print the crate version and the built-for pair".to_string(),
@@ -125,6 +129,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         plain_view: PlainView::Home,
         ascii: false,
         theme: "auto".to_string(),
+        color: "auto".to_string(),
         version: false,
         help: false,
         no_saved_copy: false,
@@ -157,6 +162,14 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
                     return Err(format!("unknown --theme {value:?}"));
                 }
                 config.theme = value.clone();
+            }
+            "--color" => {
+                i += 1;
+                let value = argv.get(i).ok_or("missing value for --color")?;
+                if !["auto", "16", "256", "truecolor"].contains(&value.as_str()) {
+                    return Err(format!("unknown --color {value:?}"));
+                }
+                config.color = value.clone();
             }
             "--version" => config.version = true,
             "--help" => config.help = true,
@@ -707,6 +720,86 @@ fn decode_key(key: crossterm::event::KeyEvent) -> Option<String> {
     }
 }
 
+/// Decode bytes the OSC 11 reader stashed (a keypress typed while
+/// the background query was in flight) into the key-table strings
+/// the event loop folds. The byte twin of [`decode_key`]: single
+/// printables and the control bytes map one to one, `ESC [` and
+/// `ESC O` runs map to their key, and anything the version 1 table
+/// never names (Alt chords, function keys, `Left`) reads as no key,
+/// exactly like its twin. An unrecognised byte drops on its own, so
+/// one strange byte never swallows the keys behind it.
+fn stashed_keys(bytes: &[u8]) -> Vec<String> {
+    fn control(byte: u8) -> Option<String> {
+        match byte {
+            0x0d => Some("Enter".to_string()),
+            0x09 => Some("Tab".to_string()),
+            0x7f => Some("Backspace".to_string()),
+            0x03 => Some("Ctrl-C".to_string()),
+            0x04 => Some("Ctrl-d".to_string()),
+            0x15 => Some("Ctrl-u".to_string()),
+            0x20..=0x7e => Some((byte as char).to_string()),
+            _ => None,
+        }
+    }
+    fn utf8_len(lead: u8) -> usize {
+        if lead & 0x80 == 0 {
+            1
+        } else if lead & 0xe0 == 0xc0 {
+            2
+        } else if lead & 0xf0 == 0xe0 {
+            3
+        } else if lead & 0xf8 == 0xf0 {
+            4
+        } else {
+            1
+        }
+    }
+    let mut keys = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == 0x1b {
+            let rest = &bytes[at + 1..];
+            let run = rest
+                .first()
+                .is_some_and(|kind| *kind == b'[' || *kind == b'O');
+            let mut end = 1;
+            while run && end < rest.len() && end < 6 && !(0x40..=0x7e).contains(&rest[end]) {
+                end += 1;
+            }
+            if run && end < rest.len() {
+                match rest[end] {
+                    b'A' => keys.push("Up".to_string()),
+                    b'B' => keys.push("Down".to_string()),
+                    b'Z' => keys.push("Shift-Tab".to_string()),
+                    _ => {}
+                }
+                at += 1 + end + 1;
+            } else {
+                // A lone ESC, or a sequence cut short when the query
+                // stopped: the ESC still reads, and the live tail (or
+                // the next byte below) follows on its own.
+                keys.push("Esc".to_string());
+                at += 1;
+            }
+            continue;
+        }
+        let len = utf8_len(bytes[at]).min(bytes.len() - at);
+        match std::str::from_utf8(&bytes[at..at + len]) {
+            Ok(text) => {
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(one), None) if !one.is_control() => keys.push(one.to_string()),
+                    (Some(one), None) => keys.extend(control(one as u8)),
+                    _ => {}
+                }
+                at += len;
+            }
+            Err(_) => at += 1,
+        }
+    }
+    keys
+}
+
 /// The input thread: keypresses into the one channel. Raw mode (held
 /// by the terminal guard) turns `Ctrl-C` into a key event instead of
 /// a signal, so the core's `QuitNow` arm always quits at once.
@@ -812,10 +905,214 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
     (words::down_line(words::NEVER), 3)
 }
 
+/// Whether a keypress is already waiting on stdin: the OSC 11 query
+/// never runs then, so it can never eat a keypress in flight.
+fn poll_input_pending() -> bool {
+    crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+}
+
+/// Ask the terminal for its background (`OSC 11 ; ? ST`).
+fn write_osc11_query() {
+    use std::io::Write;
+    let _ = write!(std::io::stdout(), "\x1b]11;?\x1b\\");
+    let _ = std::io::stdout().flush();
+}
+
+/// One buffered OSC 11 read: the reply text when the terminal sent
+/// a complete one, and the keypress bytes stashed for the event loop
+/// when a keypress landed mid-query instead.
+struct OscRead {
+    reply: Option<String>,
+    stashed: Vec<u8>,
+}
+
+/// Read the OSC 11 reply with a 100 ms budget over the injected
+/// input: one byte at a time, stopping at the completed reply, at
+/// the timeout, or at the first byte that cannot continue one (a
+/// mid-query keypress, decided by [`theme::osc11_continues`]). That
+/// byte and its same-burst tail are stashed, never appended: the
+/// query falls back to dark and the event loop still sees the
+/// keypress. `read_byte` reports instead of waiting (`Ok(None)`
+/// when nothing arrived yet, `Err` when the handle is dead), so the
+/// budget is kept by the loop; `sleep_tick` yields between empty
+/// reads and the tests inject a no-op for it.
+fn read_osc11_reply_with(
+    timeout: Duration,
+    read_byte: &mut dyn FnMut() -> std::io::Result<Option<u8>>,
+    sleep_tick: &dyn Fn(),
+) -> OscRead {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut out: Vec<u8> = Vec::new();
+    let mut stashed: Vec<u8> = Vec::new();
+    loop {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        match read_byte() {
+            Err(_) => break,
+            Ok(None) => {
+                sleep_tick();
+                continue;
+            }
+            Ok(Some(byte)) => {
+                if !theme::osc11_continues(&out, byte) {
+                    // A keypress, not a reply byte: a trailing ESC the read
+                    // already holds opened it (a genuine reply holds an ESC
+                    // only before its `\` close, which `byte` would have
+                    // continued), so both ride to the event loop and no reply
+                    // parses from the fragment.
+                    if out.last() == Some(&0x1b) {
+                        stashed.push(0x1b);
+                        out.pop();
+                    }
+                    stashed.push(byte);
+                    // The rest of the same keypress burst (an arrow's tail)
+                    // is already waiting when the burst arrived together:
+                    // only immediately-ready bytes join, capped, so a paste
+                    // can never stall startup. Anything later stays in the
+                    // tty buffer for the input thread.
+                    while stashed.len() < 8 {
+                        match read_byte() {
+                            Ok(Some(tail)) => stashed.push(tail),
+                            _ => break,
+                        }
+                    }
+                    out.clear();
+                    break;
+                }
+                out.push(byte);
+                let text = String::from_utf8_lossy(&out);
+                if text.contains('\x07') || text.contains("\x1b\\") {
+                    break;
+                }
+                if out.len() > 64 {
+                    break;
+                }
+            }
+        }
+    }
+    let reply = if out.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&out).into_owned())
+    };
+    OscRead { reply, stashed }
+}
+
+/// `O_NONBLOCK | O_NOCTTY` on Linux: the query handle reports
+/// instead of waiting, and opening it never acquires a controlling
+/// terminal. Both values are stable Linux constants (`std` exposes
+/// neither toggle). A unit test below pins the `O_NONBLOCK` bit
+/// against the `O_APPEND` typo that once left the handle blocking
+/// and hung every queried startup past its budget.
+const QUERY_FLAGS: i32 = 0o4000 | 0o400;
+
+/// Open the private tty handle for the OSC 11 read: fd 0's own
+/// device first (which works with or without a controlling
+/// terminal), falling back to `/dev/tty`.
+fn open_query_tty() -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut last = None;
+    for path in ["/proc/self/fd/0", "/dev/tty"] {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(QUERY_FLAGS)
+            .open(path)
+        {
+            Ok(opened) => return Ok(opened),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("at least one path was tried"))
+}
+
+/// The production OSC 11 read: the bytes come off a private tty
+/// handle opened non-blocking, never through fd 0 and never through
+/// crossterm. `crossterm::event::poll` consumes what it sees into
+/// its own reader buffer, so pairing it with a raw `read(fd 0)`
+/// would strand the reply inside crossterm and block the raw read
+/// forever; and fd 0 itself cannot go non-blocking without
+/// disturbing the event loop that runs later. The private handle
+/// carries its own flags, closes with the read, and leaves fd 0
+/// exactly as found. A tty that cannot be opened at all skips the
+/// read, like a raw mode that cannot be held: the query falls back
+/// to dark.
+fn read_osc11_reply(timeout: Duration) -> OscRead {
+    let mut tty = match open_query_tty() {
+        Ok(tty) => tty,
+        Err(_) => {
+            return OscRead {
+                reply: None,
+                stashed: Vec::new(),
+            };
+        }
+    };
+    read_osc11_reply_with(
+        timeout,
+        &mut || {
+            use std::io::Read;
+            let mut byte = [0u8; 1];
+            match (&mut tty as &mut dyn Read).read(&mut byte) {
+                Ok(1) => Ok(Some(byte[0])),
+                Ok(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the tty closed mid-query",
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
+            }
+        },
+        &|| std::thread::sleep(Duration::from_millis(1)),
+    )
+}
+
+/// Resolve the startup colour once: the pure decision over the
+/// environment and the flags, then (only at truecolor or 256 with
+/// the theme still undecided) the OSC 11 background query before
+/// the event loop starts, then the final decision with the answer.
+/// The query runs only when both standard streams are terminals, so
+/// a pipe or a test run never waits on it. The query holds raw mode
+/// around the write and the read: in cooked mode the tty echoes the
+/// terminal's reply onto the main screen (caret notation on a pty)
+/// and canonical mode withholds reply bytes until a newline, so the
+/// read would time out and the leftover bytes would land in the
+/// event loop as keypresses (a `:` opening the command line). The
+/// guard drops on every path below, leaving the terminal exactly as
+/// found; a terminal that cannot enter raw mode skips the query and
+/// falls back to dark instead of risking a cooked read. Returns the
+/// decision, the stored `:theme auto` answer beside it, and any
+/// keypress bytes the query stashed (the interactive loop replays
+/// them first, so a key typed mid-query is never eaten; `--plain`
+/// drops them with the loop it never runs).
+fn startup_color(color_flag: &str, theme_flag: &str) -> (theme::ColorChoice, Theme, Vec<u8>) {
+    let env = theme::ColorEnv::from_std();
+    let first = theme::decide_color(&env, color_flag, theme_flag, theme::OscAnswer::Unknown);
+    let stashed = std::cell::RefCell::new(Vec::new());
+    let answer = if first.query_background
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        match terminal::RawModeGuard::take() {
+            Ok(_raw) => {
+                theme::query_background_color(&poll_input_pending, &write_osc11_query, &|wait| {
+                    let read = read_osc11_reply(wait);
+                    stashed.borrow_mut().extend(read.stashed);
+                    read.reply
+                })
+            }
+            Err(_) => theme::OscAnswer::Unknown,
+        }
+    } else {
+        theme::OscAnswer::Unknown
+    };
+    let choice = theme::decide_color(&env, color_flag, theme_flag, answer);
+    let auto_theme = theme::decide_color(&env, color_flag, "auto", answer).theme;
+    (choice, auto_theme, stashed.into_inner())
+}
 fn run_plain(
     client: &Client,
     ascii: bool,
-    theme: Theme,
+    choice: &theme::ColorChoice,
     auto_theme: Theme,
     poll_s: u64,
     view: PlainView,
@@ -825,7 +1122,6 @@ fn run_plain(
     // and the colour depth all land in `App`, and the draw paths
     // read the stored facts instead of the environment. The poll
     // interval rides along too for the cold down header.
-    let depth = theme::detect_depth();
     let mut app = App {
         footer: Some(Footer::Waiting {
             addr: client.addr().to_string(),
@@ -835,7 +1131,11 @@ fn run_plain(
         ascii,
         auto_ascii: theme::auto_ascii(),
         auto_theme,
-        palette: theme::Palette::resolve(theme, depth),
+        palette: theme::Palette::resolve(choice.theme, choice.depth),
+        home: korapy_tui::home::HomeState {
+            help_color: theme::color_summary(choice),
+            ..Default::default()
+        },
         ..Default::default()
     };
     match startup_version(client, &mut app) {
@@ -899,29 +1199,16 @@ fn main() {
             std::process::exit(4);
         }
     };
-    // The `auto` answer resolves once from `COLORFGBG`; the flag
-    // maps purely over it, the colour depth resolves once too, and
-    // the ASCII fallback with it. Nothing is persisted: every
-    // launch re-reads the flag and the environment, then the
-    // stored `App` facts carry the session.
-    let auto_theme = theme::detect_auto();
-    let theme = theme::resolve_theme(&config.theme, auto_theme);
-    let depth = theme::detect_depth();
-    let auto_ascii = theme::auto_ascii();
-    let plain = config.plain || !std::io::stdout().is_terminal();
-    if plain {
-        let mut saver = Saver::new(&config);
-        std::process::exit(run_plain(
-            &client,
-            config.ascii,
-            theme,
-            auto_theme,
-            config.poll_s,
-            config.plain_view,
-            &mut saver,
-        ));
-    }
-
+    // The colour decision resolves once here (the flags, then the
+    // environment, then the OSC 11 background query only at
+    // truecolor or 256 with the theme still undecided), and the
+    // ASCII fallback with it. Nothing is persisted: every launch
+    // re-reads the flags and the environment, then the stored `App`
+    // facts carry the session. The panic hook and the signal watcher
+    // install before the colour query, not after it: the query holds
+    // raw mode for up to 100 ms, and a panic or a signal inside that
+    // window must still restore the terminal instead of leaving raw
+    // mode on.
     terminal::install_panic_hook();
     // SIGTERM, SIGHUP and SIGINT kill without running `Drop`, so the
     // watcher restores the terminal first and the process exits with
@@ -934,6 +1221,22 @@ fn main() {
             std::process::exit(3);
         }
     };
+    let (choice, auto_theme, stash) = startup_color(&config.color, &config.theme);
+    let auto_ascii = theme::auto_ascii();
+    let plain = config.plain || !std::io::stdout().is_terminal();
+    if plain {
+        let mut saver = Saver::new(&config);
+        std::process::exit(run_plain(
+            &client,
+            config.ascii,
+            &choice,
+            auto_theme,
+            config.poll_s,
+            config.plain_view,
+            &mut saver,
+        ));
+    }
+
     let _guard = match TerminalGuard::take() {
         Ok(guard) => guard,
         Err(e) => {
@@ -965,7 +1268,11 @@ fn main() {
         ascii: config.ascii,
         auto_ascii,
         auto_theme,
-        palette: theme::Palette::resolve(theme, depth),
+        palette: theme::Palette::resolve(choice.theme, choice.depth),
+        home: korapy_tui::home::HomeState {
+            help_color: theme::color_summary(&choice),
+            ..Default::default()
+        },
         ..Default::default()
     };
     // A bare `agents` positional opens the table instead of Home; the
@@ -1015,6 +1322,14 @@ fn main() {
     // the event loop and its ticker.
     let peek_refresh: Arc<Mutex<Option<korapy_tui::peek::PeekTarget>>> = Arc::new(Mutex::new(None));
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
+    // A keypress typed during the OSC 11 background query never waits
+    // in the tty: the reader stashed its bytes instead of eating them,
+    // so they enter the event loop ahead of every live keypress.
+    for key in stashed_keys(&stash) {
+        if tx.send(Event::Key { key }).is_err() {
+            break;
+        }
+    }
     // T3: the worker's wake channel. The main loop pings it when the
     // peek ask changes or an explicit refresh parks, so the worker
     // re-evaluates at once; otherwise it sleeps on the receive with a
@@ -1236,6 +1551,144 @@ mod tests {
         assert_eq!(decode_key(key(Char('j'), KeyModifiers::ALT)), None);
         assert_eq!(decode_key(key(KeyCode::F(1), plain)), None);
         assert_eq!(decode_key(key(KeyCode::Left, plain)), None);
+    }
+
+    #[test]
+    fn stashed_bytes_decode_like_live_keys() {
+        // The byte twin of the key table above: printables and the
+        // control bytes map one to one, `ESC [` runs map to their
+        // key, and anything the table never names reads as no key.
+        for (bytes, want) in [
+            (b"q".as_slice(), vec!["q"]),
+            (b"j".as_slice(), vec!["j"]),
+            (b"\x1b".as_slice(), vec!["Esc"]),
+            (b"\r".as_slice(), vec!["Enter"]),
+            (b"\t".as_slice(), vec!["Tab"]),
+            (b"\x7f".as_slice(), vec!["Backspace"]),
+            (b"\x03".as_slice(), vec!["Ctrl-C"]),
+            (b"\x04".as_slice(), vec!["Ctrl-d"]),
+            (b"\x15".as_slice(), vec!["Ctrl-u"]),
+            (b"\x1b[A".as_slice(), vec!["Up"]),
+            (b"\x1b[B".as_slice(), vec!["Down"]),
+            (b"\x1b[Z".as_slice(), vec!["Shift-Tab"]),
+            (b"\x1b[D".as_slice(), vec![]),
+            (b"q\x1b[A".as_slice(), vec!["q", "Up"]),
+        ] {
+            assert_eq!(stashed_keys(bytes), want, "stashed {bytes:?} decodes");
+        }
+    }
+
+    /// Script the reader's seams: `steps` answers each non-blocking
+    /// read in order (`Ok` a byte, `Ok(None)` nothing yet, `Err` a
+    /// dead handle), and the sleep between empty reads is a no-op.
+    /// The timeout never fires (a long budget, scripted answers), so
+    /// the script fully decides.
+    fn scripted_read(steps: Vec<std::io::Result<Option<u8>>>) -> OscRead {
+        use std::cell::RefCell;
+        let steps = RefCell::new(steps);
+        read_osc11_reply_with(
+            Duration::from_secs(60),
+            &mut || {
+                let mut held = steps.borrow_mut();
+                if held.is_empty() {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "the script ran out",
+                    ))
+                } else {
+                    held.remove(0)
+                }
+            },
+            &|| {},
+        )
+    }
+
+    /// Script one reply burst: each byte arrives at once, then the
+    /// handle dies (a closed reply reads whole, nothing more).
+    fn burst_read(bytes: &[u8]) -> OscRead {
+        let steps: Vec<std::io::Result<Option<u8>>> =
+            bytes.iter().map(|byte| Ok(Some(*byte))).collect();
+        scripted_read(steps)
+    }
+
+    #[test]
+    fn a_clean_reply_reads_whole_with_nothing_stashed() {
+        // A genuine burst (`ESC ] 1 1 ; rgb:...` closed by BEL)
+        // parses whole and stashes nothing.
+        let burst = b"\x1b]11;rgb:ffff/ffff/ffff\x07".to_vec();
+        let read = burst_read(&burst);
+        assert_eq!(read.reply, Some(String::from_utf8(burst).unwrap()));
+        assert!(read.stashed.is_empty(), "a clean reply stashes nothing");
+        // The `ESC \` close reads the same way.
+        let burst = b"\x1b]11;rgb:0000/0000/0000\x1b\\".to_vec();
+        let read = burst_read(&burst);
+        assert_eq!(read.reply, Some(String::from_utf8(burst).unwrap()));
+        assert!(read.stashed.is_empty(), "a clean reply stashes nothing");
+    }
+
+    #[test]
+    fn a_mid_query_keypress_is_stashed_not_eaten() {
+        // The review's failing case: `q` within the query window, no
+        // reply bytes at all. Nothing parses; the byte rides along.
+        let read = scripted_read(vec![Ok(Some(b'q')), Err(io_error())]);
+        assert_eq!(read.reply, None);
+        assert_eq!(read.stashed, vec![b'q']);
+        assert_eq!(stashed_keys(&read.stashed), vec!["q"]);
+        // An arrow landing on an idle line: the burst reads whole
+        // through the drain, and decodes to its key.
+        let read = scripted_read(vec![
+            Ok(Some(0x1b)),
+            Ok(Some(b'[')),
+            Ok(Some(b'A')),
+            Err(io_error()),
+        ]);
+        assert_eq!(read.reply, None);
+        assert_eq!(read.stashed, vec![0x1b, b'[', b'A']);
+        assert_eq!(stashed_keys(&read.stashed), vec!["Up"]);
+        // A keypress corrupting a partial reply: the reply fragment
+        // drops (no parse from it) and the keypress still rides.
+        let mut steps: Vec<std::io::Result<Option<u8>>> = b"\x1b]11;rgb:ff"
+            .iter()
+            .map(|byte| Ok(Some(*byte)))
+            .collect();
+        steps.push(Ok(Some(b'q')));
+        steps.push(Err(io_error()));
+        let read = scripted_read(steps);
+        assert_eq!(read.reply, None);
+        assert_eq!(read.stashed, vec![b'q']);
+        // A silent terminal: empty reads, then the handle dies;
+        // nothing parses and nothing stashes.
+        let read = scripted_read(vec![Ok(None), Ok(None), Err(io_error())]);
+        assert_eq!(read.reply, None);
+        assert!(read.stashed.is_empty());
+    }
+
+    /// The dead handle behind an exhausted script: the test analogue
+    /// of a tty that closed mid-query.
+    fn io_error() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the script ran out")
+    }
+
+    #[test]
+    fn the_query_handle_is_non_blocking() {
+        // `QUERY_FLAGS` once named `O_APPEND` (`0o2000`) instead of
+        // `O_NONBLOCK` (`0o4000`): the read loop's first empty read
+        // then blocked forever, hanging every queried startup. The
+        // kernel reports the live flags through fdinfo, so this pins
+        // the bit itself instead of the spelling.
+        let tty = open_query_tty().expect("a query handle opens in the test too");
+        use std::os::unix::io::AsRawFd;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", tty.as_raw_fd()))
+            .expect("fdinfo reads on Linux");
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .expect("fdinfo names the flags");
+        let flags = u32::from_str_radix(flags.trim(), 8).expect("the flags print in octal");
+        assert!(
+            flags & 0o4000 != 0,
+            "the query handle is non-blocking, got flags {flags:o}"
+        );
     }
 
     /// A copy runner that blocks like a wedged tmux server: two
@@ -2007,6 +2460,32 @@ mod tests {
     }
 
     #[test]
+    fn color_flag_parses_with_auto_default() {
+        // `--color auto|16|256|truecolor`: auto is the default (the
+        // 16 named colours unless COLORTERM names truecolor), and
+        // anything else is a usage error at startup (exit 4).
+        let argv = vec!["korapy-tui".to_string()];
+        assert_eq!(parse_args(&argv).unwrap().color, "auto");
+        for flag in ["auto", "16", "256", "truecolor"] {
+            let argv = vec![
+                "korapy-tui".to_string(),
+                "--color".to_string(),
+                flag.to_string(),
+            ];
+            assert_eq!(parse_args(&argv).unwrap().color, flag);
+        }
+        for argv in [
+            vec!["korapy-tui", "--color", "256color"],
+            vec!["korapy-tui", "--color"],
+        ] {
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            assert!(parse_args(&argv).is_err());
+        }
+        let text = help_text();
+        assert!(text.contains("--color auto|16|256|truecolor"));
+    }
+
+    #[test]
     fn plain_against_a_dead_port_exits_3() {
         // End to end against nothing listening: the startup version
         // read fails, the plain path prints the down line and exits
@@ -2021,11 +2500,17 @@ mod tests {
             last: None,
             env: korapy_tui::saved::Env::default(),
         };
+        let choice = theme::ColorChoice {
+            depth: theme::ColorDepth::None,
+            theme: Theme::Dark,
+            query_background: false,
+            reason: "test".to_string(),
+        };
         assert_eq!(
             run_plain(
                 &client,
                 false,
-                Theme::Dark,
+                &choice,
                 Theme::Dark,
                 constants::POLL_S_DEFAULT,
                 PlainView::Home,

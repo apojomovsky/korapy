@@ -18,7 +18,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ● running   repo-a#42   reviewer   reviewing the dash…     30m │   provider     New starts use provider-a. The tick… │
 │ ✕ failed    repo-a#40   worker     running the checks       1h │   github       Pacing is normal.                    │
 └─ ○ 1 ended, za to unfold  +1 more ─────────────────────────────┴─ 2 more below ──────────────────────────────────────┘
-┌─ Peek: repo-b#7 worker running m1 (following) ───────────────────────────────────────────────────────────────────────┐
+┏━ Peek: repo-b#7 worker running m1 (following) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┝━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┥
 │ 19:40:00 tail line 0                                                                                                 │
 │ 19:40:01 tail line 1                                                                                                 │
@@ -36,5 +36,5 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ 19:40:13 tail line 13                                                                                                │
 │ 19:40:14 tail line 14                                                                                                │
 │ 19:40:15 tail line 15                                                                                                │
-└─ 25 more below ──────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┗━ 25 more below ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 q quit Tab panes a agents p peek Esc back to list / search : command r refetch ? help

@@ -177,11 +177,17 @@ fn saved_outage_sentence(app: &App) -> Option<String> {
 /// its own cadence), so it carries no mark.
 pub(crate) fn mark_saved_frame(app: &App, frame: &mut crate::home::HomeFrame) {
     if !frame.header.is_empty() {
-        frame.header[0] = saved_title(app);
+        // The header carries its tone inside the line (not in a
+        // parallel array), so the saved title keeps the title's own
+        // tone and resets the rest, exactly what a fresh plain line
+        // would read as.
+        let tone = frame.header[0].tone;
+        frame.header[0] = crate::home::HeaderLine::plain(saved_title(app), tone);
     }
     if let Some(sentence) = saved_outage_sentence(app) {
-        frame.header.push(sentence);
-        frame.header_tones.push(Tone::Err);
+        frame
+            .header
+            .push(crate::home::HeaderLine::plain(sentence, Tone::Err));
     }
     // The titles the frame draws live in the body halves (a title
     // overlaid on its table border); the legacy title fields name
@@ -607,12 +613,27 @@ fn draw_agent(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16
         y += 1;
     }
     if height > 0 {
-        put(
+        // The agent hint bar: keys accent bold, labels text-2, like
+        // the Home bar.
+        let (hint, spans) = crate::keys::hint_text_agent_spans(width);
+        let palette = app.palette;
+        put_spans(
+            buffer,
             0,
             height - 1,
-            &crate::keys::hint_text_agent(width),
+            &hint,
             width,
             plain,
+            &spans,
+            &|span| {
+                let mut style = palette.style(span.tone);
+                if span.bold {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                style
+            },
+            ascii,
+            height,
         );
     }
 }
@@ -748,13 +769,25 @@ fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u1
                 put(buffer, 0, height - 2, line, width, plain, ascii, height);
             }
         }
-        put(
+        // The detail hint bar: keys accent bold, labels text-2,
+        // like the Home bar.
+        let (hint, spans) = crate::keys::hint_text_detail_spans(width);
+        let palette = app.palette;
+        put_spans(
             buffer,
             0,
             height - 1,
-            &crate::keys::hint_text_detail(width),
+            &hint,
             width,
             plain,
+            &spans,
+            &|span| {
+                let mut style = palette.style(span.tone);
+                if span.bold {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                style
+            },
             ascii,
             height,
         );
@@ -830,6 +863,7 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         age_s,
         outage,
         ascii,
+        app.coloured(),
     );
     match &app.footer {
         // Live reads name no sentence; an outage rides in the title
@@ -843,41 +877,52 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
     lines
 }
 
-/// One pane row as styled spans for the draw path: every
-/// case-insensitive occurrence of the query draws bold and reversed
-/// beside the base style (never colour alone), so a match reads
-/// without colour too. An empty query, or a row without the query,
-/// is one plain span.
-fn row_line(line: &str, base: Style, query: &str) -> ratatui::text::Line<'static> {
-    use ratatui::text::Span;
-    if query.is_empty() {
-        return ratatui::text::Line::from(vec![Span::styled(line.to_string(), base)]);
+/// The display column where char index `at` lands: the width of
+/// everything before it, measured whole.
+fn col_of(text: &str, at: usize) -> usize {
+    crate::table::display_width(&text.chars().take(at).collect::<String>())
+}
+
+/// Paint one line's resolved style spans over its base: each span is
+/// a display-column range with its style, clipped to the drawn text.
+/// A span straddling a wide character paints only the characters
+/// fully inside it, so columns never drift.
+fn paint_resolved(
+    buffer: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    text: &str,
+    base: Style,
+    spans: &[(usize, usize, Style)],
+) {
+    use unicode_width::UnicodeWidthChar;
+    buffer.set_string(x, y, text, base);
+    // Display column per char index, measured whole.
+    let chars: Vec<char> = text.chars().collect();
+    let mut cols = Vec::with_capacity(chars.len() + 1);
+    let mut at = 0usize;
+    cols.push(0);
+    for ch in &chars {
+        at += UnicodeWidthChar::width(*ch).unwrap_or(0).max(1);
+        cols.push(at);
     }
-    let spans = crate::search::match_spans(line, query);
-    if spans.is_empty() {
-        return ratatui::text::Line::from(vec![Span::styled(line.to_string(), base)]);
-    }
-    let marked = base.add_modifier(Modifier::BOLD | Modifier::REVERSED);
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = Vec::new();
-    let mut prev = 0;
-    for (start, end) in spans {
-        if start > prev {
-            out.push(Span::styled(
-                chars[prev..start].iter().collect::<String>(),
-                base,
-            ));
+    for (start, end, style) in spans {
+        // The characters fully inside the span.
+        let mut first = None;
+        let mut last = 0usize;
+        for (i, _) in chars.iter().enumerate() {
+            if cols[i] >= *start && cols[i + 1] <= *end {
+                if first.is_none() {
+                    first = Some(i);
+                }
+                last = i + 1;
+            }
         }
-        out.push(Span::styled(
-            chars[start..end].iter().collect::<String>(),
-            marked,
-        ));
-        prev = end;
+        if let Some(first) = first {
+            let piece: String = chars[first..last].iter().collect();
+            buffer.set_string(x + cols[first] as u16, y, piece.as_str(), *style);
+        }
     }
-    if prev < chars.len() {
-        out.push(Span::styled(chars[prev..].iter().collect::<String>(), base));
-    }
-    ratatui::text::Line::from(out)
 }
 
 /// One fixed cell writer: truncate to the remaining width with the
@@ -899,9 +944,40 @@ fn put(
     buffer.set_string(x, y, truncate_line(line, max, ascii), style);
 }
 
-/// One pane-row writer: the fixed writer plus the search highlight
-/// from the threaded query, styling every matched span bold and
-/// reversed beside the base style. Rows are never hidden or
+/// One spanned writer: the fixed writer plus the tone spans the
+/// table helper measured, each resolved through `pick` and clipped
+/// to the drawn width. The base covers the gaps.
+#[allow(clippy::too_many_arguments)]
+fn put_spans(
+    buffer: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    line: &str,
+    max: u16,
+    base: Style,
+    spans: &[crate::table::ToneSpan],
+    pick: &dyn Fn(&crate::table::ToneSpan) -> Style,
+    ascii: bool,
+    height: u16,
+) {
+    if y >= height {
+        return;
+    }
+    let cut = truncate_line(line, max, ascii);
+    let width = crate::table::display_width(&cut);
+    let mut resolved = Vec::new();
+    for span in spans {
+        if span.start < width {
+            resolved.push((span.start, span.end.min(width), pick(span)));
+        }
+    }
+    paint_resolved(buffer, x, y, &cut, base, &resolved);
+}
+
+/// One pane-row writer: the spanned writer plus the search highlight
+/// from the threaded query, styling every matched span in the warn
+/// tone reversed beside the cell styles (reversed and underlined
+/// under `NO_COLOR`, never colour alone). Rows are never hidden or
 /// re-sorted: a match only changes how the row draws.
 #[allow(clippy::too_many_arguments)]
 fn put_row(
@@ -910,7 +986,10 @@ fn put_row(
     y: u16,
     line: &str,
     max: u16,
-    style: Style,
+    base: Style,
+    spans: &[crate::table::ToneSpan],
+    pick: &dyn Fn(&crate::table::ToneSpan) -> Style,
+    highlight: Style,
     query: &str,
     ascii: bool,
     height: u16,
@@ -919,7 +998,23 @@ fn put_row(
         return;
     }
     let cut = truncate_line(line, max, ascii);
-    buffer.set_line(x, y, &row_line(&cut, style, query), max);
+    let width = crate::table::display_width(&cut);
+    let mut resolved = Vec::new();
+    for span in spans {
+        if span.start < width {
+            resolved.push((span.start, span.end.min(width), pick(span)));
+        }
+    }
+    if !query.is_empty() {
+        for (start, end) in crate::search::match_spans(&cut, query) {
+            let start = col_of(&cut, start);
+            let end = col_of(&cut, end).min(width);
+            if start < end {
+                resolved.push((start, end, highlight));
+            }
+        }
+    }
+    paint_resolved(buffer, x, y, &cut, base, &resolved);
 }
 
 /// Draw the Agents screen: the screen title, the counts line and the
@@ -1134,6 +1229,7 @@ pub fn draw_home<B: Backend>(
         let peek = peek_lines(app, width as usize, ascii);
         // The peek rows arrive unscrolled, so the pane's offset
         // rides alongside while the frame windows the rows it shows.
+        let coloured = app.coloured();
         let mut fr = crate::home::home_frame_with_scroll(
             &app.home,
             snapshot,
@@ -1146,6 +1242,7 @@ pub fn draw_home<B: Backend>(
             &peek,
             app.peek.scroll,
             &app.search.query,
+            coloured,
         );
         // A saved copy marks the frame after assembly: the header
         // names the copy and its age, and every pane title carries
@@ -1157,43 +1254,102 @@ pub fn draw_home<B: Backend>(
         let palette = app.palette;
         // One style per tone from the stored palette: under
         // NO_COLOR every tone resolves to no foreground, so glyphs,
-        // words, bold and reverse carry the meaning alone.
+        // words, bold and reverse carry the meaning alone. Headers
+        // read text bold; the focused chrome reads accent bold; the
+        // selection is a reverse bar over a neutral row with the
+        // glyph cell keeping its hue; the search hit reads warn
+        // reversed (reversed and underlined under NO_COLOR).
         let text = palette.style(Tone::Text);
-        let title_focused = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
-        let title_rest = palette.style(Tone::Text);
-        let rule = palette.style(Tone::Accent);
-        // One half line's style from its role: focused titles bold,
-        // the heavy rule accent, the selected row reversed, all
-        // surviving NO_COLOR as attributes beside glyphs and words.
-        let half_style = |half: &crate::home::BodyHalf| {
-            let base = match half.role {
-                crate::home::LineRole::Title if half.hot => title_focused,
-                crate::home::LineRole::Title => title_rest,
-                crate::home::LineRole::Rule if half.hot => rule,
-                crate::home::LineRole::Rule => text,
-                crate::home::LineRole::Header => text,
+        let half_base = |half: &crate::home::BodyHalf| -> Style {
+            let mut base = match half.role {
+                crate::home::LineRole::Title
+                | crate::home::LineRole::Rule
+                | crate::home::LineRole::Border
+                    if half.hot =>
+                {
+                    palette.style(half.tone).add_modifier(Modifier::BOLD)
+                }
+                crate::home::LineRole::Header => {
+                    palette.style(Tone::Text).add_modifier(Modifier::BOLD)
+                }
+                crate::home::LineRole::Row if half.selected => {
+                    palette.style(Tone::Text).add_modifier(Modifier::REVERSED)
+                }
                 _ => palette.style(half.tone),
             };
-            if half.selected {
-                base.add_modifier(Modifier::REVERSED)
-            } else {
-                base
+            if half.dim {
+                base = base.add_modifier(Modifier::DIM);
             }
+            base
+        };
+        // One span's style from the stored palette: the tone, bold
+        // when the span reads bold in it, reversed on the selection
+        // bar, dim on dimmed rows.
+        let span_pick = |half: &crate::home::BodyHalf, span: &crate::table::ToneSpan| -> Style {
+            let mut style = palette.style(span.tone);
+            if span.bold {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if half.selected {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            if half.dim {
+                style = style.add_modifier(Modifier::DIM);
+            }
+            style
+        };
+        // The selection bar reverses a neutral row: every span past
+        // the glyph cell reads neutral, so only the first cell keeps
+        // its hue.
+        let selected_spans = |half: &crate::home::BodyHalf| -> Vec<crate::table::ToneSpan> {
+            half.spans
+                .iter()
+                .enumerate()
+                .map(|(index, span)| {
+                    if index == 0 {
+                        *span
+                    } else {
+                        crate::table::ToneSpan {
+                            tone: Tone::Text,
+                            ..*span
+                        }
+                    }
+                })
+                .collect()
+        };
+        let highlight = {
+            let mut marked = palette.style(Tone::Warn).add_modifier(Modifier::REVERSED);
+            if palette.depth == theme::ColorDepth::None {
+                marked = marked.add_modifier(Modifier::UNDERLINED);
+            }
+            marked
         };
         let mut y = 0u16;
         // Reserve the bottom rows for the candidates, the prompt and
         // the hint bar.
-        for (line, tone) in fr.header.iter().zip(fr.header_tones.iter().copied()) {
+        for line in &fr.header {
             if y + reserved >= height {
                 break;
             }
-            put(
+            let mut base = palette.style(line.tone);
+            if line.bold {
+                base = base.add_modifier(Modifier::BOLD);
+            }
+            put_spans(
                 buffer,
                 0,
                 y,
-                line,
+                &line.text,
                 width,
-                palette.style(tone),
+                base,
+                &line.spans,
+                &|span| {
+                    let mut style = palette.style(span.tone);
+                    if span.bold {
+                        style = style.add_modifier(Modifier::BOLD);
+                    }
+                    style
+                },
                 ascii,
                 height,
             );
@@ -1205,13 +1361,21 @@ pub fn draw_home<B: Backend>(
             }
             match body.halves.as_slice() {
                 [half] => {
+                    let spans = if half.selected && half.role == crate::home::LineRole::Row {
+                        selected_spans(half)
+                    } else {
+                        half.spans.clone()
+                    };
                     put_row(
                         buffer,
                         0,
                         y,
                         &half.text,
                         width,
-                        half_style(half),
+                        half_base(half),
+                        &spans,
+                        &|span| span_pick(half, span),
+                        highlight,
                         &fr.highlight,
                         ascii,
                         height,
@@ -1219,13 +1383,21 @@ pub fn draw_home<B: Backend>(
                 }
                 [left, right] => {
                     let left_width = body.left_width as u16;
+                    let left_spans = if left.selected && left.role == crate::home::LineRole::Row {
+                        selected_spans(left)
+                    } else {
+                        left.spans.clone()
+                    };
                     put_row(
                         buffer,
                         0,
                         y,
                         &left.text,
                         left_width,
-                        half_style(left),
+                        half_base(left),
+                        &left_spans,
+                        &|span| span_pick(left, span),
+                        highlight,
                         &fr.highlight,
                         ascii,
                         height,
@@ -1234,16 +1406,40 @@ pub fn draw_home<B: Backend>(
                     // halves: the right half drops its first column
                     // (its left edge) onto the junction the left half
                     // drew, so the joined row is exactly the frame
-                    // width with no gap and no lost border.
+                    // width with no gap and no lost border. Its spans
+                    // shift one column past the dropped edge.
                     let right_text: String = right.text.chars().skip(1).collect();
                     let right_width = width.saturating_sub(left_width);
+                    let right_spans = if right.selected && right.role == crate::home::LineRole::Row
+                    {
+                        selected_spans(right)
+                    } else {
+                        right.spans.clone()
+                    };
+                    let right_spans: Vec<crate::table::ToneSpan> = right_spans
+                        .iter()
+                        .filter_map(|span| {
+                            crate::table::ToneSpan::of(
+                                span.start.saturating_sub(1),
+                                span.end.saturating_sub(1),
+                                span.tone,
+                            )
+                            .map(|shifted| crate::table::ToneSpan {
+                                bold: span.bold,
+                                ..shifted
+                            })
+                        })
+                        .collect();
                     put_row(
                         buffer,
                         left_width,
                         y,
                         &right_text,
                         right_width,
-                        half_style(right),
+                        half_base(right),
+                        &right_spans,
+                        &|span| span_pick(right, span),
+                        highlight,
                         &fr.highlight,
                         ascii,
                         height,
@@ -1265,7 +1461,25 @@ pub fn draw_home<B: Backend>(
                     put(buffer, 0, height - 2, line, width, text, ascii, height);
                 }
             }
-            put(buffer, 0, height - 1, &fr.hint, width, text, ascii, height);
+            // The hint bar: keys accent bold, labels text-2.
+            put_spans(
+                buffer,
+                0,
+                height - 1,
+                &fr.hint,
+                width,
+                text,
+                &fr.hint_spans,
+                &|span| {
+                    let mut style = palette.style(span.tone);
+                    if span.bold {
+                        style = style.add_modifier(Modifier::BOLD);
+                    }
+                    style
+                },
+                ascii,
+                height,
+            );
         }
     })?;
     Ok(())
@@ -1903,6 +2117,7 @@ mod tests {
         name: &str,
     ) {
         use crate::home::HomeState;
+        use crate::theme::{ColorDepth, Palette, Theme};
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
         app.footer = Some(Footer::Ok {
@@ -1910,13 +2125,19 @@ mod tests {
             read_s: None,
         });
         app.selected = Some("agent-b2".to_string());
+        if nocolor {
+            // The nocolor matrix really drops colour: no foreground
+            // reaches the buffer, so words and glyphs carry the
+            // screen alone.
+            app.palette = Palette::resolve(Theme::Dark, ColorDepth::None);
+        }
         // Needs-you focus keeps every advertised key live: Enter
         // jumps from Needs you and opens the agent view on Running
         // now, so each bar names its own Enter.
         app.home = HomeState {
             fold_ended,
             focus: crate::layout::Pane::NeedsYou,
-            ..HomeState::default()
+            ..app.home
         };
         let mut terminal = backend(width, height);
         draw_home(&mut terminal, &app, ascii).unwrap();
@@ -1935,6 +2156,7 @@ mod tests {
             ascii,
             &[],
             "",
+            !nocolor,
         );
         let mut shown: Vec<String> = lines
             .iter()
@@ -2053,6 +2275,7 @@ mod tests {
                     ascii,
                     &[],
                     "",
+                    true,
                 );
                 let body = &lines[..lines.len() - 1];
                 let mut expected = Vec::new();
@@ -2094,6 +2317,7 @@ mod tests {
                     ascii,
                     &[],
                     "",
+                    true,
                 );
                 let plain = plain_lines(&app, ascii);
                 assert_eq!(
@@ -2488,7 +2712,13 @@ mod tests {
     /// header cell. Stored under `tests/screens/` beside the live
     /// matrix.
     fn down_screen(width: u16, height: u16, ascii: bool, nocolor: bool, name: &str) {
-        let app = down_app();
+        use crate::theme::{ColorDepth, Palette, Theme};
+        let mut app = down_app();
+        if nocolor {
+            // The nocolor matrix really drops colour, like the live
+            // one.
+            app.palette = Palette::resolve(Theme::Dark, ColorDepth::None);
+        }
         let mut terminal = backend(width, height);
         draw_home(&mut terminal, &app, ascii).unwrap();
         let out = rendered(&terminal);
@@ -2503,6 +2733,7 @@ mod tests {
             ascii,
             &[],
             "",
+            !nocolor,
         )
         .join("\n");
         assert!(
@@ -2598,6 +2829,7 @@ mod tests {
             ascii,
             &[],
             "",
+            true,
         )
         .join("\n");
         let sentence =
@@ -3430,6 +3662,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         assert_eq!(
             lines,
@@ -3614,6 +3847,7 @@ mod tests {
             false,
             &[],
             &app.search.query,
+            true,
         );
         assert_eq!(framed.highlight, "worker");
         let without = crate::home::home_lines(
@@ -3627,6 +3861,7 @@ mod tests {
             false,
             &[],
             "",
+            true,
         );
         let with = crate::home::home_lines(
             &app.home,
@@ -3639,6 +3874,7 @@ mod tests {
             false,
             &[],
             "worker",
+            true,
         );
         assert_eq!(without, with, "highlight is style-only in the text path");
         let mut terminal = backend(80, 24);
@@ -3666,9 +3902,12 @@ mod tests {
             let byte = row.find("worker").expect("the role draws");
             let at = row[..byte].chars().count();
             let y = y as u16;
+            // A search hit reads warn reversed beside the cell
+            // styles (never colour alone); under `NO_COLOR` the
+            // reverse plus underline carries it.
             let marked = (at..at + "worker".len()).all(|dx| {
                 let cell = &buffer[(dx as u16, y)];
-                cell.modifier.contains(Modifier::BOLD) && cell.modifier.contains(Modifier::REVERSED)
+                cell.modifier.contains(Modifier::REVERSED)
             });
             assert!(
                 marked,
@@ -3695,12 +3934,11 @@ mod tests {
 
     #[test]
     fn status_foregrounds_follow_the_palette() {
-        // One running row through the real draw path: its foreground
-        // is the theme's accent token as RGB at truecolor, differs
-        // between dark and light, lands on the nearest 256 index at
-        // 256 colours, and carries no foreground at all under
-        // NO_COLOR. The glyph and word text asserts beside it, never
-        // a style alone.
+        // One running row through the real draw path: the glyph plus
+        // status word reads the ok token (truecolor hex, the fixed
+        // 256 index, the named ANSI colour), and carries no
+        // foreground at all under NO_COLOR. The glyph and word text
+        // asserts beside it, never a style alone.
         use crate::theme::{ColorDepth, Palette, Theme};
         use ratatui::style::Color;
         fn running_fg(theme: Theme, depth: ColorDepth) -> (Color, String) {
@@ -3735,14 +3973,13 @@ mod tests {
         }
         let (dark, _) = running_fg(Theme::Dark, ColorDepth::Truecolor);
         let (light, _) = running_fg(Theme::Light, ColorDepth::Truecolor);
-        assert_eq!(dark, Color::Rgb(0x8e, 0xa6, 0xff));
-        assert_eq!(light, Color::Rgb(0x2f, 0x52, 0xcc));
+        assert_eq!(dark, Color::Rgb(0x5f, 0xd3, 0x8d));
+        assert_eq!(light, Color::Rgb(0x1a, 0x7f, 0x37));
         assert_ne!(dark, light, ":theme light really changes the screen");
         let (at_256, _) = running_fg(Theme::Dark, ColorDepth::Palette256);
-        assert_eq!(
-            at_256,
-            Color::Indexed(crate::theme::nearest_256("#8ea6ff").unwrap())
-        );
+        assert_eq!(at_256, Color::Indexed(78));
+        let (at_16, _) = running_fg(Theme::Dark, ColorDepth::Ansi16);
+        assert_eq!(at_16, Color::Green);
         let (none, out) = running_fg(Theme::Dark, ColorDepth::None);
         assert_eq!(
             none,
@@ -3754,6 +3991,300 @@ mod tests {
             "glyphs and words carry the meaning without colour"
         );
     }
+    /// One Home screen through the real draw path at a depth: the
+    /// buffer and its text, so the palette tests assert escapes per
+    /// cell beside the words.
+    fn screen_at(
+        theme: crate::theme::Theme,
+        depth: crate::theme::ColorDepth,
+        width: u16,
+        height: u16,
+        ascii: bool,
+    ) -> (ratatui::buffer::Buffer, String) {
+        use crate::theme::Palette;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.selected = Some("agent-b2".to_string());
+        app.home = crate::home::HomeState {
+            fold_ended: false,
+            ..crate::home::HomeState::default()
+        };
+        app.palette = Palette::resolve(theme, depth);
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        (terminal.backend().buffer().clone(), out)
+    }
+
+    #[test]
+    fn palette_screens_paint_per_cell_at_every_depth() {
+        // The palette alone, step 1: sixteen named colours by
+        // default, per-cell colour, the grey-ramp fix. Two sizes
+        // (80x24, 120x40) at 16 colours, truecolor dark and light,
+        // and NO_COLOR: escape sequences asserted per cell (the
+        // glyph, the kind word, the meter fill), with NO_COLOR and
+        // ASCII unchanged in geometry.
+        use crate::theme::{ColorDepth, Theme};
+        use ratatui::style::{Color, Modifier};
+        for (width, height) in [(80u16, 24u16), (120, 40)] {
+            let tag = format!("{width}x{height}");
+            // Geometry: the text reads the same at every depth, so
+            // colour never moves a column; ASCII mirrors the widths.
+            let mut texts = Vec::new();
+            for (theme, depth) in [
+                (Theme::Dark, ColorDepth::Ansi16),
+                (Theme::Dark, ColorDepth::Truecolor),
+                (Theme::Light, ColorDepth::Truecolor),
+                (Theme::Dark, ColorDepth::None),
+            ] {
+                let (_, out) = screen_at(theme, depth, width, height, false);
+                texts.push(out);
+            }
+            for (i, text) in texts.iter().enumerate().skip(1) {
+                assert_eq!(text, &texts[0], "{tag}: depth {i} keeps the text geometry");
+            }
+            let (_, ascii) = screen_at(Theme::Dark, ColorDepth::Ansi16, width, height, true);
+            for (got, want) in ascii.lines().zip(texts[0].lines()) {
+                assert_eq!(
+                    crate::table::display_width(got),
+                    crate::table::display_width(want),
+                    "{tag}: --ascii keeps the column geometry, got {got:?}"
+                );
+            }
+            for banned in crate::words::BANNED {
+                assert!(
+                    !texts[0].contains(banned),
+                    "{tag}: the screen carries banned {banned:?}"
+                );
+            }
+            // Per-cell escapes at 16 colours (the default): the
+            // glyph plus kind word in the tone, REF and TITLE in the
+            // terminal default, AGE in text-2 dim.
+            let (buffer, out) = screen_at(Theme::Dark, ColorDepth::Ansi16, width, height, false);
+            let y = out
+                .lines()
+                .position(|row| row.contains("\u{2715} Agent lost"))
+                .expect("an Agent lost row draws") as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            let x = |needle: &str, at: usize| {
+                row[..row.find(needle).expect("the needle draws")]
+                    .chars()
+                    .count() as u16
+                    + at as u16
+            };
+            assert_eq!(
+                buffer[(x("\u{2715}", 0), y)].fg,
+                Color::Red,
+                "{tag}: err glyph"
+            );
+            assert_eq!(
+                buffer[(x("Agent", 0), y)].fg,
+                Color::Red,
+                "{tag}: kind word in tone"
+            );
+            assert_eq!(
+                buffer[(x("repo-a#41", 0), y)].fg,
+                Color::Reset,
+                "{tag}: REF never forced"
+            );
+            assert_eq!(
+                buffer[(x("Sync the board twice", 0), y)].fg,
+                Color::Reset,
+                "{tag}: TITLE never forced"
+            );
+            assert_eq!(
+                buffer[(x("16m", 0), y)].fg,
+                Color::Reset,
+                "{tag}: AGE in text-2 (the default)"
+            );
+            assert!(
+                buffer[(x("16m", 0), y)].modifier.contains(Modifier::DIM),
+                "{tag}: AGE dim"
+            );
+            // The meter fill reads the row's server-sent tone: the
+            // fill ok, the tick text, the track border-unfocused dim.
+            let my = out
+                .lines()
+                .position(|row| row.contains("42%"))
+                .expect("a 42% meter draws") as u16;
+            let mrow = out.lines().nth(my as usize).unwrap();
+            let mx = |needle: &str| {
+                mrow[..mrow.find(needle).expect("the needle draws")]
+                    .chars()
+                    .count() as u16
+            };
+            assert_eq!(
+                buffer[(mx("\u{2588}"), my)].fg,
+                Color::Green,
+                "{tag}: meter fill ok"
+            );
+            assert_eq!(
+                buffer[(mx("\u{254e}"), my)].fg,
+                Color::Reset,
+                "{tag}: meter tick text"
+            );
+            assert!(
+                buffer[(mx("\u{2591}"), my)]
+                    .modifier
+                    .contains(Modifier::DIM),
+                "{tag}: meter track dim"
+            );
+            // The verdict reads you bold; the hint keys accent bold
+            // with their labels dim.
+            let vy = out
+                .lines()
+                .position(|row| row.contains("things need you"))
+                .expect("the verdict draws") as u16;
+            let vrow = out.lines().nth(vy as usize).unwrap();
+            let vx = vrow[..vrow.find('\u{25c6}').expect("the diamond draws")]
+                .chars()
+                .count() as u16;
+            assert_eq!(buffer[(vx, vy)].fg, Color::Magenta, "{tag}: verdict you");
+            assert!(
+                buffer[(vx, vy)].modifier.contains(Modifier::BOLD),
+                "{tag}: verdict bold"
+            );
+            let hy = height - 1;
+            let hrow = out.lines().nth(hy as usize).unwrap();
+            let hx = hrow[..hrow.find("q quit").expect("the hint draws")]
+                .chars()
+                .count() as u16;
+            assert_eq!(buffer[(hx, hy)].fg, Color::Cyan, "{tag}: hint key accent");
+            assert!(
+                buffer[(hx, hy)].modifier.contains(Modifier::BOLD),
+                "{tag}: hint key bold"
+            );
+            assert!(
+                buffer[(hx + 2, hy)].modifier.contains(Modifier::DIM),
+                "{tag}: hint label dim"
+            );
+            // The selection bar reverses a neutral row with the glyph
+            // cell keeping its hue: the cursor row reads reversed
+            // with the diamond still magenta.
+            let sy = out
+                .lines()
+                .position(|row| row.contains("\u{25c6} Decision"))
+                .expect("the cursor row draws") as u16;
+            let srow = out.lines().nth(sy as usize).unwrap();
+            let sx = srow[..srow.find('\u{25c6}').expect("the glyph draws")]
+                .chars()
+                .count() as u16;
+            assert!(
+                buffer[(sx, sy)].modifier.contains(Modifier::REVERSED),
+                "{tag}: the cursor row reverses"
+            );
+            assert_eq!(
+                buffer[(sx, sy)].fg,
+                Color::Magenta,
+                "{tag}: the glyph keeps its hue on the bar"
+            );
+            // Truecolor dark and light: the same cells in the theme
+            // hexes, never white or beige.
+            for (theme, hexes) in [
+                (Theme::Dark, ("#ff6b6b", "#5fd38d", "#c792ea", "#56c8e8")),
+                (Theme::Light, ("#c62828", "#1a7f37", "#8a3fb8", "#0b6e99")),
+            ] {
+                let (buffer, out) = screen_at(theme, ColorDepth::Truecolor, width, height, false);
+                let y = out
+                    .lines()
+                    .position(|row| row.contains("\u{2715} Agent lost"))
+                    .expect("an Agent lost row draws") as u16;
+                let row = out.lines().nth(y as usize).unwrap();
+                let x = |needle: &str, at: usize| {
+                    row[..row.find(needle).expect("the needle draws")]
+                        .chars()
+                        .count() as u16
+                        + at as u16
+                };
+                let rgb = |hex: &str| {
+                    let (r, g, b) = crate::theme::hex_to_rgb(hex).unwrap();
+                    Color::Rgb(r, g, b)
+                };
+                assert_eq!(
+                    buffer[(x("\u{2715}", 0), y)].fg,
+                    rgb(hexes.0),
+                    "{tag}: err {theme:?}"
+                );
+                assert_eq!(
+                    buffer[(x("repo-a#41", 0), y)].fg,
+                    Color::Reset,
+                    "{tag}: REF never forced"
+                );
+                let dy = out
+                    .lines()
+                    .position(|row| row.contains("\u{25c6} Decision"))
+                    .expect("a Decision row draws") as u16;
+                let drow = out.lines().nth(dy as usize).unwrap();
+                let dx = drow[..drow.find('\u{25c6}').expect("the diamond draws")]
+                    .chars()
+                    .count() as u16;
+                assert_eq!(buffer[(dx, dy)].fg, rgb(hexes.2), "{tag}: you {theme:?}");
+                let my = out
+                    .lines()
+                    .position(|row| row.contains("42%"))
+                    .expect("a 42% meter draws") as u16;
+                let mrow = out.lines().nth(my as usize).unwrap();
+                let mx = mrow[..mrow.find('\u{2588}').expect("the fill draws")]
+                    .chars()
+                    .count() as u16;
+                assert_eq!(
+                    buffer[(mx, my)].fg,
+                    rgb(hexes.1),
+                    "{tag}: meter fill {theme:?}"
+                );
+                assert_ne!(
+                    buffer[(mx, my)].fg,
+                    Color::Rgb(255, 255, 255),
+                    "{tag}: no white"
+                );
+                assert_ne!(buffer[(mx, my)].fg, Color::Indexed(231), "{tag}: no 231");
+                let hrow = out.lines().nth(height as usize - 1).unwrap();
+                let hx = hrow[..hrow.find("q quit").expect("the hint draws")]
+                    .chars()
+                    .count() as u16;
+                assert_eq!(
+                    buffer[(hx, height - 1)].fg,
+                    rgb(hexes.3),
+                    "{tag}: hint accent {theme:?}"
+                );
+            }
+            // NO_COLOR: no foreground anywhere; the carriers read as
+            // attributes (you bold, dim tiers dim, the bar reversed,
+            // the verdict bold).
+            let (buffer, out) = screen_at(Theme::Dark, ColorDepth::None, width, height, false);
+            let (w, h) = (width, height);
+            for yy in 0..h {
+                for xx in 0..w {
+                    assert_eq!(
+                        buffer[(xx, yy)].fg,
+                        Color::Reset,
+                        "{tag}: no foreground at ({xx}, {yy})"
+                    );
+                }
+            }
+            let y = out
+                .lines()
+                .position(|row| row.contains("\u{25c6} Decision"))
+                .expect("the cursor row draws") as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            let x = row[..row.find('\u{25c6}').expect("the glyph draws")]
+                .chars()
+                .count() as u16;
+            assert!(
+                buffer[(x, y)].modifier.contains(Modifier::BOLD),
+                "{tag}: you bold under NO_COLOR"
+            );
+            assert!(
+                buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                "{tag}: the bar reverses under NO_COLOR"
+            );
+        }
+    }
+
     #[test]
     fn prompt_open_pins_across_sizes() {
         // The prompt row sits above the hint bar at every section 6

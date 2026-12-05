@@ -365,88 +365,139 @@ fn first_key_for(action: Action) -> &'static str {
 /// (refetch works from anywhere, advertised on every other bar and
 /// in `?` help) so the per-row Enter verb and the yank pair still
 /// fit at 80 columns.
-pub fn hint_bar(focus: crate::layout::Pane, enter_word: Option<&str>) -> String {
+/// One hint pair: the key and the word it names (empty for the
+/// key-only compact bars). The bar builders below all share these,
+/// so the tone spans the draw path paints measure the same text the
+/// bar prints, never a parallel copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HintPair {
+    /// The key as the table names it.
+    pub key: String,
+    /// The word the key names, empty on the compact bars.
+    pub label: String,
+}
+
+impl HintPair {
+    /// One `key words` pair.
+    pub fn pair(key: &str, label: &str) -> Self {
+        HintPair {
+            key: key.to_string(),
+            label: label.to_string(),
+        }
+    }
+
+    /// One key alone, for the compact bars.
+    pub fn key_only(key: &str) -> Self {
+        HintPair {
+            key: key.to_string(),
+            label: String::new(),
+        }
+    }
+}
+
+/// Render hint pairs with a separator, measuring the tone spans the
+/// draw path paints: keys read accent bold, labels text-2. Key-only
+/// pairs read accent bold with no label span.
+fn render_pairs(pairs: &[HintPair], sep: &str) -> (String, Vec<crate::table::ToneSpan>) {
+    use crate::table::ToneSpan;
+    use crate::theme::Tone;
+    let mut line = String::new();
+    let mut spans = Vec::new();
+    let mut col = 0usize;
+    for (i, pair) in pairs.iter().enumerate() {
+        if i > 0 {
+            line.push_str(sep);
+            col += crate::table::display_width(sep);
+        }
+        let start = col;
+        line.push_str(&pair.key);
+        col += crate::table::display_width(&pair.key);
+        spans.extend(ToneSpan::of(start, col, Tone::Accent).map(|span| span.bold()));
+        if !pair.label.is_empty() {
+            line.push(' ');
+            col += 1;
+            let start = col;
+            line.push_str(&pair.label);
+            col += crate::table::display_width(&pair.label);
+            spans.extend(ToneSpan::of(start, col, Tone::Dim));
+        }
+    }
+    (line, spans)
+}
+
+/// The hint pairs for one focused Home pane: one `key words` pair per
+/// pinned row, so the bar and the help overlay can never disagree.
+pub fn hint_pairs(focus: crate::layout::Pane, enter_word: Option<&str>) -> Vec<HintPair> {
     use crate::layout::Pane;
-    let back = format!(
-        "{} {}",
-        first_key_for(Action::BackOrQuit),
-        crate::words::BACK_WORD
-    );
-    let panes = format!(
-        "{} {}",
-        first_key_for(Action::FocusNext),
-        crate::words::PANES_WORD
-    );
-    let moves = format!(
-        "{}/{} {}",
-        first_key_for(Action::MoveDown),
-        first_key_for(Action::MoveUp),
-        crate::words::MOVE_WORD
+    let back = HintPair::pair(first_key_for(Action::BackOrQuit), crate::words::BACK_WORD);
+    let panes = HintPair::pair(first_key_for(Action::FocusNext), crate::words::PANES_WORD);
+    let moves = HintPair::pair(
+        &format!(
+            "{}/{}",
+            first_key_for(Action::MoveDown),
+            first_key_for(Action::MoveUp)
+        ),
+        crate::words::MOVE_WORD,
     );
     // Enter says what it does on the selected row: the caller maps
     // the row's target to the words verb, and a quiet row passes
     // `None` so no Enter pair shows.
-    let enter = enter_word.map(|word| format!("{} {word}", first_key_for(Action::Open)));
-    let fold = format!(
-        "{} {}",
-        first_key_for(Action::FoldEnded),
-        crate::words::FOLD_WORD
-    );
-    let search = format!("{} {}", first_key_for(Action::Search), help_for("/"));
-    let command = format!("{} {}", first_key_for(Action::CommandLine), help_for(":"));
-    let refetch = format!("{} {}", first_key_for(Action::Refetch), help_for("r"));
-    let yank = format!(
-        "{} {}",
-        first_key_for(Action::Yank),
-        crate::words::YANK_WORD
-    );
-    let help = format!("{} {}", first_key_for(Action::Help), help_for("?"));
-    // Single spaces between pairs: the pairs must still fit at 80
-    // columns, where double spaces would cut the trailing keys.
+    let enter = enter_word.map(|word| HintPair::pair(first_key_for(Action::Open), word));
+    let fold = HintPair::pair(first_key_for(Action::FoldEnded), crate::words::FOLD_WORD);
+    let search = HintPair::pair(first_key_for(Action::Search), help_for("/"));
+    let command = HintPair::pair(first_key_for(Action::CommandLine), help_for(":"));
+    let refetch = HintPair::pair(first_key_for(Action::Refetch), help_for("r"));
+    let yank = HintPair::pair(first_key_for(Action::Yank), crate::words::YANK_WORD);
+    let help = HintPair::pair(first_key_for(Action::Help), help_for("?"));
     match focus {
         Pane::NeedsYou => {
             let mut parts = vec![back, panes, moves];
-            if let Some(enter) = enter {
-                parts.push(enter);
-            }
-            parts.push(yank);
-            parts.push(search);
-            parts.push(command);
-            parts.push(help);
-            parts.join(" ")
+            parts.extend(enter);
+            parts.extend([yank, search, command, help]);
+            parts
         }
         Pane::Agents => {
             let mut parts = vec![back, panes, moves];
-            if let Some(enter) = enter {
-                parts.push(enter);
-            }
-            parts.push(fold);
-            parts.push(search);
-            parts.push(command);
-            parts.push(refetch);
-            parts.push(help);
-            parts.join(" ")
+            parts.extend(enter);
+            parts.extend([fold, search, command, refetch, help]);
+            parts
         }
-
         Pane::Peek => {
             // `p` closes the open pane now, and Esc returns focus
             // to the list: both ride the bar while Peek holds focus.
-            let peek = format!(
-                "{} {}",
-                first_key_for(Action::PeekFollow),
-                crate::words::PEEK_WORD
-            );
-            let back_to_list = format!(
-                "{} {}",
+            let peek = HintPair::pair(first_key_for(Action::PeekFollow), crate::words::PEEK_WORD);
+            let back_to_list = HintPair::pair(
                 first_key_for(Action::Close),
-                crate::words::BACK_TO_LIST_WORD
+                crate::words::BACK_TO_LIST_WORD,
             );
-            format!("{back} {panes} {peek} {back_to_list} {search} {command} {refetch} {help}")
+            vec![
+                back,
+                panes,
+                peek,
+                back_to_list,
+                search,
+                command,
+                refetch,
+                help,
+            ]
         }
-        Pane::Limits => {
-            format!("{back} {panes} {search} {command} {refetch} {help}")
-        }
+        Pane::Limits => vec![back, panes, search, command, refetch, help],
     }
+}
+
+pub fn hint_bar(focus: crate::layout::Pane, enter_word: Option<&str>) -> String {
+    // Single spaces between pairs: the pairs must still fit at 80
+    // columns, where double spaces would cut the trailing keys.
+    render_pairs(&hint_pairs(focus, enter_word), " ").0
+}
+
+/// The hint bar line with the tone spans the draw path paints: keys
+/// accent bold, labels text-2.
+pub fn hint_bar_spans(
+    focus: crate::layout::Pane,
+    enter_word: Option<&str>,
+) -> (String, Vec<crate::table::ToneSpan>) {
+    render_pairs(&hint_pairs(focus, enter_word), " ")
 }
 
 /// The compact hint bar for narrow terminals (under 80 columns):
@@ -455,43 +506,49 @@ pub fn hint_bar(focus: crate::layout::Pane, enter_word: Option<&str>) -> String 
 /// stays out like its words do. Needs you keeps the fold key (it
 /// still folds from there): only the words pair moves to Running
 /// now, where the fold acts.
-pub fn hint_bar_compact(focus: crate::layout::Pane, enter: bool) -> String {
+/// The compact hint keys for narrow terminals (under 80 columns):
+/// the same table keys with no words, so `?` survives the cut.
+pub fn hint_keys_compact(focus: crate::layout::Pane, enter: bool) -> Vec<HintPair> {
     use Action::*;
     let moves = format!("{}/{}", first_key_for(MoveDown), first_key_for(MoveUp));
     // The Agents key rides every compact bar: `a` opens the table
     // from anywhere on Home.
     let mut keys = vec![
-        first_key_for(BackOrQuit).to_string(),
-        first_key_for(FocusNext).to_string(),
-        first_key_for(OpenAgents).to_string(),
+        HintPair::key_only(first_key_for(BackOrQuit)),
+        HintPair::key_only(first_key_for(FocusNext)),
+        HintPair::key_only(first_key_for(OpenAgents)),
     ];
     match focus {
         crate::layout::Pane::NeedsYou => {
-            keys.push(moves);
+            keys.push(HintPair::key_only(&moves));
             if enter {
-                keys.push(first_key_for(Open).to_string());
+                keys.push(HintPair::key_only(first_key_for(Open)));
             }
-            keys.push(first_key_for(Yank).to_string());
-            keys.push(first_key_for(FoldEnded).to_string());
+            keys.push(HintPair::key_only(first_key_for(Yank)));
+            keys.push(HintPair::key_only(first_key_for(FoldEnded)));
         }
         crate::layout::Pane::Agents => {
-            keys.push(moves);
+            keys.push(HintPair::key_only(&moves));
             if enter {
-                keys.push(first_key_for(Open).to_string());
+                keys.push(HintPair::key_only(first_key_for(Open)));
             }
-            keys.push(first_key_for(FoldEnded).to_string());
+            keys.push(HintPair::key_only(first_key_for(FoldEnded)));
         }
         crate::layout::Pane::Peek => {
-            keys.push(first_key_for(PeekFollow).to_string());
-            keys.push(first_key_for(Close).to_string());
+            keys.push(HintPair::key_only(first_key_for(PeekFollow)));
+            keys.push(HintPair::key_only(first_key_for(Close)));
         }
         crate::layout::Pane::Limits => {}
     }
-    keys.push(first_key_for(Search).to_string());
-    keys.push(first_key_for(CommandLine).to_string());
-    keys.push(first_key_for(Refetch).to_string());
-    keys.push(first_key_for(Help).to_string());
-    keys.join(" ")
+    keys.push(HintPair::key_only(first_key_for(Search)));
+    keys.push(HintPair::key_only(first_key_for(CommandLine)));
+    keys.push(HintPair::key_only(first_key_for(Refetch)));
+    keys.push(HintPair::key_only(first_key_for(Help)));
+    keys
+}
+
+pub fn hint_bar_compact(focus: crate::layout::Pane, enter: bool) -> String {
+    render_pairs(&hint_keys_compact(focus, enter), " ").0
 }
 
 /// The hint bar text for a size: the full `key words` pairs where
@@ -501,13 +558,54 @@ pub fn hint_bar_compact(focus: crate::layout::Pane, enter: bool) -> String {
 /// row, or is `None` where Enter stays quiet; the compact bar keeps
 /// the key for the same rows.
 pub fn hint_text(focus: crate::layout::Pane, width: u16, enter_word: Option<&str>) -> String {
+    hint_text_spans(focus, width, enter_word).0
+}
+
+/// The hint bar text with the tone spans the draw path paints: keys
+/// accent bold, labels text-2.
+pub fn hint_text_spans(
+    focus: crate::layout::Pane,
+    width: u16,
+    enter_word: Option<&str>,
+) -> (String, Vec<crate::table::ToneSpan>) {
     if (width as usize) < 80 {
-        hint_bar_compact(focus, enter_word.is_some())
+        render_pairs(&hint_keys_compact(focus, enter_word.is_some()), " ")
     } else if (width as usize) >= 100 {
-        with_agents_pair(hint_bar(focus, enter_word))
+        let mut pairs = hint_pairs(focus, enter_word);
+        insert_agents_pair(&mut pairs);
+        render_pairs(&pairs, " ")
     } else {
-        with_agents_key(hint_bar(focus, enter_word))
+        let mut pairs = hint_pairs(focus, enter_word);
+        insert_agents_key(&mut pairs);
+        let rendered = render_pairs(&pairs, " ");
+        if crate::table::display_width(&rendered.0) > 80 {
+            pairs.retain(|pair| pair.key != first_key_for(Action::Refetch));
+            render_pairs(&pairs, " ")
+        } else {
+            rendered
+        }
     }
+}
+
+/// The index after the panes pair, where the Agents key rides on
+/// the wide Home bars. Falls back to the end when the panes pair
+/// is absent, so the key is never lost.
+fn after_panes(pairs: &[HintPair]) -> usize {
+    let panes = HintPair::pair(first_key_for(Action::FocusNext), crate::words::PANES_WORD);
+    pairs
+        .iter()
+        .position(|pair| *pair == panes)
+        .map_or(pairs.len(), |at| at + 1)
+}
+
+/// The Home hint bar names the Agents pair where the bar has room
+/// (100 columns and up, where the ledger tables sit side by side),
+/// so the floor-size bar never cuts `? help`. The pair reads from
+/// the same key table as every other pair.
+fn insert_agents_pair(pairs: &mut Vec<HintPair>) {
+    let pair = HintPair::pair(first_key_for(Action::OpenAgents), crate::words::AGENTS_WORD);
+    let at = after_panes(pairs);
+    pairs.insert(at, pair);
 }
 
 /// The Home hint bar at 80-99 columns: the full bar plus the bare
@@ -517,52 +615,10 @@ pub fn hint_text(focus: crate::layout::Pane, width: u16, enter_word: Option<&str
 /// anywhere and stays named on the wider bars and in `?` help);
 /// search, the command line, Tab and `?` ride every bar and are never
 /// dropped. The key reads from the same key table as every pair.
-fn with_agents_key(bar: String) -> String {
-    let panes = format!(
-        "{} {}",
-        first_key_for(Action::FocusNext),
-        crate::words::PANES_WORD
-    );
-    let key = first_key_for(Action::OpenAgents);
-    let mut out = bar;
-    if out.len() + key.len() + 1 > 80 {
-        let refetch = format!(" {} {}", first_key_for(Action::Refetch), help_for("r"));
-        if let Some(at) = out.find(refetch.as_str()) {
-            out.replace_range(at..at + refetch.len(), "");
-        }
-    }
-    match out.find(&panes) {
-        Some(at) => {
-            out.insert_str(at + panes.len(), &format!(" {key}"));
-            out
-        }
-        None => out,
-    }
-}
-
-/// The Home hint bar names the Agents key where the bar has room
-/// (100 columns and up, where the ledger tables sit side by side),
-/// so the floor-size bar never cuts `? help`. The pair reads from
-/// the same key table as every other pair.
-fn with_agents_pair(bar: String) -> String {
-    let panes = format!(
-        "{} {}",
-        first_key_for(Action::FocusNext),
-        crate::words::PANES_WORD
-    );
-    let pair = format!(
-        "{} {}",
-        first_key_for(Action::OpenAgents),
-        crate::words::AGENTS_WORD
-    );
-    match bar.find(&panes) {
-        Some(at) => {
-            let mut out = bar;
-            out.insert_str(at + panes.len(), &format!(" {pair}"));
-            out
-        }
-        None => bar,
-    }
+fn insert_agents_key(pairs: &mut Vec<HintPair>) {
+    let key = HintPair::key_only(first_key_for(Action::OpenAgents));
+    let at = after_panes(pairs);
+    pairs.insert(at, key);
 }
 
 /// The hint bar for the Agents screen: home, move, open, sort, fold,
@@ -647,67 +703,89 @@ pub fn hint_text_agents(width: u16, enter: bool) -> String {
     }
 }
 
-/// The hint bar for the full-screen agent view: back out, close,
-/// refetch and help, all from the key table like the Home bars.
+/// The agent-view hint pairs: back out, close, refetch and help,
+/// all from the key table like the Home bars.
+pub fn hint_pairs_agent() -> Vec<HintPair> {
+    vec![
+        HintPair::pair(first_key_for(Action::BackOrQuit), "back"),
+        HintPair::pair(first_key_for(Action::Close), "close"),
+        HintPair::pair(first_key_for(Action::Refetch), help_for("r")),
+        HintPair::pair(first_key_for(Action::Help), help_for("?")),
+    ]
+}
+
+/// The agent-view key-only pairs for narrow terminals.
+pub fn hint_keys_agent() -> Vec<HintPair> {
+    vec![
+        HintPair::key_only(first_key_for(Action::BackOrQuit)),
+        HintPair::key_only(first_key_for(Action::Close)),
+        HintPair::key_only(first_key_for(Action::Refetch)),
+        HintPair::key_only(first_key_for(Action::Help)),
+    ]
+}
+
+/// The hint bar for the full-screen agent view.
 pub fn hint_bar_agent() -> String {
-    format!(
-        "{} back  {} close  {} {}  {} {}",
-        first_key_for(Action::BackOrQuit),
-        first_key_for(Action::Close),
-        first_key_for(Action::Refetch),
-        help_for("r"),
-        first_key_for(Action::Help),
-        help_for("?"),
-    )
+    render_pairs(&hint_pairs_agent(), "  ").0
 }
 
 /// The agent-view hint bar text for a size: the full pairs where
 /// they fit, the keys alone below that.
 pub fn hint_text_agent(width: u16) -> String {
+    hint_text_agent_spans(width).0
+}
+
+/// The agent-view hint bar with the tone spans the draw path
+/// paints: keys accent bold, labels text-2.
+pub fn hint_text_agent_spans(width: u16) -> (String, Vec<crate::table::ToneSpan>) {
     if (width as usize) < 80 {
-        format!(
-            "{} {} {} {}",
-            first_key_for(Action::BackOrQuit),
-            first_key_for(Action::Close),
-            first_key_for(Action::Refetch),
-            first_key_for(Action::Help),
-        )
+        render_pairs(&hint_keys_agent(), " ")
     } else {
-        hint_bar_agent()
+        render_pairs(&hint_pairs_agent(), "  ")
     }
 }
 
-/// The hint bar for the needs-you detail view: back out, close, yank
-/// the shown URL, refetch and help, all from the key table like the
-/// Home bars.
+/// The detail-view hint pairs: back out, close, yank the shown URL,
+/// refetch and help, all from the key table like the Home bars.
+pub fn hint_pairs_detail() -> Vec<HintPair> {
+    vec![
+        HintPair::pair(first_key_for(Action::BackOrQuit), "back"),
+        HintPair::pair(first_key_for(Action::Close), "close"),
+        HintPair::pair(first_key_for(Action::Yank), crate::words::YANK_WORD),
+        HintPair::pair(first_key_for(Action::Refetch), help_for("r")),
+        HintPair::pair(first_key_for(Action::Help), help_for("?")),
+    ]
+}
+
+/// The detail-view key-only pairs for narrow terminals.
+pub fn hint_keys_detail() -> Vec<HintPair> {
+    vec![
+        HintPair::key_only(first_key_for(Action::BackOrQuit)),
+        HintPair::key_only(first_key_for(Action::Close)),
+        HintPair::key_only(first_key_for(Action::Yank)),
+        HintPair::key_only(first_key_for(Action::Refetch)),
+        HintPair::key_only(first_key_for(Action::Help)),
+    ]
+}
+
+/// The hint bar for the needs-you detail view.
 pub fn hint_bar_detail() -> String {
-    format!(
-        "{} back  {} close  {} {}  {} {}  {} {}",
-        first_key_for(Action::BackOrQuit),
-        first_key_for(Action::Close),
-        first_key_for(Action::Yank),
-        crate::words::YANK_WORD,
-        first_key_for(Action::Refetch),
-        help_for("r"),
-        first_key_for(Action::Help),
-        help_for("?"),
-    )
+    render_pairs(&hint_pairs_detail(), "  ").0
 }
 
 /// The detail-view hint bar text for a size: the full pairs where
 /// they fit, the keys alone below that.
 pub fn hint_text_detail(width: u16) -> String {
+    hint_text_detail_spans(width).0
+}
+
+/// The detail-view hint bar with the tone spans the draw path
+/// paints: keys accent bold, labels text-2.
+pub fn hint_text_detail_spans(width: u16) -> (String, Vec<crate::table::ToneSpan>) {
     if (width as usize) < 80 {
-        format!(
-            "{} {} {} {} {}",
-            first_key_for(Action::BackOrQuit),
-            first_key_for(Action::Close),
-            first_key_for(Action::Yank),
-            first_key_for(Action::Refetch),
-            first_key_for(Action::Help),
-        )
+        render_pairs(&hint_keys_detail(), " ")
     } else {
-        hint_bar_detail()
+        render_pairs(&hint_pairs_detail(), "  ")
     }
 }
 
@@ -987,10 +1065,19 @@ mod tests {
             hint_text(Pane::NeedsYou, 79, Some(words::DETAILS_WORD)),
             hint_bar_compact(Pane::NeedsYou, true)
         );
-        assert_eq!(
-            hint_text(Pane::NeedsYou, 80, Some(words::DETAILS_WORD)),
-            with_agents_key(hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD)))
+        // At exactly 80 columns the bar is the full bar plus the bare
+        // `a` key, never the `a agents` pair, and it stays uncut: the
+        // refetch pair drops first when the key would overflow it.
+        let bar = hint_text(Pane::NeedsYou, 80, Some(words::DETAILS_WORD));
+        assert!(
+            bar.split_whitespace().any(|token| token == "a"),
+            "the 80-wide bar keeps the bare a key, got {bar:?}"
         );
+        assert!(
+            !bar.contains("a agents"),
+            "the 80-wide bar keeps the pair out, got {bar:?}"
+        );
+        assert!(bar.len() <= 80, "the 80-wide bar stays uncut, got {bar:?}");
     }
 
     #[test]

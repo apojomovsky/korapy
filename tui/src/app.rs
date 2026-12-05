@@ -475,11 +475,13 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             // never demote the focus it restores on return.
             if app.screen == Screen::Home {
                 let peek = peek_probe_lines(app);
+                let coloured = app.coloured();
                 crate::home::ensure_focus_visible(
                     &mut app.home,
                     app.snapshot.as_ref(),
                     app.selected.as_deref(),
                     &peek,
+                    coloured,
                 );
             }
             Vec::new()
@@ -847,6 +849,7 @@ fn peek_visible_body(app: &App) -> usize {
     let width = app.home.view_width.min(u16::MAX as usize) as u16;
     let height = app.home.view_height.min(u16::MAX as usize) as u16;
     let peek = crate::render::peek_lines(app, width as usize, app.ascii);
+    let coloured = app.coloured();
     crate::home::home_frame_with_scroll(
         &app.home,
         app.snapshot.as_ref(),
@@ -859,6 +862,7 @@ fn peek_visible_body(app: &App) -> usize {
         &peek,
         app.peek.scroll,
         &app.search.query,
+        coloured,
     )
     .peek_visible
 }
@@ -1248,6 +1252,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                             app.snapshot.as_ref(),
                             app.selected.as_deref(),
                             &peek,
+                            app.coloured(),
                         ) {
                             app.home.focus = crate::layout::Pane::Limits;
                         }
@@ -1463,6 +1468,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                     app.snapshot.as_ref(),
                     app.selected.as_deref(),
                     &peek_probe_lines(app),
+                    app.coloured(),
                 ) {
                     app.home.focus = crate::layout::Pane::Peek;
                 }
@@ -1483,6 +1489,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                     app.snapshot.as_ref(),
                     app.selected.as_deref(),
                     &peek_probe_lines(app),
+                    app.coloured(),
                 )
             {
                 app.home.focus = crate::layout::Pane::Peek;
@@ -1531,25 +1538,38 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                 (Action::MoveDown, Some(n)) => Action::MoveCount(n.min(i32::MAX as u32) as i32),
                 (action, _) => action,
             };
+            let coloured = app.coloured();
             home::on_action(
                 &mut app.home,
                 &mut app.selected,
                 app.snapshot.as_ref(),
                 home_action,
                 &peek,
+                coloured,
             )
         }
-        Some(home_action) => home::on_action(
-            &mut app.home,
-            &mut app.selected,
-            app.snapshot.as_ref(),
-            home_action,
-            &peek,
-        ),
+        Some(home_action) => {
+            let coloured = app.coloured();
+            home::on_action(
+                &mut app.home,
+                &mut app.selected,
+                app.snapshot.as_ref(),
+                home_action,
+                &peek,
+                coloured,
+            )
+        }
     }
 }
 
 impl App {
+    /// Whether colour-gated marks may read: true at every depth but
+    /// `NO_COLOR`, derived from the stored palette wherever a frame
+    /// assembles, so no frame state stores the fact twice.
+    pub fn coloured(&self) -> bool {
+        self.palette.depth != theme::ColorDepth::None
+    }
+
     /// The go-to candidate rows for the `:` line while it edits:
     /// the first `GOTO_CANDIDATES_MAX` matches in jump order, or
     /// the one no-match line when the query matches nothing. Empty
@@ -2469,7 +2489,8 @@ mod tests {
             &app.home,
             app.snapshot.as_ref(),
             app.selected.as_deref(),
-            &[]
+            &[],
+            true,
         ));
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.home.focus, Pane::Limits);
@@ -2498,7 +2519,8 @@ mod tests {
             &app.home,
             app.snapshot.as_ref(),
             app.selected.as_deref(),
-            &[]
+            &[],
+            true,
         ));
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.home.focus, Pane::NeedsYou);
@@ -3732,6 +3754,7 @@ mod tests {
                     &peek,
                     app.peek.scroll,
                     "",
+                    app.coloured(),
                 );
                 let rules = usize::from(frame.needs_heavy)
                     + usize::from(frame.agents_heavy)
@@ -4088,6 +4111,7 @@ mod tests {
                 false,
                 &[],
                 "",
+                true,
             );
             let selected = selected_rows(&frame);
             assert_eq!(
@@ -5393,6 +5417,27 @@ mod tests {
             Theme::Dark,
             "a changed stored answer maps on the next switch"
         );
+    }
+
+    #[test]
+    fn colour_gated_marks_follow_the_stored_palette_depth() {
+        // The `★` recommended marker reads at every depth but
+        // `NO_COLOR`: the frame assembly derives it from the stored
+        // palette through `coloured`, never from a parallel flag, so
+        // a `None`-depth app can never print a star.
+        use crate::theme::{ColorDepth, Palette, Theme};
+        for (depth, want) in [
+            (ColorDepth::None, false),
+            (ColorDepth::Ansi16, true),
+            (ColorDepth::Palette256, true),
+            (ColorDepth::Truecolor, true),
+        ] {
+            let app = App {
+                palette: Palette::resolve(Theme::Dark, depth),
+                ..Default::default()
+            };
+            assert_eq!(app.coloured(), want, "coloured at {depth:?}");
+        }
     }
 
     #[test]

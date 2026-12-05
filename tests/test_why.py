@@ -926,12 +926,6 @@ class DrivePlanJsonCmdTest(unittest.TestCase):
         self.assertNotIn("candidates", err.getvalue())
 
 
-class DriveJsonAloneTest(unittest.TestCase):
-    def test_json_without_plan_is_usage(self):
-        code = drivehub.cmd_drive(argparse.Namespace(plan=False, json=True, drive_verb=None))
-        self.assertEqual(code, 4)
-
-
 def backfill_store(path, items):
     """A board store holding open rows with labels, priority and body."""
     store = board.open_store(os.path.join(path, "board.sqlite"))

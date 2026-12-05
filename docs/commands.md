@@ -136,7 +136,8 @@ rows name the keys that act on a ticket:
 The flags are `--addr HOST:PORT` (default `127.0.0.1:8420`),
 `--poll-s SECS` (default 5), `--connect-timeout-s SECS` (default 3),
 `--read-timeout-s SECS` (default 5), `--plain`, `--ascii`,
-`--theme dark|light|auto`, `--version` and `--help`; the same list
+`--theme dark|light|auto`, `--color auto|16|256|truecolor`,
+`--version` and `--help`; the same list
 with defaults lives in [`tui/README.md`](../tui/README.md)'s Flags
 section, which `--help` also prints. `--plain` (or a non-tty stdout)
 prints Home once and exits: 0 with data or on the API-major refusal
@@ -148,6 +149,7 @@ names the loopback server to poll (default `127.0.0.1:8420`; a non-loopback
 address is refused), `--poll-s SECS` sets the snapshot poll interval in
 seconds (default `5`), `--plain` prints Home once as plain lines and exits,
 `--ascii` uses the ASCII glyph set, `--theme dark|light|auto` picks the theme
+(default `auto`), `--color auto|16|256|truecolor` picks the colour depth
 (default `auto`), and `--version` prints the crate version and the built-for
 pair. Startup exits 0 on success (including `--help`, `--version`, and a
 plain print with data), 3 when the server or the terminal cannot serve (a

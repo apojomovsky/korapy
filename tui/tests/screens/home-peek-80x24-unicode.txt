@@ -10,7 +10,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ✕ Agent failed    repo-a#40    Land the dashboard fix                     5m │
 │ ▲ Stuck           repo-a#44    Board says review, no pull open           30h │
 └─ +3 more ────────────────────────────────────────────────────────────────────┘
-┌─ Running now (4) ─────┬──────────┬───────┬─ Limits ─────┬────────────────────┐
+┏━ Running now (4) ━━━━━┳━━━━━━━━━━┳━━━━━━━┬─ Limits ─────┬────────────────────┐
 │ STATUS    │ REF       │ ROLE     │   AGE │ NAME         │ READING            │
 ┝━━━━━━━━━━━┷━━━━━━━━━━━┷━━━━━━━━━━┷━━━━━━━┼──────────────┴────────────────────┤
 │ ✕ lost      repo-a#41   worker       50m │ ✓ provider-a   ████░░░░╎░ 42% we… │
@@ -20,5 +20,5 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │                                          │   slots        Room for 4 more a… │
 │                                          │   disk         The state disk is… │
 │                                          │ 4 of 50 starts today              │
-└─ ○ 1 ended, za to unfold  +1 more ───────┴───────────────────────────────────┘
+┗━ ○ 1 ended, za to unfold  +1 more ━━━━━━━┴───────────────────────────────────┘
 q quit Tab panes a j/k move Enter open za fold / search : command ? help

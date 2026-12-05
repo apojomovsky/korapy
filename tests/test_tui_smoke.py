@@ -23,6 +23,12 @@ while the buffer still holds the URL. A wedged-server
 case puts a ``sleep 30`` stub named ``tmux`` on PATH with
 ``$TMUX`` set and proves an Esc 0.1 s after ``y`` still quits
 through ``q`` in under 1.4 s, below the 1.5 s seam bound.
+Three startup-query cases pin the OSC 11 background detection:
+a terminal that answers with a light background selects the
+light theme with no search line opening and no echoed reply
+bytes on the screen, a terminal that never answers still starts
+on the query budget and falls back to dark, and a ``j`` typed
+inside the query window acts exactly once.
 Standard library only (``pty``, ``os``
 and friends).
 
@@ -75,6 +81,7 @@ def built_pair():
 ENTER_ALTERNATE = b"\x1b[?1049h"
 LEAVE_ALTERNATE = b"\x1b[?1049l"
 SHOW_CURSOR = b"\x1b[?25h"
+OSC11_QUERY = b"\x1b]11;?"
 
 
 def _tui_sources():
@@ -218,6 +225,46 @@ def read_until_redrawn_digit(master, digit, timeout_s=20.0):
     return read_until(master, needle, timeout_s=timeout_s)
 
 
+def gap_pattern(text):
+    """A regex matching ``text`` with SGR/cursor-move gaps tolerated.
+
+    The diff painter only repaints changed cells, so a sentence can
+    reach the screen split anywhere: a same-styled cell skipped
+    (even a space, when a cursor jump lands past it), a run boundary
+    crossed mid-word. The pattern allows gap sequences between every
+    two content bytes and lets spaces go missing, the way the detail
+    command pattern below tolerates per-cell SGR.
+    """
+    gap = rb"(?:\x1b\[[0-9;:?]*[ -/]*[@-~])*"
+    sep = rb"(?: |\x1b\[[0-9;:?]*[ -/]*[@-~])*"
+
+    def word_pattern(word):
+        return gap.join(re.escape(bytes([byte])) for byte in word)
+
+    return re.compile(sep.join(word_pattern(word) for word in text.split(b" ")))
+
+
+def read_until_pattern(master, pattern, timeout_s=20.0):
+    """Read until the regex ``pattern`` matches the bytes seen so far."""
+    seen = b""
+    deadline = time.monotonic() + timeout_s
+    while not pattern.search(seen):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"timed out waiting for {pattern.pattern!r}; saw {seen[-200:]!r}")
+        ready, _, _ = select.select([master], [], [], remaining)
+        if not ready:
+            raise AssertionError(f"timed out waiting for {pattern.pattern!r}; saw {seen[-200:]!r}")
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:
+            raise AssertionError(f"pty closed before {pattern.pattern!r}; saw {seen[-200:]!r}")
+        if not chunk:
+            raise AssertionError(f"pty EOF before {pattern.pattern!r}; saw {seen[-200:]!r}")
+        seen += chunk
+    return seen
+
+
 @unittest.skipUnless(
     BINARY.is_file(), f"{BINARY} missing: run `make tui` first, smoke test skipped"
 )
@@ -254,7 +301,13 @@ class TuiSmoke(unittest.TestCase):
 
         The outside-tmux route is pinned here, so any inherited
         ``TMUX`` (from a suite run inside tmux) is dropped: the
-        tmux route has its own private-server case below.
+        tmux route has its own private-server case below. ``extra_env``
+        overrides the environment per case (a ``None`` value scrubs
+        the key): the query cases pass ``COLORTERM=truecolor`` with
+        ``NO_COLOR`` and ``COLORFGBG`` scrubbed so the suite's own
+        terminal never leaks into the detection, and the saved-copy
+        cases point ``KORAPY_CACHE`` at a scratch dir. ``extra_argv``
+        appends flags such as ``--poll-s``.
         """
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
@@ -263,7 +316,11 @@ class TuiSmoke(unittest.TestCase):
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
         if extra_env:
-            env.update(extra_env)
+            for key, value in extra_env.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
         argv = [str(BINARY), "--addr", f"127.0.0.1:{port}", *extra_argv]
         if poll_s is not None:
             argv += ["--poll-s", str(poll_s)]
@@ -390,9 +447,17 @@ class TuiSmoke(unittest.TestCase):
             os.write(master, b"\r")
             seen = read_until(master, b"Ticket URL: ", timeout_s=10)
             seen = self._drain(master, seen)
-            self.assertIn(
-                b"Answer: gh issue view 38 -R repo-a",
+            # The renderer diffs frames and skips cells the Home
+            # screen already painted, so the answer line can arrive
+            # in two writes with per-cell SGR between the bytes and
+            # an already-painted space cell never re-emitted; the
+            # pattern pins the fragments' order with only escapes
+            # (and that elided space) between them, while the Rust
+            # render test pins the buffer's full contiguous command.
+            self.assertRegex(
                 seen,
+                rb"Answer: gh issue"
+                rb"(?:\x1b\[[0-9;:?]*[ -/]*[@-~])* ?view 38 -R repo-a",
                 "the detail shows the command that answers the ticket",
             )
             self.assertIn(
@@ -867,6 +932,186 @@ class TuiSmoke(unittest.TestCase):
         finally:
             _stop()
 
+    def test_osc11_reply_selects_light_theme_without_touching_the_screen(self):
+        """A terminal that answers OSC 11 picks the light theme cleanly.
+
+        The stub terminal answers the background query with white, so
+        the needs-you tone paints the light ``you`` token
+        (``38;2;138;63;184``) and never the dark one. No search or
+        command line opens (the old cooked read leaked the reply into
+        the event loop as ``:ffff/...``), no caret-notation echo
+        (``^[``) and no reply fragment reaches the screen, and the
+        first ``q`` quits cleanly.
+        """
+        port = self._stub_port()
+        query_env = {"NO_COLOR": None, "COLORTERM": "truecolor", "COLORFGBG": None}
+        proc, master = self._spawn_tui(port, extra_env=query_env)
+        try:
+            seen = read_until(master, OSC11_QUERY, timeout_s=10)
+            # A light terminal answers: white, closed with BEL.
+            os.write(master, b"\x1b]11;rgb:ffff/ffff/ffff\x07")
+            seen += read_until(master, ENTER_ALTERNATE, timeout_s=10)
+            if b"data as of" not in seen:
+                seen += read_until(master, b"data as of", timeout_s=30)
+            seen = self._drain(master, seen)
+            self.assertNotIn(b"^[", seen, "the reply is never echoed to the screen")
+            self.assertNotIn(b"rgb:", seen, "no reply fragment reaches the screen")
+            self.assertNotIn(b"(no matches)", seen, "no search or command line opened")
+            self.assertIn(
+                b"38;2;138;63;184",
+                seen,
+                "the light reply paints the light you token",
+            )
+            self.assertNotIn(
+                b"38;2;199;146;234",
+                seen,
+                "no dark token leaks into the light screen",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            seen = self._drain(master, seen)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        self.assertEqual(code, 0, "q quits with exit 0 without needing Enter")
+        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+
+    def test_silent_terminal_starts_on_the_query_budget(self):
+        """A terminal that never answers still starts, falling back dark.
+
+        Nothing is written back to the query, so the 100 ms read times
+        out; the query still goes out first and the alternate screen
+        still arrives promptly, and the needs-you tone paints the
+        dark ``you`` token (``38;2;199;146;234``).
+        """
+        port = self._stub_port()
+        query_env = {"NO_COLOR": None, "COLORTERM": "truecolor", "COLORFGBG": None}
+        proc, master = self._spawn_tui(port, extra_env=query_env)
+        try:
+            started = time.monotonic()
+            seen = read_until(master, OSC11_QUERY, timeout_s=10)
+            seen += read_until(master, ENTER_ALTERNATE, timeout_s=10)
+            self.assertLess(
+                time.monotonic() - started,
+                8.0,
+                "startup never waits out a silent terminal",
+            )
+            if b"data as of" not in seen:
+                seen += read_until(master, b"data as of", timeout_s=30)
+            seen = self._drain(master, seen)
+            self.assertIn(
+                b"38;2;199;146;234",
+                seen,
+                "the silent terminal paints the dark you token",
+            )
+            self.assertNotIn(
+                b"38;2;138;63;184",
+                seen,
+                "no light token leaks into the dark fallback",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            seen = self._drain(master, seen)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        self.assertEqual(code, 0, "q quits with exit 0 without needing Enter")
+        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+
+    def test_keypress_during_the_query_window_acts_once(self):
+        """A ``j`` typed inside the query window moves exactly once.
+
+        The mid-query byte is stashed, never eaten and never doubled:
+        a saved copy on disk gives the loop rows before the first
+        live poll answers, so the replayed key moves the selection
+        onto the second row (the lost agent) and the reverse bar
+        paints at row 9, never at row 8 (an eaten keypress leaves
+        the first row selected) or row 10 (a doubled one moves two
+        rows down). The waiting frames paint no bar at any of these
+        rows, so the whole capture decides.
+        """
+        import shutil
+        import tempfile
+
+        from korapy import paths
+
+        port = self._stub_port()
+        addr = f"127.0.0.1:{port}"
+        cache = tempfile.mkdtemp(prefix="korapy-tui-saved-")
+        self.addCleanup(shutil.rmtree, cache, True)
+        saved = paths.tui_saved_copy_path(addr, {"KORAPY_CACHE": cache})
+        os.makedirs(os.path.dirname(saved))
+        os.chmod(os.path.dirname(saved), 0o700)
+        body = json.loads(FIXTURE.read_bytes())
+        api, schema = built_pair()
+        with open(saved, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "api": api,
+                    "schema_version": schema,
+                    "built_at": int(time.time()),
+                    "body": body,
+                },
+                handle,
+            )
+        os.chmod(saved, 0o600)
+        query_env = {
+            "NO_COLOR": None,
+            "COLORTERM": "truecolor",
+            "COLORFGBG": None,
+            "KORAPY_CACHE": cache,
+        }
+        proc, master = self._spawn_tui(port, extra_env=query_env)
+        try:
+            seen = read_until(master, OSC11_QUERY, timeout_s=10)
+            # No reply follows: the window times out and the byte
+            # rides into the event loop ahead of every live key.
+            os.write(master, b"j")
+            seen += read_until(master, ENTER_ALTERNATE, timeout_s=10)
+            # The readiness marker is the verdict sentence, not the
+            # as-of line: the diff painter only repaints changed
+            # cells, so the as-of line can arrive split (no contiguous
+            # `data as of`), while the verdict replaces the waiting
+            # sentence wholesale.
+            seen += read_until_pattern(
+                master,
+                gap_pattern(b"7 things need you"),
+                timeout_s=30,
+            )
+            seen = self._drain(master, seen)
+            self.assertIn(
+                b"\x1b[9;1H\x1b[7m",
+                seen,
+                "the stashed j moved once, onto the lost agent",
+            )
+            self.assertNotIn(
+                b"\x1b[8;1H\x1b[7m",
+                seen,
+                "the first row lost its selection bar",
+            )
+            self.assertNotIn(
+                b"\x1b[10;1H\x1b[7m",
+                seen,
+                "the stashed keypress never acted twice",
+            )
+            os.write(master, b"q")
+            code = proc.wait(timeout=10)
+            seen = self._drain(master, seen)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        self.assertEqual(code, 0, "q quits with exit 0 without needing Enter")
+        self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+
     def test_signals_restore_the_terminal(self):
         """SIGTERM, SIGHUP and SIGINT restore the terminal first.
 
@@ -1018,7 +1263,15 @@ class TuiSmoke(unittest.TestCase):
                 seen += read_until(master, b"saved copy", timeout_s=10)
             os.write(master, b"\t?")
             pressed = time.monotonic()
-            seen += read_until(master, b"every version 1 key", timeout_s=10)
+            # The help line can reach the screen split anywhere
+            # (the diff painter only repaints changed cells), so the
+            # needle tolerates SGR/cursor-move gaps instead of
+            # requiring the contiguous phrase.
+            seen += read_until_pattern(
+                master,
+                gap_pattern(b"every version 1 key"),
+                timeout_s=10,
+            )
             reacted = time.monotonic() - pressed
             self.assertLess(
                 reacted,
