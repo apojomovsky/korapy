@@ -74,6 +74,29 @@ def ledger_blocks(text):
     ]
 
 
+def pipeline_strip_lines(lines):
+    """Unboxed ledger lines carrying pipeline counts.
+
+    Low 1451: key on any `tickets.STAGES` word (plus the drive
+    `starts today` count that shares the ruled strip) instead of
+    on `review` plus a rule character. A reflowed strip can wrap
+    so the first ruled line reads `queued 2 ... working 2` with
+    no `review` token, and a renamed count can read
+    `working 1 review 2` with no rule character; both escaped
+    the old `review` + pipe pin. Scoping to ledger mockups keeps
+    the prose stage list out, and the unboxed check keeps boxed
+    table rows (which may mention review) out.
+    """
+    from korapy import tickets
+
+    tokens = tuple(tickets.STAGES) + ("starts today",)
+    return [
+        line
+        for line in lines
+        if not line.startswith(BORDER_OPENERS) and any(token in line for token in tokens)
+    ]
+
+
 class LedgerMockupWidths(unittest.TestCase):
     """The layout reference mockups fit their stated widths exactly."""
 
@@ -185,19 +208,15 @@ class LedgerDocContent(unittest.TestCase):
 
         The stage word is `in review` (`STAGES` in `words.js`, docs/05
         tickets section), and the doc's own section 2.3 rule renames no
-        field on the way to the screen. Only ruled strip lines count:
+        field on the way to the screen. Only ledger strip lines count:
         prose may wrap the stage list across lines, boxed table rows
-        may mention review, so the pin keys on `review` in an unboxed
-        ruled line instead of on `queued`.
+        may mention review, so the pin scopes to the Pipeline strip
+        block (ledger mockups) and keys on any `tickets.STAGES` word
+        instead of on `review` in a ruled line (Low 1451).
         """
         self.assertIn('"in review"', WORDS.read_text(encoding="utf-8"))
-        strip = [
-            line
-            for line in self.text.splitlines()
-            if "review" in line
-            and ("│" in line or "|" in line)
-            and not line.startswith(BORDER_OPENERS)
-        ]
+        blocks = ledger_blocks(self.text)
+        strip = pipeline_strip_lines(line for _info, lines in blocks for line in lines)
         self.assertTrue(strip)
         for line in strip:
             with self.subTest(line=line[:24]):
@@ -286,18 +305,12 @@ class LedgerDocContent(unittest.TestCase):
         `starts today` items the 80 strip drops for width. The 120
         mockup must draw a ruled strip line carrying both, or the T4
         implementer ships the 80 six-stage strip at every width.
+        Selection shares the `pipeline_strip_lines` pin (Low 1451).
         """
         blocks = ledger_blocks(DOC.read_text(encoding="utf-8"))
         wide = [lines for _info, lines in blocks if max(map(display_width, lines)) == 120]
         self.assertTrue(wide)
-        strip = [
-            line
-            for lines in wide
-            for line in lines
-            if "review" in line
-            and ("│" in line or "|" in line)
-            and not line.startswith(BORDER_OPENERS)
-        ]
+        strip = pipeline_strip_lines(line for lines in wide for line in lines)
         self.assertTrue(strip)
         for line in strip:
             with self.subTest(line=line[:24]):
