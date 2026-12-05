@@ -263,6 +263,7 @@ No highlights recorded yet.
 - unverified copy words that fit 80 columns ([#1521](../../issues/1521))
 - stamp the saved copy with the data age, not the clock ([#1522](../../issues/1522))
 - keep the scrub test free of literal home paths ([#1550](../../issues/1550))
+- derive colour-gated marks from the stored palette ([#1552](../../issues/1552))
 
 #### web
 
