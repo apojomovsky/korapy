@@ -124,8 +124,8 @@ pub struct App {
     /// Whether the shown snapshot is a saved copy, not live state:
     /// a saved copy is never mistaken for live readings, so the
     /// header labels its age and every row carries the saved mark.
-    /// The future dashboard answer flow must refuse while the
-    /// screen shows a saved copy.
+    /// The dashboard answer flow must refuse while the screen
+    /// shows a saved copy (issue #1596 tracks that wiring).
     pub is_saved: bool,
     /// The saved copy's build time: the shown saved age counts from
     /// here, never from the snapshot's own `now`.

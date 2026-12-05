@@ -560,8 +560,9 @@ sentence with the retry countdown (the slow sentence with the
 elapsed read when the build outlasts the read timeout), and the age
 keeps counting while
 the copy stays on screen. `Enter` on a Decision shows the detail,
-`y` still yanks, the future dashboard answer flow must refuse
-while the copy shows, and `r` refetches at once. A
+`y` still yanks, the dashboard answer flow must refuse
+while the copy shows (issue #1596 tracks that wiring), and `r`
+refetches at once. A
 missing, unreadable, corrupt, oversized (over 5 MB), future-dated,
 wrong-schema or wrong-API copy is ignored silently (one debug line
 under `--verbose`) and deleted when proved corrupt or stale; a copy
