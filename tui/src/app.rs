@@ -974,8 +974,9 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
                         }
                     }
                     // Items with no agent row open the detail view
-                    // for the cursor item, identified by kind and ref
-                    // so a refetch never shows the wrong ticket.
+                    // for the cursor item, identified by kind, ref
+                    // and link so a refetch never shows the wrong
+                    // ticket.
                     home::NeedTarget::Detail => {
                         if let Some(detail) =
                             home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor)
@@ -1681,6 +1682,7 @@ mod tests {
             Some(home::NeedDetail {
                 kind: "doctor".to_string(),
                 ref_: "deps:example-tool".to_string(),
+                link: "#/limits".to_string(),
             })
         );
         // Esc returns to Home; a following `q` quits from there.
@@ -1716,6 +1718,7 @@ mod tests {
             Some(home::NeedDetail {
                 kind: "decision".to_string(),
                 ref_: "repo-a#38".to_string(),
+                link: "#/t/repo-a/38".to_string(),
             })
         );
         // Enter on the detail view itself stays quiet.

@@ -727,13 +727,17 @@ pub fn stamp_junction(line: &str, column: usize, heavy: bool, ascii: bool) -> St
 
 /// The header row of column names (`│ KIND │ REF │`, `|` in
 /// ASCII). Headers cut right on overflow; they are short words by
-/// construction.
+/// construction. An empty column list draws the bare edge pair
+/// (`││`, `||`).
 pub fn header_row(headers: &[&str], widths: &[usize], aligns: &[Align], ascii: bool) -> String {
     assert_eq!(headers.len(), widths.len(), "headers and widths align");
     assert_eq!(headers.len(), aligns.len(), "headers and aligns align");
+    let edge = if ascii { '|' } else { '│' };
+    if headers.is_empty() {
+        return format!("{edge}{edge}");
+    }
     let cuts = vec![Cut::Right; headers.len()];
     let cells = fit_cells(headers, widths, aligns, &cuts, ascii);
-    let edge = if ascii { '|' } else { '│' };
     let mut out = String::new();
     out.push(edge);
     for cell in &cells {
@@ -773,7 +777,8 @@ pub fn underline(widths: &[usize], heavy: bool, ascii: bool) -> String {
 /// the screen stays calm. Body rows carry no column rules; the
 /// cells join with three spaces, the same columns the header's
 /// ` │ ` separators take, so body text lines up under the header
-/// words.
+/// words. An empty column list draws the bare edge pair (`││`,
+/// `||`).
 pub fn body_row(
     cells: &[&str],
     widths: &[usize],
@@ -781,8 +786,14 @@ pub fn body_row(
     cuts: &[Cut],
     ascii: bool,
 ) -> String {
-    let fitted = fit_cells(cells, widths, aligns, cuts, ascii);
+    assert_eq!(cells.len(), widths.len(), "cells and widths align");
+    assert_eq!(cells.len(), aligns.len(), "cells and aligns align");
+    assert_eq!(cells.len(), cuts.len(), "cells and cuts align");
     let edge = if ascii { '|' } else { '│' };
+    if cells.is_empty() {
+        return format!("{edge}{edge}");
+    }
+    let fitted = fit_cells(cells, widths, aligns, cuts, ascii);
     let mut out = String::new();
     out.push(edge);
     out.push(' ');
@@ -2144,7 +2155,12 @@ mod tests {
         assert_eq!(underline(&[], false, false).as_str(), "├┤");
         assert_eq!(underline(&[], true, false).as_str(), "┝┥");
         assert_eq!(underline(&[], true, true).as_str(), "++");
+        assert_eq!(underline(&[], false, true).as_str(), "++");
         assert_eq!(bottom_border(&[], &[], false, false).0.as_str(), "└┘");
+        assert_eq!(header_row(&[], &[], &[], false).as_str(), "││");
+        assert_eq!(header_row(&[], &[], &[], true).as_str(), "||");
+        assert_eq!(body_row(&[], &[], &[], &[], false).as_str(), "││");
+        assert_eq!(body_row(&[], &[], &[], &[], true).as_str(), "||");
     }
 
     #[test]
