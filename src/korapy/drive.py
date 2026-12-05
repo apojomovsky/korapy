@@ -128,6 +128,7 @@ FAIL_SERVICE_NAME = drivestate.FAIL_SERVICE_NAME
 TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
 timer_state = drivestate.timer_state
 production_repo_maps = repomaps.production_repo_maps
+resolved_entries = repomaps.resolved_entries
 is_project_maps = repomaps.is_project_maps
 tracker_key = repomaps.tracker_key
 project_tracker_key = repomaps.project_tracker_key
@@ -2951,7 +2952,9 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
     does not load, contributes no claim: the project, repo and quota
     rows already carry those failures. `resolved` maps each registered
     root to its already-resolved entries (every root in `registered`
-    must have one); with none, the builder resolves its own.
+    must have one; a root with no entry is the problem string naming
+    it, never a bare KeyError; with none, the builder resolves its
+    own.
     """
     claims = []
     for project in registered:
@@ -2964,7 +2967,10 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
             if problem is not None or entries is None:
                 return None
         else:
-            entries = resolved[project.root]
+            try:
+                entries = repomaps.resolved_entries(resolved, project.root)
+            except settings.SettingsError as err:
+                return str(err)
         for name, (tracker_repo, _ops) in entries.items():
             try:
                 label = settings.load(root=project.root, repo=name)["board.hold_label"]
@@ -3862,7 +3868,9 @@ def production_operators(registered, git, *, resolved=None):
     registered root to its already-resolved `{name: (tracker repo,
     operators)}` entries: with it the pass shares its one resolution
     instead of resolving again (every root in `registered` must have
-    an entry); with none, the builder resolves its own. Returns
+    an entry; a root with no entry is `(None, problem)` naming it,
+    never a bare KeyError; with none, the builder resolves its own.
+    Returns
     (mapping, None), or (None, problem) on the first configuration
     error: a root that does not resolve, or two projects mapping one
     tracker repo with different operator lists (judged through the
@@ -3885,7 +3893,10 @@ def production_operators(registered, git, *, resolved=None):
             if problem is not None:
                 return None, problem
         else:
-            entries = resolved[project.root]
+            try:
+                entries = repomaps.resolved_entries(resolved, project.root)
+            except settings.SettingsError as err:
+                return None, str(err)
         for name, (tracker_repo, ops) in entries.items():
             claims.append((project.name, name, tracker_repo, ops))
             if tracker_repo not in mapping:
@@ -6025,12 +6036,7 @@ def driven_repos(project, *, resolved=None, git=None):
     against a guess. A root with no entries drives nothing.
     """
     if resolved is not None:
-        try:
-            entries = resolved[project.root]
-        except KeyError:
-            raise settings.SettingsError(
-                f"{project.root}: no resolved [[repo]] entries for this root"
-            ) from None
+        entries = repomaps.resolved_entries(resolved, project.root)
         return frozenset(tracker for _name, (tracker, _ops) in entries.items())
     runner = syncli._git if git is None else git
     return frozenset(syncli.root_short_map(project.root, runner).values())
@@ -8383,6 +8389,8 @@ def reclaim_sweep(
     live,
     list_worktrees,
     worktrees_setting,
+    entries_fn=None,
+    live_fn=None,
     env=None,
     gc_plan=None,
     pr_index_fn=None,
@@ -8416,10 +8424,19 @@ def reclaim_sweep(
     note, and the git runner); all three or none, else the sweep
     refuses: with none the worktree phase is skipped, like a checkout
     with no ticket rules. An image rule with no listing seams refuses
-    loudly through `hygiene.plan`. A root whose rules are unusable is
-    skipped with a note; other roots still sweep. Roots sharing ground
-    across different ops roots are all skipped: one tree never sweeps
-    under two owners.
+    loudly through `hygiene.plan`. Each due root's worktrees are
+    re-listed just before `hygiene.apply` with freshly resolved live
+    tags, so a reappeared worktree is kept with its fresh reason.
+    `entries_fn` and `live_fn` are the optional apply-time readers for
+    the other two snapshots: when set, the sweep re-reads both after
+    planning and just before `hygiene.apply`, so a reopened entry or
+    a unit started since the plan is kept too; without them the plan
+    snapshot stands (the `drive reclaim` verb's single pass). A
+    re-read that finds the registry unreadable keeps every due row:
+    nothing is proven.
+    A root whose rules are unusable is skipped with a note; other
+    roots still sweep. Roots sharing ground across different ops
+    roots are all skipped: one tree never sweeps under two owners.
     """
     if max_paths <= 0:
         return ReclaimOutcome([], [], (), False)
@@ -8572,6 +8589,12 @@ def reclaim_sweep(
     if not removed and not ordered:
         return ReclaimOutcome([], kept, tuple(notes), True)
     wanted = set(ordered)
+    apply_entries = entries_fn() if entries_fn is not None else entries
+    apply_live = live_fn() if live_fn is not None else live
+    if apply_entries is None:
+        for row in ordered:
+            kept.append((row.path, "registry unreadable at apply"))
+        return ReclaimOutcome(removed, kept, tuple(notes), True)
     remove = make_remove(
         [
             hroot
@@ -8580,10 +8603,16 @@ def reclaim_sweep(
         ]
         + wt_roots_all
     )
-    for root, rules, hroots, rows, listing, pairs in planned:
+    for root, rules, hroots, rows, _listing, _pairs in planned:
         due = [row for row in rows if row in wanted]
         if not due:
             continue
+        listing = list_worktrees(root, worktrees_setting)
+        pairs = (
+            None
+            if listing.failed
+            else [pair for pair in listing.pairs if os.path.realpath(pair[0]) not in gone]
+        )
         live_tags = hygiene.root_live_tags(
             root,
             rules,
@@ -8597,8 +8626,8 @@ def reclaim_sweep(
             roots=hroots,
             now=now,
             scan=scan,
-            entries=entries,
-            live=live,
+            entries=apply_entries,
+            live=apply_live,
             worktrees=pairs,
             mains=list(listing.mains),
             remove=remove,
@@ -8644,7 +8673,9 @@ def _maybe_reclaim(
     deleted). The registry entries and live set are read lazily
     through `entries_fn` and `live_fn`, only once the sweep is due, so
     a skipped pass costs no host reads; an unreadable registry (None)
-    skips the sweep, since nothing is proven. A finished ticket sweeps
+    skips the sweep, since nothing is proven, and the sweep re-reads
+    both just before applying, so an entry reopened or a unit started
+    mid-sweep is kept. A finished ticket sweeps
     at once; otherwise the stamp in `state_path` gates the period,
     defaulting to `reclaim.every_s` (with no stamp the sweep runs
     once, then the stamp gates the period). The listing and tag
@@ -8697,6 +8728,8 @@ def _maybe_reclaim(
             live=live_fn(),
             list_worktrees=list_worktrees,
             worktrees_setting=worktrees_setting,
+            entries_fn=entries_fn,
+            live_fn=live_fn,
             env=env,
             gc_plan=gc_plan,
             pr_index_fn=pr_index_fn,
