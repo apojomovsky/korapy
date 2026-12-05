@@ -140,6 +140,48 @@ def description_flag_text(description):
     return SPAN_RE.sub(repl, description)
 
 
+def sentence_parts(description):
+    """One prose sentence per entry, never splitting inside a span.
+
+    Sentences end at a `.` outside backticks: a dotted key like
+    `` `merge.method` `` carries no sentence boundary, so the `merge`
+    row's `, 2 ... , 3` claim stays in one sentence. The exit-code pin
+    links each stated code to the verbs its own sentence names.
+    """
+    parts = []
+    current = []
+    in_span = False
+    for char in description:
+        if char == "`":
+            in_span = not in_span
+            current.append(char)
+        elif char == "." and not in_span:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append("".join(current))
+    return parts
+
+
+def exit_code_violations(description, own, codes):
+    """Every stated exit code its own sentence does not own.
+
+    A sentence admits the row's own codes plus the codes of the verbs
+    its `` `korapy <verb>` `` spans name; anything else is returned.
+    """
+    bad = []
+    for fragment in sentence_parts(description):
+        refs = {ref for ref in KORAPY_REF_RE.findall(fragment) if ref in codes}
+        allowed = set(own)
+        for ref in refs:
+            allowed |= codes[ref]
+        for code in exit_codes_mentioned(fragment):
+            if code not in allowed:
+                bad.append(code)
+    return bad
+
+
 def exit_codes_mentioned(text):
     """Every exit code an `exit N, M ...` claim states, in order.
 
@@ -329,24 +371,54 @@ class CommandsTable(unittest.TestCase):
                     self.assertIn(flag, allowed, f"{flag} in {command.strip()[:60]}")
 
     def test_description_exit_codes_are_manifest_codes(self):
-        """Every `exit N[, M ...]` a row states is a code its verb (or a named one) lists.
+        """Every `exit N[, M ...]` a row states is a code its sentence owns.
 
-        A row may state another verb's code when it names that verb in a
-        `korapy ...` span (the `disk` row states the `launch` 75, the
-        `pause` row the `drive` 1); anything else must sit in the row's
-        own manifest union, so adding a wrong code to any row's prose
-        (75 to `tail`, which lists only 0 and 4, or 5 after the `verbs`
-        row's `exit 0 listed, 4 ...`) fails.
+        A sentence admits the row's own codes plus the codes of the
+        verbs its `` `korapy <verb>` `` spans name (the `disk` sentence
+        states the `launch` 75, the `pause` sentence the `drive` 1); a
+        code from a verb another sentence names stays out, so adding a
+        wrong code to any row's prose (75 to `tail`, which lists only 0
+        and 4, or 5 after the `verbs` row's `exit 0 listed, 4 ...`)
+        fails.
         """
         codes = {}
         for entry in verbs.VERBS:
             codes.setdefault(entry["name"].split()[0], set()).update(entry["exit_codes"])
         for command, description, tokens in command_rows(self.text):
             with self.subTest(row=command.strip()[:60]):
-                refs = {ref for ref in KORAPY_REF_RE.findall(command + description) if ref in codes}
-                allowed = set().union(*(codes[token] for token in tokens | refs))
-                for code in exit_codes_mentioned(description):
-                    self.assertIn(code, allowed, f"exit {code} in {command.strip()[:60]}")
+                own = set().union(*(codes[token] for token in tokens))
+                bad = exit_code_violations(description, own, codes)
+                self.assertEqual(bad, [], f"exit {bad} in {command.strip()[:60]}")
+
+    def test_exit_code_needs_its_verb_in_the_same_sentence(self):
+        """A code from a verb another sentence names is a violation."""
+        codes = {
+            "pause": {0, 4},
+            "drive": {0, 1, 2, 3, 4},
+            "doctor": {0, 1, 3, 4},
+            "board": {0, 1, 2, 3, 4},
+            "repo": {0, 1, 2, 3, 4},
+            "sync": {0, 1, 2, 3, 4},
+        }
+        pause = (
+            "hold dispatch (the `korapy drive` pass still syncs and exits 1). exit 2 when frozen"
+        )
+        self.assertEqual(exit_code_violations(pause, codes["pause"], codes), [2])
+        doctor = (
+            "read-only report naming `korapy board` and `korapy sync` spans. "
+            "exit 2 when the board lock is held"
+        )
+        self.assertEqual(exit_code_violations(doctor, codes["doctor"], codes), [2])
+
+    def test_exit_code_shares_a_sentence_with_its_verb(self):
+        """A code beside its owning span in one sentence passes."""
+        codes = {"pause": {0, 4}, "drive": {0, 1, 2, 3, 4}}
+        prose = "hold dispatch (the `korapy drive` pass still syncs and exits 1)"
+        self.assertEqual(exit_code_violations(prose, codes["pause"], codes), [])
+
+    def test_sentences_survive_dotted_spans(self):
+        """A dotted key spans no sentence boundary."""
+        self.assertEqual(len(sentence_parts("exit 1 (see `merge.method`), 2 when Y")), 1)
 
     def test_a_wrong_backticked_flag_is_seen(self):
         """A `` `--bogus` `` mention must reach the manifest check."""
