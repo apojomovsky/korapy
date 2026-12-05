@@ -293,7 +293,9 @@ def _agent_row(
     a basename, for screens that must never print a raw command line.
     `typical_s`/`long` is the long-runner verdict
     (`dashboard.long_running` over the running time and `histories`,
-    the ended runs `_ended_runs` collects once per row set).
+    the ended runs `_ended_runs` collects once per row set); a
+    finished row never reads `long`, so an ended run that once ran
+    long stops counting once it ends.
     `title` is the ticket's board title
     through `_row_title` (null when the ticket is unknown); `project` is
     the ticket's project, so an agent on a known ticket is never grouped
@@ -337,6 +339,8 @@ def _agent_row(
     else:
         running_s = max(0.0, float(moment) - float(started))
     typical_s, is_long = dashboard.long_running(running_s, own, wide, entry.get("max_time_s"))
+    if state == registry.FINISHED:
+        is_long = False
     row = {
         "id": entry.get("id"),
         "project": project,

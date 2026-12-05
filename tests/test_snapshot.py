@@ -736,6 +736,34 @@ class SchemaThirteenFields(unittest.TestCase):
         self.assertIsNone(row["typical_s"])
         self.assertFalse(row["long"])
 
+    def test_finished_rows_never_read_long(self):
+        history = [
+            (self.ended(f"old-{i}", 3600.0, ended_at=T0 - 3600 + i), "finished") for i in range(12)
+        ]
+        ended = dict(
+            entry("e1", state="finished", role="worker"),
+            started_at=T0 - 8000,
+            last_seen=T0 - 5,
+            ended_at=T0 - 5,
+        )
+        failed = dict(
+            entry("f1", state="finished", role="worker"),
+            started_at=T0 - 8000,
+            last_seen=T0 - 5,
+            ended_at=T0 - 5,
+            outcome="failed",
+        )
+        live = dict(entry("w1", role="worker"), started_at=T0 - 8000, last_seen=T0 - 10)
+        doc = doc_of(
+            registry_view=view(*history, (ended, "finished"), (failed, "finished"), (live, "live"))
+        )
+        by_id = {row["id"]: row for row in doc["agents"]}
+        self.assertEqual(by_id["e1"]["status"], "ended")
+        self.assertEqual(by_id["f1"]["status"], "failed")
+        self.assertTrue(by_id["w1"]["long"])
+        self.assertFalse(by_id["e1"]["long"])
+        self.assertFalse(by_id["f1"]["long"])
+
     def test_summary_counts_roles_and_statuses_once(self):
         doc = doc_of(
             registry_view=view(

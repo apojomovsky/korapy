@@ -543,6 +543,15 @@ fn role_part(role: &str, count: u64) -> String {
     }
 }
 
+/// Whether a row reads as running long on screen: the server's
+/// verdict holds only for live rows, so a stale verdict on an
+/// ended, failed or lost row never marks the run time, the spans
+/// or the header tally. One predicate for every reader, so the
+/// three can never disagree again.
+fn is_running_long(line: &AgentLine) -> bool {
+    line.long && line.live
+}
+
 /// The header counts line: `3 of 6 slots | 2 workers, 1 reviewer
 /// | proj-a 1, proj-b 1`. Roles lead sorted by count then name,
 /// projects follow the same order. The TUI counts nothing itself:
@@ -551,9 +560,10 @@ fn role_part(role: &str, count: u64) -> String {
 /// and the cap reads `capacity.total_cap`. A part the snapshot does
 /// not carry is simply left out: no cap reads `3 agents | ...`, no
 /// summary reads the slots only (`2 of 6 slots`), and neither reads
-/// just the running-long clause (or nothing at all). Rows the server
-/// marks running-long append `▲ 2 running long` (`^` under
-/// `--ascii`); with no long row the line carries no such clause.
+/// just the running-long clause (or nothing at all). Live rows the
+/// server marks running-long append `▲ 2 running long` (`^` under
+/// `--ascii`); an ended row keeps a stale verdict out of the tally,
+/// and with no live long row the line carries no such clause.
 pub fn header_line(snapshot: &Snapshot, ascii: bool) -> String {
     let roles = summary_roles(snapshot);
     let cap = host_cap(snapshot);
@@ -596,7 +606,7 @@ pub fn header_line(snapshot: &Snapshot, ascii: bool) -> String {
     }
     let longs = build_lines(snapshot)
         .iter()
-        .filter(|line| line.long)
+        .filter(|line| is_running_long(line))
         .count();
     if longs > 0 {
         let mark = if ascii { "^" } else { "▲" };
@@ -722,11 +732,12 @@ impl ColumnId {
     }
 
     /// The long-runner mark for one row: the design's `▲` (`^`
-    /// under `--ascii`, the warning glyph's pair) when the server
-    /// sends the verdict, else no mark. The mark plus at most five
-    /// duration characters fits the fixed `RUNNING` column.
+    /// under `--ascii`, the warning glyph's pair) for a live row
+    /// the server marks running-long, else no mark. The mark plus
+    /// at most five duration characters fits the fixed `RUNNING`
+    /// column.
     fn long_mark(line: &AgentLine, ascii: bool) -> &'static str {
-        if !line.long {
+        if !is_running_long(line) {
             return "";
         }
         // The warning glyph's pair, pinned beside it by the test
@@ -786,7 +797,7 @@ impl ColumnId {
     /// keeps the tail, whose segments no longer align.
     fn segments(self, line: &AgentLine, ascii: bool) -> Vec<CellSeg> {
         match self {
-            ColumnId::Running if line.long => vec![
+            ColumnId::Running if is_running_long(line) => vec![
                 CellSeg::plain(
                     Self::long_mark(line, ascii).trim_end().to_string(),
                     Tone::Warn,
@@ -1227,7 +1238,7 @@ pub fn agents_frame(
             let mark = ColumnId::long_mark(line, ascii);
             let first = format!("{} {} {}{}", line.ticket, line.role, mark, line.running);
             let mut first_spans = Vec::new();
-            if line.long {
+            if is_running_long(line) {
                 // The gap after the mark paints no tone of its own.
                 let start =
                     table::display_width(&line.ticket) + 1 + table::display_width(&line.role) + 1;
@@ -2597,6 +2608,76 @@ mod tests {
             1000.0,
         );
         assert_eq!(header_line(&plain, false), "");
+    }
+
+    #[test]
+    fn the_header_skips_ended_rows_for_the_running_long_count() {
+        // An ended row the server still marks long never joins the
+        // clause: only live rows read as running long. A stale
+        // server verdict on a finished run stays out of the tally,
+        // and an empty live set reads no clause at all.
+        let mut ended = full_row(
+            "agent-9", "proj-a", "repo-a", 9, "worker", "ended", 100.0, "Gone",
+        );
+        ended.long = Some(true);
+        let mut doc = doc_with(vec![ended], 1000.0);
+        doc.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"worker": 1},
+        })));
+        doc.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 1,
+            "by_project": {"proj-a": 1},
+        })));
+        assert_eq!(
+            header_line(&doc, false),
+            "1 of 10 slots | 1 worker | proj-a 1"
+        );
+        let mut live = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        live.long = Some(true);
+        let mut gone = full_row(
+            "agent-2", "proj-a", "repo-a", 2, "worker", "ended", 100.0, "B",
+        );
+        gone.long = Some(true);
+        let mut failed = full_row(
+            "agent-3", "proj-a", "repo-a", 3, "worker", "failed", 100.0, "C",
+        );
+        failed.long = Some(true);
+        let mut lost = full_row(
+            "agent-4", "proj-a", "repo-a", 4, "worker", "lost", 100.0, "D",
+        );
+        lost.long = Some(true);
+        let mut mixed = doc_with(vec![live, gone, failed, lost], 1000.0);
+        mixed.agents_summary = Some(Section::Data(serde_json::json!({
+            "by_role": {"worker": 4},
+        })));
+        mixed.capacity = Some(Section::Data(serde_json::json!({
+            "total_cap": 10,
+            "live": 4,
+            "by_project": {"proj-a": 4},
+        })));
+        assert_eq!(
+            header_line(&mixed, false),
+            "4 of 10 slots | 4 workers | proj-a 4 | ▲ 1 running long"
+        );
+        let (rows, _) = visible_lines(&mixed, SortKey::Running, false, false);
+        for id in ["agent-2", "agent-3", "agent-4"] {
+            let line = rows
+                .iter()
+                .find(|line| line.id == id)
+                .unwrap_or_else(|| panic!("the {id} row builds"));
+            assert!(
+                !is_running_long(line),
+                "{id} keeps a stale verdict out of the tally"
+            );
+            assert_eq!(
+                ColumnId::Running.cell(line, false),
+                line.running,
+                "{id} carries no long mark on its run time"
+            );
+        }
     }
 
     #[test]
