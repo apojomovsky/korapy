@@ -1,7 +1,7 @@
 """`korapy launch|resume|stop|tail`: the agent verbs over `korapy.launch`.
 
 Exit codes: 0 ok; 1 nothing to stop (no live agent of the ticket at all),
-or a resume refused while the ticket carries the hold label (a human
+or a resume refused while the ticket carries the hold label (the maintainer
 removes the label); 2 already live or race lost, or, for stop, a live
 unit this ticket's log does not prove ours was left running (it is named
 on stderr and never stopped); 3 systemd or a host unreachable; 4 usage

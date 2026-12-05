@@ -249,7 +249,7 @@ def record(items, root=None, now=None, event_id_fn=None, kinds=None):
      its own event: a fact whose state is already open refreshes that
      event's evidence, a fact with a new state opens its own, and a
      state that stops being reported resolves. An acked state stays
-     acked while its cause is live, so a stopped agent awaiting a human
+     acked while its cause is live, so a stopped agent awaiting the maintainer
      produces one event per distinct state however many passes see it
     .
 
@@ -446,7 +446,7 @@ def facts_from_attention(items):
     """Judgment-tier facts from snapshot attention items (pure).
 
     Each item is judged on its own: an item with a `tier` tag
-    keeps only `tier == "judgment"`; an item escalated to the human
+    keeps only `tier == "judgment"`; an item escalated to the maintainer
     after the coordinator grace stays a coordinator
     fact through its `escalated_from: "judgment"` tag, so the wake
     still sees what the coordinator never took. An untiered item
@@ -496,7 +496,7 @@ def sync_questions_holds(
      Each fact carries a `state`: the cause's identity beyond its ref
     . A question's state is its comment body; a hold's state is
      its head SHA. The same cause with the same state is one event
-     however many passes see it, so a stopped agent awaiting a human
+     however many passes see it, so a stopped agent awaiting the maintainer
      produces one event per distinct state instead of one per pass. A
      changed state (a new head SHA, a new question) is a new event and
      re-emits.

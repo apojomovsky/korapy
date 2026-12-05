@@ -50,3 +50,6 @@ as PARTIAL. Judge the change against the project's rules, not your own
 taste.
 
 4. End with a short summary of the verdict.
+
+In tickets, comments, commit messages, and PR bodies, call the person
+the maintainer, never the human.

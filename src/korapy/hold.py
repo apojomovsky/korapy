@@ -1,7 +1,7 @@
 """The hold predicate every resume path checks before reviving an agent.
 
 A resume is the most disruptive touch there is (a revived agent runs
-builds and tests on the host, the very reason a human holds a ticket),
+builds and tests on the host, the very reason the maintainer holds a ticket),
 so every path that can revive an agent asks this module first.
 
 Two readings, one rule:
@@ -25,7 +25,7 @@ import math
 from korapy import settings
 from korapy import tracker
 
-#: Label that marks a ticket as held for a human: the shared
+#: Label that marks a ticket as held for the maintainer: the shared
 #: `tracker.HOLD_LABEL` fact, never a second literal. It is also the
 #: `board.hold_label` default registered below; readers of the
 #: configured value resolve the setting, readers of the default read
@@ -37,7 +37,9 @@ HOLD_LABEL = tracker.HOLD_LABEL
 #: stands in for held time (see `attention`).
 DEFAULT_HOLD_MAX_AGE_S = 14 * 86400
 
-settings.register("board.hold_label", str, HOLD_LABEL, "label that holds a ticket for a human")
+settings.register(
+    "board.hold_label", str, HOLD_LABEL, "label that holds a ticket for the maintainer"
+)
 settings.register(
     "board.hold_max_age_s",
     int,
@@ -181,5 +183,5 @@ def reason(read_labels, ref, linked=(), *, hold_label=HOLD_LABEL):
             )
         if labels_held(labels, hold_label):
             where = "" if is_ticket else f" on {repo}#{number}"
-            return f"{ticket} carries {hold_label}{where}: held for a human, no resume"
+            return f"{ticket} carries {hold_label}{where}: held for the maintainer, no resume"
     return None

@@ -116,22 +116,22 @@ class BootstrapLabel(NamedTuple):
 
 
 #: The people-owned labels korapy ever adds. The decision protocol
-#: holds a ticket for a human with `needs-decision`; the research
+#: holds a ticket for the maintainer with `needs-decision`; the research
 #: finish adds `researched` to an answered question. No adapter
 #: exposes a general label write, so any other name is refused.
 NEEDS_DECISION = "needs-decision"
 
 #: A ticket carrying this label waits for triage to a repository: no
-#: agent takes it until a human routes it.
+#: agent takes it until the maintainer routes it.
 NEEDS_TRIAGE = "needs-triage"
 
 #: A ticket carrying this label must run on real hardware: no agent
 #: takes it. The ready-made policy holds it with the other
-#: human-owned labels; korapy never adds or removes it, so the label
+#: people-owned labels; korapy never adds or removes it, so the label
 #: joins no bootstrap set and no adapter write.
 NEEDS_HARDWARE = "needs-hardware"
 
-#: A ticket carrying this label is held for a human: no agent takes
+#: A ticket carrying this label is held for the maintainer: no agent takes
 #: it and no resume revives it. The one fact behind the hold
 #: predicate (`hold`), the setting default (`board.hold_label`) and
 #: the label bootstrap below: every reader goes through this name,
@@ -159,8 +159,8 @@ RESEARCHED = "researched"
 BOOTSTRAP_LABELS = (
     BootstrapLabel("ready", "marks an issue an agent may take"),
     BootstrapLabel(NEEDS_TRIAGE, "waiting for triage to a repository"),
-    BootstrapLabel(NEEDS_DECISION, "waiting on a human decision"),
-    BootstrapLabel(HOLD_LABEL, "held for a human; resume refuses while present"),
+    BootstrapLabel(NEEDS_DECISION, "waiting on the maintainer's decision"),
+    BootstrapLabel(HOLD_LABEL, "held for the maintainer; resume refuses while present"),
     BootstrapLabel(RESEARCH, "a research question, answered by a Findings comment"),
     BootstrapLabel(RESEARCHED, "a research question with its Findings comment"),
     BootstrapLabel(f"{PRIORITY_PREFIX}urgent", "handled first"),
@@ -326,8 +326,8 @@ class Tracker(Protocol):
     def comment(self, repo: str, number: int, body: str) -> None:
         """Post one comment on an item, for the decision protocol only.
 
-        The loop calls this with its own question when a ticket needs a
-        human; nothing else posts comments. A failed call raises
+        The loop calls this with its own question when a ticket needs the
+        maintainer; nothing else posts comments. A failed call raises
         ``TrackerError``; a rate-limit answer raises ``TrackerRateLimited``
         with the seconds to wait.
         """

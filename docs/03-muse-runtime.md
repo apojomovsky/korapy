@@ -381,9 +381,9 @@ with the host flag as corroboration. What bounds an agent is
 therefore the worktree (the run's cwd), the transient unit
 (`RuntimeMaxSec` and the existing unit accounting), `--disable-write`
 for reviewers, and `--disable-request-user-input` so a run cannot
-wait on a human. That is weaker than a sandbox and the doc does not
+wait on the maintainer. That is weaker than a sandbox and the doc does not
 pretend otherwise. The alternative (a host AppArmor change permitting
-the sandbox's user namespaces) needs root and the human's go-ahead
+the sandbox's user namespaces) needs root and the maintainer's go-ahead
 and is out of scope for the adapter; if it ever lands, dropping
 `--yolo` for `--disable-approval` is a one-line argv change with no
 protocol impact.

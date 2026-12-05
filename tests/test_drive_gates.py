@@ -1495,7 +1495,7 @@ class PullsCheckNeededTest(unittest.TestCase):
     def test_a_held_ticket_needs_no_check(self):
         self.assertFalse(self.check(board_item(labels=["hold"])))
 
-    def test_a_ticket_waiting_on_a_human_needs_no_check(self):
+    def test_a_ticket_waiting_on_the_maintainer_needs_no_check(self):
         self.assertFalse(self.check(board_item(labels=["needs-decision"])))
         self.assertFalse(self.check(board_item(labels=["needs-triage"])))
 
@@ -2347,14 +2347,14 @@ class FailedWorkerGateTest(unittest.TestCase):
         self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
         self.assertIn("resume 2 of 3", gated.reason)
 
-    def test_an_exhausted_failed_worker_is_held_for_a_human(self):
+    def test_an_exhausted_failed_worker_is_held_for_the_maintainer(self):
         gated = gate(
             entry(row_=row(agent="drive-w-1")),
             finished={("app", 7): ("drive-w-1", "worker", "failed")},
             worker_resumes={("app", 7): {"agent": "drive-w-1", "count": 3, "at": 1000.0}},
         )
         self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
-        self.assertIn("held for a human", gated.reason)
+        self.assertIn("held for the maintainer", gated.reason)
 
     def test_retries_restart_when_the_holder_changes(self):
         gated = gate(

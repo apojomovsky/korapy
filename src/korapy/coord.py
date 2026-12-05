@@ -736,7 +736,7 @@ def followup_done(entry_id, holder="", generation=None, root=None, now=None):
 
 
 def is_human_pr(pr):
-    """A PR waiting on the human: it carries one of HUMAN_PR_LABELS."""
+    """A PR waiting on the maintainer: it carries one of HUMAN_PR_LABELS."""
     labels = pr.get("labels") or []
     names = {row.get("name") if isinstance(row, dict) else row for row in labels}
     return bool(names & set(HUMAN_PR_LABELS))
@@ -831,9 +831,9 @@ def render_brief_text(data):
     )
     prs = data.get("human_prs") or []
     if not prs:
-        lines.append("human PRs: none waiting")
+        lines.append("maintainer PRs: none waiting")
     else:
-        lines.append("human PRs:")
+        lines.append("maintainer PRs:")
         for pr in prs:
             lines.append(
                 f"- {pr.get('repo', '')}#{pr.get('number')}: "

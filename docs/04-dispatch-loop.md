@@ -354,7 +354,7 @@ Per-candidate gate order, cheapest first:
      `drive.worker_resume_backoff_s` (default in [`configuration.md`](configuration.md)) apart; a resume inside the
      backoff window skips with code `worker-retry` naming its next
      try, and a spent budget still gates as `resume` so the claiming
-     pass holds the row for a human. The resume journals the ticket
+     pass holds the row for the maintainer. The resume journals the ticket
      worktree's uncommitted state (file and line counts) first, never
      resets or cleans the tree, and tells the worker to commit what
      is there before any new work.
@@ -466,7 +466,7 @@ Per-candidate gate order, cheapest first:
    both area-blocked and held reports the area reason.
 5. Hold: `hold.reason` over the ticket and linked PR labels.
    Unreadable labels fail closed (skip, record "unreadable").
-   `needs-decision` label also skips: a ticket waiting on a human is
+   `needs-decision` label also skips: a ticket waiting on the maintainer is
    not started, resumed or reviewed by the loop.
 6. Admission (`admission.admit` against live state from
    `launch.admission_state`): project ceiling and repo cap first, then
@@ -626,7 +626,7 @@ States and who moves them:
 - Merge-ready: the loop does nothing. A maintainer merges. The loop
   never merges, never closes, never assigns.
 
-The decision protocol stays human: when a ticket needs a maintainer
+The decision protocol stays with the maintainer: when a ticket needs a maintainer
 (a design question, a takeoff failure needing judgment, repeated fix
 failures), the loop posts the question as a comment, adds the
 `needs-decision` label, releases its claim, and walks away. Tickets
@@ -646,7 +646,7 @@ labels or assignments; the mirror treats those two writes as
 korapy-originated, never as conflicts to drop. The writes go direct,
 not through the outbox, and on `TrackerError` the loop keeps the
 claim, logs, and retries on a later pass: it never releases a ticket
-it failed to flag for a human.
+it failed to flag for the maintainer.
 
 Finished workers are reconciled before stuck ones. When the row's
 ticket has a `finished` registry entry (a `done` file, kept for
@@ -717,7 +717,7 @@ re-check below.
   not heartbeated yet.
 - Eligibility of restarts: a restart re-checks the row-state subset
   of the section 3 gate before spending any budget. A non-open or
-  externally owned row, a held row, a row waiting on a human, or a
+  externally owned row, a held row, a row waiting on the maintainer, or a
   row no project requested this pass is not restarted: the loop
   releases its claim (the epoch is kept, so the next claim fences
   correctly) and logs why, except when the ticket has a live unit:
@@ -755,7 +755,7 @@ re-check below.
   the GitHub pacer, the quota gate) keeps its claim and is
   retried on the next pass, journaling a `waiting` event the way
   `korapy why` and the `held-transient` doctor row read it. Only a
-  permanent reason holds a ticket for a human, through the give-up
+  permanent reason holds a ticket for the maintainer, through the give-up
   above, whose comment names what was observed and that removing the
   `needs-decision` label retries the ticket.
 

@@ -11,7 +11,7 @@ re-file or copy it before the loop looks at it. This design adds the
 narrow exception: a per-account trust list with levels, so accounts
 a maintainer names join the workflow at an explicit level, and every
 message the agents post back on their items stays terse. Merging a
-fork pull request stays a human act at every level.
+fork pull request stays a maintainer act at every level.
 
 Conventions: module and function names quoted below were read from
 the tree at design time (`board.py` with `is_external` and
@@ -67,7 +67,7 @@ wake a model.
 Relation to the merge gate: `merge.py`'s `fork` check ("the PR is
 from a fork: a maintainer merges those by hand") stands unchanged at
 every level. `flow` ends at "ready to merge", which for a fork pull
-request means ready for a human: the loop's merge step still refuses
+request means ready for the maintainer: the loop's merge step still refuses
 it. A possible later `merge` level is discussed at the end of
 section 1 and nowhere else.
 
@@ -102,8 +102,8 @@ skip.
   request like its own up to "ready to merge": red-CI send-back,
   reviewer-takeover and merge-ready verdicts run, and held workflow
   runs may be approved under section 5. The merge step itself stays
-  human: the `fork` check refuses, so "ready to merge" means ready
-  for a maintainer.
+  with the maintainer: the `fork` check refuses, so "ready to merge"
+  means ready for the maintainer.
 
 Possible later `merge` level (not proposed): a fourth level is not
 part of this design. If a later design wants it, its gate would be
@@ -236,7 +236,7 @@ runs. The rule per level:
   automatic, so the stronger rule applies.
 - Every level: pushes are limited to section 1 (none at `known`;
   default-branch merges only at `trusted` and above), and the path
-  filter below sends the item back to a human before anything runs.
+  filter below sends the item back to the maintainer before anything runs.
 
 PROPOSED sandbox: a throwaway clone in a temp dir inside a declared
 root (resolved through `paths`, beside the existing cache roots);
@@ -259,7 +259,7 @@ anything runs): workflow files (`.github/**`), hooks
 (`uv.lock`, `pyproject.toml`, `system_deps.toml`), and `scripts/**`.
 A hit stops automation for that item: the loop posts the terse
 sent-back note (section 6), records a needs-you attention item, and
-a human takes it. The trust list itself needs no filter entry: it
+the maintainer takes it. The trust list itself needs no filter entry: it
 lives in host config outside every clone, so no pull request can
 touch it.
 
@@ -311,8 +311,8 @@ paths. No @-mention is needed: the author is notified already.
 - ready for maintainer merge: `Ready to merge: review approved and
   checks green on this head. A maintainer merges.`
 - merged with thanks: `Merged. Thanks for the contribution.`
-  (posted by the loop after it observes the human merge.)
-- sent back to a human: `Needs a maintainer: <reason>. Automation
+  (posted by the loop after it observes the maintainer's merge.)
+- sent back to the maintainer: `Needs a maintainer: <reason>. Automation
   stops here.` (path-filter hit or red CI at `flow`; the only
   template section 4 may trigger.)
 
@@ -328,7 +328,7 @@ skipped instead once six are posted.
 
 At `trusted` and above the loop triages like operator-owned issues:
 type labels, priority, and milestone are applied directly. At
-`known` only, judgment stays human: the loop labels the issue as
+`known` only, judgment stays with the maintainer: the loop labels the issue as
 seen and files a derived triage proposal, but type, priority and
 milestone wait. The coordinator proposes (on its wake, docs/29,
 from the derived ticket) and a maintainer confirms; the loop
@@ -358,7 +358,7 @@ applies them only after confirmation. The list grants visibility at
 - A pull request changing the trust list or the rules: impossible
   for the list (host config outside every clone, section 2). A
   pull request touching repo rules, policy or pipeline files trips
-  the section 4 path filter and goes to a human.
+  the section 4 path filter and goes to the maintainer.
 - Two conflicting pull requests from one contributor: independent
   items. The loop works the mergeable one; the other waits under
   the normal conflict treatment (`trusted` and above: default-branch

@@ -12,7 +12,7 @@ The wake verb itself (sections 1 to 8) stays PROPOSED.
 A coordinator (an agent that watches the fleet, handles escalations,
 files tickets, approves what it may and tells the maintainer what it
 may not) cannot wake itself. Today the only thing that keeps going
-while a human or an interactive agent session is away is the
+while the maintainer or an interactive agent session is away is the
 deterministic part: the loop and the pipeline daemon (doc 22). Judgment
 waits, installs wait, and a stalled ticket waits until someone looks.
 korapy already has the coordinator's building blocks (`korapy coord`:
@@ -52,7 +52,7 @@ the focus feature's own ordering rules (this doc only consumes them).
 Relation to the pipeline docs: doc 22 owns the mechanical stages (one
 pure transition function moves a ticket; a coordinator that is away
 changes nothing about it). This doc owns judgment wake-ups only: the
-check fires exactly when the loop's own rules say a human or a judging
+check fires exactly when the loop's own rules say the maintainer or a judging
 agent must look. The notifier (reserved number 24, planned) is the
 single outbound channel this doc's park state and digest write through;
 nothing here invents its transport. The focus feature (reserved number
@@ -122,7 +122,7 @@ wakes a model: the loop does it (doc 22). The check wakes exactly on:
    open (doc 22 section 4).
 7. A periodic digest every `coord.digest_every` (default 6 hours) even
    when quiet, so silence is detectable: the coordinator confirms the
-   fleet is healthy, or says nothing happened, on a cadence a human
+   fleet is healthy, or says nothing happened, on a cadence the maintainer
    can watch.
 
 Each trigger carries its evidence (the event rows, the ticket refs with
@@ -182,7 +182,7 @@ from memory.
 Brief contents (what `coord brief` already returns, unchanged in
 shape): the lease status, the newest handoff, the open follow-ups, the
 last N logbook entries (`--entries`, default 30), the snapshot
-attention rows, the fleet summary, the PRs waiting on a human, the
+attention rows, the fleet summary, the PRs waiting on the maintainer, the
 unresolved event rows, and the rules path. PROPOSED size cap: the
 rendered text brief is capped at 24 kilobytes, truncated oldest entries
 first, with lease, handoff, events and follow-ups never truncated
@@ -212,7 +212,7 @@ on every tick (pure, over the same snapshot as section 1):
 3. `parked-empty`: no eligible tickets and no live agents. Log once
    (`parked: nothing to watch`), then keep the timer but let each
    check exit 1 at once: cheap, silent, still ticking.
-4. `parked-human`: everything actionable is blocked on a human
+4. `parked-human`: everything actionable is blocked on a maintainer
    decision (`needs-decision` open on every trigger, or the quota
    fail-closed from section 3). Park and notify through the notifier
    design once, with the blocked list; further ticks stay parked and
@@ -287,7 +287,7 @@ The dashboard's home screen shows the coordinator's state in the same
 words the status verb prints: `asleep, next check in 14 min`, `awake:
 handling 2 events`, `parked: waiting on you`, `paused`, `disabled`.
 The timer-stopped case reads `timer stopped` (section 8). The
-notifier's `needs a human` list is the single outbound channel: the
+notifier's `needs the maintainer` list is the single outbound channel: the
 coordinator never messages the maintainer any other way.
 
 ## 8. Failure modes
@@ -492,7 +492,7 @@ budget every later ticket must keep.
 - T7: park and resume. The two park states, the log-once rule, the
   notify-once rule through a fake notifier seam, and the resume log
   line on the first tick after a park exit. Acceptance: an empty fleet
-  parks with one log line and silent ticks after; a human-blocked
+  parks with one log line and silent ticks after; a maintainer-blocked
   fleet notifies once with the blocked list and stays silent until the
   list changes; each fresh trigger resumes with `resumed: <cause>`.
 - T8: the upgrade verb. Quiesce, wait, install, verify (imports,

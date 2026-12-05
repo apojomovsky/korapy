@@ -173,7 +173,7 @@ and Peek still has no room at 80x24.
 Deleted from the old design: the attention band, the board
 counts, the doctor-rows panel, and the unboxed lists. There is no
 attention band: the verdict line plus Needs you carry what needs
-the human. There are no board counts: version 1 shows no board
+the maintainer. There are no board counts: version 1 shows no board
 rows. There is no doctor-rows panel: doctor findings are
 needs-you items. The old unboxed lists are gone: every pane is a
 ruled table, and the pipeline counts and the decision options

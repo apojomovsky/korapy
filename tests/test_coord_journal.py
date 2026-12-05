@@ -172,7 +172,7 @@ class JournalApiTest(unittest.TestCase):
             "entries (last",
             "events:",
             "fleet:",
-            "human PRs:",
+            "maintainer PRs:",
             "rules:",
         ):
             self.assertIn(section, text)
@@ -181,8 +181,8 @@ class JournalApiTest(unittest.TestCase):
         self.assertLess(text.index("follow-ups:"), text.index("entries (last"))
         self.assertLess(text.index("entries (last"), text.index("events:"))
         self.assertLess(text.index("events:"), text.index("fleet:"))
-        self.assertLess(text.index("fleet:"), text.index("human PRs:"))
-        self.assertLess(text.index("human PRs:"), text.index("rules:"))
+        self.assertLess(text.index("fleet:"), text.index("maintainer PRs:"))
+        self.assertLess(text.index("maintainer PRs:"), text.index("rules:"))
 
     def test_brief_writes_no_journal(self):
         data = coord.brief(root=self.root, now=T0, snapshot_fn=fake_snapshot, prs_fn=fake_prs)

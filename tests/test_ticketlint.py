@@ -3,9 +3,10 @@
 Every rule traces to an incident in `docs/ticketing.md` (R1 a refused
 quota body, R2 a PR number written as a bare issue ref, R3 a sentence
 taken for a dependency, R4 a ticket with no acceptance, R5 a ticket
-the loop silently ignored). The fake tracker holds an issue (1), a
-pull request (2) and a missing number (3); the doctor row reads a fake
-open-ticket list from a temp board store. No network, no real state.
+the loop silently ignored, R6 the old term for the maintainer). The
+fake tracker holds an issue (1), a pull request (2) and a missing
+number (3); the doctor row reads a fake open-ticket list from a temp
+board store. No network, no real state.
 """
 
 import argparse
@@ -109,8 +110,8 @@ def findings_for(body, **kwargs):
 
 
 class RuleIds(unittest.TestCase):
-    def test_rules_are_r1_through_r5_in_order(self):
-        self.assertEqual(ticketlint.RULES, ("R1", "R2", "R3", "R4", "R5"))
+    def test_rules_are_r1_through_r6_in_order(self):
+        self.assertEqual(ticketlint.RULES, ("R1", "R2", "R3", "R4", "R5", "R6"))
 
     def test_every_rule_has_a_docs_entry_and_the_reverse(self):
         headings = []
@@ -481,6 +482,30 @@ class R5Pickup(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("R5", out)
         self.assertIn("milestone", out)
+
+
+class R6Terms(unittest.TestCase):
+    def test_the_human_fires_r6_naming_the_line(self):
+        found = findings_for("Waiting on the human to decide.\n\n## Acceptance\n")
+        self.assertIn("R6", found)
+        self.assertIn("line 1", found["R6"].detail)
+        self.assertIn("maintainer", found["R6"].detail)
+
+    def test_a_human_fires_r6(self):
+        found = findings_for("Held for a human to route.\n\n## Acceptance\n")
+        self.assertIn("R6", found)
+
+    def test_human_readable_is_clean(self):
+        found = findings_for("The human-readable plan retries once.\n\n## Acceptance\n")
+        self.assertNotIn("R6", found)
+
+    def test_human_view_and_factor_are_clean(self):
+        found = findings_for("The human view and the human factor stay.\n\n## Acceptance\n")
+        self.assertNotIn("R6", found)
+
+    def test_the_term_inside_code_is_clean(self):
+        found = findings_for("Wrap `the human` in code.\n\n## Acceptance\n")
+        self.assertNotIn("R6", found)
 
 
 class CleanTicket(unittest.TestCase):
