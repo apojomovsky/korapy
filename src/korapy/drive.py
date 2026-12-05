@@ -2078,8 +2078,9 @@ def pulls_index_for(tracker_factory):
     the cutoff is the older of the oldest live claim start and the
     horizon behind the pass (the horizon alone when nothing is
     claimed, never past the hard maximum), so a merge newer than a
-    live claim always lists instead of starting a fresh round on
-    landed work. A repo with no tracker reads as no linked
+    live claim always lists unless it is older than the hard
+    maximum, instead of starting a fresh round on landed work. A
+    repo with no tracker reads as no linked
     pulls; a tracker failure
     propagates, and the pass map marks the repo's tickets unreadable
     instead of starting blind.
@@ -2147,7 +2148,8 @@ def pulls_check_needed(row, *, hold_label) -> bool:
 #: claim behind the tickets, in days. The cutoff reads as the older
 #: of the oldest live claim start and this horizon behind the pass's
 #: ``now``, so a merge newer than a live claim always lists even
-#: when the claim is older than the horizon.
+#: when the claim is older than the horizon, unless it is older
+#: than the hard maximum.
 MERGED_SINCE_HORIZON_DAYS = 30
 
 #: How far back the merged-pull listing ever pages, in days. A stale
@@ -2161,9 +2163,10 @@ def merged_since_for(repo, numbers, claims_by_key, *, now: float) -> float:
 
     The cutoff reads as the older of the oldest live claim start
     behind the tickets and the horizon behind the pass, so a merge
-    newer than a live claim always lists (a merge older than every
-    live claim, which the merged-pull scope could never fire on,
-    costs no pages); a repo with no live claim falls back to the
+    newer than a live claim always lists unless it is older than
+    the hard maximum (a merge older than every live claim, which
+    the merged-pull scope could never fire on, costs no pages); a
+    repo with no live claim falls back to the
     horizon behind the pass, so an unclaimed ticket whose pull
     merged recently still lists that merge instead of starting a
     fresh round on landed work. The cutoff never reaches past the

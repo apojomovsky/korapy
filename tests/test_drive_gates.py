@@ -1433,6 +1433,25 @@ class MergedSinceTest(unittest.TestCase):
         self.assertIn("every merge the scope", doc)
         self.assertIn("except merges older than the hard maximum", doc)
 
+    def test_the_listing_docs_name_the_hard_maximum_listing_exception(self):
+        for doc in (
+            drive.pulls_index_for.__doc__,
+            drive.merged_since_for.__doc__,
+        ):
+            with self.subTest(doc=(doc or "").splitlines()[0]):
+                flat = " ".join((doc or "").split())
+                self.assertIn("always lists", flat)
+                self.assertIn("unless it is older than the hard maximum", flat)
+
+    def test_the_horizon_comment_names_the_hard_maximum_exception(self):
+        source = inspect.getsource(drive)
+        start = source.find("#: How far back the merged-pull listing pages")
+        self.assertNotEqual(start, -1)
+        block = source[start : source.find("MERGED_SINCE_HORIZON_DAYS", start)]
+        flat = " ".join(block.replace("#:", "").split())
+        self.assertIn("always lists", flat)
+        self.assertIn("unless it is older than the hard maximum", flat)
+
     def test_the_pass_time_is_a_required_keyword(self):
         for func in (drive.merged_since_for, drive.linked_pulls_map):
             param = inspect.signature(func).parameters["now"]

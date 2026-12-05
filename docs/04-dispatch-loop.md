@@ -261,7 +261,8 @@ repository and the horizon behind the pass (30 days, never more
 than 365 days back), or since that horizon when nothing on the
 repository is claimed, stopping at the first older page, so a long
 pull history costs a bounded number of calls while a merge newer
-than a live claim always lists; an unclaimed ticket whose pull
+than a live claim always lists unless it is older than the hard
+maximum (365 days); an unclaimed ticket whose pull
 merged recently still lists that merge instead of starting a fresh
 round on landed work.
 Each row also carries its pull times from that one listing (the merge
