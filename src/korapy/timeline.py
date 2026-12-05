@@ -143,6 +143,28 @@ PULLS_MAX_CALLS = 5
 _NOT_FOUND_RE = re.compile(r"\(HTTP 404\)", re.IGNORECASE)
 
 
+def _owning_project(repo):
+    """The ``(project, tracker repo)`` owning short repo ``repo``.
+
+    The owner lookup runs through `repomaps.production_repo_maps`,
+    the one tracker-map resolver the snapshot's title join reads, so
+    the timeline and the snapshot can never attribute a ticket to
+    different projects. Zero claimants (an unknown short name) and
+    more than one (two projects naming the same short name for
+    different tracker repos) both raise ``RepoUnknown``, the
+    `project_tracker_key` fail-closed rule: an ambiguous short never
+    validates against the first claimant's checkout. A registry or
+    map the lookup cannot read propagates, so a broken configuration
+    answers the route's 500 instead of a silent 404.
+    """
+    registered = projects.load_all()
+    maps = repomaps.production_repo_maps(registered)
+    owners = [project for project in registered or () if repo in (maps.get(project.name) or {})]
+    if len(owners) != 1:
+        raise RepoUnknown(f"unknown timeline repo {repo!r}")
+    return owners[0], maps[owners[0].name][repo]
+
+
 class RepoUnknown(Exception):
     """The timeline repo names no known target (the route answers 404)."""
 
@@ -857,28 +879,22 @@ def _first_wanted_at(rounds, wanted):
 def production_resolve(repo):
     """``(short repo, tracker repo)`` for a timeline repo, or ``RepoUnknown``.
 
-    The repo spelling is the ticket family's (like tail and peek):
-    `launch.target` validates it, so an unknown repo fails exactly
-    where those routes fail. The tracker spelling resolves through
-    the registered projects' repo maps, the same maps the tickets
-    section reads, so the board, registry and journal joins agree
-    with each other; an unresolvable spelling falls back to the repo
-    as passed and degrades the joins instead of refusing.
+    The repo spelling is the ticket family's (like tail and peek).
+    The owning project resolves first through the registered
+    projects' repo maps, the same maps the tickets section reads, so
+    the installed service (whose working directory is outside any
+    checkout) answers for every repo the snapshot lists; then a
+    single `launch.target` validates the repo in the owning root, so
+    a known repo with a broken clone or configuration propagates for
+    the route's 500 instead of reading as the next project's miss.
+    The tracker spelling comes from the owning project's own map, so
+    two projects naming the same short name never collapse onto one
+    repo the way a flattened map would; the ambiguous short itself
+    reads as unknown.
     """
-    try:
-        root = settings.find_root(os.getcwd())
-        launch.target(root, repo)
-    except (settings.SettingsError, launch.LaunchError) as exc:
-        raise RepoUnknown(f"unknown timeline repo {repo!r}") from exc
-    try:
-        registered = projects.load_all()
-        maps = repomaps.production_repo_maps(registered)
-    except Exception:  # noqa: BLE001 - a broken map degrades the spelling, never the route
-        maps = {}
-    flat = {}
-    for per_project in maps.values():
-        flat.update(per_project or {})
-    return repo, flat.get(repo, repo)
+    owner, tracker_repo = _owning_project(repo)
+    launch.target(owner.root, repo)
+    return repo, tracker_repo
 
 
 def _read_jsonl_rows(path):
@@ -1052,27 +1068,45 @@ def production_records(short_repo, number):
 def production_limits(short_repo):
     """The resume budget, backoff and fix threshold for one repo.
 
-    The drive's own settings keys, with the registry defaults when
-    the settings cannot be read: the timeline never refuses for a
-    configuration it does not need to enforce.
+    The drive's own settings keys, read from the owning project's
+    root (the same owner `production_resolve` validates), with the
+    registry defaults when the settings cannot be read: the timeline
+    never refuses for a configuration it does not need to enforce,
+    and the installed service reads the owning project's settings
+    outside any checkout.
     """
-    resolved = None
     try:
-        root = settings.find_root(os.getcwd())
-        resolved = settings.load(root=root, repo=short_repo)
-    except Exception:  # noqa: BLE001 - unreadable settings read as defaults, never fatal
-        resolved = None
+        owner, _tracker = _owning_project(short_repo)
+    except Exception:  # noqa: BLE001 - no owner reads as defaults, never fatal
+        owner = None
+    resolved = None
+    if owner is not None:
+        try:
+            resolved = settings.load(root=owner.root, repo=short_repo)
+        except Exception:  # noqa: BLE001 - unreadable settings read as defaults
+            resolved = None
+    if isinstance(resolved, dict):
+        values = resolved
+    elif resolved is None:
+        values = {}
+    else:
+        try:
+            values = {
+                "drive.worker_resume_max": resolved["drive.worker_resume_max"],
+                "drive.worker_resume_backoff_s": resolved["drive.worker_resume_backoff_s"],
+                "drive.fix_round_threshold": resolved["drive.fix_round_threshold"],
+            }
+        except Exception:  # noqa: BLE001 - unreadable values read as defaults
+            values = {}
     registry_defaults = settings.REGISTRY
-    resume_max = (resolved or {}).get(
+    resume_max = values.get(
         "drive.worker_resume_max", registry_defaults["drive.worker_resume_max"].default
     )
-    backoff = (resolved or {}).get(
+    backoff = values.get(
         "drive.worker_resume_backoff_s",
         registry_defaults["drive.worker_resume_backoff_s"].default,
     )
-    threshold = (resolved or {}).get(
-        "drive.fix_round_threshold", reviewrecord.DEFAULT_FIX_THRESHOLD
-    )
+    threshold = values.get("drive.fix_round_threshold", reviewrecord.DEFAULT_FIX_THRESHOLD)
     try:
         threshold = reviewrecord.check_threshold(threshold)
     except ValueError:
