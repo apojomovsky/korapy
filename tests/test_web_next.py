@@ -374,7 +374,9 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertEqual(len(scripts), 2)
         theme, app = scripts
         self.assertIn('src="/ui/next/theme.js"', theme)
-        self.assertNotIn("type=", theme)
+        self.assertIsNone(
+            re.search(r"\btype\s*=", theme, re.IGNORECASE), "the theme script must block: no type"
+        )
         # A deferred theme script runs after first paint, flashing
         # stored-dark users with the light theme it exists to prevent.
         self.assertIsNone(
