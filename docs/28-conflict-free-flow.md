@@ -410,7 +410,8 @@ every ticket below: the radar and the integrator are all local git).
    with the record, failing fast check aborts (including a
    strictly-behind branch where the fast check fails: the head stays
    unmoved), an already-up-to-date merge is a no-op kept without
-   commit or abort, dirty idle tree stashed then merged with the pop
+   commit or abort with the journal plus snapshot row asserting `kept`,
+   trivially unchanged, dirty idle tree stashed then merged with the pop
    restoring the edits on the kept path and on the aborted path (head
    byte-identical, working tree restored), conflicting pop stops as a
    precise task, failed stash push defers with no merge started and
