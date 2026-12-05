@@ -24,23 +24,32 @@ use crate::words;
 
 /// Strip control and escape bytes so server text can never move the
 /// cursor or the terminal state: no control byte passes, not even a
-/// tab (it would shift the one-line footer layout). Peek
-/// (`client::strip_peek`), the footer below, and every stub renderer
-/// named for its slot ticket share this one function: T2, T3 and T5
-/// format their rows through it too. The home-path scrub below runs
-/// on the same pass, so every free-text field reaches the screen
-/// without an absolute home path.
+/// tab (it would shift the one-line footer layout), and no
+/// bidirectional control either (an override could flip the cells
+/// around it). Peek (`client::strip_peek`), the footer below, and
+/// every stub renderer named for its slot ticket share this one
+/// function: T2, T3 and T5 format their rows through it too. The
+/// home-path scrub below runs on the same pass, so every free-text
+/// field reaches the screen without an absolute home path.
 pub fn clean(text: &str) -> String {
-    scrub_home_paths(&text.chars().filter(|c| !c.is_control()).collect::<String>())
+    scrub_home_paths(
+        &text
+            .chars()
+            .filter(|c| !c.is_control() && !is_bidi_control(*c))
+            .collect::<String>(),
+    )
 }
 
-/// The screen-safe `activity` phrase for one agent row, or the
-/// empty dot when the snapshot carries none (an older server).
-/// The one place that resolves the missing-activity reading, so
-/// the Running now cell and the agent view doing line agree: both
-/// read `activity`, never the raw `doing` command line (it may
-/// carry home paths or credentials). The dot mirrors to ASCII
-/// where the glyph cannot print.
+/// A bidirectional control: the overrides and isolates around
+/// `U+202E` plus the directional marks. They read as format code,
+/// never as control, so the filter above names them outright.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+    )
+}
+
 pub fn activity_text(activity: Option<&str>, ascii: bool) -> String {
     let text = clean(activity.unwrap_or(""));
     if text.trim().is_empty() {
@@ -1550,6 +1559,39 @@ pub(crate) fn cold_info(app: &App) -> Option<(&str, u64)> {
     }
 }
 
+/// The `--plain agents` print: the Agents screen once as plain
+/// lines (the title words, the counts, the lowercase heads and one
+/// uncut row per agent; the footer sentence when the read is not
+/// live, but no hint bar: a one-shot print names no keys). With no
+/// snapshot at all the footer line stands alone, like the waiting
+/// screen does.
+pub fn plain_agents_lines(app: &App, ascii: bool) -> Vec<String> {
+    let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
+    let Some(snapshot) = app.snapshot.as_ref() else {
+        return vec![footer_line(app)];
+    };
+    let age_s = app.footer_age().unwrap_or(0);
+    let outage = Outage::of(&app.footer, None);
+    let mut lines = crate::agents_view::agents_plain_lines(
+        app.agents.sort,
+        app.agents.reverse,
+        Some(snapshot),
+        age_s,
+        outage,
+        ascii,
+    );
+    match &app.footer {
+        // Live reads name no sentence; an outage rides in the title
+        // already, so the footer must not repeat it.
+        Some(crate::app::Footer::Ok { .. })
+        | Some(crate::app::Footer::Down { .. })
+        | Some(crate::app::Footer::Slow { .. })
+        | None => {}
+        _ => lines.push(footer_line(app)),
+    }
+    lines
+}
+
 pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
     let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
     let Some(snapshot) = app.snapshot.as_ref() else {
@@ -1718,6 +1760,160 @@ fn put_row(
     paint_resolved(buffer, x, y, &cut, base, &resolved);
 }
 
+/// Draw the Agents screen: the screen title, the counts line and the
+/// one ruled table (two-line rows under 60 columns), with the hint
+/// bar pinned to the bottom row. Selection is a full-width reverse
+/// bar, never a `>` marker; the table title and the heavy underline
+/// carry the one focus rule, so focus is never colour alone. The `/`
+/// query highlights every matched span bold and reversed, so matches
+/// read without colour too.
+#[allow(clippy::too_many_arguments)]
+fn draw_agents(
+    frame: &mut ratatui::Frame<'_>,
+    app: &App,
+    ascii: bool,
+    width: u16,
+    height: u16,
+    prompt: &Option<String>,
+    candidates: &[String],
+    reserved: u16,
+    snapshot: Option<&Snapshot>,
+    selected: Option<&str>,
+    age_s: u64,
+    outage: Outage<'_>,
+) {
+    let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
+    let enter = selected.is_some_and(|id| crate::peek::row_for_id(snapshot, id).is_some());
+    let hint = crate::keys::hint_text_agents(width, enter);
+    // The peek draws below the table on wide, tall screens only
+    // (120x40 and up): under that the table owns every row.
+    let peek: Vec<String> = if (width as usize) >= 120 && (height as usize) >= 40 {
+        peek_lines(app, width as usize, ascii)
+    } else {
+        Vec::new()
+    };
+    let mut fr = crate::agents_view::agents_frame(
+        app.agents.sort,
+        app.agents.reverse,
+        app.home.fold_ended,
+        snapshot,
+        selected,
+        age_s,
+        outage,
+        width,
+        height,
+        reserved,
+        ascii,
+        app.home.show_help,
+        hint,
+        &app.search.query,
+        &peek,
+        app.is_saved,
+    );
+    // A saved copy marks the Agents frame after assembly, like Home
+    // does: the header names the copy and its age, and a failed or
+    // timed-out first request adds the outage sentence below the
+    // saved title, so the copy on screen never passes for live
+    // state. The inserted sentence shifts the table header and the
+    // selection down one row, so both indices ride along.
+    if app.is_saved && !fr.lines.is_empty() {
+        fr.lines[0] = saved_title(app);
+        if let Some(sentence) = saved_outage_sentence(app) {
+            fr.lines.insert(1, sentence);
+            fr.tones.insert(1, Tone::Err);
+            fr.spans.insert(1, Vec::new());
+            if let Some(selected_at) = fr.selected.as_mut() {
+                if *selected_at >= 1 {
+                    *selected_at += 1;
+                }
+            }
+            if let Some(header_at) = fr.header_row.as_mut() {
+                if *header_at >= 1 {
+                    *header_at += 1;
+                }
+            }
+        }
+    }
+    let buffer = frame.buffer_mut();
+    let palette = app.palette;
+    let text = palette.style(Tone::Text);
+    let narrow = (width as usize) < 60;
+    let last = fr.lines.len().saturating_sub(1);
+    // The buffer row tracks the frame line one to one (every path
+    // below either draws the line or breaks out), so the frame
+    // index addresses both.
+    for (index, line) in fr.lines.iter().enumerate() {
+        // The hint bar pins to the bottom row below.
+        if index == last {
+            break;
+        }
+        if index as u16 + reserved >= height {
+            break;
+        }
+        let tone = fr.tones[index];
+        let mut style = palette.style(tone);
+        if Some(index) == fr.header_row.map(|at| at.saturating_sub(1)) {
+            style = palette.style(Tone::Accent).add_modifier(Modifier::BOLD);
+        } else if Some(index) == fr.header_row {
+            style = text.add_modifier(Modifier::BOLD);
+        } else if Some(index) == fr.header_row.map(|at| at + 1)
+            || (narrow && snapshot.is_some() && !app.home.show_help && index == 2)
+        {
+            style = palette.style(Tone::Accent);
+        }
+        // The selection bar reverses a neutral row, as on Home:
+        // every other cell reads the text tier, so only the spans
+        // (the glyph, the long mark) keep their hue on the bar.
+        let is_selected = Some(index) == fr.selected;
+        if is_selected {
+            style = palette.style(Tone::Text).add_modifier(Modifier::REVERSED);
+        }
+        // A match reads bold and reversed in the row's own style,
+        // exactly as the ruled-ledger rework's shared writer
+        // expects; a search hit on a span paints over it.
+        let highlight = style.add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        let spans: &[crate::table::ToneSpan] =
+            fr.spans.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        put_row(
+            buffer,
+            0,
+            index as u16,
+            line,
+            width,
+            style,
+            spans,
+            &|span| {
+                let mut span_style = palette.style(span.tone);
+                if span.bold {
+                    span_style = span_style.add_modifier(Modifier::BOLD);
+                }
+                if is_selected {
+                    span_style = span_style.add_modifier(Modifier::REVERSED);
+                }
+                span_style
+            },
+            highlight,
+            &fr.highlight,
+            ascii,
+            height,
+        );
+    }
+    if height > 0 {
+        for (at, row) in candidates.iter().enumerate() {
+            let row_y = height.saturating_sub(3 + at as u16);
+            put(buffer, 0, row_y, row, width, text, ascii, height);
+        }
+        if let Some(line) = prompt {
+            if height > 1 {
+                put(buffer, 0, height - 2, line, width, text, ascii, height);
+            }
+        }
+        if let Some(line) = fr.lines.last() {
+            put(buffer, 0, height - 1, line, width, text, ascii, height);
+        }
+    }
+}
+
 /// Draw Home (and the agent view): the one real draw path. The main
 /// loop calls this after every event (snapshot answers, resizes,
 /// ticks), and the snapshot screens exercise the same function, so
@@ -1779,6 +1975,23 @@ pub fn draw_home<B: Backend>(
         let selected = app.selected.as_deref();
         let age_s = app.footer_age().unwrap_or(0);
         let outage = Outage::of(&app.footer, cold_info(app));
+        if app.screen == crate::app::Screen::Agents {
+            draw_agents(
+                frame,
+                app,
+                ascii,
+                width,
+                height,
+                &prompt,
+                &candidates,
+                reserved,
+                snapshot,
+                selected,
+                age_s,
+                outage,
+            );
+            return;
+        }
         let peek = peek_lines(app, width as usize, ascii);
         // The peek rows arrive unscrolled, so the pane's offset
         // rides alongside while the frame windows the rows it shows.
@@ -2348,6 +2561,20 @@ mod tests {
     #[test]
     fn control_bytes_never_reach_the_screen() {
         assert_eq!(clean("a\x1bb\x00c"), "abc");
+        assert_eq!(
+            clean("a\u{202E}b\u{2066}c\u{200E}d\u{200F}e"),
+            "abcde",
+            "no bidirectional control survives, not even the marks"
+        );
+        for mark in [
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}',
+        ] {
+            assert!(
+                !clean(&format!("a{mark}b")).contains(mark),
+                "the {mark:?} control never survives",
+            );
+        }
         assert_eq!(clean("a\tb"), "ab", "not even a tab survives");
         assert!(
             clean("a\tb").chars().all(|c| !c.is_control()),
@@ -3761,6 +3988,416 @@ mod tests {
         );
     }
 
+    /// One Agents screen through the real draw path: the fixture
+    /// app (a live read, 3 s old) with the table open, at a size and
+    /// glyph set. The buffer is the same `draw_home` the main loop
+    /// calls, so the pinned screens show what the terminal shows.
+    /// Stored under `tests/screens/` beside the Home matrix; the
+    /// author reads each stored screen against the maintainer's
+    /// table (ticket, project, role, started-by, running, title).
+    fn agents_screen(width: u16, height: u16, ascii: bool, nocolor: bool, name: &str) {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some("agent-b2".to_string());
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, ascii).unwrap();
+        let out = rendered(&terminal);
+        // The table title, the counts and the heads reach the
+        // buffer; rows keep the snapshot's agent order within the
+        // running-longest sort (live, then the marked dead rows,
+        // the ended row folded).
+        for marker in [
+            "Agents",
+            "3 of 6 slots |",
+            "2 workers, 1 reviewer",
+            "proj-a 1, proj-b 1",
+            "TICKET",
+            "PROJECT",
+            "ROLE",
+            "RUNNING",
+            "TITLE",
+        ] {
+            assert!(
+                out.contains(marker),
+                "{name}: the buffer keeps {marker:?}, got {out:?}"
+            );
+        }
+        // The ticket column keeps the number end of the ref, so a
+        // nine-column ref reads cut on an eight-column ticket.
+        let live_first = out.find("po-a#42").unwrap_or(usize::MAX);
+        let live_second = out.find("repo-b#7").unwrap_or(usize::MAX);
+        assert!(
+            live_first < live_second,
+            "{name}: the longest live run lists first, got {out:?}"
+        );
+        let lost = out.find("lost (1)").unwrap_or(usize::MAX);
+        let failed = out.find("failed (1)").unwrap_or(usize::MAX);
+        assert!(
+            lost < failed,
+            "{name}: the lost group divides before the failed one, got {out:?}"
+        );
+        let running = out.find("running (2)").unwrap_or(usize::MAX);
+        assert!(
+            running < lost,
+            "{name}: live groups divide before the dead ones, got {out:?}"
+        );
+        assert!(
+            out.contains("sort: RUNNING"),
+            "{name}: the bottom border names the sort, got {out:?}"
+        );
+        assert!(
+            out.contains("doing running the board sync"),
+            "{name}: the foot of the table details the selection, got {out:?}"
+        );
+        assert!(
+            out.contains("1 ended"),
+            "{name}: the ended row folds into one line, got {out:?}"
+        );
+        assert!(
+            !out.contains("misreading"),
+            "{name}: the folded row hides its title, got {out:?}"
+        );
+        for marker in ["q home", "s/S sort", "? help"] {
+            assert!(
+                out.contains(marker),
+                "{name}: the hint bar names {marker:?}, got {out:?}"
+            );
+        }
+        if ascii {
+            assert!(
+                out.is_ascii(),
+                "{name}: the ascii screen stays ascii, got {out:?}"
+            );
+            assert!(
+                out.contains("x failed"),
+                "{name}: the dead row keeps its ascii mark, got {out:?}"
+            );
+        } else {
+            assert!(
+                out.contains("\u{2715} failed"),
+                "{name}: the dead row keeps its mark, got {out:?}"
+            );
+        }
+        if nocolor {
+            assert!(
+                !out.contains('\u{1b}'),
+                "{name}: no colour codes reach a nocolor screen, got {out:?}"
+            );
+        }
+        check_screen(name, &out);
+    }
+
+    /// The Agents matrix: 80x24 and 120x40, in unicode, ASCII and
+    /// `NO_COLOR` (which matches its unicode twin by construction:
+    /// the text buffer carries no colour, so the nocolor run pins
+    /// the same cells plus the absence of escape bytes). The author
+    /// reads each stored screen.
+    #[test]
+    fn agents_screens_pin_the_table() {
+        agents_screen(80, 24, false, false, "agents-80x24-unicode.txt");
+        agents_screen(80, 24, true, false, "agents-80x24-ascii.txt");
+        agents_screen(120, 40, false, false, "agents-120x40-unicode.txt");
+        agents_screen(120, 40, true, false, "agents-120x40-ascii.txt");
+        agents_screen(80, 24, false, true, "agents-80x24-nocolor.txt");
+        agents_screen(120, 40, false, true, "agents-120x40-nocolor.txt");
+    }
+
+    #[test]
+    fn agents_selection_draws_a_full_width_reverse_bar() {
+        // Selection on the Agents screen is a full-width reverse
+        // bar, never colour alone: every cell of the selected row
+        // carries REVERSED in the buffer, and no cell of another
+        // agent row does. The symbol dump cannot see modifiers, so
+        // this reads the buffer the main loop draws.
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some("agent-b2".to_string());
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        let buffer = terminal.backend().buffer().clone();
+        let selected = out
+            .lines()
+            .find(|row| row.contains("repo-b#7"))
+            .expect("the selected row draws");
+        let y = out.lines().position(|row| row == selected).unwrap() as u16;
+        assert!(
+            !selected.is_empty(),
+            "the selected row draws wide, got {out:?}"
+        );
+        for x in 0..selected.chars().count() as u16 {
+            assert!(
+                buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                "every selected cell reverses, got {selected:?}"
+            );
+        }
+        let plain = out
+            .lines()
+            .find(|row| row.contains("po-a#42"))
+            .expect("another agent row draws");
+        let y = out.lines().position(|row| row == plain).unwrap() as u16;
+        for x in 0..plain.chars().count() as u16 {
+            assert!(
+                !buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                "no reversed cell reaches an unselected row, got {plain:?}"
+            );
+        }
+    }
+
+    /// One Agents screen through the real draw path at a depth: the
+    /// buffer and its text, so the palette test asserts escapes per
+    /// cell. The fixture's `agent-b2` row reads running-long, and
+    /// the ended rows unfold, so every status word reaches a cell.
+    fn agents_screen_at(
+        theme: crate::theme::Theme,
+        depth: crate::theme::ColorDepth,
+        width: u16,
+        height: u16,
+        selected: &str,
+    ) -> (ratatui::buffer::Buffer, String) {
+        use crate::theme::Palette;
+        let mut app = App::default();
+        let mut doc = fixture_snapshot();
+        if let Some(crate::model::Section::Data(rows)) = doc.agents.as_mut() {
+            if let Some(row) = rows
+                .iter_mut()
+                .find(|row| row.id.as_deref() == Some("agent-b2"))
+            {
+                row.long = Some(true);
+            }
+        }
+        app.snapshot = Some(doc);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some(selected.to_string());
+        app.home = crate::home::HomeState {
+            fold_ended: false,
+            ..crate::home::HomeState::default()
+        };
+        app.palette = Palette::resolve(theme, depth);
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        (terminal.backend().buffer().clone(), out)
+    }
+
+    #[test]
+    fn agents_screens_paint_per_cell_at_every_depth() {
+        // The palette on the Agents screen, step 1: only the status
+        // glyph and the long mark keep a status tone; every other
+        // cell reads the text tier, and the selection bar reverses
+        // a neutral row with the glyph keeping its hue. Two sizes
+        // (80x24, 120x40) at 16 colours, truecolor dark and light,
+        // and NO_COLOR: escape sequences asserted per cell (the
+        // divider glyph, the long mark, the dead prefix, the
+        // selected row), with NO_COLOR keeping reverse for the
+        // selection, and the 16-colour default staying inside the
+        // named palette (never blue, white or black).
+        use crate::theme::{ColorDepth, Theme};
+        use ratatui::style::{Color, Modifier};
+        for (width, height) in [(80u16, 24u16), (120, 40)] {
+            let tag = format!("{width}x{height}");
+            let x_of = |row: &str, needle: &str| {
+                let byte = row
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("{tag}: the {needle:?} needle draws, got {row:?}"));
+                row[..byte].chars().count() as u16
+            };
+            // Per-cell escapes at 16 colours (the default): the
+            // running divider glyph ok, the long mark warn, the
+            // dead prefix err, the ended prefix idle dim, and a
+            // plain running row all default.
+            let (buffer, out) =
+                agents_screen_at(Theme::Dark, ColorDepth::Ansi16, width, height, "agent-b2");
+            let y_of = |needle: &str| {
+                out.lines()
+                    .position(|row| row.contains(needle))
+                    .unwrap_or_else(|| panic!("{tag}: the {needle:?} line draws"))
+                    as u16
+            };
+            let y = y_of("● running (2)");
+            let row = out.lines().nth(y as usize).unwrap();
+            assert_eq!(
+                buffer[(x_of(row, "●"), y)].fg,
+                Color::Green,
+                "{tag}: the running glyph reads ok"
+            );
+            // The 80-column table left-cuts the ticket
+            // (`…po-a#42`), so the tail pins the row at both
+            // widths.
+            let y = y_of("po-a#42");
+            let row = out.lines().nth(y as usize).unwrap();
+            assert_eq!(
+                buffer[(x_of(row, "po-a#42"), y)].fg,
+                Color::Reset,
+                "{tag}: a plain running ticket never forced"
+            );
+            for x in 0..row.chars().count() as u16 {
+                assert_eq!(
+                    buffer[(x, y)].fg,
+                    Color::Reset,
+                    "{tag}: a plain running row carries no status tone"
+                );
+            }
+            // The long mark reads warn on the selected row's bar:
+            // the hue survives the reverse, the rest stays neutral.
+            let y = y_of("repo-b#7");
+            let row = out.lines().nth(y as usize).unwrap();
+            let mx = x_of(row, "▲");
+            assert_eq!(
+                buffer[(mx, y)].fg,
+                Color::Yellow,
+                "{tag}: the long mark reads warn"
+            );
+            assert!(
+                buffer[(mx, y)].modifier.contains(Modifier::REVERSED),
+                "{tag}: the mark keeps its hue on the bar"
+            );
+            for x in 0..row.chars().count() as u16 {
+                assert!(
+                    buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                    "{tag}: every selected cell reverses, got {row:?}"
+                );
+                if x != mx {
+                    assert_eq!(
+                        buffer[(x, y)].fg,
+                        Color::Reset,
+                        "{tag}: the bar stays neutral past the mark"
+                    );
+                }
+            }
+            // The dead rows read err on their prefix only (the
+            // dividers name the group without the row's title, so
+            // the title pins the row).
+            let y = y_of("Fix the board");
+            let row = out.lines().nth(y as usize).unwrap();
+            assert_eq!(
+                buffer[(x_of(row, "✕"), y)].fg,
+                Color::Red,
+                "{tag}: the lost prefix reads err"
+            );
+            assert_eq!(
+                buffer[(x_of(row, "Fix the board"), y)].fg,
+                Color::Reset,
+                "{tag}: the lost title stays neutral"
+            );
+            let y = y_of("Land the dashboard");
+            let row = out.lines().nth(y as usize).unwrap();
+            assert_eq!(
+                buffer[(x_of(row, "✕"), y)].fg,
+                Color::Red,
+                "{tag}: the failed prefix reads err"
+            );
+            // The ended row reads idle: the default with dim.
+            let y = y_of("Stop misreading");
+            let row = out.lines().nth(y as usize).unwrap();
+            let ex = x_of(row, "○");
+            assert_eq!(
+                buffer[(ex, y)].fg,
+                Color::Reset,
+                "{tag}: the ended prefix never forced"
+            );
+            assert!(
+                buffer[(ex, y)].modifier.contains(Modifier::DIM),
+                "{tag}: the ended prefix dims"
+            );
+            // The 16-colour default stays inside the named palette:
+            // the tones above plus accent hint keys, never blue,
+            // white or black.
+            for cell in buffer.content.iter() {
+                assert!(
+                    matches!(
+                        cell.fg,
+                        Color::Reset
+                            | Color::Red
+                            | Color::Green
+                            | Color::Yellow
+                            | Color::Magenta
+                            | Color::Cyan
+                    ),
+                    "{tag}: no 16-colour cell leaves the palette, got {:?}",
+                    cell.fg
+                );
+            }
+            // Truecolor dark and light: the same mark in the theme
+            // hexes, never white or beige.
+            for (theme, hex) in [(Theme::Dark, "#f0b429"), (Theme::Light, "#9a6700")] {
+                let (buffer, out) =
+                    agents_screen_at(theme, ColorDepth::Truecolor, width, height, "agent-b2");
+                let y = out
+                    .lines()
+                    .position(|row| row.contains("repo-b#7"))
+                    .unwrap_or_else(|| panic!("{tag}: the long row draws"))
+                    as u16;
+                let row = out.lines().nth(y as usize).unwrap();
+                let x = x_of(row, "▲");
+                let (r, g, b) = crate::theme::hex_to_rgb(hex).unwrap();
+                assert_eq!(
+                    buffer[(x, y)].fg,
+                    Color::Rgb(r, g, b),
+                    "{tag}: the long mark follows the theme"
+                );
+            }
+            // NO_COLOR: no foreground anywhere, but the selection
+            // bar still reverses every cell it covers.
+            let (buffer, out) =
+                agents_screen_at(Theme::Dark, ColorDepth::None, width, height, "agent-b2");
+            let y = out
+                .lines()
+                .position(|row| row.contains("repo-b#7"))
+                .unwrap_or_else(|| panic!("{tag}: the selected row draws"))
+                as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            assert!(
+                row.contains("▲"),
+                "{tag}: the glyph carries the meaning without colour"
+            );
+            for x in 0..row.chars().count() as u16 {
+                assert_eq!(
+                    buffer[(x, y)].fg,
+                    Color::Reset,
+                    "{tag}: NO_COLOR paints no foreground"
+                );
+                assert!(
+                    buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                    "{tag}: the selection keeps reverse without colour"
+                );
+            }
+            // A dead row's bar keeps the glyph hue under colour: the
+            // prefix still reads err while reversed.
+            let (buffer, out) =
+                agents_screen_at(Theme::Dark, ColorDepth::Ansi16, width, height, "agent-a9");
+            let y = out
+                .lines()
+                .position(|row| row.contains("Fix the board"))
+                .unwrap_or_else(|| panic!("{tag}: the lost row draws")) as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            let x = x_of(row, "✕");
+            assert_eq!(
+                buffer[(x, y)].fg,
+                Color::Red,
+                "{tag}: the lost glyph keeps its hue on the bar"
+            );
+            assert!(
+                buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                "{tag}: the lost glyph reverses on the bar"
+            );
+        }
+    }
+
     /// A down app: the fixture snapshot with the last-good age, so
     /// the outage screens read what the terminal reads.
     fn down_app() -> App {
@@ -4249,6 +4886,115 @@ mod tests {
         assert!(
             !first.contains("Cannot reach"),
             "no down tail survives recovery, got {first:?}"
+        );
+    }
+
+    #[test]
+    fn the_agents_screen_labels_a_saved_copy() {
+        // The Agents screen carries the same saved label as Home:
+        // the first line names the saved copy and its age in the
+        // compact form (`saved copy, 1h`), never the live as-of
+        // line and never the down title, at both pinned sizes.
+        use crate::app::Screen;
+        for (width, height) in [(80u16, 24u16), (120u16, 40u16)] {
+            let mut app = App::default();
+            app.poll_s = 5;
+            app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+            app.apply_saved(fixture_snapshot(), 0, 3659);
+            app.screen = Screen::Agents;
+            app.selected = Some("agent-b2".to_string());
+            let mut terminal = backend(width, height);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out = rendered(&terminal);
+            let first = out.lines().next().unwrap_or_default();
+            assert!(
+                first.contains("saved copy, 1h"),
+                "{width}x{height}: the Agents title labels the saved age, got {first:?}"
+            );
+            assert!(
+                !first.contains("Cannot reach"),
+                "{width}x{height}: the saved title never reads as down, got {first:?}"
+            );
+            assert!(
+                !out.contains("data as of"),
+                "{width}x{height}: no live as-of line survives on a saved Agents screen, got {out:?}"
+            );
+            assert!(
+                out.contains("Agents"),
+                "{width}x{height}: the table still draws under the saved title, got {out:?}"
+            );
+            let table = out
+                .lines()
+                .find(|line| line.contains("Agents ("))
+                .unwrap_or_else(|| panic!("{width}x{height}: the table title draws, got {out:?}"));
+            assert!(
+                table.contains("(saved)"),
+                "{width}x{height}: the table title carries the saved mark, got {table:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_agents_screen_with_a_down_server_keeps_the_saved_title() {
+        // With the server down after a live start the Agents screen
+        // keeps the saved title on the first line and names the
+        // outage below it, exactly like Home does: the copy never
+        // passes for live data.
+        use crate::app::Screen;
+        use crate::client::ClientError;
+        for (width, height) in [(80u16, 24u16), (120u16, 40u16)] {
+            let mut app = saved_app();
+            app.note_fetch(Err(ClientError::Down("refused".to_string())));
+            app.screen = Screen::Agents;
+            app.selected = Some("agent-b2".to_string());
+            let mut terminal = backend(width, height);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out = rendered(&terminal);
+            let mut lines = out.lines();
+            let first = lines.next().unwrap_or_default();
+            let second = lines.next().unwrap_or_default();
+            assert!(
+                first.contains("saved copy, 4m"),
+                "{width}x{height}: the Agents title keeps the saved label, got {first:?}"
+            );
+            assert!(
+                !first.contains("Cannot reach"),
+                "{width}x{height}: the first line never reads as down, got {first:?}"
+            );
+            assert!(
+                second.contains("Cannot reach the server at 127.0.0.1:8420; retrying in 5 s."),
+                "{width}x{height}: the outage sentence rides below the saved title, got {second:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_agents_screen_without_a_saved_copy_stays_live() {
+        // A live snapshot draws the as-of title with no saved
+        // label, so the saved mark never leaks onto live data.
+        use crate::app::Screen;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = Screen::Agents;
+        app.selected = Some("agent-b2".to_string());
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("data as of"),
+            "a live Agents screen names the as-of read, got {out:?}"
+        );
+        assert!(
+            !out.contains("saved copy"),
+            "no saved label reaches a live Agents screen, got {out:?}"
+        );
+        assert!(
+            !out.contains("(saved)"),
+            "no saved mark reaches a live Agents screen, got {out:?}"
         );
     }
 

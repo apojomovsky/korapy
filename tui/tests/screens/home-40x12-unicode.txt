@@ -9,4 +9,4 @@ Needs you (7) +7 more
 Running now (5) +4 more
   ✕ lost repo-a#41
     worker 50m
-q Tab j/k Enter y za / : r ?
+q Tab a j/k Enter y za / : r ?

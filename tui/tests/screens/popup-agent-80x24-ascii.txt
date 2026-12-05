@@ -21,4 +21,4 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | * running   repo-a#42   reviewer     30m |   provider     New starts use pr~ |
 | x failed    repo-a#40   worker        1h |   github       Pacing is normal.  |
 +- - 1 ended, za to unfold  +1 more -------+- 3 more below --------------------+
-q quit Tab panes j/k move Enter open y yank / search : command ? help
+q quit Tab panes a j/k move Enter open y yank / search : command ? help
