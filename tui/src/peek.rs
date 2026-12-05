@@ -1229,15 +1229,19 @@ fn agent_title_line(
     if state.miss || state.unknown || state.doc.is_none() {
         return title_line(state, snapshot, width, ascii);
     }
-    let activity = state
+    let row = state
         .shown
         .as_ref()
-        .and_then(|target| row_for_target(snapshot, target))
-        .and_then(|row| row.activity.as_deref());
+        .and_then(|target| row_for_target(snapshot, target));
+    let activity = row.and_then(|row| row.activity.as_deref());
+    let ended = row
+        .and_then(|row| row.status.as_deref())
+        .is_some_and(|status| matches!(status, "ended" | "failed" | "lost"));
     truncate(
         &crate::render::clean(&crate::words::peek_activity_title(
             &crate::render::activity_text(activity, ascii),
             state.following,
+            ended,
         )),
         width,
         ascii,
@@ -2289,7 +2293,7 @@ mod tests {
         };
         let activity_title = |following: bool, ascii: bool| {
             let dot = crate::render::activity_text(None, ascii);
-            crate::words::peek_activity_title(&dot, following)
+            crate::words::peek_activity_title(&dot, following, false)
         };
         for width in 40..=160usize {
             for ascii in [false, true] {

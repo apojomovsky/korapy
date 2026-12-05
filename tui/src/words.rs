@@ -665,15 +665,21 @@ pub const UNKNOWN_AGENT: &str = "this agent is no longer listed";
 pub const PEEK_TRUNCATED: &str = "Older lines are in the session file.";
 
 /// The agent view's peek pane title: `Peek: <activity> (following)`
-/// or the paused word. The agent header above already names the ref,
-/// role, status, model and stage, so the pane leads with the activity
-/// phrase instead of repeating them; a missing activity reads the
-/// empty dot, never the raw doing and never the role.
-pub fn peek_activity_title(activity: &str, following: bool) -> String {
-    format!(
-        "Peek: {activity} ({})",
-        if following { FOLLOWING } else { PEEK_HELD }
-    )
+/// or the paused word. A finished agent reads `ended` instead of the
+/// follow word, like the shared peek title: it will never write
+/// again. The agent header above already names the ref, role, status,
+/// model and stage, so the pane leads with the activity phrase
+/// instead of repeating them; a missing activity reads the empty
+/// dot, never the raw doing and never the role.
+pub fn peek_activity_title(activity: &str, following: bool, ended: bool) -> String {
+    let word = if ended {
+        PEEK_ENDED
+    } else if following {
+        FOLLOWING
+    } else {
+        PEEK_HELD
+    };
+    format!("Peek: {activity} ({word})")
 }
 /// The follow word for a finished agent (ended, failed, lost):
 /// the peek session is over, so the title says `ended` instead of
