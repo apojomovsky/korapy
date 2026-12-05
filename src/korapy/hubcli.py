@@ -512,7 +512,7 @@ def cmd_heartbeat(args: argparse.Namespace) -> int:
                 except settings.SettingsError as err:
                     _err(str(err))
                     return USAGE
-                operators, problem = syncli.repo_operators(project.root, names, syncli._git)
+                operators, problem = syncli.repo_operators(project.root, names, syncli.git)
                 if problem is not None:
                     _err(str(problem))
                     return USAGE
