@@ -563,7 +563,10 @@ real filesystem in tests.
    moves between plan and apply, plus the live-tag keep through
    each rule's declared tag script. The section 8 multi-tag
    `rmi` probe still settles on a scratch host; removal names
-   the ID, so a moved tag is still removed.
+   the ID, so a moved tag is still removed. Until probe 5
+   settles, a daemon that refuses `rmi <id>` for multi-tagged
+   images keeps those rows with the daemon reason: fail-closed,
+   and the image half does not shrink (follow-up #1680).
 4. Session planning: the `disk.py` proof reused, non-ticket
    names kept as unproven, `reviews/` never a candidate.
 5. Disk wiring: plan section, `--apply` with re-verification,
