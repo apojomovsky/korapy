@@ -1060,6 +1060,72 @@ class TimelineFromBareCwd(ServeCase):
         self.assertEqual(doc["steps"][0]["state"], "done")
         self.assertIn(("acme/app", 7), tracker.calls)
 
+    def test_two_projects_answer_200_with_twelve_steps_from_a_bare_cwd(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-timeline-ops-a-") as ops_a:
+            clone_a = os.path.join(ops_a, "clone")
+            os.makedirs(os.path.join(clone_a, ".git"))
+            with open(os.path.join(ops_a, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[[repo]]\nname = "app"\nclone = { path = "clone" }\n')
+            with tempfile.TemporaryDirectory(prefix="korapy-timeline-ops-b-") as ops_b:
+                clone_b = os.path.join(ops_b, "clone")
+                os.makedirs(os.path.join(clone_b, ".git"))
+                with open(os.path.join(ops_b, "korapy.toml"), "w", encoding="utf-8") as handle:
+                    handle.write('[[repo]]\nname = "korapy"\nclone = { path = "clone" }\n')
+                owned = [
+                    projects.Project(name="demo", unit_prefix="demo", root=ops_a),
+                    projects.Project(name="other", unit_prefix="other", root=ops_b),
+                ]
+                tracker = QuietTracker(
+                    {
+                        ("acme/app", 7): FakeTrackerItem(),
+                        ("acme/other", 7): FakeTrackerItem(),
+                    }
+                )
+                with (
+                    tempfile.TemporaryDirectory(prefix="korapy-timeline-bare-") as bare,
+                    mock.patch.object(timeline.projects, "load_all", return_value=owned),
+                    mock.patch.object(
+                        timeline.repomaps,
+                        "production_repo_maps",
+                        return_value={
+                            "demo": {"app": "acme/app"},
+                            "other": {"korapy": "acme/other"},
+                        },
+                    ),
+                    mock.patch.object(
+                        timeline.trackers, "production_tracker", return_value=tracker
+                    ),
+                    mock.patch.object(
+                        timeline.trackers,
+                        "production_forge",
+                        side_effect=RuntimeError("no forge in this test"),
+                    ),
+                ):
+                    server, _ = self.start_server(FakeBuilder(healthy_doc()))
+                    old = os.getcwd()
+                    os.chdir(bare)
+                    try:
+                        short_status, _, short_body = self.fetch(
+                            server, "GET", "/v1/timeline?repo=app&number=7"
+                        )
+                        tracker_status, _, tracker_body = self.fetch(
+                            server, "GET", "/v1/timeline?repo=acme/other&number=7"
+                        )
+                    finally:
+                        os.chdir(old)
+        self.assertEqual(short_status, 200)
+        short_doc = json.loads(short_body)
+        self.assertEqual(short_doc["ref"], "app#7")
+        self.assertEqual([step["key"] for step in short_doc["steps"]], list(timeline.STEPS))
+        self.assertEqual(len(short_doc["steps"]), 12)
+        self.assertEqual(tracker_status, 200)
+        tracker_doc = json.loads(tracker_body)
+        self.assertEqual(tracker_doc["ref"], "korapy#7")
+        self.assertEqual([step["key"] for step in tracker_doc["steps"]], list(timeline.STEPS))
+        self.assertEqual(len(tracker_doc["steps"]), 12)
+        self.assertIn(("acme/app", 7), tracker.calls)
+        self.assertIn(("acme/other", 7), tracker.calls)
+
     def test_unlisted_repo_stays_404_from_a_bare_cwd(self):
         with tempfile.TemporaryDirectory(prefix="korapy-timeline-bare-") as bare:
             with (
@@ -1185,6 +1251,23 @@ class ProductionResolve(unittest.TestCase):
                 return_value={
                     "demo": {"app": "acme/app"},
                     "other": {"app": "acme/app"},
+                },
+            ),
+        ):
+            self.assertEqual(timeline.production_resolve("acme/app"), ("app", "acme/app"))
+        target.assert_called_once_with("/ops/demo", "app")
+
+    def test_shared_tracker_from_different_shorts_resolves_to_first_project_short(self):
+        owned = self.registered(("demo", "/ops/demo"), ("other", "/ops/other"))
+        with (
+            mock.patch.object(timeline.launch, "target", return_value=mock.sentinel.tgt) as target,
+            mock.patch.object(timeline.projects, "load_all", return_value=owned),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value={
+                    "demo": {"app": "acme/app"},
+                    "other": {"korapy": "acme/app"},
                 },
             ),
         ):

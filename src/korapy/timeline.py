@@ -143,25 +143,28 @@ PULLS_MAX_CALLS = 5
 _NOT_FOUND_RE = re.compile(r"\(HTTP 404\)", re.IGNORECASE)
 
 
-def _owning_project(repo):
+def resolve_repo(repo):
     """The ``(project, short repo, tracker repo)`` owning repo ``repo``.
 
-    The owner lookup runs through `repomaps.production_repo_maps`,
-    the one tracker-map resolver the snapshot's title join reads, so
-    the timeline and the snapshot can never attribute a ticket to
-    different projects. Both spellings resolve: a short entry name
-    takes its own project's tracker repo, and a tracker repo takes
-    the short entry feeding it, so a caller holding the snapshot's
-    tracker-spelled row still reaches the ticket. Zero claimants (an
-    unknown name) and more than one short claimant for different
-    tracker repos both raise ``RepoUnknown``, the
-    `project_tracker_key` fail-closed rule: an ambiguous short never
-    validates against the first claimant's checkout. Short claimants
-    that agree on one tracker repo resolve to the first project by
-    name, like the tickets section, as does a tracker repo shared
-    across projects. A registry or map the lookup cannot read
-    propagates, so a broken configuration answers the route's 500
-    instead of a silent 404.
+    The one route-repo resolver behind ``GET /v1/timeline``,
+    ``/v1/tail`` and ``/v1/peek``: every route reads the ``?repo=``
+    spelling through here, so the three can never disagree on which
+    project owns a ticket. The owner lookup runs through
+    `repomaps.production_repo_maps`, the one tracker-map resolver
+    the snapshot's title join reads, so the routes and the snapshot
+    can never attribute a ticket to different projects. Both
+    spellings resolve: a short entry name takes its own project's
+    tracker repo, and a tracker repo takes the short entry feeding
+    it, so a caller holding the snapshot's tracker-spelled row
+    still reaches the ticket. Zero claimants (an unknown name) and
+    more than one short claimant for different tracker repos both
+    raise ``RepoUnknown``, the `project_tracker_key` fail-closed
+    rule: an ambiguous short never validates against the first
+    claimant's checkout. Short claimants that agree on one tracker
+    repo resolve to the first project by name, like the tickets
+    section, as does a tracker repo shared across projects. A
+    registry or map the lookup cannot read propagates, so a broken
+    configuration answers the route's 500 instead of a silent 404.
     """
     registered = projects.load_all()
     maps = repomaps.production_repo_maps(registered)
@@ -921,7 +924,7 @@ def production_resolve(repo):
     repo the way a flattened map would; an ambiguous short for
     different tracker repos itself reads as unknown.
     """
-    owner, short_repo, tracker_repo = _owning_project(repo)
+    owner, short_repo, tracker_repo = resolve_repo(repo)
     launch.target(owner.root, short_repo)
     return short_repo, tracker_repo
 
@@ -1105,7 +1108,7 @@ def production_limits(short_repo):
     outside any checkout.
     """
     try:
-        owner, resolved_short, _tracker = _owning_project(short_repo)
+        owner, resolved_short, _tracker = resolve_repo(short_repo)
     except Exception:  # noqa: BLE001 - no owner reads as defaults, never fatal
         owner = None
         resolved_short = short_repo
