@@ -1223,20 +1223,39 @@ class AgentsSummary(unittest.TestCase):
             {
                 "by_role": {"worker": 2, "reviewer": 2},
                 "by_status": {"running": 1, "quiet": 1, "lost": 1, "failed": 1},
+                "long": 0,
             },
         )
 
     def test_missing_roles_and_statuses_count_as_unknown(self):
         summary = dashboard.agents_summary([{"state": "live"}])
-        self.assertEqual(summary, {"by_role": {"unknown": 1}, "by_status": {"unknown": 1}})
+        self.assertEqual(
+            summary, {"by_role": {"unknown": 1}, "by_status": {"unknown": 1}, "long": 0}
+        )
 
     def test_non_rows_and_empty_inputs_count_nothing(self):
-        self.assertEqual(dashboard.agents_summary([]), {"by_role": {}, "by_status": {}})
-        self.assertEqual(dashboard.agents_summary(None), {"by_role": {}, "by_status": {}})
+        self.assertEqual(dashboard.agents_summary([]), {"by_role": {}, "by_status": {}, "long": 0})
+        self.assertEqual(
+            dashboard.agents_summary(None), {"by_role": {}, "by_status": {}, "long": 0}
+        )
         self.assertEqual(
             dashboard.agents_summary([None, {"state": "finished"}]),
-            {"by_role": {}, "by_status": {}},
+            {"by_role": {}, "by_status": {}, "long": 0},
         )
+
+    def test_long_counts_only_running_and_quiet_rows(self):
+        summary = dashboard.agents_summary(
+            [
+                {"state": "live", "role": "worker", "status": "running", "long": True},
+                {"state": "live", "role": "worker", "status": "quiet", "long": True},
+                {"state": "live", "role": "worker", "status": "running", "long": False},
+                {"state": "stale", "role": "worker", "status": "lost", "long": True},
+                {"state": "live", "role": "worker", "status": "failed", "long": True},
+                {"state": "finished", "role": "worker", "status": "ended", "long": True},
+                {"state": "live", "role": "worker", "long": True},
+            ]
+        )
+        self.assertEqual(summary["long"], 2)
 
 
 if __name__ == "__main__":
