@@ -178,6 +178,19 @@ class ReleaseOrphansTest(unittest.TestCase):
         self.assertEqual(released, 0)
         self.assertEqual(logged, "")
 
+    def test_two_failed_repos_holding_claims_name_both_refusals(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 9)
+        released, logged = self.recover(store, sync_failed_repos=frozenset({"app", "other"}))
+        self.assertEqual(released, 0)
+        app_line = "orphan recovery refused app: sync failed, claims kept"
+        other_line = "orphan recovery refused other: sync failed, claims kept"
+        self.assertIn(app_line, logged)
+        self.assertIn(other_line, logged)
+        self.assertLess(logged.index(app_line), logged.index(other_line))
+
     def test_a_verified_repo_still_releases_while_another_repo_is_refused(self):
         store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
         self.addCleanup(store.close)
