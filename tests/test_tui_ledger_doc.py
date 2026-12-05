@@ -25,18 +25,6 @@ FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 BORDER_OPENERS = ("┌", "│", "├", "└", "+", "|")
 
 
-def is_ruled_strip_line(line):
-    """An unboxed ruled line of the Pipeline strip: keys on `review`.
-
-    Low 1448: keying on `queued` let a renamed `review` stage with
-    no `queued` token escape the pin, so the selector keys on
-    `review` instead. Boxed table rows may mention review, and
-    prose may wrap the stage list, so only unboxed ruled lines
-    count.
-    """
-    return "review" in line and ("│" in line or "|" in line) and not line.startswith(BORDER_OPENERS)
-
-
 def display_width(line):
     """Display columns: wide and fullwidth count 2, the rest 1.
 
@@ -83,6 +71,29 @@ def ledger_blocks(text):
         (info, lines)
         for info, lines in fenced_blocks(text)
         if any("┌" in line or "+====" in line for line in lines)
+    ]
+
+
+def pipeline_strip_lines(lines):
+    """Unboxed ledger lines carrying pipeline counts.
+
+    Low 1451: key on any `tickets.STAGES` word (plus the drive
+    `starts today` count that shares the ruled strip) instead of
+    on `review` plus a rule character. A reflowed strip can wrap
+    so the first ruled line reads `queued 2 ... working 2` with
+    no `review` token, and a renamed count can read
+    `working 1 review 2` with no rule character; both escaped
+    the old `review` + pipe pin. Scoping to ledger mockups keeps
+    the prose stage list out, and the unboxed check keeps boxed
+    table rows (which may mention review) out.
+    """
+    from korapy import tickets
+
+    tokens = tuple(tickets.STAGES) + ("starts today",)
+    return [
+        line
+        for line in lines
+        if not line.startswith(BORDER_OPENERS) and any(token in line for token in tokens)
     ]
 
 
@@ -197,13 +208,15 @@ class LedgerDocContent(unittest.TestCase):
 
         The stage word is `in review` (`STAGES` in `words.js`, docs/05
         tickets section), and the doc's own section 2.3 rule renames no
-        field on the way to the screen. Only ruled strip lines count:
+        field on the way to the screen. Only ledger strip lines count:
         prose may wrap the stage list across lines, boxed table rows
-        may mention review, so the pin keys on `review` in an unboxed
-        ruled line instead of on `queued`.
+        may mention review, so the pin scopes to the Pipeline strip
+        block (ledger mockups) and keys on any `tickets.STAGES` word
+        instead of on `review` in a ruled line (Low 1451).
         """
         self.assertIn('"in review"', WORDS.read_text(encoding="utf-8"))
-        strip = [line for line in self.text.splitlines() if is_ruled_strip_line(line)]
+        blocks = ledger_blocks(self.text)
+        strip = pipeline_strip_lines(line for _info, lines in blocks for line in lines)
         self.assertTrue(strip)
         for line in strip:
             with self.subTest(line=line[:24]):
@@ -211,18 +224,29 @@ class LedgerDocContent(unittest.TestCase):
                 self.assertIsNone(re.search(r"(?<!in )review \d", line))
 
     def test_the_strip_selector_catches_a_renamed_review_without_queued(self):
-        """Low 1448: the pin keys on `review`, never on `queued`.
+        """Low 1448/1451: the pin keys on any STAGES word, never `queued`.
 
-        A ruled strip line reading `working 1 │ review 2 │ fixing 0`
-        renames the `in review` stage with no `queued` token. The
-        selector must still select it, and the stage-word rule must
-        still reject it; a `queued`-keyed selector let it escape.
-        Boxed table rows mentioning review never count.
+        A strip line reading `working 1 │ review 2 │ fixing 0`
+        renames the `in review` stage with no `queued` token; a
+        reflowed strip can also wrap so the first ruled line reads
+        `queued 2 │ blocked 1 │ working 2` with no `review` token,
+        and a rename can read `working 1 review 2` with no rule
+        character. The selector must still select each, and the
+        stage-word rule must still reject the renamed one; a
+        `queued`-keyed selector let the first escape, and the old
+        `review` + pipe pin let the other two escape. Boxed table
+        rows mentioning review never count.
         """
-        evil = "working 1 │ review 2 │ fixing 0"
-        self.assertTrue(is_ruled_strip_line(evil))
-        self.assertNotIn("in review", evil)
-        self.assertIsNotNone(re.search(r"(?<!in )review \d", evil))
+        for evil in (
+            "working 1 │ review 2 │ fixing 0",
+            "queued 2 │ blocked 1 │ working 2",
+            "working 1 review 2",
+        ):
+            with self.subTest(evil=evil):
+                self.assertEqual(pipeline_strip_lines([evil]), [evil])
+        renamed = "working 1 │ review 2 │ fixing 0"
+        self.assertNotIn("in review", renamed)
+        self.assertIsNotNone(re.search(r"(?<!in )review \d", renamed))
         boxed = next(
             (
                 line
@@ -232,8 +256,7 @@ class LedgerDocContent(unittest.TestCase):
             None,
         )
         self.assertIsNotNone(boxed)
-        self.assertFalse(is_ruled_strip_line(boxed))
-        self.assertFalse(is_ruled_strip_line("the stages print in review order"))
+        self.assertEqual(pipeline_strip_lines([boxed]), [])
 
     def test_the_status_word_names_its_key(self):
         """Low 1431/1: the never-derive rule names the `status` key.
@@ -317,11 +340,12 @@ class LedgerDocContent(unittest.TestCase):
         `starts today` items the 80 strip drops for width. The 120
         mockup must draw a ruled strip line carrying both, or the T4
         implementer ships the 80 six-stage strip at every width.
+        Selection shares the `pipeline_strip_lines` pin (Low 1451).
         """
         blocks = ledger_blocks(DOC.read_text(encoding="utf-8"))
         wide = [lines for _info, lines in blocks if max(map(display_width, lines)) == 120]
         self.assertTrue(wide)
-        strip = [line for lines in wide for line in lines if is_ruled_strip_line(line)]
+        strip = pipeline_strip_lines(line for lines in wide for line in lines)
         self.assertTrue(strip)
         for line in strip:
             with self.subTest(line=line[:24]):
