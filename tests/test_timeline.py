@@ -1143,6 +1143,54 @@ class ProductionResolve(unittest.TestCase):
             self.assertRaises(timeline.RepoUnknown, timeline.production_resolve, "app")
         target.assert_not_called()
 
+    def test_tracker_spelling_resolves_to_the_short_entry(self):
+        owned = self.registered(("demo", "/ops/demo"))
+        with (
+            mock.patch.object(timeline.launch, "target", return_value=mock.sentinel.tgt) as target,
+            mock.patch.object(timeline.projects, "load_all", return_value=owned),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value={"demo": {"app": "acme/app"}},
+            ),
+        ):
+            self.assertEqual(timeline.production_resolve("acme/app"), ("app", "acme/app"))
+        target.assert_called_once_with("/ops/demo", "app")
+
+    def test_agreeing_duplicate_shorts_resolve(self):
+        owned = self.registered(("demo", "/ops/demo"), ("other", "/ops/other"))
+        with (
+            mock.patch.object(timeline.launch, "target", return_value=mock.sentinel.tgt) as target,
+            mock.patch.object(timeline.projects, "load_all", return_value=owned),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value={
+                    "demo": {"app": "acme/app"},
+                    "other": {"app": "acme/app"},
+                },
+            ),
+        ):
+            self.assertEqual(timeline.production_resolve("app"), ("app", "acme/app"))
+        target.assert_called_once_with("/ops/demo", "app")
+
+    def test_shared_tracker_spelling_resolves_to_first_project(self):
+        owned = self.registered(("demo", "/ops/demo"), ("other", "/ops/other"))
+        with (
+            mock.patch.object(timeline.launch, "target", return_value=mock.sentinel.tgt) as target,
+            mock.patch.object(timeline.projects, "load_all", return_value=owned),
+            mock.patch.object(
+                timeline.repomaps,
+                "production_repo_maps",
+                return_value={
+                    "demo": {"app": "acme/app"},
+                    "other": {"app": "acme/app"},
+                },
+            ),
+        ):
+            self.assertEqual(timeline.production_resolve("acme/app"), ("app", "acme/app"))
+        target.assert_called_once_with("/ops/demo", "app")
+
     def test_broken_registry_propagates(self):
         with (
             mock.patch.object(

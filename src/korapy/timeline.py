@@ -144,25 +144,53 @@ _NOT_FOUND_RE = re.compile(r"\(HTTP 404\)", re.IGNORECASE)
 
 
 def _owning_project(repo):
-    """The ``(project, tracker repo)`` owning short repo ``repo``.
+    """The ``(project, short repo, tracker repo)`` owning repo ``repo``.
 
     The owner lookup runs through `repomaps.production_repo_maps`,
     the one tracker-map resolver the snapshot's title join reads, so
     the timeline and the snapshot can never attribute a ticket to
-    different projects. Zero claimants (an unknown short name) and
-    more than one (two projects naming the same short name for
-    different tracker repos) both raise ``RepoUnknown``, the
+    different projects. Both spellings resolve: a short entry name
+    takes its own project's tracker repo, and a tracker repo takes
+    the short entry feeding it, so a caller holding the snapshot's
+    tracker-spelled row still reaches the ticket. Zero claimants (an
+    unknown name) and more than one short claimant for different
+    tracker repos both raise ``RepoUnknown``, the
     `project_tracker_key` fail-closed rule: an ambiguous short never
-    validates against the first claimant's checkout. A registry or
-    map the lookup cannot read propagates, so a broken configuration
-    answers the route's 500 instead of a silent 404.
+    validates against the first claimant's checkout. Short claimants
+    that agree on one tracker repo resolve to the first project by
+    name, like the tickets section, as does a tracker repo shared
+    across projects. A registry or map the lookup cannot read
+    propagates, so a broken configuration answers the route's 500
+    instead of a silent 404.
     """
     registered = projects.load_all()
     maps = repomaps.production_repo_maps(registered)
-    owners = [project for project in registered or () if repo in (maps.get(project.name) or {})]
-    if len(owners) != 1:
+    short_hits = []
+    for project in registered or ():
+        shorts = maps.get(project.name) or {}
+        if repo in shorts:
+            short_hits.append((project, shorts[repo]))
+    if len(short_hits) == 1:
+        project, tracker_repo = short_hits[0]
+        return project, repo, tracker_repo
+    if len(short_hits) > 1:
+        trackers = {tracker_repo for _, tracker_repo in short_hits}
+        if len(trackers) == 1:
+            ordered = sorted(short_hits, key=lambda hit: hit[0].name)
+            return ordered[0][0], repo, ordered[0][1]
         raise RepoUnknown(f"unknown timeline repo {repo!r}")
-    return owners[0], maps[owners[0].name][repo]
+    tracker_hits = []
+    for project in registered or ():
+        shorts = maps.get(project.name) or {}
+        for short, tracker_repo in shorts.items():
+            if tracker_repo == repo:
+                tracker_hits.append((project, short, tracker_repo))
+    if len(tracker_hits) == 1:
+        return tracker_hits[0]
+    if len(tracker_hits) > 1:
+        ordered = sorted(tracker_hits, key=lambda hit: (hit[0].name, hit[1]))
+        return ordered[0]
+    raise RepoUnknown(f"unknown timeline repo {repo!r}")
 
 
 class RepoUnknown(Exception):
@@ -879,22 +907,23 @@ def _first_wanted_at(rounds, wanted):
 def production_resolve(repo):
     """``(short repo, tracker repo)`` for a timeline repo, or ``RepoUnknown``.
 
-    The repo spelling is the ticket family's (like tail and peek).
-    The owning project resolves first through the registered
-    projects' repo maps, the same maps the tickets section reads, so
-    the installed service (whose working directory is outside any
-    checkout) answers for every repo the snapshot lists; then a
-    single `launch.target` validates the repo in the owning root, so
+    Either spelling resolves: the short entry name or the tracker
+    repo from the snapshot's tracker-spelled rows. The owning
+    project resolves first through the registered projects' repo
+    maps, the same maps the tickets section reads, so the installed
+    service (whose working directory is outside any checkout)
+    answers for every repo the snapshot lists; then a single
+    `launch.target` validates the short entry in the owning root, so
     a known repo with a broken clone or configuration propagates for
     the route's 500 instead of reading as the next project's miss.
     The tracker spelling comes from the owning project's own map, so
     two projects naming the same short name never collapse onto one
-    repo the way a flattened map would; the ambiguous short itself
-    reads as unknown.
+    repo the way a flattened map would; an ambiguous short for
+    different tracker repos itself reads as unknown.
     """
-    owner, tracker_repo = _owning_project(repo)
-    launch.target(owner.root, repo)
-    return repo, tracker_repo
+    owner, short_repo, tracker_repo = _owning_project(repo)
+    launch.target(owner.root, short_repo)
+    return short_repo, tracker_repo
 
 
 def _read_jsonl_rows(path):
@@ -1066,7 +1095,7 @@ def production_records(short_repo, number):
 
 
 def production_limits(short_repo):
-    """The resume budget, backoff and fix threshold for one repo.
+    """The resume budget, backoff and fix threshold for one repo (either spelling).
 
     The drive's own settings keys, read from the owning project's
     root (the same owner `production_resolve` validates), with the
@@ -1076,13 +1105,14 @@ def production_limits(short_repo):
     outside any checkout.
     """
     try:
-        owner, _tracker = _owning_project(short_repo)
+        owner, resolved_short, _tracker = _owning_project(short_repo)
     except Exception:  # noqa: BLE001 - no owner reads as defaults, never fatal
         owner = None
+        resolved_short = short_repo
     resolved = None
     if owner is not None:
         try:
-            resolved = settings.load(root=owner.root, repo=short_repo)
+            resolved = settings.load(root=owner.root, repo=resolved_short)
         except Exception:  # noqa: BLE001 - unreadable settings read as defaults
             resolved = None
     if isinstance(resolved, dict):
