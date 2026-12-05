@@ -207,6 +207,17 @@ class GuideTest(unittest.TestCase):
             with self.subTest(stale=stale):
                 self.assertNotIn(stale, flat)
 
+    def test_the_guide_keeps_the_failure_reporter_reinstall_pointer(self):
+        flat = " ".join(self.text.split())
+        for snippet in (
+            "The shipped service also starts the failure reporter through `OnFailure=`",
+            "Units installed before that reporter existed still "
+            "start passes but never report their failures",
+            "`korapy doctor` warns on the `drive-timer` row, and a reinstall fixes it",
+        ):
+            with self.subTest(snippet=snippet):
+                self.assertIn(snippet, flat)
+
     def test_the_guide_documents_the_repo_rename_verb(self):
         self.assertNotIn("There is no rename verb", self.text)
         for snippet in (
