@@ -1332,7 +1332,7 @@ fn chips_row(snapshot: &Snapshot, ascii: bool) -> Option<String> {
             continue;
         };
         let text = crate::render::clean(chip.text.as_deref().unwrap_or(""));
-        if text.is_empty() {
+        if text.trim().is_empty() {
             continue;
         }
         // The duplication only exists when the pause shows: a
@@ -6477,6 +6477,33 @@ mod tests {
         assert!(
             !line.contains(words::LOOP_FROZEN),
             "frozen names the pause once, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn a_blank_verdict_chip_stays_off_the_chip_row() {
+        // The empty-text skip is defensive: the server never sends
+        // a blank chip, but an empty, whitespace-only, or
+        // control-only verdict text must never draw a glyph with no
+        // words beside it.
+        let mut doc = fixture_doc();
+        if let Some(limits) = doc.limits.as_mut() {
+            for text in ["", "   ", "\u{7}\u{1b}"] {
+                limits.verdict.push(crate::model::VerdictChip {
+                    tone: Some("held".to_string()),
+                    text: Some(text.to_string()),
+                });
+            }
+        }
+        let line = chips_row(&doc, false).expect("verdict chips still draw");
+        let plain = chips_row(&fixture_doc(), false).expect("fixture chips a line");
+        assert_eq!(
+            line, plain,
+            "blank verdict texts add no chip, got {line:?} vs {plain:?}"
+        );
+        assert!(
+            line.contains("1 ticket held"),
+            "real chips keep their place, got {line:?}"
         );
     }
 
