@@ -758,10 +758,14 @@ def build(
     is the collected needs-you inputs (`needsyou.gather`), or the
     exception collecting them raised; None reads no decisions, never
     an error, since decisions only exist after a sync writes them.
-    `stale_s` is the registry's quiet bound in seconds, stamped on the
-    fleet header and read by the agent `status` word; None leaves the
-    key absent and the word falls back to the registry default, like
-    `project_shares`. `unit_trees` maps unit names to
+    `stale_s` is the single quiet bound in seconds for both the agent
+    `status` word and the row `command` fact, resolved once through
+    `_quiet_after_s` (an unusable value reads the registry default,
+    and the header stamps the resolved bound); None leaves the key
+    absent and both read the registry default, like `project_shares`.
+    In production `collect_kwargs` threads the same validated
+    `cfg["stale_s"]` here and into `registry.visible`, so the row and
+    the registry state agree. `unit_trees` maps unit names to
     their `units.tree_table` readings for the rows' command facts; None
     reads every row heartbeat-only, exactly as before.
     `projects_view` is the list `collect_kwargs` builds from
@@ -781,6 +785,7 @@ def build(
         header = agents = _section_error(registry_view)
     else:
         try:
+            bound = _quiet_after_s(stale_s)
             header, agents = _agents_and_header(
                 registry_view,
                 now,
@@ -788,7 +793,7 @@ def build(
                 repo_maps=repo_maps,
                 trees=unit_trees,
                 host=host,
-                quiet_after_s=_quiet_after_s(stale_s),
+                quiet_after_s=bound,
             )
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             header = agents = _section_error(exc)
@@ -804,7 +809,7 @@ def build(
             except Exception:  # noqa: BLE001 - a broken clock never breaks the header
                 header["now_iso"] = "unknown"
             if stale_s is not None:
-                header["stale_s"] = stale_s
+                header["stale_s"] = bound
     if isinstance(quota_view, Exception):
         quota = _section_error(quota_view)
     else:
