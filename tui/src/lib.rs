@@ -18,6 +18,7 @@ pub mod ledger;
 pub mod limits;
 pub mod model;
 pub mod peek;
+pub mod popup;
 pub mod render;
 pub mod saved;
 pub mod search;

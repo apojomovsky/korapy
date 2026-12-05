@@ -666,6 +666,19 @@ pub fn render_full(
 /// addressed, else the target title. Every line runs through the
 /// shared sanitiser, so agent text can never move the cursor.
 fn title_line(state: &PeekState, snapshot: Option<&Snapshot>, width: usize, ascii: bool) -> String {
+    title_line_following(state, snapshot, width, ascii, state.following)
+}
+
+/// The pane title line with an explicit follow word instead of the
+/// state's: the popup Peek of a finished agent reads held, never
+/// following for an agent that will never write again.
+fn title_line_following(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+    following: bool,
+) -> String {
     if state.shown.is_none() && state.doc.is_none() && !state.miss {
         // No ticket, or the agent left: one line names it, with no
         // title above it.
@@ -681,7 +694,7 @@ fn title_line(state: &PeekState, snapshot: Option<&Snapshot>, width: usize, asci
         .as_ref()
         .and_then(|target| row_for_target(snapshot, target));
     truncate(
-        &crate::render::clean(&title_for(state.shown.as_ref(), state.following, row)),
+        &crate::render::clean(&title_for(state.shown.as_ref(), following, row)),
         width,
         ascii,
     )
@@ -697,12 +710,29 @@ pub fn render(
     width: usize,
     ascii: bool,
 ) -> Vec<String> {
+    render_following(state, snapshot, width, ascii, state.following)
+}
+
+/// The pane text with an explicit follow word instead of the
+/// state's: the popup Peek of a finished agent passes held, so it
+/// never reads following for an agent that will never write again.
+pub fn render_following(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+    following: bool,
+) -> Vec<String> {
     if state.shown.is_none() && state.doc.is_none() && !state.miss {
-        return vec![title_line(state, snapshot, width, ascii)];
+        return vec![title_line_following(
+            state, snapshot, width, ascii, following,
+        )];
     }
     let body = body_for(state);
     let start = state.scroll.min(body.len());
-    let mut out = vec![title_line(state, snapshot, width, ascii)];
+    let mut out = vec![title_line_following(
+        state, snapshot, width, ascii, following,
+    )];
     out.extend(
         body[start..]
             .iter()

@@ -1,0 +1,24 @@
+host-1  data as of 19:42:16, 3 s old          ● Loop running, next pass in 3 min
+◆ 7 things need you (2 running, 1 waiting, 1 held).
+▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
+pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1
+┌─ Needs you (7) ─┬────────────┬───────────────────────────────────────┬───────┐
+│ KIND            │ REF        │ TITLE                                 │   AGE │
+├─────────────────┴────────────┴───────────────────────────────────────┴───────┤
+│ ◆ Decision        repo-a#38    Choose a cache layout                       · │
+│ ┏ ▲ Doctor deps:example-tool  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ │
+│ ┃Doctor deps:example-tool                                                  ┃ │
+│ ┃Why: example-tool is not installed                                        ┃ │
+│ ┃Do: install example-tool, then run `korapy doctor` again                  ┃ │
+│ ┃                                                                          ┃ │
+│ ┃Dashboard: http://127.0.0.1:8420/#/limits                                 ┃ │
+│ ┃                                                                          ┃ │
+├─┗ Enter choose  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━━┛─┤
+│ STATUS    │ REF       │ ROLE     │   AGE │ NAME         │ READING            │
+├───────────┴───────────┴──────────┴───────┼──────────────┴────────────────────┤
+│ ✕ lost      repo-a#41   worker       50m │ ✓ provider-a   ████░░░░╎░ 42% we… │
+│ ● running   repo-b#7    worker       20m │ ▲ provider-b   ████████╎░ 88% da… │
+│ ● running   repo-a#42   reviewer     30m │   provider     New starts use pr… │
+│ ✕ failed    repo-a#40   worker        1h │   github       Pacing is normal.  │
+└─ ○ 1 ended, za to unfold  +1 more ───────┴─ 3 more below ────────────────────┘
+q quit Tab panes a j/k move Enter details y yank / search : command ? help
