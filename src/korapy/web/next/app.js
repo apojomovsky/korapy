@@ -404,10 +404,10 @@ function stageAge(nowS, stamp) {
   return formatSpan(Math.max(0, Math.floor(nowS - stamp)));
 }
 
-// An epoch-millis stamp as pane words with ago: quota reads, the last
-// pass and the hold tickets all read through agent.js formatAgo, so
-// one helper owns every age wording in the shell. Never a second
-// wording beside the pane's.
+// An epoch-millis stamp as pane words with ago: the quota reads, the
+// last pass and the hold tickets below all read through agent.js
+// formatAgo, so these stamped lines share the pane's age words. Never
+// a second wording beside the pane's in this module.
 function stampAgo(stampMs, nowMs) {
   if (typeof stampMs !== "number" || typeof nowMs !== "number") {
     return "not reported";
@@ -1815,10 +1815,10 @@ function providerResetNote(window, nowMs) {
   return "Resets " + formatLimitClock(resetsAt) + " local, " + line + ".";
 }
 
-// Stamped readings share the pane's age words: quota reads, pass
-// times and ticket ages all read through stampAgo above, which
-// delegates to agent.js formatAgo. One wording helper for the whole
-// shell, so a 65-minute age reads the same beside the freshness line.
+// Stamped readings share the pane's age words: the quota reads, the
+// last pass and the hold tickets all read through stampAgo above,
+// which delegates to agent.js formatAgo. One wording helper for these
+// lines, so a 65-minute age reads the same beside the freshness line.
 function providerReadNote(info, tightest, nowMs) {
   if (info.stale) {
     if (info.stale_reason === "reader failed") {
