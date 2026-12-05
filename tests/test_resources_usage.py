@@ -261,7 +261,7 @@ class LoadUnitSamples(unittest.TestCase):
         self.assertEqual(loaded.samples[0].unit, "korapy-agent-web-3")
         self.assertEqual(loaded.excluded, 1)
 
-    def test_an_unreachable_manager_reads_as_no_units(self):
+    def test_an_unreachable_manager_reads_as_unreadable(self):
         def list_fn(prefix):
             from korapy import units
 
@@ -270,7 +270,39 @@ class LoadUnitSamples(unittest.TestCase):
         loaded = resourcedoctor.load_unit_samples(
             ("korapy-agent-",), {}, list_fn=list_fn, run=lambda argv: None, now=NOW
         )
-        self.assertEqual(loaded, resourcedoctor.UnitSamples(samples=(), excluded=0))
+        self.assertIsNone(loaded)
+
+    def test_a_reachable_prefix_still_samples_when_another_is_down(self):
+        from korapy import units
+
+        entries = {
+            "other-web-3": {
+                "id": "other-web-3",
+                "role": "worker",
+                "started_at": NOW - 3600.0,
+            }
+        }
+
+        def list_fn(prefix):
+            if prefix == "korapy-agent-":
+                raise units.Unreachable("no bus")
+            return [("other-web-3", "active", "")]
+
+        def run(argv):
+            return dump(show())
+
+        loaded = resourcedoctor.load_unit_samples(
+            ("korapy-agent-", "other-"),
+            entries,
+            list_fn=list_fn,
+            run=run,
+            now=NOW,
+        )
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(len(loaded.samples), 1)
+        self.assertEqual(loaded.samples[0].unit, "other-web-3")
+        self.assertEqual(loaded.excluded, 0)
 
 
 class UsageRow(unittest.TestCase):
