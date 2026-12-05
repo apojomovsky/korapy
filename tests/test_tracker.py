@@ -1316,6 +1316,22 @@ class PacerPriorityTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(budget.spent, 1)
 
+    def test_budget_wrapper_passes_graphql_through_when_terminal_lacks_priority(self):
+        from korapy import trackers
+
+        calls = []
+
+        def terminal(args):
+            calls.append(list(args))
+            return "ok"
+
+        budget = trackers.RestBudget(10)
+        wrapped = budget.wrap(terminal)
+        out = wrapped(["api", "graphql", "-f", "query={x}"], priority="agent")
+        self.assertEqual(out, "ok")
+        self.assertEqual(calls, [["api", "graphql", "-f", "query={x}"]])
+        self.assertEqual(budget.spent, 0)
+
 
 class DecisionRecordTest(unittest.TestCase):
     """The fake Tracker records both decision-seam calls."""

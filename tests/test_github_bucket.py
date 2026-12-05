@@ -144,6 +144,16 @@ class LoopShareRefusalTest(unittest.TestCase):
             self.assertEqual(caught.exception.kind, "unavailable")
             self.assertIn("loop share exhausted", str(caught.exception))
 
+    def test_loop_wait_timeout_omits_the_loop_share_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp, capacity=2.0, max_wait_s=0.0)
+            pacer.cooldown(60.0)
+            with self.assertRaises(gh.GhError) as caught:
+                pacer.acquire(cost=1.0, resource="core")
+            self.assertEqual(caught.exception.kind, "unavailable")
+            self.assertIn("retry later", str(caught.exception))
+            self.assertNotIn("loop share exhausted", str(caught.exception))
+
 
 class BucketLevelsTest(unittest.TestCase):
     def write(self, tmp, raw):
