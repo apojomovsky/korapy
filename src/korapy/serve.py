@@ -1489,11 +1489,14 @@ class _Handler(BaseHTTPRequestHandler):
         and `?number=` the ticket; both are required and the number
         must be a positive integer, the tail route's rule, so the
         caller knows its request is not what it asked. An unknown repo
-        or a ticket no source knows answers the usual 404 shape; a
-        source outage with a local trace degrades the steps to
-        unknown instead of failing, while an outage with no local
-        trace at all answers the generic 500 body with the detail on
-        stderr, the board route's pattern.
+        answers 404 `unknown repo` and a ticket no source knows
+        answers 404 `unknown ticket`, so the caller can tell a bad
+        name from a missing ticket; a settings or launch failure
+        answers the generic 500 body with the cause on stderr, the
+        board route's pattern, never a silent 404. A source outage
+        with a local trace degrades the steps to unknown instead of
+        failing, while an outage with no local trace at all answers
+        the generic 500 body the same way.
         """
         query = self._query()
         repo = query.get("repo") or None
@@ -1512,11 +1515,15 @@ class _Handler(BaseHTTPRequestHandler):
         now = self.server_state.clock()
         try:
             bundle = self.server_state.timeline_bundle(repo, number)
-        except (timeline.RepoUnknown, timeline.TicketUnknown):
-            self._send_json(404, {"error": "not found"})
+        except timeline.RepoUnknown:
+            self._send_json(404, {"error": "unknown repo"})
             return
-        except (launch.LaunchError, settings.SettingsError):
-            self._send_json(404, {"error": "not found"})
+        except timeline.TicketUnknown:
+            self._send_json(404, {"error": "unknown ticket"})
+            return
+        except (launch.LaunchError, settings.SettingsError) as exc:
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+            self._send_json(500, {"error": "timeline unavailable"})
             return
         except Exception as exc:  # noqa: BLE001 - a request never drops the connection
             print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
