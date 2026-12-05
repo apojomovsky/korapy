@@ -3039,14 +3039,14 @@ def backfill_config_for_pass(registered, driven, host=None):
             continue
         try:
             configs[project.name] = backfill.resolve_config(root=project.root)
-        except (backfill.BackfillError, settings.SettingsError) as problem:
+        except (backfill.BackfillError, settings.SettingsError, paths.PathError) as problem:
             return None, f"project {project.name}: {problem}"
     if not configs:
         try:
             if host is None:
                 return backfill.resolve_config(), None
             return backfill.resolve_config(host), None
-        except (backfill.BackfillError, settings.SettingsError) as problem:
+        except (backfill.BackfillError, settings.SettingsError, paths.PathError) as problem:
             return None, str(problem)
     found = set(configs.values())
     if len(found) != 1:
@@ -9396,14 +9396,24 @@ def plan_backfill_preview(
         config=config,
         used_today=used_today,
     )
-    lines = [
-        f"backfill: preview: would release {ticket.repo}#{ticket.number} "
-        f"class {ticket.priority} "
-        f"with {backfill.release_room(free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0))} "
-        f"release room ({free_slots.get(ticket.project, 0)} free slots "
-        f"minus {proceeding.get(ticket.project, 0)} proceeding rows)"
-        for ticket in found.picked
-    ]
+    lines = []
+    released_here: dict = {}
+    for ticket in found.picked:
+        already = released_here.get(ticket.project, 0)
+        released_here[ticket.project] = already + 1
+        room = (
+            backfill.release_room(
+                free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0)
+            )
+            - already
+        )
+        lines.append(
+            f"backfill: preview: would release {ticket.repo}#{ticket.number} "
+            f"class {ticket.priority} "
+            f"with {room} "
+            f"release room ({free_slots.get(ticket.project, 0)} free slots "
+            f"minus {proceeding.get(ticket.project, 0)} proceeding rows)"
+        )
     lines.append(
         backfill.summary_line(
             found,
@@ -9517,6 +9527,7 @@ def run_backfill(
         summarize(0)
         return 0
     released = 0
+    released_here: dict = {}
     for ticket in found.picked:
         try:
             tracker = tracker_factory(ticket.repo)
@@ -9526,6 +9537,7 @@ def run_backfill(
                 file=err,
             )
             continue
+        already = released_here.get(ticket.project, 0)
         try:
             outcome = backfill.release(
                 tracker,
@@ -9534,6 +9546,7 @@ def run_backfill(
                 hold_label=ticket.hold or hold_label,
                 free_slots=free_slots.get(ticket.project, 0),
                 proceeding=proceeding.get(ticket.project, 0),
+                released_here=already,
             )
         except (iface.TrackerError, ValueError) as problem:
             print(
@@ -9544,9 +9557,16 @@ def run_backfill(
         if outcome != "released":
             continue
         released += 1
+        released_here[ticket.project] = already + 1
+        room = (
+            backfill.release_room(
+                free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0)
+            )
+            - already
+        )
         print(
             f"backfill: released {ticket.repo}#{ticket.number} "
-            f"with {backfill.release_room(free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0))} "
+            f"with {room} "
             f"release room ({free_slots.get(ticket.project, 0)} free slots "
             f"minus {proceeding.get(ticket.project, 0)} proceeding rows)",
             file=out,
@@ -9558,9 +9578,7 @@ def run_backfill(
                 "project": ticket.project,
                 "free": free_slots.get(ticket.project, 0),
                 "proceeding": proceeding.get(ticket.project, 0),
-                "room": backfill.release_room(
-                    free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0)
-                ),
+                "room": room,
                 "at": now,
             }
         )
