@@ -100,8 +100,9 @@ appends there.
 
 With no `[resources.host]` table nothing is enforced: launches set no
 slice or limit properties, and `doctor` warns that host limits are
-unset while more than one project is registered (a single project
-with no contention stays ok). Once the table is set, every launch is charged by its role and
+unset while more than one project is registered (with one or no
+project registered it stays ok). Once the table is set, every launch
+is charged by its role and
 the kernel enforces the limits through nested slices (`korapy.slice`,
 then `korapy-<project>.slice`) with the agent unit under them. The
 host table needs all three dimensions; a missing dimension in a role

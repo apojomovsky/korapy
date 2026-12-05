@@ -59,7 +59,10 @@ class PaletteFocusRing(unittest.TestCase):
         self.assertIsNotNone(match, "the field draws a ring around the focused input")
         assert match is not None
         self.assertIn("outline: 2px solid var(--focus)", match.group(1))
-        self.assertIn("outline-offset: 2px", match.group(1))
+        # The field is a flush child of `.palette`, which sets
+        # `overflow: hidden`: an outward offset would clip on the
+        # top/left/right, so the ring draws inset.
+        self.assertIn("outline-offset: -2px", match.group(1))
 
     def test_input_keeps_its_borderless_field_look(self):
         css = next_text("components.css")

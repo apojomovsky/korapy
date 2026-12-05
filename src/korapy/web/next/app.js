@@ -27,7 +27,6 @@ import {
   ACTIVITY_CAP,
   ACTIVITY_LIMIT_MAX,
   ACTIVITY_PAGE,
-  POLL_MS,
   TOKEN_KEY,
   capActivity,
   forgetToken,
@@ -164,9 +163,11 @@ const logState = {
 // number; only the latest number may write state.
 let logLoadSeq = 0;
 
-// The timeline generation: polls reset a ready timeline to idle while
-// its detail stays open, so two activity fetches for one ticket can
-// overlap. Each fetch takes the next number; only the latest may write.
+// The timeline generation: revisiting a ticket restarts its fetch,
+// so two fetches for one key can overlap (A, then B, then back to
+// A starts a second A fetch while the first is still in flight).
+// Each fetch takes the next number; only the latest may write, so
+// the stale first answer never overwrites the fresh one.
 let timelineSeq = 0;
 
 function textEl(tag, text) {

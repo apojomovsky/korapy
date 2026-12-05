@@ -546,6 +546,10 @@ class BusyCommandTest(unittest.TestCase):
         got = reg.busy_command(procs, 900, prev=(100.0, T0 - 300), now=T0, stale_s=600)
         self.assertEqual(got, {"name": "make check", "age_s": 2000, "pid": 101})
 
+    def test_cpu_advance_at_exactly_the_stale_window_reads_idle(self):
+        procs = [self.proc(2000, cpu_s=300.0)]
+        self.assertIsNone(reg.busy_command(procs, 900, prev=(100.0, T0 - 600), now=T0, stale_s=600))
+
     def test_cpu_advance_without_a_bound_keeps_any_age_sample(self):
         procs = [self.proc(2000, cpu_s=300.0)]
         got = reg.busy_command(procs, 900, prev=(100.0, T0 - 3600), now=T0)
