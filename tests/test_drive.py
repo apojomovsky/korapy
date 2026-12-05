@@ -2310,6 +2310,31 @@ class ReclaimSweepTest(unittest.TestCase):
             f"no reappeared-worktree keep: {outcome.kept}",
         )
 
+    def test_sweep_keeps_rows_when_the_apply_listing_fails(self):
+        target = self.old_build_dir()
+        listing_calls = []
+
+        def list_worktrees(root, setting):
+            listing_calls.append(1)
+            if len(listing_calls) == 1:
+                return empty_listing()
+            return argparse.Namespace(pairs=(), mains=(), notes=(), failed=True)
+
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[finished_entry("acme", 1102)],
+            list_worktrees=list_worktrees,
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+        self.assertEqual(len(listing_calls), 2)
+        self.assertTrue(
+            any("worktree listing failed" in reason for _path, reason in outcome.kept),
+            f"no failed-listing keep: {outcome.kept}",
+        )
+
     def test_sweep_apply_with_unreadable_registry_reread_keeps_everything(self):
         target = self.old_build_dir()
         outcome, removed, _seen = self.sweep(
