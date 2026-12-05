@@ -183,7 +183,8 @@ def check_row(setup: MergeSetup) -> MergeRow:
 
     Never fails: a missing driver only falls back to the line merge,
     and a missing rerere or routing only loses automatic resolutions,
-    so every gap warns naming `make setup-hooks`.
+    so every gap warns; routing gaps name the version-control restore
+    first, every fix runs `make setup-hooks`.
     """
     gaps = problems(setup)
     if not gaps:
