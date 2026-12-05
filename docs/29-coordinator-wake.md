@@ -399,12 +399,14 @@ Order per violated invariant past grace: self-heal first (in-process,
 no agent, only where the row names a heal), then a wake whose verdict
 and brief carry the violated invariants with their evidence and whose
 prompt is generated from them (T4), then one notification through the
-notifier's per-key regime (doc 24 section 2) when the violation is
+notifier's per-key regime (doc 24 section 2, with the
+`notify.min_interval_s` floor in section 3) when the violation is
 still present after `escalate_after_s`. Dedup is split: the evaluator
 owns the episode (once per day per invariant for `day_cap`, one open
 violation otherwise), and repeat suppression inside an open episode is
-the notifier's own per-key regime (doc 24 section 2), which the wake
-calls instead of re-notifying. A cleared invariant sends the
+the notifier's own per-key regime (doc 24 section 2, with the
+`notify.min_interval_s` floor in section 3), which the wake calls
+instead of re-notifying. A cleared invariant sends the
 notifier's recovery line and is forgotten; a re-appearing cause starts
 a new episode.
 
