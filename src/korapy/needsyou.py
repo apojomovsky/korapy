@@ -133,9 +133,12 @@ def parse_options(*texts):
     words with the `(recommended)` marker removed and control bytes
     stripped through `clean_text`; `number` is the written number.
     A line with no option text lists nothing and is reported, so one
-    empty line can never ship an empty option. At most `MAX_OPTIONS`
-    options list: extras drop out and the drop is reported. The first
-    `(recommended)` marker wins; each extra marker is reported.
+    empty line can never ship an empty option. A repeated number
+    lists nothing and is reported, so the first writing wins and a
+    typo never ships two options numbered the same. At most
+    `MAX_OPTIONS` options list: extras drop out and the drop is
+    reported. The first `(recommended)` marker wins; each extra
+    marker is reported.
     `problems` names each report; a clean block reads no problems.
     """
     seen = []
@@ -149,6 +152,7 @@ def parse_options(*texts):
         problems = []
         winners = 0
         valid = 0
+        used = set()
         for index, line in enumerate(lines, 1):
             match = _OPTION_LINE.match(line)
             if match is None:
@@ -160,6 +164,10 @@ def parse_options(*texts):
             if not words:
                 problems.append(f"option {number} has no text; ignored")
                 continue
+            if number in used:
+                problems.append(f"option {number} repeats an earlier number; ignored")
+                continue
+            used.add(number)
             valid += 1
             if valid > MAX_OPTIONS:
                 continue
