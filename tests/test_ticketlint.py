@@ -9,6 +9,7 @@ open-ticket list from a temp board store. No network, no real state.
 """
 
 import argparse
+import inspect
 import io
 import json
 import os
@@ -424,6 +425,15 @@ class R4Acceptance(unittest.TestCase):
         found = findings_for(body)
         self.assertIn("R4", found)
         self.assertIn("acceptance", found["R4"].detail.lower())
+
+
+class ProseReadsThroughProse(unittest.TestCase):
+    def test_body_prose_comes_from_the_neutral_reader(self):
+        source = inspect.getsource(ticketlint)
+        self.assertIn("prose.body_text_outside_code", source)
+        self.assertIn("prose.split_outside_fences", source)
+        self.assertNotIn("gh.split_outside_fences", source)
+        self.assertNotIn("gh.body_text_outside_code", source)
 
 
 class R5Pickup(unittest.TestCase):
