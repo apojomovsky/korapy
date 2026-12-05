@@ -306,12 +306,17 @@ class NextAgentSourceDiscipline(unittest.TestCase):
         from tests.test_web_next import function_body
 
         app = next_text("app.js")
+        agent = next_text("agent.js")
         # One wording resolver in the shell: the pane's age words.
         # A stamped line quoting a second wording must fail here.
         self.assertNotIn("formatStampAge", app)
         self.assertNotIn("coexist by decision", app)
-        bridge = function_body(app, "stampAgo")
+        self.assertNotIn("function stampAgo(", app)
+        bridge = function_body(agent, "stampAgo")
         self.assertIn("formatAgo(", bridge)
+        self.assertIn('"not reported"', bridge)
+        self.assertIn("Math.max(0,", bridge)
+        self.assertIn("stampAgo", app)
         note = function_body(app, "providerReadNote")
         self.assertIn("stampAgo(readAt, nowMs)", note)
         self.assertIn("last pass ", app)

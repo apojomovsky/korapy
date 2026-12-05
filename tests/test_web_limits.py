@@ -887,7 +887,7 @@ class LimitsViewSource(unittest.TestCase):
         self.assertNotIn("formatAge", names)
         agent = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', app)
         self.assertTrue(agent, "app.js imports from ./agent.js")
-        self.assertIn("formatAgo", " ".join(agent))
+        self.assertIn("stampAgo", " ".join(agent))
 
     def test_poll_rerender_never_steals_focus(self):
         app = next_text("app.js")

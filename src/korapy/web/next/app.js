@@ -14,10 +14,10 @@ import { PROJECT_MODES, STAGES, STUCK_AFTER_S } from "./words.js";
 import {
   buildAgentPane,
   findAgent,
-  formatAgo,
   formatSpan,
   renderUnknownPane,
   rowStatus,
+  stampAgo,
   stopPeek,
   ticketRefOf,
   updateAgentPane,
@@ -402,17 +402,6 @@ function stageAge(nowS, stamp) {
     return null;
   }
   return formatSpan(Math.max(0, Math.floor(nowS - stamp)));
-}
-
-// An epoch-millis stamp as pane words with ago: the quota reads, the
-// last pass and the hold tickets below all read through agent.js
-// formatAgo, so these stamped lines share the pane's age words. Never
-// a second wording beside the pane's in this module.
-function stampAgo(stampMs, nowMs) {
-  if (typeof stampMs !== "number" || typeof nowMs !== "number") {
-    return "not reported";
-  }
-  return formatAgo(Math.max(0, Math.round((nowMs - stampMs) / 1000)));
 }
 
 function renderFreshness() {
@@ -1829,10 +1818,7 @@ function providerResetNote(window, nowMs) {
   return "Resets " + formatLimitClock(resetsAt) + " local, " + line + ".";
 }
 
-// Stamped readings share the pane's age words: the quota reads, the
-// last pass and the hold tickets all read through stampAgo above,
-// which delegates to agent.js formatAgo. One wording helper for these
-// lines, so a 65-minute age reads the same beside the freshness line.
+// Stamped readings share the pane age words through agent.js stampAgo.
 function providerReadNote(info, tightest, nowMs) {
   if (info.stale) {
     if (info.stale_reason === "reader failed") {
