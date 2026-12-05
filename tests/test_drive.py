@@ -2230,6 +2230,102 @@ class ReclaimSweepTest(unittest.TestCase):
         self.assertFalse(os.path.exists(target))
         self.assertEqual(len(seen), 1)
 
+    def test_sweep_keeps_a_row_whose_ticket_went_live_before_apply(self):
+        target = self.old_build_dir()
+        live_calls = []
+
+        def live_fn():
+            live_calls.append(1)
+            return {("acme", 1102)}
+
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[finished_entry("acme", 1102)],
+            live=set(),
+            live_fn=live_fn,
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+        self.assertEqual(live_calls, [1])
+        self.assertTrue(
+            any("live unit" in reason for _path, reason in outcome.kept),
+            f"no live-unit keep: {outcome.kept}",
+        )
+
+    def test_sweep_keeps_a_row_whose_entry_reopened_before_apply(self):
+        target = self.old_build_dir()
+        entries_calls = []
+
+        def entries_fn():
+            entries_calls.append(1)
+            return [
+                {
+                    "id": "agent-acme-1102",
+                    "started_at": NOW - 10,
+                    "last_seen": NOW,
+                    "ticket": {"repo": "acme", "number": 1102},
+                }
+            ]
+
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[finished_entry("acme", 1102)],
+            entries_fn=entries_fn,
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+        self.assertEqual(entries_calls, [1])
+        self.assertTrue(
+            any("still open" in reason for _path, reason in outcome.kept),
+            f"no still-open keep: {outcome.kept}",
+        )
+
+    def test_sweep_keeps_a_row_whose_worktree_reappeared_before_apply(self):
+        target = self.old_build_dir()
+        wt_path = os.path.join(self.tmp.name, "1102-slug")
+        listing_calls = []
+
+        def list_worktrees(root, setting):
+            listing_calls.append(1)
+            if len(listing_calls) == 1:
+                return empty_listing()
+            return argparse.Namespace(pairs=((wt_path, "acme"),), mains=(), notes=(), failed=False)
+
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[],
+            list_worktrees=list_worktrees,
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+        self.assertEqual(len(listing_calls), 2)
+        self.assertTrue(
+            any("no registry entry" in reason for _path, reason in outcome.kept),
+            f"no reappeared-worktree keep: {outcome.kept}",
+        )
+
+    def test_sweep_apply_with_unreadable_registry_reread_keeps_everything(self):
+        target = self.old_build_dir()
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[finished_entry("acme", 1102)],
+            entries_fn=lambda: None,
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+        self.assertTrue(
+            any("unreadable at apply" in reason for _path, reason in outcome.kept),
+            f"no unreadable-reread keep: {outcome.kept}",
+        )
+
     def test_bound_applies_largest_first(self):
         big = self.old_build_dir("build-1102-big", size=512)
         small = self.old_build_dir("build-1103-small", size=64)
