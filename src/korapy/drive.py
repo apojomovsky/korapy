@@ -1981,15 +1981,14 @@ def reprompt_missing_reviews(
             continue
         try:
             resume(repo, number, tgt, message, expect_session=os.path.dirname(mark))
+        except launch.SessionChangedError:
+            outcomes[key] = "refused: the reviewer session changed"
+            print(
+                f"{repo}#{number}: review reprompt refused (the reviewer session changed), skipped",
+                file=stream,
+            )
+            continue
         except Exception as err:
-            if "the reviewer session changed" in str(err):
-                outcomes[key] = "refused: the reviewer session changed"
-                print(
-                    f"{repo}#{number}: review reprompt refused "
-                    "(the reviewer session changed), skipped",
-                    file=stream,
-                )
-                continue
             outcomes[key] = f"refused: resume refused ({err})"
             print(
                 f"{repo}#{number}: review reprompt refused (resume refused ({err})), skipped",

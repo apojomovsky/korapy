@@ -2415,7 +2415,32 @@ class PinnedResumeTest(OpsCase):
         before = len(self.system.started)
         with mock.patch.object(runtimes, "get", return_value=ResumableAdapter()):
             with mock.patch.object(launch, "_newest", side_effect=[pinned, rival]):
-                with self.assertRaisesRegex(launch.LaunchError, "reviewer session changed"):
+                with self.assertRaisesRegex(launch.SessionChangedError, "reviewer session changed"):
+                    launch.resume(
+                        self.target("lib"),
+                        5,
+                        "keep going",
+                        role="reviewer",
+                        hold_reason_fn=_free_hold,
+                        list_fn=self.system.list_fn,
+                        usage=roomy,
+                        host_ledger_fn=self.system.host_ledger_fn,
+                        run=self.system.run,
+                        expect_session=pinned,
+                    )
+        self.assertEqual(len(self.system.started), before)
+
+    def test_a_pinned_resume_refuses_before_the_lock(self):
+        class ResumableAdapter(FakeAdapter):
+            def resume_handle(self, session_dir):
+                return "handle-1"
+
+        pinned = self.start_reviewer()
+        rival = pinned + "-rival"
+        before = len(self.system.started)
+        with mock.patch.object(runtimes, "get", return_value=ResumableAdapter()):
+            with mock.patch.object(launch, "_newest", side_effect=[rival, pinned]):
+                with self.assertRaises(launch.SessionChangedError):
                     launch.resume(
                         self.target("lib"),
                         5,
