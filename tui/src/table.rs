@@ -14,7 +14,8 @@
 //! mirrors every box and glyph character one for one (tested to
 //! stay pure ASCII).
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// The display width of a string in terminal columns.
 pub fn display_width(text: &str) -> usize {
@@ -67,9 +68,11 @@ pub fn cut_mark(ascii: bool) -> char {
 /// at the start for [`Cut::Left`]. Widths count display columns,
 /// not characters: a
 /// wide character that would overflow the last column is dropped
-/// whole, and a combining mark rides with its base character (it
-/// takes no column of its own). [`Cut::Right`] keeps the start for
-/// titles, [`Cut::Left`] keeps the end for refs.
+/// whole. Cuts land on extended grapheme cluster boundaries: a
+/// flag pair, a joiner sequence, a base with its variation selector
+/// or combining marks keeps or drops whole, so a tight cut never
+/// orphans half a flag or a bare base. [`Cut::Right`] keeps the
+/// start for titles, [`Cut::Left`] keeps the end for refs.
 pub fn truncate(text: &str, max: usize, cut: Cut, ascii: bool) -> String {
     let text = crate::render::clean(text);
     if display_width(text.as_str()) <= max {
@@ -83,17 +86,19 @@ pub fn truncate(text: &str, max: usize, cut: Cut, ascii: bool) -> String {
         return mark.to_string();
     }
     // The budget check measures the kept string whole
-    // (`display_width`), never a per-character sum: an emoji with a
+    // (`display_width`), never a per-cluster sum: an emoji with a
     // variation selector or a zero-width joiner counts what the
     // terminal shows (⚠️ two columns, the family one grapheme two
     // columns), so the cut never splits one or drifts the edge.
+    // Iteration rides extended grapheme clusters, so a flag pair, a
+    // joiner sequence or a base with its marks keeps or drops whole.
     match cut {
         Cut::Right => {
             let mut out = String::new();
-            for ch in text.chars() {
-                out.push(ch);
+            for cluster in text.graphemes(true) {
+                out.push_str(cluster);
                 if display_width(out.as_str()) > max - 1 {
-                    out.pop();
+                    out.truncate(out.len() - cluster.len());
                     break;
                 }
             }
@@ -101,28 +106,15 @@ pub fn truncate(text: &str, max: usize, cut: Cut, ascii: bool) -> String {
             out
         }
         Cut::Left => {
-            let chars: Vec<char> = text.chars().collect();
-            // Zero-width characters wait here until the base they ride
-            // keeps: a cut never orphans a mark onto the cut marker,
-            // and a variation selector or joiner never parts from its
-            // base. The budget check measures the whole candidate, so
-            // a multi-character emoji keeps or drops whole.
-            let mut pending = String::new();
             let mut out = String::new();
-            for &ch in chars.iter().rev() {
-                if UnicodeWidthChar::width(ch).unwrap_or(0) == 0 {
-                    pending.insert(0, ch);
-                    continue;
-                }
-                let mut candidate = String::new();
-                candidate.push(ch);
-                candidate.push_str(&pending);
+            for cluster in text.graphemes(true).rev() {
+                let mut candidate = String::with_capacity(cluster.len() + out.len());
+                candidate.push_str(cluster);
                 candidate.push_str(&out);
                 if display_width(candidate.as_str()) > max - 1 {
                     break;
                 }
                 out = candidate;
-                pending.clear();
             }
             let mut kept = mark.to_string();
             kept.push_str(&out);
@@ -368,62 +360,31 @@ fn overlay_label(
     prefix.push_str(&kept);
     prefix.push(' ');
     let span = display_width(prefix.as_str()).min(available);
-    // Drain whole grapheme-ish units (a base with its trailing
-    // zero-width marks, extended past a joiner) up to `span`
-    // columns, measured whole. A unit straddling the boundary stays
-    // put (an earlier wide label can spill into this segment);
-    // `taken` then lands short of `span` and the insert below covers
-    // exactly what was drained, so the right edge never moves.
+    // Drain whole extended grapheme clusters (a flag pair, a
+    // joiner sequence, a base with its marks) up to `span` columns,
+    // measured whole. A cluster straddling the boundary stays put
+    // (an earlier wide label can spill into this segment); `taken`
+    // then lands short of `span` and the insert below covers exactly
+    // what was drained, so the right edge never moves.
+    let window: String = line[start..limit].iter().collect();
     let mut end = start;
     let mut drained = String::new();
-    while end < limit {
-        let mut unit = String::new();
-        unit.push(line[end]);
-        end += 1;
-        while end < limit && UnicodeWidthChar::width(line[end]).unwrap_or(0) == 0 {
-            unit.push(line[end]);
-            end += 1;
-        }
-        while unit.ends_with('\u{200D}') && end < limit {
-            unit.push(line[end]);
-            end += 1;
-            while end < limit && UnicodeWidthChar::width(line[end]).unwrap_or(0) == 0 {
-                unit.push(line[end]);
-                end += 1;
-            }
-        }
+    for cluster in window.graphemes(true) {
         let mut tentative = drained.clone();
-        tentative.push_str(&unit);
+        tentative.push_str(cluster);
         if display_width(tentative.as_str()) > span {
-            end -= unit.chars().count();
             break;
         }
         drained = tentative;
+        end += cluster.chars().count();
     }
     let taken = display_width(drained.as_str());
-    // Keep whole units of the prefix up to what was drained, so a
-    // short drain never splits the label's own emoji.
-    let chars: Vec<char> = prefix.chars().collect();
-    let mut i = 0usize;
+    // Keep whole clusters of the prefix up to what was drained,
+    // so a short drain never splits the label's own emoji.
     let mut piece = String::new();
-    while i < chars.len() {
-        let mut unit = String::new();
-        unit.push(chars[i]);
-        i += 1;
-        while i < chars.len() && UnicodeWidthChar::width(chars[i]).unwrap_or(0) == 0 {
-            unit.push(chars[i]);
-            i += 1;
-        }
-        while unit.ends_with('\u{200D}') && i < chars.len() {
-            unit.push(chars[i]);
-            i += 1;
-            while i < chars.len() && UnicodeWidthChar::width(chars[i]).unwrap_or(0) == 0 {
-                unit.push(chars[i]);
-                i += 1;
-            }
-        }
+    for cluster in prefix.graphemes(true) {
         let mut tentative = piece.clone();
-        tentative.push_str(&unit);
+        tentative.push_str(cluster);
         if display_width(tentative.as_str()) > taken {
             break;
         }
@@ -981,6 +942,7 @@ pub fn to_ascii(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthChar;
 
     /// The Needs-you-shaped columns the sweep tests fit: KIND and
     /// REF drop before TITLE, AGE drops first of all.
@@ -1142,6 +1104,108 @@ mod tests {
         assert_eq!(truncate("", 0, Cut::Right, false).as_str(), "");
         assert_eq!(truncate("abc", 1, Cut::Right, false).as_str(), "…");
         assert_eq!(truncate("abc", 1, Cut::Right, true).as_str(), "~");
+    }
+
+    #[test]
+    fn truncate_cuts_on_grapheme_cluster_boundaries() {
+        // Ticket 1422: a tight cut once split a flag pair (`ab🇺…`,
+        // `…🇸🇯🇵`), orphaned a joiner (`👨‍…`) or dropped a variation
+        // selector's base bare. Every cut below lands on an extended
+        // grapheme cluster boundary: one sample per cluster class,
+        // every width from 1 to the string's own width, both cuts,
+        // both markers.
+        let samples = [
+            "ab\u{1F1FA}\u{1F1F8}cd",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} family",
+            "\u{1F44B}\u{1F3FD} hi",
+            "a\u{26A0}\u{FE0F}b",
+            "ae\u{301}b",
+        ];
+        for sample in samples {
+            let clusters: Vec<&str> = sample.graphemes(true).collect();
+            assert!(
+                clusters.len() < sample.chars().count(),
+                "{sample:?} needs a multi-character cluster to cut through"
+            );
+            let width = display_width(sample);
+            for ascii in [false, true] {
+                let mark = if ascii { '~' } else { '…' };
+                for max in 1..=width {
+                    for cut in [Cut::Right, Cut::Left] {
+                        let kept = truncate(sample, max, cut, ascii);
+                        if width <= max {
+                            assert_eq!(kept.as_str(), sample, "a fit is untouched");
+                            continue;
+                        }
+                        // Whole clusters only: the kept content is a
+                        // prefix (Right) or a suffix (Left) ending on
+                        // a cluster boundary, never mid-cluster.
+                        let (content, kept_count) = match cut {
+                            Cut::Right => {
+                                assert!(kept.ends_with(mark), "{sample:?} max {max}");
+                                let content = kept.strip_suffix(mark).unwrap();
+                                let mut prefix = String::new();
+                                let mut count = 0usize;
+                                for cluster in &clusters {
+                                    if prefix.as_str() == content {
+                                        break;
+                                    }
+                                    prefix.push_str(cluster);
+                                    count += 1;
+                                }
+                                assert_eq!(
+                                    prefix.as_str(),
+                                    content,
+                                    "{sample:?} max {max} {cut:?} splits {kept:?}"
+                                );
+                                (content, count)
+                            }
+                            Cut::Left => {
+                                assert!(kept.starts_with(mark), "{sample:?} max {max}");
+                                let content = kept.strip_prefix(mark).unwrap();
+                                let mut suffix = String::new();
+                                let mut count = 0usize;
+                                for cluster in clusters.iter().rev() {
+                                    if suffix.as_str() == content {
+                                        break;
+                                    }
+                                    let mut next = String::from(*cluster);
+                                    next.push_str(&suffix);
+                                    suffix = next;
+                                    count += 1;
+                                }
+                                assert_eq!(
+                                    suffix.as_str(),
+                                    content,
+                                    "{sample:?} max {max} {cut:?} splits {kept:?}"
+                                );
+                                (content, count)
+                            }
+                        };
+                        // The width stays exact: the cut fills its
+                        // budget, and only a whole cluster that cannot
+                        // fit leaves a gap short of it.
+                        assert!(
+                            display_width(kept.as_str()) <= max,
+                            "{sample:?} max {max} overflows {kept:?}"
+                        );
+                        let next = match cut {
+                            Cut::Right => clusters.get(kept_count),
+                            Cut::Left => clusters
+                                .len()
+                                .checked_sub(kept_count + 1)
+                                .and_then(|i| clusters.get(i)),
+                        };
+                        if let Some(next) = next {
+                            assert!(
+                                display_width(content) + display_width(next) > max - 1,
+                                "{sample:?} max {max} drops fittable {next:?} in {kept:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
