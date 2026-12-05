@@ -281,8 +281,9 @@ class LoadGate(unittest.TestCase):
     """No fresh agent starts while the host load sits above the factor.
 
     Pure over plain readings: the one-minute load per cpu, the factor,
-    and a described request. Unknown load never blocks; an unusable
-    factor is a configuration error, never a silent pass.
+    and a described request. Unknown load never blocks, even from a
+    sensor that stays blind: a dead reader must not stop the fleet.
+    An unusable factor is a configuration error, never a silent pass.
     """
 
     def test_a_quiet_host_starts(self):
