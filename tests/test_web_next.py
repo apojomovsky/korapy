@@ -324,10 +324,14 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIn("showToken(", app)
 
     def test_poll_cadence_has_a_single_resolver(self):
+        # The cadence resolves once in ../api.js (BACKOFF_MS/nextDelay):
+        # the shell schedules through nextDelay, so a POLL_MS import
+        # here would be dead code, and a local constant a second resolver.
         app = next_bytes("app.js").decode("utf-8")
         imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
         self.assertTrue(imports, "app.js imports from ../api.js")
-        self.assertIn("POLL_MS", " ".join(imports))
+        self.assertIn("nextDelay", " ".join(imports))
+        self.assertNotIn("POLL_MS", " ".join(imports))
         self.assertIsNone(re.search(r"(const|let|var)\s+POLL_MS\s*=", app))
         self.assertIsNone(re.search(r"POLL_MS\s*=\s*\d+", app))
 
