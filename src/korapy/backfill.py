@@ -246,22 +246,45 @@ def resolve_config(resolved=None, root=None) -> BackfillConfig:
     """The one resolver for the backfill configuration of one project.
 
     The same layers in the same order for every caller: the host
-    config first, then the given project's ops root (`settings.load`
-    with `root`), so the ops root's shared tables win over the host
-    and the pass, the plan preview, `why` and `doctor` all read what
-    the pass would act on. `root=None` reads the host layer only.
-    `resolved` is an already-loaded settings object for those layers
-    (None loads it here, positionally or by keyword); a `[[repo]]`
-    entry setting one of the keys raises BackfillError, since the
-    pass resolves per project and never reads the repo layer. Raises
-    BackfillError naming the bad value; a broken settings file
-    raises settings.SettingsError from the load.
+    config first, then the given project's ops root, so the ops
+    root's shared tables win over the host and the pass, the plan
+    preview, `why` and `doctor` all read what the pass would act on.
+    `root=None` reads the host layer only. `resolved` is an
+    already-loaded settings object for those layers (None resolves it
+    here, positionally or by keyword); a `[[repo]]` entry setting one
+    of the keys raises BackfillError, since the pass resolves per
+    project and never reads the repo layer. With a root the host and
+    project tables are read once and every layer resolves from that
+    one snapshot, so one pass never mixes tables from a concurrent
+    edit. Raises BackfillError naming the bad value; a broken
+    settings file raises settings.SettingsError and an unusable path
+    state raises paths.PathError.
     """
-    if resolved is None:
-        resolved = settings.load(root=root)
     if root is not None:
-        for name in settings.repo_names(root):
-            _reject_repo_layer(settings.load(root=root, repo=name), f"[[repo]] {name!r}")
+        host_table = settings.read_host()
+        project_table = settings.read_project(root)
+        project_name = os.path.join(root, settings.PROJECT_FILE)
+        host_name = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)
+        for name in settings.entry_names(project_table, project_name):
+            _reject_repo_layer(
+                settings.resolve(
+                    host=host_table,
+                    project=project_table,
+                    repo=name,
+                    host_name=host_name,
+                    project_name=project_name,
+                ),
+                f"[[repo]] {name!r}",
+            )
+        if resolved is None:
+            resolved = settings.resolve(
+                host=host_table,
+                project=project_table,
+                host_name=host_name,
+                project_name=project_name,
+            )
+    elif resolved is None:
+        resolved = settings.load(root=None)
     _reject_repo_layer(resolved, "settings")
     try:
         mapping = {key: resolved[key] for key in BACKFILL_KEYS}

@@ -3039,14 +3039,14 @@ def backfill_config_for_pass(registered, driven, host=None):
             continue
         try:
             configs[project.name] = backfill.resolve_config(root=project.root)
-        except (backfill.BackfillError, settings.SettingsError) as problem:
+        except (backfill.BackfillError, settings.SettingsError, paths.PathError) as problem:
             return None, f"project {project.name}: {problem}"
     if not configs:
         try:
             if host is None:
                 return backfill.resolve_config(), None
             return backfill.resolve_config(host), None
-        except (backfill.BackfillError, settings.SettingsError) as problem:
+        except (backfill.BackfillError, settings.SettingsError, paths.PathError) as problem:
             return None, str(problem)
     found = set(configs.values())
     if len(found) != 1:

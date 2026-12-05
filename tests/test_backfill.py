@@ -15,7 +15,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from korapy import admission, backfill, board, doctor, drive, projects, settings, why
+from korapy import admission, backfill, board, doctor, drive, paths, projects, settings, why
 from korapy import tracker as iface
 from tests.test_tracker import FakeTracker, reading
 
@@ -131,17 +131,86 @@ class ResolveConfigTest(unittest.TestCase):
         self.assertTrue(config.enabled)
         self.assertEqual(config.max_per_pass, 7)
 
+    def isolated(self, config_dir):
+        """Settings env reading only the temp host config, never outside."""
+        env = {key: value for key, value in os.environ.items() if not key.startswith("KORAPY_")}
+        env["KORAPY_CONFIG"] = config_dir
+        return mock.patch.dict(os.environ, env, clear=True)
+
     def test_passing_roots_loads_that_project(self):
-        seen = {}
-
-        def fake_load(**kwargs):
-            seen.update(kwargs)
-            return self.resolved(host=self.backfill_table())
-
-        with tempfile.TemporaryDirectory(prefix="korapy-backfill-root-") as ops:
-            with mock.patch.object(backfill.settings, "load", fake_load):
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-root-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write("[drive.backfill]\nenabled = true\n")
+            with open(os.path.join(config_dir, "config.toml"), "w", encoding="utf-8") as handle:
+                handle.write("[drive.backfill]\nenabled = false\n")
+            with self.isolated(config_dir):
                 config = backfill.resolve_config(root=ops)
-            self.assertEqual(seen, {"root": ops})
+        self.assertTrue(config.enabled)
+
+    def test_root_path_resolves_without_settings_load(self):
+        """The one resolver reads its snapshot, never a per-layer reload."""
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-once-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write("[drive.backfill]\nenabled = true\n")
+            with self.isolated(config_dir):
+                with mock.patch.object(
+                    backfill.settings, "load", side_effect=AssertionError("must not reload")
+                ):
+                    config = backfill.resolve_config(root=ops)
+        self.assertTrue(config.enabled)
+
+    def test_root_path_reads_the_project_file_once(self):
+        """One pass never mixes tables from a concurrent edit."""
+        calls = []
+        real_read = settings.read_project
+
+        def counting(root):
+            calls.append(root)
+            return real_read(root)
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-once-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[[repo]]\nname = "app"\n\n[drive.backfill]\nenabled = true\n')
+            with self.isolated(config_dir):
+                with mock.patch.object(backfill.settings, "read_project", counting):
+                    config = backfill.resolve_config(root=ops)
+        self.assertTrue(config.enabled)
+        self.assertEqual(calls, [ops])
+
+    def test_concurrent_repo_key_add_reads_the_first_snapshot(self):
+        """A save mid-pass cannot spuriously refuse on a repo-layer key."""
+        clean = {
+            "drive": {"backfill": {"enabled": True}},
+            "repo": [{"name": "app"}],
+        }
+        dirty = {
+            "drive": {"backfill": {"enabled": True}},
+            "repo": [{"name": "app", "drive": {"backfill": {"enabled": True}}}],
+        }
+        reads = []
+
+        def racing(root):
+            reads.append(root)
+            return clean if len(reads) == 1 else dirty
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-race-") as tmp:
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(config_dir)
+            with self.isolated(config_dir):
+                with mock.patch.object(backfill.settings, "read_project", racing):
+                    config = backfill.resolve_config(root=os.path.join(tmp, "ops"))
         self.assertTrue(config.enabled)
 
     def test_repo_scoped_settings_are_a_backfill_error(self):
@@ -275,11 +344,11 @@ class ConfigForPassTest(unittest.TestCase):
 
     def test_undriven_projects_resolve_nothing(self):
         seen = []
-        real_load = settings.load
+        real_read = settings.read_project
 
-        def recording(**kwargs):
-            seen.append(kwargs.get("root"))
-            return real_load(**kwargs)
+        def recording(root):
+            seen.append(root)
+            return real_read(root)
 
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-idle-") as tmp:
             ops = os.path.join(tmp, "ops")
@@ -288,7 +357,7 @@ class ConfigForPassTest(unittest.TestCase):
             os.makedirs(config_dir)
             self.write(os.path.join(ops, "korapy.toml"), "[drive.backfill]\nenabled = true\n")
             with self.isolated(config_dir):
-                with mock.patch.object(settings, "load", recording):
+                with mock.patch.object(settings, "read_project", recording):
                     config, problem = drive.backfill_config_for_pass(
                         [self.project("p", ops), self.project("idle", "/nonexistent")],
                         {"p": ["owner/app"]},
@@ -330,6 +399,27 @@ class ConfigForPassTest(unittest.TestCase):
                 config, problem = drive.backfill_config_for_pass([], {})
         self.assertIsNone(config)
         self.assertIn("min_free_slots", problem)
+
+    def test_unusable_path_state_per_project_is_a_problem(self):
+        """A PathError refuses with exit 4 like doctor, never tracebacks."""
+        refusal = paths.PathError("KORAPY_CONFIG='relative' must be an absolute path")
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-path-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            os.makedirs(ops)
+            with mock.patch.object(backfill, "resolve_config", side_effect=refusal):
+                config, problem = drive.backfill_config_for_pass(
+                    [self.project("p", ops)], {"p": ["owner/app"]}
+                )
+        self.assertIsNone(config)
+        self.assertIn("KORAPY_CONFIG", problem)
+
+    def test_unusable_path_state_with_no_driven_project_is_a_problem(self):
+        """The host-only clause refuses on PathError like the per-project one."""
+        refusal = paths.PathError("KORAPY_CONFIG='relative' must be an absolute path")
+        with mock.patch.object(backfill, "resolve_config", side_effect=refusal):
+            config, problem = drive.backfill_config_for_pass([], {})
+        self.assertIsNone(config)
+        self.assertIn("KORAPY_CONFIG", problem)
 
 
 class OneResolverAgreementTest(unittest.TestCase):
@@ -414,7 +504,9 @@ class OneResolverAgreementTest(unittest.TestCase):
         self.assertTrue(config.enabled)
         self.assertTrue(view["enabled"])
         self.assertEqual(line, "held: eligible for backfill, waiting for slot")
-        self.assertEqual(seen, [ops, ops, ops])
+        # The pass and doctor resolve from one snapshot without settings.load;
+        # only why loads once more, for the hold label it reads beside the config.
+        self.assertEqual(seen, [ops])
 
 
 class EligibilityTest(unittest.TestCase):
