@@ -130,6 +130,17 @@ rows name the keys that act on a ticket:
 | the detail view | shows the full title, the ticket ref, the ticket URL the server sends (only `http(s)`, never a built forge URL) above the dashboard URL (under the polled address), the why and do lines in full, the label that put a decision here, its age, and `gh issue view <number> -R <repo>`; `Enter` stays quiet there, `Esc` returns |
 | `y` | yank the selected ticket's URL (the ticket URL the server sends, else the dashboard URL under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; the prompt row flashes the outcome (`copied through tmux`, `sent, unverified`, `tmux too old; sent, unverified`, `tmux did not answer; sent, unverified`, or `copy failed` with the reason) for ten seconds |
 
+Startup flags: `korapy-tui --help` prints the full list. `--addr HOST:PORT`
+names the loopback server to poll (default `127.0.0.1:8420`; a non-loopback
+address is refused), `--poll-s SECS` sets the snapshot poll interval in
+seconds (default `5`), `--plain` prints Home once as plain lines and exits,
+`--ascii` uses the ASCII glyph set, `--theme dark|light|auto` picks the theme
+(default `auto`), and `--version` prints the crate version and the built-for
+pair. Startup exits 0 on success (including `--help`, `--version`, and a
+plain print with data), 3 when the server or the terminal cannot serve (a
+server that stays down, a wrong token, or a terminal that cannot be taken),
+4 on a usage error (an unknown flag, a bad value, or a non-loopback `--addr`).
+
 ## Release
 
 `korapy --version` prints the installed version and the commit it was
