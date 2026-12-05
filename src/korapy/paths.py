@@ -108,6 +108,59 @@ def github_cache_dir(env=None):
     return os.path.join(cache_dir(env), "github")
 
 
+#: The TUI saved-copy directory name under the cache dir: one saved
+#: snapshot per server address lives here (ticket 1522), so the cache
+#: dir stays the one fact and this suffix never repeats elsewhere.
+TUI_SAVED_COPY_DIRNAME = "tui"
+
+#: The saved-copy file shape: `snapshot-<addr>.json` where `<addr>` is
+#: the sanitized server address. The prefix keeps saved copies apart
+#: from ticket scratch (`<repo>/scratch/<n>`) under the same cache.
+TUI_SAVED_COPY_PREFIX = "snapshot-"
+
+#: Characters that survive unsanitized in a saved-copy file name: the
+#: rest become `_`, so no address (`:` brackets, `/`, `..`) can leave
+#: the saved-copy dir.
+_TUI_ADDR_KEEP = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+
+
+def tui_saved_copy_dir(env=None):
+    """The TUI saved-copy dir: `<cache>/tui`, resolved here only.
+
+    The one resolver for the saved-copy root (ticket 1522): every
+    saved-copy path builds under it, so no second copy of the location
+    exists. Like every cache path, the base follows `cache_dir`.
+    """
+    env = os.environ if env is None else env
+    return os.path.join(cache_dir(env), TUI_SAVED_COPY_DIRNAME)
+
+
+def sanitize_tui_addr(addr):
+    """The file-safe form of a `--addr` value: kept chars stay, rest is `_`.
+
+    The one sanitizer for saved-copy file names. An empty address is a
+    usage error: a saved copy without an address would collide across
+    servers instead of staying one file per server.
+    """
+    text = str(addr or "")
+    if not text:
+        raise PathError("tui saved-copy address must not be empty")
+    return "".join(c if c in _TUI_ADDR_KEEP else "_" for c in text)
+
+
+def tui_saved_copy_path(addr, env=None):
+    """The saved-copy file for one server address, resolved here only.
+
+    One file per `--addr`: the sanitized address joins the saved-copy
+    dir, so readers never build the path themselves. The result stays
+    inside the dir by construction (the sanitizer leaves no separator).
+    """
+    env = os.environ if env is None else env
+    return os.path.join(
+        tui_saved_copy_dir(env), f"{TUI_SAVED_COPY_PREFIX}{sanitize_tui_addr(addr)}.json"
+    )
+
+
 def sessions_dir(env=None):
     """One directory per agent session: `KORAPY_SESSIONS`, else `<state>/sessions`."""
     env = os.environ if env is None else env

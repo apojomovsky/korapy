@@ -79,6 +79,7 @@ class AllOk(unittest.TestCase):
                 "accounts",
                 "settings",
                 "state-dir",
+                "tui-saved-copy",
                 "linger",
                 "user-manager",
                 "quota-readers",
@@ -99,6 +100,7 @@ class AllOk(unittest.TestCase):
                 "accounts": "ok",
                 "settings": "ok",
                 "state-dir": "ok",
+                "tui-saved-copy": "ok",
                 "linger": "warn",
                 "user-manager": "ok",
                 "quota-readers": "ok",
@@ -421,6 +423,13 @@ class StateDirs(unittest.TestCase):
             mode = stat.S_IMODE(os.stat(base).st_mode)
             self.assertEqual(oct(mode), oct(0o700), base)
 
+    def test_a_tui_saved_copy_failure_is_a_failing_row(self):
+        checks = doctor.run_checks(env(tui_saved_copy_error="saved-copy dir is writable"))
+        failed = [check for check in checks if check.name == "tui-saved-copy"]
+        self.assertEqual([check.status for check in failed], ["fail"])
+        self.assertIn("saved-copy", failed[0].detail)
+        self.assertEqual(doctor.exit_code(checks), 1)
+
     def test_a_group_writable_state_dir_fails(self):
         root = tempfile.mkdtemp(prefix="korapy-doctor-")
         state = os.path.join(root, "state")
@@ -739,6 +748,7 @@ class DriveRows(unittest.TestCase):
                 "accounts",
                 "settings",
                 "state-dir",
+                "tui-saved-copy",
                 "linger",
                 "user-manager",
                 "quota-readers",
