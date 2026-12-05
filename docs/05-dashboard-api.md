@@ -223,8 +223,10 @@ the snapshot only summarizes:
   (at most 40 after repeats fold, newest kept, `truncated` when rows
   drop) plus one row per review record. Missing `?repo=` or
   `?number=`, a non-integer number, or a number below 1 is a `400`;
-  an unknown repo or a ticket no source knows is the usual `404`
-  shape. Agent ids render as `worker N` and `reviewer rN`; no
+  an unknown repo is `404` `unknown repo` and a ticket no source
+  knows is `404` `unknown ticket`; a settings or launch failure is
+  the generic `500` body with the cause on stderr, never a silent
+  `404`. Agent ids render as `worker N` and `reviewer rN`; no
   session path, claim host, absolute path or user name ever reaches
   the wire. Every string goes through the shared external-text
   cleaner, capped, for a reply of about 6 KiB at most.
