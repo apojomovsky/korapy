@@ -2033,14 +2033,16 @@ def _priority_conflict_detail(row) -> str:
     resolves, so the detail cites the class the ticket really reads.
     """
     resolved = tracker.priority_class(row["labels"], row["priority"], row["extra"])
-    if row["priority"] and row["priority"] != "low":
+    extra = row["extra"] if isinstance(row["extra"], dict) else {}
+    board_rank = extra.get("priority")
+    if isinstance(board_rank, str) and board_rank:
         return (
-            f"{row['repo']}#{row['number']} carries both "
-            f"'priority:{row['priority']}' and 'low' (resolves to '{resolved}')"
+            f"{row['repo']}#{row['number']} sets a board rank "
+            f"'{board_rank}' over a bare 'low' (resolves to '{resolved}')"
         )
     return (
-        f"{row['repo']}#{row['number']} sets a board rank "
-        f"'{row['extra'].get('priority')}' over a bare 'low' (resolves to '{resolved}')"
+        f"{row['repo']}#{row['number']} carries both "
+        f"'priority:{row['priority']}' and 'low' (resolves to '{resolved}')"
     )
 
 

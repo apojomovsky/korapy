@@ -262,17 +262,20 @@ def _is_home_dir(word):
 
     The basename of a home directory is a user name, so it is dropped
     whole; anything deeper keeps its basename, which names no one.
+    The `home`/`Users` segment matches case-insensitively, so a
+    non-canonical spelling still reads as a home directory and its
+    user name never survives as a basename.
     """
     if word in ("~",):
         return True
     if word.startswith("~") and "/" not in word and "\\" not in word:
         return True
     segments = [seg for seg in _re.split(r"[\\/]", word) if seg]
-    if len(segments) == 2 and segments[0] in ("home", "Users"):
+    if len(segments) == 2 and segments[0].lower() in ("home", "users"):
         return True
-    if len(segments) == 3 and not segments[0] and segments[1] in ("home", "Users"):
+    if len(segments) == 3 and not segments[0] and segments[1].lower() in ("home", "users"):
         return True
-    if len(segments) == 3 and _WINDOWS_PATH.match(word) and segments[1] == "Users":
+    if len(segments) == 3 and _WINDOWS_PATH.match(word) and segments[1].lower() == "users":
         return True
     return False
 
