@@ -362,6 +362,7 @@ No highlights recorded yet.
 - pin the post-resume tip-move test to its fake run ([#653](../../issues/653))
 - retitle section 7 tickets as filed ([#1009](../../issues/1009))
 - name the filed takeoff-HEAD follow-up as #997 ([#1039](../../issues/1039))
+- scope section 7 title to the evidenced filed ticket ([#1730](../../issues/1730))
 
 #### 20
 
@@ -404,7 +405,7 @@ No highlights recorded yet.
 - use absolute theme script path in ui-redesign headers ([#894](../../issues/894))
 - cite the alias-removal follow-up in the redesign spec Refs #1251.
 
-- 69 test, build, chore and ci commits.
+- 70 test, build, chore and ci commits.
 <!-- changelog:generated:end -->
 
 ## [0.1.0] - 2026-11-30
