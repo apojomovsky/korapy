@@ -1521,7 +1521,7 @@ def resume(
     `coordinator`, default `hand`) and is recorded and exported like at
     launch; an invalid value refuses (exit 4).
     Raises LaunchError when there is no session to resume, HeldError
-    when the ticket is held for a human, and SessionChangedError when
+    when the ticket is held for the maintainer, and SessionChangedError when
     `expect_session` no longer matches the newest leaf. `hold_reason_fn(tgt, number)`
     returns the hold text, or None when the ticket is free to resume; it
     is required, and it runs before the spawn lock is taken or any

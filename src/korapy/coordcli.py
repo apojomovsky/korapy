@@ -26,7 +26,7 @@ def _coord_snapshot():
 
 
 def _coord_human_prs():
-    """PRs waiting on a human, for `brief`; none until a project supplies them."""
+    """PRs waiting on the maintainer, for `brief`; none until a project supplies them."""
     return []
 
 
@@ -351,7 +351,7 @@ def add_parser(sub) -> None:
     )
     p.add_argument("--generation", type=int, required=True, help="generation from acquire/takeover")
     p = verbs.add_parser(
-        "takeover", parents=[project], help="take a live lease (a human confirms first)"
+        "takeover", parents=[project], help="take a live lease (the maintainer confirms first)"
     )
     p.add_argument("--force", action="store_true", help="required confirmation flag")
     p.add_argument("--holder", default=None, help="holder id (default <runtime>:<pid>)")

@@ -12,7 +12,7 @@ For every local branch the audit reports one stable category:
 
 Only the first three are safe to delete, and even those are never
 deleted here: the plan prints the exact `git branch -d` command per
-safe branch for a human to run. Doubt resolves to keeping.
+safe branch for the maintainer to run. Doubt resolves to keeping.
 
 Worktrees under the clone's `.worktrees/` root are planned for removal
 when they are provably lossless: a registered worktree whose branch is
@@ -46,7 +46,7 @@ LIVE_REMOTE = "live-remote"
 NO_UPSTREAM = "no-upstream"
 UNKNOWN = "unknown"
 
-#: Verdicts whose branch a human may delete.
+#: Verdicts whose branch the maintainer may delete.
 SAFE = (LANDED, SUPERSEDED, MERGED_PR)
 
 

@@ -1992,7 +1992,7 @@ class FailedWorkerResumePassTest(unittest.TestCase):
         assert found is not None
         self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
 
-    def test_an_exhausted_failed_worker_is_held_for_a_human_once(self):
+    def test_an_exhausted_failed_worker_is_held_for_the_maintainer_once(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -2028,7 +2028,7 @@ class FailedWorkerResumePassTest(unittest.TestCase):
         comments = [call for call in fake.calls if call[0] == "comment"]
         self.assertEqual(len(comments), 1)
         self.assertEqual(launcher.calls, [])
-        self.assertIn("waiting on a human", out)
+        self.assertIn("waiting on the maintainer", out)
 
     def test_a_reviewer_never_starts_without_a_commit(self):
         store = stored(self.db, [("app", 7, "open")])

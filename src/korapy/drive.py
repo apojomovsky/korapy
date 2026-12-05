@@ -275,7 +275,7 @@ settings.register(
 )
 
 #: Max resumes of one failed worker run before the loop holds the
-#: ticket for a human.
+#: ticket for the maintainer.
 DEFAULT_WORKER_RESUME_MAX = 3
 
 settings.register(
@@ -283,7 +283,7 @@ settings.register(
     int,
     DEFAULT_WORKER_RESUME_MAX,
     "max resumes of one failed worker run (a run that ends failed or "
-    "timed out) before the loop holds the ticket for a human",
+    "timed out) before the loop holds the ticket for the maintainer",
     check=_positive_calls,
 )
 
@@ -757,7 +757,7 @@ def gate(
     and `drive.worker_resume_backoff_s` bound the attempts; a resume
     inside the backoff window skips with code `worker-retry` naming
     its next try, and a spent budget still gates as `resume` so the
-    claiming pass can hold the row for a human). Unreadable
+    claiming pass can hold the row for the maintainer). Unreadable
     pulls (None) refuse every kind instead, failing closed like the
     hold labels, so a hold label sitting only on a linked pull is
     never missed; the first read error rides the row and names the
@@ -860,7 +860,7 @@ def gate(
                 failure_reason = (
                     f"{ref}: worker `{holder}` failed ({failed_outcome}), "
                     f"resumes exhausted ({planned[1]} of {resume_max}), "
-                    "held for a human"
+                    "held for the maintainer"
                 )
             else:
                 kind = "resume"
@@ -1006,7 +1006,7 @@ def gate(
             candidate,
             kind,
             "hold",
-            f"{ref}: carries {iface.NEEDS_DECISION}, waiting on a human, never started",
+            f"{ref}: carries {iface.NEEDS_DECISION}, waiting on the maintainer, never started",
         )
 
     if kind in admission.FRESH_KINDS:
@@ -2116,9 +2116,9 @@ def pulls_check_needed(row, *, hold_label) -> bool:
     """Whether the pass must list pulls before deciding this row. Pure.
 
     Only tickets the gate could still decide need the listing: an open,
-    internally owned ticket no human holds. Anything else skips before
+    internally owned ticket no maintainer holds. Anything else skips before
     the gate ever reads row pulls (closed, external, held, waiting on
-    a human, foreign-claimed), so listing for it would spend GitHub
+    the maintainer, foreign-claimed), so listing for it would spend GitHub
     calls no verdict uses. Any managed-held ticket needs the listing:
     `fix` and `resume` proceed with the holder, while a `start` or
     `review` on a live-claimed row whose finished worker matches is
@@ -5007,7 +5007,7 @@ def review_commit_cause(tip, base) -> str | None:
 def worker_give_up_body(repo, number, *, outcome, resumes) -> str:
     """The decision-protocol comment for an exhausted failed worker. Pure.
 
-    Names the terminal outcome and the spent resumes, so the human
+    Names the terminal outcome and the spent resumes, so the maintainer
     taking over sees why the loop stopped retrying. It never names the
     agent id: the id is opaque and this body is posted to the tracker,
     so it stays out of every give-up comment.
@@ -5016,7 +5016,7 @@ def worker_give_up_body(repo, number, *, outcome, resumes) -> str:
     return (
         f"korapy drive gave up on {ref}: the worker run ended {outcome} "
         f"{resumes} time(s) in a row and the loop spent its "
-        f"{resumes} resume(s). A human should take it from here; "
+        f"{resumes} resume(s). The maintainer should take it from here; "
         "the loop released its claim and will not retry it on its own. "
         "Once decided, remove the needs-decision label and the loop "
         "picks the ticket up again."
@@ -5102,7 +5102,7 @@ def give_up_body(repo, number, *, observed, restarts):
     """The decision-protocol comment for a ticket past the restart budget.
 
     Pure. The body carries the tail of what the pass observed, so the
-    human taking over sees why the loop walked away. It never names the
+    maintainer taking over sees why the loop walked away. It never names the
     agent id: the id is opaque (a hash over the host segment, the repo
     and the epoch seconds) and this body is posted to
     the tracker, so it stays out of every give-up comment.
@@ -5111,7 +5111,7 @@ def give_up_body(repo, number, *, observed, restarts):
     return (
         f"korapy drive gave up on {ref}: {observed}. "
         f"It used {restarts} stop-plus-launch restarts in the last 24h "
-        f"(budget {RESTART_BUDGET}). A human should take it from here; "
+        f"(budget {RESTART_BUDGET}). The maintainer should take it from here; "
         "the loop released its claim and will not retry it on its own. "
         "Once decided, remove the needs-decision label and the loop "
         "picks the ticket up again."
@@ -5549,8 +5549,8 @@ def restart_refusal(item, *, read_labels, hold_label, requested, linked=()):
 
     The row-state subset of the section 3 gate, re-checked at restart
     time through the same `hold.reason` resolver the gate uses: a
-    non-open or externally owned row, a held row, a row waiting on a
-    human, or a row no project requested this pass is not restarted.
+    non-open or externally owned row, a held row, a row waiting on the
+    maintainer, or a row no project requested this pass is not restarted.
     `requested` is the set of (repo, number) any project requested this
     pass, or None when unknown (then the withdrawn check is skipped).
     `linked` holds the (repo, number) pairs of the pull requests the
@@ -5578,7 +5578,10 @@ def restart_refusal(item, *, read_labels, hold_label, requested, linked=()):
             return f"{held}, restart deferred, not restarted", True
         return f"{held}, not restarted", False
     if iface.NEEDS_DECISION in (item.labels or ()):
-        return f"{ref}: carries {iface.NEEDS_DECISION}, waiting on a human, not restarted", False
+        return (
+            f"{ref}: carries {iface.NEEDS_DECISION}, waiting on the maintainer, not restarted",
+            False,
+        )
     if requested is not None and (item.repo, item.number) not in requested:
         return f"{ref}: withdrawn by this pass's eligibility, not restarted", False
     return None
@@ -5950,7 +5953,7 @@ def give_up(store, claim, tracker, *, observed, restarts, now, out, events=None)
 
 
 def give_up_worker(store, claim, tracker, *, outcome, resumes, now, out, events=None) -> bool:
-    """Post the worker-failure give-up, then release the claim. True when held for a human.
+    """Post the worker-failure give-up, then release the claim. True when held for the maintainer.
 
     The exhausted twin of `give_up` for a worker run that kept failing:
     the idempotent label goes first, then the comment naming the

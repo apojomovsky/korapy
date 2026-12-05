@@ -251,7 +251,7 @@ VERBS: tuple[Verb, ...] = (
     },
     {
         "name": "coord takeover",
-        "summary": "take a live lease (a human confirms first)",
+        "summary": "take a live lease (the maintainer confirms first)",
         "args": [],
         "flags": ["--force", "--holder", "--project"],
         "access": "write",

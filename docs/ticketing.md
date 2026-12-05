@@ -73,3 +73,13 @@ unpicked with no message to the author, because the loop silently
 ignores it. Rule: the type (`bug` or `enhancement` label), a
 `priority:*` label and a milestone are all present. Check: the R5 lint
 finding, which names each missing piece.
+
+## R6 terms
+
+Incident: tickets agents filed called the maintainer `the human`, so
+the habit spread through the product's own words. Rule: a ticket body
+calls the person `the maintainer`, never `the human` (or `a human`).
+Check: the R6 lint finding, which flags the article `the` or `a`
+directly followed by the word `human`, except before `readable`,
+`view` or `factor` (`human-readable` output and the printed `human
+view` name no person).

@@ -33,6 +33,8 @@ EOF
 ```
 
 - The comment's first line must start with `Findings`. Address the
-  verdict to the maintainer: what they should decide or do next.
+  verdict to the maintainer: what they should decide or do next. In
+  tickets, comments, commit messages, and PR bodies, call the person
+  the maintainer, never the human.
 - Post nothing else on the ticket. When your work is done, end with a
   short summary of the verdict.
