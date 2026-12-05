@@ -29,7 +29,6 @@ import io
 import json
 import math
 import os
-import re
 import socket
 import sqlite3
 import sys
@@ -1365,7 +1364,7 @@ def _default_live(registered, *, mapping=None, git=None):
     reads its own from the project roots through `git` (the origin
     seam, defaulting to the real runner).
     """
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     return {
         (project, *project_tracker_key(project, (repo, number), mapping))
         for project, repo, number in launch.admission_state(
@@ -2079,8 +2078,9 @@ def pulls_index_for(tracker_factory):
     the cutoff is the older of the oldest live claim start and the
     horizon behind the pass (the horizon alone when nothing is
     claimed, never past the hard maximum), so a merge newer than a
-    live claim always lists instead of starting a fresh round on
-    landed work. A repo with no tracker reads as no linked
+    live claim lists instead of starting a fresh round on landed
+    work, except merges older than the hard maximum. A repo with no
+    tracker reads as no linked
     pulls; a tracker failure
     propagates, and the pass map marks the repo's tickets unreadable
     instead of starting blind.
@@ -2147,8 +2147,9 @@ def pulls_check_needed(row, *, hold_label) -> bool:
 #: How far back the merged-pull listing pages with no older live
 #: claim behind the tickets, in days. The cutoff reads as the older
 #: of the oldest live claim start and this horizon behind the pass's
-#: ``now``, so a merge newer than a live claim always lists even
-#: when the claim is older than the horizon.
+#: ``now``, so a merge newer than a live claim lists even when the
+#: claim is older than the horizon, except merges older than the
+#: hard maximum.
 MERGED_SINCE_HORIZON_DAYS = 30
 
 #: How far back the merged-pull listing ever pages, in days. A stale
@@ -2162,9 +2163,10 @@ def merged_since_for(repo, numbers, claims_by_key, *, now: float) -> float:
 
     The cutoff reads as the older of the oldest live claim start
     behind the tickets and the horizon behind the pass, so a merge
-    newer than a live claim always lists (a merge older than every
-    live claim, which the merged-pull scope could never fire on,
-    costs no pages); a repo with no live claim falls back to the
+    newer than a live claim lists (except merges older than the hard
+    maximum; a merge older than every live claim, which the
+    merged-pull scope could never fire on, costs no pages); a repo
+    with no live claim falls back to the
     horizon behind the pass, so an unclaimed ticket whose pull
     merged recently still lists that merge instead of starting a
     fresh round on landed work. The cutoff never reaches past the
@@ -3923,7 +3925,7 @@ def production_plan_inputs(*, now, git=None):
     (None reads the host default). Reads only: no sync, no lock, no
     tracker contact.
     """
-    run = syncli._git if git is None else git
+    run = syncli.git if git is None else git
     try:
         registered = projects.load_all()
     except projects.ProjectsError as problem:
@@ -5517,7 +5519,7 @@ def production_finished_for(
     the entry never recorded one); the missing-record check fires
     only on `ok`.
     """
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     found: dict = {}
     for entry, state in registry.visible(now, cfg, path):
         if state != registry.FINISHED:
@@ -6038,7 +6040,7 @@ def driven_repos(project, *, resolved=None, git=None):
     if resolved is not None:
         entries = repomaps.resolved_entries(resolved, project.root)
         return frozenset(tracker for _name, (tracker, _ops) in entries.items())
-    runner = syncli._git if git is None else git
+    runner = syncli.git if git is None else git
     return frozenset(syncli.root_short_map(project.root, runner).values())
 
 
@@ -6094,7 +6096,7 @@ def production_stuck_inputs(registered, *, now, path=None, git=None, mapping=Non
     settings.
     """
     cfg = registry.config()
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     states = {}
     tickets = {}
     for entry, state in registry.visible(now, cfg, path):
@@ -6142,7 +6144,7 @@ def production_stuck_project(registered, repo, *, mapping=None, git=None):
     reads, no subprocess when every entry names its tracker repo
     explicitly.
     """
-    runner = syncli._git if git is None else git
+    runner = syncli.git if git is None else git
     mapping = _resolved_maps(registered, mapping, runner)
     try:
         short = reviewrecord.local_repo(repo, _local_pairs(mapping))
@@ -6174,7 +6176,7 @@ def production_stopper(registered, *, mapping=None, git=None):
     resolves its own. `git` names the origin-lookup seam; None is the
     real runner.
     """
-    runner = syncli._git if git is None else git
+    runner = syncli.git if git is None else git
     listings = lambda prefix: units.list_units(prefix, run=units.default_run)
 
     def stop_unit(repo, number):
@@ -7476,7 +7478,7 @@ def production_orphan_inputs(registered, *, now, path=None, git=None, mapping=No
     listing fails.
     """
     cfg = registry.config()
-    mapping = _resolved_maps(registered, mapping, syncli._git if git is None else git)
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     present = {
         entry["id"]
         for entry, state in registry.visible(now, cfg, path)

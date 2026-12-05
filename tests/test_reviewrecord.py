@@ -14,7 +14,18 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import cli, drive, mergeup, paths, prompts, reviewcli, reviewrecord, settings, units
+from korapy import (
+    cli,
+    drive,
+    launch,
+    mergeup,
+    paths,
+    prompts,
+    reviewcli,
+    reviewrecord,
+    settings,
+    units,
+)
 from tests.test_forge import FakeForge, make_pr
 
 REPO = "lib"
@@ -294,6 +305,19 @@ class ProvingLeafTest(unittest.TestCase):
             [],
             "drive must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
             "only the record field key {'reviewer': ...} keeps its literal",
+        )
+
+    def test_launch_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(launch).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        self.assertEqual(
+            lines,
+            [],
+            "launch must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "no inline copy keeps its literal",
         )
 
     def test_a_record_without_a_session_is_unproven(self):

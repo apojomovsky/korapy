@@ -500,6 +500,22 @@ class DayCapCountsFreshStarts(unittest.TestCase):
         self.assertNotIn("daily start cap", flat[start:end])
 
 
+class MergedListingBound(unittest.TestCase):
+    """The dispatch loop qualifies the newer-than-claim listing claim.
+
+    The closed-pull listing never reaches past the hard maximum
+    behind the pass, so a merge newer than a live claim lists except
+    when it is older than that maximum; the doc once claimed it
+    always lists.
+    """
+
+    def test_newer_than_claim_lists_names_the_hard_maximum_exception(self):
+        flat = " ".join(DISPATCH_LOOP.read_text(encoding="utf-8").split())
+        self.assertIn("a merge newer than a live claim lists", flat)
+        self.assertIn("except merges older than the hard maximum", flat)
+        self.assertNotIn("always lists", flat)
+
+
 class SnapshotSections(unittest.TestCase):
     def test_document_keys_match_the_error_sections(self):
         self.assertEqual(
@@ -716,6 +732,33 @@ class DocLinks(unittest.TestCase):
                     if hash_mark:
                         other = heading_anchors(resolved.read_text(encoding="utf-8"))
                         self.assertIn(anchor, other, f"{path.name}: no heading for {target}")
+
+
+class TuiReference(unittest.TestCase):
+    """The Terminal dashboard section names the TUI flags and exit codes.
+
+    `korapy-tui` ships outside the `korapy` verb table, so an operator
+    reading only the reference learns its flags and exit codes here.
+    """
+
+    FLAGS = ("--addr", "--poll-s", "--plain", "--ascii", "--theme", "--version")
+
+    def section(self):
+        """The Terminal dashboard section of `docs/commands.md`, as text."""
+        text = COMMANDS.read_text(encoding="utf-8")
+        start = text.index("## Terminal dashboard")
+        end = text.index("## Release")
+        return text[start:end]
+
+    def test_terminal_section_names_the_tui_flags(self):
+        section = self.section()
+        for flag in self.FLAGS:
+            with self.subTest(flag=flag):
+                self.assertIn(flag, section)
+
+    def test_terminal_section_names_the_tui_exit_codes(self):
+        section = self.section()
+        self.assertEqual(sorted(set(exit_codes_mentioned(section))), [0, 3, 4])
 
 
 if __name__ == "__main__":
