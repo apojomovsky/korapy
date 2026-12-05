@@ -559,6 +559,10 @@ class NormalizePrBodyTest(unittest.TestCase):
         self.assertFalse(gh.contains_literal_escapes("a\n b"))
         self.assertFalse(gh.contains_literal_escapes(""))
 
+    def test_contains_literal_escapes_reads_through_the_neutral_home(self):
+        self.assertFalse(gh.contains_literal_escapes("~~~\nliteral \\n stays in the fence\n~~~\n"))
+        self.assertFalse(gh.contains_literal_escapes("Run ``a\\n b`` today.\n"))
+
     def test_a_multi_paragraph_body(self):
         literal = "Split per #9 option B.\\n\\n- a is now x\\n- b is y"
         expected = "Split per #9 option B.\n\n- a is now x\n- b is y"

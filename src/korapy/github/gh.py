@@ -1550,18 +1550,16 @@ def normalize_pr_body(body: str) -> str:
 def contains_literal_escapes(body: str) -> bool:
     """Whether body contains literal ``\\n`` / ``\\r`` escapes instead of newlines.
 
-    Code fences (```...```) and inline code (`...`) are stripped before
-    checking so documenting the bug (e.g. ``--body "a\\nb"``) does not
-    trip the gate. Mirrors the CI workflow stripping in
-    .github/workflows/pr-body.yml.
+    Code fences and inline code spans are stripped before checking
+    so documenting the bug (e.g. ``--body "a\\nb"``) does not trip
+    the gate. Reads through `prose.body_text_outside_code` (one
+    fact, one place), the same reader takeoff scans, so both agree
+    on what counts as outside code.
     """
     if not body:
         return False
-    import re as _re
-
-    stripped = _re.sub(r"```[\s\S]*?```", "", body)
-    stripped = _re.sub(r"`[^`]*`", "", stripped)
-    return "\\n" in stripped or "\\r" in stripped
+    visible = prose.body_text_outside_code(body)
+    return "\\n" in visible or "\\r" in visible
 
 
 #: The neutral home for fence-aware scans (`korapy.prose`): this alias
