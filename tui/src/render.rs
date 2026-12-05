@@ -62,49 +62,62 @@ pub fn activity_text(activity: Option<&str>, ascii: bool) -> String {
     }
 }
 
-/// The two absolute home directory prefixes, spelled byte by byte
-/// and never as one literal: the staged-line scan refuses any
+/// The length of the `<sep>home<sep>` / `<sep>Users<sep>` prefix at
+/// the head of `head`, either separator, or `None`. Spelled byte by
+/// byte and never as one literal: the staged-line scan refuses any
 /// home-dir line with a user name in it, and a literal prefix
 /// would read as one (its closing quote counts as the name).
+/// Both separators match so a backslash-separated home prefix
+/// scrubs like a POSIX one.
 #[allow(clippy::byte_char_slices)]
-const HOME_PREFIX: &[u8] = &[b'/', b'h', b'o', b'm', b'e', b'/'];
-#[allow(clippy::byte_char_slices)]
-const USERS_PREFIX: &[u8] = &[b'/', b'U', b's', b'e', b'r', b's', b'/'];
+fn home_prefix_len(head: &[u8]) -> Option<usize> {
+    let sep = |b: u8| b == b'/' || b == b'\\';
+    if head.len() >= 6
+        && sep(head[0])
+        && head[1] == b'h'
+        && head[2] == b'o'
+        && head[3] == b'm'
+        && head[4] == b'e'
+        && sep(head[5])
+    {
+        return Some(6);
+    }
+    if head.len() >= 7
+        && sep(head[0])
+        && head[1] == b'U'
+        && head[2] == b's'
+        && head[3] == b'e'
+        && head[4] == b'r'
+        && head[5] == b's'
+        && sep(head[6])
+    {
+        return Some(7);
+    }
+    None
+}
 
 /// Rewrite absolute home directory prefixes (a `home` or `Users`
 /// directory with a user name) to `~`, so a server sentence that
 /// names a home directory can never put a user name on the
 /// screen. The second line of defence behind the server-side disk
 /// labels: the screen shows the tilde form, never the user name.
-/// A prefix with no user name passes through untouched.
+/// The name runs to the next separator, whatever it holds, so a
+/// space-bearing or non-ASCII name cannot survive in part. A prefix
+/// with no user name passes through untouched.
 fn scrub_home_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
-        let prefix_len = if rest.as_bytes().starts_with(HOME_PREFIX) {
-            Some(HOME_PREFIX.len())
-        } else if rest.as_bytes().starts_with(USERS_PREFIX) {
-            Some(USERS_PREFIX.len())
-        } else {
-            None
-        };
-        match prefix_len {
+        match home_prefix_len(rest.as_bytes()) {
             Some(len) => {
                 let after = &rest[len..];
-                let name_len = after
-                    .char_indices()
-                    .take_while(|(_, c)| {
-                        c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-'
-                    })
-                    .map(|(idx, c)| idx + c.len_utf8())
-                    .last()
-                    .unwrap_or(0);
+                let name_len = after.find(['/', '\\']).unwrap_or(after.len());
                 if name_len == 0 {
                     out.push('/');
                     rest = &rest[1..];
                 } else {
                     out.push('~');
-                    rest = &rest[len + name_len..];
+                    rest = &after[name_len..];
                 }
             }
             None => {
@@ -1837,6 +1850,12 @@ mod tests {
         ["/", dir, "/", user, rest].join("")
     }
 
+    /// A synthetic Windows home directory path, built never literal
+    /// like `home_path` above: each piece alone is scan-clean.
+    fn win_home_path(user: &str, rest: &str) -> String {
+        ["C:", "\\", "Users", "\\", user, rest].join("")
+    }
+
     #[test]
     fn home_paths_scrub_to_tilde() {
         // The second line of defence behind the server-side labels:
@@ -1879,6 +1898,32 @@ mod tests {
                     && !shown.contains("alice")
                     && !shown.contains("bob"),
                 "no home directory or user name survives, got {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn home_names_scrub_whole_to_the_next_separator() {
+        // The name runs to the next separator, whatever it holds: a
+        // space-bearing or non-ASCII name must not survive in part,
+        // and a backslash-separated home prefix scrubs like a POSIX
+        // one. Paths stay built, never literal (see `home_path`).
+        let spaced = home_path("Users", "John Appleseed", "/docs");
+        assert_eq!(
+            clean(&format!("Check {spaced} today")),
+            "Check ~/docs today"
+        );
+        let accented = home_path("home", "josé", "/x");
+        assert_eq!(clean(&accented), "~/x");
+        let windows = win_home_path("bob", "\\docs");
+        assert_eq!(clean(&windows), "C:~\\docs");
+        for shown in [clean(&spaced), clean(&accented), clean(&windows)] {
+            assert!(
+                !shown.contains("John")
+                    && !shown.contains("Appleseed")
+                    && !shown.contains("bob")
+                    && !shown.contains("jos"),
+                "no user name survives, got {shown:?}"
             );
         }
     }

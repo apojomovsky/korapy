@@ -142,7 +142,14 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
             header["now"] = time.time()
         return json.dumps(doc).encode()
 
-    version_body = b'{"api":%d,"schema_version":%d}' % built_pair()
+    # The version route reports the schema of the fixture snapshot it
+    # serves (with the API the binary was built against, which the
+    # fixture does not carry): a stale literal would warn for the
+    # whole run and pin the warm-outage case on its warning footer.
+    version_body = (
+        '{"api":%d,"schema_version":%d}'
+        % (built_pair()[0], json.loads(snapshot_body)["schema_version"])
+    ).encode()
     peek_body = (
         b'{"peek": {"state": "ready", "lines": [{"at": "t", "text": "x"}], "truncated": false}}'
     )

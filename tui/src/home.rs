@@ -6521,6 +6521,35 @@ mod tests {
     }
 
     #[test]
+    fn a_help_overlay_keeps_a_stranded_focus_put() {
+        // Ticket 1592: when nothing draws (the help overlay hides
+        // every block) `ensure_focus_visible` leaves focus put. The
+        // stranded-Peek case above moves to Needs you without the
+        // overlay; with it open the same focus stays.
+        let doc = fixture_doc();
+        let mut state = HomeState::default();
+        state.view_width = 80;
+        state.view_height = 24;
+        state.show_help = true;
+        state.focus = Pane::Peek;
+        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[], true);
+        assert_eq!(
+            state.focus,
+            Pane::Peek,
+            "a stranded Peek focus stays put under the help overlay, got {:?}",
+            state.focus
+        );
+        state.focus = Pane::NeedsYou;
+        ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[], true);
+        assert_eq!(
+            state.focus,
+            Pane::NeedsYou,
+            "a drawn focus stays put under the help overlay, got {:?}",
+            state.focus
+        );
+    }
+
+    #[test]
     fn limits_takes_focus_only_where_it_can_show_title_rule_and_row() {
         // The one Tab/Enter predicate: the fixture draws Limits at
         // 80x24, hides it at 40x12, and draws nothing with no
