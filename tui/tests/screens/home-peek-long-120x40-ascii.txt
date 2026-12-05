@@ -9,7 +9,7 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | x Agent lost      repo-a#41    Sync the board twice                              16m   Resume it, or release the cl~ |
 | x Agent failed    repo-a#40    Land the dashboard fix                             5m   Fix the cause and resume, or~ |
 | ^ Stuck           repo-a#44    Board says review, no pull open                   30h   Open the ticket's timeline f~ |
-+- 3 more below -------------------------------------------------------------------------------------------------------+
++- +3 more ------------------------------------------------------------------------------------------------------------+
 +- Running now (4) -----+----------+---------------------+-------+- Limits -----+---------------------------+----------+
 | STATUS    | REF       | ROLE     | DOING               |   AGE | NAME         | READING                   | NOTE     |
 +-----------+-----------+----------+---------------------+-------+--------------+---------------------------+----------+
@@ -17,7 +17,7 @@ pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
 | * running   repo-b#7    worker     running the board ~     20m | ^ provider-b   ########:. 88%, old data    daily    |
 | * running   repo-a#42   reviewer   reviewing the dash~     30m |   provider     New starts use provider-a. The tick~ |
 | x failed    repo-a#40   worker     running the checks       1h |   github       Pacing is normal.                    |
-+- - 1 ended, za to unfold --------------------------------------+- 2 more below --------------------------------------+
++- - 1 ended, za to unfold  +1 more -----------------------------+- 2 more below --------------------------------------+
 +- Peek: repo-b#7 worker running m1 (following) -----------------------------------------------------------------------+
 +======================================================================================================================+
 | 19:40:00 tail line 0                                                                                                 |
