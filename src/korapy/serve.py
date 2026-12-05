@@ -12,9 +12,16 @@ digest, the event queue, and the logbook.
 S5 adds the background snapshot build, the generation counter with
 `ETag`/`304`, the `Age` and staleness headers, the 503 warming answer,
 and the request counters in `/v1/health`.
+S6 adds `/v1/timeline`: one ticket's twelve progress steps with real
+times from `timeline.build`, folded journal events, and per-round
+review rows; the created-time, pull and check reads pace through the
+tracker and forge and cache (created forever, checks per head SHA),
+everything else reads local files.
 Every endpoint reads local files through injected readers, so the API
 can never disagree with the CLI. No `gh`, no network, no service
-control in this module.
+control in this module, except the timeline's own paced and cached
+tracker and forge reads (S6 above): `serve.py` itself still names
+neither seam.
 """
 
 import argparse
@@ -47,6 +54,7 @@ from korapy import (
     reviewrecord,
     settings,
     snapshot,
+    timeline,
     webui,
 )
 from korapy.netbind import is_loopback, is_loopback_host, server_family
@@ -809,6 +817,7 @@ class _State:
         events_fn: Callable[[str], list] | None = None,
         journal_fn: Callable[[str], list] | None = None,
         shipped_fn: Callable[[], list] | None = None,
+        timeline_fn: Callable[[str, int], dict] | None = None,
         activity_fixture: dict | None = None,
         max_streams: int = MAX_STREAMS_DEFAULT,
         stream_poll_s: float = STREAM_POLL_S,
@@ -834,6 +843,9 @@ class _State:
         self.events_fn = events_fn
         self.journal_fn = journal_fn
         self.shipped_fn = shipped_fn
+        self.timeline_fn = timeline_fn
+        self.timeline_created: dict = {}
+        self.timeline_checks: dict = {}
         self.activity_fixture = dict(activity_fixture) if activity_fixture is not None else None
         self.max_streams = max_streams
         self.live_streams = 0
@@ -939,6 +951,24 @@ class _State:
         self._stop.set()
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=10)
+
+    def timeline_bundle(self, repo: str, number: int) -> dict:
+        """The production timeline bundle for one ticket, caches shared.
+
+        The injected `timeline_fn` wins when set (tests); otherwise
+        the bundle assembles live with this server's created-time and
+        check-rollup caches, so repeated polls cost no new GitHub
+        reads while a head stays put.
+        """
+        if self.timeline_fn is not None:
+            return self.timeline_fn(repo, number)
+        return timeline.assemble_bundle(
+            repo,
+            number,
+            now=self.clock(),
+            created_cache=self.timeline_created,
+            checks_cache=self.timeline_checks,
+        )
 
     def _serve_doc(self) -> tuple:
         """The snapshot for this request: the last good build, instantly.
@@ -1452,6 +1482,65 @@ class _Handler(BaseHTTPRequestHandler):
             },
         )
 
+    def _serve_timeline(self) -> None:
+        """One ticket's progress timeline: steps with real times, folded events.
+
+        `?repo=` names the ticket's repo (the tail and peek spelling)
+        and `?number=` the ticket; both are required and the number
+        must be a positive integer, the tail route's rule, so the
+        caller knows its request is not what it asked. An unknown repo
+        answers 404 `unknown repo` and a ticket no source knows
+        answers 404 `unknown ticket`, so the caller can tell a bad
+        name from a missing ticket; a settings or launch failure
+        answers the generic 500 body with the cause on stderr, the
+        board route's pattern, never a silent 404. A source outage
+        with a local trace degrades the steps to unknown instead of
+        failing, while an outage with no local trace at all answers
+        the generic 500 body the same way.
+        """
+        query = self._query()
+        repo = query.get("repo") or None
+        raw_number = query.get("number")
+        if repo is None or raw_number is None:
+            self._send_json(400, {"error": "timeline needs ?repo= and ?number="})
+            return
+        try:
+            number = int(raw_number)
+        except ValueError:
+            self._send_json(400, {"error": f"number {raw_number!r} is not an integer"})
+            return
+        if number < 1:
+            self._send_json(400, {"error": f"number {raw_number!r} must be 1 or more"})
+            return
+        now = self.server_state.clock()
+        try:
+            bundle = self.server_state.timeline_bundle(repo, number)
+        except timeline.RepoUnknown:
+            self._send_json(404, {"error": "unknown repo"})
+            return
+        except timeline.TicketUnknown:
+            self._send_json(404, {"error": "unknown ticket"})
+            return
+        except (launch.LaunchError, settings.SettingsError) as exc:
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+            self._send_json(500, {"error": "timeline unavailable"})
+            return
+        except Exception as exc:  # noqa: BLE001 - a request never drops the connection
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+            self._send_json(500, {"error": "timeline unavailable"})
+            return
+        try:
+            doc = timeline.build_timeline(bundle, now)
+        except Exception as exc:  # noqa: BLE001 - a bad bundle reads as unavailable, not a crash
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+            self._send_json(500, {"error": "timeline unavailable"})
+            return
+        if not isinstance(doc, dict):
+            print("korapy serve: timeline builder returned a non-dict document", file=sys.stderr)
+            self._send_json(500, {"error": "timeline unavailable"})
+            return
+        self._send_json(200, doc)
+
     def _serve_events(self) -> None:
         query = self._query()
         project = query.get("project") or None
@@ -1910,6 +1999,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._serve_tail()
         elif path == "/v1/peek":
             self._serve_peek()
+        elif path == "/v1/timeline":
+            self._serve_timeline()
         elif path == "/v1/events":
             self._serve_events()
         elif path == "/v1/journal":
@@ -2003,6 +2094,7 @@ def make_server(
     events_fn: Callable[[str], list] | None = None,
     journal_fn: Callable[[str], list] | None = None,
     shipped_fn: Callable[[], list] | None = None,
+    timeline_fn: Callable[[str, int], dict] | None = None,
     activity_fixture: dict | None = None,
     max_streams: int = MAX_STREAMS_DEFAULT,
     stream_poll_s: float = STREAM_POLL_S,
@@ -2035,6 +2127,8 @@ def make_server(
     rows (`read_project_events` by default); `journal_fn` reads one
     project's logbook (`read_project_journal` by default); `shipped_fn`
     lists merged tickets with rounds (`read_shipped` by default);
+    `timeline_fn` assembles one ticket's timeline bundle (the live
+    readers by default, sharing the server's timeline caches);
     `activity_fixture` answers `/v1/activity` from a fixture file
     (`fixture_activity` by default in fixture mode) instead of the live
     host. Past
@@ -2075,6 +2169,7 @@ def make_server(
         events_fn=events_fn,
         journal_fn=journal_fn,
         shipped_fn=shipped_fn,
+        timeline_fn=timeline_fn,
         activity_fixture=activity_fixture,
         max_streams=max_streams,
         stream_poll_s=stream_poll_s,

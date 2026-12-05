@@ -210,6 +210,26 @@ the snapshot only summarizes:
   or unreadable session answers 200 with `state: not-available`
   (the pane states the miss, never an empty pane); in fixture mode
   the route answers the fixture file's `peek` entry instead.
+- `GET /v1/timeline?repo=&number=`: one ticket's progress timeline
+  (`timeline.build`): `{schema, ref, title, as_of, steps, events,
+  truncated}` with the twelve fixed steps (`filed`, `ready`,
+  `taken`, `worker`, `pull`, `review`, `fixes`, `ui_review`,
+  `checks`, `approved`, `merged`, `closed`), each carrying `state`
+  (`done`, `now`, `waiting`, `failed`, `skipped`, `na`, `unknown`,
+  `next`), `at` (absent when unknown), `approx`, `until`, a capped
+  `detail`, and `count` where it counts rounds; the `fixes` step is
+  followed by one sub-row per review round with its own time and
+  finding count. `events` folds the ticket's drive-journal entries
+  (at most 40 after repeats fold, newest kept, `truncated` when rows
+  drop) plus one row per review record. Missing `?repo=` or
+  `?number=`, a non-integer number, or a number below 1 is a `400`;
+  an unknown repo is `404` `unknown repo` and a ticket no source
+  knows is `404` `unknown ticket`; a settings or launch failure is
+  the generic `500` body with the cause on stderr, never a silent
+  `404`. Agent ids render as `worker N` and `reviewer rN`; no
+  session path, claim host, absolute path or user name ever reaches
+  the wire. Every string goes through the shared external-text
+  cleaner, capped, for a reply of about 6 KiB at most.
 - `GET /v1/stream?topics=&cursor=`: Server-Sent Events (section 2)
   over the journal, the event queue, and a snapshot generation
   counter. The `events` and `journal` topics follow one project
@@ -524,19 +544,32 @@ design in `08-hub-multihost.md`.
 
 ## 6. Performance: bounded reads, cached snapshot, honest staleness
 
-- The GitHub budget is never touched by a read. This is structural,
-  not a convention: `serve.py` reaches only the local readers
-  (registry, board store, journal, events, quota ledger, disk usage)
-  plus `launch.tail`, the single resolver for rendered activity
-  lines, which the tail endpoint calls with an empty quota pool so a
-  read never touches the quota ledger or any other launch machinery.
-  The `gh` seam is unreachable from any request handler, and a test
-  asserts the transitive import closure (section 7). A dashboard that
-  polls forever cannot pace-limit the fleet. The `github` section is
-  the one place budget numbers appear, and it still makes no call: it
-  reads the cache file the seam maintains (`github-budget.json` in
-  the state dir, resolved through `paths`), which holds only the
-  numbers, never a token, login or header.
+- The GitHub budget is never touched by a read, except the one the
+  timeline cannot serve any other way. This is structural, not a
+  convention: `serve.py` reaches only the local readers (registry,
+  board store, journal, events, quota ledger, disk usage) plus
+  `launch.tail`, the single resolver for rendered activity lines,
+  which the tail endpoint calls with an empty quota pool so a read
+  never touches the quota ledger or any other launch machinery. The
+  `gh` seam is unreachable from any request handler but the
+  timeline's: `serve.py` itself never names the tracker, forge, or
+  `gh` seams (a test scans its imports), and only the timeline's
+  production readers call them, paced and cached. `/v1/timeline` is
+  the exception: the tracker's
+  created time, the linked pull, and the head check rollup live
+  nowhere local, so the route paces each through the tracker and
+  forge seams on the agent class (the verbs' rule) and then caches
+  them: the created time forever per ticket, the check rollup for 60
+  seconds per head SHA (`CHECKS_TTL_S`, the read cache's PR-state
+  TTL). A dashboard that polls one open ticket forever costs no new
+  GitHub read once the caches land; a first view costs at most one
+  tracker read and one pull read plus one capped pulls listing when
+  the board missed the pull. A dashboard that polls forever cannot
+  pace-limit the fleet. The `github` section is the one place budget
+  numbers appear, and it still makes no call: it reads the cache file
+  the seam maintains (`github-budget.json` in the state dir, resolved
+  through `paths`), which holds only the numbers, never a token,
+  login or header.
 - Cost bounds: a snapshot is local file reads plus one SQLite query
   set; `tail` is capped at a server side maximum (`serve.tail_max`,
   default 200 lines: a larger `last` is clamped, not refused);
@@ -544,7 +577,11 @@ design in `08-hub-multihost.md`.
   `journal` pages with a `limit` default (100 rows) and maximum; both
   bounds live as module constants in `serve.py` (`BOARD_LIMIT_DEFAULT`,
   `BOARD_LIMIT_MAX`, `JOURNAL_LIMIT_DEFAULT`, `JOURNAL_LIMIT_MAX`),
-  not as settings. The
+  not as settings. `timeline` answers at most twelve steps plus one
+  sub-row per review round and at most 40 folded events with capped
+  strings (about 6 KiB at most); its only GitHub costs are the paced,
+  cached created-time, pull-discovery, and head check reads, bounded
+  per poll as the budget paragraph above says. The
   stream emits at most one event per store change per
   poll interval. Disk usage reuses `shutil.disk_usage` (no tree
   walk): the API reports filesystem free space, never the reclaim
@@ -594,6 +631,20 @@ takes injected views):
 - Tail bounds: `last` above the maximum is clamped; a missing ticket
   is `404`; output equals `launch.tail` rendering for the same
   session file.
+- Timeline shape: the pure builder answers the twelve steps in fixed
+  order with valid states, capped details, and at most 40 folded
+  events for faked sources covering a running worker with no pull, a
+  review with two fix rounds, a merged ticket, a held ticket, a never
+  started ticket, and a closed-not-merged ticket; repeats fold with
+  counts, a missing journal reads empty, a 5,000-row journal stays
+  small, and a privacy scan finds no session path, claim host, agent
+  id, absolute path, or user name in the payload. The route answers
+  `400` for a missing or bad number and the usual `404` for an
+  unknown repo or a ticket no source knows; the tracker and forge
+  seams are fakes, so no test spends a GitHub call, and the
+  production readers degrade to unknown instead of failing. The
+  import-closure tests still pass unchanged, and `serve.py` itself
+  still names no tracker, forge, or `gh` seam.
 - Board freshness: `max_age` honored, `fetched_at` and confidence
   visible; one test pins rows near the `max_age` boundary and asserts
   every per-row `item()` call in one listing received the same `now`
@@ -687,3 +738,10 @@ matters: each ticket builds on the previous one's tests.
   review record; a README Commands row for `korapy serve` (a new
   user-visible verb, so README freshness applies), with the reason
   recorded in the PR body.
+- S7: ticket timeline. Add `GET /v1/timeline` from `timeline.build`
+  over plain data with fakes for the tracker, registry, review
+  records, journal and pull info, plus the paced, cached production
+  readers and the created/opened stamps on the tracker and forge
+  items. Acceptance: the pure-builder, fold, size-bound, privacy,
+  route-error, and production-reader tests pass with fakes at every
+  seam; the import-closure tests pass unchanged; `make check` green.

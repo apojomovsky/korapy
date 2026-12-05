@@ -472,7 +472,9 @@ rejected now. The shipped service kills a pass hung past 900 seconds
 pass start that old with no pass end. The shipped service also starts
 the failure reporter through `OnFailure=`, so a loop that keeps
 failing records a failed-pass episode even when the loop cannot
-report itself. Units installed before that reporter existed still
+report itself. A pass that only lost the single-instance race (exit
+2) stays quiet while the holder still runs instead of re-announcing
+the last failure. Units installed before that reporter existed still
 start passes but never report their failures: `korapy doctor` warns
 on the `drive-timer` row, and a reinstall fixes it. Passes
 never install the timer themselves; installing is an explicit operator
@@ -538,10 +540,12 @@ meets the threshold: lows alone are merge-ready and stay in the record
 for the coordinator to file as issues. A fresh start never launches on
 a ticket with an open linked pull request.
 
-Restarts and the budget close the loop. The pass restarts work whose
-agent died, subject to `drive.max_starts_per_day` (default 50): real
-starts per UTC calendar day. Resumes and plans never count toward it.
-Once the cap stops a start the pass exits 1; the counter lives in the
+Fresh starts and the budget close the loop.
+`drive.max_starts_per_day` (default 50) caps fresh starts per UTC
+calendar day (`0` disables the cap): only `start` and `research`
+launches count, never a resume, fix, review or restart; plans never
+count. The quota gate and the host budget are the real brakes. Once
+the cap stops a start the pass exits 1; the counter lives in the
 state dir (`drive.starts.json`) beside the journal
 (`drive/journal.jsonl`).
 

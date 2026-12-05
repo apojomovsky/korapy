@@ -539,6 +539,38 @@ sent (a quota fraction colors against the allowance tick the
 snapshot carries; a meter with no reading stays neutral, never
 red by guess). No emoji, no spinners, no animation anywhere.
 
+### 2.6 Saved copies
+
+After every good snapshot the TUI writes one saved copy per server
+address (`--addr`) under the user's cache directory, resolved through
+the same path resolver the rest of korapy uses (`paths.cache_dir`,
+one file per address, never a path built at the call site),
+owner-only (the file `0600`, its directory `0700`), written
+atomically (a temp file in the same directory, flushed and synced,
+then renamed, so a kill between the write and the rename leaves no
+partial file) and at most once every 10 seconds. The file records
+the built-for pair, the build time and the snapshot body as received.
+At start, before the first request, a valid copy for this address
+renders at once: the header shows `saved copy, <age>` in place of
+`data as of ...`, every pane title carries the `(saved)` mark, and
+the detail view names the saved age in its first line, so no row
+passes for live state. The first live answer replaces the copy with
+no residue; a failed first request keeps it and adds the down
+sentence with the retry countdown (the slow sentence with the
+elapsed read when the build outlasts the read timeout), and the age
+keeps counting while
+the copy stays on screen. `Enter` on a Decision shows the detail,
+`y` still yanks, the dashboard answer flow must refuse
+while the copy shows (issue #1596 tracks that wiring), and `r`
+refetches at once. A
+missing, unreadable, corrupt, oversized (over 5 MB), future-dated,
+wrong-schema or wrong-API copy is ignored silently (one debug line
+under `--verbose`) and deleted when proved corrupt or stale; a copy
+older than 7 days is ignored. Nothing reads or writes the file when
+`--no-saved-copy` or `KORAPY_TUI_NO_SAVED_COPY=1` is set (shared
+machines). `korapy doctor` checks the directory and file modes with
+its `tui-saved-copy` row, under the `state-dir` owner-only rule.
+
 ## 3. Key map
 
 Version 1 keys (the whole set; the hint bar lists them, generated
@@ -625,7 +657,9 @@ Ledger and meter marks, same fallback:
 Box-drawing and `●◆▲` are East Asian ambiguous width: on a
 terminal that renders them wide the columns drift, and `--ascii`
 is the way out. All width math uses display width (section 8,
-#1403).
+#1403). A zero-width-joiner family emoji measures 2 columns in
+display width but some terminals draw 4, so a row carrying one
+can drift; `--ascii` is the way out (ticket 1547).
 
 ## 5. Layouts
 

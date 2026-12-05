@@ -34,6 +34,9 @@ Search and the command line:
 - `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
   `TERM=linux` falls back to it automatically. The fallback resolves
   once at startup, alongside the theme and the colour depth.
+  A zero-width-joiner family emoji measures 2 columns in display
+  width but some terminals draw 4, so its row can drift;
+  `--ascii` is the way out.
 - `--theme dark|light|auto` picks the theme (`auto` reads
   `COLORFGBG`, defaulting to dark). The theme really recolors the
   screen: status hues, the focused title and the needs-you rows
@@ -81,7 +84,8 @@ Every flag, as `korapy-tui --help` prints:
 korapy-tui: the read-only terminal dashboard for `korapy serve`
 
 Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii]
-                   [--theme dark|light|auto] [--version] [--help]
+                   [--theme dark|light|auto] [--no-saved-copy] [--verbose]
+                   [--version] [--help]
 
 Flags:
   --addr HOST:PORT  the loopback server to poll (default 127.0.0.1:8420)
@@ -92,9 +96,30 @@ Flags:
   --ascii           use the ASCII glyph set
   --theme dark|light|auto
                     pick the theme (default auto)
+  --no-saved-copy   never read or write the saved copy
+  --verbose         one debug line per ignored saved copy
   --version         print the crate version and the built-for pair
   --help            print this help and exit
 ```
+
+## Saved copies
+
+After every good snapshot the TUI writes one saved copy per server
+address (`--addr`) under the cache dir, owner-only (the file `0600`,
+its directory `0700`), atomically and at most once every 10 seconds.
+At start, before the first request, a valid copy for this address
+renders at once with the header showing `saved copy, <age>` in place
+of `data as of ...`, and every pane title carries the `(saved)` mark;
+the first live answer replaces it with no residue, while a failed
+first request keeps it and adds the down sentence with the retry
+countdown (the slow sentence with the elapsed read when the build
+outlasts the read timeout). `Enter` on a Decision shows the detail with the saved age
+in its first line and `y` still works; the dashboard answer
+flow must refuse while the copy shows (issue #1596 tracks that wiring),
+and `r` refetches at once. Pass `--no-saved-copy` (or set `KORAPY_TUI_NO_SAVED_COPY=1`,
+for shared machines) and the TUI neither reads nor writes the file.
+`korapy doctor` checks the saved-copy directory and file modes with
+its `tui-saved-copy` row.
 
 ## Build
 

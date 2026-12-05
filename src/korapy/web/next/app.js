@@ -17,6 +17,7 @@ import {
   formatSpan,
   renderUnknownPane,
   rowStatus,
+  stampAgo,
   stopPeek,
   ticketRefOf,
   updateAgentPane,
@@ -38,7 +39,6 @@ import {
 } from "../api.js";
 import {
   canonicalJson,
-  formatAge as formatStampAge,
   formatBytes,
   formatClock as formatLimitClock,
   formatCountdown,
@@ -1554,22 +1554,36 @@ function restoreHomeFocus(holder, key) {
   }
 }
 
+// The home rebuild key: the volatile-stripped print plus the minute
+// the snapshot now falls in. Ages render from the snapshot now, so
+// an idle fleet re-renders at most once a minute instead of freezing
+// its ages until the next content change.
+function homeKey() {
+  const print = fingerprint(state.doc);
+  if (print === null) {
+    return null;
+  }
+  const nowS = state.snapshotNowS;
+  const minute =
+    typeof nowS === "number" && Number.isFinite(nowS) ? Math.floor(nowS / 60) : "none";
+  return print + "|" + String(minute);
+}
+
 function renderHomeView() {
   const holder = document.getElementById("view");
   const key = homeFocusKey(holder);
   renderHome(holder, state.doc, state.snapshotNowS);
-  state.homePrint = fingerprint(state.doc);
+  state.homePrint = homeKey();
   restoreHomeFocus(holder, key);
 }
 
 function refreshHomeView() {
   const holder = document.getElementById("view");
-  const print = fingerprint(state.doc);
-  // An unchanged print skips the rebuild, so ages on a quiet fleet
-  // freeze until the next content change. That is accepted: touching
-  // them in place would rebuild the verdict live region this skip
-  // protects, while the freshness line above keeps ticking every
-  // second. Any real change or view switch re-renders.
+  const print = homeKey();
+  // An unchanged key skips the rebuild, so the verdict live region
+  // survives idle polls; the minute bucket re-renders at most once
+  // a minute so displayed ages keep advancing on a quiet fleet.
+  // Any real change or view switch re-renders.
   if (print !== null && print === state.homePrint) {
     return;
   }
@@ -1804,11 +1818,7 @@ function providerResetNote(window, nowMs) {
   return "Resets " + formatLimitClock(resetsAt) + " local, " + line + ".";
 }
 
-// Two duration wordings coexist by decision. Pane durations (running
-// for, last output age) and the shell freshness line use the shared
-// agent.js formatSpan in seconds words; stamped readings here (quota
-// reads, pass times, ticket ages) use fmt.js formatAge. Each side is
-// pinned by its own tests; unifying them would rewrite limits copy.
+// Stamped readings share the pane age words through agent.js stampAgo.
 function providerReadNote(info, tightest, nowMs) {
   if (info.stale) {
     if (info.stale_reason === "reader failed") {
@@ -1820,13 +1830,13 @@ function providerReadNote(info, tightest, nowMs) {
       return "No reading recorded. Run korapy quota refresh.";
     }
     const then = tightest === null ? "" : " (" + Math.round(tightest) + "% then)";
-    return "Read " + formatStampAge(readAt, nowMs) + then + ". The reading is too old to trust. Run korapy quota refresh.";
+    return "Read " + stampAgo(readAt, nowMs) + then + ". The reading is too old to trust. Run korapy quota refresh.";
   }
   const readAt = parseEpoch(info.read_at);
   if (typeof readAt !== "number") {
     return "No reading recorded.";
   }
-  return "Read " + formatStampAge(readAt, nowMs) + ".";
+  return "Read " + stampAgo(readAt, nowMs) + ".";
 }
 
 function providerRow(name, windowId, info, window, tightest, lowPct, nowMs) {
@@ -1990,6 +2000,10 @@ function renderGithubCard(github, limitsGithub, nowMs) {
 
 function numberOrNull(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function hasStr(row, key) {
+  return row !== null && typeof row === "object" && typeof row[key] === "string";
 }
 
 function reservedShare(charged, total) {
@@ -2216,7 +2230,7 @@ function renderHeldCard(holds, drive, nowMs) {
     if (typeof lastPass === "number") {
       const exit = drive.last_exit;
       const outcome = exit === 0 ? "finished cleanly" : "exit " + String(exit);
-      text = "last pass " + formatStampAge(lastPass, nowMs) + ", " + outcome;
+      text = "last pass " + stampAgo(lastPass, nowMs) + ", " + outcome;
     }
   }
   const body = textEl("span", text);
@@ -2233,7 +2247,7 @@ function renderHeldCard(holds, drive, nowMs) {
   const tickets =
     holds !== null && typeof holds === "object" && Array.isArray(holds.tickets) ? holds.tickets : [];
   for (const ticket of tickets) {
-    if (ticket === null || typeof ticket !== "object" || typeof ticket.ref !== "string") {
+    if (!hasStr(ticket, "ref")) {
       continue;
     }
     const row = document.createElement("li");
@@ -2249,7 +2263,7 @@ function renderHeldCard(holds, drive, nowMs) {
       parts.push("by " + ticket.by);
     }
     if (typeof ticket.since === "number" && Number.isFinite(ticket.since)) {
-      parts.push(formatStampAge(ticket.since * 1000, nowMs));
+      parts.push(stampAgo(ticket.since * 1000, nowMs));
     }
     const detail = textEl("span", parts.length > 0 ? parts.join(", ") : "hold label");
     detail.className = "row__text";
@@ -2290,7 +2304,8 @@ function renderWaitingCard(drive, plan, nowMs) {
     card.appendChild(dataNote("The waiting list is unreadable."));
     return card;
   }
-  if (waits.length === 0) {
+  const shown = waits.filter((entry) => hasStr(entry, "ticket"));
+  if (shown.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty";
     const mark = document.createElement("span");
@@ -2312,10 +2327,7 @@ function renderWaitingCard(drive, plan, nowMs) {
     return card;
   }
   const rows = limitRows(card);
-  for (const entry of waits) {
-    if (entry === null || typeof entry !== "object" || typeof entry.ticket !== "string") {
-      continue;
-    }
+  for (const entry of shown) {
     const row = document.createElement("li");
     row.className = "row";
     const ref = textEl("span", entry.ticket);
@@ -2651,10 +2663,20 @@ function renderLogInto(section, route) {
     const filtersActive =
       (route.logProject !== null && route.logProject !== undefined) ||
       (route.logKind !== null && route.logKind !== undefined);
-    const matchCount = filtersActive ? shown.length : logState.total;
-    foot.appendChild(
-      textEl("p", "Showing " + String(windowed.length) + " of " + String(matchCount) + "."),
-    );
+    // A filter over a partial window cannot count the whole feed:
+    // older matches past the fetched window stay reachable through
+    // the pager, so the count admits more until the limit covers all.
+    const filtersPartial = filtersActive && logState.logLimit < logState.total;
+    if (filtersPartial) {
+      foot.appendChild(
+        textEl("p", "Showing " + String(windowed.length) + " matches so far."),
+      );
+    } else {
+      const matchCount = filtersActive ? shown.length : logState.total;
+      foot.appendChild(
+        textEl("p", "Showing " + String(windowed.length) + " of " + String(matchCount) + "."),
+      );
+    }
     if (
       logState.logLimit < logState.total &&
       logState.logLimit < ACTIVITY_LIMIT_MAX &&
@@ -2689,7 +2711,7 @@ function renderLogInto(section, route) {
     section.appendChild(logShippedCard(logState.shipped));
   }
   if (focusKey !== null && focusKey !== undefined) {
-    const again = section.querySelector('[data-log-focus="' + focusKey + '"]');
+    const again = section.querySelector('[data-log-focus="' + CSS.escape(focusKey) + '"]');
     if (again !== null) {
       again.focus({ preventScroll: true });
     }
@@ -2711,6 +2733,10 @@ async function refreshLog() {
   }
   if (reply.status === 401) {
     markOffline(true);
+    logState.failed = true;
+    if (parseRoute(window.location.hash).view === "log") {
+      render();
+    }
     return;
   }
   if (reply.status !== 200 || !reply.data || !Array.isArray(reply.data.entries)) {
@@ -2913,7 +2939,7 @@ function focusAgentRow() {
   }
   const id = pendingAgentFocus;
   pendingAgentFocus = null;
-  const row = document.querySelector('[data-agent-id="' + id + '"]');
+  const row = document.querySelector('[data-agent-id="' + CSS.escape(id) + '"]');
   if (row instanceof HTMLElement) {
     row.focus();
   }
