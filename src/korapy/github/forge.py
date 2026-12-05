@@ -104,6 +104,12 @@ _FAILING_MERGEABLE = frozenset({"blocked", "behind", "unstable", "dirty", "draft
 #: reads as red, never as green.
 _GREEN_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
+#: The run ``status`` words that read as still running. Anything else
+#: but ``completed`` is an uninterpretable provider word: it reads as
+#: an unusable answer (``ForgeError``), never as running, so a typo
+#: or a new enum value fails closed instead of opening the gate.
+_IN_FLIGHT_STATUSES = frozenset({"queued", "in_progress", "waiting", "requested", "pending"})
+
 
 def _checks_state(payload, number):
     """``"passing"`` | ``"failing"`` | ``"pending"`` for a PR object."""
@@ -168,11 +174,14 @@ def _status_red(payload, label):
     to the check runs. A ``pending`` or ``expected`` answer is red
     only when one posted status already finished red (``failure`` or
     ``error``); a pending answer whose posted statuses are all still
-    waiting (or that carries no posted statuses at all) carries no
-    completed failure, so the check runs decide instead (see
-    ``_posted_statuses``). Anything else (an unknown combined state,
-    or a posted status with no usable state) is ``ForgeError``, never
-    a guess.
+    waiting carries no completed failure, so the check runs decide
+    instead. A pending or expected answer with no inspectable status
+    list (an opaque ``total_count`` with no per-status states) is
+    ``ForgeError``: red needs a proven completed failure, and the
+    gate pauses on unreadable either way, so only the reading (red
+    versus unreadable) changes. Anything else (an unknown combined
+    state, or a posted status with no usable state) is ``ForgeError``,
+    never a guess.
     """
     state = payload.get("state")
     if state in ("failure", "error"):
@@ -189,7 +198,7 @@ def _status_red(payload, label):
                 if not isinstance(sub, str):
                     raise _shape(f"branch status for {label} has a bad status entry")
             return False
-        return _posted_statuses(payload, label) > 0
+        raise _shape(f"branch status for {label} has no status list")
     raise _shape(f"branch status for {label} is {state!r}")
 
 
@@ -201,13 +210,13 @@ def _check_runs_green(payload, label):
     ``_GREEN_CONCLUSIONS``); False reads as a completed run with any
     other conclusion (a failure is a failure, even beside runs still
     in flight); None reads as at least one run still running
-    (``status`` anything but ``completed``) with no completed red.
+    (``status`` in ``_IN_FLIGHT_STATUSES``) with no completed red.
     An empty run list reads as True for the page (vacuously green):
     the caller (``_branch_runs_green``) maps zero runs across all
     pages to None, leaving the verdict to the combined status, so
     only a head with no status signal either reads as unknown and
     never pauses the gate. Anything but a list of objects with a
-    string ``status`` (and, when completed, a string ``conclusion``)
+    known ``status`` (and, when completed, a string ``conclusion``)
     is an unusable answer (``ForgeError``), never a guess.
     """
     if not isinstance(payload, dict):
@@ -223,6 +232,8 @@ def _check_runs_green(payload, label):
         if not isinstance(status, str):
             raise _shape(f"check run on {label} has no status")
         if status != "completed":
+            if status not in _IN_FLIGHT_STATUSES:
+                raise _shape(f"check run on {label} has an unusable status {status!r}")
             running = True
             continue
         conclusion = run.get("conclusion")
