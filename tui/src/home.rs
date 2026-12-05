@@ -596,15 +596,20 @@ pub fn need_enter_target(
     NeedTarget::Detail
 }
 
-/// The needs-you item an `Enter` opened the detail view for: the kind
-/// and ref that identify it across polls, so a refetch that reorders
-/// the list never shows the wrong ticket behind the view.
+/// The needs-you item an `Enter` opened the detail view for: the
+/// kind, ref and snapshot link that identify it across polls, so a
+/// refetch that reorders the list never shows the wrong ticket
+/// behind the view. The link rides along because kind+ref alone
+/// collides for items that name no ticket, and `y` must copy the
+/// cursor row's own route then, never the first row's.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NeedDetail {
     /// The item kind (`decision`, `stuck`, `doctor`, ...).
     pub kind: String,
     /// The item ref (`repo-a#38`), empty when the item names none.
     pub ref_: String,
+    /// The snapshot link (`#/t/repo-a/38`), empty when it sends none.
+    pub link: String,
 }
 
 /// The detail identity for the cursor item, when the list names one.
@@ -615,6 +620,7 @@ pub fn need_detail_for(snapshot: Option<&Snapshot>, cursor: usize) -> Option<Nee
     Some(NeedDetail {
         kind: item.kind.clone().unwrap_or_default(),
         ref_: item.ref_.clone().unwrap_or_default(),
+        link: item.link.clone().unwrap_or_default(),
     })
 }
 
@@ -636,6 +642,7 @@ pub fn need_link_for(
     let item = items.iter().find(|item| {
         item.kind.as_deref().unwrap_or_default() == detail.kind
             && item.ref_.as_deref().unwrap_or_default() == detail.ref_
+            && item.link.as_deref().unwrap_or_default() == detail.link
     })?;
     let url = crate::render::clean(item.url.as_deref().unwrap_or(""));
     if let Some(ticket) = words::ticket_url(&url) {
@@ -675,6 +682,7 @@ pub fn need_detail_lines(
     let Some(item) = items.iter().find(|item| {
         item.kind.as_deref().unwrap_or_default() == detail.kind
             && item.ref_.as_deref().unwrap_or_default() == detail.ref_
+            && item.link.as_deref().unwrap_or_default() == detail.link
     }) else {
         return vec![words::NEED_GONE.to_string()];
     };
@@ -727,12 +735,8 @@ pub fn need_detail_lines(
         words::DETAIL_AGE_LABEL,
         format_age(item.since, now)
     ));
-    if ticket.is_some() {
-        lines.push(format!(
-            "{}{}",
-            words::DETAIL_ANSWER_LABEL,
-            words::answer_command(&reference)
-        ));
+    if let Some(command) = words::answer_command(&reference) {
+        lines.push(format!("{}{command}", words::DETAIL_ANSWER_LABEL));
     }
     lines
 }
@@ -5876,6 +5880,7 @@ mod tests {
         let detail = need_detail_for(Some(&doc), 0).expect("cursor 0 names the decision");
         assert_eq!(detail.kind, "decision");
         assert_eq!(detail.ref_, "repo-a#38");
+        assert_eq!(detail.link, "#/t/repo-a/38");
         let addr = crate::constants::DEFAULT_ADDR;
         let lines = need_detail_lines(Some(&doc), &detail, now, addr);
         let text = lines.join("\n");
@@ -5981,6 +5986,7 @@ mod tests {
         let gone = NeedDetail {
             kind: "decision".to_string(),
             ref_: "repo-a#404".to_string(),
+            link: String::new(),
         };
         assert_eq!(
             need_detail_lines(Some(&doc), &gone, now, addr),
@@ -6003,6 +6009,7 @@ mod tests {
         let detail = NeedDetail {
             kind: "decision".to_string(),
             ref_: "repo-a#38".to_string(),
+            link: "#/t/repo-a/38".to_string(),
         };
         for addr in [crate::constants::DEFAULT_ADDR, "127.0.0.1:9999", "::1:8420"] {
             assert_eq!(
@@ -6015,6 +6022,7 @@ mod tests {
         let gone = NeedDetail {
             kind: "decision".to_string(),
             ref_: "repo-a#404".to_string(),
+            link: String::new(),
         };
         assert_eq!(
             need_link_for(Some(&doc), &gone, "127.0.0.1:8420"),
@@ -6046,6 +6054,7 @@ mod tests {
         let detail = NeedDetail {
             kind: "decision".to_string(),
             ref_: "repo-a#38".to_string(),
+            link: "#/t/repo-a/38".to_string(),
         };
         let addr = crate::constants::DEFAULT_ADDR;
         let text = need_detail_lines(Some(&doc), &detail, None, addr).join("\n");
@@ -6094,6 +6103,7 @@ mod tests {
         let detail = NeedDetail {
             kind: "decision".to_string(),
             ref_: "repo-a#38".to_string(),
+            link: "#/t/repo-a/38".to_string(),
         };
         let addr = crate::constants::DEFAULT_ADDR;
         let lines = need_detail_lines(Some(&doc), &detail, None, addr);
@@ -6148,6 +6158,7 @@ mod tests {
             let detail = NeedDetail {
                 kind: "decision".to_string(),
                 ref_: "repo-a#38".to_string(),
+                link: "#/t/repo-a/38".to_string(),
             };
             let addr = crate::constants::DEFAULT_ADDR;
             let text = need_detail_lines(Some(&doc), &detail, None, addr).join("\n");
@@ -6165,9 +6176,9 @@ mod tests {
 
     #[test]
     fn duplicate_kind_and_ref_resolves_to_the_first_item() {
-        // Identity is kind+ref, and the snapshot never sends two
-        // items sharing both: if it ever does, the first in sent
-        // order wins for the lines and the link alike.
+        // Identity is kind+ref+link, and the snapshot never sends
+        // two items sharing all three: if it ever does, the first
+        // in sent order wins for the lines and the link alike.
         use crate::model::{NeedsYou, NeedsYouItem};
         let item = |title: &str| NeedsYouItem {
             kind: Some("decision".to_string()),
@@ -6186,6 +6197,7 @@ mod tests {
         let detail = NeedDetail {
             kind: "decision".to_string(),
             ref_: "repo-a#38".to_string(),
+            link: "#/t/repo-a/38".to_string(),
         };
         let addr = crate::constants::DEFAULT_ADDR;
         let text = need_detail_lines(Some(&doc), &detail, None, addr).join("\n");
@@ -6196,6 +6208,48 @@ mod tests {
         assert_eq!(
             need_link_for(Some(&doc), &detail, addr).as_deref(),
             Some("http://127.0.0.1:8420/#/t/repo-a/38")
+        );
+    }
+
+    #[test]
+    fn empty_ref_items_keep_their_own_links() {
+        // Two rows can share kind and ref when neither names a
+        // ticket, so the snapshot link rides in the identity: `y`
+        // with the cursor on the second row copies its own route
+        // instead of the first row's, and the detail lines read
+        // its own route too.
+        use crate::model::{NeedsYou, NeedsYouItem};
+        let item = |link: &str| NeedsYouItem {
+            kind: Some("limit-blocked".to_string()),
+            ref_: None,
+            title: Some("quota is tight".to_string()),
+            link: Some(link.to_string()),
+            ..Default::default()
+        };
+        let doc = Snapshot {
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![item("#/limits"), item("#/t/repo-a/44")],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let addr = crate::constants::DEFAULT_ADDR;
+        let first = need_detail_for(Some(&doc), 0).expect("cursor 0 resolves");
+        let second = need_detail_for(Some(&doc), 1).expect("cursor 1 resolves");
+        assert_ne!(first, second, "the link tells the two rows apart");
+        assert_eq!(
+            need_link_for(Some(&doc), &first, addr).as_deref(),
+            Some("http://127.0.0.1:8420/#/limits")
+        );
+        assert_eq!(
+            need_link_for(Some(&doc), &second, addr).as_deref(),
+            Some("http://127.0.0.1:8420/#/t/repo-a/44"),
+            "the second row yanks its own route, never the first row's"
+        );
+        let text = need_detail_lines(Some(&doc), &second, None, addr).join("\n");
+        assert!(
+            text.contains("Dashboard: http://127.0.0.1:8420/#/t/repo-a/44"),
+            "the second row details its own route, got {text:?}"
         );
     }
 
