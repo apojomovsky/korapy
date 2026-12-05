@@ -262,6 +262,17 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertNotIn("NEEDS_YOU_KINDS", text)
         self.assertIn('typeof item.kind === "string"', text)
 
+    def test_home_sections_match_the_view_sections(self):
+        text = self.text()
+        match = re.search(r"HOME_SECTIONS\s*=\s*\[(.*?)\];", text, re.S)
+        self.assertIsNotNone(match, "HOME_SECTIONS")
+        assert match is not None
+        names = re.findall(r'"([^"]+)"', match.group(1))
+        # The sections are the view's own vocabulary, not a copy of it:
+        # a new home.js section fails here until the error-branch tuple
+        # learns it, so problemNotices() never gains an uncovered body.
+        self.assertEqual(names, list(HOME_SECTIONS))
+
     def test_agents_list_uses_plain_list_roles(self):
         text = self.text()
         self.assertIn('setAttribute("role", "list")', text)
@@ -523,6 +534,7 @@ class HomeVariants(unittest.TestCase):
         self.assertIn("notice", text)
         self.assertIn("isErrorSection", text)
         self.assertIn("data problem", text.lower())
+        self.assertIn("for (const name of HOME_SECTIONS)", text)
         for section in HOME_SECTIONS:
             self.assertIn('"' + section + '"', text, section)
 

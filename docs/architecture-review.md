@@ -323,7 +323,7 @@ Smallest fix: a disagreement is a configuration error (exit 4, naming both proje
 
 ##### AR-17. The auto-merge step can hold the pass for 30 minutes
 
-Source: A5. Evidence: VERIFIED `github/retry.py`: `DEFAULT_RETRY_MAX_WAIT_S = 1800`. READ: the pass's forge uses `paced_run_with_reset_wait`, and the merge step runs inside the locked pass. VERIFIED: `drive.service_text` sets no `TimeoutStartSec` (MEASURED: `TimeoutStartUSec=infinity`). Scenario: on a core rate limit the merge sleeps to reset while holding the drive lock; no claims, sweeps or mirror for up to 30 minutes, and a future hang in any seam freezes dispatch silently. Smallest fix: a short (or zero) reset-wait bound for the in-pass forge, leaving the merge for the next pass; `TimeoutStartSec=` in `service_text` (for example three times the period); a `doctor` row for a `pass_start` with no `pass_end` past that bound.
+Source: A5. Evidence: VERIFIED `github/retry.py`: `DEFAULT_RETRY_MAX_WAIT_S = 1800`. READ: the pass's forge uses `paced_run_with_reset_wait` (#739 added that reset-wait retry for the GraphQL and board paths), and the merge step runs inside the locked pass. VERIFIED: `drive.service_text` sets no `TimeoutStartSec` (MEASURED: `TimeoutStartUSec=infinity`). Scenario: on a core rate limit the merge sleeps to reset while holding the drive lock; no claims, sweeps or mirror for up to 30 minutes, and a future hang in any seam freezes dispatch silently. Smallest fix: a short (or zero) reset-wait bound for the in-pass forge, leaving the merge for the next pass; `TimeoutStartSec=` in `service_text` (for example three times the period); a `doctor` row for a `pass_start` with no `pass_end` past that bound.
 
 ##### AR-18. A crash mid-pass loses the start accounting
 
