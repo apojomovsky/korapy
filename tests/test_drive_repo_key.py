@@ -398,6 +398,19 @@ class SharedShortNameTest(RepoKeyCase):
             drive.driven_repos(self.both[1], resolved=resolved)
         self.assertIn(self.other_root, str(caught.exception))
 
+    def test_production_operators_refuses_a_partial_resolved_map(self):
+        resolved = {self.registered[0].root: {SHORT: (TRACKER, ())}}
+        mapping, problem = drive.production_operators(self.both, dead_git, resolved=resolved)
+        self.assertIsNone(mapping)
+        self.assertIn(self.other_root, problem)
+
+    def test_shared_hold_label_problem_refuses_a_partial_resolved_map(self):
+        resolved = {self.registered[0].root: {SHORT: (TRACKER, ())}}
+        problem = drive.shared_hold_label_problem(self.both, dead_git, resolved=resolved)
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn(self.other_root, problem)
+
     def test_the_stuck_project_names_each_tracker_owner(self):
         maps = drive.production_repo_maps(self.both, git=dead_git)
         self.assertEqual(
