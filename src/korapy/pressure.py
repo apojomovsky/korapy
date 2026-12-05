@@ -62,7 +62,7 @@ def _meminfo_fields(text):
 
 
 def _mem_total_kb(fields):
-    """Positive `MemTotal` in kB from parsed fields, or None when unknown."""
+    """Finite positive `MemTotal` in kB from parsed fields, or None when unknown."""
     try:
         total = float(fields["MemTotal"][0])
     except (KeyError, ValueError, IndexError):
@@ -77,7 +77,9 @@ def _meminfo_kb(text):
 
     The one parser for the host memory facts: the pressure percent here
     and the resources absolutes both divide from this reading, so valid
-    and ordinary-garbage inputs cannot disagree.
+    and ordinary-garbage inputs cannot disagree. A non-finite or
+    negative `MemAvailable` reads as unknown, exactly like a non-finite,
+    non-positive or unparsable `MemTotal`.
     """
     fields = _meminfo_fields(text)
     total = _mem_total_kb(fields)
@@ -87,7 +89,7 @@ def _meminfo_kb(text):
         available = float(fields["MemAvailable"][0])
     except (KeyError, ValueError, IndexError):
         return None
-    if available < 0:
+    if not math.isfinite(available) or available < 0:
         return None
     return (total, available)
 
@@ -97,8 +99,8 @@ def mem_total_mb(text):
 
     The one resolver for this fact: the resources snapshot and the heavy
     ledger host descriptor both divide from here, so one meminfo text
-    cannot give two totals. A non-positive or unparsable `MemTotal`
-    reads as unknown, never as a negative or zero total.
+    cannot give two totals. A non-finite, non-positive or unparsable
+    `MemTotal` reads as unknown, never as a negative or zero total.
     """
     total = _mem_total_kb(_meminfo_fields(text))
     return None if total is None else round(total / 1024, 1)
@@ -108,8 +110,9 @@ def _parse_meminfo(text: str | None) -> float | None:
     """``MemAvailable`` as a percent of ``MemTotal``, None when unknown.
 
     Reads through ``_meminfo_kb``, the one meminfo parser this module
-    shares with resources, rounded the same way, so a negative, zero or
-    unparsable ``MemTotal`` reads as unknown here exactly as it does there.
+    shares with resources, rounded the same way, so a non-finite,
+    negative, zero or unparsable ``MemTotal`` reads as unknown here
+    exactly as it does there, as does a non-finite ``MemAvailable``.
     """
     absolute = _meminfo_kb(text)
     if absolute is None:
