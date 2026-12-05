@@ -919,6 +919,12 @@ class SectionErrors(unittest.TestCase):
         doc = doc_of()
         self.assertNotIn("stale_s", doc["fleet_header"])
 
+    def test_unusable_quiet_bound_stamps_and_reads_the_registry_default(self):
+        rows = view((entry("q1", age=700), "live"))
+        doc = doc_of(registry_view=rows, stale_s="soon")
+        self.assertEqual(doc["fleet_header"]["stale_s"], registry.default_config()["stale_s"])
+        self.assertEqual(doc["agents"][0]["status"], "quiet")
+
 
 class AgentStatusRow(unittest.TestCase):
     """Every agent row carries the one server-decided status word."""
