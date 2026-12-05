@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from korapy import tuibuild
 
@@ -266,6 +267,23 @@ class NativeBuildTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual((root / "tui" / "target" / "korapy-tui").read_bytes(), b"old-binary")
 
+    def test_failed_rename_leaves_the_old_binary_untouched_and_fails(self):
+        """A failed rename reports failure instead of a stale success."""
+        tmp, root = make_root(
+            [
+                ("tui/Cargo.lock", "version = 3\n"),
+                ("tui/target/korapy-tui", b"old-binary"),
+            ]
+        )
+        self.addCleanup(tmp.cleanup)
+        script = self.cargo_script(root)
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            code, out, err = self.run_main(root, script, {})
+        self.assertEqual(code, 1)
+        self.assertIn("cannot install", err)
+        self.assertEqual((root / "tui" / "target" / "korapy-tui").read_bytes(), b"old-binary")
+        self.assertFalse((root / "tui" / "target" / "korapy-tui.tmp").exists())
+
 
 class DockerBuildTest(unittest.TestCase):
     """The Docker fallback keeps the prune, the extract and the pair."""
@@ -429,6 +447,18 @@ class DockerBuildTest(unittest.TestCase):
         script = self.docker_script(root, cp_exit=1)
         code, _, _ = self.run_main(root, script, {})
         self.assertEqual(code, 1)
+        self.assertEqual((root / "tui" / "target" / "korapy-tui").read_bytes(), b"old-binary")
+        self.assertFalse((root / "tui" / "target" / "korapy-tui.tmp").exists())
+
+    def test_failed_rename_leaves_the_old_binary_untouched_and_fails(self):
+        """A failed rename reports failure instead of a stale success."""
+        tmp, root = make_root([("tui/target/korapy-tui", b"old-binary")])
+        self.addCleanup(tmp.cleanup)
+        script = self.docker_script(root)
+        with mock.patch("os.replace", side_effect=OSError("permission denied")):
+            code, _, err = self.run_main(root, script, {"DOCKER": "1"})
+        self.assertEqual(code, 1)
+        self.assertIn("cannot install", err)
         self.assertEqual((root / "tui" / "target" / "korapy-tui").read_bytes(), b"old-binary")
         self.assertFalse((root / "tui" / "target" / "korapy-tui.tmp").exists())
 
