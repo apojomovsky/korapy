@@ -1566,6 +1566,11 @@ class TailView(ServeCase):
 class ProductionTailWiring(unittest.TestCase):
     def test_production_tail_reads_through_launch_without_the_ledger(self):
         with (
+            mock.patch.object(
+                serve.timeline,
+                "resolve_route_repo",
+                return_value=("/ops/demo", "app", "acme/app"),
+            ) as resolve,
             mock.patch.object(launch, "target") as target,
             mock.patch.object(launch, "tail") as tail,
         ):
@@ -1579,15 +1584,15 @@ class ProductionTailWiring(unittest.TestCase):
 
             tail.side_effect = fake
             self.assertEqual(serve.read_tail("app", 7, 3), "line one\n")
-        target.assert_called_once()
+        resolve.assert_called_once_with("app")
+        target.assert_called_once_with("/ops/demo", "app")
 
     def test_production_tail_resolves_the_tracker_spelling_in_the_owning_root(self):
-        owner = projects.Project(name="demo", unit_prefix="demo", root="/ops/demo")
         with (
             mock.patch.object(
                 serve.timeline,
-                "resolve_repo",
-                return_value=(owner, "app", "acme/app"),
+                "resolve_route_repo",
+                return_value=("/ops/demo", "app", "acme/app"),
             ) as resolve,
             mock.patch.object(launch, "target") as target,
             mock.patch.object(launch, "tail") as tail,
@@ -1603,14 +1608,13 @@ class ProductionTailWiring(unittest.TestCase):
         resolve.assert_called_once_with("acme/app")
         target.assert_called_once_with("/ops/demo", "app")
 
-    def test_production_tail_falls_back_to_the_checkout_root_for_unknown_spellings(self):
+    def test_production_tail_unknown_spelling_is_404(self):
         with (
             mock.patch.object(
                 serve.timeline,
-                "resolve_repo",
+                "resolve_route_repo",
                 side_effect=serve.timeline.RepoUnknown("nope"),
             ) as resolve,
-            mock.patch.object(serve.settings, "find_root", return_value="/ops/here") as find_root,
             mock.patch.object(launch, "target") as target,
             mock.patch.object(launch, "tail") as tail,
         ):
@@ -1621,23 +1625,22 @@ class ProductionTailWiring(unittest.TestCase):
                 kwargs["out"].write("line one\n")
 
             tail.side_effect = fake
-            self.assertEqual(serve.read_tail("app", 7, 3), "line one\n")
+            self.assertRaises(serve.timeline.RepoUnknown, serve.read_tail, "app", 7, 3)
         resolve.assert_called_once_with("app")
-        find_root.assert_called_once()
-        target.assert_called_once_with("/ops/here", "app")
+        target.assert_not_called()
+        tail.assert_not_called()
 
 
 class ProductionPeekWiring(unittest.TestCase):
     def test_production_peek_resolves_the_tracker_spelling_to_the_short_entry(self):
         from korapy import peek as peek_module
 
-        owner = projects.Project(name="demo", unit_prefix="demo", root="/ops/demo")
         doc = {"state": "ready", "lines": [], "truncated": False}
         with (
             mock.patch.object(
                 serve.timeline,
-                "resolve_repo",
-                return_value=(owner, "app", "acme/app"),
+                "resolve_route_repo",
+                return_value=("/ops/demo", "app", "acme/app"),
             ) as resolve,
             mock.patch.object(peek_module, "peek_for_ticket", return_value=doc) as reader,
         ):
@@ -1652,7 +1655,7 @@ class ProductionPeekWiring(unittest.TestCase):
         with (
             mock.patch.object(
                 serve.timeline,
-                "resolve_repo",
+                "resolve_route_repo",
                 side_effect=serve.timeline.RepoUnknown("nope"),
             ) as resolve,
             mock.patch.object(peek_module, "peek_for_ticket", return_value=doc) as reader,
