@@ -189,8 +189,10 @@ phrase (never the raw `doing` command line), the pipeline counts
 for its ticket, and its peek text from one `/v1/peek` call when
 the popup opens. `Enter` on
 a needs-you item opens one popup with both merged when an agent
-row reads; an item with no agent row (a decision, a stuck or
-failed-checks ticket with no live row, a doctor finding) opens the
+row reads (a Decision with a live row reads its question and
+options beside the agent facts); an item with no agent row (a
+decision with no live row, a stuck or failed-checks ticket with no
+live row, a doctor finding) opens the
 popup instead: the full title, the ticket URL the server sent
 (only an `http(s)` one, never a built forge URL) above the
 dashboard URL for the route the snapshot sent (under the polled
@@ -198,7 +200,8 @@ server address), the why and do lines in full, the label that put
 a decision here, its age, and the one command that answers it
 (`gh issue view <number> -R <repo>`, which pastes). The popup
 carries the `Summary`, `Log` and `Peek` tabs (`Tab` switches;
-`Log` reads `no log yet`); `Enter` inside an agent popup opens the
+`Log` reads `no log yet`); `Enter` inside an agent popup, or
+inside a Decision popup that merged an agent row, opens the
 full-screen agent view, which complements the popup. A limit item,
 which names no ticket of its own, parks focus on the Limits pane
 that shows its sentence instead. `Esc` steps back (confirm, help,
@@ -721,7 +724,7 @@ from the one key table in section 6, rule 3):
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
-| `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside it opens the full-screen agent view; an Agents-screen row opens the full-screen agent view directly (`Esc` there returns to Agents) |
+| `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside it (or inside a Decision popup that merged an agent row) opens the full-screen agent view; an Agents-screen row opens the full-screen agent view directly (`Esc` there returns to Agents) |
 | `y` | yank the shown ticket's URL, never sending (the ticket URL the server sends, else the dashboard URL under the polled address; on an agent row, the row's ticket route under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; a toast bottom-right names the outcome (`copied ticket URL, 42 chars`, `copy sent, terminal did not answer`, `copy failed: <reason>`), success 2 s and error 4 s, a new toast replacing the old; a ticketless row flashes instead of copying |
 | `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; a missing ref flashes like a missing URL |
 | `Esc` | step back (help in place, then the closed popup), else close overlays and the agent view; never quits |

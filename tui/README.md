@@ -54,8 +54,9 @@ pre-selected, a running agent shows its facts with the last peek
 lines, and anything else shows its why and do with the URL.
 `Tab` / `Shift-Tab` switch the `Summary`, `Log` (`no log yet`)
 and `Peek` tabs; `j` / `k` move the option or scroll, `1`–`9`
-pick an option, `Enter` chooses (toasting the answer command on a Decision, opening
-the full agent view on an agent), `y` yanks, `r` refetches, `?`
+pick an option, `Enter` chooses (toasting the answer command on a Decision,
+opening the full agent view on an agent or a Decision with a live
+agent row), `y` yanks, `r` refetches, `?`
 shows help in place (`Esc` returns), `Esc` steps back (help in
 place, closed) and `q` closes. Outcomes (copies, refetches, peek misses) read as a
 toast bottom-right above the hint bar: success 2 s, error 4 s, a

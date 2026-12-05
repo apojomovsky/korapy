@@ -1122,12 +1122,27 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             let kind = app.popup.as_ref().map(|p| p.kind);
             match kind {
                 Some(popup::PopupKind::Decision) => {
-                    // Before the answer-flow ticket lands, `Enter`
-                    // on an option shows the `gh issue view` command
-                    // to yank instead of a confirm line. The ref
-                    // follows the open-time identity, never the
+                    // A merged Decision names its agent row: `Enter`
+                    // opens the full agent view like an Agent popup.
+                    // Otherwise, before the answer-flow ticket lands,
+                    // `Enter` on an option shows the `gh issue view`
+                    // command to yank instead of a confirm line. The
+                    // ref follows the open-time identity, never the
                     // stale cursor, so a reorder cannot toast the
                     // wrong ticket's command.
+                    let agent = app
+                        .popup
+                        .as_ref()
+                        .and_then(|pop| pop.agent_id.clone())
+                        .filter(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some());
+                    if let Some(id) = agent {
+                        app.selected = Some(id);
+                        app.screen = Screen::Agent;
+                        app.peek.open_before_agent = app.peek.open;
+                        app.peek.open = true;
+                        app.popup = None;
+                        return Vec::new();
+                    }
                     if let Some(pop) = app.popup.as_ref() {
                         let reference = popup::popup_item(app.snapshot.as_ref(), pop)
                             .and_then(|item| item.ref_.clone())
@@ -2586,6 +2601,70 @@ mod tests {
         assert!(app.popup.is_none());
         assert_eq!(app.screen, Screen::Home);
         assert!(!app.quit);
+    }
+
+    #[test]
+    fn enter_on_a_merged_decision_opens_the_agent_view() {
+        // A Decision with a live agent row on its ticket opens one
+        // Decision popup with both merged; `Enter` opens the full
+        // agent view like an Agent popup instead of toasting the
+        // answer command.
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, DecisionOption, NeedsYouItem, Section};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            agents: Some(Section::Data(vec![AgentRow {
+                id: Some("agent-x".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(38),
+                role: Some("worker".to_string()),
+                ..Default::default()
+            }])),
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    options: vec![DecisionOption {
+                        number: Some(1),
+                        text: Some("cache on disk".to_string()),
+                        recommended: Some(true),
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchPeek {
+                id: "agent-x".to_string(),
+                repo: "repo-a".to_string(),
+                number: 38,
+                role: Some("worker".to_string()),
+            }],
+            "the merged popup fetches the agent peek when it opens"
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.kind),
+            Some(popup::PopupKind::Decision),
+            "a Decision with an agent row stays a Decision popup"
+        );
+        assert_eq!(
+            app.popup
+                .as_ref()
+                .and_then(|pop| pop.agent_id.clone())
+                .as_deref(),
+            Some("agent-x"),
+            "the popup carries the merged agent row"
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(app.screen, Screen::Agent);
+        assert_eq!(app.selected.as_deref(), Some("agent-x"));
+        assert!(app.popup.is_none(), "the agent view closes the popup");
+        assert!(app.peek.open, "the agent view opens the pane with it");
     }
 
     #[test]

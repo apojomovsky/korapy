@@ -891,7 +891,10 @@ fn popup_body(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<String
         None => return (Vec::new(), Vec::new()),
     };
     if pop.help_in_popup {
-        return (boxed_help_lines(app, term_w, ascii), Vec::new());
+        // The in-place help scrolls its key rows under the pinned
+        // legend tail, so the required legend and detection line
+        // stay visible where a short box overflows.
+        return (boxed_help_main(term_w, ascii), boxed_help_tail(app, ascii));
     }
     if !popup::item_still_listed(app.snapshot.as_ref(), pop.need_cursor, pop.need_id.as_ref())
         && pop.need_id.is_some()
@@ -926,6 +929,57 @@ fn popup_body(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<String
         }
         popup::PopupTab::Summary => popup_summary(app, ascii),
     }
+}
+
+/// The agent fact block for a popup naming an agent row: the id,
+/// the since and running time, the role, the model, the doing line
+/// and the ticket stage. Both the Agent popup and a merged Decision
+/// popup read the same block, so one helper feeds both and the two
+/// can never disagree.
+fn agent_fact_lines(app: &App, row: &crate::model::AgentRow, now: Option<f64>) -> Vec<String> {
+    let mut facts = Vec::new();
+    let id = clean(row.id.as_deref().unwrap_or(""));
+    facts.push(format!("Agent: {id}"));
+    if let Some(since) = row.started_at {
+        facts.push(format!(
+            "Since: {}",
+            crate::home::format_age(Some(since), now)
+        ));
+    }
+    let role = clean(row.role.as_deref().unwrap_or(""));
+    if !role.is_empty() {
+        facts.push(format!("Role: {role}"));
+    }
+    let model = clean(row.model.as_deref().unwrap_or(""));
+    if !model.is_empty() {
+        facts.push(format!("Model: {model}"));
+    }
+    facts.push(format!(
+        "Doing: {}",
+        activity_text(row.activity.as_deref(), false)
+    ));
+    // The ticket stage from the snapshot's tickets section, with
+    // its round while it counts; absent when the section names
+    // nothing for the ticket.
+    let target = row
+        .repo
+        .as_deref()
+        .filter(|repo| !repo.is_empty())
+        .zip(row.number)
+        .map(|(repo, number)| crate::peek::PeekTarget {
+            id: row.id.as_deref().unwrap_or_default().to_string(),
+            repo: repo.to_string(),
+            number,
+            role: row.role.clone(),
+        });
+    if let Some(stage) = target
+        .as_ref()
+        .and_then(|target| crate::peek::stage_for(app.snapshot.as_ref(), target))
+        .map(|(stage, round)| crate::words::stage_text(&stage, round))
+    {
+        facts.push(format!("Stage: {stage}"));
+    }
+    facts
 }
 
 /// The Summary tab: scrollable facts plus the pinned footer
@@ -992,50 +1046,18 @@ fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
                 pinned.push(popup::OTHER_LINE.to_string());
             }
             pinned.append(&mut url_lines);
+            // A Decision with a live agent row merges both: the
+            // agent facts read under the question, and `Enter`
+            // opens the full agent view like an Agent popup.
+            if let Some(row) = agent_row.as_ref() {
+                body.push(String::new());
+                body.extend(agent_fact_lines(app, row, now));
+                pinned.push("Enter opens the full agent view".to_string());
+            }
         }
     } else if pop.kind == popup::PopupKind::Agent {
         if let Some(row) = agent_row.as_ref() {
-            let id = clean(row.id.as_deref().unwrap_or(""));
-            body.push(format!("Agent: {id}"));
-            if let Some(since) = row.started_at {
-                body.push(format!(
-                    "Since: {}",
-                    crate::home::format_age(Some(since), now)
-                ));
-            }
-            let role = clean(row.role.as_deref().unwrap_or(""));
-            if !role.is_empty() {
-                body.push(format!("Role: {role}"));
-            }
-            let model = clean(row.model.as_deref().unwrap_or(""));
-            if !model.is_empty() {
-                body.push(format!("Model: {model}"));
-            }
-            body.push(format!(
-                "Doing: {}",
-                activity_text(row.activity.as_deref(), false)
-            ));
-            // The ticket stage from the snapshot's tickets section,
-            // with its round while it counts; absent when the
-            // section names nothing for the ticket.
-            let target = row
-                .repo
-                .as_deref()
-                .filter(|repo| !repo.is_empty())
-                .zip(row.number)
-                .map(|(repo, number)| crate::peek::PeekTarget {
-                    id: row.id.as_deref().unwrap_or_default().to_string(),
-                    repo: repo.to_string(),
-                    number,
-                    role: row.role.clone(),
-                });
-            if let Some(stage) = target
-                .as_ref()
-                .and_then(|target| crate::peek::stage_for(app.snapshot.as_ref(), target))
-                .map(|(stage, round)| crate::words::stage_text(&stage, round))
-            {
-                body.push(format!("Stage: {stage}"));
-            }
+            body.extend(agent_fact_lines(app, row, now));
             if let Some(item) = item.as_ref() {
                 // Split before cleaning so a multi-line why keeps
                 // its lines instead of gluing into one blob.
@@ -1143,12 +1165,28 @@ fn popup_url_lines(item: &crate::model::NeedsYouItem, addr: &str) -> Vec<String>
     lines
 }
 
-/// The boxed-help lines for a terminal width: section heads, the
-/// key rows and the legend plus the colour detection line. Column
-/// counts follow the ticket: three at 120, two at 80, one under
-/// 60. The columns lay out against the drawn box inner width, so
-/// the rows never clip inside the narrower box.
-fn boxed_help_lines(app: &App, term_w: usize, ascii: bool) -> Vec<String> {
+/// The boxed-help tail: the legend header, one row per glyph in
+/// its word, and the colour detection line. Single column at every
+/// size, so both draw paths can pin it under the visible rows: the
+/// required legend and detection line never scroll away, even where
+/// the key rows overflow a short box.
+fn boxed_help_tail(app: &App, ascii: bool) -> Vec<String> {
+    let mut tail = vec!["legend: glyph plus word, never colour alone".to_string()];
+    for (_, glyph) in crate::glyphs::GLYPHS {
+        let mark = if ascii { glyph.ascii } else { glyph.unicode };
+        tail.push(format!("{mark} {}", glyph.word));
+    }
+    if !app.home.help_color.is_empty() {
+        tail.push(clean(&app.home.help_color));
+    }
+    tail
+}
+
+/// The boxed-help main rows for a terminal width: the section heads
+/// and key rows flowed into columns (three at 120, two at 80, one
+/// under 60). The columns lay out against the drawn box inner
+/// width, so the rows never clip inside the narrower box.
+fn boxed_help_main(term_w: usize, ascii: bool) -> Vec<String> {
     use crate::keys::help_text;
     let cols = if term_w >= 120 {
         3
@@ -1157,15 +1195,7 @@ fn boxed_help_lines(app: &App, term_w: usize, ascii: bool) -> Vec<String> {
     } else {
         1
     };
-    let mut lines: Vec<String> = help_text().lines().map(clean).collect();
-    lines.push("legend: glyph plus word, never colour alone".to_string());
-    for (_, glyph) in crate::glyphs::GLYPHS {
-        let mark = if ascii { glyph.ascii } else { glyph.unicode };
-        lines.push(format!("{mark} {}", glyph.word));
-    }
-    if !app.home.help_color.is_empty() {
-        lines.push(clean(&app.home.help_color));
-    }
+    let lines: Vec<String> = help_text().lines().map(clean).collect();
     if cols == 1 {
         return lines;
     }
@@ -1183,7 +1213,7 @@ fn boxed_help_lines(app: &App, term_w: usize, ascii: bool) -> Vec<String> {
             let idx = col * per + row;
             let cell = lines.get(idx).cloned().unwrap_or_default();
             let cut = if crate::table::display_width(&cell) > col_w {
-                crate::table::truncate(&cell, col_w, crate::table::Cut::Right, app.ascii)
+                crate::table::truncate(&cell, col_w, crate::table::Cut::Right, ascii)
             } else {
                 cell
             };
@@ -1196,6 +1226,16 @@ fn boxed_help_lines(app: &App, term_w: usize, ascii: bool) -> Vec<String> {
         out.push(line.trim_end().to_string());
     }
     out
+}
+
+/// The full boxed-help lines for a terminal width: the flowed key
+/// rows plus the pinned legend and detection tail. The draw paths
+/// lay out the two parts separately so the tail stays visible.
+#[cfg(test)]
+fn boxed_help_lines(app: &App, term_w: usize, ascii: bool) -> Vec<String> {
+    let mut lines = boxed_help_main(term_w, ascii);
+    lines.extend(boxed_help_tail(app, ascii));
+    lines
 }
 
 /// The tone for a boxed-help legend status: the status tone the
@@ -1488,9 +1528,13 @@ fn draw_boxed_help(
 ) {
     let palette = app.palette;
     // The columns lay out against the drawn box inner width, so the
-    // rows never clip inside the narrower box.
-    let lines = boxed_help_lines(app, width as usize, ascii);
-    let content_h = lines.len();
+    // rows never clip inside the narrower box. The legend tail pins
+    // under the visible key rows with the more-lines marker above
+    // it, so the required legend and detection line stay visible
+    // where a short box overflows the key rows.
+    let main = boxed_help_main(width as usize, ascii);
+    let tail = boxed_help_tail(app, ascii);
+    let content_h = main.len() + tail.len();
     // The popup module owns the geometry; this draw never recomputes it.
     let (x, y, w, h) = popup::popup_rect(width as usize, height as usize, content_h);
     let (x, y, w, h) = (x as u16, y as u16, w as u16, h as u16);
@@ -1520,12 +1564,12 @@ fn draw_boxed_help(
         }
         style
     };
-    for (row, line) in lines.iter().take(ih as usize).enumerate() {
+    let draw_line = |buffer: &mut ratatui::buffer::Buffer, row: u16, line: &str| {
         let spans = boxed_help_spans(line, ascii);
         put_spans(
             buffer,
             ix,
-            iy + row as u16,
+            iy + row,
             line,
             iw,
             body,
@@ -1534,6 +1578,40 @@ fn draw_boxed_help(
             ascii,
             height,
         );
+    };
+    let ih = ih as usize;
+    let tail_shown = tail.len().min(ih);
+    let mut main_shown = ih.saturating_sub(tail_shown);
+    let truncated = main.len() > main_shown;
+    if truncated && main_shown > 0 {
+        // The cut marker takes the last main row, like the popup's
+        // pinned footer does.
+        main_shown -= 1;
+    }
+    let mut row = 0usize;
+    for line in main.iter().take(main_shown) {
+        draw_line(buffer, row as u16, line);
+        row += 1;
+    }
+    if truncated && row < ih {
+        put(
+            buffer,
+            ix,
+            iy + row as u16,
+            &popup::more_lines_mark(main.len().saturating_sub(main_shown), ascii),
+            iw,
+            palette.style(Tone::Dim),
+            ascii,
+            height,
+        );
+        row += 1;
+    }
+    for line in tail.iter().skip(tail.len().saturating_sub(tail_shown)) {
+        if row >= ih {
+            break;
+        }
+        draw_line(buffer, row as u16, line);
+        row += 1;
     }
 }
 
@@ -3506,6 +3584,134 @@ mod tests {
             "popup-task-80x24-ascii.txt",
             &["x Stuck repo-a#44", "[Summary]", "Why:"],
         );
+    }
+
+    /// A Decision with a live agent row on its ticket opens one
+    /// popup with both merged: the question and options read beside
+    /// the agent facts, `Enter` reaches the agent view, and the
+    /// pinned foot names it.
+    #[test]
+    fn merged_decision_popup_shows_both() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let mut doc = fixture_snapshot();
+        if let Some(Section::Data(rows)) = doc.agents.as_mut() {
+            rows.push(AgentRow {
+                id: Some("agent-x".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(38),
+                role: Some("worker".to_string()),
+                model: Some("m1".to_string()),
+                activity: Some("waiting on checks".to_string()),
+                ..Default::default()
+            });
+        }
+        let mut app = App::default();
+        app.snapshot = Some(doc);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        let key = |key: &str| Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.kind),
+            Some(popup::PopupKind::Decision),
+            "a Decision with an agent row stays a Decision popup"
+        );
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in [
+            "◆ Decision repo-a#38",
+            "[Summary]",
+            "cache in memory",
+            "recommended",
+            "Other",
+            "Agent: agent-x",
+            "Role: worker",
+            "Model: m1",
+            "Doing: waiting on checks",
+            "Enter opens the full agent view",
+            "Dashboard: http://127.0.0.1:8420/#/t/repo-a/38",
+        ] {
+            assert!(
+                out.contains(marker),
+                "the merged popup keeps {marker:?}, got {out:?}"
+            );
+        }
+        // `Enter` reaches the agent view instead of toasting the
+        // answer command.
+        crate::app::update(&mut app, key("Enter"));
+        assert_eq!(app.screen, crate::app::Screen::Agent);
+        assert!(app.popup.is_none(), "the agent view closes the popup");
+        assert!(app.toast.is_none(), "no answer command toasts on the way");
+    }
+
+    /// The boxed help pins its legend tail under the visible key
+    /// rows at 80x24: the legend glyphs and the colour detection
+    /// line read with the more-lines marker above them, both alone
+    /// and in place of the popup.
+    #[test]
+    fn boxed_help_pins_the_legend_at_80x24() {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.help_color = "colour: 16 (no colour), theme dark".to_string();
+        app.home.view_width = 80;
+        app.home.view_height = 24;
+        // The standalone boxed help over a dimmed Home.
+        app.home.show_help = true;
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in [
+            "legend: glyph plus word, never colour alone",
+            "running",
+            "needs you",
+            "colour: 16 (no colour), theme dark",
+            "more lines",
+        ] {
+            assert!(
+                out.contains(marker),
+                "the pinned help keeps {marker:?}, got {out:?}"
+            );
+        }
+        // The in-place help inside the Enter popup pins the same tail.
+        app.home.show_help = false;
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        crate::app::update(&mut app, key("?"));
+        assert!(app.popup.as_ref().is_some_and(|pop| pop.help_in_popup));
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in [
+            "legend: glyph plus word, never colour alone",
+            "colour: 16 (no colour), theme dark",
+        ] {
+            assert!(
+                out.contains(marker),
+                "the in-place help keeps {marker:?}, got {out:?}"
+            );
+        }
     }
 
     /// A tall popup scrolls the body under a pinned footer: the
