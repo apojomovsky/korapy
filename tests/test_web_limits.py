@@ -649,6 +649,18 @@ class VerdictChips(unittest.TestCase):
         doc = section(holds=holds_with(tickets=((None, "wait for the hub design"),)))
         self.assertEqual(doc["verdict"], [{"tone": "ok", "text": "Nothing waits on a limit"}])
 
+    def test_plural_holds_skip_refless_tickets(self):
+        doc = section(
+            holds=holds_with(
+                tickets=(
+                    ("repo-a#50", "wait for the hub design"),
+                    (None, "no ref recorded"),
+                    ("repo-a#51", "wait for the hub design"),
+                )
+            )
+        )
+        self.assertIn({"tone": "held", "text": "2 tickets held"}, doc["verdict"])
+
     def test_broken_inputs_read_no_chips(self):
         doc = section(
             drive={"error": "unreadable"},
@@ -996,6 +1008,8 @@ class LimitsViewSource(unittest.TestCase):
 
         body = function_body(next_text("app.js"), "renderWaitingCard")
         self.assertNotIn("waits.length === 0", body)
+        self.assertIn('typeof entry.ticket === "string"', body)
+        self.assertIn("shown.length === 0", body)
 
     def test_budget_big_number_tolerates_a_missing_limit(self):
         from tests.test_web_next import function_body
