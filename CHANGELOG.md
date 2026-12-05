@@ -137,7 +137,9 @@ No highlights recorded yet.
 - close round-2 review lows on failed-worker resumes ([#1467](../../issues/1467))
 - one resolver for the backfill settings ([#1470](../../issues/1470))
 - the backfill counts proceeding rows against free slots instead of standing down for any of them ([#1478](../../issues/1478))
+- one snapshot for the backfill settings resolver ([#1489](../../issues/1489))
 - resolve the low class through one resolver only ([#1551](../../issues/1551))
+- name the backfill room net of earlier releases per ticket Refs #1499.
 
 #### github
 
