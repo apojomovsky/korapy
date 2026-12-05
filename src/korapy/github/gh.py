@@ -686,11 +686,19 @@ class GraphqlPacer:
                     f"{cost:g} points; retry later",
                 )
             if waited + wait > self.max_wait_s:
+                # Only an agent-class wait reads as share starvation:
+                # a loop-class wait is genuine bucket emptiness, so it
+                # stays a genuine failure instead of collapsing into
+                # the starved share.
+                suffix = (
+                    " (loop share exhausted, shared bucket empty)"
+                    if priority == AGENT_PRIORITY
+                    else ""
+                )
                 raise GhError(
                     "unavailable",
                     f"GraphQL pacing: {cost:g} points unavailable for "
-                    f"{waited + wait:.0f}s; retry later "
-                    f"(loop share exhausted, shared bucket empty)",
+                    f"{waited + wait:.0f}s; retry later{suffix}",
                 )
             nap = min(wait, _PACING_NAP_S)
             self.sleep(nap)
