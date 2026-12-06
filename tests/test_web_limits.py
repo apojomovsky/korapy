@@ -470,6 +470,15 @@ class ReservedTickAgreement(unittest.TestCase):
             "}",
         )
 
+    def test_cpu_tick_converts_cores_to_millicores_at_the_call_site(self):
+        from tests.test_web_next import function_body
+
+        body = function_body(next_text("app.js"), "renderSlotsCard")
+        self.assertIn(
+            "reservedShare(charged.cpu_m, ncpu !== null ? ncpu * 1000 : null)",
+            body,
+        )
+
 
 class ChipCardAgreement(unittest.TestCase):
     """The chips and the cards count the same named rows.
