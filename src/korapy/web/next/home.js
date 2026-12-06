@@ -6,13 +6,12 @@
 // clock. Data reaches the DOM as text nodes only.
 
 import { STAGES } from "./words.js";
-import { rowStatus, stampAgo } from "./agent.js";
+import { formatSpan, rowStatus, stampAgo } from "./agent.js";
 import { isErrorSection } from "../api.js";
 import {
   bandFor,
   cleanText,
   formatBytes,
-  formatDuration,
   formatResetLine,
   parseEpoch,
 } from "../fmt.js";
@@ -95,22 +94,6 @@ function kindTone(kind) {
     return "err";
   }
   return "warn";
-}
-
-// A duration in words: "25 min", "9 h", "3 d". An age without the ago,
-// for quiet spans and running-for columns.
-function formatSpan(seconds) {
-  if (typeof seconds !== "number" || !Number.isFinite(seconds)) {
-    return "unknown";
-  }
-  const total = Math.max(0, Math.round(seconds));
-  if (total < 3600) {
-    return Math.max(1, Math.round(total / 60)) + " min";
-  }
-  if (total < 48 * 3600) {
-    return Math.round(total / 3600) + " h";
-  }
-  return Math.round(total / 86400) + " d";
 }
 
 function snapshotNowMs(doc, nowS) {
@@ -422,6 +405,19 @@ function doingSub(status, row, nowMs) {
     : "last output " + stampAgo(seenMs, nowMs);
 }
 
+// A running-for duration in pane words, or the miss wording when
+// either stamp is missing: the words come from agent.js formatSpan,
+// so the column agrees with the agent pane by construction.
+function runningFor(startMs, nowMs) {
+  if (typeof startMs !== "number" || !Number.isFinite(startMs)) {
+    return "not reported";
+  }
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+    return "not reported";
+  }
+  return formatSpan((nowMs - startMs) / 1000);
+}
+
 // Running now: every running, quiet, lost and failed agent as a row
 // linking to its agent pane. Ended agents fold into one line.
 function runningSection(doc, nowMs) {
@@ -585,7 +581,7 @@ function runningSection(doc, nowMs) {
     node.appendChild(
       textEl(
         "span",
-        formatDuration(parseEpoch(row.started_at), nowMs),
+        runningFor(parseEpoch(row.started_at), nowMs),
         "agent__for num",
       ),
     );
