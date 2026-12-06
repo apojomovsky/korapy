@@ -1104,13 +1104,22 @@ class Measured:
 
 
 def _first_float(text):
-    """The first whitespace-separated number, or None when missing."""
+    """The first whitespace-separated number, or None when missing.
+
+    A non-finite first token (`inf`, `nan`, an overflowing exponent)
+    reads as unknown, exactly like a missing or unparsable one: the
+    launch gate and the snapshot divide from here, so one crafted
+    loadavg cannot saturate on one path and read unknown on the other.
+    """
     if not isinstance(text, str):
         return None
     try:
-        return float(text.split()[0])
+        value = float(text.split()[0])
     except (ValueError, IndexError):
         return None
+    if not math.isfinite(value):
+        return None
+    return value
 
 
 def _valid_ncpu(cpu_count):
