@@ -1499,7 +1499,9 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                 });
                 body.push(crate::answer_run::display_command(&argv));
                 body.push(String::new());
-                body.push("Esc back y yank the command".to_string());
+                // No `y` hint: the armed-confirm guard swallows
+                // stray keys, so the command prints for manual use.
+                body.push("Esc back".to_string());
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
             } else if let popup::AnswerMode::Edit { target } = &pop.answer_mode {
                 // The text box: the title, the kept-draft line when
@@ -5670,10 +5672,14 @@ mod tests {
     /// failed toasts read on screen.
     /// One answer-flow buffer at a size through the real draw path:
     /// the popup opened and the keys driven, no markers, no bless.
-    fn answer_buffer(width: u16, height: u16, keys: &[&str]) -> String {
+    fn answer_buffer(width: u16, height: u16, keys: &[&str], risky: bool) -> String {
         use crate::layout::Pane;
         let mut app = App::default();
-        app.snapshot = Some(fixture_snapshot());
+        app.snapshot = Some(if risky {
+            risky_snapshot()
+        } else {
+            fixture_snapshot()
+        });
         app.footer = Some(Footer::Ok {
             age_s: 3,
             read_s: None,
@@ -5695,6 +5701,20 @@ mod tests {
         rendered(&terminal)
     }
 
+    /// The decision fixture carrying a risky label: the confirm
+    /// screen prints the exact `--confirm` command instead of a send.
+    fn risky_snapshot() -> Snapshot {
+        let mut snapshot = fixture_snapshot();
+        if let Some(crate::model::Section::Data(needs)) = snapshot.needs_you.as_mut() {
+            for item in &mut needs.items {
+                if item.kind.as_deref() == Some("decision") {
+                    item.labels = vec!["needs-decision".to_string(), "security".to_string()];
+                }
+            }
+        }
+        snapshot
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn answer_screen(
         width: u16,
@@ -5707,17 +5727,11 @@ mod tests {
     ) {
         use crate::layout::Pane;
         let mut app = App::default();
-        let mut snapshot = fixture_snapshot();
-        if risky {
-            if let Some(crate::model::Section::Data(needs)) = snapshot.needs_you.as_mut() {
-                for item in &mut needs.items {
-                    if item.kind.as_deref() == Some("decision") {
-                        item.labels = vec!["needs-decision".to_string(), "security".to_string()];
-                    }
-                }
-            }
-        }
-        app.snapshot = Some(snapshot);
+        app.snapshot = Some(if risky {
+            risky_snapshot()
+        } else {
+            fixture_snapshot()
+        });
         app.footer = Some(Footer::Ok {
             age_s: 3,
             read_s: None,
@@ -5773,17 +5787,11 @@ mod tests {
     fn chrome_keys_for_risky(keys: &[&str], risky: bool) -> String {
         use crate::layout::Pane;
         let mut app = App::default();
-        let mut snapshot = fixture_snapshot();
-        if risky {
-            if let Some(crate::model::Section::Data(needs)) = snapshot.needs_you.as_mut() {
-                for item in &mut needs.items {
-                    if item.kind.as_deref() == Some("decision") {
-                        item.labels = vec!["needs-decision".to_string(), "security".to_string()];
-                    }
-                }
-            }
-        }
-        app.snapshot = Some(snapshot);
+        app.snapshot = Some(if risky {
+            risky_snapshot()
+        } else {
+            fixture_snapshot()
+        });
         app.footer = Some(Footer::Ok {
             age_s: 3,
             read_s: None,
@@ -5992,7 +6000,7 @@ mod tests {
                 &[
                     "needs --confirm: carries security",
                     "korapy answer repo-a#38 2 --confirm",
-                    "yank the command",
+                    "Esc back",
                 ],
             );
             // The posted answer toasts its result.
@@ -6035,12 +6043,28 @@ mod tests {
     #[test]
     fn tiny_confirm_keeps_the_watcher_visible() {
         for keys in [&["1"][..], &["o", "h", "i", "Enter"][..]] {
-            let out = answer_buffer(44, 16, keys);
+            let out = answer_buffer(44, 16, keys, false);
             assert!(
                 out.contains("a coordinator reads it"),
                 "44x16 {keys:?} keeps the watcher, got:\n{out}"
             );
         }
+    }
+
+    /// The risky screen names no dead keys: `y` stays quiet on an
+    /// armed confirm, so the body prints the exact command for
+    /// manual use and offers only the step back.
+    #[test]
+    fn risky_screen_names_no_dead_key() {
+        let out = answer_buffer(80, 24, &["2"], true);
+        assert!(
+            out.contains("korapy answer repo-a#38 2 --confirm"),
+            "the risky screen prints the command, got:\n{out}"
+        );
+        assert!(
+            !out.contains("yank the command"),
+            "no dead `y` hint survives, got:\n{out}"
+        );
     }
 
     /// The Enter popup matrix: a Decision, a merged agent item and

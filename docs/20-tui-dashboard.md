@@ -495,10 +495,10 @@ answer echoes its own. Pastes insert literally: the terminal
 wraps them (bracketed paste, restored on every exit path including
 signals), so a multi-line paste lands in the box instead of firing
 keys; without bracketed paste an armed confirm still stays safe,
-because only `Enter`, `Esc` and `m` act there, and the bottom
-keys name what acts in each mode (no `q close` with a box open,
-no `Enter send` while a post is in flight). The TUI holds no token
-and calls no forge.
+because only `Enter`, `Esc` and `m` act there (`Ctrl-C` still quits),
+and the bottom keys name what acts in each mode (no `q close` with
+a box open, no `Enter send` while a post is in flight). The TUI holds
+no token and calls no forge.
 Both runs go through the one injected answer seam
 (`tui/src/answer_run.rs`, `run_answer` and `run_nudge` with the
 `korapy` literal): stdout and stderr drain on threads while the
@@ -868,7 +868,7 @@ from the one key table in section 6, rule 3):
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
 | `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside an agent popup opens the full-screen agent view; an Agents-screen row opens the popup for the row (`Esc` closes it, `Enter` inside opens the agent view) |
-| `1`–`9`, `d`, `o` on a Decision | pick an option row (`1`–`9`, showing `Answer <ref> with option N? Enter send, m note, Esc back` under the rows), open the discuss box (`d`, asking under its own marker while `needs-decision` stays) or the own-answer box (`o`); an `Enter` inside the 250 ms pick window is the same reflex, not a send; `m` on the confirm line opens a note box, sent as the pick plus `--message`; a ticket carrying `security`, `money` or `public-interface` shows the confirm screen printing why instead (`Enter` never sends `--confirm` on its own; `y` yanks the exact command to run elsewhere) |
+| `1`–`9`, `d`, `o` on a Decision | pick an option row (`1`–`9`, showing `Answer <ref> with option N? Enter send, m note, Esc back` under the rows), open the discuss box (`d`, asking under its own marker while `needs-decision` stays) or the own-answer box (`o`); an `Enter` inside the 250 ms pick window is the same reflex, not a send; `m` on the confirm line opens a note box, sent as the pick plus `--message`; a ticket carrying `security`, `money` or `public-interface` shows the confirm screen printing why instead (`Enter` never sends `--confirm` on its own; the screen prints the exact command to run elsewhere while stray keys stay quiet) |
 | `Enter`, `Ctrl-Enter`, `Alt-Enter` in the box | move the typed text to its confirm line (`Enter`, `Ctrl-Enter`), break the line (`Alt-Enter`); a second `Enter` sends through `korapy answer` and toasts the result (`answered <ref> with option N`, `asked on <ref>, still waiting`, `answer failed: exit N`); a send in flight reads `sending...` under the confirm line; a posted answer nudges the waiting agent when the popup named a live row, else the toast says the loop picks it up on the next pass; a failed typed send keeps its draft with its cause (`failed, draft kept (exit N)`); a refused post on a decision whose repo has no configured project reads `cannot answer from here: open the ticket` (`y` copies the ticket URL) |
 | `Esc` in the popup | step back (confirm line, then the text box with the draft kept, then help in place, then the closed popup), else close overlays and the agent view; never quits |
 | `L` | open the same popup straight on its Log tab (on a Needs you or Running now row, an Agents screen row or a search result; inside the popup, jump to the Log tab) |

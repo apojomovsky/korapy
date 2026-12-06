@@ -2074,10 +2074,11 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         return update_answer_box_key(app, key);
     }
     // On a Decision confirm line only the send, the step back and
-    // the note key act: without bracketed paste a terminal leaks
-    // pasted text as keystrokes, and no stray `y`, `q` or `k` may
-    // copy, close or move from an armed confirm. Every `Enter` is
-    // debounced at the send, so nothing here can double-send.
+    // the note key act (`Ctrl-C` still quits through the global
+    // arm): without bracketed paste a terminal leaks pasted text as
+    // keystrokes, and no stray `y`, `q` or `k` may copy, close or
+    // move from an armed confirm. Every `Enter` is debounced at the
+    // send, so nothing here can double-send.
     let confirm_armed = on_decision_summary(app)
         && matches!(
             app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
@@ -4557,8 +4558,8 @@ mod tests {
     fn confirm_modes_ignore_stray_keys() {
         // Without bracketed paste a terminal leaks pasted text as
         // keystrokes: on an armed confirm only the send, the step
-        // back and the note key may act, so no stray `y`, `q` or
-        // `k` copies, closes or moves.
+        // back and the note key may act (`Ctrl-C` still quits), so
+        // no stray `y`, `q` or `k` copies, closes or moves.
         use crate::model::{DecisionOption, NeedsYouItem, Section};
         let mut app = app_with_snapshot();
         app.snapshot = Some(crate::model::Snapshot {
