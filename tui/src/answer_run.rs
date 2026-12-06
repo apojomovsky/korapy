@@ -154,24 +154,55 @@ pub fn failure_reason(stderr: &str, stdout: &str) -> String {
     }
 }
 
-/// Read absolute path tokens as their basename, so no absolute path
-/// reaches the screen: a whitespace-delimited token starting with
-/// `/` keeps only its last component.
+/// Read absolute paths as their basename, so no absolute path
+/// reaches the screen: a whitespace-delimited token holding a
+/// `/`-rooted run (bare or wrapped in quotes or brackets, with a
+/// trailing suffix like `,` or `:` kept) keeps only the run's last
+/// component. A `/` reached through other text (a URL, a flag like
+/// `--root=`) is not a rooted run and stays.
 fn scrub_absolute_paths(line: &str) -> String {
     line.split_whitespace()
-        .map(|token| {
-            if token.starts_with('/') {
-                token
-                    .rsplit('/')
-                    .next()
-                    .filter(|base| !base.is_empty())
-                    .unwrap_or(token)
-            } else {
-                token
-            }
-        })
+        .map(|token| scrub_absolute_path_token(token).into_owned())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// One token with its absolute path run reduced to its basename:
+/// the `/`-rooted run keeps its last path component while a quote
+/// or bracket prefix and a trailing suffix stay, so
+/// `"/srv/ops/x.py",` reads `"x.py",`. A `/` reached through other
+/// text (a URL, a `--flag=`) never matches and stays verbatim.
+fn scrub_absolute_path_token(token: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    const PREFIX: &[char] = &['"', '\'', '(', '[', '{', '<'];
+    const PATH: &[char] = &['/', '.', '-', '_'];
+    let start = token.find('/').unwrap_or(token.len());
+    if start >= token.len() || !token[..start].chars().all(|ch| PREFIX.contains(&ch)) {
+        return Cow::Borrowed(token);
+    }
+    // The path run: the longest path-char stretch from the first
+    // `/`, so a trailing suffix (`,`, `:`, a closing quote) stays
+    // while the run itself reduces to its basename.
+    let rest = &token[start..];
+    let run_len = rest
+        .char_indices()
+        .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || PATH.contains(ch))
+        .map(|(index, ch)| index + ch.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let run = rest[..run_len].trim_end_matches('/');
+    let suffix = &rest[run_len..];
+    let base = run.rsplit('/').next().filter(|base| !base.is_empty());
+    match base {
+        Some(base) => {
+            let mut out = String::with_capacity(token.len());
+            out.push_str(&token[..start]);
+            out.push_str(base);
+            out.push_str(suffix);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(token),
+    }
 }
 
 /// The display form of one argv for toasts and the risky screen:
@@ -690,6 +721,25 @@ mod tests {
         assert_eq!(
             failure_reason("cannot read /tmp/x/korapy.toml: denied\n", ""),
             "cannot read korapy.toml: denied".to_string()
+        );
+        // A quoted or bracketed path reduces to its basename with
+        // the wrapping kept, so tracebacks stay pathless too.
+        assert_eq!(
+            failure_reason("File \"/srv/ops/x.py\", line 1\n", ""),
+            "File \"x.py\", line 1".to_string()
+        );
+        assert_eq!(
+            failure_reason("in --root \"/srv/ops\" today\n", ""),
+            "in --root \"ops\" today".to_string()
+        );
+        // A URL or a flag is not a rooted run and stays verbatim.
+        assert_eq!(
+            failure_reason("see https://example.com/t/1\n", ""),
+            "see https://example.com/t/1".to_string()
+        );
+        assert_eq!(
+            failure_reason("hint: --root=/srv/ops helps\n", ""),
+            "hint: --root=/srv/ops helps".to_string()
         );
         // Tabs and carriage returns join the line, never split it.
         assert_eq!(
