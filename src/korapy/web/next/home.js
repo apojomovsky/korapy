@@ -987,7 +987,8 @@ function limitsSection(doc, nowMs) {
 }
 
 // The loop chip for the verdict line: paused names the pause, running
-// names the next pass countdown from the plan section.
+// names the next pass wait in the pane's duration words, so the chip
+// agrees with the agent pane by construction.
 function loopChip(doc) {
   const holds = sectionOk(doc, "holds");
   const loop = holds && typeof holds === "object" ? holds.loop : null;
@@ -999,9 +1000,16 @@ function loopChip(doc) {
     return { text: "Loop paused", status: "held" };
   }
   const plan = sectionOk(doc, "plan");
-  if (plan && typeof plan === "object" && typeof plan.next_pass_in_s === "number") {
-    const mins = Math.max(1, Math.round(plan.next_pass_in_s / 60));
-    return { text: "Loop running, next pass in " + mins + " min", status: "ok" };
+  if (
+    plan &&
+    typeof plan === "object" &&
+    typeof plan.next_pass_in_s === "number" &&
+    Number.isFinite(plan.next_pass_in_s)
+  ) {
+    return {
+      text: "Loop running, next pass in " + formatSpan(plan.next_pass_in_s),
+      status: "ok",
+    };
   }
   return null;
 }
