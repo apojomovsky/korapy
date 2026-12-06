@@ -86,6 +86,44 @@ def module_imports_drive(name):
     return hits
 
 
+def private_syncli_uses(path):
+    """Line numbers where file `path` reaches a private `syncli._` name.
+
+    Covers the `syncli._attr` attribute form, `from ...syncli import _name`
+    from-imports, and `getattr(syncli, "_name")` with a literal name.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    hits = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "syncli"
+            and node.attr.startswith("_")
+        ):
+            hits.append(node.lineno)
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module is not None
+            and node.module.split(".")[-1] == "syncli"
+            and any(alias.name.startswith("_") for alias in node.names)
+        ):
+            hits.append(node.lineno)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "syncli"
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value.startswith("_")
+        ):
+            hits.append(node.lineno)
+    return hits
+
+
 def private_drive_uses(name):
     """Line numbers where module `name` reaches a private `drive._` name."""
     tree = ast.parse((SRC / f"{name}.py").read_text(encoding="utf-8"))
@@ -157,20 +195,11 @@ class DriveSplitTest(unittest.TestCase):
 
         self.assertTrue(callable(syncli.git))
         self.assertFalse(hasattr(syncli, "_git"))
-        for path in sorted(SRC.glob("*.py")):
+        for path in sorted(SRC.rglob("*.py")):
             if path.name == "syncli.py":
                 continue
-            with self.subTest(module=path.stem):
-                tree = ast.parse(path.read_text(encoding="utf-8"))
-                hits = [
-                    node.lineno
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.Attribute)
-                    and isinstance(node.value, ast.Name)
-                    and node.value.id == "syncli"
-                    and node.attr.startswith("_")
-                ]
-                self.assertEqual(hits, [])
+            with self.subTest(module=str(path.relative_to(SRC))):
+                self.assertEqual(private_syncli_uses(path), [])
 
     def test_pass_reads_the_canonical_day_string(self):
         from korapy import drive
