@@ -496,9 +496,23 @@ pub fn toast_answered_text(reference: &str) -> String {
 pub fn toast_asked(reference: &str) -> String {
     format!("asked on {reference}, still waiting")
 }
-/// The toast when the answer run exits nonzero.
-pub fn toast_answer_failed(code: i32) -> String {
-    format!("answer failed: exit {code}")
+/// The cause inside a failed-send toast: the exit code plus the
+/// command's own first error line when one reads, so the toast
+/// names why the send failed, not only that the draft survived.
+/// The exit code never drops out of the line.
+pub fn failure_cause(code: i32, reason: &str) -> String {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        format!("exit {code}")
+    } else {
+        format!("exit {code}: {reason}")
+    }
+}
+
+/// The toast when the answer run exits nonzero: the exit code plus
+/// the command's own first error line when one reads.
+pub fn toast_answer_failed(code: i32, reason: &str) -> String {
+    format!("answer failed: {}", failure_cause(code, reason))
 }
 /// The toast when the nudge cannot be delivered: the answer stands
 /// and the loop picks it up on the next pass.
@@ -1092,7 +1106,7 @@ mod tests {
             toast_answered_option("repo-a#38", 2),
             toast_answered_text("repo-a#38"),
             toast_asked("repo-a#38"),
-            toast_answer_failed(3),
+            toast_answer_failed(3, ""),
             POSTED_NEXT_PASS.to_string(),
             POSTED_NUDGED.to_string(),
             DRAFT_RESTORED.to_string(),
@@ -1255,7 +1269,13 @@ mod tests {
             toast_asked("repo-a#38"),
             "asked on repo-a#38, still waiting"
         );
-        assert_eq!(toast_answer_failed(3), "answer failed: exit 3");
+        assert_eq!(toast_answer_failed(3, ""), "answer failed: exit 3");
+        assert_eq!(
+            toast_answer_failed(4, "korapy answer needs an ops root (korapy.toml): no korapy.toml upward"),
+            "answer failed: exit 4: korapy answer needs an ops root (korapy.toml): no korapy.toml upward"
+        );
+        assert_eq!(failure_cause(4, ""), "exit 4");
+        assert_eq!(failure_cause(4, "  boom  "), "exit 4: boom");
         assert_eq!(
             risky_confirm_title("security, money"),
             "needs --confirm: carries security, money"

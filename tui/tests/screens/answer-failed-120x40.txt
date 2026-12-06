@@ -33,8 +33,8 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 
 
 
-                                                                                               ┌───────────────────────┐
-                                                                                               │answer failed: exit 3  │
-                                                                                               └───────────────────────┘
+                                                                          ┌────────────────────────────────────────────┐
+                                                                          │answer failed: exit 3: tracker unreachable  │
+                                                                          └────────────────────────────────────────────┘
 
 q quit Tab panes a agents j/k move Enter details y yank / search : command ? help

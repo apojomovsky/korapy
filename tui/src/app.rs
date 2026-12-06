@@ -515,6 +515,9 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                 pending.discuss,
             )
             .unwrap_or_else(|| vec!["answer".to_string(), pending.reference.clone()]);
+            // The shown command scopes like the send did, through
+            // the one resolver, so it pastes runnable elsewhere.
+            let argv = crate::answer_run::with_ops_root(argv, app.snapshot.as_ref());
             let command = crate::answer_run::display_command(&argv);
             app.answer_inflight = None;
             app.answer_yank = Some(command.clone());
@@ -540,7 +543,11 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
             toast_error(app, format!("answer failed: {reason}"));
             keep_failed_draft(app, &pending, &reason)
         }
-        AnswerRunResult::Ran { code, .. } => {
+        AnswerRunResult::Ran {
+            code,
+            stdout,
+            stderr,
+        } => {
             if code != 0 {
                 // A refused send keeps its words: the box text saves
                 // as the draft, and a risky refusal lands the confirm
@@ -560,12 +567,16 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                         }
                     }
                 }
+                // The toast names the command's own first error
+                // line with the exit code; the draft still saves.
+                let reason = crate::answer_run::failure_reason(&stderr, &stdout);
+                let cause = words::failure_cause(code, &reason);
                 app.answer_inflight = None;
                 if decision_has_no_project(app, &pending.reference) {
-                    return cannot_answer_here(app, &pending, &format!("exit {code}"));
+                    return cannot_answer_here(app, &pending, &cause);
                 }
-                toast_error(app, words::toast_answer_failed(code));
-                return keep_failed_draft(app, &pending, &format!("exit {code}"));
+                toast_error(app, words::toast_answer_failed(code, &reason));
+                return keep_failed_draft(app, &pending, &cause);
             }
             let message = match (pending.option, pending.discuss) {
                 (Some(number), _) => words::toast_answered_option(&pending.reference, number),
@@ -602,6 +613,9 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                     crate::answer_run::nudge_note(&pending.reference)
                 };
                 if let Some(argv) = crate::answer_run::nudge_argv(&pending.reference, &note) {
+                    // The nudge shares the answer's scope: the same
+                    // server root, through the one resolver.
+                    let argv = crate::answer_run::with_ops_root(argv, app.snapshot.as_ref());
                     effects.push(Effect::RunNudge { seq, argv });
                     // The in-flight send stays until the nudge folds:
                     // a stale nudge changes nothing, and the answer
@@ -1672,6 +1686,9 @@ fn answer_send(
         toast_error(app, words::CANNOT_ANSWER_HERE.to_string());
         return Vec::new();
     };
+    // The send scopes to the connected server's ops root, never the
+    // TUI's own working directory; an old server sends bare.
+    let argv = crate::answer_run::with_ops_root(argv, app.snapshot.as_ref());
     let seq = app.answer_seq;
     app.answer_seq = app.answer_seq.wrapping_add(1);
     app.answer_inflight = Some(AnswerInflight {
@@ -4752,12 +4769,14 @@ mod tests {
     }
 
     fn answer_done_code(seq: u64, code: i32) -> Event {
+        // A silent refusal: no output lines, so the toast keeps the
+        // bare exit code. Tests with a reason build their own event.
         Event::AnswerDone {
             seq,
             result: AnswerRunResult::Ran {
                 code,
                 stdout: String::new(),
-                stderr: format!("exit {code}"),
+                stderr: String::new(),
             },
         }
     }
@@ -4885,6 +4904,40 @@ mod tests {
                 number: 1,
                 note: None
             })
+        );
+    }
+
+    #[test]
+    fn missing_korapy_shows_the_scoped_command() {
+        // With the server's ops root known, the shown command
+        // carries the same `--root` the send did, so it pastes
+        // runnable elsewhere.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        set_ops_root(&mut app, "/srv/ops");
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Failed(std::io::ErrorKind::NotFound),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("korapy answer repo-a#38 1 --root=/srv/ops")
+        );
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "korapy answer repo-a#38 1 --root=/srv/ops".to_string()
+            )],
+            "`y` yanks the scoped command"
         );
     }
 
@@ -5574,6 +5627,193 @@ mod tests {
         assert_eq!(
             missed.toast.as_ref().map(|toast| toast.message.as_str()),
             Some(words::POSTED_NEXT_PASS)
+        );
+    }
+
+    /// The connected server's ops root, for one send test: the
+    /// snapshot names it, so the argv must scope to it.
+    fn set_ops_root(app: &mut App, root: &str) {
+        app.snapshot.as_mut().unwrap().fleet_header = Some(crate::model::FleetHeader {
+            ops_root: Some(root.to_string()),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn sends_carry_the_servers_ops_root() {
+        // The answer and the nudge share the one resolver: both
+        // scope to the snapshot's ops root instead of the TUI's
+        // working directory.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], true);
+        set_ops_root(&mut app, "/srv/ops");
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let effects = press(&mut app, "Enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RunAnswer { argv, .. } if argv.last().is_some_and(|last| last == "--root=/srv/ops")
+            )),
+            "the answer scopes to the server root, got {effects:?}"
+        );
+        let effects = update(&mut app, answer_done_ok(0));
+        assert!(
+            effects.iter().any(|effect| match effect {
+                Effect::RunNudge { argv, .. } => argv.contains(&"--root=/srv/ops".to_string()),
+                _ => false,
+            }),
+            "the nudge scopes to the server root too, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn old_servers_leave_the_send_on_the_working_directory() {
+        // No ops root in the snapshot (an old server): both argv
+        // stay bare, so the working directory decides, as today.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], true);
+        assert!(app
+            .snapshot
+            .as_ref()
+            .and_then(|doc| doc.fleet_header.as_ref())
+            .is_none());
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let effects = press(&mut app, "Enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RunAnswer { argv, .. } if !argv.iter().any(|word| word.starts_with("--root"))
+            )),
+            "an old server sends bare, got {effects:?}"
+        );
+        let effects = update(&mut app, answer_done_ok(0));
+        assert!(
+            effects.iter().any(|effect| match effect {
+                Effect::RunNudge { argv, .. } =>
+                    !argv.iter().any(|word| word.starts_with("--root")),
+                _ => false,
+            }),
+            "an old server nudges bare too, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn refused_option_send_toasts_the_commands_reason() {
+        // Exit 3 with an error line: the toast names the reason and
+        // keeps the exit code. An option-only failure has no words
+        // to keep, so nothing saves.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Ran {
+                        code: 3,
+                        stdout: String::new(),
+                        stderr: "korapy: tracker unreachable\n".to_string(),
+                    },
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("answer failed: exit 3: korapy: tracker unreachable")
+        );
+    }
+
+    #[test]
+    fn refused_typed_send_toasts_its_reason_and_keeps_the_draft() {
+        // Exit 4 with the ops-root message: the toast names the
+        // reason with the exit code, and the typed words save as
+        // the draft, so the next open restores them.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftLoaded {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                    text: Some("hold on".to_string()),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Ran {
+                        code: 4,
+                        stdout: String::new(),
+                        stderr:
+                            "korapy answer needs an ops root (korapy.toml): no korapy.toml upward\n"
+                                .to_string(),
+                    },
+                }
+            ),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "hold on".to_string(),
+            }]
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("failed, draft kept (exit 4: korapy answer needs an ops root (korapy.toml): no korapy.toml upward)")
+        );
+    }
+
+    #[test]
+    fn refused_send_never_shows_absolute_paths() {
+        // The --root refusal names the path on stderr: the toast
+        // reads its basename, never the absolute path.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Ran {
+                        code: 4,
+                        stdout: String::new(),
+                        stderr: "korapy: no korapy.toml in --root /srv/old/ops\n".to_string(),
+                    },
+                }
+            ),
+            Vec::new()
+        );
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|toast| toast.message.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.contains("no korapy.toml in --root ops"),
+            "the toast reads the basename, got {toast:?}"
+        );
+        assert!(
+            !toast.contains("/srv/old/ops"),
+            "no absolute path reaches the screen, got {toast:?}"
         );
     }
 

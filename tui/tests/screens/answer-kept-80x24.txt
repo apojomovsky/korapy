@@ -17,8 +17,8 @@ pi┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━�
 │ ┃o) My own answer                                                          ┃ │
 ├─┃Send answer on repo-a#38 "x"? Enter send, Esc back                        ┃─┤
 │ ┃Ticket URL: https://example.com/repo-a/38                                 ┃ │
-│ ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38┌─────────────────────────────┐
-│ ┃                                              │failed, draft kept (exit 3)  │
-│ ┗ Enter send  Esc back  y yank  q close  ? help└─────────────────────────────┘
+│ ┃Dashboard: http://127.0.0┌──────────────────────────────────────────────────┐
+│ ┃                         │failed, draft kept (exit 3: tracker unreachable)  │
+│ ┗ Enter send  Esc back  y └──────────────────────────────────────────────────┘
 └─ ○ 1 ended, za to unfold  +1 more ───────┴─ 3 more below ────────────────────┘
 q quit Tab panes a j/k move Enter details y yank / search : command ? help

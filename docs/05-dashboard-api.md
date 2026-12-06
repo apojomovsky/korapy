@@ -39,6 +39,8 @@ The single source of truth is the `korapy snapshot --json` document
 `tz_offset_s` and `now_iso` carrying the machine's local offset, `stale_s`
 carrying the registry's quiet bound in seconds, the bound the `status`
 word reads,
+`ops_root` carrying the ops root the server serves from (absent when
+unknown, so senders know when to scope their writes with `--root`),
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the one server-decided
 status word `status` (`running`, `quiet`, `lost`, `failed`, `ended`,

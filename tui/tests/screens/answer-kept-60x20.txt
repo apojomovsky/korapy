@@ -13,8 +13,8 @@ p┃Project: proj-a                                         ┃…
 ├┃3) no cache                                             ┃┤
 │┃d) Discuss it                                           ┃│
 └┃o) My own answer                                        ┃┘
-┌┃Send answer on repo-a#38 "x┌─────────────────────────────┐
-│┃Ticket URL: https://example│failed, draft kept (exit 3)  │
-├┃Dashboard: http://127.0.0.1└─────────────────────────────┘
+┌┃Send a┌──────────────────────────────────────────────────┐
+│┃Ticket│failed, draft kept (exit 3: tracker unreachable)  │
+├┃Dashbo└──────────────────────────────────────────────────┘
 └┗ Enter send  Esc back  y yank  q close  ? help━━━━━━━━━━┛┘
 q Tab a j/k Enter y za / : r ?
