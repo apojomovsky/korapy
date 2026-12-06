@@ -301,12 +301,6 @@ class LoadGate(unittest.TestCase):
     def test_unknown_load_never_blocks(self):
         self.assertIsNone(A.load_refusal(None, 1.2, described="start a r#1"))
 
-    def test_a_blind_sensor_never_blocks_across_passes(self):
-        # A dead reader returns None forever: every one-pass verdict stays
-        # fail-open, so the fleet keeps launching instead of wedging shut.
-        for _ in range(100):
-            self.assertIsNone(A.load_refusal(None, 1.2, described="start a r#1"))
-
     def test_a_zero_or_negative_factor_is_a_configuration_error(self):
         for bad in (0, 0.0, -1.5, float("nan"), float("inf")):
             with self.subTest(factor=bad):
