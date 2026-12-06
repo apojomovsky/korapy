@@ -9,6 +9,7 @@ nothing outside the tree: no subprocess, no network, no state dir.
 """
 
 import ast
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -90,16 +91,29 @@ def module_imports_drive(name):
 def private_syncli_uses(path):
     """Line numbers where file `path` reaches a private `syncli._` name.
 
-    Covers the `syncli._attr` attribute form, `from ...syncli import _name`
-    from-imports, and `getattr(syncli, "_name")` with a literal name.
+    Covers the `syncli._attr` attribute form (through any import alias),
+    `from ...syncli import _name` from-imports, and `getattr(syncli, "_name")`
+    with a literal name.
     """
     tree = ast.parse(path.read_text(encoding="utf-8"))
+    synclis = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "korapy":
+            synclis.update(
+                alias.asname or alias.name for alias in node.names if alias.name == "syncli"
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module == "korapy.syncli":
+            synclis.add("syncli")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "korapy.syncli":
+                    synclis.add(alias.asname or "syncli")
     hits = []
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Name)
-            and node.value.id == "syncli"
+            and node.value.id in synclis
             and node.attr.startswith("_")
         ):
             hits.append(node.lineno)
@@ -116,7 +130,7 @@ def private_syncli_uses(path):
             and node.func.id == "getattr"
             and len(node.args) >= 2
             and isinstance(node.args[0], ast.Name)
-            and node.args[0].id == "syncli"
+            and node.args[0].id in synclis
             and isinstance(node.args[1], ast.Constant)
             and isinstance(node.args[1].value, str)
             and node.args[1].value.startswith("_")
@@ -125,9 +139,9 @@ def private_syncli_uses(path):
     return hits
 
 
-def private_drive_uses(name):
-    """Line numbers where module `name` reaches a private `drive._` name."""
-    tree = ast.parse((SRC / f"{name}.py").read_text(encoding="utf-8"))
+def private_drive_uses(path):
+    """Line numbers where file `path` reaches a private `drive._` name."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     drives = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "korapy":
@@ -165,11 +179,36 @@ class DriveSplitTest(unittest.TestCase):
                 self.assertEqual(module_imports_drive(name), [])
 
     def test_no_module_imports_a_private_drive_name(self):
-        for path in sorted(SRC.glob("*.py")):
+        for path in sorted(SRC.rglob("*.py")):
             if path.name == "drive.py":
                 continue
-            with self.subTest(module=path.stem):
-                self.assertEqual(private_drive_uses(path.stem), [])
+            with self.subTest(module=str(path.relative_to(SRC))):
+                self.assertEqual(private_drive_uses(path), [])
+
+    def test_private_syncli_uses_flags_import_aliases(self):
+        cases = (
+            "from korapy import syncli as s\ns._git()\n",
+            "import korapy.syncli as s\ns._git()\n",
+            "from korapy import syncli as s\ngetattr(s, '_git')\n",
+            "from korapy import syncli\nsyncli._git()\n",
+        )
+        for source in cases:
+            with self.subTest(source=source.splitlines()[0]):
+                with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
+                    tmp.write(source)
+                try:
+                    self.assertNotEqual(private_syncli_uses(Path(tmp.name)), [])
+                finally:
+                    Path(tmp.name).unlink()
+
+    def test_private_drive_uses_flags_a_subpackage_path(self):
+        source = "from korapy import drive as d\nd._hidden()\n"
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
+            tmp.write(source)
+        try:
+            self.assertNotEqual(private_drive_uses(Path(tmp.name)), [])
+        finally:
+            Path(tmp.name).unlink()
 
     def test_reponame_uses_the_public_map_names(self):
         from korapy import repomaps, reponame
