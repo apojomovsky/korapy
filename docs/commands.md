@@ -139,6 +139,7 @@ The flags are `--addr HOST:PORT` (default `127.0.0.1:8420`),
 `--poll-s SECS` (default 5), `--connect-timeout-s SECS` (default 3),
 `--read-timeout-s SECS` (default 5), `--plain`, `--ascii`,
 `--theme dark|light|auto`, `--color auto|16|256|truecolor`,
+`--no-saved-copy`, `--verbose`,
 `--version` and `--help`; the same list
 with defaults lives in [`tui/README.md`](../tui/README.md)'s Flags
 section, which `--help` also prints. `--plain` (or a non-tty stdout)
@@ -148,7 +149,10 @@ with `peek`): 0 with data or on the API-major refusal line, 3 when
 the server is unreachable or the token is wrong, 4 on a usage error.
 `--plain log <ref>` prints the ticket's ladder instead: 0 with lines,
 1 when the snapshot names no such ticket, 3 when the server is
-unreachable, 4 on a bad ref.
+unreachable, 4 on a bad ref. `--no-saved-copy` (or
+`KORAPY_TUI_NO_SAVED_COPY=1`) never reads or writes the saved copy
+(shared machines); `--verbose` prints one debug line per ignored
+saved copy.
 
 Startup flags: `korapy-tui --help` prints the full list. `--addr HOST:PORT`
 names the loopback server to poll (default `127.0.0.1:8420`; a non-loopback

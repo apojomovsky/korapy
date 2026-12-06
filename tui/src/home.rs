@@ -6611,8 +6611,8 @@ mod tests {
     #[test]
     fn limits_takes_focus_only_where_it_can_show_title_rule_and_row() {
         // The one Tab/Enter predicate: the fixture draws Limits at
-        // 80x24, hides it at 40x12, and draws nothing with no
-        // snapshot at all.
+        // 80x24, draws its chrome with no rows at 40x12, and draws
+        // nothing with no snapshot at all.
         let doc = fixture_doc();
         let mut state = HomeState::default();
         state.view_width = 80;
@@ -6631,7 +6631,33 @@ mod tests {
         state.view_height = 12;
         assert!(
             !limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
-            "40x12 hides Limits entirely"
+            "40x12 leaves Limits its chrome with no rows"
+        );
+        // Pin the chrome the probe sees directly: focused at 40x12
+        // Limits keeps its title and rule with zero meter rows, so
+        // the message above cannot drift back to "title only" or
+        // "hidden entirely".
+        let mut probed = state.clone();
+        probed.focus = Pane::Limits;
+        let frame = home_frame(
+            &probed,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            40,
+            12,
+            false,
+            &[],
+            "",
+            true,
+        );
+        assert!(
+            !frame.limits_title.is_empty()
+                && !table_rule(&frame, TableTag::Limits).is_empty()
+                && table_rows(&frame, TableTag::Limits).is_empty(),
+            "40x12 leaves Limits its chrome with no rows, got {:?}",
+            frame.limits_block()
         );
         assert!(
             !limits_takes_focus(&state, None, None, &[], true),
