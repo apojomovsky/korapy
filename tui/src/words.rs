@@ -112,9 +112,9 @@ pub fn too_small_line(width: u16, height: u16) -> String {
     format!("{TERMINAL_TOO_SMALL}: needs 40x12, has {width}x{height}")
 }
 
-/// The as-of age phrase (`40 s old`).
+/// The as-of age phrase (`40 s ago`).
 pub fn age_old(age_s: u64) -> String {
-    format!("{age_s} s old")
+    format!("{age_s} s ago")
 }
 
 /// The kept-query word when a `/` query matches nothing.
@@ -1358,7 +1358,7 @@ mod tests {
             down_line(&age_ago(40)),
             "Cannot reach the server; showing data from 40 s ago."
         );
-        assert_eq!(age_old(40), "40 s old");
+        assert_eq!(age_old(40), "40 s ago");
         assert_eq!(
             waiting_line("127.0.0.1:8420"),
             "no snapshot yet (trying 127.0.0.1:8420)"

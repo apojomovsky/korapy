@@ -33,12 +33,78 @@ use crate::words;
 /// home-path scrub below runs on the same pass, so every free-text
 /// field reaches the screen without an absolute home path.
 pub fn clean(text: &str) -> String {
-    scrub_home_paths(
+    scrub_home_paths(&strip_escape_remnants(
         &text
             .chars()
             .filter(|c| !c.is_control() && !is_bidi_control(*c))
             .collect::<String>(),
-    )
+    ))
+}
+
+/// Strip the printable shells of escape sequences the control
+/// filter already beheaded: a CSI remnant (`[31m`, `[2J`, `[?25l`)
+/// and an OSC remnant (`]0;title`, whose ESC and BEL are gone but
+/// whose digits, semicolon and title survive). A bare bracketed
+/// number (`[12]`) is ordinary text and stays: only a letter-final
+/// parameter run reads as a CSI shell, and only digits plus a
+/// semicolon read as an OSC shell.
+fn strip_escape_remnants(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '[' {
+            let mut seq = String::from("[");
+            let mut params = false;
+            let mut closed = false;
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() || next == ';' || next == '?' || next == ':' {
+                    seq.push(next);
+                    chars.next();
+                    params = true;
+                } else if next.is_ascii_alphabetic() {
+                    seq.push(next);
+                    chars.next();
+                    closed = true;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            // A bare `[Word]` is ordinary text: only a parameter
+            // run closed by a letter reads as a CSI shell.
+            if closed && params {
+                continue;
+            }
+            out.push_str(&seq);
+            continue;
+        }
+        if ch == ']' {
+            let mut digits = String::new();
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() {
+                    digits.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if !digits.is_empty() && chars.peek() == Some(&';') {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    if next.is_whitespace() {
+                        break;
+                    }
+                    chars.next();
+                }
+                continue;
+            }
+            out.push(']');
+            out.push_str(&digits);
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// A bidirectional control: the overrides and isolates around
@@ -367,17 +433,8 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
                 Outage::Live { .. } => {}
             }
             match &doc.fleet_header {
-                Some(header) => {
-                    // The clock text is server text too: it runs
-                    // through the same clean as the host, so an
-                    // escape sequence in `now_iso` can never move the
-                    // cursor or the terminal state.
-                    let when = header
-                        .now_iso
-                        .as_deref()
-                        .and_then(|iso| iso.split('T').nth(1))
-                        .map(|time| clean(time.split('.').next().unwrap_or("--")))
-                        .unwrap_or_else(|| "--".to_string());
+                Some(_) => {
+                    let when = snapshot_clock(doc);
                     let read = match outage {
                         Outage::Live {
                             read_s: Some(read_s),
@@ -936,6 +993,256 @@ fn popup_help_lines(app: &App, ascii: bool, term_w: usize) -> (Vec<HelpLine>, Ve
     )
 }
 
+/// The snapshot's own clock text: the `now_iso` time part through
+/// the same clean as the host, so an escape sequence in it can
+/// never move the cursor or the terminal state; `--` with no
+/// reading. One place: the title bar's `data as of` and the Log
+/// tab's down line both read it, so the frozen clock they name can
+/// never disagree.
+fn snapshot_clock(snapshot: &Snapshot) -> String {
+    snapshot
+        .fleet_header
+        .as_ref()
+        .and_then(|header| header.now_iso.as_deref())
+        .and_then(|iso| iso.split('T').nth(1))
+        .map(|time| clean(time.split('.').next().unwrap_or("--")))
+        .unwrap_or_else(|| "--".to_string())
+}
+
+/// Clip state spans to one wrapped chunk: Log state cells open
+/// their rows, so the first chunk always carries them whole and
+/// later chunks read plain.
+fn clip_spans(spans: &[crate::table::ToneSpan], chunk: &str) -> Vec<crate::table::ToneSpan> {
+    let width = crate::table::display_width(chunk);
+    spans
+        .iter()
+        .filter(|span| span.start < width)
+        .map(|span| crate::table::ToneSpan {
+            start: span.start,
+            end: span.end.min(width),
+            tone: span.tone,
+            bold: span.bold,
+        })
+        .collect()
+}
+
+/// The shared Log rows: the header, the now line, the ladder and
+/// the recent events, with the state tones on the glyph-plus-word
+/// cells. Step-1 snapshot data until the timeline answers, the
+/// older-data note on a failed fetch, and the saved or down age
+/// words in place of `data as of`. The box pre-wraps these to its
+/// inner width; the plain form prints them whole with the now step
+/// bold.
+fn log_rows(
+    app: &App,
+    facts: &crate::logtab::TicketFacts,
+    timeline: Option<&crate::model::TimelineDoc>,
+    failed: bool,
+    loading: bool,
+    ascii: bool,
+    inner: usize,
+) -> Vec<(String, Vec<crate::table::ToneSpan>)> {
+    use crate::table::ToneSpan;
+    let snapshot = match app.snapshot.as_ref() {
+        Some(doc) => doc,
+        None => return Vec::new(),
+    };
+    let now = snapshot
+        .fleet_header
+        .as_ref()
+        .and_then(|header| header.now)
+        .unwrap_or(0.0);
+    let age_s = app.footer_age().unwrap_or(0);
+    // The snapshot's agent rows fill the timeline's unknown
+    // worker and review steps (the server looks its agents up
+    // under another repo spelling), and the timeline names the
+    // pull when the snapshot row carries none, so the header and
+    // the ladder never disagree on the pull.
+    let pull = match timeline {
+        Some(doc) => facts.pull.or_else(|| crate::logtab::timeline_pull(doc)),
+        None => facts.pull,
+    };
+    let steps = match timeline {
+        Some(doc) => crate::logtab::ladder_from_timeline(doc, facts.tz_offset_s, &facts.agents),
+        None => crate::logtab::ladder_from_facts(facts, now),
+    };
+    // The header: the timeline names title and ref, the snapshot
+    // names project, round, pull and filed age through the same
+    // ticket row the step-1 ladder reads, so the two sources never
+    // disagree on the facts.
+    let mut header = match timeline {
+        Some(doc) => crate::logtab::timeline_header_lines(
+            doc,
+            &facts.project,
+            facts.round_known.then_some(facts.round),
+            pull,
+            now,
+            age_s,
+        ),
+        None => crate::logtab::header_lines(facts, now, age_s),
+    };
+    // A saved or down reading never passes for live state: the age
+    // line names the saved age or the frozen data clock instead.
+    let mut age_span = Vec::new();
+    if app.is_saved {
+        header.pop();
+        let line = words::saved_copy_line(age_s);
+        age_span = vec![ToneSpan {
+            start: 0,
+            end: crate::table::display_width(&line),
+            tone: crate::theme::Tone::Warn,
+            bold: true,
+        }];
+        header.push(line);
+    } else if matches!(Outage::of(&app.footer, None), Outage::Down { .. }) {
+        header.pop();
+        let line = format!("server down, showing {}", snapshot_clock(snapshot));
+        age_span = vec![ToneSpan {
+            start: 0,
+            end: crate::table::display_width(&line),
+            tone: crate::theme::Tone::Err,
+            bold: false,
+        }];
+        header.push(line);
+    }
+    let mut rows: Vec<(String, Vec<ToneSpan>)> = Vec::new();
+    // Every non-ladder row is pre-wrapped to the inner width here
+    // with its spans clipped to the first chunk; the ladder rows
+    // below already fit `inner` from `ladder_lines`, so they pass
+    // through untouched and their column padding survives.
+    let wrap_w = inner.min(u16::MAX as usize) as u16;
+    let push_wrapped =
+        |text: String, spans: Vec<ToneSpan>, rows: &mut Vec<(String, Vec<ToneSpan>)>| {
+            let mut first = true;
+            for chunk in wrap_detail_line(&text, wrap_w, ascii) {
+                let keep = if first {
+                    clip_spans(&spans, &chunk)
+                } else {
+                    Vec::new()
+                };
+                first = false;
+                rows.push((chunk, keep));
+            }
+        };
+    for (index, line) in header.iter().enumerate() {
+        let spans = if index + 1 == header.len() {
+            age_span.clone()
+        } else {
+            Vec::new()
+        };
+        push_wrapped(line.clone(), spans, &mut rows);
+    }
+    if let Some(current) = crate::logtab::now_step(&steps) {
+        let line = crate::logtab::now_line(&steps);
+        // The now line always names the current step, so the step
+        // name reads bold whatever the state: a dim `next` would
+        // hide which row is current, and the live line carries no
+        // state word to span.
+        let (start, end) = if current.state == crate::logtab::StepState::Now {
+            let start = "Now: ".len();
+            (start, start + crate::table::display_width(current.name))
+        } else {
+            let start = "Now ".len();
+            (
+                start,
+                start + crate::table::display_width(current.state.word()),
+            )
+        };
+        push_wrapped(
+            line,
+            vec![ToneSpan {
+                start,
+                end,
+                tone: current.state.tone(),
+                bold: true,
+            }],
+            &mut rows,
+        );
+    }
+    // The older-data note rides above the ladder, never below
+    // the fold: a failed fetch must read on the first screen. While
+    // a fetch is still in flight the snapshot ladder reads meanwhile
+    // with a loading mark, never a blank tab.
+    if loading && timeline.is_none() {
+        push_wrapped("loading timeline…".to_string(), Vec::new(), &mut rows);
+    }
+    if failed {
+        let line = "older data (timeline unavailable)".to_string();
+        push_wrapped(
+            line.clone(),
+            vec![ToneSpan {
+                start: 0,
+                end: crate::table::display_width(&line),
+                tone: crate::theme::Tone::Warn,
+                bold: false,
+            }],
+            &mut rows,
+        );
+    }
+    for line in crate::logtab::ladder_lines(&steps, inner, ascii) {
+        rows.push((line.text, line.spans));
+    }
+    if let Some(doc) = timeline {
+        for line in crate::logtab::render_events(doc, inner, ascii, facts.tz_offset_s) {
+            push_wrapped(line, Vec::new(), &mut rows);
+        }
+    }
+    rows
+}
+
+/// The Log tab body (ticket 1568): the header, the now line, the
+/// ladder and the recent events, with the state tones on the
+/// glyph-plus-word cells. Every row arrives pre-wrapped to the
+/// inner box width with its spans aligned (the draw path never
+/// rewraps Log rows): step-1 snapshot data until the timeline
+/// answers, the older-data note on a failed fetch, and the saved
+/// or down age words in place of `data as of`.
+fn popup_log(app: &App, ascii: bool, term_w: usize) -> (Vec<HelpLine>, Vec<HelpLine>) {
+    let none = || {
+        (
+            vec![HelpLine::prose(popup::NO_LOG_YET.to_string())],
+            Vec::new(),
+        )
+    };
+    let pop = match app.popup.as_ref() {
+        Some(pop) => pop,
+        None => return none(),
+    };
+    let log = match pop.log.as_ref() {
+        Some(log) => log,
+        None => return none(),
+    };
+    let snapshot = match app.snapshot.as_ref() {
+        Some(doc) => doc,
+        None => return none(),
+    };
+    let facts =
+        match crate::logtab::facts_for_log(snapshot, &log.repo, log.number, log.doc.as_ref()) {
+            Some(facts) => facts,
+            None => return none(),
+        };
+    let inner = popup::popup_width(term_w).saturating_sub(2).max(1);
+    let loading = log.inflight && log.doc.is_none();
+    let rows = log_rows(
+        app,
+        &facts,
+        log.doc.as_ref(),
+        log.failed,
+        loading,
+        ascii,
+        inner,
+    );
+    // The rows already fit `inner` (`log_rows` pre-wraps the prose
+    // and `ladder_lines` fits the table), so they pass straight
+    // through: rewrapping here would split the padded columns on
+    // spaces and garble the table.
+    let body = rows
+        .into_iter()
+        .map(|(text, spans)| HelpLine::spanned(text, spans))
+        .collect();
+    (body, Vec::new())
+}
+
 /// The popup body (scrollable) and pinned footer lines, unwrapped.
 /// `term_w` sizes the in-place help columns for the drawn box;
 /// `tab` sizes the frame, so the caller hugs the visible tab and the
@@ -981,7 +1288,7 @@ fn popup_body(
         );
     }
     match tab {
-        popup::PopupTab::Log => (plain(vec![popup::NO_LOG_YET.to_string()]), Vec::new()),
+        popup::PopupTab::Log => popup_log(app, ascii, term_w),
         popup::PopupTab::Peek => {
             // The Peek tab shows the popup agent's peek only: a
             // popup naming no agent (or one the peek pane does not
@@ -1372,12 +1679,20 @@ fn popup_url_lines(item: &crate::model::NeedsYouItem, addr: &str) -> Vec<String>
 /// One boxed-help content row: the text plus whether it names
 /// keys from the key table. Key rows read their keys accent bold;
 /// every other row reads plain except the warn heads, the legend
-/// glyphs and the dim colour line.
-#[derive(Debug)]
+/// glyphs and the dim colour line. Pre-laid-out rows (the Log tab
+/// ladder, the peek pane rows) carry their own spans (never colour
+/// alone: every state pairs its glyph with its word); they arrive
+/// fitted to the box inner width, so the word wrap is a no-op for
+/// them and their spans ride along.
+#[derive(Debug, Clone)]
 struct HelpLine {
     text: String,
     key_row: bool,
     spans: Vec<crate::table::ToneSpan>,
+    /// A pre-laid-out row (a Log ladder row, a peek pane row): it
+    /// already fits the box inner width with its spans aligned, so
+    /// the word wrap skips it instead of collapsing its padding.
+    prelaid: bool,
 }
 
 impl HelpLine {
@@ -1387,6 +1702,7 @@ impl HelpLine {
             text,
             key_row: false,
             spans: Vec::new(),
+            prelaid: false,
         }
     }
 
@@ -1396,18 +1712,20 @@ impl HelpLine {
             text,
             key_row: true,
             spans: Vec::new(),
+            prelaid: false,
         }
     }
 
-    /// A peek row with its pre-measured tone spans: the popup paints
-    /// them like the panes do. The spans survive wrapping only when
-    /// the row already fits (peek rows arrive laid out at the box
-    /// inner width, so the wrap is a no-op for them).
+    /// A pre-laid-out row with its pre-measured tone spans (a Log
+    /// ladder row, a peek pane row): the popup paints them like the
+    /// panes do. Both arrive laid out at the box inner width, so the
+    /// wrap passes them straight through with their spans.
     fn spanned(text: String, spans: Vec<crate::table::ToneSpan>) -> Self {
         HelpLine {
             text,
             key_row: false,
             spans,
+            prelaid: true,
         }
     }
 }
@@ -1858,6 +2176,71 @@ fn recommended_span(line: &str, ascii: bool) -> Vec<crate::table::ToneSpan> {
     }
 }
 
+/// The popup's wrapped body rows plus its pinned footer for the
+/// drawn box: the draw path and the scroll ceiling share this, so
+/// keys and paint never disagree on the row count.
+fn popup_wrapped(app: &App, ascii: bool, width: usize) -> (Vec<HelpLine>, Vec<HelpLine>) {
+    let Some(pop) = app.popup.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    // The wrap width is the drawn box inner width, never the
+    // terminal: the box is narrower than the terminal, so wrapping
+    // at the terminal would truncate long lines with a mark
+    // instead of wrapping them. The width reads from the popup
+    // module alone, the one place sizing the box.
+    let wrap_w = popup::popup_width(width).saturating_sub(2).max(1);
+    let (body_lines, pinned) = popup_body(app, ascii, width, pop.tab);
+    // Wrap keeping the help key-row flags, so the spans land on the
+    // wrapped rows. Pre-laid-out rows (Log, peek) arrive fitted to
+    // the box inner width, so their wrap is a no-op and their spans
+    // ride along; any other split row drops its spans and draws
+    // plain.
+    let mut wrapped: Vec<HelpLine> = Vec::new();
+    for line in &body_lines {
+        if line.prelaid {
+            // Pre-laid-out rows (Log, peek) arrive fitted to the
+            // box inner width with their spans aligned: the word
+            // wrap would collapse their padding, so they pass
+            // straight through.
+            wrapped.push(line.clone());
+            continue;
+        }
+        let rows = wrap_detail_line(&line.text, wrap_w as u16, ascii);
+        if rows.is_empty() {
+            wrapped.push(HelpLine::prose(String::new()));
+            continue;
+        }
+        for row in rows {
+            wrapped.push(HelpLine {
+                text: row,
+                key_row: line.key_row,
+                spans: Vec::new(),
+                prelaid: false,
+            });
+        }
+    }
+    if wrapped.is_empty() {
+        wrapped.push(HelpLine::prose(String::new()));
+    }
+    (wrapped, pinned)
+}
+
+/// The popup scroll ceiling for the drawn box: the wrapped body
+/// rows past the visible body rows. The key handlers clamp to
+/// this, so `G` lands on a real bottom offset and `k` moves up
+/// from it instead of sticking on an unclamped huge offset.
+pub(crate) fn popup_max_scroll(app: &App, ascii: bool, width: usize, height: usize) -> usize {
+    if app.popup.is_none() {
+        return 0;
+    }
+    let (wrapped, pinned) = popup_wrapped(app, ascii, width);
+    let content_h = wrapped.len() + pinned.len() + usize::from(!pinned.is_empty());
+    let (_, _, _, h) = popup::popup_rect(width, height, content_h);
+    let pinned_h = pinned.len() + usize::from(!pinned.is_empty());
+    let body_h = (h as u16).saturating_sub(2).saturating_sub(pinned_h as u16);
+    wrapped.len().saturating_sub(body_h as usize)
+}
+
 /// Draw the Enter popup over a dimmed Home, plus the toast box above
 /// it when one reads. Never covering row 0; skipped sizing mirrors
 /// the popup module so draw and state agree.
@@ -1889,37 +2272,24 @@ fn draw_popup_overlay(
         let (body, pinned) = popup_body(app, ascii, width as usize, tab);
         let mut rows = 0usize;
         for line in &body {
-            rows += wrap_detail_line(&line.text, wrap_w as u16, ascii)
-                .len()
-                .max(1);
+            // Pre-laid-out rows draw as one row (the wrap skips
+            // them), so they count one here too.
+            rows += if line.prelaid {
+                1
+            } else {
+                wrap_detail_line(&line.text, wrap_w as u16, ascii)
+                    .len()
+                    .max(1)
+            };
         }
         rows + pinned.len() + usize::from(!pinned.is_empty())
     };
     let content_h = height_for(pop.tab);
-    let (body_lines, pinned) = popup_body(app, ascii, width as usize, pop.tab);
-    // Wrap keeping the help key-row flags, so the spans land on the
-    // wrapped rows. Peek rows arrive laid out at the box width, so
-    // their wrap is a no-op and their spans ride along; any other
-    // split row drops its spans and draws plain.
-    let mut wrapped: Vec<HelpLine> = Vec::new();
-    for line in &body_lines {
-        let rows = wrap_detail_line(&line.text, wrap_w as u16, ascii);
-        if rows.is_empty() {
-            wrapped.push(HelpLine::prose(String::new()));
-            continue;
-        }
-        let keep = rows.len() == 1;
-        for row in rows {
-            wrapped.push(HelpLine {
-                text: row,
-                key_row: line.key_row,
-                spans: if keep { line.spans.clone() } else { Vec::new() },
-            });
-        }
-    }
-    if wrapped.is_empty() {
-        wrapped.push(HelpLine::prose(String::new()));
-    }
+    // The shared wrapped rows (the draw path and the scroll ceiling
+    // share `popup_wrapped`, so keys and paint never disagree):
+    // pre-laid-out Log and peek rows ride through with their spans,
+    // every other row wraps here.
+    let (wrapped, pinned) = popup_wrapped(app, ascii, width as usize);
     // Visible body rows honour the scroll; the pinned footer never
     // scrolls and the more-lines marker reads above it. The rect is
     // the popup module's single geometry, never recomputed here.
@@ -1932,8 +2302,9 @@ fn draw_popup_overlay(
         buffer, x, y, w, h, &title, &tabs, &keys, border, body_style, ascii, false,
     );
     // Help rows paint their own spans (keys accent bold, heads warn,
-    // glyphs their tone); peek rows paint the spans they arrived
-    // with; every other tab reads plain.
+    // glyphs their tone); Log and peek rows paint the spans they
+    // arrived with (the glyph-plus-word cells, bold on the now
+    // step); every other tab reads plain.
     let pick = |span: &crate::table::ToneSpan| {
         let mut style = palette.style(span.tone);
         if span.bold {
@@ -1945,10 +2316,23 @@ fn draw_popup_overlay(
     let body_h = ih.saturating_sub(pinned_h);
     let max_scroll = wrapped.len().saturating_sub(body_h as usize);
     let scroll = pop.scroll.min(max_scroll);
+    // The overflow marker reads above the footer when the body
+    // scrolls: above the pinned rows where they read, else on the
+    // last body row (the Log tab pins nothing).
+    let unpinned_below = if pinned.is_empty() {
+        wrapped.len().saturating_sub(scroll + body_h as usize)
+    } else {
+        0
+    };
+    let body_take = if unpinned_below > 0 {
+        body_h.saturating_sub(1)
+    } else {
+        body_h
+    };
     for (row, line) in wrapped
         .iter()
         .skip(scroll)
-        .take(body_h as usize)
+        .take(body_take as usize)
         .enumerate()
     {
         let spans = if help {
@@ -1965,6 +2349,21 @@ fn draw_popup_overlay(
             body_style,
             &spans,
             &pick,
+            ascii,
+            height,
+        );
+    }
+    if unpinned_below > 0 && ih > 0 {
+        // No pinned rows: the last body row carries the count of
+        // the rows still below it.
+        let hidden = wrapped.len().saturating_sub(scroll + body_take as usize);
+        put(
+            buffer,
+            ix,
+            iy + body_take,
+            &popup::more_lines_mark(hidden, ascii),
+            iw,
+            palette.style(Tone::Dim),
             ascii,
             height,
         );
@@ -2291,6 +2690,42 @@ pub fn plain_agents_lines(app: &App, ascii: bool) -> Vec<String> {
         _ => lines.push(footer_line(app)),
     }
     lines
+}
+
+/// The plain Log ladder for one ticket: the header, the now line
+/// and the table with no box and no cut text, for pasting into a
+/// chat. The now step reads bold (no state is ever carried by
+/// colour alone, and plain carries no colour at all). Step-1
+/// snapshot data until `timeline` answers; a missing timeline reads
+/// the older-data note. `None` when the snapshot names no such
+/// ticket.
+pub fn plain_log_lines(
+    app: &App,
+    ascii: bool,
+    ref_: &str,
+    timeline: Option<&crate::model::TimelineDoc>,
+    bold: bool,
+) -> Option<Vec<String>> {
+    let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
+    let snapshot = app.snapshot.as_ref()?;
+    let (repo, number) = crate::logtab::parse_ref(ref_)?;
+    let facts = crate::logtab::facts_for_log(snapshot, &repo, number, timeline)?;
+    let failed = timeline.is_none();
+    // The bold current step reads only where the caller allows it: a
+    // pipe (or NO_COLOR) carries no escapes, like plain Home and
+    // plain Agents.
+    let rows = log_rows(app, &facts, timeline, failed, false, ascii, usize::MAX);
+    Some(
+        rows.into_iter()
+            .map(|(text, spans)| {
+                if bold && spans.iter().any(|span| span.bold) {
+                    format!("\u{1b}[1m{text}\u{1b}[0m")
+                } else {
+                    text
+                }
+            })
+            .collect(),
+    )
 }
 
 pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
@@ -2726,6 +3161,16 @@ pub fn draw_home<B: Backend>(
                 age_s,
                 outage,
             );
+            // The Enter popup overlays the Agents table like it
+            // overlays Home: without this the popup exists (and the
+            // next `q` closes it) but nothing draws it. The Agents
+            // frame already draws its own full-screen help, so no
+            // boxed Home help rides on top of it.
+            let buffer = frame.buffer_mut();
+            if app.popup.is_some() {
+                draw_popup_overlay(buffer, app, width, height, ascii);
+            }
+            draw_toast(buffer, app, width, height, ascii, reserved);
             return;
         }
         let peek = peek_rows(app, width as usize, ascii);
@@ -3141,7 +3586,7 @@ mod tests {
         let line = footer_line(&app);
         assert!(line.contains("host-1"), "footer names the host");
         assert!(
-            line.contains("data as of 19:42:16, 3 s old"),
+            line.contains("data as of 19:42:16, 3 s ago"),
             "footer names the as-of read and its age, got {line:?}"
         );
         app.footer = Some(Footer::Ok {
@@ -3149,8 +3594,8 @@ mod tests {
             read_s: None,
         });
         assert!(
-            footer_line(&app).contains("40 s old"),
-            "data 40 s old reads 40 s old"
+            footer_line(&app).contains("40 s ago"),
+            "data 40 s ago reads 40 s ago"
         );
     }
 
@@ -3259,7 +3704,7 @@ mod tests {
         });
         let line = footer_line(&app);
         assert!(
-            line.contains("data as of 19:42:16, 3 s old") && line.contains(&warning),
+            line.contains("data as of 19:42:16, 3 s ago") && line.contains(&warning),
             "warning keeps the as-of line beside it, got {line:?}"
         );
     }
@@ -3326,6 +3771,35 @@ mod tests {
             "no control byte passes the shared sanitiser"
         );
         assert_eq!(clean("plain"), "plain");
+        // A beheaded escape leaves only its printable shell: the
+        // CSI remnant (`[31m`) and the OSC remnant (`]0;x`) read as
+        // text unless the sanitiser strips them too.
+        for hostile in [
+            "run \u{1b}[31mred\u{1b}[0m done",
+            "title \u{1b}]0;x\u{07} here",
+            "clear \u{1b}[2J now",
+            "hide \u{1b}[?25l cursor",
+        ] {
+            let out = clean(hostile);
+            assert!(
+                !out.contains('\u{1b}'),
+                "no escape survives, got {out:?} from {hostile:?}"
+            );
+            for remnant in ["[31m", "[0m", "[2J", "[?25l", "]0;"] {
+                assert!(
+                    !out.contains(remnant),
+                    "no escape shell survives ({remnant}), got {out:?} from {hostile:?}"
+                );
+            }
+        }
+        assert_eq!(
+            clean("run red done"),
+            clean("run \u{1b}[31mred\u{1b}[0m done")
+        );
+        // Ordinary brackets are text, never shells.
+        assert_eq!(clean("see [12] notes"), "see [12] notes");
+        assert_eq!(clean("a]b"), "a]b");
+        assert_eq!(clean("flag [Log] today"), "flag [Log] today");
         let mut app = app_with_read();
         app.snapshot
             .as_mut()
@@ -3716,6 +4190,704 @@ mod tests {
         );
     }
 
+    /// One Log tab screen through the real draw path: the popup
+    /// opened by `L` over Home, with no timeline answer (the worker
+    /// never runs in tests, so every screen pins the step-1
+    /// snapshot ladder).
+    fn log_screen_app(
+        number: u64,
+        title: &str,
+        kind: &str,
+        stage: &str,
+        round: u64,
+        pull: Option<u64>,
+        since: f64,
+        wait: &str,
+        blocked_by: Vec<u64>,
+        agents: Vec<crate::model::AgentRow>,
+    ) -> App {
+        use crate::model::{FleetHeader, NeedsYou, NeedsYouItem, Section, Snapshot};
+        let now = 1_794_091_436.0;
+        let snapshot = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(now),
+                now_iso: Some("2026-09-18T22:43:56.000Z".to_string()),
+                ..Default::default()
+            }),
+            agents: Some(Section::Data(agents)),
+            tickets: Some(Section::Data(serde_json::json!([{
+                "repo": "repo-a",
+                "number": number,
+                "title": title,
+                "project": "proj-a",
+                "stage": stage,
+                "round": round,
+                "blocked_by": blocked_by,
+                "pull": pull,
+                "since": since,
+                "wait": if wait.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(wait)
+                },
+            }]))),
+            needs_you: Some(Section::Data(NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some(kind.to_string()),
+                    project: Some("proj-a".to_string()),
+                    ref_: Some(format!("repo-a#{number}")),
+                    title: Some(title.to_string()),
+                    why: Some("why line".to_string()),
+                    do_: Some("do line".to_string()),
+                    since: Some(since),
+                    link: Some(format!("#/t/repo-a/{number}")),
+                    url: Some(format!("https://example.com/repo-a/{number}")),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut app = App::default();
+        app.snapshot = Some(snapshot);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = crate::layout::Pane::NeedsYou;
+        app
+    }
+
+    fn log_agents_running(now: f64) -> Vec<crate::model::AgentRow> {
+        vec![crate::model::AgentRow {
+            id: Some("agent-a9".to_string()),
+            repo: Some("repo-a".to_string()),
+            number: Some(41),
+            role: Some("worker".to_string()),
+            status: Some("running".to_string()),
+            started_at: Some(now - 100.0),
+            activity: Some("running the checks".to_string()),
+            started_by: Some("loop".to_string()),
+            ..Default::default()
+        }]
+    }
+
+    /// The Log tab with a timeline answer, a saved copy and a
+    /// down server: the timeline maps its steps (with the required
+    /// UI review step and its per-round sub-rows) and lists the
+    /// folded events; the saved copy names its age; the down server
+    /// names the frozen clock while the durations stop ticking.
+    #[test]
+    fn log_tab_reads_timeline_saved_and_down() {
+        use crate::model::{AgentRow, TimelineDoc, TimelineEvent, TimelineStep};
+        let now = 1_794_091_436.0;
+        let mut app = log_screen_app(
+            42,
+            "Review the dashboard patch",
+            "running",
+            "in review",
+            2,
+            Some(91),
+            now - 5_000.0,
+            "",
+            vec![],
+            vec![AgentRow {
+                id: Some("agent-a9".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(42),
+                role: Some("worker".to_string()),
+                status: Some("ended".to_string()),
+                started_at: Some(now - 5_000.0),
+                activity: Some("waiting on checks".to_string()),
+                started_by: Some("loop".to_string()),
+                ..Default::default()
+            }],
+        );
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "L".to_string(),
+            },
+        );
+        let pop = app.popup.as_mut().expect("`L` opens the popup");
+        pop.log.as_mut().expect("a log target reads").doc = Some(TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#42".to_string(),
+            title: "Review the dashboard patch".to_string(),
+            as_of: now,
+            steps: vec![
+                TimelineStep {
+                    step: "taken".to_string(),
+                    state: "done".to_string(),
+                    detail: "claimed by worker 1".to_string(),
+                    at: Some(now - 5_000.0),
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+                TimelineStep {
+                    step: "fixes".to_string(),
+                    state: "now".to_string(),
+                    detail: "2 rounds".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: Some(2),
+                },
+                TimelineStep {
+                    step: "fixes".to_string(),
+                    state: "failed".to_string(),
+                    detail: "round 1 of 2: 3 findings".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+                TimelineStep {
+                    step: "ui_review".to_string(),
+                    state: "unknown".to_string(),
+                    detail: "required, no record kind yet".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+            ],
+            events: vec![TimelineEvent {
+                at: Some(now - 100.0),
+                kind: "wait".to_string(),
+                text: "day cap reached".to_string(),
+                count: Some(3),
+            }],
+            truncated: false,
+        });
+        let (body, _) = popup_body(&app, false, 120, popup::PopupTab::Log);
+        let text: Vec<String> = body.into_iter().map(|line| line.text).collect();
+        let joined = text.join("\n");
+        assert!(
+            joined.contains("taken by worker 1"),
+            "the taken step rewords the server claim, got {joined:?}"
+        );
+        assert!(
+            joined.contains("UI review"),
+            "a required UI review step shows, got {joined:?}"
+        );
+        assert!(
+            joined.contains("Recent events"),
+            "the folded events list below the ladder, got {joined:?}"
+        );
+        assert!(
+            joined.contains("day cap reached x3"),
+            "repeats fold with a count, got {joined:?}"
+        );
+        assert!(
+            !joined.contains("older data"),
+            "an answered timeline names no older data, got {joined:?}"
+        );
+        // A saved copy never passes for live state.
+        app.is_saved = true;
+        let (body, _) = popup_body(&app, false, 120, popup::PopupTab::Log);
+        let joined: String = body
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("saved copy"),
+            "the saved copy names its age, got {joined:?}"
+        );
+        // A down server names the frozen clock; the ladder still
+        // reads the snapshot steps.
+        app.is_saved = false;
+        app.footer = Some(Footer::Down {
+            age_s: 60,
+            addr: None,
+        });
+        let (body, _) = popup_body(&app, false, 120, popup::PopupTab::Log);
+        let joined: String = body
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("server down, showing"),
+            "the down line names the frozen clock, got {joined:?}"
+        );
+        assert!(
+            joined.contains("Taken by a worker"),
+            "the ladder still reads step 1, got {joined:?}"
+        );
+    }
+
+    /// The header names the timeline's pull when the snapshot row
+    /// carries none, so the header and the ladder never disagree
+    /// on the pull.
+    #[test]
+    fn log_header_falls_back_to_the_timeline_pull() {
+        use crate::model::TimelineDoc;
+        let now = 1_794_091_436.0;
+        let mut app = log_screen_app(
+            42,
+            "Review the dashboard patch",
+            "running",
+            "in review",
+            2,
+            None,
+            now - 5_000.0,
+            "",
+            vec![],
+            vec![],
+        );
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "L".to_string(),
+            },
+        );
+        let pop = app.popup.as_mut().expect("`L` opens the popup");
+        let log = pop.log.as_mut().expect("a log target reads");
+        log.doc = Some(TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#42".to_string(),
+            title: "Review the dashboard patch".to_string(),
+            as_of: now,
+            steps: vec![crate::model::TimelineStep {
+                step: "pull".to_string(),
+                state: "done".to_string(),
+                detail: "pull 91 open".to_string(),
+                at: Some(now - 5_000.0),
+                until: None,
+                approx: false,
+                count: None,
+            }],
+            events: vec![],
+            truncated: false,
+        });
+        let (body, _) = popup_body(&app, false, 120, popup::PopupTab::Log);
+        let joined = body
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("pull 91"),
+            "the header names the timeline pull, got {joined:?}"
+        );
+    }
+
+    /// `--plain log` for a ticket outside the snapshot still
+    /// prints while the timeline answers: the steps with `?` for
+    /// project and round, and no `no log yet`. With neither source
+    /// there is still no log.
+    #[test]
+    fn plain_log_prints_a_timeline_without_a_snapshot_row() {
+        use crate::model::{FleetHeader, Section, Snapshot, TimelineDoc, TimelineStep};
+        let now = 1_794_091_436.0;
+        let snapshot = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(now),
+                now_iso: Some("2026-09-18T22:43:56.000Z".to_string()),
+                ..Default::default()
+            }),
+            tickets: Some(Section::Data(serde_json::json!([{
+                "repo": "repo-a",
+                "number": 41,
+                "title": "Sync the board twice",
+                "project": "proj-a",
+                "stage": "working",
+                "round": 1,
+                "blocked_by": [],
+                "pull": null,
+                "since": now - 100.0,
+                "wait": null,
+            }]))),
+            ..Default::default()
+        };
+        let app = App {
+            snapshot: Some(snapshot),
+            footer: Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            }),
+            ..Default::default()
+        };
+        let doc = TimelineDoc {
+            schema: 1,
+            ref_: "other#7".to_string(),
+            title: "Fix the other thing".to_string(),
+            as_of: now,
+            steps: vec![
+                TimelineStep {
+                    step: "filed".to_string(),
+                    state: "done".to_string(),
+                    detail: "open".to_string(),
+                    at: Some(now - 5_000.0),
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+                TimelineStep {
+                    step: "closed".to_string(),
+                    state: "waiting".to_string(),
+                    detail: "open".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let lines = plain_log_lines(&app, false, "other#7", Some(&doc), false)
+            .expect("the timeline prints");
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Fix the other thing (other#7)"),
+            "the header names the timeline title and ref, got {joined:?}"
+        );
+        assert!(
+            joined.contains("project ?"),
+            "the project reads unknown, got {joined:?}"
+        );
+        assert!(
+            joined.contains("round ?"),
+            "the round reads unknown, got {joined:?}"
+        );
+        assert!(
+            joined.contains("Filed"),
+            "the ladder prints, got {joined:?}"
+        );
+        assert!(
+            !joined.contains(crate::popup::NO_LOG_YET),
+            "no missing line beside answered steps, got {joined:?}"
+        );
+        assert!(
+            plain_log_lines(&app, false, "other#7", None, false).is_none(),
+            "no timeline and no snapshot row is still no log"
+        );
+    }
+
+    /// The now line spans the step name when live and the state word
+    /// otherwise: the live line carries no state word, so a state
+    /// span would bold only ` Wo` of `Worker`.
+    #[test]
+    fn now_line_span_covers_the_step_name_when_live() {
+        use crate::model::{FleetHeader, Section, Snapshot, TimelineDoc, TimelineStep};
+        let now = 1_794_091_436.0;
+        let snapshot = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(now),
+                ..Default::default()
+            }),
+            tickets: Some(Section::Data(serde_json::json!([{
+                "repo": "repo-a",
+                "number": 41,
+                "title": "Sync the board twice",
+                "project": "proj-a",
+                "stage": "working",
+                "round": 1,
+                "blocked_by": [],
+                "pull": null,
+                "since": now - 100.0,
+                "wait": null,
+            }]))),
+            agents: Some(Section::Data(vec![crate::model::AgentRow {
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                activity: Some("running the checks".to_string()),
+                started_by: Some("loop".to_string()),
+                started_at: Some(now - 60.0),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        };
+        let app = App {
+            snapshot: Some(snapshot),
+            footer: Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            }),
+            ..Default::default()
+        };
+        let facts =
+            crate::logtab::facts_from_snapshot(app.snapshot.as_ref().unwrap(), "repo-a", 41)
+                .expect("ticket reads");
+        let steps = crate::logtab::ladder_from_facts(&facts, now);
+        assert_eq!(
+            crate::logtab::now_step(&steps).unwrap().state,
+            crate::logtab::StepState::Now,
+            "the fixture names a live worker"
+        );
+        let rows = log_rows(&app, &facts, None, false, false, false, 200);
+        let now_text = crate::logtab::now_line(&steps);
+        let row = rows
+            .iter()
+            .find(|(text, _)| text == &now_text)
+            .expect("the now line reads");
+        let span = row.1.iter().find(|span| span.bold).expect("one bold span");
+        let covered: String = row
+            .0
+            .chars()
+            .skip(span.start)
+            .take(span.end - span.start)
+            .collect();
+        let current = crate::logtab::now_step(&steps).unwrap();
+        assert_eq!(covered, current.name, "the live span covers the step name");
+        let doc = TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#41".to_string(),
+            title: "Sync the board twice".to_string(),
+            as_of: now,
+            steps: vec![
+                TimelineStep {
+                    step: "filed".to_string(),
+                    state: "done".to_string(),
+                    detail: "open".to_string(),
+                    at: Some(now - 5_000.0),
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+                TimelineStep {
+                    step: "closed".to_string(),
+                    state: "waiting".to_string(),
+                    detail: "open".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let steps = crate::logtab::ladder_from_timeline(&doc, None, &[]);
+        let rows = log_rows(&app, &facts, Some(&doc), false, false, false, 200);
+        let now_text = crate::logtab::now_line(&steps);
+        let row = rows
+            .iter()
+            .find(|(text, _)| text == &now_text)
+            .expect("the waiting now line reads");
+        let span = row.1.iter().find(|span| span.bold).expect("one bold span");
+        let covered: String = row
+            .0
+            .chars()
+            .skip(span.start)
+            .take(span.end - span.start)
+            .collect();
+        assert_eq!(covered, "waiting", "the waiting span covers the state word");
+    }
+
+    /// The popup Log tab falls back to the timeline when the
+    /// snapshot names no such ticket: `L` on an ended agent row or
+    /// a ticket outside the list still reads the ladder.
+    #[test]
+    fn popup_log_falls_back_to_the_timeline() {
+        use crate::model::{FleetHeader, Section, Snapshot, TimelineDoc, TimelineStep};
+        let now = 1_794_091_436.0;
+        let snapshot = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(now),
+                ..Default::default()
+            }),
+            tickets: Some(Section::Data(serde_json::json!([]))),
+            ..Default::default()
+        };
+        let doc = TimelineDoc {
+            schema: 1,
+            ref_: "other#7".to_string(),
+            title: "Fix the other thing".to_string(),
+            as_of: now,
+            steps: vec![TimelineStep {
+                step: "filed".to_string(),
+                state: "done".to_string(),
+                detail: "open".to_string(),
+                at: Some(now - 5_000.0),
+                until: None,
+                approx: false,
+                count: None,
+            }],
+            events: vec![],
+            truncated: false,
+        };
+        let mut app = App {
+            snapshot: Some(snapshot),
+            footer: Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            }),
+            ..Default::default()
+        };
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Task,
+            tab: popup::PopupTab::Log,
+            need_cursor: None,
+            need_id: None,
+            agent_id: None,
+            scroll: 0,
+            option_idx: 0,
+            help_in_popup: false,
+            gone_announced: false,
+            log: Some(popup::LogState {
+                repo: "other".to_string(),
+                number: 7,
+                doc: Some(doc),
+                failed: false,
+                inflight: false,
+                ..Default::default()
+            }),
+        });
+        let (body, _) = popup_log(&app, false, 120);
+        let joined = body
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("Fix the other thing"),
+            "the popup names the timeline title, got {joined:?}"
+        );
+        assert!(
+            !joined.contains(crate::popup::NO_LOG_YET),
+            "no missing line beside answered steps, got {joined:?}"
+        );
+    }
+
+    /// The Log tab at the three spec widths for the four ticket
+    /// shapes: a worker still running with no pull, a ticket in
+    /// review with two fix rounds and a waiting review, a merged
+    /// ticket, and a ticket stuck behind a red default branch.
+    #[test]
+    fn log_tab_screens_pin_the_four_shapes() {
+        use crate::app::Event;
+        let now = 1_794_091_436.0;
+        let shapes: Vec<(&str, App, Vec<&str>)> = vec![
+            (
+                "running",
+                log_screen_app(
+                    41,
+                    "Sync the board twice",
+                    "running",
+                    "working",
+                    1,
+                    None,
+                    now - 100.0,
+                    "",
+                    vec![],
+                    log_agents_running(now),
+                ),
+                vec!["Taken by a worker", "Worker running", "data as of"],
+            ),
+            (
+                "review",
+                log_screen_app(
+                    42,
+                    "Review the dashboard patch",
+                    "running",
+                    "in review",
+                    2,
+                    Some(91),
+                    now - 5_000.0,
+                    "",
+                    vec![],
+                    vec![
+                        crate::model::AgentRow {
+                            id: Some("agent-a9".to_string()),
+                            repo: Some("repo-a".to_string()),
+                            number: Some(42),
+                            role: Some("worker".to_string()),
+                            status: Some("ended".to_string()),
+                            started_at: Some(now - 5_000.0),
+                            activity: Some("waiting on checks".to_string()),
+                            started_by: Some("loop".to_string()),
+                            ..Default::default()
+                        },
+                        crate::model::AgentRow {
+                            id: Some("agent-b2".to_string()),
+                            repo: Some("repo-a".to_string()),
+                            number: Some(42),
+                            role: Some("reviewer".to_string()),
+                            status: Some("running".to_string()),
+                            started_at: Some(now - 400.0),
+                            activity: Some("reviewing the dashboard patch".to_string()),
+                            started_by: Some("coordinator".to_string()),
+                            ..Default::default()
+                        },
+                    ],
+                ),
+                vec!["Code review", "round 2", "pull 91"],
+            ),
+            (
+                "merged",
+                log_screen_app(
+                    40,
+                    "Land the dashboard fix",
+                    "stuck",
+                    "merged",
+                    2,
+                    Some(88),
+                    now - 20_000.0,
+                    "",
+                    vec![],
+                    vec![],
+                ),
+                vec!["Land the dashboard fix", "pull 88", "Now done: Merged"],
+            ),
+            (
+                "blocked",
+                log_screen_app(
+                    43,
+                    "Wait on the review round",
+                    "stuck",
+                    "blocked",
+                    1,
+                    None,
+                    now - 90_000.0,
+                    "default branch red",
+                    vec![7],
+                    vec![],
+                ),
+                vec!["default branch red", "Taken by a worker"],
+            ),
+        ];
+        for (shape, mut app, markers) in shapes {
+            crate::app::update(
+                &mut app,
+                Event::Key {
+                    key: "L".to_string(),
+                },
+            );
+            assert!(
+                app.popup
+                    .as_ref()
+                    .is_some_and(|pop| pop.tab == popup::PopupTab::Log),
+                "{shape}: `L` opens the Log tab"
+            );
+            for (width, height) in [(120u16, 40u16), (80, 24), (60, 20)] {
+                app.home.view_width = width as usize;
+                app.home.view_height = height as usize;
+                let mut terminal = backend(width, height);
+                draw_home(&mut terminal, &app, false).unwrap();
+                let out = rendered(&terminal);
+                for marker in &markers {
+                    assert!(
+                        out.contains(marker),
+                        "{shape} at {width}x{height} keeps {marker:?}, got {out:?}"
+                    );
+                }
+                check_screen(&format!("log-{shape}-{width}x{height}.txt"), &out);
+            }
+        }
+    }
+
     fn fixture_snapshot() -> Snapshot {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -3727,7 +4899,7 @@ mod tests {
     }
 
     /// One Home screen through the real draw path: the fixture
-    /// app (a live read, 3 s old) at a size and glyph set. Ended
+    /// app (a live read, 3 s ago) at a size and glyph set. Ended
     /// rows unfold so every status word the fixture sends reaches a
     /// cell, unless the screen stores the folded state the binary
     /// shows at start; each visible cell asserts its glyph beside
@@ -3850,12 +5022,12 @@ mod tests {
             );
         }
         assert!(
-            text.contains("data as of 19:42:16, 3 s old"),
+            text.contains("data as of 19:42:16, 3 s ago"),
             "{name}: freshness from the snapshot now, got {text:?}"
         );
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
-            "data as of 19:42:16, 3 s old",
+            "data as of 19:42:16, 3 s ago",
         ] {
             let head = truncate_line(marker, width, ascii);
             if shown.contains(&head) {
@@ -4068,7 +5240,7 @@ mod tests {
     }
 
     /// One Decision detail screen through the real draw path: the
-    /// fixture app (a live read, 3 s old) with the decision open, at
+    /// fixture app (a live read, 3 s ago) with the decision open, at
     /// a size. The buffer is the same `draw_home` the main loop
     /// calls, so the pinned screens show what the terminal shows. The
     /// detail carries no glyphs, so the unicode render is already
@@ -4177,7 +5349,7 @@ mod tests {
     }
 
     /// One Enter popup through the real draw path: the fixture app
-    /// (a live read, 3 s old) with `Enter` pressed on the cursor
+    /// (a live read, 3 s ago) with `Enter` pressed on the cursor
     /// item, at a size. The buffer is the same `draw_home` the main
     /// loop calls, so the pinned screens show what the terminal
     /// shows: the popup centred over a dimmed Home that never
@@ -4528,6 +5700,7 @@ mod tests {
             option_idx: 0,
             help_in_popup: false,
             gone_announced: false,
+            log: None,
         });
         let mut terminal = backend(120, 40);
         draw_home(&mut terminal, &app, false).unwrap();
@@ -4634,6 +5807,7 @@ mod tests {
             option_idx: 0,
             help_in_popup: false,
             gone_announced: false,
+            log: None,
         });
         app.peek.following = true;
         app.peek.shown = Some(crate::peek::PeekTarget {
@@ -5916,7 +7090,7 @@ mod tests {
     }
 
     /// One Agents screen through the real draw path: the fixture
-    /// app (a live read, 3 s old) with the table open, at a size and
+    /// app (a live read, 3 s ago) with the table open, at a size and
     /// glyph set. The buffer is the same `draw_home` the main loop
     /// calls, so the pinned screens show what the terminal shows.
     /// Stored under `tests/screens/` beside the Home matrix; the
@@ -6079,6 +7253,132 @@ mod tests {
                 "no reversed cell reaches an unselected row, got {plain:?}"
             );
         }
+    }
+
+    /// `L` on the Agents screen draws the Log popup over the
+    /// table: the popup exists in state, so without the overlay the
+    /// screen would read unchanged while the next `q` closed an
+    /// invisible popup.
+    #[test]
+    fn the_agents_screen_draws_the_log_popup() {
+        let now = 1_794_091_436.0;
+        let mut app = log_screen_app(
+            41,
+            "Sync the board twice",
+            "running",
+            "working",
+            0,
+            None,
+            now - 100.0,
+            "",
+            vec![],
+            log_agents_running(now),
+        );
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some("agent-a9".to_string());
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "L".to_string(),
+            },
+        );
+        let pop = app.popup.as_ref().expect("`L` opens the popup");
+        assert_eq!(pop.tab, popup::PopupTab::Log);
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in ["[Log]", "STATE", "Filed", "Taken by a worker", "Now"] {
+            assert!(
+                out.contains(marker),
+                "`L` on Agents draws the Log body, missing {marker:?}, got {out:?}"
+            );
+        }
+    }
+
+    /// Enter on the Agents screen opens the popup first and the
+    /// agent view inside it: on master Enter opened the agent view
+    /// straight from the table, and the popup must not swallow that.
+    #[test]
+    fn enter_on_the_agents_screen_still_opens_the_agent_view() {
+        let now = 1_794_091_436.0;
+        let mut app = log_screen_app(
+            41,
+            "Sync the board twice",
+            "running",
+            "working",
+            0,
+            None,
+            now - 100.0,
+            "",
+            vec![],
+            log_agents_running(now),
+        );
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some("agent-a9".to_string());
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(app.popup.is_some(), "Enter opens the popup first");
+        assert_eq!(app.screen, crate::app::Screen::Agents);
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("[Summary]"),
+            "Enter on Agents draws the popup, got {out:?}"
+        );
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert_eq!(
+            app.screen,
+            crate::app::Screen::Agent,
+            "Enter inside opens the agent view"
+        );
+    }
+
+    /// `?` on the Agents screen draws exactly one help: the Agents
+    /// frame's own full-screen help, never the boxed Home help on
+    /// top of it.
+    #[test]
+    fn question_mark_on_the_agents_screen_draws_exactly_one_help() {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some("agent-b2".to_string());
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "?".to_string(),
+            },
+        );
+        assert!(app.home.show_help, "`?` opens the help on Agents");
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("Copy:"),
+            "`?` on Agents shows the help text, got {out:?}"
+        );
+        assert!(
+            !out.contains("? keys"),
+            "`?` on Agents draws no boxed Home help, got {out:?}"
+        );
+        assert_eq!(
+            out.matches("Copy:").count(),
+            1,
+            "`?` on Agents draws the help exactly once, got {out:?}"
+        );
     }
 
     /// One Agents screen through the real draw path at a depth: the
@@ -6647,7 +7947,7 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(
-            first.starts_with("host-1  data as of 19:42:16, 3 s old"),
+            first.starts_with("host-1  data as of 19:42:16, 3 s ago"),
             "the as-of title redraws, got {first:?}"
         );
         assert!(
@@ -6807,7 +8107,7 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(
-            first.starts_with("host-1  data as of 19:42:16, 3 s old"),
+            first.starts_with("host-1  data as of 19:42:16, 3 s ago"),
             "the as-of title redraws, got {first:?}"
         );
         assert!(
@@ -6932,7 +8232,7 @@ mod tests {
             addr: "127.0.0.1:84\x1b[2J20".to_string(),
         });
         let line = footer_line(&app);
-        assert_eq!(line, "no snapshot yet (trying 127.0.0.1:84[2J20)");
+        assert_eq!(line, "no snapshot yet (trying 127.0.0.1:8420)");
         assert!(
             line.chars().all(|c| !c.is_control()),
             "no control byte reaches the screen, got {line:?}"
@@ -7003,7 +8303,7 @@ mod tests {
         // working on the tables.
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
-            "data as of 19:42:16, 3 s old",
+            "data as of 19:42:16, 3 s ago",
             "Needs you",
             "Running now",
         ] {
@@ -7189,7 +8489,7 @@ mod tests {
         // selection keep working on the tables.
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
-            "data as of 19:42:16, 3 s old",
+            "data as of 19:42:16, 3 s ago",
             "Running now",
             "Limits",
         ] {
@@ -7393,7 +8693,7 @@ mod tests {
         let text = lines.join("\n");
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
-            "data as of 19:42:16, 3 s old",
+            "data as of 19:42:16, 3 s ago",
             "Needs you (7)",
             "Running now",
             "repo-a#41",
@@ -8194,7 +9494,7 @@ mod tests {
         );
         let out = rendered(&terminal);
         assert!(
-            out.contains("10 s old"),
+            out.contains("10 s ago"),
             "a tick redraws the as-of age, got {out:?}"
         );
     }
