@@ -191,6 +191,40 @@ class ReleaseOrphansTest(unittest.TestCase):
         self.assertIn(other_line, logged)
         self.assertLess(logged.index(app_line), logged.index(other_line))
 
+    def test_a_budget_skipped_repo_names_the_spent_budget(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        released, logged = self.recover(
+            store,
+            sync_failed_repos=frozenset({"app"}),
+            budget_skipped_repos=frozenset({"app"}),
+        )
+        self.assertEqual(released, 0)
+        self.assertIn("orphan recovery refused app: rest budget spent, claims kept", logged)
+        self.assertNotIn("sync failed", logged)
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found.agent, made.agent)
+
+    def test_two_failed_repos_split_genuine_and_budget_wording(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 9)
+        released, logged = self.recover(
+            store,
+            sync_failed_repos=frozenset({"app", "other"}),
+            budget_skipped_repos=frozenset({"other"}),
+        )
+        self.assertEqual(released, 0)
+        app_line = "orphan recovery refused app: sync failed, claims kept"
+        other_line = "orphan recovery refused other: rest budget spent, claims kept"
+        self.assertIn(app_line, logged)
+        self.assertIn(other_line, logged)
+        self.assertLess(logged.index(app_line), logged.index(other_line))
+
     def test_a_verified_repo_still_releases_while_another_repo_is_refused(self):
         store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
         self.addCleanup(store.close)

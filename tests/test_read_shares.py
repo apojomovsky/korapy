@@ -299,7 +299,7 @@ class SyncAllProjectsTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.db = os.path.join(self.tmp.name, "board.sqlite")
 
-    def sync(self, items, driven, budgets, order, starved):
+    def sync(self, items, driven, budgets, order, starved, budget_skipped=None):
         store = stored(self.db, [(repo, number, "open") for repo, number in items])
         self.addCleanup(store.close)
 
@@ -332,6 +332,7 @@ class SyncAllProjectsTest(unittest.TestCase):
             project_order=order,
             project_budgets=budgets,
             starved=starved,
+            budget_skipped=budget_skipped,
         )
 
     def test_second_project_gets_its_floor(self):
@@ -363,7 +364,7 @@ class SyncAllProjectsTest(unittest.TestCase):
         self.assertEqual(starved, {})
         self.assertEqual(result[1], [])
 
-    def test_starved_project_skips_remaining_repos_quietly(self):
+    def test_starved_project_marks_remaining_repos_failed(self):
         driven = {
             "blue": frozenset({"acme/app", "acme/extra"}),
             "red": frozenset({"acme/api"}),
@@ -373,19 +374,25 @@ class SyncAllProjectsTest(unittest.TestCase):
             "red": trackers.RestBudget(10, project="red"),
         }
         starved = {}
+        budget_skipped: set = set()
         result = self.sync(
             [("acme/app", 7), ("acme/extra", 8), ("acme/api", 2)],
             driven,
             budgets,
             ["blue", "red"],
             starved,
+            budget_skipped,
         )
         seen, errors = result[0], result[1]
         self.assertEqual(seen, 1)
         self.assertEqual(errors, [])
         self.assertEqual(starved, {"blue": 2})
+        # A slice-skipped repo never synced, so its rows are unverified
+        # like a rest-budget skip; the repo that spent the slice
+        # mid-sync ran, so it stays verified.
+        self.assertEqual(result[9], ("acme/extra",))
+        self.assertEqual(budget_skipped, {"acme/extra"})
         self.assertNotIn("acme/app", result[9])
-        self.assertNotIn("acme/extra", result[9])
 
     def test_genuine_errors_still_fail_without_exhaustion(self):
         store = stored(self.db, [("acme/app", 7, "open")])

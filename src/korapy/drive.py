@@ -3095,6 +3095,7 @@ def _gate_all(
     worker_resume_max=None,
     worker_resume_backoff_s=None,
     sync_failed_repos=None,
+    budget_skipped_repos=None,
 ):
     """Eligibility plus the section 3 gate order over every candidate.
 
@@ -3187,6 +3188,10 @@ def _gate_all(
     itself through the fail-closed claim path, but every skip verdict
     for such a row carries an unverified marker, so no skip reads as
     current for a row the pass refused to decide from.
+    `budget_skipped_repos` (None reads every unverified repo as a
+    genuinely failed sync) names the failed repos whose sync never ran
+    because a budget ran out, so their skip markers name the spent
+    budget instead of a failed sync.
     Nothing is written.
     """
     if driven is None:
@@ -3496,15 +3501,15 @@ def _gate_all(
         )
         if suffix:
             verdict = replace(verdict, reason=verdict.reason + suffix)
-        if verdict.verdict == "skip" and _repo_unverified(
-            (
+        if verdict.verdict == "skip":
+            repo = (
                 candidate.request.repo
                 if candidate.request is not None
                 else (candidate.row.repo if candidate.row is not None else "")
-            ),
-            sync_failed_repos,
-        ):
-            verdict = replace(verdict, reason=f"{verdict.reason}; sync failed, row unverified")
+            )
+            if _repo_unverified(repo, sync_failed_repos):
+                cause = _refusal_cause(repo, budget_skipped_repos)
+                verdict = replace(verdict, reason=f"{verdict.reason}; {cause}, row unverified")
         if verdict.code == admission.TOTAL_FULL:
             stop_starts = True
         gated_rows.append(verdict)
@@ -4093,6 +4098,7 @@ def sync_all(
     project_budgets=None,
     starved=None,
     pacer_starved=None,
+    budget_skipped=None,
 ):
     """Sync every repo with cached rows, each through its own tracker.
 
@@ -4118,7 +4124,9 @@ def sync_all(
     budget: skipped repos keep their rows and their cursors, so the
     rest carries to the next pass. A budget-skipped repo counts as
     failed, so the scans refuse its kept rows that pass instead of
-    deciding from them. ``driven`` (None walks every repo
+    deciding from them, and it is recorded in ``budget_skipped`` so
+    the refusal lines name the spent budget instead of a failed sync.
+    ``driven`` (None walks every repo
     with cached rows in name order, exactly as before) switches the
     walk to project mode: ``{project name: tracker repos it drives}``
     through the one ``driven_repos`` resolver, visited project by
@@ -4126,10 +4134,12 @@ def sync_all(
     registration order) with repos sorted inside each project.
     ``project_budgets`` (None leaves every project uncapped) is
     ``{project name: RestBudget}`` slicing the pass allowance between
-    projects: a project whose slice is spent skips its remaining
-    repos quietly, and a repo that spends the slice mid-sync collapses
-    its spent lines instead of failing, so one project's exhaustion
-    never fails the pass or the other projects. A repo the shared
+    projects: a project whose slice is spent marks its remaining
+    repos failed without an error line (their sync never ran, so their
+    rows are unverified like a rest-budget skip), and a repo that
+    spends the slice mid-sync collapses its spent lines instead of
+    failing, so one project's exhaustion never fails the pass or the
+    other projects. A repo the shared
     bucket refuses (the loop-share refusal) collapses the same way
     even with slice calls left, and both refusals record the project
     as starved. ``starved`` (None records nothing) gathers
@@ -4137,7 +4147,10 @@ def sync_all(
     read-starvation record. ``pacer_starved`` (None records nothing)
     gathers the repos the shared bucket itself refused this pass, so
     the caller can fold the machine-wide pacer stall into its own
-    record beside the per-project shares. Returns
+    record beside the per-project shares. ``budget_skipped`` (None
+    records nothing) gathers the repos whose sync never ran because
+    the REST budget or a project slice ran out, so the refusal lines
+    name the spent budget instead of a failed sync. Returns
     (seen, errors, store_errors, refused, adopt_errors, status_errors,
     adopted, written, audit_errors): the rows the feed and board steps
     applied (audit re-reads never count, so an idle pass over a seeded
@@ -4151,8 +4164,9 @@ def sync_all(
     store and refused kinds alike, printed but never counted toward an
     exit, like adopt and status errors). The tenth element names the
     repos whose feed or board step failed with a tracker outage, whose
-    feed or board read was refused, that have no tracker at all, or
-    that the spent REST budget skipped: a
+    feed or board read was refused, that have no tracker at all, that
+    the spent REST budget skipped, or whose project slice ran out
+    before their turn: a
     failed repo keeps its rows and its
     cursor (that
     is `sync_repo`'s contract) and the pass moves on to the next repo,
@@ -4214,9 +4228,12 @@ def sync_all(
     for project, _repo in targets:
         outstanding[project] = outstanding.get(project, 0) + 1
     skipped: set = set()
+    unrun = budget_skipped if budget_skipped is not None else set()
     for index, (project, repo) in enumerate(targets):
         if rest_budget is not None and rest_budget.exhausted:
-            failed.update(other for _, other in targets[index:])
+            unrun_here = [other for _, other in targets[index:]]
+            failed.update(unrun_here)
+            unrun.update(unrun_here)
             break
         slice_budget = (project_budgets or {}).get(project)
         if project in skipped:
@@ -4226,6 +4243,9 @@ def sync_all(
             skipped.add(project)
             _note_starved(starved, project, outstanding[project])
             outstanding[project] = 0
+            unrun_here = [other for proj, other in targets[index:] if proj == project]
+            failed.update(unrun_here)
+            unrun.update(unrun_here)
             continue
         outstanding[project] -= 1
         try:
@@ -4489,6 +4509,19 @@ def _refused_repos_with_claims(store, sync_failed_repos) -> list:
     return sorted(set(sync_failed_repos) & held)
 
 
+def _refusal_cause(repo, budget_skipped_repos) -> str:
+    """`sync failed` or `rest budget spent` for one unverified repo. Pure.
+
+    The one wording resolver for the refusal lines: a repo whose sync
+    never ran because a REST budget ran out names the spent budget, so
+    no line sends an operator chasing a tracker outage that never
+    happened; every other unverified repo still reads `sync failed`.
+    """
+    if budget_skipped_repos is not None and repo in budget_skipped_repos:
+        return "rest budget spent"
+    return "sync failed"
+
+
 def _orphan_claims(
     store,
     *,
@@ -4553,12 +4586,15 @@ def release_orphans(
     agent_tickets=None,
     finished=None,
     sync_failed_repos=None,
+    budget_skipped_repos=None,
 ) -> int:
     """Release every provably-dead claim, one logbook line each.
 
     Rows in `sync_failed_repos` are refused with one logbook line per
     claim-holding repo, claims kept: their repo's sync step failed, so
-    the rows are unverified this pass. Returns the released count. The
+    the rows are unverified this pass. A repo in
+    `budget_skipped_repos` names the spent budget instead of a failed
+    sync. Returns the released count. The
     scan runs first, through the
     shared retry policy; each found claim's agent and epoch then go
     straight from the scan into `Store.release`, which releases
@@ -4590,7 +4626,8 @@ def release_orphans(
         sync_failed_repos=sync_failed_repos,
     )
     for repo in _refused_repos_with_claims(store, sync_failed_repos):
-        print(f"orphan recovery refused {repo}: sync failed, claims kept", file=out)
+        cause = _refusal_cause(repo, budget_skipped_repos)
+        print(f"orphan recovery refused {repo}: {cause}, claims kept", file=out)
     released = 0
     for claim in orphans:
         ref = f"{claim.repo}#{claim.number}"
@@ -5252,12 +5289,23 @@ def reviewed_claims(authors, finished, live_units=None) -> dict:
 
 
 def release_reviewed(
-    store, *, claims, live_units, now, out, events=None, sync_failed_repos=None
+    store,
+    *,
+    claims,
+    live_units,
+    now,
+    out,
+    events=None,
+    sync_failed_repos=None,
+    budget_skipped_repos=None,
 ) -> dict:
     """Release reviewed claims, never touching a live unit. Returns the freed map.
 
     Claims in `sync_failed_repos` are skipped with a logbook line,
-    claims kept. `claims` is {(repo, number): agent} from `reviewed_claims`: rows a
+    claims kept: their repo's sync step failed, so the rows are
+    unverified this pass. A repo in `budget_skipped_repos` names the
+    spent budget instead of a failed sync. `claims` is {(repo, number):
+    agent} from `reviewed_claims`: rows a
     reviewer already reviewed, free for a fix round. Each claim is
     re-read live first: a changed holder is left held, and a ticket
     with a live unit keeps its claim with a logbook line, whatever the
@@ -5279,7 +5327,8 @@ def release_reviewed(
     for (repo, number), agent in (claims or {}).items():
         ref = f"{repo}#{number}"
         if _repo_unverified(repo, sync_failed_repos):
-            print(f"{ref}: sync failed, reviewer release skipped, claim kept", file=out)
+            cause = _refusal_cause(repo, budget_skipped_repos)
+            print(f"{ref}: {cause}, reviewer release skipped, claim kept", file=out)
             continue
         if (repo, number) in live:
             print(f"{ref}: finished reviewer `{agent}` with a live unit, claim kept", file=out)
@@ -5338,7 +5387,13 @@ def finished_holders(store, *, agent_states, agent_tickets=None, sync_failed_rep
 
 
 def _capture_finished_holders(
-    store, *, agent_states, agent_tickets=None, err, sync_failed_repos=None
+    store,
+    *,
+    agent_states,
+    agent_tickets=None,
+    err,
+    sync_failed_repos=None,
+    budget_skipped_repos=None,
 ) -> dict:
     """The pre-takeover worker ids for this pass, never raising.
 
@@ -5346,7 +5401,9 @@ def _capture_finished_holders(
     reviewer takes over, the plan pass to show the verdicts the real
     pass would print. Rows in `sync_failed_repos` are refused with one
     log line per claim-holding repo, so the reviewer takeover waits for a later pass
-    instead of deciding from unverified rows. A missing state map reads
+    instead of deciding from unverified rows. A repo in
+    `budget_skipped_repos` names the spent budget instead of a failed
+    sync. A missing state map reads
     as nothing finished.
     A persistent store failure skips the capture with one log line and
     reads as nothing finished, so the pass continues with every claim
@@ -5365,7 +5422,8 @@ def _capture_finished_holders(
         print(f"korapy drive: finished holder capture skipped ({problem})", file=err)
         return {}
     for repo in _refused_repos_with_claims(store, sync_failed_repos):
-        print(f"korapy drive: finished holder capture refused {repo}: sync failed", file=err)
+        cause = _refusal_cause(repo, budget_skipped_repos)
+        print(f"korapy drive: finished holder capture refused {repo}: {cause}", file=err)
     return captured
 
 
@@ -5613,6 +5671,7 @@ def handle_stuck(
     agent_tickets=None,
     driven,
     sync_failed_repos=None,
+    budget_skipped_repos=None,
 ):
     """Restart or give up on stuck managed claims. Returns (restarted, capped).
 
@@ -5647,7 +5706,8 @@ def handle_stuck(
     Rows in `sync_failed_repos` never enter the sweep: their repo's
     sync step failed, so the rows are unverified this pass and one
     logbook line per claim-holding repo reports the refusal with every
-    claim kept.
+    claim kept. A repo in `budget_skipped_repos` names the spent budget
+    instead of a failed sync.
     In hub mode `hub_epoch_of` maps
     (repo, number) to the hub row's fencing epoch (None when the hub
     shows no row); a local epoch the hub superseded skips instead of
@@ -5692,7 +5752,8 @@ def handle_stuck(
     restarted = 0
     capped = False
     for repo in _refused_repos_with_claims(store, sync_failed_repos):
-        print(f"{repo}: sync failed, stuck handling refused, claim kept", file=out)
+        cause = _refusal_cause(repo, budget_skipped_repos)
+        print(f"{repo}: {cause}, stuck handling refused, claim kept", file=out)
     for item in _stuck_rows(store, sync_failed_repos=sync_failed_repos):
         try:
             claim = store.claim_of(item.repo, item.number)
@@ -9967,7 +10028,9 @@ def _launching_pass_body(
     data. A claim whose stale row cannot be re-read live fails closed
     instead. A repo whose sync step failed keeps unverified rows, and
     the orphan, reviewed-claim and stuck steps refuse those rows with
-    one line per repo, claims kept, while the other repos still decide.
+    one line per claim-holding repo, claims kept (a repo whose sync
+    never ran because a budget ran out names the spent budget instead
+    of a failed sync), while the other repos still decide.
     The stuck
     sweep restarts or gives up on managed claims the registry has lost,
     after the fresh claims launch; restarts never spend the day budget.
@@ -10204,6 +10267,7 @@ def _launching_pass_body(
     print(_format_bucket_line("start", bucket_start, bucket_capacity), file=err)
     read_starved: dict = {}
     pacer_hits: list = []
+    budget_skipped: set = set()
     sync_order = None
     if project_budgets is not None:
         starred = (
@@ -10237,6 +10301,7 @@ def _launching_pass_body(
             project_budgets=project_budgets,
             starved=read_starved if project_budgets is not None else None,
             pacer_starved=pacer_hits,
+            budget_skipped=budget_skipped,
         )
     except board.StoreError as problem:
         print(f"korapy drive: {problem}", file=err)
@@ -10284,6 +10349,7 @@ def _launching_pass_body(
             file=err,
         )
     failed_repos = frozenset(sync_failed or ())
+    budget_skipped_repos = frozenset(budget_skipped)
     try:
         drift_remaining = len(store.drift_flags())
     except (board.StoreError, sqlite3.Error):
@@ -10390,6 +10456,7 @@ def _launching_pass_body(
         agent_tickets=agent_tickets,
         err=err,
         sync_failed_repos=failed_repos,
+        budget_skipped_repos=budget_skipped_repos,
     )
     finished = resolve_finished(
         finished_for, authors, agent_states=agent_states, agent_tickets=agent_tickets
@@ -10409,6 +10476,7 @@ def _launching_pass_body(
                 out=out,
                 events=journal,
                 sync_failed_repos=failed_repos,
+                budget_skipped_repos=budget_skipped_repos,
             )
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: finished reconciliation skipped ({problem})", file=err)
@@ -10434,6 +10502,7 @@ def _launching_pass_body(
                 agent_tickets=agent_tickets,
                 finished=finished,
                 sync_failed_repos=failed_repos,
+                budget_skipped_repos=budget_skipped_repos,
             )
         except (board.StoreError, sqlite3.Error) as problem:
             print(f"korapy drive: orphan recovery skipped ({problem})", file=err)
@@ -10603,6 +10672,7 @@ def _launching_pass_body(
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
             sync_failed_repos=failed_repos,
+            budget_skipped_repos=budget_skipped_repos,
         )
     )
     log_missing_reviews(out, finished, reviews, _released_rows(_items, freed), driven=driven)
@@ -10732,6 +10802,7 @@ def _launching_pass_body(
                 agent_tickets=agent_tickets,
                 driven=driven,
                 sync_failed_repos=failed_repos,
+                budget_skipped_repos=budget_skipped_repos,
             )
             started += stuck_restarted
         except (board.StoreError, sqlite3.Error) as problem:
