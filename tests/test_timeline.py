@@ -325,6 +325,55 @@ class InReviewTwoFixRounds(unittest.TestCase):
         self.assertEqual(reviews[1]["text"], "block by reviewer r2, 1 finding")
 
 
+class ApprovingFinalRound(unittest.TestCase):
+    def run_case(self):
+        journal = [
+            journal_event("start", T1, kind="start", reason="started"),
+            journal_event("release", T2, agent="worker-1"),
+        ]
+        agents = [agent("worker-1", "worker", T1, ended=T2, outcome="ok")]
+        records = [
+            record("reviewer-a", "block", T4, ["normal"]),
+            record("reviewer-b", "approve-with-findings", T5, ["low"]),
+            record("reviewer-c", "approve", T6, []),
+        ]
+        pull = {"number": 12, "state": "open", "opened_at": T3}
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=T1,
+                claim_agent="worker-1",
+                journal=journal,
+                agents=agents,
+                records=records,
+                pull=pull,
+                checks={"state": "pending", "pending": 2},
+            ),
+            NOW,
+        )
+        check_shape(self, doc)
+        return doc
+
+    def test_only_the_change_wanting_round_fails(self):
+        rows = sub_rows(self.run_case())
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["state"], "failed")
+        self.assertEqual(rows[1]["state"], "done")
+        self.assertEqual(
+            rows[1]["detail"], "round 2 of 3: approve-with-findings by reviewer r2, 1 finding"
+        )
+        self.assertEqual(rows[2]["state"], "done")
+        self.assertEqual(rows[2]["detail"], "round 3 of 3: approve by reviewer r3, 0 findings")
+
+    def test_parent_steps_read_done_when_the_last_round_approves(self):
+        steps = main_steps(self.run_case())
+        self.assertEqual(steps["fixes"]["state"], "done")
+        self.assertEqual(steps["fixes"]["count"], 3)
+        self.assertEqual(steps["fixes"]["detail"], "3 review rounds, 1 wanted fix")
+        self.assertEqual(steps["review"]["state"], "done")
+        self.assertEqual(steps["approved"]["state"], "done")
+        self.assertEqual(steps["approved"]["detail"], "approved by reviewer r3")
+
+
 class MergedTicket(unittest.TestCase):
     def run_case(self, **over):
         ticket = {
@@ -416,6 +465,26 @@ class MergedTicket(unittest.TestCase):
 
 
 class ClosedNotMerged(unittest.TestCase):
+    def test_unknown_pull_leaves_review_steps_unknown(self):
+        ticket = {
+            "repo": "app",
+            "tracker_repo": "acme/app",
+            "number": 7,
+            "title": "Fix the thing",
+            "state": "closed",
+            "created_at": None,
+            "updated_at": T2,
+            "closed_reason": None,
+        }
+        doc = timeline.build_timeline(bundle(ticket=ticket, pull=None), NOW)
+        check_shape(self, doc)
+        steps = main_steps(doc)
+        for key in ("review", "fixes", "approved"):
+            with self.subTest(step=key):
+                self.assertEqual(steps[key]["state"], "unknown", key)
+        self.assertEqual(steps["pull"]["state"], "unknown")
+        self.assertEqual(steps["merged"]["state"], "unknown")
+
     def test_bypassed_steps_are_skipped(self):
         ticket = {
             "repo": "app",
@@ -1653,10 +1722,43 @@ class ProductionRecords(unittest.TestCase):
                     "verdict": "block",
                     "at": T4,
                     "reviewer": "reviewer-1",
+                    "author": "worker-1",
                     "findings": [{"severity": "high"}],
                 }
             ],
         )
+
+    def test_mapped_records_keep_their_verdict(self):
+        payloads = [
+            {
+                "verdict": "block",
+                "at": T4,
+                "reviewer": "reviewer-1",
+                "author": "worker-1",
+                "findings": [{"severity": "normal"}],
+            },
+            {
+                "verdict": "approve-with-findings",
+                "at": T5,
+                "reviewer": "reviewer-2",
+                "author": "worker-1",
+                "findings": [{"severity": "low"}],
+            },
+            {
+                "verdict": "approve",
+                "at": T6,
+                "reviewer": "reviewer-3",
+                "author": "worker-1",
+                "findings": [],
+            },
+        ]
+        with mock.patch.object(timeline.reviewrecord, "all_records", return_value=payloads):
+            found = timeline.production_records("app", 7)
+        gated = timeline.reviewrecord
+        self.assertTrue(gated.fix_wanted(found[0]))
+        self.assertFalse(gated.fix_wanted(found[1]))
+        self.assertFalse(gated.fix_wanted(found[2]))
+        self.assertTrue(gated.approves(found[2]))
 
 
 class ProductionLimits(unittest.TestCase):
@@ -2014,6 +2116,61 @@ class AssembleColdCache(unittest.TestCase):
         self.assertRaises(
             timeline.TicketUnknown, timeline.assemble_bundle, "app", 7, now=NOW, **params
         )
+
+    def test_cold_closed_ticket_reads_unknown_until_warm(self):
+        closed_store = {
+            "issue": {"title": "Fix the thing", "state": "closed", "updated_at": T7},
+            "pulls": [],
+            "claim": None,
+        }
+        created_cache, checks_cache, pulls_cache = {}, {}, {}
+        cold = timeline.assemble_bundle(
+            "app", 7, now=NOW, **cold_params(store=lambda tracker_repo, number: closed_store)
+        )
+        self.assertTrue(cold["partial"])
+        cold_doc = timeline.build_timeline(cold, NOW)
+        check_shape(self, cold_doc)
+        cold_steps = main_steps(cold_doc)
+        for key in ("pull", "review", "fixes", "approved", "checks", "merged"):
+            with self.subTest(step=key):
+                self.assertEqual(cold_steps[key]["state"], "unknown", key)
+        warm = timeline.assemble_bundle(
+            "app",
+            7,
+            now=NOW,
+            **cold_params(
+                store=lambda tracker_repo, number: closed_store,
+                tracker=lambda tracker_repo, number: {
+                    "title": "Fix the thing",
+                    "state": "closed",
+                    "created_at": T,
+                },
+                pulls=lambda tracker_repo, number, stored: {
+                    "number": 12,
+                    "state": "merged",
+                    "merged_at": T6,
+                },
+                forge=lambda tracker_repo, number: {
+                    "state": "merged",
+                    "head_sha": "abc123",
+                    "opened_at": T3,
+                    "checks_state": "passing",
+                    "checks_pending": 0,
+                },
+                created_cache=created_cache,
+                checks_cache=checks_cache,
+                pulls_cache=pulls_cache,
+                wait_for_forge=True,
+            ),
+        )
+        self.assertFalse(warm["partial"])
+        warm_doc = timeline.build_timeline(warm, NOW)
+        check_shape(self, warm_doc)
+        warm_steps = main_steps(warm_doc)
+        self.assertEqual(warm_steps["pull"]["state"], "done")
+        self.assertEqual(warm_steps["pull"]["detail"], "pull 12 merged")
+        self.assertEqual(warm_steps["checks"]["state"], "done")
+        self.assertEqual(warm_steps["merged"]["state"], "done")
 
     def test_tracker_only_known_answers_partial(self):
         seen = []
