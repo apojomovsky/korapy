@@ -37,7 +37,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import cast
 
-from korapy import pressure, prompts, settings
+from korapy import pressure, prompts, reviewrecord, settings
 from korapy.pressure import saturated as _saturated_reading
 
 #: Verdict codes. Stable strings: callers branch on them.
@@ -102,7 +102,7 @@ class Share:
 #: sum all read this one table through ``role_charge``.
 DEFAULT_ROLE_CHARGES = {
     "worker": Usage(cpu_m=1000, memory_mb=2048, pids=100),
-    "reviewer": Usage(cpu_m=500, memory_mb=1024, pids=50),
+    reviewrecord.REVIEWER_ROLE: Usage(cpu_m=500, memory_mb=1024, pids=50),
     "research": Usage(cpu_m=500, memory_mb=1024, pids=50),
     "triage": Usage(cpu_m=500, memory_mb=1024, pids=50),
     "coordinator": Usage(cpu_m=500, memory_mb=1024, pids=50),
@@ -1104,13 +1104,22 @@ class Measured:
 
 
 def _first_float(text):
-    """The first whitespace-separated number, or None when missing."""
+    """The first whitespace-separated number, or None when missing.
+
+    A non-finite first token (`inf`, `nan`, an overflowing exponent)
+    reads as unknown, exactly like a missing or unparsable one: the
+    launch gate and the snapshot divide from here, so one crafted
+    loadavg cannot saturate on one path and read unknown on the other.
+    """
     if not isinstance(text, str):
         return None
     try:
-        return float(text.split()[0])
+        value = float(text.split()[0])
     except (ValueError, IndexError):
         return None
+    if not math.isfinite(value):
+        return None
+    return value
 
 
 def _valid_ncpu(cpu_count):

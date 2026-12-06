@@ -587,8 +587,8 @@ class GithubTracker:
         ``merged_since`` the same way, stopping at the first page
         older than the cutoff: the cutoff is the older of the oldest
         live claim start and the horizon behind the pass (never past
-        the hard maximum), so a merge newer than a live claim always
-        lists. ``merged_since`` None
+        the hard maximum), so a merge newer than a live claim lists,
+        except merges older than the hard maximum. ``merged_since`` None
         lists no closed pull requests, so the repo costs no extra
         call; production callers always pass the
         ``merged_since_for`` bound instead, so a recently merged

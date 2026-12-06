@@ -289,7 +289,7 @@ def _display_names(agents, records):
         agent = entry.get("agent")
         if agent and agent not in table:
             table[agent] = f"worker {position}"
-    reviewer_names = [entry for entry in ordered if entry.get("role") == "reviewer"]
+    reviewer_names = [entry for entry in ordered if entry.get("role") == reviewrecord.REVIEWER_ROLE]
     for position, entry in enumerate(reviewer_names, 1):
         agent = entry.get("agent")
         if agent and agent not in table:

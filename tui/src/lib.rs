@@ -16,6 +16,7 @@ pub mod keys;
 pub mod layout;
 pub mod ledger;
 pub mod limits;
+pub mod logtab;
 pub mod model;
 pub mod peek;
 pub mod popup;

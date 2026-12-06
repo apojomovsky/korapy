@@ -1434,7 +1434,11 @@ class MergedSinceTest(unittest.TestCase):
         self.assertIn("except merges older than the hard maximum", doc)
 
     def test_the_listing_docs_name_the_hard_maximum_listing_exception(self):
-        for func in (drive.pulls_index_for, drive.merged_since_for):
+        for func in (
+            drive.pulls_index_for,
+            drive.merged_since_for,
+            ghtracker.GithubTracker.pulls_index,
+        ):
             flat = " ".join((func.__doc__ or "").split())
             self.assertIn("except merges older than the hard maximum", flat)
             self.assertNotIn("always lists", flat)

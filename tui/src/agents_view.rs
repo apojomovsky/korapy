@@ -1685,7 +1685,7 @@ mod tests {
     fn a_hostile_server_starter_rides_through_clean() {
         assert_eq!(
             resolve_started_by(Some("hand\x1b[2J"), Some("mystery-9")),
-            "hand[2J".to_string()
+            "hand".to_string()
         );
     }
 
@@ -1857,7 +1857,7 @@ mod tests {
         let doc = doc_with(vec![hostile], 1000.0);
         let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].id, "agent-1[2J");
+        assert_eq!(rows[0].id, "agent-1");
         assert!(!rows[0].id.chars().any(|c| c.is_control()));
         let detail = detail_line(Some(&rows[0]), Some(1000.0), false).unwrap();
         assert!(!detail.contains('\n'));
@@ -2860,7 +2860,7 @@ mod tests {
             1000.0,
         );
         let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
-        assert_eq!(rows[0].title, "Fix[2J the board twice");
+        assert_eq!(rows[0].title, "Fix the board twice");
         assert!(!rows[0].title.chars().any(|c| c.is_control()));
         let frame = agents_frame(
             SortKey::Running,

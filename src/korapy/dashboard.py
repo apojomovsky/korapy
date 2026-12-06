@@ -10,6 +10,8 @@ import math as _math
 import re as _re
 import time as _time
 
+from korapy import reviewrecord
+
 #: Derived agent states, most urgent first. The order is the panel's
 #: sort: blocked work beats questions, questions beat stalls, and
 #: finished history sorts last.
@@ -139,7 +141,7 @@ def agent_state(entry, state, now, command=None):
         derived = "building"
     elif _has("review", lowered):
         derived = "review"
-    elif isinstance(entry, dict) and entry.get("role") == "reviewer":
+    elif isinstance(entry, dict) and entry.get("role") == reviewrecord.REVIEWER_ROLE:
         derived = "review"
     elif not text.strip() and (idle == "unknown" or idle >= 300):
         derived = "idle"

@@ -151,6 +151,38 @@ class LoadAgreement(unittest.TestCase):
     """The load-per-CPU fact has one resolver: both entry points divide
     the same loadavg by the same CPU count with the same rounding."""
 
+    def test_nonfinite_loadavg_reads_unknown_and_never_saturates(self):
+        loadavgs = [
+            "nan 0.60 0.40 1/200 12345\n",
+            "inf 0.60 0.40 1/200 12345\n",
+            "-inf 0.60 0.40 1/200 12345\n",
+            "1e999 0.60 0.40 1/200 12345\n",
+        ]
+        for loadavg in loadavgs:
+            with self.subTest(loadavg=loadavg):
+                found = P.read(loadavg, MEMINFO, 4)
+                self.assertIsNone(found.load_per_cpu)
+                saturated, _detail = P.saturated(
+                    found, max_load_per_cpu=2.0, min_mem_available_pct=10.0
+                )
+                self.assertFalse(saturated)
+                snapshot = R.parse_pressure(loadavg, MEMINFO, 4)
+                self.assertIsNone(snapshot.load_per_cpu)
+                self.assertIsNone(snapshot.load_1min)
+                self.assertFalse(snapshot.saturated)
+
+    def test_nonfinite_loadavg_keeps_mem_known(self):
+        loadavgs = [
+            "nan 0.60 0.40 1/200 12345\n",
+            "inf 0.60 0.40 1/200 12345\n",
+            "-inf 0.60 0.40 1/200 12345\n",
+            "1e999 0.60 0.40 1/200 12345\n",
+        ]
+        for loadavg in loadavgs:
+            with self.subTest(loadavg=loadavg):
+                found = P.read(loadavg, MEMINFO, 4)
+                check_ratio(self, found.mem_available_pct, 50.0)
+
     def test_load_per_cpu_agrees_with_resources_on_valid_and_garbage_input(self):
         loadavgs = [
             LOADAVG,
@@ -158,6 +190,10 @@ class LoadAgreement(unittest.TestCase):
             "also garbage\n",
             "",
             None,
+            "nan 0.60 0.40 1/200 12345\n",
+            "inf 0.60 0.40 1/200 12345\n",
+            "-inf 0.60 0.40 1/200 12345\n",
+            "1e999 0.60 0.40 1/200 12345\n",
         ]
         for ncpu in (4, 2, 1, 0, None, True):
             for loadavg in loadavgs:

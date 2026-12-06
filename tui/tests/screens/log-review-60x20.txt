@@ -1,0 +1,20 @@
+host-1  data as of 22:43:56, 3 s ago
+◆┏ ● running repo-a#42  Summary [Log] Peek━━━━━━━━━━━━━━━━┓
+p┃Review the dashboard patch (repo-a#42)                  ┃
+┌┃project proj-a round 2 pull 91 filed ? ago              ┃┐
+│┃data as of 3 s ago                                      ┃│
+├┃Now: Code review, waiting for review                    ┃┤
+│┃loading timeline…                                       ┃│
+│┃STEP WHEN FOR                                           ┃│
+└┃STATE DETAIL                                            ┃┘
+┌┃Filed  ?  ?                                             ┃┐
+│┃? unknown  filed time not recorded                      ┃│
+├┃Ready  ?  ?                                             ┃┤
+│┃✓ done  no wait                                         ┃│
+└┃Taken by a worker  ~21:20:36  1h23                      ┃┘
+┌┃✓ done  started by loop                                 ┃┐
+│┃Worker running  ~21:20:36  ?                            ┃│
+├┃✓ done  worker ended (waiting on checks), started by lo…┃┤
+│┃↓ 14 more lines                                         ┃│
+└┗ Enter open agent  y yank  Esc back  q close  ? help━━━━┛┘
+q Tab a j/k Enter y za / : r ?
