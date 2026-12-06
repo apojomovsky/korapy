@@ -75,14 +75,22 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: `coordinator` or `hand`, absent when the entry predates it), the
 #: screen-safe `activity` phrase (`dashboard.activity` over `doing`),
 #: the `typical_s`/`long` long-runner verdict over the registry's
-#: ended runs, and the `agents_summary` counts per role, per status
-#: and running-long, computed once by `dashboard.agents_summary`
+#: ended runs, and the `agents_summary` counts per role and per
+#: status, computed once by `dashboard.agents_summary`
 #: over the rows so both dashboards read the same field instead of
-#: counting rows themselves. `doing` stays in the row payload (raw, for API
+#: counting rows themselves. The `long` running-long tally joined
+#: `agents_summary` additively (no bump): the count of running and
+#: quiet rows the server marked long, so the header reads the tally,
+#: with a live-row count backstop on snapshots from before it.
+#: `doing` stays in the row payload (raw, for API
 #: consumers) but no shipped dashboard renders it: the web list, the
 #: web agent pane and terminal screens all read `activity` and never
 #: print a raw command line.
-SCHEMA_VERSION = 13
+#: Version 14 adds the ticket `labels` on decision items in
+#: `needs_you` (the tracker's label names in row order, so the
+#: terminal's answer flow can show the risky-label confirm screen
+#: before sending instead of failing the send after it).
+SCHEMA_VERSION = 14
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.

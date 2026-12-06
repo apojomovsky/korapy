@@ -346,6 +346,8 @@ def _decision_items(decisions, urls=None):
         problems = entry.get("options_problems")
         if not isinstance(problems, list):
             problems = []
+        raw_labels = entry.get("labels")
+        labels = [str(label) for label in raw_labels] if isinstance(raw_labels, list) else []
         items.append(
             {
                 "kind": "decision",
@@ -359,6 +361,7 @@ def _decision_items(decisions, urls=None):
                 "url": _item_url(urls, repo, number),
                 "options": options if source == "options" else [],
                 "options_problems": [str(problem) for problem in problems],
+                "labels": labels,
             }
         )
     return items
@@ -851,6 +854,7 @@ def gather(*, store=None, project_by_repo=None, comments_for=None):
                 "source": source,
                 "options": options,
                 "options_problems": problems,
+                "labels": [label for label in labels if isinstance(label, str)],
             }
         )
     decisions.sort(key=lambda entry: (entry["project"] or "", entry["repo"], entry["number"]))

@@ -38,6 +38,10 @@ enum PlainView {
     /// The selected agent's peek pane once as plain lines: the same
     /// laid-out rows, no box.
     Peek,
+    /// One decision's answer choices once as plain lines: the
+    /// numbered options with the recommended mark, the discuss and
+    /// own-answer rows, and who would act on an answer.
+    Choices(String),
 }
 
 /// Startup configuration from the version 1 flags.
@@ -67,7 +71,7 @@ fn help_text() -> String {
     [
         "korapy-tui: the read-only terminal dashboard for `korapy serve`".to_string(),
         String::new(),
-        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref> | peek]"
+        "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref> | peek | choices <ref>]"
             .to_string(),
         "                   [--theme dark|light|auto] [--color auto|16|256|truecolor]".to_string(),
         "                   [--no-saved-copy] [--verbose] [--version] [--help]".to_string(),
@@ -92,11 +96,14 @@ fn help_text() -> String {
         "  --plain           print once as plain lines and exit (Home, the".to_string(),
         "                    agents table with `agents`, one ticket's Log".to_string(),
         "                    ladder with `log <ref>`, the selected agent's".to_string(),
-        "                    peek with `peek`)".to_string(),
+        "                    peek with `peek`, one decision's choices with".to_string(),
+        "                    `choices <ref>`)".to_string(),
         "  agents            open the Agents screen instead of Home (with".to_string(),
         "                    `--plain`, print its table and exit)".to_string(),
         "  log <ref>         print one ticket's Log ladder and exit (with".to_string(),
         "                    `--plain`; `repo#number`, e.g. `log repo-a#41`)".to_string(),
+        "  choices <ref>     print one decision's answer choices and exit".to_string(),
+        "                    (with `--plain`; `repo#number`)".to_string(),
         "  peek              with `--plain`, print the selected agent's peek".to_string(),
         "                    rows and exit (no interactive peek screen)".to_string(),
         "  --ascii           use the ASCII glyph set".to_string(),
@@ -198,13 +205,27 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
                 config.plain_view = PlainView::Log(raw.clone());
             }
             "peek" => config.plain_view = PlainView::Peek,
+            "choices" => {
+                i += 1;
+                let raw = argv
+                    .get(i)
+                    .ok_or("missing value for choices (want repo#number)")?;
+                if korapy_tui::words::ticket_parts(raw).is_none() {
+                    return Err(format!("choices wants repo#number, got {raw:?}"));
+                }
+                config.plain_view = PlainView::Choices(raw.clone());
+            }
             other => return Err(format!("unknown flag {other:?}")),
         }
         i += 1;
     }
-    // The ladder has no interactive starter: `log` only prints.
+    // The ladder has no interactive starter: `log` only prints, and
+    // the choices have none either.
     if matches!(config.plain_view, PlainView::Log(_)) && !config.plain {
         return Err("log needs --plain".to_string());
+    }
+    if matches!(config.plain_view, PlainView::Choices(_)) && !config.plain {
+        return Err("choices needs --plain".to_string());
     }
     Ok(config)
 }
@@ -239,12 +260,18 @@ fn recheck_version(
             Effect::Quit(code) => quit = Some(code),
             // T3 owns peek fetching; a version answer never re-emits
             // a version fetch, and deeper re-checks wait for the next
-            // worker poll. A yank never arises here either: only a
-            // keypress emits it, and the loop below performs those.
+            // worker poll. A yank, an answer run or a draft never
+            // arises here either: only a keypress emits them, and the
+            // loop below performs those.
             Effect::FetchPeek { .. }
             | Effect::FetchVersion
             | Effect::FetchTimeline { .. }
-            | Effect::Yank(_) => {}
+            | Effect::Yank(_)
+            | Effect::RunAnswer { .. }
+            | Effect::RunNudge { .. }
+            | Effect::DraftLoad { .. }
+            | Effect::DraftSave { .. }
+            | Effect::DraftDelete { .. } => {}
         }
     }
     *etag_slot.lock().unwrap() = app.etag.clone();
@@ -743,17 +770,33 @@ fn spawn_fetcher(
 
 /// Decode one terminal keypress to the key-table string the pure
 /// core resolves (`j`, `gg`, `Ctrl-d`, `Enter`, ...). Anything the
-/// version 1 table never names (Alt chords, function keys, `Left`)
-/// reads as no key, so the core never sees it.
+/// version 1 table never names (Alt chords besides `Alt-Enter`,
+/// function keys, `Left`) reads as no key, so the core never sees
+/// it. `Ctrl-Enter` sends the open answer box and `Alt-Enter` breaks
+/// its line (ticket 1554): both decode here, so the box below can
+/// tell a send from a newline.
 fn decode_key(key: crossterm::event::KeyEvent) -> Option<String> {
     use crossterm::event::{KeyCode, KeyModifiers};
     if key.modifiers.intersects(
         KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
     ) {
+        // The one Alt chord the core names: the answer box newline.
+        if key.code == KeyCode::Enter
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && !key.modifiers.intersects(
+                KeyModifiers::CONTROL
+                    | KeyModifiers::SUPER
+                    | KeyModifiers::HYPER
+                    | KeyModifiers::META,
+            )
+        {
+            return Some("Alt-Enter".to_string());
+        }
         return None;
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
+        KeyCode::Enter if ctrl => Some("Ctrl-Enter".to_string()),
         KeyCode::Enter if !ctrl => Some("Enter".to_string()),
         KeyCode::Esc if !ctrl => Some("Esc".to_string()),
         KeyCode::Tab if !ctrl => Some("Tab".to_string()),
@@ -853,7 +896,10 @@ fn stashed_keys(bytes: &[u8]) -> Vec<String> {
 
 /// The input thread: keypresses into the one channel. Raw mode (held
 /// by the terminal guard) turns `Ctrl-C` into a key event instead of
-/// a signal, so the core's `QuitNow` arm always quits at once.
+/// a signal, so the core's `QuitNow` arm always quits at once. A
+/// bracketed paste lands as one `Paste` event (the guard enabled
+/// mode 2004 on take), so the fold inserts it literally instead of
+/// firing a key per line.
 fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
     thread::spawn(move || loop {
         match crossterm::event::read() {
@@ -862,6 +908,11 @@ fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
                     if tx.send(Event::Key { key: name }).is_err() {
                         return;
                     }
+                }
+            }
+            Ok(crossterm::event::Event::Paste(text)) => {
+                if tx.send(Event::Paste { text }).is_err() {
+                    return;
                 }
             }
             Ok(crossterm::event::Event::Resize(width, height)) => {
@@ -893,6 +944,78 @@ fn copy_is_current(latest: u64, seq: u64) -> bool {
 /// copy is still out only starts another thread: each posts its
 /// own `CopyDone` with its sequence id, and the loop keeps the
 /// newest one, dropping the stale rest.
+/// Drop `RunAnswer` effects inside the pick window and clear the
+/// in-flight send they just stored: an `Enter` that soon follows
+/// the pick is the same reflex, not a send, and no worker will ever
+/// answer a dropped send; without the clear every later `Enter`
+/// would hit the in-flight guard with no `AnswerDone` ever folding,
+/// permanently disabling sending. Pure over the two instants, so
+/// tests pin it with fake clocks.
+fn apply_send_debounce(
+    app: &mut App,
+    pending: Vec<Effect>,
+    last_pick_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Vec<Effect> {
+    let mut dropped = false;
+    let kept = pending
+        .into_iter()
+        .filter(|effect| {
+            let drop_it = matches!(effect, Effect::RunAnswer { .. })
+                && !korapy_tui::popup::send_allowed(last_pick_at, now);
+            dropped |= drop_it;
+            !drop_it
+        })
+        .collect();
+    if dropped {
+        app.answer_inflight = None;
+    }
+    kept
+}
+
+/// Whether the popup currently shows a confirm line: an `Enter`
+/// now would send, so the loop stamps the pick for the debounce
+/// window instead of running `korapy answer` twice on a reflex.
+fn is_confirming(app: &App) -> bool {
+    app.popup.as_ref().is_some_and(|pop| {
+        matches!(
+            pop.answer_mode,
+            korapy_tui::popup::AnswerMode::Confirm { .. }
+                | korapy_tui::popup::AnswerMode::ConfirmTyped { .. }
+        )
+    })
+}
+
+/// Run one answer send on a worker thread and post the outcome back
+/// as `AnswerDone` through the one channel, like every other
+/// external call. A missing `korapy` reports `NotFound` (the fold
+/// shows the exact command to yank instead); anything else reports
+/// its kind, and an exit reports its code with the capped streams.
+fn spawn_answer(tx: Sender<Event>, seq: u64, argv: Vec<String>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let result = match korapy_tui::answer_run::run_answer(&argv) {
+            Ok(out) => app::AnswerRunResult::Ran {
+                code: out.code,
+                stdout: out.stdout,
+                stderr: out.stderr,
+            },
+            Err(error) => app::AnswerRunResult::Failed(error.kind()),
+        };
+        let _ = tx.send(Event::AnswerDone { seq, result });
+    })
+}
+
+/// Run one nudge on a worker thread and post whether it exited 0
+/// back as `NudgeDone`. The answer stands however the nudge lands.
+fn spawn_nudge(tx: Sender<Event>, seq: u64, argv: Vec<String>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let ok = korapy_tui::answer_run::run_nudge(&argv)
+            .map(|out| out.code == 0)
+            .unwrap_or(false);
+        let _ = tx.send(Event::NudgeDone { seq, ok });
+    })
+}
+
 fn spawn_copy(tx: Sender<Event>, url: String, in_tmux: bool, seq: u64) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let outcome = korapy_tui::clipboard::copy_to_clipboard(
@@ -968,6 +1091,19 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
                 }
             },
             PlainView::Peek => render::plain_peek_lines(app, ascii),
+            // The choices print through the same guard the popup
+            // keys call: a saved copy, a dead server or a stale
+            // read refuses with its sentence (exit 1), an unknown
+            // or non-decision ref reads the miss line (exit 1).
+            PlainView::Choices(ref_) => match render::plain_choices_lines(app, ascii, ref_) {
+                Some(lines) => match app::refusal_for(app) {
+                    Some((_, sentence)) => return (sentence, 1),
+                    None => return (lines.join("\n"), 0),
+                },
+                None => {
+                    return (format!("no decision {ref_} needs you"), 1);
+                }
+            },
         };
         return (lines.join("\n"), 0);
     }
@@ -1509,6 +1645,14 @@ fn main() {
     // a fresh flash. No `CopyDone` carries 0: the first `y` issues
     // 1, so nothing is current before the first copy.
     let mut copy_seq: u64 = 0;
+    // When the popup last entered its confirm line: an `Enter` that
+    // would send inside the pick window is the same reflex as the
+    // pick, not a second decision, so the loop drops it before the
+    // fold instead of running `korapy answer` twice.
+    let mut answer_pick_at: Option<std::time::Instant> = None;
+    // The draft environment, read once at startup like the theme:
+    // every draft read and write resolves through it.
+    let draft_env = korapy_tui::drafts::Env::live();
     // Quits break out of the loop so `TerminalGuard` drops (restoring
     // the terminal) before the process exits with the quit code.
     let mut quit_code: Option<i32> = None;
@@ -1525,7 +1669,15 @@ fn main() {
         // so the check runs first. `r` refetches at once through the
         // worker and replaces the copy on the good answer.
         let good = carried_good_snapshot(&event);
+        let was_confirming = is_confirming(&app);
         let pending = render::step(&mut app, event, &mut terminal, config.ascii);
+        // Entering the confirm line stamps the pick: an `Enter`
+        // inside the pick window is the same reflex, not a send.
+        if is_confirming(&app) && !was_confirming {
+            answer_pick_at = Some(std::time::Instant::now());
+        }
+        let now = std::time::Instant::now();
+        let pending = apply_send_debounce(&mut app, pending, answer_pick_at, now);
         if good {
             saver.maybe_write(client.addr(), &app);
         }
@@ -1622,6 +1774,40 @@ fn main() {
                     copy_seq += 1;
                     spawn_copy(tx.clone(), url.clone(), in_tmux, copy_seq);
                 }
+                // The answer run goes out on a worker thread, like a
+                // copy: the tracker read can outlive the UI, so the
+                // thread owns the bounded wait and the loop stays on
+                // keys, folding the outcome when it arrives.
+                Effect::RunAnswer { seq, argv } => {
+                    spawn_answer(tx.clone(), *seq, argv.clone());
+                }
+                // The nudge runs the same way: best effort, and the
+                // answer stands however it lands.
+                Effect::RunNudge { seq, argv } => {
+                    spawn_nudge(tx.clone(), *seq, argv.clone());
+                }
+                // Drafts read and write synchronously on the loop:
+                // tiny local files, so no thread, and in-order by
+                // construction (a later keystroke never lands ahead
+                // of an earlier one).
+                Effect::DraftLoad { reference, kind } => {
+                    let text = korapy_tui::drafts::load(reference, *kind, &draft_env);
+                    let _ = tx.send(Event::DraftLoaded {
+                        reference: reference.clone(),
+                        kind: *kind,
+                        text,
+                    });
+                }
+                Effect::DraftSave {
+                    reference,
+                    kind,
+                    text,
+                } => {
+                    let _ = korapy_tui::drafts::save(reference, *kind, &draft_env, text);
+                }
+                Effect::DraftDelete { reference, kind } => {
+                    korapy_tui::drafts::delete(reference, *kind, &draft_env);
+                }
             }
             i += 1;
         }
@@ -1695,11 +1881,104 @@ mod tests {
             decode_key(key(KeyCode::Char('u'), ctrl)).as_deref(),
             Some("Ctrl-u")
         );
-        // Kept out of version 1: Alt chords, function keys and the
-        // arrow the table never names never reach the core.
+        // Kept out of version 1: Alt chords (besides the answer box
+        // newline), function keys and the arrow the table never
+        // names never reach the core.
         assert_eq!(decode_key(key(Char('j'), KeyModifiers::ALT)), None);
         assert_eq!(decode_key(key(KeyCode::F(1), plain)), None);
         assert_eq!(decode_key(key(KeyCode::Left, plain)), None);
+        // The answer box verbs: `Ctrl-Enter` sends, `Alt-Enter`
+        // breaks the line.
+        assert_eq!(decode_key(key(Enter, ctrl)).as_deref(), Some("Ctrl-Enter"));
+        assert_eq!(
+            decode_key(key(Enter, KeyModifiers::ALT)).as_deref(),
+            Some("Alt-Enter")
+        );
+        assert_eq!(
+            decode_key(key(Enter, KeyModifiers::ALT | KeyModifiers::CONTROL)),
+            None
+        );
+    }
+
+    #[test]
+    fn both_confirm_lines_stamp_the_send_debounce() {
+        // The debounce stamps the pick on entering either confirm
+        // line, so a reflex `Enter` inside the window drops on both
+        // sends: the option pick and the typed text alike.
+        use korapy_tui::popup::{AnswerMode, Popup};
+        let confirming = |mode| {
+            let mut app = App::default();
+            app.popup = Some(Popup {
+                answer_mode: mode,
+                ..Default::default()
+            });
+            is_confirming(&app)
+        };
+        assert!(confirming(AnswerMode::Confirm {
+            number: 1,
+            note: None
+        }));
+        assert!(confirming(AnswerMode::ConfirmTyped { discuss: false }));
+        assert!(confirming(AnswerMode::ConfirmTyped { discuss: true }));
+        assert!(!confirming(AnswerMode::Pick));
+        assert!(!confirming(AnswerMode::Edit {
+            target: korapy_tui::popup::EditTarget::Own,
+        }));
+        assert!(!confirming(AnswerMode::ConfirmRisky {
+            labels: vec!["security".to_string()],
+            option: Some(1),
+            message: None,
+            discuss: false,
+        }));
+    }
+
+    #[test]
+    fn a_reflex_enter_drops_the_send_without_wedging_later_ones() {
+        // A `RunAnswer` inside the pick window is the same reflex
+        // as the pick: the loop drops it *and* clears the in-flight
+        // send it just stored, since no worker will ever answer it.
+        // Without the clear every later `Enter` would hit the
+        // in-flight guard with no `AnswerDone` ever folding.
+        use korapy_tui::app::AnswerInflight;
+        let pending = || {
+            vec![Effect::RunAnswer {
+                seq: 0,
+                argv: vec!["answer".to_string(), "repo-a#38".to_string()],
+            }]
+        };
+        let inflight = || AnswerInflight {
+            seq: 0,
+            reference: "repo-a#38".to_string(),
+            option: Some(1),
+            message: None,
+            discuss: false,
+            has_agent: false,
+        };
+        let now = std::time::Instant::now();
+        let mut app = App {
+            answer_inflight: Some(inflight()),
+            ..Default::default()
+        };
+        let kept = apply_send_debounce(
+            &mut app,
+            pending(),
+            Some(now - std::time::Duration::from_millis(100)),
+            now,
+        );
+        assert!(kept.is_empty(), "the reflex send drops");
+        assert!(
+            app.answer_inflight.is_none(),
+            "the dropped send clears, so the next Enter sends"
+        );
+        app.answer_inflight = Some(inflight());
+        let kept = apply_send_debounce(
+            &mut app,
+            pending(),
+            Some(now - std::time::Duration::from_secs(2)),
+            now,
+        );
+        assert_eq!(kept.len(), 1, "a deliberate send runs");
+        assert!(app.answer_inflight.is_some());
     }
 
     #[test]
