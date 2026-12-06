@@ -480,6 +480,15 @@ class TicketsSource(unittest.TestCase):
         self.assertIn("row.role === WORKER_ROLE", app)
         self.assertIn("row.role !== REVIEWER_ROLE", app)
         self.assertIn("agent.role === WORKER_ROLE", app)
+        role_reads = [
+            line.strip()
+            for line in app.splitlines()
+            if ("row.role" in line or "agent.role" in line) and not line.strip().startswith("//")
+        ]
+        self.assertTrue(role_reads, "the pin covers every role read")
+        for line in role_reads:
+            for literal in ('"worker"', '"reviewer"', "'worker'", "'reviewer'"):
+                self.assertNotIn(literal, line, line)
 
     def test_phone_folds_survive_a_poll(self):
         app = next_text("app.js")
