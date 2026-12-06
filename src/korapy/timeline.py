@@ -766,7 +766,7 @@ def build_timeline(bundle, now):
             )
     elif pull_open:
         steps.append(_step("review", "waiting", "waiting for review"))
-    elif closed and not pull_merged:
+    elif pull_known and closed and not pull_merged:
         steps.append(_step("review", "skipped", "no review"))
     else:
         steps.append(_step("review", "unknown"))
@@ -807,7 +807,7 @@ def build_timeline(bundle, now):
             )
     elif pull_open:
         steps.append(_step("fixes", "waiting", "no review rounds yet"))
-    elif closed and not pull_merged:
+    elif pull_known and closed and not pull_merged:
         steps.append(_step("fixes", "skipped", "no fix rounds"))
     else:
         steps.append(_step("fixes", "unknown"))
@@ -861,7 +861,7 @@ def build_timeline(bundle, now):
             steps.append(_step("approved", "now", f"changes wanted by {who}", at=latest_record_at))
     elif pull_open:
         steps.append(_step("approved", "waiting", "not approved yet"))
-    elif closed and not pull_merged:
+    elif pull_known and closed and not pull_merged:
         steps.append(_step("approved", "skipped", "not approved"))
     else:
         steps.append(_step("approved", "unknown"))
@@ -1100,9 +1100,12 @@ def production_registry(short_repo, tracker_repo, number):
 def production_records(short_repo, number):
     """The ticket's valid review records, oldest first.
 
-    Each record carries its verdict, time, reviewer and finding
-    severities: everything the review, fixes and approved steps plus
-    the per-round rows and the reviewer display names need.
+    Each record carries its verdict, time, reviewer, author and
+    finding severities: everything the review, fixes and approved
+    steps plus the per-round rows and the reviewer display names
+    need. The author rides along because the verdict gates
+    (`approves`, `fix_wanted`) refuse a record that names no author:
+    without it every round would read as failed and wanting fixes.
     """
     try:
         found = reviewrecord.all_records(short_repo, number)
@@ -1118,6 +1121,7 @@ def production_records(short_repo, number):
                 "verdict": record.get("verdict"),
                 "at": record.get("at"),
                 "reviewer": record.get("reviewer"),
+                "author": record.get("author"),
                 "findings": [
                     {"severity": entry.get("severity")}
                     for entry in findings
