@@ -456,10 +456,28 @@ pub fn color_summary(choice: &ColorChoice) -> String {
     format!("colour: {} ({}), theme {}", depth, choice.reason, theme)
 }
 
+/// The OSC 11 background query budget: 100 ms by default, held open
+/// longer when `KORAPY_TUI_QUERY_TIMEOUT_MS` names milliseconds. The
+/// startup keypress smoke test holds the window open so its keypress
+/// lands mid-query on every run, however loaded the host is; the
+/// stashed byte ends the read at once, so startup never waits out
+/// the budget. Missing, unparsable and zero values fall back to the
+/// default, so a typo never hangs startup.
+pub fn query_timeout() -> Duration {
+    const DEFAULT_MS: u64 = 100;
+    let ms = std::env::var("KORAPY_TUI_QUERY_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(DEFAULT_MS);
+    Duration::from_millis(ms)
+}
+
 /// Whether the terminal answers the OSC 11 background query through
 /// the injected IO: never touch input that is already waiting (a
 /// keypress in flight skips the query instead of being eaten), then
-/// send the query and parse the reply. Pure over the answers the
+/// send the query and parse the reply within the [`query_timeout`]
+/// budget. Pure over the answers the
 /// fakes give, so the keypress rule is tested, not trusted.
 pub fn query_background_color(
     input_pending: &dyn Fn() -> bool,
@@ -470,7 +488,7 @@ pub fn query_background_color(
         return OscAnswer::Unknown;
     }
     write_query();
-    match read_reply(Duration::from_millis(100)) {
+    match read_reply(query_timeout()) {
         Some(reply) => parse_osc11_reply(&reply),
         None => OscAnswer::Unknown,
     }
@@ -645,6 +663,7 @@ mod tests {
                 "COLORFGBG",
                 "COLORTERM",
                 "NO_COLOR",
+                "KORAPY_TUI_QUERY_TIMEOUT_MS",
             ] {
                 saved.push((key.to_string(), std::env::var(key).ok()));
             }
@@ -979,6 +998,22 @@ mod tests {
         // A silent terminal reads as no answer, never a guess.
         let answer = query_background_color(&|| false, &|| {}, &|_| None);
         assert_eq!(answer, OscAnswer::Unknown);
+    }
+
+    #[test]
+    fn the_query_budget_defaults_to_100ms() {
+        // The smoke test holds the window open through the
+        // environment; anything missing, unparsable or zero falls
+        // back to the 100 ms default instead of hanging startup.
+        let _guard = LocaleGuard::take();
+        LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", None);
+        assert_eq!(query_timeout(), Duration::from_millis(100));
+        LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", Some("not-a-number"));
+        assert_eq!(query_timeout(), Duration::from_millis(100));
+        LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", Some("0"));
+        assert_eq!(query_timeout(), Duration::from_millis(100));
+        LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", Some(" 30000 "));
+        assert_eq!(query_timeout(), Duration::from_millis(30_000));
     }
 
     #[test]
