@@ -252,7 +252,10 @@ the snapshot only summarizes:
   pull discovery, checks) are still filling in the background: a
   cold first view answers instantly from local sources with those
   steps `unknown` instead of blocking, and the next poll answers
-  warm. While pull discovery is still unknown, the review, fixes
+  warm. The exception is a ticket no local source knows: that first
+  view waits out one synchronous tracker read (never the forge) to
+  tell a tracker-only ticket from an unknown one, and still answers
+  `partial`. While pull discovery is still unknown, the review, fixes
   and approved steps that depend on it also read `unknown` rather
   than a confident `skipped`. Agent ids render as `worker N` and
   `reviewer rN`; no unit
@@ -472,11 +475,13 @@ forge, built by the tracker adapter and cleaned like every external
 string; empty on doctor items, which name no ticket, and on items
 whose ticket carries no address on file). Decision items also carry
 `options` (the parsed `Options:` block as a list of `{number, text,
-recommended}`, empty on label-sourced decisions) and
+recommended}`, empty on label-sourced decisions),
 `options_problems` (the block's data problems: a skipped line, an
 empty option, an extra `(recommended)` marker, options past the
 sixth; empty when the block parsed clean; problems ride only emitted
-items, so a malformed-only block with no label lists nothing).
+items, so a malformed-only block with no label lists nothing) and
+`labels` (the ticket's label names in row order, so the terminal's
+answer flow can show the risky-label confirm screen before sending).
 
 The kinds, each from local evidence only, never a GitHub call:
 

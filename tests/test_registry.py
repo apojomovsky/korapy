@@ -9,7 +9,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import cli, registry as reg, runtimes, settings
+from korapy import cli, prompts, registry as reg, runtimes, settings
 
 T0 = 1_800_000_000.0
 HOST = "host-1"
@@ -529,8 +529,10 @@ class CliTest(unittest.TestCase):
             self.assertIsNone(json.load(handle)["role"])
 
     def test_register_with_a_bad_role_is_a_usage_error(self):
-        code, _, _ = self.run_cli("register", "w1", "--runtime", "omp", "--role", "auditor")
+        code, _, err = self.run_cli("register", "w1", "--runtime", "omp", "--role", "auditor")
         self.assertEqual(code, 4)
+        for role in prompts.ROLES:
+            self.assertIn(role, err)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "w1.json")))
 
     def test_reregister_without_a_role_keeps_it_from_the_cli(self):
@@ -541,6 +543,11 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         with open(os.path.join(self.dir, "w1.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["role"], "worker")
+        self.assertEqual(
+            self.run_cli("register", "w1", "--runtime", "omp", "--role", "reviewer")[0], 0
+        )
+        with open(os.path.join(self.dir, "w1.json"), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["role"], "reviewer")
 
     def test_cli_roles_reach_the_snapshot_summary(self):
         import time

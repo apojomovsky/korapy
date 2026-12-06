@@ -1,0 +1,20 @@
+host-1  data as of 19:42:16, 3 s ago  ● Loop running, next …
+◆ 7 things need you (2 running, 1 waiting, 1 held).
+▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust …
+pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ …
+┌┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━━━━━━┓┐
+│┃needs --confirm: carries security                       ┃│
+├┃                                                        ┃┤
+│┃run korapy answer --confirm elsewhere; Enter never sends┃│
+│┃it                                                      ┃│
+└┃Pending: option 2 on repo-a#38                          ┃┘
+┌┃korapy answer repo-a#38 2 --confirm                     ┃┐
+│┃                                                        ┃│
+├┃Esc back y yank the command                             ┃┤
+│┃Ticket URL: https://example.com/repo-a/38               ┃│
+└┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38          ┃┘
+┌┃                                                        ┃┐
+│┗ y yank command  Esc back  q close  ? help━━━━━━━━━━━━━━┛│
+├──────────────┴───────────────────────────────────────────┤
+└─ 7 more below ───────────────────────────────────────────┘
+q Tab a j/k Enter y za / : r ?

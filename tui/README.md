@@ -56,17 +56,23 @@ pre-selected, a running agent shows its facts with the last peek
 lines, and anything else shows its why and do with the URL.
 `Tab` / `Shift-Tab` switch the `Summary`, `Log`
 and `Peek` tabs (`L` jumps straight to `Log`); `j` / `k` / `g` /
-`G` / `Ctrl-d` / `Ctrl-u` move the option or scroll, `1`–`9`
-pick an option, `Enter` chooses (toasting the answer command on a Decision,
-opening the full agent view on an agent or a Decision with a live
-agent row), `y` yanks the URL and `Y` the reference, `r`
+`G` / `Ctrl-d` / `Ctrl-u` move the answer row or scroll, `1`–`9`
+pick an option, `d` opens the discuss box, `o` the own-answer box
+and `Enter` chooses (the confirm line sends through
+`korapy answer`, opening the full agent view on an agent popup),
+`m` on the confirm line adds a note to the pick,
+`y` yanks the URL and `Y` the reference, `r`
 refetches (snapshot, peek and timeline), `?`
-shows help in place (`Esc` returns), `Esc` steps back (help in
-place, closed) and `q` closes. The `Log` tab shows the ticket's
+shows help in place (`Esc` returns), `Esc` steps back (confirm
+line, text box with the draft kept, help in place, closed) and `q`
+closes. A ticket carrying a risky label (`security`, `money`,
+`public-interface`) shows the confirm screen printing why instead:
+`Enter` never sends `--confirm` on its own, and `y` yanks the
+exact command to run elsewhere. The `Log` tab shows the ticket's
 progress as twelve steps with `STATE`, `STEP`, `WHEN`, `FOR` and
 `DETAIL` columns (from the snapshot until `GET /v1/timeline`
 answers, with an `older data` note when the fetch fails).
-Outcomes (copies, refetches, peek misses) read as a
+Outcomes (copies, refetches, peek misses, answers) read as a
 toast bottom-right above the hint bar: success 2 s, error 4 s, a
 new toast replacing the old. `?` alone opens the same keys as a
 heavy-boxed help popup over the dimmed Home, grouped per mode with
@@ -84,6 +90,11 @@ legend.
   when the snapshot names no such ticket, 4 on a bad ref.
   `--plain peek` prints the selected agent's peek pane once, the
   same laid-out rows with no box.
+  `--plain choices <ref>` prints one decision's answer choices
+  once (its numbered options with the recommended mark, the
+  discuss and own-answer rows, and who would act on an answer),
+  refusing with a sentence on a saved copy, a dead server or a
+  stale read.
 - `--ascii` uses the ASCII glyph set; a non-UTF-8 locale or
   `TERM=linux` falls back to it automatically. The fallback resolves
   once at startup, alongside the theme and the colour depth.
@@ -113,8 +124,8 @@ dashboard URL under the polled address. On an agent row (the
 Agents screen, the Home Running-now focus, or the agent view)
 `y` copies the dashboard address for the row's ticket under the
 polled address instead. `Y` copies the reference (`repo#n`)
-wherever a ticket reads: the needs-you cursor's (or the detail
-view's) ref, else the selected agent row's. A ticketless row
+wherever a ticket reads: the needs-you cursor's ref, else the
+selected agent row's. A ticketless row
 (or a missing ref) flashes `nothing to yank: this item names no
 link` instead of copying.
 Inside tmux (`$TMUX`
@@ -149,7 +160,7 @@ Every flag, as `korapy-tui --help` prints:
 ```text
 korapy-tui: the read-only terminal dashboard for `korapy serve`
 
-Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref> | peek]
+Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref> | peek | choices <ref>]
                    [--theme dark|light|auto] [--color auto|16|256|truecolor]
                    [--no-saved-copy] [--verbose] [--version] [--help]
 
@@ -251,7 +262,7 @@ wheel and sdist contain no `tui/` member (pinned by
 schema pair the binary was built against:
 
 ```text
-korapy-tui 0.1.0 (api 1 schema 13)
+korapy-tui 0.1.0 (api 1 schema 14)
 ```
 
 Rebuild the TUI against a new server pair after a schema bump; the

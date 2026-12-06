@@ -108,13 +108,19 @@ def _entries(data, max_lines):
     kind: `says` for the agent's words, the tool's own name for a tool
     call, `result` (or `error` for a failing outcome) for a result with
     its output lines behind the summary, and `unknown` only for a
-    genuinely unparseable line, with the reason as its text. Consecutive
-    streamed text fragments (muse `run.output.delta` records, which carry
-    no timestamp) join into one `says` line per maximal run: showing each
-    fragment alone would flood the bounded peek with one line per
-    fragment. A run ends at the next rendered line; skipped records
-    (roster noise, blank text) never split a run. The joined line carries
-    its newest fragment's stamp, the run's freshest time.
+    genuinely unparseable line, with the reason as its text. Every
+    line also carries whether it opens its session record (`head`):
+    the first row each record renders reads `True` (a result's
+    summary, a lone `says` line) and the output behind it reads
+    `False`, so the pane folds on the contract instead of
+    re-inferring the boundary from the summary's text shape.
+    Consecutive streamed text fragments (muse `run.output.delta`
+    records, which carry no timestamp) join into one `says` line per
+    maximal run: showing each fragment alone would flood the bounded
+    peek with one line per fragment. A run ends at the next rendered
+    line; skipped records (roster noise, blank text) never split a
+    run. The joined line carries its newest fragment's stamp, the
+    run's freshest time.
     """
     end = data.rfind(b"\n") + 1
     lines = []
@@ -130,6 +136,7 @@ def _entries(data, max_lines):
                     "at": pending_stamp,
                     "kind": runtime_tail.SAYS,
                     "text": text.strip()[:LINE_WIDTH],
+                    "head": True,
                 }
             )
         pending.clear()
@@ -150,13 +157,54 @@ def _entries(data, max_lines):
             continue
         flush()
         stamp = _stamp_of(entry)
-        for kind, text in rendered:
-            lines.append({"at": stamp, "kind": kind, "text": text.strip()[:LINE_WIDTH]})
+        for index, (kind, text) in enumerate(rendered):
+            lines.append(
+                {
+                    "at": stamp,
+                    "kind": kind,
+                    "text": text.strip()[:LINE_WIDTH],
+                    "head": index == 0,
+                }
+            )
     flush()
     truncated = len(lines) > max_lines
     if truncated:
         lines = lines[len(lines) - max_lines :]
     return lines, truncated
+
+
+def normalize_line(row):
+    """One served peek row from any reader's row (pure).
+
+    The one row normalizer the live handler and the fixture reader
+    share, so the two agree on every bound and default: stamps and
+    texts capped, a blank kind reading `DEFAULT_KIND`, a missing
+    `head` mark opening its own entry, and a bare `unknown` saying
+    why in the text (`NOT_A_RECORD` for a row that is no record at
+    all, `EMPTY_TEXT` for one with no usable text, the way
+    `render_kinds` names corruption).
+    """
+    if not isinstance(row, dict):
+        return {
+            "at": MISSING_STAMP,
+            "kind": UNKNOWN_KIND,
+            "text": runtime_tail.NOT_A_RECORD,
+            "head": True,
+        }
+    at = row.get("at")
+    kind = row.get("kind")
+    text = row.get("text")
+    head = row.get("head")
+    return {
+        "at": (at if isinstance(at, str) and at else MISSING_STAMP)[:STAMP_WIDTH],
+        "kind": (kind.strip() if isinstance(kind, str) and kind.strip() else DEFAULT_KIND)[
+            :KIND_WIDTH
+        ],
+        "text": (
+            text.strip() if isinstance(text, str) and text.strip() else runtime_tail.EMPTY_TEXT
+        )[:LINE_WIDTH],
+        "head": True if head is None else bool(head),
+    }
 
 
 def read_peek_file(path, max_lines=MAX_LINES, max_bytes=MAX_BYTES):

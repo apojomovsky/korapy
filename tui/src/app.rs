@@ -31,8 +31,6 @@ pub enum Screen {
     Agents,
     /// The full-screen agent view for one agent id.
     Agent,
-    /// The one-screen detail view for one needs-you item.
-    Detail,
 }
 
 /// The copy-status flash: the prompt-row line plus the ticks it
@@ -142,15 +140,12 @@ pub struct App {
     pub last_schema: Option<u32>,
     /// The selected agent id (never a row index).
     pub selected: Option<String>,
-    /// The `--addr` base the TUI polls (`HOST:PORT`): the detail view
+    /// The `--addr` base the TUI polls (`HOST:PORT`): the TUI
     /// prefixes it onto the snapshot's hash routes, so the shown and
     /// yanked dashboard URLs open where this TUI reads. Set once at
     /// startup from the client address; the draw paths never parse
     /// flags or the environment themselves.
     pub server_addr: String,
-    /// The needs-you item the detail view shows, by kind and ref so
-    /// a refetch never shows the wrong ticket behind the view.
-    pub need_detail: Option<home::NeedDetail>,
     /// The modal Enter popup (ticket 1553): `None` on Home with no
     /// popup, `Some` while the popup holds focus over a dimmed Home.
     pub popup: Option<popup::Popup>,
@@ -158,6 +153,17 @@ pub struct App {
     /// peek outcomes. A new toast replaces the old; the ticker ages
     /// it out (2 s success, 4 s error).
     pub toast: Option<popup::Toast>,
+    /// The next answer sequence id: every `RunAnswer`/`RunNudge`
+    /// carries a fresh one, so a stale `AnswerDone` never nudges and
+    /// never touches rows it no longer owns.
+    pub answer_seq: u64,
+    /// The in-flight answer send, while one answers.
+    pub answer_inflight: Option<AnswerInflight>,
+    /// The exact `korapy answer ...` command the last send showed
+    /// when no `korapy` sat on PATH, so `y` yanks it while its
+    /// toast still shows. The toast gates the yank: any newer
+    /// toast (or none) falls back to the ticket URL.
+    pub answer_yank: Option<String>,
     /// Whether the last fold saw the server down (for the
     /// outage-change toast: an outage stays in the title row and a
     /// toast fires only on a change).
@@ -299,6 +305,49 @@ pub enum Event {
         /// The sequence id the loop issued this copy with.
         seq: u64,
     },
+    /// An answer run finished: the main loop ran `RunAnswer`
+    /// through the answer seam and hands the outcome back. A stale
+    /// answer (no longer the in-flight send, or its popup gone)
+    /// still toasts (the send happened) but never nudges and
+    /// never touches the rows.
+    AnswerDone {
+        /// The sequence id the loop issued this send with.
+        seq: u64,
+        /// The run outcome: the exit code and capped streams, or
+        /// the IO kind when nothing ran (no `korapy` on PATH).
+        result: AnswerRunResult,
+    },
+    /// A nudge run finished: the main loop ran `RunNudge` and hands
+    /// back whether the waiting agent was reached. The answer stands
+    /// either way; a miss only changes the toast words.
+    NudgeDone {
+        /// The sequence id the loop issued this nudge with.
+        seq: u64,
+        /// Whether the nudge run exited 0.
+        ok: bool,
+    },
+    /// A draft load finished: the main loop read the kept text for
+    /// this decision ref and box kind (or found none) and hands it
+    /// back. A load for a closed box, a moved decision, the other
+    /// box kind, or text typed meanwhile changes nothing.
+    DraftLoaded {
+        /// The decision ref the load went out for.
+        reference: String,
+        /// Which box the loaded draft belongs to.
+        kind: crate::drafts::DraftKind,
+        /// The kept text, or `None` when no draft waits.
+        text: Option<String>,
+    },
+    /// Pasted text: the terminal wrapped a bracketed paste, so the
+    /// whole paste lands as one event instead of keystrokes. The
+    /// fold inserts it literally (newlines included) into whatever
+    /// typed-text mode reads: the answer box, the `:` line or the
+    /// `/` search. Anywhere else it changes nothing, so a paste can
+    /// never send an answer or fire a key.
+    Paste {
+        /// The pasted text, exactly as the terminal delivered it.
+        text: String,
+    },
     /// The terminal size changed (or was read at startup): the
     /// Home half-screen motions derive from this, never from a
     /// hardcoded height.
@@ -345,8 +394,313 @@ pub enum Effect {
     /// the outcome back as `CopyDone`; only that event sets the
     /// prompt-row flash, so the line always names what happened.
     Yank(String),
+    /// Run `korapy answer` with one built argv (argv only, never a
+    /// shell string; the TUI holds no token and calls no forge).
+    /// The main loop runs it off the UI thread and folds the outcome
+    /// back as `AnswerDone` with the same sequence id.
+    RunAnswer {
+        /// The sequence id the fold matches the answer against.
+        seq: u64,
+        /// The `korapy answer` argv, without the binary.
+        argv: Vec<String>,
+    },
+    /// Run the `resume` nudge with one built argv after a posted
+    /// answer names a waiting agent. Best effort: the answer stands
+    /// when the nudge cannot be delivered.
+    RunNudge {
+        /// The sequence id the fold matches the nudge against.
+        seq: u64,
+        /// The `korapy resume` argv, without the binary.
+        argv: Vec<String>,
+    },
+    /// Load the kept draft for one decision ref and box kind. The
+    /// main loop reads the draft file and folds the text back as
+    /// `DraftLoaded`.
+    DraftLoad {
+        /// The decision ref whose draft reads.
+        reference: String,
+        /// Which box the draft belongs to.
+        kind: crate::drafts::DraftKind,
+    },
+    /// Save the open box text as the kept draft for one decision ref
+    /// and box kind. The main loop writes it owner-only; a failed
+    /// write changes nothing on screen (the box keeps the text).
+    DraftSave {
+        /// The decision ref the draft belongs to.
+        reference: String,
+        /// Which box the draft belongs to.
+        kind: crate::drafts::DraftKind,
+        /// The kept text.
+        text: String,
+    },
+    /// Delete the kept draft for one decision ref and box kind: the
+    /// post landed, so the words live in the ticket now. A missing
+    /// file deletes to success.
+    DraftDelete {
+        /// The decision ref whose draft goes.
+        reference: String,
+        /// Which box the draft belongs to.
+        kind: crate::drafts::DraftKind,
+    },
     /// Quit the program with this exit code.
     Quit(i32),
+}
+
+/// One answer run outcome, as the event carries it: the exit code
+/// and capped streams, or the IO kind when nothing ran. `Clone` so
+/// tests can replay runs without spawning anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerRunResult {
+    /// The run exited: the code plus the capped streams.
+    Ran {
+        /// The process exit code.
+        code: i32,
+        /// Capped stdout, for the failure toast when refused.
+        stdout: String,
+        /// Capped stderr, for the failure toast when refused.
+        stderr: String,
+    },
+    /// Nothing ran: the IO kind (`NotFound` reads as no `korapy` on
+    /// PATH and shows the exact command to yank instead).
+    Failed(std::io::ErrorKind),
+}
+
+/// One in-flight answer send: the fold matches `AnswerDone` against
+/// this, so a stale answer never nudges and never touches rows it
+/// no longer owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerInflight {
+    /// The sequence id the send went out with.
+    pub seq: u64,
+    /// The decision ref the send answers.
+    pub reference: String,
+    /// The picked option number, when one was picked.
+    pub option: Option<usize>,
+    /// The typed text, when one was typed.
+    pub message: Option<String>,
+    /// Whether the send asks instead of answering.
+    pub discuss: bool,
+    /// Whether the popup named a live agent row: only then does a
+    /// posted answer nudge the waiting agent.
+    pub has_agent: bool,
+}
+
+/// Fold one finished answer send: toast the result, keep or drop
+/// the draft, and nudge the waiting agent when one was named. A
+/// stale answer (no longer the in-flight send) changes nothing.
+fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Effect> {
+    let Some(pending) = app.answer_inflight.clone() else {
+        return Vec::new();
+    };
+    if pending.seq != seq {
+        return Vec::new();
+    }
+    // Terminal arms below clear the in-flight send, except the
+    // posted-with-nudge path, which keeps it until the nudge folds.
+    let same_popup = app
+        .popup
+        .as_ref()
+        .and_then(|pop| popup::popup_item(app.snapshot.as_ref(), pop))
+        .and_then(|item| item.ref_.clone())
+        .is_some_and(|shown| shown == pending.reference);
+    match result {
+        AnswerRunResult::Failed(std::io::ErrorKind::NotFound) => {
+            // No `korapy` on PATH: the exact command shows instead,
+            // so the maintainer can yank and run it elsewhere. The
+            // mode stays, and the draft stays with it.
+            let argv = crate::answer_run::answer_argv(
+                &pending.reference,
+                pending.option,
+                pending.message.as_deref(),
+                pending.discuss,
+            )
+            .unwrap_or_else(|| vec!["answer".to_string(), pending.reference.clone()]);
+            let command = crate::answer_run::display_command(&argv);
+            app.answer_inflight = None;
+            app.answer_yank = Some(command.clone());
+            toast_error(app, command);
+            Vec::new()
+        }
+        AnswerRunResult::Failed(kind) => {
+            // The run never started: a deadline kill reads timed
+            // out, anything else names its kind. A decision with no
+            // configured project reads the cannot-answer words
+            // instead of a bare reason (with the URL to yank), so the
+            // refusal is never silent. Typed words still save as the
+            // draft either way.
+            let reason = if kind == std::io::ErrorKind::TimedOut {
+                "timed out".to_string()
+            } else {
+                format!("{kind}")
+            };
+            app.answer_inflight = None;
+            if decision_has_no_project(app, &pending.reference) {
+                return cannot_answer_here(app, &pending, &reason);
+            }
+            toast_error(app, format!("answer failed: {reason}"));
+            keep_failed_draft(app, &pending, &reason)
+        }
+        AnswerRunResult::Ran { code, .. } => {
+            if code != 0 {
+                // A refused send keeps its words: the box text saves
+                // as the draft, and a risky refusal lands the confirm
+                // screen, which prints why and never sends `--confirm`.
+                // A decision with no configured project reads the
+                // cannot-answer words instead of a bare code.
+                if code == 4 && same_popup {
+                    let labels = popup_decision_labels(app);
+                    if popup::is_risky(&labels) {
+                        if let Some(pop) = app.popup.as_mut() {
+                            pop.answer_mode = popup::AnswerMode::ConfirmRisky {
+                                labels: popup::risky_labels(&labels),
+                                option: pending.option,
+                                message: pending.message.clone(),
+                                discuss: pending.discuss,
+                            };
+                        }
+                    }
+                }
+                app.answer_inflight = None;
+                if decision_has_no_project(app, &pending.reference) {
+                    return cannot_answer_here(app, &pending, &format!("exit {code}"));
+                }
+                toast_error(app, words::toast_answer_failed(code));
+                return keep_failed_draft(app, &pending, &format!("exit {code}"));
+            }
+            let message = match (pending.option, pending.discuss) {
+                (Some(number), _) => words::toast_answered_option(&pending.reference, number),
+                (None, true) => words::toast_asked(&pending.reference),
+                (None, false) => words::toast_answered_text(&pending.reference),
+            };
+            app.toast = Some(popup::Toast {
+                message,
+                error: false,
+                ticks_left: popup::TOAST_OK_TICKS,
+            });
+            if same_popup {
+                if let Some(pop) = app.popup.as_mut() {
+                    pop.answer_mode = popup::AnswerMode::Pick;
+                    pop.answer_text.clear();
+                    pop.draft_restored = false;
+                }
+            }
+            let mut effects = vec![Effect::DraftDelete {
+                reference: pending.reference.clone(),
+                kind: draft_kind_for_send(pending.discuss),
+            }];
+            // Right after the comment posts, the waiting agent gets
+            // nudged (resuming its session with a one-line note), so
+            // it continues without waiting for the next loop pass.
+            // Only a named live agent row nudges: without one there
+            // is nobody to resume, and the toast above already says
+            // what landed. The note says asked after a question, so
+            // the resumed agent reads the right verb.
+            if pending.has_agent {
+                let note = if pending.discuss {
+                    crate::answer_run::nudge_note_question(&pending.reference)
+                } else {
+                    crate::answer_run::nudge_note(&pending.reference)
+                };
+                if let Some(argv) = crate::answer_run::nudge_argv(&pending.reference, &note) {
+                    effects.push(Effect::RunNudge { seq, argv });
+                    // The in-flight send stays until the nudge folds:
+                    // a stale nudge changes nothing, and the answer
+                    // toast above already says what landed.
+                    return effects;
+                }
+            }
+            app.answer_inflight = None;
+            effects
+        }
+    }
+}
+
+/// Whether a decision ref names a ticket with no configured
+/// project: the snapshot item exists but carries no project, so
+/// nothing on this host watches the answer and a refused post must
+/// say so in words instead of a bare code.
+fn decision_has_no_project(app: &App, reference: &str) -> bool {
+    decision_project(app, reference)
+        .is_some_and(|project| project.as_deref().is_none_or(|name| name.is_empty()))
+}
+
+/// The snapshot project for a decision ref, or `None` when no
+/// decision item carries that ref.
+fn decision_project(app: &App, reference: &str) -> Option<Option<String>> {
+    let doc = app.snapshot.as_ref()?;
+    crate::home::needs_items(doc)
+        .into_iter()
+        .find(|item| item.ref_.as_deref() == Some(reference))
+        .map(|item| item.project.clone())
+}
+
+/// The cannot-answer refusal for a failed post on a decision with
+/// no configured project: the required sentence, the draft kept,
+/// and the ticket URL on `y`, so the maintainer can open the
+/// ticket. Never a silent failure or a missing row. The sentence
+/// wins the toast: a kept draft restores itself on the next open
+/// with `draft restored`.
+fn cannot_answer_here(app: &mut App, pending: &AnswerInflight, cause: &str) -> Vec<Effect> {
+    let effects = keep_failed_draft(app, pending, cause);
+    app.toast = Some(popup::Toast {
+        message: words::CANNOT_ANSWER_HERE.to_string(),
+        error: true,
+        ticks_left: popup::TOAST_ERR_TICKS,
+    });
+    app.answer_yank = failure_ticket_url(app, pending);
+    effects
+}
+
+/// The ticket URL `y` yanks after a refused post: the server-sent
+/// ticket URL when one parses, else the dashboard route for the
+/// pending ref under the polled address. `None` when neither
+/// resolves, and `y` falls back to the ticket URL path as before.
+fn failure_ticket_url(app: &App, pending: &AnswerInflight) -> Option<String> {
+    if let Some(url) = popup_yank_url(app) {
+        return Some(url);
+    }
+    let (repo, number) = words::ticket_parts(&pending.reference)?;
+    Some(words::dashboard_url(
+        &app.server_addr,
+        &format!("#/t/{repo}/{number}"),
+    ))
+}
+
+/// The draft kind for a send: a discuss send keeps the question
+/// draft, every other send the answer draft.
+fn draft_kind_for_send(discuss: bool) -> crate::drafts::DraftKind {
+    if discuss {
+        crate::drafts::DraftKind::Discuss
+    } else {
+        crate::drafts::DraftKind::Answer
+    }
+}
+
+/// Keep a failed send's words: the typed text saves as the draft
+/// and the toast names the cause in words (`failed, draft kept
+/// (exit 4)`), so the next open of the same box restores them. An
+/// option-only failure keeps the exit-code toast the fold already
+/// set: there are no words to keep.
+fn keep_failed_draft(app: &mut App, pending: &AnswerInflight, cause: &str) -> Vec<Effect> {
+    let text = pending.message.clone().or_else(|| {
+        app.popup
+            .as_ref()
+            .map(|pop| pop.answer_text.clone())
+            .filter(|text| !text.trim().is_empty())
+    });
+    let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+        return Vec::new();
+    };
+    app.toast = Some(popup::Toast {
+        message: words::draft_kept_cause(cause),
+        error: true,
+        ticks_left: popup::TOAST_ERR_TICKS,
+    });
+    vec![Effect::DraftSave {
+        reference: pending.reference.clone(),
+        kind: draft_kind_for_send(pending.discuss),
+        text,
+    }]
 }
 
 /// The pure transition: no IO, no clock read. After every event the
@@ -367,6 +721,7 @@ pub fn update(app: &mut App, event: Event) -> Vec<Effect> {
 fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
     match event {
         Event::Key { key } => update_key(app, &key),
+        Event::Paste { text } => paste_text(app, text),
         Event::Tick { now_epoch_s } => {
             // Only the as-of footers tick: ok, down and the schema
             // warning derive their age from the snapshot's own `now`,
@@ -523,6 +878,74 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                     popup::TOAST_OK_TICKS
                 },
             });
+            Vec::new()
+        }
+        Event::AnswerDone { seq, result } => fold_answer_done(app, seq, result),
+        Event::NudgeDone { seq, ok } => {
+            // The answer stands either way; only the toast words
+            // change, and the in-flight send clears. A stale nudge
+            // (no longer the in-flight send) changes nothing.
+            if app
+                .answer_inflight
+                .as_ref()
+                .is_some_and(|pending| pending.seq == seq)
+            {
+                app.answer_inflight = None;
+                app.toast = Some(popup::Toast {
+                    message: if ok {
+                        words::POSTED_NUDGED.to_string()
+                    } else {
+                        words::POSTED_NEXT_PASS.to_string()
+                    },
+                    error: false,
+                    ticks_left: popup::TOAST_OK_TICKS,
+                });
+            }
+            Vec::new()
+        }
+        Event::DraftLoaded {
+            reference,
+            kind,
+            text,
+        } => {
+            // A load for a closed box, a moved decision, the other
+            // box kind, or text typed meanwhile changes nothing: the
+            // draft never clobbers newer words, and a kept question
+            // never restores as an answer.
+            let same_ref = app
+                .popup
+                .as_ref()
+                .and_then(|pop| popup::popup_item(app.snapshot.as_ref(), pop))
+                .and_then(|item| item.ref_.clone())
+                .is_some_and(|shown| shown == reference);
+            if !same_ref {
+                return Vec::new();
+            }
+            let same_box = matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Edit { target })
+                    if draft_kind_for_target(target) == Some(kind)
+            );
+            if !same_box {
+                return Vec::new();
+            }
+            if !app
+                .popup
+                .as_ref()
+                .map(|pop| pop.answer_text.is_empty())
+                .unwrap_or(false)
+            {
+                return Vec::new();
+            }
+            if let Some(kept) = text {
+                if kept.trim().is_empty() {
+                    return Vec::new();
+                }
+                if let Some(pop) = app.popup.as_mut() {
+                    pop.answer_text = kept;
+                    pop.draft_restored = true;
+                }
+            }
             Vec::new()
         }
         Event::PeekFetched { target, result } => {
@@ -925,6 +1348,9 @@ fn open_popup_for_need(app: &mut App, agent_id: Option<String>) -> Vec<Effect> {
         agent_id: agent_id.clone(),
         scroll: 0,
         option_idx: preselected_option(app.snapshot.as_ref(), app.home.need_cursor),
+        answer_mode: popup::AnswerMode::Pick,
+        answer_text: String::new(),
+        draft_restored: false,
         help_in_popup: false,
         gone_announced: false,
         log: None,
@@ -939,7 +1365,6 @@ fn open_popup_for_need(app: &mut App, agent_id: Option<String>) -> Vec<Effect> {
     app.home.show_help = false;
     pop.log = log_target_for_need(&detail.ref_, app.snapshot.as_ref(), agent_id.as_deref());
     app.popup = Some(pop);
-    app.need_detail = Some(detail);
     let mut effects = peek_fetch_for_popup(app);
     effects.extend(timeline_fetch_for_popup(app));
     effects
@@ -963,6 +1388,9 @@ fn open_popup_for_agent(app: &mut App) -> Vec<Effect> {
         agent_id: Some(id),
         scroll: 0,
         option_idx: 0,
+        answer_mode: popup::AnswerMode::Pick,
+        answer_text: String::new(),
+        draft_restored: false,
         help_in_popup: false,
         gone_announced: false,
         log,
@@ -1132,17 +1560,447 @@ fn preselected_option(snapshot: Option<&Snapshot>, cursor: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// How many Decision options the popup shows (for `1`–`9` and `j`/`k`).
-fn popup_option_count(app: &App) -> usize {
+/// The written `Options:` block numbers on the shown Decision, for
+/// the answer rows (options first, then discuss, then own-answer).
+fn popup_option_numbers(app: &App) -> Vec<usize> {
     let Some(pop) = app.popup.as_ref() else {
-        return 0;
+        return Vec::new();
     };
     if pop.kind != popup::PopupKind::Decision {
-        return 0;
+        return Vec::new();
     }
     popup::popup_item(app.snapshot.as_ref(), pop)
-        .map(|item| item.options.len())
-        .unwrap_or(0)
+        .map(|item| popup::decision_option_numbers(&item))
+        .unwrap_or_default()
+}
+
+/// The answer rows for the open Decision popup.
+fn popup_answer_rows(app: &App) -> Vec<popup::AnswerRow> {
+    popup::answer_rows(&popup_option_numbers(app))
+}
+
+/// The shown Decision item's labels, for the risky confirm screen.
+fn popup_decision_labels(app: &App) -> Vec<String> {
+    let Some(pop) = app.popup.as_ref() else {
+        return Vec::new();
+    };
+    popup::popup_item(app.snapshot.as_ref(), pop)
+        .map(|item| item.labels.clone())
+        .unwrap_or_default()
+}
+
+/// Whether the open Decision popup names a live agent row.
+fn popup_has_agent(app: &App) -> bool {
+    let Some(id) = app.popup.as_ref().and_then(|pop| pop.agent_id.clone()) else {
+        return false;
+    };
+    peek::row_for_id(app.snapshot.as_ref(), &id).is_some()
+}
+
+/// Whether the open popup is a Decision on its Summary tab: only
+/// there do the answer rows, the confirm line and the text box read.
+fn on_decision_summary(app: &App) -> bool {
+    app.popup.as_ref().is_some_and(|pop| {
+        pop.kind == popup::PopupKind::Decision && pop.tab == popup::PopupTab::Summary
+    })
+}
+
+/// The send refusal for this screen, with its sentence: saved
+/// copies, dead servers and stale reads refuse, everything else
+/// answers. One function, so the key handler and the plain path
+/// can never disagree.
+pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
+    let age_s = app.footer_age().unwrap_or(0);
+    let down = matches!(&app.footer, Some(Footer::Down { .. }));
+    let refusal = popup::answer_guard(app.is_saved, age_s, down, age_s)?;
+    let sentence = match &refusal {
+        popup::AnswerRefusal::Saved { age_s } => words::answer_refused_saved(*age_s),
+        popup::AnswerRefusal::Down { age_s } => words::answer_refused_down(&words::age_old(*age_s)),
+        popup::AnswerRefusal::Stale { age_s } => {
+            words::answer_refused_stale(&words::age_old(*age_s))
+        }
+    };
+    Some((refusal, sentence))
+}
+
+/// Toast one error line on the popup: a new toast replaces the old,
+/// never a queue.
+fn toast_error(app: &mut App, message: String) {
+    app.toast = Some(popup::Toast {
+        message,
+        error: true,
+        ticks_left: popup::TOAST_ERR_TICKS,
+    });
+}
+
+/// Build and issue one answer send: the guard first, then the argv
+/// (argv only, never a shell string). The fold matches the answer
+/// against the stored in-flight send.
+fn answer_send(
+    app: &mut App,
+    option: Option<usize>,
+    message: Option<String>,
+    discuss: bool,
+) -> Vec<Effect> {
+    if let Some((_, sentence)) = refusal_for(app) {
+        toast_error(app, sentence);
+        return Vec::new();
+    }
+    let Some(pop) = app.popup.as_ref() else {
+        return Vec::new();
+    };
+    let reference = popup::popup_item(app.snapshot.as_ref(), pop)
+        .and_then(|item| item.ref_.clone())
+        .unwrap_or_default();
+    if reference.is_empty() {
+        toast_error(app, words::NEED_GONE.to_string());
+        return Vec::new();
+    }
+    let message = message
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let Some(argv) =
+        crate::answer_run::answer_argv(&reference, option, message.as_deref(), discuss)
+    else {
+        toast_error(app, words::CANNOT_ANSWER_HERE.to_string());
+        return Vec::new();
+    };
+    let seq = app.answer_seq;
+    app.answer_seq = app.answer_seq.wrapping_add(1);
+    app.answer_inflight = Some(AnswerInflight {
+        seq,
+        reference: reference.clone(),
+        option,
+        message: message.clone(),
+        discuss,
+        has_agent: popup_has_agent(app),
+    });
+    // A typed send keeps its draft until the post lands; an option
+    // send keeps whatever the box holds for the failure path.
+    if !app
+        .popup
+        .as_ref()
+        .map(|pop| pop.answer_text.trim().is_empty())
+        .unwrap_or(true)
+    {
+        // The box saves every keystroke, but a send typed before the
+        // first fold still needs its words kept if the post fails.
+        let text = app
+            .popup
+            .as_ref()
+            .map(|pop| pop.answer_text.clone())
+            .unwrap_or_default();
+        return vec![
+            Effect::DraftSave {
+                reference,
+                kind: draft_kind_for_send(discuss),
+                text,
+            },
+            Effect::RunAnswer { seq, argv },
+        ];
+    }
+    vec![Effect::RunAnswer { seq, argv }]
+}
+
+/// The draft kind for a box target: discuss keeps the question
+/// draft, the own-answer box the answer draft. The note box keeps
+/// no draft file: the confirm line is its only home.
+fn draft_kind_for_target(target: popup::EditTarget) -> Option<crate::drafts::DraftKind> {
+    match target {
+        popup::EditTarget::Discuss => Some(crate::drafts::DraftKind::Discuss),
+        popup::EditTarget::Own => Some(crate::drafts::DraftKind::Answer),
+        popup::EditTarget::Note { .. } => None,
+    }
+}
+
+/// Open the discuss or own-answer box for the shown Decision: fresh
+/// buffer, then the kept draft loads over it when one waits.
+fn open_answer_box(app: &mut App, target: popup::EditTarget) -> Vec<Effect> {
+    let kind = match draft_kind_for_target(target) {
+        Some(kind) => kind,
+        None => return open_note_box(app, target),
+    };
+    let Some(pop) = app.popup.as_mut() else {
+        return Vec::new();
+    };
+    let reference = popup::popup_item(app.snapshot.as_ref(), pop)
+        .and_then(|item| item.ref_.clone())
+        .unwrap_or_default();
+    if reference.is_empty() {
+        return Vec::new();
+    }
+    if let Some(pop) = app.popup.as_mut() {
+        pop.answer_mode = popup::AnswerMode::Edit { target };
+        pop.answer_text.clear();
+        pop.draft_restored = false;
+    }
+    vec![Effect::DraftLoad { reference, kind }]
+}
+
+/// Open the note box for a picked option: the confirm line's note
+/// (when one reads) pre-fills the buffer, and `Enter` keeps it on
+/// the confirm line. Notes keep no draft file, so no load goes out.
+fn open_note_box(app: &mut App, target: popup::EditTarget) -> Vec<Effect> {
+    let popup::EditTarget::Note { number } = target else {
+        return Vec::new();
+    };
+    let note = match app.popup.as_ref().map(|pop| pop.answer_mode.clone()) {
+        Some(popup::AnswerMode::Confirm {
+            number: shown,
+            note,
+        }) if shown == number => note.unwrap_or_default(),
+        _ => String::new(),
+    };
+    if let Some(pop) = app.popup.as_mut() {
+        pop.answer_mode = popup::AnswerMode::Edit { target };
+        pop.answer_text = note;
+        pop.draft_restored = false;
+    }
+    Vec::new()
+}
+
+/// One pasted block into the open answer box: the text lands
+/// literally (newlines included, carriage returns folded), cleaned
+/// and capped exactly like typed keys, so a paste can never send or
+/// fire a key. Notes insert the same way but save no draft file.
+fn paste_into_answer_box(app: &mut App, target: popup::EditTarget, pasted: &str) -> Vec<Effect> {
+    let text = pasted.replace("\r\n", "\n").replace('\r', "\n");
+    if let Some(pop) = app.popup.as_mut() {
+        pop.answer_text.push_str(&text);
+        pop.answer_text = crate::answer_run::cap_answer_text(
+            &crate::answer_run::clean_answer_text(&pop.answer_text.clone()),
+        );
+    }
+    let Some(kind) = draft_kind_for_target(target) else {
+        return Vec::new();
+    };
+    let reference = app
+        .popup
+        .as_ref()
+        .and_then(|pop| popup::popup_item(app.snapshot.as_ref(), pop))
+        .and_then(|item| item.ref_.clone())
+        .unwrap_or_default();
+    if reference.is_empty() {
+        return Vec::new();
+    }
+    let text = app
+        .popup
+        .as_ref()
+        .map(|pop| pop.answer_text.clone())
+        .unwrap_or_default();
+    vec![Effect::DraftSave {
+        reference,
+        kind,
+        text,
+    }]
+}
+
+/// Save the open box buffer as its kind's draft: every edit saves,
+/// so a closed terminal keeps what was typed. Notes keep no file.
+fn save_open_box(app: &mut App, target: popup::EditTarget) -> Vec<Effect> {
+    let Some(kind) = draft_kind_for_target(target) else {
+        return Vec::new();
+    };
+    let reference = app
+        .popup
+        .as_ref()
+        .and_then(|pop| popup::popup_item(app.snapshot.as_ref(), pop))
+        .and_then(|item| item.ref_.clone())
+        .unwrap_or_default();
+    if reference.is_empty() {
+        return Vec::new();
+    }
+    let text = app
+        .popup
+        .as_ref()
+        .map(|pop| pop.answer_text.clone())
+        .unwrap_or_default();
+    vec![Effect::DraftSave {
+        reference,
+        kind,
+        text,
+    }]
+}
+
+/// One bracketed paste: the text lands literally (newlines
+/// included) in whatever typed-text mode reads (the answer or
+/// note box, the `:` line, or the `/` search) and nowhere else, so
+/// a paste can never send an answer or fire a key. Box text cleans
+/// and caps like typed keys; the command and search buffers take
+/// the text as typed.
+fn paste_text(app: &mut App, text: String) -> Vec<Effect> {
+    if app.command.editing {
+        app.command.buffer.push_str(&text);
+        return Vec::new();
+    }
+    if app.search.editing {
+        app.search.query.push_str(&text);
+        rejump(app);
+        return Vec::new();
+    }
+    let target = match app.popup.as_ref().map(|pop| pop.answer_mode.clone()) {
+        Some(popup::AnswerMode::Edit { target })
+            if on_decision_summary(app)
+                && !app.popup.as_ref().is_some_and(|pop| pop.help_in_popup) =>
+        {
+            target
+        }
+        _ => return Vec::new(),
+    };
+    paste_into_answer_box(app, target, &text)
+}
+
+/// One keystroke while a Decision text box edits: printable chars
+/// append (cleaned and capped), `Backspace` deletes, `Alt-Enter`
+/// breaks the line, `Enter`/`Ctrl-Enter` moves to the confirm line,
+/// `Esc` keeps the draft and steps back to the rows (the note box
+/// keeps its words on the confirm line instead). Every edit saves
+/// the draft, so a closed terminal keeps what was typed.
+fn update_answer_box_key(app: &mut App, key: &str) -> Vec<Effect> {
+    let target = match app.popup.as_ref().map(|pop| pop.answer_mode.clone()) {
+        Some(popup::AnswerMode::Edit { target }) => target,
+        _ => return Vec::new(),
+    };
+    let discuss = matches!(target, popup::EditTarget::Discuss);
+    if let popup::EditTarget::Note { number } = target {
+        return update_note_box_key(app, number, key);
+    }
+    let reference = app
+        .popup
+        .as_ref()
+        .and_then(|pop| popup::popup_item(app.snapshot.as_ref(), pop))
+        .and_then(|item| item.ref_.clone())
+        .unwrap_or_default();
+    match key {
+        "Esc" => {
+            if let Some(pop) = app.popup.as_mut() {
+                pop.answer_mode = popup::AnswerMode::Pick;
+            }
+            if reference.is_empty() {
+                return Vec::new();
+            }
+            let text = app
+                .popup
+                .as_ref()
+                .map(|pop| pop.answer_text.clone())
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                return Vec::new();
+            }
+            save_open_box(app, target)
+        }
+        "Enter" | "Ctrl-Enter" => {
+            let text = app
+                .popup
+                .as_ref()
+                .map(|pop| pop.answer_text.clone())
+                .unwrap_or_default();
+            if text.trim().is_empty() && !discuss {
+                toast_error(
+                    app,
+                    "korapy answer needs an option number or -m/--message".to_string(),
+                );
+                return Vec::new();
+            }
+            let labels = popup_decision_labels(app);
+            if popup::is_risky(&labels) {
+                if let Some(pop) = app.popup.as_mut() {
+                    pop.answer_mode = popup::AnswerMode::ConfirmRisky {
+                        labels: popup::risky_labels(&labels),
+                        option: None,
+                        message: Some(text.clone()),
+                        discuss,
+                    };
+                }
+                return Vec::new();
+            }
+            if let Some(pop) = app.popup.as_mut() {
+                pop.answer_mode = popup::AnswerMode::ConfirmTyped { discuss };
+            }
+            Vec::new()
+        }
+        "Alt-Enter" => {
+            if let Some(pop) = app.popup.as_mut() {
+                pop.answer_text.push('\n');
+                pop.answer_text = crate::answer_run::cap_answer_text(
+                    &crate::answer_run::clean_answer_text(&pop.answer_text.clone()),
+                );
+            }
+            save_open_box(app, target)
+        }
+        "Backspace" => {
+            if let Some(pop) = app.popup.as_mut() {
+                pop.answer_text.pop();
+            }
+            save_open_box(app, target)
+        }
+        "Ctrl-C" => {
+            app.quit = true;
+            vec![Effect::Quit(0)]
+        }
+        _ if crate::answer_run::is_box_char(key) => {
+            if let Some(pop) = app.popup.as_mut() {
+                pop.answer_text.push_str(key);
+                pop.answer_text = crate::answer_run::cap_answer_text(
+                    &crate::answer_run::clean_answer_text(&pop.answer_text.clone()),
+                );
+            }
+            save_open_box(app, target)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// One keystroke while a note box edits: like the answer box, but
+/// the words land on the confirm line (`Enter` keeps them there,
+/// `Esc` keeps them too) and no draft file is ever written. The
+/// buffer clears on every exit, so the note never leaks into a
+/// later draft save.
+fn update_note_box_key(app: &mut App, number: usize, key: &str) -> Vec<Effect> {
+    match key {
+        "Esc" | "Enter" | "Ctrl-Enter" => {
+            let text = app
+                .popup
+                .as_ref()
+                .map(|pop| pop.answer_text.clone())
+                .unwrap_or_default();
+            let note = (!text.trim().is_empty()).then_some(text);
+            if let Some(pop) = app.popup.as_mut() {
+                pop.answer_mode = popup::AnswerMode::Confirm { number, note };
+                pop.answer_text.clear();
+            }
+            Vec::new()
+        }
+        "Alt-Enter" => {
+            if let Some(pop) = app.popup.as_mut() {
+                pop.answer_text.push('\n');
+                pop.answer_text = crate::answer_run::cap_answer_text(
+                    &crate::answer_run::clean_answer_text(&pop.answer_text.clone()),
+                );
+            }
+            Vec::new()
+        }
+        "Backspace" => {
+            if let Some(pop) = app.popup.as_mut() {
+                pop.answer_text.pop();
+            }
+            Vec::new()
+        }
+        "Ctrl-C" => {
+            app.quit = true;
+            vec![Effect::Quit(0)]
+        }
+        _ if crate::answer_run::is_box_char(key) => {
+            if let Some(pop) = app.popup.as_mut() {
+                pop.answer_text.push_str(key);
+                pop.answer_text = crate::answer_run::cap_answer_text(
+                    &crate::answer_run::clean_answer_text(&pop.answer_text.clone()),
+                );
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The URL the popup's `y` yanks: the shown ticket URL when one
@@ -1186,13 +2044,30 @@ fn popup_yank_ref(app: &App) -> Option<String> {
 
 /// One keystroke while the Enter popup is open: the popup is modal,
 /// so keys never reach the Home table. `Tab`/`Shift-Tab` switch
-/// tabs; `j`/`k` move the option or scroll the body; `1`–`9` pick
-/// an option; `Enter` chooses (toasting the answer command on a
-/// Decision, opening the full agent view on an agent); `y` yanks;
-/// `Esc` steps back (help in place, closed); `q` closes; `r`
-/// refetches; `?` shows help in place with `Esc` back to the popup.
+/// tabs; on a Decision Summary `j`/`k` walk the answer rows (options,
+/// discuss, own-answer) and `1`–`9` pick an option, `d`/`o` open the
+/// text boxes; `Enter` chooses (the confirm line sends through
+/// `korapy answer`, opening the full agent view on an agent popup);
+/// the risky confirm screen never sends. `y` yanks; `Esc` steps back
+/// (confirm line, box with the draft kept, help in place, closed);
+/// `q` closes; `r` refetches; `?` shows help in place with `Esc` back
+/// to the popup.
 fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
     let count = app.keys.count.take().unwrap_or(1).max(1) as usize;
+    if app.popup.is_none() {
+        return Vec::new();
+    }
+    // While a Decision text box edits, every key but the box verbs
+    // types: `q` and `?` are text there, not popup verbs.
+    let box_open = on_decision_summary(app)
+        && matches!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Edit { .. })
+        )
+        && !app.popup.as_ref().is_some_and(|pop| pop.help_in_popup);
+    if box_open {
+        return update_answer_box_key(app, key);
+    }
     let pop = match app.popup.as_mut() {
         Some(pop) => pop,
         None => return Vec::new(),
@@ -1200,12 +2075,80 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
     match key {
         "Esc" => {
             // `Esc` steps back: help in place returns to the popup,
-            // else the popup closes.
+            // the confirm line and the text box (draft kept) return
+            // to the rows, else the popup closes.
             if pop.help_in_popup {
                 pop.help_in_popup = false;
-            } else {
-                app.popup = None;
+                return Vec::new();
             }
+            if on_decision_summary(app) {
+                let mode = app.popup.as_ref().map(|pop| pop.answer_mode.clone());
+                // The draft kind stepping back keeps: only the two
+                // boxes keep files, so the confirm line's kind reads
+                // from the mode it leaves (never from the Pick it
+                // lands on, whose kind is unknown).
+                let save_kind = match &mode {
+                    Some(popup::AnswerMode::ConfirmTyped { discuss }) => {
+                        Some(draft_kind_for_send(*discuss))
+                    }
+                    Some(popup::AnswerMode::ConfirmRisky { discuss, .. }) => {
+                        Some(draft_kind_for_send(*discuss))
+                    }
+                    Some(popup::AnswerMode::Edit { target }) => draft_kind_for_target(*target),
+                    _ => None,
+                };
+                match mode {
+                    Some(popup::AnswerMode::Pick) | None => {
+                        app.popup = None;
+                    }
+                    Some(
+                        popup::AnswerMode::Confirm { .. }
+                        | popup::AnswerMode::ConfirmTyped { .. }
+                        | popup::AnswerMode::ConfirmRisky { .. },
+                    ) => {
+                        if let Some(pop) = app.popup.as_mut() {
+                            pop.answer_mode = popup::AnswerMode::Pick;
+                        }
+                    }
+                    Some(popup::AnswerMode::Edit { .. }) => {
+                        if let Some(pop) = app.popup.as_mut() {
+                            pop.answer_mode = popup::AnswerMode::Pick;
+                        }
+                    }
+                }
+                // An `Esc` out of the box keeps the draft: the box
+                // already saved every keystroke, and re-saving here
+                // covers a box left before the first fold. The note
+                // box keeps no file: its words already sit on the
+                // confirm line it steps back to.
+                if matches!(
+                    app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                    Some(popup::AnswerMode::Pick)
+                ) {
+                    let reference = app
+                        .popup
+                        .as_ref()
+                        .and_then(|pop| popup::popup_item(app.snapshot.as_ref(), pop))
+                        .and_then(|item| item.ref_.clone())
+                        .unwrap_or_default();
+                    let text = app
+                        .popup
+                        .as_ref()
+                        .map(|pop| pop.answer_text.clone())
+                        .unwrap_or_default();
+                    if !reference.is_empty() && !text.trim().is_empty() {
+                        if let Some(kind) = save_kind {
+                            return vec![Effect::DraftSave {
+                                reference,
+                                kind,
+                                text,
+                            }];
+                        }
+                    }
+                }
+                return Vec::new();
+            }
+            app.popup = None;
             return Vec::new();
         }
         "q" => {
@@ -1245,6 +2188,43 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             return Vec::new();
         }
         "y" => {
+            // On the risky confirm screen `y` yanks the exact
+            // `korapy answer ... --confirm` command to run elsewhere:
+            // the dashboard never sends `--confirm` on its own.
+            if let Some(popup::AnswerMode::ConfirmRisky {
+                option,
+                message,
+                discuss,
+                ..
+            }) = app.popup.as_ref().map(|pop| pop.answer_mode.clone())
+            {
+                let reference = app
+                    .popup
+                    .as_ref()
+                    .and_then(|pop| popup::popup_item(app.snapshot.as_ref(), pop))
+                    .and_then(|item| item.ref_.clone())
+                    .unwrap_or_default();
+                if let Some(mut argv) =
+                    crate::answer_run::answer_argv(&reference, option, message.as_deref(), discuss)
+                {
+                    argv.push("--confirm".to_string());
+                    let command = crate::answer_run::display_command(&argv);
+                    return vec![Effect::Yank(command)];
+                }
+            }
+            // A send that found no `korapy` on PATH showed its exact
+            // command to yank instead: while that toast still shows,
+            // `y` yanks the command, not the ticket URL. A refused
+            // post on a project-less decision shows the cannot-answer
+            // words instead, and `y` yanks the ticket URL it stashed
+            // beside that toast.
+            if let Some(yanked) = app.answer_yank.clone() {
+                if app.toast.as_ref().is_some_and(|toast| {
+                    toast.message == yanked || toast.message == words::CANNOT_ANSWER_HERE
+                }) {
+                    return vec![Effect::Yank(yanked)];
+                }
+            }
             return match popup_yank_url(app) {
                 Some(url) => vec![Effect::Yank(url)],
                 None => {
@@ -1292,20 +2272,59 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         }
         _ => {}
     }
-    // Digits pick a Decision option (`1`–`9`).
-    if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
-        let n = key.parse::<usize>().unwrap_or(0);
-        if (1..=9).contains(&n) {
-            let total = popup_option_count(app);
-            if n <= total
-                && app
-                    .popup
-                    .as_ref()
-                    .is_some_and(|p| p.kind == popup::PopupKind::Decision)
-            {
-                if let Some(pop) = app.popup.as_mut() {
-                    pop.option_idx = n - 1;
+    // Answer rows while a Decision shows its Summary: digits pick an
+    // option row (`1`–`9`), `d` opens discuss, `o` the own-answer
+    // box. Picking shows the confirm line; `Enter` sends from there.
+    if on_decision_summary(app)
+        && app.popup.as_ref().is_some_and(|pop| {
+            matches!(
+                pop.answer_mode,
+                popup::AnswerMode::Pick | popup::AnswerMode::Confirm { .. }
+            )
+        })
+    {
+        if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(digit) = key.chars().next() {
+                let rows = popup_answer_rows(app);
+                if let Some(index) = rows
+                    .iter()
+                    .position(|row| popup::answer_row_key(row) == Some(digit))
+                {
+                    if let popup::AnswerRow::Option { number } = rows[index] {
+                        let labels = popup_decision_labels(app);
+                        let risky = popup::is_risky(&labels);
+                        if let Some(pop) = app.popup.as_mut() {
+                            pop.option_idx = index;
+                            if risky {
+                                pop.answer_mode = popup::AnswerMode::ConfirmRisky {
+                                    labels: popup::risky_labels(&labels),
+                                    option: Some(number),
+                                    message: None,
+                                    discuss: false,
+                                };
+                            } else {
+                                pop.answer_mode = popup::AnswerMode::Confirm { number, note: None };
+                            }
+                        }
+                    }
                 }
+            }
+            return Vec::new();
+        }
+        if key == "d" {
+            return open_answer_box(app, popup::EditTarget::Discuss);
+        }
+        if key == "o" {
+            return open_answer_box(app, popup::EditTarget::Own);
+        }
+        // A note rides with the pick: `m` on the confirm line opens
+        // the note box, sent as the pick plus `--message`. On the
+        // rows `m` does nothing.
+        if key == "m" {
+            if let Some(popup::AnswerMode::Confirm { number, .. }) =
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone())
+            {
+                return open_answer_box(app, popup::EditTarget::Note { number });
             }
             return Vec::new();
         }
@@ -1320,30 +2339,43 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
     };
     match key {
         "j" | "Down" => {
-            let total = popup_option_count(app);
-            if let Some(pop) = app.popup.as_mut() {
-                if pop.kind == popup::PopupKind::Decision
-                    && pop.tab == popup::PopupTab::Summary
-                    && total > 0
-                {
-                    pop.option_idx = (pop.option_idx + count).min(total.saturating_sub(1));
-                } else {
-                    pop.scroll = pop.scroll.saturating_add(count).min(scroll_max);
+            // On a Decision Summary the arrows walk the answer rows
+            // (options, discuss, own-answer); anywhere else they
+            // scroll the body.
+            if on_decision_summary(app)
+                && app
+                    .popup
+                    .as_ref()
+                    .is_some_and(|pop| matches!(pop.answer_mode, popup::AnswerMode::Pick))
+            {
+                let rows = popup_answer_rows(app).len();
+                if let Some(pop) = app.popup.as_mut() {
+                    if rows > 0 {
+                        pop.option_idx = (pop.option_idx + count).min(rows.saturating_sub(1));
+                        return Vec::new();
+                    }
                 }
+            }
+            if let Some(pop) = app.popup.as_mut() {
+                pop.scroll = pop.scroll.saturating_add(count).min(scroll_max);
             }
             Vec::new()
         }
         "k" | "Up" => {
-            let total = popup_option_count(app);
-            if let Some(pop) = app.popup.as_mut() {
-                if pop.kind == popup::PopupKind::Decision
-                    && pop.tab == popup::PopupTab::Summary
-                    && total > 0
-                {
+            if on_decision_summary(app)
+                && app
+                    .popup
+                    .as_ref()
+                    .is_some_and(|pop| matches!(pop.answer_mode, popup::AnswerMode::Pick))
+                && !popup_answer_rows(app).is_empty()
+            {
+                if let Some(pop) = app.popup.as_mut() {
                     pop.option_idx = pop.option_idx.saturating_sub(count);
-                } else {
-                    pop.scroll = pop.scroll.saturating_sub(count).min(scroll_max);
                 }
+                return Vec::new();
+            }
+            if let Some(pop) = app.popup.as_mut() {
+                pop.scroll = pop.scroll.saturating_sub(count).min(scroll_max);
             }
             Vec::new()
         }
@@ -1372,42 +2404,84 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             Vec::new()
         }
         "Enter" => {
+            // On a Decision Summary `Enter` walks the answer flow:
+            // the picked row chooses (the confirm line shows), the
+            // confirm line sends through `korapy answer`, the boxes
+            // send their text. The risky confirm screen never sends:
+            // only `Esc` (and `y` for the command) acts there. Off
+            // the Summary tab a Decision keeps its read-only shape.
+            if on_decision_summary(app) {
+                let mode = app.popup.as_ref().map(|pop| pop.answer_mode.clone());
+                match mode {
+                    Some(popup::AnswerMode::Pick) => {
+                        let rows = popup_answer_rows(app);
+                        let index = app.popup.as_ref().map(|pop| pop.option_idx).unwrap_or(0);
+                        match rows.get(index).copied() {
+                            Some(popup::AnswerRow::Option { number }) => {
+                                let labels = popup_decision_labels(app);
+                                if popup::is_risky(&labels) {
+                                    if let Some(pop) = app.popup.as_mut() {
+                                        pop.answer_mode = popup::AnswerMode::ConfirmRisky {
+                                            labels: popup::risky_labels(&labels),
+                                            option: Some(number),
+                                            message: None,
+                                            discuss: false,
+                                        };
+                                    }
+                                } else if let Some(pop) = app.popup.as_mut() {
+                                    pop.answer_mode =
+                                        popup::AnswerMode::Confirm { number, note: None };
+                                }
+                            }
+                            Some(popup::AnswerRow::Discuss) => {
+                                return open_answer_box(app, popup::EditTarget::Discuss);
+                            }
+                            Some(popup::AnswerRow::Own) => {
+                                return open_answer_box(app, popup::EditTarget::Own);
+                            }
+                            None => {}
+                        }
+                        return Vec::new();
+                    }
+                    Some(popup::AnswerMode::Confirm { number, note }) => {
+                        // One send at a time: an `Enter` while the
+                        // run is out is the same send, not a second.
+                        if app.answer_inflight.is_some() {
+                            return Vec::new();
+                        }
+                        return answer_send(app, Some(number), note, false);
+                    }
+                    Some(popup::AnswerMode::ConfirmTyped { discuss }) => {
+                        if app.answer_inflight.is_some() {
+                            return Vec::new();
+                        }
+                        let text = app
+                            .popup
+                            .as_ref()
+                            .map(|pop| pop.answer_text.clone())
+                            .unwrap_or_default();
+                        return answer_send(app, None, Some(text), discuss);
+                    }
+                    Some(popup::AnswerMode::ConfirmRisky { .. }) => {
+                        // The dashboard never sends `--confirm` on its
+                        // own: `Enter` here sends nothing. `Esc` steps
+                        // back, `y` yanks the command to run elsewhere.
+                        return Vec::new();
+                    }
+                    Some(popup::AnswerMode::Edit { .. }) => {
+                        // The box router owns `Enter` while a box
+                        // edits; reaching here means the box closed
+                        // under the keypress.
+                        return Vec::new();
+                    }
+                    None => {}
+                }
+            }
             let kind = app.popup.as_ref().map(|p| p.kind);
             match kind {
                 Some(popup::PopupKind::Decision) => {
-                    // A merged Decision names its agent row: `Enter`
-                    // opens the full agent view like an Agent popup.
-                    // Otherwise, before the answer-flow ticket lands,
-                    // `Enter` on an option shows the `gh issue view`
-                    // command to yank instead of a confirm line. The
-                    // ref follows the open-time identity, never the
-                    // stale cursor, so a reorder cannot toast the
-                    // wrong ticket's command.
-                    let agent = app
-                        .popup
-                        .as_ref()
-                        .and_then(|pop| pop.agent_id.clone())
-                        .filter(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some());
-                    if let Some(id) = agent {
-                        app.selected = Some(id);
-                        app.screen = Screen::Agent;
-                        app.peek.open_before_agent = app.peek.open;
-                        app.peek.open = true;
-                        app.popup = None;
-                        return Vec::new();
-                    }
-                    if let Some(pop) = app.popup.as_ref() {
-                        let reference = popup::popup_item(app.snapshot.as_ref(), pop)
-                            .and_then(|item| item.ref_.clone())
-                            .unwrap_or_default();
-                        if let Some(command) = words::answer_command(&reference) {
-                            app.toast = Some(popup::Toast {
-                                message: command.clone(),
-                                error: false,
-                                ticks_left: popup::TOAST_OK_TICKS,
-                            });
-                        }
-                    }
+                    // Off the Summary tab a Decision keeps its
+                    // read-only shape: nothing sends from here.
                     Vec::new()
                 }
                 Some(popup::PopupKind::Agent) => {
@@ -1440,8 +2514,9 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
         return update_search_key(app, key);
     }
     // The Enter popup is modal: keys never reach Home behind it.
-    // Digits pick options (`1`–`9`), so the popup takes no counts:
-    // every key goes straight to the popup handler.
+    // Digits pick options (`1`–`9`), `d`/`o` open the answer boxes,
+    // so the popup takes no counts: every key goes straight to the
+    // popup handler.
     if app.popup.is_some() {
         app.keys.count = None;
         app.keys.prefix = None;
@@ -1451,13 +2526,12 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     // feedback reads until the operator acts again.
     app.command.notice = None;
     app.yank = None;
-    // One table resolves every key: the detail screen falls back to
-    // the Home rows exactly like the agent view does.
+    // One table resolves every key: the agent view falls back
+    // to the Home rows.
     let mode = match app.screen {
         Screen::Home => Mode::Home,
         Screen::Agents => Mode::Agents,
         Screen::Agent => Mode::Agent,
-        Screen::Detail => Mode::Detail,
     };
     // Esc clears a pending count or prefix instead of closing.
     if key == "Esc" && (app.keys.prefix.is_some() || app.keys.count.is_some()) {
@@ -1881,16 +2955,14 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         Some(Action::Close) => {
             // Esc closes the help overlay first and never quits;
             // with no overlay open it closes the agent view (restoring
-            // the pane's prior openness) and the detail view, and on
-            // the peek pane it returns focus to the list (the spec:
-            // Esc back to the list). The pane stays open on Home.
+            // the pane's prior openness), and on the peek pane it
+            // returns focus to the list (the spec: Esc back to the
+            // list). The pane stays open on Home.
             if app.home.show_help {
                 app.home.show_help = false;
             } else if app.screen == Screen::Agent {
                 app.screen = app.agent_return;
                 app.peek.open = app.peek.open_before_agent;
-            } else if app.screen == Screen::Detail {
-                app.screen = Screen::Home;
             } else if app.home.focus == crate::layout::Pane::Peek {
                 app.home.focus = crate::layout::Pane::Agents;
             }
@@ -1923,23 +2995,20 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         Some(Action::Yank) => {
             // `y` copies the shown ticket URL: the server-sent ticket
             // URL when one reads, else the cursor item's route on
-            // Needs you (the shown item's on the detail view) under
-            // the polled server address; on an agent row (the Home
-            // Running-now focus, or the full-screen agent view) the
-            // row's ticket route under the polled address. The effect
-            // runs the clipboard routes; the loop folds the outcome
-            // back as `CopyDone`, which sets the prompt-row flash, so
-            // the line always names what happened. Anywhere else `y`
-            // stays quiet, and an item with no URL flashes that
-            // instead of copying nothing.
-            let detail = if app.screen == Screen::Detail {
-                app.need_detail.clone()
-            } else if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou
-            {
-                home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor)
-            } else {
-                None
-            };
+            // Needs you under the polled server address; on an agent
+            // row (the Home Running-now focus, or the full-screen
+            // agent view) the row's ticket route under the polled
+            // address. The effect runs the clipboard routes; the loop
+            // folds the outcome back as `CopyDone`, which sets the
+            // prompt-row flash, so the line always names what
+            // happened. Anywhere else `y` stays quiet, and an item
+            // with no URL flashes that instead of copying nothing.
+            let detail =
+                if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
+                    home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor)
+                } else {
+                    None
+                };
             match detail {
                 Some(detail) => {
                     match home::need_link_for(app.snapshot.as_ref(), &detail, &app.server_addr) {
@@ -1988,15 +3057,11 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         }
         Some(Action::YankRef) => {
             // `Y` copies the shown ticket reference (`repo#number`):
-            // the needs-you cursor's (or the detail view's) ref, else
-            // the selected agent row's. A missing ref flashes like a
-            // missing URL; anywhere else `Y` stays quiet.
-            let reference = if app.screen == Screen::Detail {
-                app.need_detail.as_ref().and_then(|detail| {
-                    let reference = crate::render::clean(&detail.ref_);
-                    (!reference.is_empty()).then_some(reference)
-                })
-            } else if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou
+            // the needs-you cursor's ref, else the selected agent
+            // row's. A missing ref flashes like a missing URL;
+            // anywhere else `Y` stays quiet.
+            let reference = if app.screen == Screen::Home
+                && app.home.focus == crate::layout::Pane::NeedsYou
             {
                 home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor).and_then(
                     |detail| {
@@ -2023,8 +3088,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             match reference {
                 Some(reference) => vec![Effect::Yank(reference)],
                 None => {
-                    if app.screen == Screen::Detail
-                        || app.screen == Screen::Agent
+                    if app.screen == Screen::Agent
                         || app.screen == Screen::Home
                             && !matches!(
                                 app.home.focus,
@@ -2829,12 +3893,12 @@ mod tests {
         );
         assert_eq!(app.screen, Screen::Home, "the popup overlays Home");
         assert_eq!(
-            app.need_detail,
-            Some(home::NeedDetail {
-                kind: "doctor".to_string(),
-                ref_: "deps:example-tool".to_string(),
-                link: "#/limits".to_string(),
-            })
+            app.popup.as_ref().and_then(|pop| pop.need_id.clone()),
+            Some((
+                "doctor".to_string(),
+                "deps:example-tool".to_string(),
+                "#/limits".to_string(),
+            ))
         );
         // Esc closes the popup to Home; a following `q` quits there.
         assert_eq!(press(&mut app, "Esc"), Vec::new());
@@ -2876,18 +3940,27 @@ mod tests {
         );
         assert_eq!(app.screen, Screen::Home, "the popup overlays Home");
         assert_eq!(
-            app.need_detail,
-            Some(home::NeedDetail {
-                kind: "decision".to_string(),
-                ref_: "repo-a#38".to_string(),
-                link: "#/t/repo-a/38".to_string(),
-            })
+            app.popup.as_ref().and_then(|pop| pop.need_id.clone()),
+            Some((
+                "decision".to_string(),
+                "repo-a#38".to_string(),
+                "#/t/repo-a/38".to_string(),
+            ))
         );
-        // Enter inside toasts the answer command with no confirm
-        // line; Esc closes the popup.
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
-        assert!(app.toast.is_some(), "Enter toasts the answer command");
+        // A decision with no options still answers with text:
+        // `Enter` opens the discuss box on the first row, `Esc`
+        // steps back with the draft kept, and a second `Esc`
+        // closes the popup.
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Discuss,
+            }]
+        );
         assert!(app.popup.is_some(), "the popup stays open");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert!(app.popup.is_some(), "Esc leaves the box for the rows");
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert!(app.popup.is_none(), "Esc closes the popup");
         // A fresh popup closes on `q` the same way.
@@ -2905,11 +3978,12 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_merged_decision_opens_the_agent_view() {
+    fn enter_on_a_merged_decision_confirms_instead_of_opening_the_agent_view() {
         // A Decision with a live agent row on its ticket opens one
-        // Decision popup with both merged; `Enter` opens the full
-        // agent view like an Agent popup instead of toasting the
-        // answer command.
+        // Decision popup with both merged; `Enter` on an option row
+        // walks the answer flow (the confirm line shows) instead of
+        // opening the agent view, which stays one `a` press away on
+        // the Agents screen.
         use crate::layout::Pane;
         use crate::model::{AgentRow, DecisionOption, NeedsYouItem, Section};
         let mut app = app_with_snapshot();
@@ -2968,10 +4042,19 @@ mod tests {
             "the popup carries the merged agent row"
         );
         assert_eq!(press(&mut app, "Enter"), Vec::new());
-        assert_eq!(app.screen, Screen::Agent);
-        assert_eq!(app.selected.as_deref(), Some("agent-x"));
-        assert!(app.popup.is_none(), "the agent view closes the popup");
-        assert!(app.peek.open, "the agent view opens the pane with it");
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: None
+            }),
+            "Enter on the option row chooses instead of opening the agent view"
+        );
+        assert_eq!(app.screen, Screen::Home);
+        assert!(
+            app.popup.is_some(),
+            "the popup stays open on the confirm line"
+        );
     }
 
     #[test]
@@ -3342,9 +4425,12 @@ mod tests {
     }
 
     #[test]
-    fn popup_digits_pick_the_option_and_enter_toasts_no_confirm() {
-        // `1`–`9` pick the option; `Enter` shows the `gh issue view`
-        // command toast with no confirm line; `Esc` closes.
+    fn popup_digit_picks_option_and_enter_confirms_then_sends() {
+        // `1` picks the option (the confirm line shows); `Enter`
+        // sends through `korapy answer` with argv only, never a
+        // shell string; the answer fold toasts the result and
+        // resets the popup to its rows. A second `Enter` while the
+        // run is out is the same send, not a second one.
         use crate::model::{DecisionOption, NeedsYouItem, Section};
         let mut app = app_with_snapshot();
         app.snapshot = Some(crate::model::Snapshot {
@@ -3382,9 +4468,67 @@ mod tests {
         assert_eq!(app.popup.as_ref().map(|pop| pop.option_idx), Some(1));
         assert_eq!(press(&mut app, "1"), Vec::new());
         assert_eq!(app.popup.as_ref().map(|pop| pop.option_idx), Some(0));
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: None
+            }),
+            "the digit shows the confirm line"
+        );
+        // `Esc` steps back to the rows with no send.
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Pick),
+            "Esc cancels the confirm"
+        );
+        // Pick again and send: argv only, never a shell string.
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::RunAnswer {
+                seq: 0,
+                argv: vec![
+                    "answer".to_string(),
+                    "repo-a#38".to_string(),
+                    "1".to_string()
+                ],
+            }],
+            "Enter sends the picked option"
+        );
+        assert!(app.answer_inflight.is_some());
+        // A second `Enter` while the run is out sends nothing.
         assert_eq!(press(&mut app, "Enter"), Vec::new());
-        assert!(app.toast.is_some(), "Enter toasts the answer command");
-        assert!(app.popup.is_some(), "the popup stays open, no confirm line");
+        // The answer fold toasts the result, drops the draft and
+        // resets the rows. No agent row names the ticket, so no
+        // nudge goes out.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Ran {
+                        code: 0,
+                        stdout: "answered repo-a#38".to_string(),
+                        stderr: String::new(),
+                    },
+                }
+            ),
+            vec![Effect::DraftDelete {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }],
+            "a posted answer drops its draft with no nudge"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("answered repo-a#38 with option 1")
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Pick)
+        );
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert!(app.popup.is_none(), "Esc closes the popup");
     }
@@ -3392,9 +4536,9 @@ mod tests {
     #[test]
     fn popup_follows_the_identity_after_a_reorder() {
         // Two decisions listed: the popup opens on cursor 0, then a
-        // refetch swaps the rows. The option count, the digit pick
-        // and the toasted answer command still name the open-time
-        // ticket, never the row the cursor now sits on.
+        // refetch swaps the rows. The answer rows, the digit pick
+        // and the sent argv still name the open-time ticket, never
+        // the row the cursor now sits on.
         use crate::model::{DecisionOption, NeedsYouItem, Section};
         let first = NeedsYouItem {
             kind: Some("decision".to_string()),
@@ -3450,9 +4594,9 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            popup_option_count(&app),
-            2,
-            "the count follows the identity, not the cursor row"
+            popup_answer_rows(&app).len(),
+            4,
+            "the rows follow the identity, not the cursor row"
         );
         assert_eq!(press(&mut app, "2"), Vec::new());
         assert_eq!(
@@ -3460,11 +4604,17 @@ mod tests {
             Some(1),
             "the digit picks the open-time ticket's option"
         );
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(
-            app.toast.as_ref().map(|toast| toast.message.as_str()),
-            crate::words::answer_command("repo-a#38").as_deref(),
-            "the toasted command names the open-time ticket"
+            press(&mut app, "Enter"),
+            vec![Effect::RunAnswer {
+                seq: 0,
+                argv: vec![
+                    "answer".to_string(),
+                    "repo-a#38".to_string(),
+                    "2".to_string()
+                ],
+            }],
+            "the sent argv names the open-time ticket"
         );
     }
 
@@ -3526,6 +4676,897 @@ mod tests {
             app.popup.as_ref().map(|pop| pop.option_idx),
             Some(1),
             "a digit with no options picks nothing"
+        );
+    }
+
+    /// One Decision popup over a canned ticket: `options` are
+    /// `(number, text, recommended)`, `labels` ride the item, and
+    /// `agent` adds a live row on the same ticket (a merged popup,
+    /// so a posted answer nudges). Returns the app with the popup
+    /// open on its Summary tab.
+    fn decision_popup(options: Vec<(i64, &str, bool)>, labels: Vec<&str>, agent: bool) -> App {
+        use crate::model::{AgentRow, DecisionOption, NeedsYouItem, Section};
+        let mut app = app_with_snapshot();
+        let agents = if agent {
+            Some(Section::Data(vec![AgentRow {
+                id: Some("agent-1".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(38),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            }]))
+        } else {
+            None
+        };
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    project: Some("proj-a".to_string()),
+                    options: options
+                        .into_iter()
+                        .map(|(number, text, recommended)| DecisionOption {
+                            number: Some(number),
+                            text: Some(text.to_string()),
+                            recommended: Some(recommended),
+                        })
+                        .collect(),
+                    labels: labels.into_iter().map(str::to_string).collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            agents,
+            ..Default::default()
+        });
+        let opened = press(&mut app, "Enter");
+        assert!(
+            opened
+                .iter()
+                .any(|effect| matches!(effect, Effect::FetchTimeline { .. })),
+            "Enter opens the decision popup, got {opened:?}"
+        );
+        assert!(app.popup.is_some());
+        app
+    }
+
+    fn answer_done_ok(seq: u64) -> Event {
+        Event::AnswerDone {
+            seq,
+            result: AnswerRunResult::Ran {
+                code: 0,
+                stdout: "answered repo-a#38".to_string(),
+                stderr: String::new(),
+            },
+        }
+    }
+
+    fn answer_done_code(seq: u64, code: i32) -> Event {
+        Event::AnswerDone {
+            seq,
+            result: AnswerRunResult::Ran {
+                code,
+                stdout: String::new(),
+                stderr: format!("exit {code}"),
+            },
+        }
+    }
+
+    #[test]
+    fn answer_refuses_on_a_saved_copy_and_a_dead_server() {
+        // Saved copies and dead servers refuse with a visible
+        // sentence naming why and when: the decision shown may
+        // already be answered or changed. Nothing runs.
+        for (saved, footer) in [
+            (
+                true,
+                Footer::Ok {
+                    age_s: 240,
+                    read_s: None,
+                },
+            ),
+            (
+                false,
+                Footer::Down {
+                    age_s: 60,
+                    addr: None,
+                },
+            ),
+        ] {
+            let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+            app.is_saved = saved;
+            app.footer = Some(footer);
+            assert_eq!(press(&mut app, "1"), Vec::new());
+            assert_eq!(press(&mut app, "Enter"), Vec::new());
+            let toast = app
+                .toast
+                .as_ref()
+                .map(|toast| toast.message.clone())
+                .unwrap_or_default();
+            if saved {
+                assert!(
+                    toast.contains("saved copy") && toast.contains("refreshing first"),
+                    "saved refusal names the copy and the refresh, got {toast:?}"
+                );
+            } else {
+                assert!(
+                    toast.contains("server down") && toast.contains("60 s ago"),
+                    "down refusal names why and when, got {toast:?}"
+                );
+            }
+            assert!(app.answer_inflight.is_none(), "refused sends never run");
+        }
+    }
+
+    #[test]
+    fn answer_refuses_a_stale_live_read() {
+        // A live footer older than the answer bound refuses too:
+        // the screen may have missed refetches behind it.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        app.footer = Some(Footer::Ok {
+            age_s: popup::ANSWER_STALE_AFTER_S + 1,
+            read_s: None,
+        });
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("refetch first")),
+            "stale refusal names the refetch"
+        );
+        assert!(app.answer_inflight.is_none());
+    }
+
+    #[test]
+    fn answer_refused_with_each_exit_code() {
+        // A refused run toasts its exit code and sends nothing more.
+        // An option-only failure keeps the exit toast: there are no
+        // words to keep.
+        for code in [1, 3, 4] {
+            let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+            assert_eq!(press(&mut app, "1"), Vec::new());
+            let effects = press(&mut app, "Enter");
+            assert!(
+                effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::RunAnswer { .. })),
+                "the send runs first, got {effects:?}"
+            );
+            assert_eq!(update(&mut app, answer_done_code(0, code)), Vec::new());
+            let want = format!("answer failed: exit {code}");
+            assert_eq!(
+                app.toast.as_ref().map(|toast| toast.message.as_str()),
+                Some(want.as_str()),
+                "exit {code} toasts its code"
+            );
+        }
+    }
+
+    #[test]
+    fn answer_without_korapy_shows_the_exact_command() {
+        // No `korapy` on PATH runs nothing: the exact command shows
+        // instead, so the maintainer can yank and run it elsewhere.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Failed(std::io::ErrorKind::NotFound),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("korapy answer repo-a#38 1"),
+            "the missing binary shows the exact command"
+        );
+        // The mode stays: the maintainer retries once `korapy`
+        // answers on PATH.
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: None
+            })
+        );
+    }
+
+    #[test]
+    fn y_yanks_the_shown_command_when_korapy_is_missing() {
+        // No `korapy` on PATH shows the exact command so the
+        // maintainer can yank it: `y` yanks that command, not the
+        // ticket URL. A newer toast retires the command and `y`
+        // falls back to the URL.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Failed(std::io::ErrorKind::NotFound),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank("korapy answer repo-a#38 1".to_string())],
+            "`y` yanks the shown command, not the ticket URL"
+        );
+        // A newer toast retires the command: `y` yanks the URL.
+        app.toast = Some(popup::Toast {
+            message: "refetching".to_string(),
+            error: false,
+            ticks_left: popup::TOAST_OK_TICKS,
+        });
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
+            )],
+            "a replaced toast falls back to the ticket URL"
+        );
+    }
+
+    #[test]
+    fn answer_posts_and_a_stale_answer_changes_nothing() {
+        // A posted option answer toasts, drops its draft and resets
+        // the rows. An answer for a superseded send changes nothing.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { seq: 0, .. })));
+        assert_eq!(
+            update(&mut app, answer_done_ok(9)),
+            Vec::new(),
+            "a stale answer changes nothing"
+        );
+        assert!(app.toast.is_none());
+        assert_eq!(
+            update(&mut app, answer_done_ok(0)),
+            vec![Effect::DraftDelete {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("answered repo-a#38 with option 1")
+        );
+    }
+
+    #[test]
+    fn answer_without_a_ticket_ref_says_so() {
+        // A ref no argv builds around refuses in words, never a
+        // silent no-op and never a missing row.
+        use crate::model::{NeedsYouItem, Section};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("not-a-ticket".to_string()),
+                    link: Some("#/t/not-a-ticket".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        // A ref no timeline reads still opens the popup (there is
+        // simply nothing to fetch for it).
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert!(app.popup.is_some());
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "not-a-ticket".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert_eq!(
+            press(&mut app, "x"),
+            vec![Effect::DraftSave {
+                reference: "not-a-ticket".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "x".to_string(),
+            }]
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(words::CANNOT_ANSWER_HERE),
+            "an unresolvable ref says so in words"
+        );
+        assert!(app.answer_inflight.is_none());
+    }
+
+    #[test]
+    fn risky_ticket_shows_the_confirm_screen_and_never_sends() {
+        // A `security` label shows the confirm screen printing why
+        // instead of building a send. `Enter` sends nothing, `y`
+        // yanks the exact `--confirm` command, `Esc` steps back.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec!["security"], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::ConfirmRisky { .. })
+            ),
+            "the risky pick lands the confirm screen"
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new(), "Enter never sends");
+        assert!(app.answer_inflight.is_none());
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "korapy answer repo-a#38 1 --confirm".to_string()
+            )],
+            "`y` yanks the command to run elsewhere"
+        );
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Pick),
+            "Esc steps back to the rows"
+        );
+    }
+
+    #[test]
+    fn discuss_box_asks_without_removing_the_label() {
+        // `d` opens the discuss box (loading the kept draft when one
+        // waits); `Enter` moves to the confirm line, `Enter` sends
+        // with `--discuss` and no `--message` when no text was typed; the
+        // fold toasts the wait and drops the draft with no nudge.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(
+            press(&mut app, "d"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Discuss,
+            }]
+        );
+        // A load for a box with typed text changes nothing.
+        // (Typing saves the draft; the assertion below pins it.)
+        assert_eq!(
+            press(&mut app, "x"),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Discuss,
+                text: "x".to_string(),
+            }]
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftLoaded {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Discuss,
+                    text: Some("kept words".to_string()),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_text.clone()),
+            Some("x".to_string()),
+            "the draft never clobbers newer words"
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::ConfirmTyped { discuss: true })
+        );
+        let effects = press(&mut app, "Enter");
+        assert_eq!(
+            effects,
+            vec![
+                Effect::DraftSave {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Discuss,
+                    text: "x".to_string(),
+                },
+                Effect::RunAnswer {
+                    seq: 0,
+                    argv: vec![
+                        "answer".to_string(),
+                        "repo-a#38".to_string(),
+                        "--message=x".to_string(),
+                        "--discuss".to_string(),
+                    ],
+                }
+            ]
+        );
+        assert_eq!(
+            update(&mut app, answer_done_ok(0)),
+            vec![Effect::DraftDelete {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Discuss,
+            }]
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("asked on repo-a#38, still waiting")
+        );
+    }
+
+    #[test]
+    fn own_box_answers_with_free_text_and_keeps_it_on_failure() {
+        // `o` opens the own-answer box; the send carries `--message`; a
+        // refused run toasts the kept draft with its cause and saves the
+        // words, so the next open restores them.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftLoaded {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                    text: Some("hold on".to_string()),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_text.clone()),
+            Some("hold on".to_string())
+        );
+        assert!(
+            app.popup.as_ref().is_some_and(|pop| pop.draft_restored),
+            "the restore names itself"
+        );
+        // Every keystroke saves the draft in order.
+        let mut text = "hold on".to_string();
+        for key in [" ", "m", "o", "r", "e"] {
+            text.push_str(key);
+            assert_eq!(
+                press(&mut app, key),
+                vec![Effect::DraftSave {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                    text: text.clone(),
+                }],
+                "typing {key:?} saves in order"
+            );
+        }
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        let effects = press(&mut app, "Enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RunAnswer { argv, .. } if argv == &vec![
+                    "answer".to_string(),
+                    "repo-a#38".to_string(),
+                    "--message=hold on more".to_string(),
+                ]
+            )),
+            "the typed answer sends with --message, got {effects:?}"
+        );
+        assert_eq!(
+            update(&mut app, answer_done_code(0, 3)),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "hold on more".to_string(),
+            }],
+            "a refused typed send keeps its draft"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.clone()),
+            Some(words::draft_kept_cause("exit 3"))
+        );
+        // `Esc` keeps the draft and steps back to the rows.
+        assert_eq!(
+            press(&mut app, "Esc"),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "hold on more".to_string(),
+            }]
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Pick)
+        );
+    }
+
+    #[test]
+    fn paste_lands_literally_and_never_sends() {
+        // A paste with newlines and the letters `d`, `o`, `r`, `y`
+        // produces zero sends: bracketed paste inserts the text
+        // literally into the box instead of firing keys (`Enter`
+        // per line, `d` opening discuss, `r` refetching).
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        let pasted = "typed\npasted line\nd o r y";
+        let effects = update(
+            &mut app,
+            Event::Paste {
+                text: pasted.to_string(),
+            },
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunAnswer { .. } | Effect::FetchSnapshot)),
+            "a paste never sends or refetches, got {effects:?}"
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_text.clone()),
+            Some(pasted.to_string()),
+            "the pasted text lands intact, newlines included"
+        );
+        // A paste with no box open changes nothing at all.
+        let mut idle = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(
+            update(
+                &mut idle,
+                Event::Paste {
+                    text: "d\no\nr\ny\n".to_string(),
+                }
+            ),
+            Vec::new()
+        );
+        assert!(
+            idle.popup
+                .as_ref()
+                .is_some_and(|pop| matches!(pop.answer_mode, popup::AnswerMode::Pick)),
+            "a paste on the rows picks nothing"
+        );
+    }
+
+    #[test]
+    fn burst_of_fast_enters_sends_once() {
+        // One send at a time: an `Enter` while the run is out is
+        // the same send, not a second, on the confirm line and on
+        // the typed confirm alike.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let first = press(&mut app, "Enter");
+        assert_eq!(
+            first
+                .iter()
+                .filter(|effect| matches!(effect, Effect::RunAnswer { .. }))
+                .count(),
+            1,
+            "the first Enter sends, got {first:?}"
+        );
+        assert_eq!(
+            press(&mut app, "Enter"),
+            Vec::new(),
+            "the reflex Enter while the run is out sends nothing"
+        );
+        // The typed confirm holds the same gate.
+        let mut typed = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(
+            press(&mut typed, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert_eq!(
+            press(&mut typed, "x"),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "x".to_string(),
+            }]
+        );
+        assert_eq!(press(&mut typed, "Enter"), Vec::new());
+        let sends = press(&mut typed, "Enter")
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::RunAnswer { .. }))
+            .count();
+        assert_eq!(sends, 1, "the typed confirm sends once");
+        assert_eq!(
+            press(&mut typed, "Enter"),
+            Vec::new(),
+            "the reflex typed Enter sends nothing"
+        );
+    }
+
+    #[test]
+    fn note_rides_with_the_pick_as_message() {
+        // `m` on the confirm line opens the note box (loading no
+        // draft); `Enter` keeps the note on the confirm line and
+        // `Enter` sends the pick plus `--message`.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert_eq!(
+            press(&mut app, "m"),
+            Vec::new(),
+            "the note box opens with no load"
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Edit {
+                target: popup::EditTarget::Note { number: 1 }
+            })
+        );
+        assert_eq!(
+            press(&mut app, "x"),
+            Vec::new(),
+            "typing a note saves no draft"
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: Some("x".to_string()),
+            }),
+            "Enter keeps the note on the confirm line"
+        );
+        let sends: Vec<Effect> = press(&mut app, "Enter")
+            .into_iter()
+            .filter(|effect| matches!(effect, Effect::RunAnswer { .. }))
+            .collect();
+        assert_eq!(
+            sends,
+            vec![Effect::RunAnswer {
+                seq: 0,
+                argv: vec![
+                    "answer".to_string(),
+                    "repo-a#38".to_string(),
+                    "1".to_string(),
+                    "--message=x".to_string(),
+                ],
+            }],
+            "the pick sends with its note as --message"
+        );
+        // `Esc` in the note box keeps its words on the confirm
+        // line instead of dropping them.
+        let mut kept = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut kept, "1"), Vec::new());
+        assert_eq!(press(&mut kept, "m"), Vec::new());
+        assert_eq!(press(&mut kept, "y"), Vec::new());
+        assert_eq!(press(&mut kept, "Esc"), Vec::new());
+        assert_eq!(
+            kept.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: Some("y".to_string()),
+            }),
+            "Esc keeps the note on the confirm line"
+        );
+        assert!(
+            kept.popup
+                .as_ref()
+                .is_some_and(|pop| pop.answer_text.is_empty()),
+            "the buffer clears, so the note never leaks into a draft"
+        );
+    }
+
+    #[test]
+    fn refused_post_with_no_project_names_the_ticket_and_keeps_the_draft() {
+        // A decision whose repo has no configured project: a
+        // refused post reads the cannot-answer sentence (never a
+        // bare code), keeps the draft with its cause, and `y`
+        // copies the ticket URL while that sentence shows.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        if let Some(crate::model::Section::Data(needs)) =
+            app.snapshot.as_mut().and_then(|doc| doc.needs_you.as_mut())
+        {
+            for item in &mut needs.items {
+                item.project = None;
+            }
+        }
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert!(press(&mut app, "x")
+            .iter()
+            .any(|effect| matches!(effect, Effect::DraftSave { .. })));
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(&mut app, answer_done_code(0, 4)),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "x".to_string(),
+            }],
+            "the refused typed send keeps its draft"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(words::CANNOT_ANSWER_HERE),
+            "the refusal reads the sentence, never the code"
+        );
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
+            )],
+            "`y` copies the ticket URL while the sentence shows"
+        );
+        // An option-only refusal on the same ticket reads the
+        // sentence too, with no draft to keep.
+        let mut bare = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        if let Some(crate::model::Section::Data(needs)) = bare
+            .snapshot
+            .as_mut()
+            .and_then(|doc| doc.needs_you.as_mut())
+        {
+            for item in &mut needs.items {
+                item.project = None;
+            }
+        }
+        assert_eq!(press(&mut bare, "1"), Vec::new());
+        assert!(press(&mut bare, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(&mut bare, answer_done_code(0, 4)),
+            Vec::new(),
+            "an option-only refusal keeps no draft"
+        );
+        assert_eq!(
+            bare.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(words::CANNOT_ANSWER_HERE)
+        );
+    }
+
+    #[test]
+    fn draft_load_for_the_other_kind_is_ignored() {
+        // A discuss draft arriving while the answer box edits (and
+        // back) changes nothing: each box restores only its own
+        // words.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftLoaded {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Discuss,
+                    text: Some("why not both?".to_string()),
+                }
+            ),
+            Vec::new()
+        );
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|pop| pop.answer_text.is_empty()),
+            "a question never restores as an answer"
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftLoaded {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                    text: Some("ship it".to_string()),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.answer_text.clone()),
+            Some("ship it".to_string()),
+            "the box restores its own draft"
+        );
+    }
+
+    #[test]
+    fn posted_answer_nudges_the_waiting_agent() {
+        // A merged Decision names a live agent row: the posted
+        // answer nudges it, and the nudge fold names whether it
+        // landed. The answer stands either way.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], true);
+        assert!(popup_has_agent(&app));
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        let effects = update(&mut app, answer_done_ok(0));
+        assert_eq!(
+            effects.len(),
+            2,
+            "draft delete plus the nudge, got {effects:?}"
+        );
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::DraftDelete { .. })));
+        let nudge = effects.iter().find_map(|effect| match effect {
+            Effect::RunNudge { seq, argv } => Some((*seq, argv.clone())),
+            _ => None,
+        });
+        let (seq, argv) = nudge.expect("a merged answer nudges");
+        assert_eq!(seq, 0);
+        assert_eq!(argv[0], "resume");
+        assert_eq!(argv[1], "repo-a");
+        assert_eq!(argv[2], "38");
+        assert_eq!(
+            update(&mut app, Event::NudgeDone { seq, ok: true }),
+            Vec::new()
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(words::POSTED_NUDGED)
+        );
+        assert!(
+            app.answer_inflight.is_none(),
+            "the nudge fold clears the send"
+        );
+        // A stale nudge changes nothing.
+        app.toast = None;
+        assert_eq!(
+            update(&mut app, Event::NudgeDone { seq, ok: false }),
+            Vec::new()
+        );
+        assert!(app.toast.is_none());
+        // A missed nudge still stands: the screen says the loop
+        // picks the answer up on the next pass.
+        let mut missed = decision_popup(vec![(1, "ship it", true)], vec![], true);
+        assert_eq!(press(&mut missed, "1"), Vec::new());
+        assert!(press(&mut missed, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        let effects = update(&mut missed, answer_done_ok(0));
+        let (nudge_seq, _) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::RunNudge { seq, .. } => Some((*seq, ())),
+                _ => None,
+            })
+            .expect("the second answer nudges too");
+        assert_eq!(
+            update(
+                &mut missed,
+                Event::NudgeDone {
+                    seq: nudge_seq,
+                    ok: false
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            missed.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some(words::POSTED_NEXT_PASS)
         );
     }
 
@@ -5201,11 +7242,13 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: "x".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: "y".to_string(),
+                    head: false,
                 },
             ],
             truncated: false,
@@ -5233,6 +7276,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -5271,6 +7315,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -5312,6 +7357,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -5506,6 +7552,7 @@ mod tests {
                 at: "t".to_string(),
                 kind: String::new(),
                 text: "curve summary written".to_string(),
+                head: false,
             }],
             truncated: false,
         };
@@ -5535,6 +7582,7 @@ mod tests {
                 at: "t".to_string(),
                 kind: String::new(),
                 text: "kept".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -5585,6 +7633,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -5699,6 +7748,7 @@ mod tests {
                         at: "t".to_string(),
                         kind: String::new(),
                         text: "stale".to_string(),
+                        head: false,
                     }],
                     truncated: false,
                 }),

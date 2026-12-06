@@ -33,7 +33,7 @@ from korapy import paths, settings
 from korapy import tracker as iface
 
 #: Labels that always refuse a backfill release, whatever the class:
-#: design and security reviews need a human eye, a public-interface
+#: design and security reviews need the maintainer's eye, a public-interface
 #: change needs its owner, and `needs-decision` waits on an answer.
 BLOCKED_LABELS = ("design", "security", "public-interface", iface.NEEDS_DECISION)
 

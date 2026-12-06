@@ -373,6 +373,11 @@ pub struct NeedsYouItem {
     /// options past the sixth): empty when the block parsed clean.
     #[serde(default)]
     pub options_problems: Vec<String>,
+    /// The ticket's label names in row order (new in schema 14):
+    /// the answer flow reads them for the risky-label confirm
+    /// screen. Absent on older schemas.
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// The `needs_you` section: items plus the verdict.
@@ -650,8 +655,16 @@ pub struct VersionDoc {
 
 /// One peek line: the local-offset stamp, the entry kind (`says`,
 /// a tool name, `result`, `error`, or `unknown` for a diagnosed
-/// unparseable record) and one capped line. Older servers send no
-/// kind: it defaults to empty and the pane reads it as `says`.
+/// unparseable record), one capped line, and whether the row opens
+/// its session record. The serve side marks the first row of every
+/// record (a result's `-> tool | outcome` summary, a lone `says`
+/// line); the pane folds continuation rows under their head instead
+/// of re-inferring the boundary from the text. Older servers send no
+/// kind: it defaults to empty and the pane reads it as `says`. A row
+/// without a mark reads as a continuation, so an unknown row never
+/// opens a phantom entry; the serve side always marks every row (see
+/// `peek.normalize_line`), so the default only governs hand-built
+/// documents.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct PeekLine {
     #[serde(default)]
@@ -660,6 +673,8 @@ pub struct PeekLine {
     pub kind: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub head: bool,
 }
 
 /// The peek document from `GET /v1/peek`.
