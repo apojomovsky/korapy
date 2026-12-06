@@ -973,21 +973,19 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
         match &pop.answer_mode {
             popup::AnswerMode::Confirm { .. } => {
                 if sending {
-                    "m note  Esc back  y yank  q close  ? help".to_string()
+                    "m note  Esc back".to_string()
                 } else {
-                    "Enter send  m note  Esc back  y yank  q close  ? help".to_string()
+                    "Enter send  m note  Esc back".to_string()
                 }
             }
             popup::AnswerMode::ConfirmTyped { .. } => {
                 if sending {
-                    "Esc back  y yank  q close  ? help".to_string()
+                    "Esc back".to_string()
                 } else {
-                    "Enter send  Esc back  y yank  q close  ? help".to_string()
+                    "Enter send  Esc back".to_string()
                 }
             }
-            popup::AnswerMode::ConfirmRisky { .. } => {
-                "y yank command  Esc back  q close  ? help".to_string()
-            }
+            popup::AnswerMode::ConfirmRisky { .. } => "Esc back".to_string(),
             popup::AnswerMode::Edit { target } => match target {
                 popup::EditTarget::Note { .. } => {
                     "Enter keep  Esc back  Alt-Enter newline".to_string()
@@ -5862,9 +5860,25 @@ mod tests {
     /// One popup chrome line after driving keys: the same fixture
     /// and popup open as the answer screens use.
     fn chrome_keys_for(keys: &[&str]) -> String {
+        chrome_keys_for_risky(keys, false)
+    }
+
+    /// One popup chrome line, with the risky labels when asked: the
+    /// same fixture switch the answer screens use.
+    fn chrome_keys_for_risky(keys: &[&str], risky: bool) -> String {
         use crate::layout::Pane;
         let mut app = App::default();
-        app.snapshot = Some(fixture_snapshot());
+        let mut snapshot = fixture_snapshot();
+        if risky {
+            if let Some(crate::model::Section::Data(needs)) = snapshot.needs_you.as_mut() {
+                for item in &mut needs.items {
+                    if item.kind.as_deref() == Some("decision") {
+                        item.labels = vec!["needs-decision".to_string(), "security".to_string()];
+                    }
+                }
+            }
+        }
+        app.snapshot = Some(snapshot);
         app.footer = Some(Footer::Ok {
             age_s: 3,
             read_s: None,
@@ -5934,6 +5948,24 @@ mod tests {
             note.contains("Alt-Enter newline"),
             "the note box names its newline, got {note:?}"
         );
+    }
+
+    /// The confirm chrome names only what still acts there: the
+    /// send, the note key and the step back on an option confirm,
+    /// the send and the step back on a typed one, and only the step
+    /// back on the risky screen.
+    #[test]
+    fn popup_chrome_narrows_the_confirm_keys() {
+        let confirm = chrome_keys_for(&["1"]);
+        assert_eq!(confirm, "Enter send  m note  Esc back");
+        let typed = chrome_keys_for(&["o", "h", "i", "Enter"]);
+        assert_eq!(typed, "Enter send  Esc back");
+        let sending = chrome_keys_for(&["1", "Enter"]);
+        assert_eq!(sending, "m note  Esc back");
+        let sending_typed = chrome_keys_for(&["o", "h", "i", "Enter", "Enter"]);
+        assert_eq!(sending_typed, "Esc back");
+        let risky = chrome_keys_for_risky(&["1"], true);
+        assert_eq!(risky, "Esc back");
     }
 
     /// The answer-flow screens: the confirm line, the text box, the
@@ -6032,7 +6064,7 @@ mod tests {
                 &["1", "Enter"],
                 None,
                 &format!("answer-sending-{size}.txt"),
-                &["sending...", "m note  Esc back  y yank"],
+                &["sending...", "m note  Esc back"],
             );
             // The risky ticket prints why and the exact command.
             answer_screen(

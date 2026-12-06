@@ -19,6 +19,6 @@ pi┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━�
 │ ┃Ticket URL: https://example.com/repo-a/38                                 ┃ │
 │ ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38      ┌───────────────────────┐
 │ ┃                                                    │answer failed: exit 3  │
-│ ┗ Enter send  m note  Esc back  y yank  q close  ? he└───────────────────────┘
+│ ┗ Enter send  m note  Esc back━━━━━━━━━━━━━━━━━━━━━━━└───────────────────────┘
 └─ ○ 1 ended, za to unfold  +1 more ───────┴─ 3 more below ────────────────────┘
 q quit Tab panes a j/k move Enter details y yank / search : command ? help

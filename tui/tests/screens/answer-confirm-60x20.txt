@@ -16,5 +16,5 @@ p┃Project: proj-a                                         ┃…
 ┌┃Answer repo-a#38 with option 1? Enter send, m note, Esc…┃┐
 │┃Ticket URL: https://example.com/repo-a/38               ┃│
 ├┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38          ┃┤
-└┗ Enter send  m note  Esc back  y yank  q close  ? help━━┛┘
+└┗ Enter send  m note  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘
 q Tab a j/k Enter y za / : r ?
