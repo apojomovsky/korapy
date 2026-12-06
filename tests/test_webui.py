@@ -477,18 +477,38 @@ class SourceDiscipline(unittest.TestCase):
         # "korapy.*" literal, but a call through a computed key (or
         # another constant) has no such literal, and the next-shell
         # pin in test_web_next never reads this directory. Pin every
-        # localStorage call site here instead of with assertIn, so a
-        # third call (or a read, or one in fmt.js) fails closed.
+        # storage call site here instead of with assertIn, so a third
+        # call (or a read, or one in fmt.js) fails closed. The pattern
+        # covers both storage areas and any method name, with an empty
+        # first argument so a keyless wipe is a recorded call rather
+        # than an invisible one. The pin alone fails open on bracketed
+        # access, so the guards below deny the shapes it cannot see,
+        # mirroring test_only_theme_and_token_touch_storage.
         direct = {}
         for name in SHARED_FILES:
             text = web_bytes(name).decode("utf-8")
-            for method, arg in re.findall(
-                r"localStorage\.(getItem|setItem|removeItem)\(([^),]+)", text
+            for storage, method, arg in re.findall(
+                r"((?:local|session)Storage)\.(\w+)\s*\(([^),]*)", text
             ):
-                direct.setdefault(name, []).append((method, arg.strip()))
+                direct.setdefault(name, []).append((storage, method, arg.strip()))
+            self.assertNotIn("sessionStorage", text, name)
+            self.assertIsNone(re.search(r"\.clear\s*\(", text), name)
+            self.assertIsNone(re.search(r"localStorage\s*\[", text), name)
+            code = re.sub(r"//[^\n]*", "", text)
+            code = re.sub(
+                r"localStorage\.(?:setItem|removeItem)\s*\(\s*TOKEN_KEY",
+                "",
+                code,
+            )
+            self.assertNotIn("localStorage", code, name)
         self.assertEqual(
             direct,
-            {"api.js": [("setItem", "TOKEN_KEY"), ("removeItem", "TOKEN_KEY")]},
+            {
+                "api.js": [
+                    ("localStorage", "setItem", "TOKEN_KEY"),
+                    ("localStorage", "removeItem", "TOKEN_KEY"),
+                ]
+            },
         )
 
 
