@@ -1063,7 +1063,14 @@ fn run_plain_peek(client: &Client, app: &mut App) {
     };
     let result = client.peek(&target.repo, target.number, target.role.as_deref(), None);
     let current = peek::resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek);
-    peek::on_fetched(&mut app.peek, &target, result, current.as_ref());
+    peek::on_fetched(
+        &mut app.peek,
+        &target,
+        result,
+        current.as_ref(),
+        app.home.view_width.max(1),
+        app.ascii,
+    );
 }
 
 /// The `--plain` print and exit code for a finished app state:
