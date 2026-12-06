@@ -207,7 +207,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 13,
+                "schema_version": 14,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -555,7 +555,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 13)
+        self.assertEqual(doc["schema_version"], 14)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -1971,7 +1971,7 @@ class CliExits(unittest.TestCase):
                 "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 13)
+        self.assertEqual(doc["schema_version"], 14)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)

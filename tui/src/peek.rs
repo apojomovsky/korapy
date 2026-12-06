@@ -837,11 +837,16 @@ struct Entry {
 }
 
 /// Fold one peek document into entries: consecutive `result`/`error`
-/// lines sharing one stamp join (one tool result with its output);
-/// every other line is its own entry. A missing kind reads as the
-/// agent's words, like an older server's kindless lines. The kind is
-/// external text, so it reads through the same scrub as every other
-/// external string before anything matches on it.
+/// continuation rows sharing one stamp join (one tool result with
+/// its output); every other line is its own entry. The record
+/// boundary rides the serve contract (`head` marks the first row of
+/// every record: a result's `-> tool | outcome` summary, a lone
+/// `says` line), never the text prefix, so an output line starting
+/// with `-> ` joins its own record instead of opening a phantom
+/// entry. A missing kind reads as the agent's words, like an older
+/// server's kindless lines. The kind is external text, so it reads
+/// through the same scrub as every other external string before
+/// anything matches on it.
 fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     for line in &doc.lines {
@@ -851,15 +856,12 @@ fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
             crate::render::clean(&line.kind)
         };
         let folds = kind == KIND_RESULT || kind == KIND_ERROR;
-        // Each result record opens with its one-line summary (the
-        // `-> tool | outcome` shape the serve side renders per
-        // record): a summary always starts a new entry, so two
-        // consecutive records never fold into one and the second
-        // summary is never buried as another output line. Output
-        // lines join the entry their own summary opened.
-        let summary = line.text.starts_with("-> ");
+        // A head row always starts a new entry, so two consecutive
+        // records never fold into one and the second summary is
+        // never buried as another output line. Continuation rows
+        // join the entry their own head opened.
         let joins = folds
-            && !summary
+            && !line.head
             && entries
                 .last()
                 .is_some_and(|prev: &Entry| prev.kind == kind && prev.at == line.at);
@@ -1021,16 +1023,17 @@ fn fit_kind(kind: &str, ascii: bool) -> String {
     format!("{cut}{}", " ".repeat(KIND_COL - wide))
 }
 
-/// One entry head row: the dim wall-clock time (blank when the entry
-/// carries none), the accent kind word, and the entry text. A `new`
-/// mark rides the head row for entries that arrived since the last
-/// scroll.
+/// One entry head row: the text-3 wall-clock time (blank when the
+/// entry carries none), the accent kind word, and the entry text
+/// (result lines in text-2, error lines in err, prose in text). A
+/// `new` mark rides the head row for entries that arrived since the
+/// last scroll.
 fn head_row(entry: &Entry, text: &str, ascii: bool, is_new: bool) -> Vec<crate::table::CellSeg> {
     use crate::table::CellSeg;
     use crate::theme::Tone;
     let time = wall_time(&entry.at).unwrap_or_else(|| " ".repeat(TIME_COL));
     let mut segs = vec![
-        CellSeg::plain(time, Tone::Dim),
+        CellSeg::plain(time, Tone::Faint),
         CellSeg::plain(" ".to_string(), Tone::Text),
         CellSeg::plain(fit_kind(&entry.kind, ascii), Tone::Accent),
         CellSeg::plain(" ".to_string(), Tone::Text),
@@ -1678,6 +1681,10 @@ mod tests {
                     at: format!("19:40:{i:02}"),
                     kind: kind.to_string(),
                     text: text.to_string(),
+                    // The fold only reads `head` on `result`/`error`
+                    // rows; these kindless `says` fixtures never fold,
+                    // so the mark stays off.
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -2942,6 +2949,7 @@ mod tests {
                     at: "19:40:02".to_string(),
                     kind: String::new(),
                     text: "newest".to_string(),
+                    head: false,
                 }],
                 truncated: true,
             }),
@@ -3085,11 +3093,13 @@ mod tests {
                     at: MISSING_STAMP.to_string(),
                     kind: String::new(),
                     text: "Working on it.".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
                     kind: String::new(),
                     text: "second".to_string(),
+                    head: false,
                 },
             ],
             truncated: false,
@@ -3171,6 +3181,7 @@ mod tests {
                 at: "t\u{7}".to_string(),
                 kind: "ba\u{1b}sh".to_string(),
                 text: "a\u{1b}b\u{0}c".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -3199,6 +3210,7 @@ mod tests {
                 at: MISSING_STAMP.to_string(),
                 kind: String::new(),
                 text: format!("see {user}/plan.md and rotate the word"),
+                head: false,
             }],
             truncated: false,
         });
@@ -3511,15 +3523,16 @@ mod tests {
 
     /// A case doc: every line stamped, kinds explicit, mirroring the
     /// serve shape (`at`, `kind`, `text`).
-    fn case_doc(lines: &[(&str, &str, &str)]) -> PeekDoc {
+    fn case_doc(lines: &[(&str, &str, bool, &str)]) -> PeekDoc {
         PeekDoc {
             state: "ready".to_string(),
             lines: lines
                 .iter()
-                .map(|(at, kind, text)| PeekLine {
+                .map(|(at, kind, head, text)| PeekLine {
                     at: at.to_string(),
                     kind: kind.to_string(),
                     text: text.to_string(),
+                    head: *head,
                 })
                 .collect(),
             truncated: false,
@@ -3558,21 +3571,21 @@ mod tests {
     #[test]
     fn entries_fold_same_stamp_results_and_nothing_else() {
         let doc = case_doc(&[
-            ("t0", "says", "first"),
-            ("t1", "result", "-> bash | success"),
-            ("t1", "result", "line 0 ok"),
-            ("t1", "result", "line 1 ok"),
-            ("t1", "error", "-> bash | failed"),
-            ("t2", "result", "-> read | success"),
-            ("t2", "bash", "{\"command\": \"make check\"}"),
-            ("t2", "bash", "{\"command\": \"make lint\"}"),
+            ("t0", "says", true, "first"),
+            ("t1", "result", true, "-> bash | success"),
+            ("t1", "result", false, "line 0 ok"),
+            ("t1", "result", false, "line 1 ok"),
+            ("t1", "error", true, "-> bash | failed"),
+            ("t2", "result", true, "-> read | success"),
+            ("t2", "bash", true, "{\"command\": \"make check\"}"),
+            ("t2", "bash", true, "{\"command\": \"make lint\"}"),
         ]);
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 6, "only the same-stamp result run folds");
         assert_eq!(entries[1].texts.len(), 3);
         assert_eq!(entries[5].texts.len(), 1, "same-kind tool calls never fold");
         // A missing kind reads as the agent's words.
-        let doc = case_doc(&[("t0", "", "hi")]);
+        let doc = case_doc(&[("t0", "", true, "hi")]);
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].kind, KIND_SAYS);
@@ -3580,16 +3593,16 @@ mod tests {
 
     #[test]
     fn two_results_sharing_a_stamp_fold_as_two_entries() {
-        // Adjacent same-stamp, same-kind result lines split on the
-        // record boundary: each record opens with its `-> tool |
-        // outcome` summary, so the second summary starts a new entry
-        // instead of folding into the first. Output lines still join
-        // the entry their own summary opened.
+        // Adjacent same-stamp, same-kind result rows split on the
+        // record boundary the serve contract marks (`head`): each
+        // record's summary starts a new entry instead of folding
+        // into the first. Output rows still join the entry their own
+        // head opened.
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "line 0 ok"),
-            ("t", "result", "-> edit | success"),
-            ("t", "result", "applied"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "line 0 ok"),
+            ("t", "result", true, "-> edit | success"),
+            ("t", "result", false, "applied"),
         ]);
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 2, "one entry per record summary");
@@ -3611,6 +3624,7 @@ mod tests {
         let doc = case_doc(&[(
             "2026-11-07T19:40:00-03:00",
             "says",
+            true,
             "The cache layout is ready for review now",
         )]);
         let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true));
@@ -3630,6 +3644,7 @@ mod tests {
         let doc = case_doc(&[(
             "2026-11-07T19:40:01-03:00",
             "bash",
+            true,
             &format!("{{\"command\": \"make check {}\"", "x".repeat(100)),
         )]);
         let rows = row_texts(layout_rows(&doc, 40, false, 0, None, true));
@@ -3644,7 +3659,7 @@ mod tests {
         // A short tool row fits whole. The target avoids `src/` and
         // `docs/` prefixes: the image contract test reads those as
         // repo files the image must carry.
-        let doc = case_doc(&[("t", "edit", "lib/peek.py")]);
+        let doc = case_doc(&[("t", "edit", true, "lib/peek.py")]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
         assert_eq!(rows, vec!["         edit     lib/peek.py".to_string()]);
     }
@@ -3652,9 +3667,9 @@ mod tests {
     #[test]
     fn results_fold_to_the_summary_plus_a_line_count() {
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "line 0 ok"),
-            ("t", "result", "line 1 ok"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "line 0 ok"),
+            ("t", "result", false, "line 1 ok"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
         assert_eq!(
@@ -3663,15 +3678,15 @@ mod tests {
         );
         // One output line reads singular; none reads no marker.
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "only"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "only"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
         assert_eq!(
             rows,
             vec!["         result   -> bash | success +1 line".to_string()]
         );
-        let doc = case_doc(&[("t", "result", "-> bash | success")]);
+        let doc = case_doc(&[("t", "result", true, "-> bash | success")]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
         assert_eq!(
             rows,
@@ -3682,9 +3697,9 @@ mod tests {
     #[test]
     fn unfolded_results_show_every_line_for_the_popup() {
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "line 0 ok"),
-            ("t", "result", "line 1 ok"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "line 0 ok"),
+            ("t", "result", false, "line 1 ok"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, false));
         assert_eq!(
@@ -3701,10 +3716,10 @@ mod tests {
     fn rules_separate_entries_but_share_same_kind_tool_runs() {
         // says, tool, result, says: a rule between every pair.
         let doc = case_doc(&[
-            ("t0", "says", "working"),
-            ("t1", "bash", "make test"),
-            ("t2", "result", "-> bash | success"),
-            ("t3", "says", "done"),
+            ("t0", "says", true, "working"),
+            ("t1", "bash", true, "make test"),
+            ("t2", "result", true, "-> bash | success"),
+            ("t3", "says", true, "done"),
         ]);
         let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true));
         assert_eq!(rows.len(), 7, "four entries read seven rows, got {rows:?}");
@@ -3714,9 +3729,9 @@ mod tests {
         assert!(rows[0].contains("working"));
         // Consecutive calls of the same tool share one rule.
         let doc = case_doc(&[
-            ("t0", "bash", "make test"),
-            ("t1", "bash", "make lint"),
-            ("t2", "edit", "lib/peek.py"),
+            ("t0", "bash", true, "make test"),
+            ("t1", "bash", true, "make lint"),
+            ("t2", "edit", true, "lib/peek.py"),
         ]);
         let rows = row_texts(layout_rows(&doc, 40, true, 0, None, true));
         assert_eq!(
@@ -3736,11 +3751,21 @@ mod tests {
         use crate::table::ToneSpan;
         use crate::theme::Tone;
         let doc = case_doc(&[
-            ("2026-11-07T19:40:00-03:00", "says", "hi"),
-            ("2026-11-07T19:40:01-03:00", "bash", "make test"),
-            ("2026-11-07T19:40:02-03:00", "result", "-> bash | success"),
-            ("2026-11-07T19:40:03-03:00", "error", "-> bash | failed"),
-            ("unknown", "unknown", "not JSON"),
+            ("2026-11-07T19:40:00-03:00", "says", true, "hi"),
+            ("2026-11-07T19:40:01-03:00", "bash", true, "make test"),
+            (
+                "2026-11-07T19:40:02-03:00",
+                "result",
+                true,
+                "-> bash | success",
+            ),
+            (
+                "2026-11-07T19:40:03-03:00",
+                "error",
+                true,
+                "-> bash | failed",
+            ),
+            ("unknown", "unknown", true, "not JSON"),
         ]);
         let rows = layout_rows(&doc, 80, false, 0, None, true);
         let tones: Vec<Vec<Tone>> = rows
@@ -3752,36 +3777,49 @@ mod tests {
                     .collect()
             })
             .collect();
-        // Time dim, kind accent, then the per-kind text tier on every
-        // head row (rules carry no kind span).
+        // Time text-3, kind accent, then the per-kind text tier on
+        // every head row (rules carry no kind span): result text-2,
+        // error text err, prose text.
         assert_eq!(
             tones[0],
-            vec![Tone::Dim, Tone::Text, Tone::Accent, Tone::Text, Tone::Text]
+            vec![
+                Tone::Faint,
+                Tone::Text,
+                Tone::Accent,
+                Tone::Text,
+                Tone::Text
+            ]
         );
         assert_eq!(
             tones[2],
-            vec![Tone::Dim, Tone::Text, Tone::Accent, Tone::Text, Tone::Text]
+            vec![
+                Tone::Faint,
+                Tone::Text,
+                Tone::Accent,
+                Tone::Text,
+                Tone::Text
+            ]
         );
         assert_eq!(
             tones[4],
-            vec![Tone::Dim, Tone::Text, Tone::Accent, Tone::Text, Tone::Dim]
+            vec![Tone::Faint, Tone::Text, Tone::Accent, Tone::Text, Tone::Dim]
         );
         assert_eq!(
             tones[6],
-            vec![Tone::Dim, Tone::Text, Tone::Accent, Tone::Text, Tone::Err]
+            vec![Tone::Faint, Tone::Text, Tone::Accent, Tone::Text, Tone::Err]
         );
         assert_eq!(
             tones[8],
-            vec![Tone::Dim, Tone::Text, Tone::Accent, Tone::Text, Tone::Err]
+            vec![Tone::Faint, Tone::Text, Tone::Accent, Tone::Text, Tone::Err]
         );
     }
 
     #[test]
     fn new_marks_ride_the_last_fresh_entries_until_a_scroll() {
         let doc = case_doc(&[
-            ("t0", "says", "a"),
-            ("t1", "says", "b"),
-            ("t2", "says", "c"),
+            ("t0", "says", true, "a"),
+            ("t1", "says", true, "b"),
+            ("t2", "says", true, "c"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 2, None, true));
         assert!(
@@ -3874,24 +3912,25 @@ mod tests {
     fn consecutive_results_start_a_new_entry_at_each_summary() {
         // Two unstamped `tool.result` records share one stamp, so the
         // old fold read them as one entry and buried the second
-        // summary as another output line. Each record opens with its
-        // `-> tool | outcome` summary: summaries never join, so the
+        // summary as another output line. Each record's head row
+        // (marked by the serve contract) starts a new entry, so the
         // pane folds each record under its own head with its own
         // `+N lines` marker.
-        let line = |text: &str| PeekLine {
+        let line = |head: bool, text: &str| PeekLine {
             at: MISSING_STAMP.to_string(),
             kind: KIND_RESULT.to_string(),
             text: text.to_string(),
+            head,
         };
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(PeekDoc {
             state: "ready".to_string(),
             lines: vec![
-                line("-> bash | success"),
-                line("line 0 ok"),
-                line("-> edit | success"),
-                line("applied"),
+                line(true, "-> bash | success"),
+                line(false, "line 0 ok"),
+                line(true, "-> edit | success"),
+                line(false, "applied"),
             ],
             truncated: false,
         });
@@ -3899,6 +3938,30 @@ mod tests {
         assert_eq!(text[1], "         result   -> bash | success +1 line");
         assert_eq!(text[2], "\u{2500}".repeat(80));
         assert_eq!(text[3], "         result   -> edit | success +1 line");
+    }
+
+    #[test]
+    fn an_arrow_prefixed_output_line_joins_its_record() {
+        // A tool-result *output* line starting with `-> ` (shell
+        // progress like `-> next`) is no new record: the boundary
+        // rides the serve contract (`head`), never the text prefix,
+        // so one record renders as one entry instead of splitting a
+        // phantom entry that wears a summary it never had.
+        let doc = case_doc(&[
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "-> next"),
+            ("t", "result", false, "done"),
+            ("t", "result", true, "-> edit | success"),
+            ("t", "result", false, "applied"),
+        ]);
+        let entries = entries_for(&doc);
+        assert_eq!(
+            entries.len(),
+            2,
+            "an arrow-prefixed output joins its own record"
+        );
+        assert_eq!(entries[0].texts.len(), 3);
+        assert_eq!(entries[1].texts.len(), 2);
     }
 
     #[test]
@@ -3965,11 +4028,53 @@ mod tests {
         // screen alone.
         use crate::theme::{ColorDepth, Palette, Theme, Tone};
         let palette = Palette::resolve(Theme::Dark, ColorDepth::None);
-        for tone in [Tone::Dim, Tone::Accent, Tone::Text, Tone::Err] {
+        for tone in [Tone::Faint, Tone::Accent, Tone::Text, Tone::Dim, Tone::Err] {
             assert!(
                 palette.style(tone).fg.is_none(),
                 "no foreground for {tone:?} without colour"
             );
         }
+    }
+
+    #[test]
+    fn peek_tail_colours_resolve_to_their_escape_sequences() {
+        // The tail palette as the terminal sees it at 16 colours:
+        // the stamp reads text-3 (dim, no foreground), the kind
+        // word accent (cyan), result lines text-2 (dim), failures
+        // err (red) and the agent's prose text (the default
+        // foreground). With `kinds_read_their_tones...` pinning
+        // which tier each cell carries, this pins the bytes.
+        use crate::theme::{ColorDepth, Palette, Theme, Tone};
+        use ratatui::style::{Color, Modifier};
+        let palette = Palette::resolve(Theme::Dark, ColorDepth::Ansi16);
+        let faint = palette.style(Tone::Faint);
+        assert_eq!(faint.fg, None, "text-3 paints no foreground");
+        assert!(
+            faint.add_modifier.contains(Modifier::DIM),
+            "text-3 reads dim, got {:?}",
+            faint.add_modifier
+        );
+        assert_eq!(
+            palette.style(Tone::Accent).fg,
+            Some(Color::Cyan),
+            "the kind word paints cyan"
+        );
+        let dim = palette.style(Tone::Dim);
+        assert_eq!(dim.fg, None, "text-2 paints no foreground");
+        assert!(
+            dim.add_modifier.contains(Modifier::DIM),
+            "text-2 reads dim, got {:?}",
+            dim.add_modifier
+        );
+        assert_eq!(
+            palette.style(Tone::Err).fg,
+            Some(Color::Red),
+            "failures paint red"
+        );
+        assert_eq!(
+            palette.style(Tone::Text).fg,
+            None,
+            "prose paints the terminal default"
+        );
     }
 }

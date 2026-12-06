@@ -6,10 +6,12 @@
 //! table, theme/glyphs/words, layout stubs and the terminal guard.
 
 pub mod agents_view;
+pub mod answer_run;
 pub mod app;
 pub mod client;
 pub mod clipboard;
 pub mod constants;
+pub mod drafts;
 pub mod glyphs;
 pub mod home;
 pub mod keys;
