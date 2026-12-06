@@ -661,11 +661,31 @@ mod tests {
         use crate::model::{DecisionOption, NeedsYouItem};
         let item = NeedsYouItem {
             options: vec![
-                DecisionOption { number: Some(2), text: None, recommended: None },
-                DecisionOption { number: Some(0), text: None, recommended: None },
-                DecisionOption { number: Some(-1), text: None, recommended: None },
-                DecisionOption { number: None, text: None, recommended: None },
-                DecisionOption { number: Some(12), text: None, recommended: None },
+                DecisionOption {
+                    number: Some(2),
+                    text: None,
+                    recommended: None,
+                },
+                DecisionOption {
+                    number: Some(0),
+                    text: None,
+                    recommended: None,
+                },
+                DecisionOption {
+                    number: Some(-1),
+                    text: None,
+                    recommended: None,
+                },
+                DecisionOption {
+                    number: None,
+                    text: None,
+                    recommended: None,
+                },
+                DecisionOption {
+                    number: Some(12),
+                    text: None,
+                    recommended: None,
+                },
             ],
             ..Default::default()
         };

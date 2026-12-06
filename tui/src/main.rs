@@ -1660,7 +1660,7 @@ fn main() {
         // worker and replaces the copy on the good answer.
         let good = carried_good_snapshot(&event);
         let was_confirming = is_confirming(&app);
-        let mut pending = render::step(&mut app, event, &mut terminal, config.ascii);
+        let pending = render::step(&mut app, event, &mut terminal, config.ascii);
         // Entering the confirm line stamps the pick: an `Enter`
         // inside the pick window is the same reflex, not a send.
         if is_confirming(&app) && !was_confirming {
@@ -1908,8 +1908,10 @@ mod tests {
             has_agent: false,
         };
         let now = std::time::Instant::now();
-        let mut app = App::default();
-        app.answer_inflight = Some(inflight());
+        let mut app = App {
+            answer_inflight: Some(inflight()),
+            ..Default::default()
+        };
         let kept = apply_send_debounce(
             &mut app,
             pending(),
