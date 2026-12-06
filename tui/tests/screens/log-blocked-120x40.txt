@@ -1,0 +1,40 @@
+host-1  data as of 22:43:56, 3 s ago
+◆ The verdict is unavailable.
+pipeline: not reported
+┌─ Needs you (1) ─┬────────────┬───────────────────────────────────────────────┬───────┬───────────────────────────────┐
+│ KIND            │ REF        │ TITLE                                         │   AGE │ NEXT STEP                     │
+├─────────────────┴────────────┴───────────────────────────────────────────────┴───────┴───────────────────────────────┤
+│ ▲ Stuck           repo-a#43    Wait on the review round                          25h   do line                       │
+│ why why line  do do line                                                                                             │
+├─ Running now (0) ─────┬──────────┬─────────────────────┬───────┬─ Limits ─────┬───────────────────────────┬──────────┤
+│ STATUS    │ REF       │ ROLE     │ DOING               │   AGE │ NAME         │ READING                   │ NOTE     │
+├───────────┴───────────┴──────────┴─────────────────────┴───────┼──────────────┴───────────────────────────┴──────────┤
+│ Next start┏ ▲ Stuck repo-a#43  Summary [Log] Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓           │
+│           ┃Wait on the review round (repo-a#43)                                                          ┃           │
+│           ┃project proj-a round 1 pull ? filed ? ago                                                     ┃           │
+│           ┃data as of 3 s ago                                                                            ┃           │
+└───────────┃Now waiting: Ready, waiting: default branch red                                               ┃───────────┘
+            ┃loading timeline…                                                                             ┃
+            ┃STATE     STEP              WHEN FOR DETAIL                                                   ┃
+            ┃? unknown Filed             ?    ?   filed time not recorded                                  ┃
+            ┃▲ waiting Ready             ?    ?   waiting: default branch red                              ┃
+            ┃○ next    Taken by a worker ?    ?   no worker yet                                            ┃
+            ┃○ next    Worker running    ?    ?   no worker yet                                            ┃
+            ┃○ next    Pull request      ?    ?   no pull yet                                              ┃
+            ┃? unknown Code review       ?    ?   no review yet                                            ┃
+            ┃? unknown Fix rounds        ?    ?   no fix rounds yet                                        ┃
+            ┃? unknown Checks green      ?    ?   no pull yet                                              ┃
+            ┃? unknown Approved          ?    ?   no pull yet                                              ┃
+            ┃? unknown Merged            ?    ?   no pull yet                                              ┃
+            ┃? unknown Closed            ?    ?   close not recorded                                       ┃
+            ┗ Enter choose  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+
+
+
+
+
+
+
+
+
+q quit Tab panes a agents j/k move Enter details y yank / search : command ? help

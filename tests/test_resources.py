@@ -917,6 +917,21 @@ class PressureParse(unittest.TestCase):
         with self.assertRaises(R.LimitsError):
             R.pressure_dict({"saturated": False, "ncpu": 2.5})
 
+    def test_nonfinite_loadavg_reads_unknown_everywhere(self):
+        for loadavg in (
+            "nan 0.60 0.45 2/500 12345\n",
+            "inf 0.60 0.45 2/500 12345\n",
+            "-inf 0.60 0.45 2/500 12345\n",
+            "1e999 0.60 0.45 2/500 12345\n",
+        ):
+            with self.subTest(loadavg=loadavg):
+                reading = R.parse_pressure(loadavg, MEMINFO, 2)
+                self.assertIsNone(reading.load_per_cpu)
+                self.assertIsNone(reading.load_1min)
+                self.assertFalse(reading.saturated)
+                self.assertEqual(reading.mem_available_pct, 55.0)
+                self.assertEqual(R.load_per_cpu(loadavg, 2), None)
+
     def test_per_cpu_matches_the_load_per_cpu_resolver(self):
         loadavgs = [
             LOADAVG,
@@ -924,6 +939,10 @@ class PressureParse(unittest.TestCase):
             "garbage\n",
             "",
             None,
+            "nan 0.60 0.45 2/500 12345\n",
+            "inf 0.60 0.45 2/500 12345\n",
+            "-inf 0.60 0.45 2/500 12345\n",
+            "1e999 0.60 0.45 2/500 12345\n",
         ]
         for ncpu in (4, 2, 1, 0, None, True):
             for loadavg in loadavgs:

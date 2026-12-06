@@ -679,6 +679,66 @@ pub struct PeekResponse {
     pub peek: PeekDoc,
 }
 
+/// One timeline step from `GET /v1/timeline`: the server step id,
+/// its state word, the detail text and the real times (`at`/`until`,
+/// `approx` when approximate, `count` for the `fixes` main row).
+/// Unknown fields are ignored; absent fields read as unknown.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+pub struct TimelineStep {
+    #[serde(default, rename = "key", alias = "step")]
+    pub step: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub at: Option<f64>,
+    #[serde(default)]
+    pub until: Option<f64>,
+    #[serde(default)]
+    pub approx: bool,
+    #[serde(default)]
+    pub count: Option<i64>,
+}
+
+/// One folded timeline event: repeats arrive folded with a count.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+pub struct TimelineEvent {
+    #[serde(default)]
+    pub at: Option<f64>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub count: Option<i64>,
+}
+
+/// The timeline document from `GET /v1/timeline`: the ticket's
+/// twelve progress steps with real times, folded events and the
+/// `truncated` mark. The Log tab maps its steps and events instead
+/// of the snapshot ladder while it answers.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+pub struct TimelineDoc {
+    #[serde(default)]
+    pub schema: u32,
+    #[serde(default, rename = "ref")]
+    pub ref_: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub as_of: f64,
+    #[serde(default)]
+    pub steps: Vec<TimelineStep>,
+    #[serde(default)]
+    pub events: Vec<TimelineEvent>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// The timeline route answers the document bare (`build_timeline`'s
+/// `{schema, ref, title, as_of, steps, events, truncated}`), so the
+/// client parses the body straight into [`TimelineDoc`].
 #[allow(dead_code)]
 fn _assert_default_list_helper() {
     let _ = default_list_or_unknown::<String>;
@@ -986,6 +1046,29 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&unnamed).unwrap())
                 .expect("the unnamed error reads back");
         assert_eq!(back, Section::Error { error: None });
+    }
+
+    #[test]
+    fn a_timeline_doc_reads_the_server_key_shape() {
+        // The server sends `key` (`timeline._step`); `step` stays
+        // as an alias for old saved copies only.
+        let doc: TimelineDoc = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "ref": "repo-a#42",
+            "title": "Review the dashboard patch",
+            "as_of": 1_794_091_436.0,
+            "steps": [
+                {"key": "filed", "state": "done", "detail": "open"},
+                {"step": "ready", "state": "done", "detail": "no wait"},
+            ],
+            "events": [],
+            "truncated": false,
+        }))
+        .expect("both key and step read");
+        assert_eq!(doc.steps[0].step, "filed");
+        assert_eq!(doc.steps[1].step, "ready");
+        let value = serde_json::to_value(&doc).expect("timeline serializes");
+        assert_eq!(value["steps"][0]["key"], "filed");
     }
 
     #[test]
