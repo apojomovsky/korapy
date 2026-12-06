@@ -531,12 +531,14 @@ own ticket.
 The peek document is `{peek: {state, lines, truncated}}`
 (`peek_for_ticket` through the one bounded reader in `peek.py`):
 at most 50 lines and 32 KiB read from the end of the newest
-session file of the ticket and role, each line `{at, kind, text}`
-with the entry's local-offset stamp, its kind (`says`, a tool
-name, `result`, `error`, or `unknown` for a diagnosed-unparseable
-record) and the one-line text. Streamed text fragments join into
-one `says` line per message; a tool result carries its output
-lines behind the one-line summary so the pane can fold them. A
+session file of the ticket and role, each line
+`{at, kind, text, head}` with the entry's local-offset stamp, its
+kind (`says`, a tool name, `result`, `error`, or `unknown` for a
+diagnosed-unparseable record), the one-line text, and whether the
+row opens its session record. A result carries its output lines
+behind the one-line summary head row, so the pane folds them
+without re-inferring the boundary from the summary's text.
+Streamed text fragments join into one `says` line per message. A
 missing or unreadable session answers 200 with
 `state: not-available` (the pane states the miss, never an empty
 pane); a peek never answers 404 for a missing session, and the
