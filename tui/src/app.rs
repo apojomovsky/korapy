@@ -1612,6 +1612,22 @@ fn on_decision_summary(app: &App) -> bool {
     })
 }
 
+/// Whether a post is in flight for the ticket the popup shows: the
+/// chrome and the key guard read this one helper, so the two can
+/// never disagree about what still acts mid-send.
+pub(crate) fn answer_sending_for_popup(app: &App) -> bool {
+    let pop = match app.popup.as_ref() {
+        Some(pop) => pop,
+        None => return false,
+    };
+    let shown = popup::popup_item(app.snapshot.as_ref(), pop).and_then(|item| item.ref_);
+    app.answer_inflight.as_ref().is_some_and(|pending| {
+        shown
+            .as_deref()
+            .is_some_and(|reference| reference == pending.reference)
+    })
+}
+
 /// The send refusal for this screen, with its sentence: saved
 /// copies, dead servers and stale reads refuse, everything else
 /// answers. One function, so the key handler and the plain path
@@ -1623,9 +1639,7 @@ pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
     let sentence = match &refusal {
         popup::AnswerRefusal::Saved { age_s } => words::answer_refused_saved(*age_s),
         popup::AnswerRefusal::Down { age_s } => words::answer_refused_down(&words::age_old(*age_s)),
-        popup::AnswerRefusal::Stale { age_s } => {
-            words::answer_refused_stale(&words::age_old(*age_s))
-        }
+        popup::AnswerRefusal::Stale { age_s } => words::answer_refused_stale(*age_s),
     };
     Some((refusal, sentence))
 }
@@ -2055,7 +2069,7 @@ fn popup_yank_ref(app: &App) -> Option<String> {
 /// discuss, own-answer) and `1`–`9` pick an option, `d`/`o` open the
 /// text boxes; `Enter` chooses (the confirm line sends through
 /// `korapy answer`, opening the full agent view on an agent popup);
-/// the risky confirm screen never sends. `y` yanks; `Esc` steps back
+/// the risky confirm screen never sends; `Esc` steps back
 /// (confirm line, box with the draft kept, help in place, closed);
 /// `q` closes; `r` refetches; `?` shows help in place with `Esc` back
 /// to the popup.
@@ -2074,6 +2088,29 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         && !app.popup.as_ref().is_some_and(|pop| pop.help_in_popup);
     if box_open {
         return update_answer_box_key(app, key);
+    }
+    // On a Decision confirm line only the send, the step back and
+    // the note key act (`Ctrl-C` still quits through the global
+    // arm): without bracketed paste a terminal leaks pasted text as
+    // keystrokes, and no stray `y`, `q` or `k` may copy, close or
+    // move from an armed confirm. Every `Enter` is debounced at the
+    // send, so nothing here can double-send. Once the post is out
+    // the note key stays quiet too: the send already ran without
+    // `--message`, so a late note would read as kept on screen
+    // while the worker never sees it.
+    let confirm_armed = on_decision_summary(app)
+        && matches!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Confirm { .. })
+                | Some(popup::AnswerMode::ConfirmTyped { .. })
+                | Some(popup::AnswerMode::ConfirmRisky { .. })
+        );
+    if confirm_armed {
+        let sending = answer_sending_for_popup(app);
+        let note_key = key == "m" && !sending;
+        if !matches!(key, "Enter" | "Esc" | "Ctrl-C") && !note_key {
+            return Vec::new();
+        }
     }
     let pop = match app.popup.as_mut() {
         Some(pop) => pop,
@@ -2221,30 +2258,8 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             return Vec::new();
         }
         "y" => {
-            // On the risky confirm screen `y` yanks the exact
-            // `korapy answer ... --confirm` command to run elsewhere:
-            // the dashboard never sends `--confirm` on its own.
-            if let Some(popup::AnswerMode::ConfirmRisky {
-                option,
-                message,
-                discuss,
-                ..
-            }) = app.popup.as_ref().map(|pop| pop.answer_mode.clone())
-            {
-                let reference = app
-                    .popup
-                    .as_ref()
-                    .and_then(|pop| popup::popup_item(app.snapshot.as_ref(), pop))
-                    .and_then(|item| item.ref_.clone())
-                    .unwrap_or_default();
-                if let Some(mut argv) =
-                    crate::answer_run::answer_argv(&reference, option, message.as_deref(), discuss)
-                {
-                    argv.push("--confirm".to_string());
-                    let command = crate::answer_run::display_command(&argv);
-                    return vec![Effect::Yank(command)];
-                }
-            }
+            // `y` stays quiet on an armed confirm (the guard above
+            // already returned): it only yanks here.
             // A send that found no `korapy` on PATH showed its exact
             // command to yank instead: while that toast still shows,
             // `y` yanks the command, not the ticket URL. A refused
@@ -2308,6 +2323,9 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
     // Answer rows while a Decision shows its Summary: digits pick an
     // option row (`1`–`9`), `d` opens discuss, `o` the own-answer
     // box. Picking shows the confirm line; `Enter` sends from there.
+    // While a post is in flight every key that opens an input or
+    // arms a send stays quiet: the screen already says `sending...`
+    // and a second answer would be swallowed as a duplicate.
     if on_decision_summary(app)
         && app.popup.as_ref().is_some_and(|pop| {
             matches!(
@@ -2316,6 +2334,14 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             )
         })
     {
+        if answer_sending_for_popup(app)
+            && (key == "d"
+                || key == "o"
+                || key == "m"
+                || (key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return Vec::new();
+        }
         if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
             if let Some(digit) = key.chars().next() {
                 let rows = popup_answer_rows(app);
@@ -2352,7 +2378,8 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         }
         // A note rides with the pick: `m` on the confirm line opens
         // the note box, sent as the pick plus `--message`. On the
-        // rows `m` does nothing.
+        // rows `m` does nothing, and once the post is out the guard
+        // above already swallowed it.
         if key == "m" {
             if let Some(popup::AnswerMode::Confirm { number, .. }) =
                 app.popup.as_ref().map(|pop| pop.answer_mode.clone())
@@ -2454,12 +2481,18 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             // the picked row chooses (the confirm line shows), the
             // confirm line sends through `korapy answer`, the boxes
             // send their text. The risky confirm screen never sends:
-            // only `Esc` (and `y` for the command) acts there. Off
+            // only `Esc` steps back there. Off
             // the Summary tab a Decision keeps its read-only shape.
             if on_decision_summary(app) {
                 let mode = app.popup.as_ref().map(|pop| pop.answer_mode.clone());
                 match mode {
                     Some(popup::AnswerMode::Pick) => {
+                        // While a post is in flight choosing a row
+                        // would arm a second answer the send swallows
+                        // as a duplicate, so `Enter` stays quiet too.
+                        if answer_sending_for_popup(app) {
+                            return Vec::new();
+                        }
                         let rows = popup_answer_rows(app);
                         let index = app.popup.as_ref().map(|pop| pop.option_idx).unwrap_or(0);
                         match rows.get(index).copied() {
@@ -2511,7 +2544,7 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                     Some(popup::AnswerMode::ConfirmRisky { .. }) => {
                         // The dashboard never sends `--confirm` on its
                         // own: `Enter` here sends nothing. `Esc` steps
-                        // back, `y` yanks the command to run elsewhere.
+                        // back.
                         return Vec::new();
                     }
                     Some(popup::AnswerMode::Edit { .. }) => {
@@ -4755,6 +4788,123 @@ mod tests {
     }
 
     #[test]
+    fn confirm_modes_ignore_stray_keys() {
+        // Without bracketed paste a terminal leaks pasted text as
+        // keystrokes: on an armed confirm only the send, the step
+        // back and the note key may act (`Ctrl-C` still quits), so
+        // no stray `y`, `q` or `k` copies, closes or moves.
+        use crate::model::{DecisionOption, NeedsYouItem, Section};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    options: vec![
+                        DecisionOption {
+                            number: Some(1),
+                            text: Some("ship it".to_string()),
+                            recommended: Some(false),
+                        },
+                        DecisionOption {
+                            number: Some(2),
+                            text: Some("hold it".to_string()),
+                            recommended: Some(true),
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let _ = press(&mut app, "Enter");
+        assert!(app.popup.is_some(), "Enter opens the popup");
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let confirm = |app: &App| app.popup.as_ref().map(|pop| pop.answer_mode.clone());
+        assert_eq!(
+            confirm(&app),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: None
+            }),
+            "the digit arms the confirm"
+        );
+        // `y` copies nothing, `q` closes nothing, `k`/`j` move
+        // nothing, and neither refetch, help, digits nor the boxes
+        // answer a pasted fragment.
+        for stray in ["y", "Y", "q", "k", "j", "r", "?", "L", "2", "d", "o", "Tab"] {
+            assert_eq!(
+                press(&mut app, stray),
+                Vec::new(),
+                "{stray:?} stays quiet on the confirm"
+            );
+        }
+        assert!(app.popup.is_some(), "no stray key closed the popup");
+        assert_eq!(
+            confirm(&app),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: None
+            })
+        );
+        assert!(
+            app.popup.as_ref().is_none_or(|pop| !pop.help_in_popup),
+            "no stray key opened help"
+        );
+        // The note key still opens the note box, and `Esc` still
+        // steps back to the rows.
+        assert_eq!(press(&mut app, "m"), Vec::new());
+        assert!(matches!(
+            confirm(&app),
+            Some(popup::AnswerMode::Edit { .. })
+        ));
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(
+            confirm(&app),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: None
+            })
+        );
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(confirm(&app), Some(popup::AnswerMode::Pick));
+        // The typed confirm swallows strays the same way, while
+        // `Enter` still sends. Opening the box loads the draft and
+        // typing saves it, so only the mode is pinned here.
+        let _ = press(&mut app, "o");
+        assert!(matches!(
+            confirm(&app),
+            Some(popup::AnswerMode::Edit { .. })
+        ));
+        let _ = press(&mut app, "h");
+        let _ = press(&mut app, "i");
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert!(matches!(
+            confirm(&app),
+            Some(popup::AnswerMode::ConfirmTyped { .. })
+        ));
+        for stray in ["y", "q", "k", "m"] {
+            assert_eq!(
+                press(&mut app, stray),
+                Vec::new(),
+                "{stray:?} stays quiet on the typed confirm"
+            );
+        }
+        assert!(matches!(
+            confirm(&app),
+            Some(popup::AnswerMode::ConfirmTyped { .. })
+        ));
+        assert!(
+            press(&mut app, "Enter")
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunAnswer { .. })),
+            "Enter still sends the typed text"
+        );
+    }
+
+    #[test]
     fn popup_follows_the_identity_after_a_reorder() {
         // Two decisions listed: the popup opens on cursor 0, then a
         // refetch swaps the rows. The answer rows, the digit pick
@@ -5103,11 +5253,12 @@ mod tests {
     }
 
     #[test]
-    fn y_yanks_the_shown_command_when_korapy_is_missing() {
-        // No `korapy` on PATH shows the exact command so the
-        // maintainer can yank it: `y` yanks that command, not the
-        // ticket URL. A newer toast retires the command and `y`
-        // falls back to the URL.
+    fn failed_send_leaves_the_confirm_armed_and_quiet() {
+        // No `korapy` on PATH shows the exact command on the armed
+        // confirm so it reads on screen: `y` and `q` stay quiet
+        // there, `Esc` steps back, and `y` on the rows yanks the
+        // shown command. A newer toast retires the command and `y`
+        // on the rows falls back to the URL.
         let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
         assert_eq!(press(&mut app, "1"), Vec::new());
         assert!(press(&mut app, "Enter")
@@ -5123,10 +5274,21 @@ mod tests {
             ),
             Vec::new()
         );
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Confirm { .. })
+            ),
+            "the failed send stays on the confirm"
+        );
+        assert_eq!(press(&mut app, "y"), Vec::new(), "`y` stays quiet");
+        assert_eq!(press(&mut app, "q"), Vec::new(), "`q` stays quiet");
+        assert!(app.popup.is_some(), "no stray key closed the popup");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert_eq!(
             press(&mut app, "y"),
             vec![Effect::Yank("korapy answer repo-a#38 1".to_string())],
-            "`y` yanks the shown command, not the ticket URL"
+            "`y` on the rows yanks the shown command"
         );
         // A newer toast retires the command: `y` yanks the URL.
         app.toast = Some(popup::Toast {
@@ -5141,6 +5303,117 @@ mod tests {
             )],
             "a replaced toast falls back to the ticket URL"
         );
+    }
+
+    #[test]
+    fn note_key_stays_quiet_while_a_send_is_in_flight() {
+        // `Enter` on the confirm starts the post without `--message`;
+        // `m` while it is out opens nothing, types nothing and sends
+        // nothing: a late note would read as kept on screen while
+        // the worker never sees it. `Enter` stays debounced to the
+        // same send.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let sent = press(&mut app, "Enter");
+        let argv = sent
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::RunAnswer { argv, .. } => Some(argv.clone()),
+                _ => None,
+            })
+            .expect("Enter sends the picked option");
+        assert!(
+            !argv.iter().any(|arg| arg == "--message"),
+            "no note rides the send, got {argv:?}"
+        );
+        assert!(
+            app.answer_inflight.is_some(),
+            "the post is in flight while the worker runs"
+        );
+        assert_eq!(
+            press(&mut app, "m"),
+            Vec::new(),
+            "`m` opens no note box mid-flight"
+        );
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Confirm { .. })
+            ),
+            "the confirm stays armed, no box opened"
+        );
+        for stray in ["h", "i", "y", "q"] {
+            assert_eq!(
+                press(&mut app, stray),
+                Vec::new(),
+                "{stray:?} stays quiet mid-flight"
+            );
+        }
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Confirm { .. })
+            ),
+            "no stray key left the armed confirm"
+        );
+        assert_eq!(
+            press(&mut app, "Enter"),
+            Vec::new(),
+            "Enter mid-flight is the same send, not a second"
+        );
+    }
+
+    #[test]
+    fn second_answer_stays_quiet_while_a_send_is_in_flight() {
+        // `Esc` mid-flight steps back to the rows, but the post is
+        // still out: `o`, `d`, a digit, `m` and `Enter` must open
+        // and arm nothing, or the second answer is swallowed as a
+        // duplicate of the first with no draft kept.
+        let mut app = decision_popup(
+            vec![(1, "ship it", false), (2, "hold it", true)],
+            vec![],
+            false,
+        );
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let sent = press(&mut app, "Enter");
+        assert!(
+            sent.iter()
+                .any(|effect| matches!(effect, Effect::RunAnswer { .. })),
+            "Enter sends the picked option, got {sent:?}"
+        );
+        assert!(
+            app.answer_inflight.is_some(),
+            "the post is in flight while the worker runs"
+        );
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Pick)
+            ),
+            "Esc steps back to the rows"
+        );
+        for key in ["o", "d", "2", "m", "Enter"] {
+            assert_eq!(
+                press(&mut app, key),
+                Vec::new(),
+                "{key:?} starts no second answer mid-flight"
+            );
+        }
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Pick)
+            ),
+            "the rows never armed a confirm mid-flight"
+        );
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|pop| pop.answer_text.is_empty()),
+            "no box collected words mid-flight"
+        );
+        assert!(app.popup.is_some(), "no key closed the popup");
     }
 
     #[test]
@@ -5221,8 +5494,8 @@ mod tests {
     #[test]
     fn risky_ticket_shows_the_confirm_screen_and_never_sends() {
         // A `security` label shows the confirm screen printing why
-        // instead of building a send. `Enter` sends nothing, `y`
-        // yanks the exact `--confirm` command, `Esc` steps back.
+        // instead of building a send. `Enter` sends nothing, stray
+        // keys (`y`, `q`) stay quiet, `Esc` steps back.
         let mut app = decision_popup(vec![(1, "ship it", true)], vec!["security"], false);
         assert_eq!(press(&mut app, "1"), Vec::new());
         assert!(
@@ -5234,12 +5507,14 @@ mod tests {
         );
         assert_eq!(press(&mut app, "Enter"), Vec::new(), "Enter never sends");
         assert!(app.answer_inflight.is_none());
-        assert_eq!(
-            press(&mut app, "y"),
-            vec![Effect::Yank(
-                "korapy answer repo-a#38 1 --confirm".to_string()
-            )],
-            "`y` yanks the command to run elsewhere"
+        assert_eq!(press(&mut app, "y"), Vec::new(), "`y` stays quiet");
+        assert_eq!(press(&mut app, "q"), Vec::new(), "`q` stays quiet");
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::ConfirmRisky { .. })
+            ),
+            "no stray key left the screen"
         );
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert_eq!(
@@ -5632,10 +5907,25 @@ mod tests {
         );
         assert_eq!(
             press(&mut app, "y"),
+            Vec::new(),
+            "`y` stays quiet on the refused confirm"
+        );
+        // Stepping back re-saves the kept draft, like leaving the
+        // box did; `y` on the rows then copies the ticket URL.
+        assert_eq!(
+            press(&mut app, "Esc"),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "x".to_string(),
+            }]
+        );
+        assert_eq!(
+            press(&mut app, "y"),
             vec![Effect::Yank(
                 "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
             )],
-            "`y` copies the ticket URL while the sentence shows"
+            "`y` on the rows copies the ticket URL while the sentence shows"
         );
         // An option-only refusal on the same ticket reads the
         // sentence too, with no draft to keep.

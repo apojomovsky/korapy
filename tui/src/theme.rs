@@ -220,6 +220,33 @@ impl Palette {
         Palette { theme, depth }
     }
 
+    /// The selection-bar style over one tone: a reverse bar,
+    /// underlined where no colour reaches. Home rows, Agents rows
+    /// and Decision options share it, so the cursor reads the same
+    /// at every depth: one helper, never a parallel rule.
+    pub fn selected(&self, tone: Tone) -> ratatui::style::Style {
+        use ratatui::style::Modifier;
+        let mut style = self.style(tone).add_modifier(Modifier::REVERSED);
+        if self.depth == ColorDepth::None {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        style
+    }
+
+    /// The search-hit badge: warn reversed, underlined where no
+    /// colour reaches. Home and Agents share it, so a hit reads the
+    /// same at every depth: one helper, never a parallel rule. The
+    /// row holding the current hit adds the underline itself, like
+    /// the selection bar does.
+    pub fn marked(&self) -> ratatui::style::Style {
+        use ratatui::style::Modifier;
+        let mut marked = self.style(Tone::Warn).add_modifier(Modifier::REVERSED);
+        if self.depth == ColorDepth::None {
+            marked = marked.add_modifier(Modifier::UNDERLINED);
+        }
+        marked
+    }
+
     /// The foreground style for one tone: the token hex as RGB at
     /// truecolor, the fixed index at 256 colours, the named colour
     /// at 16 colours, and no foreground at all under `NO_COLOR`
@@ -1094,6 +1121,82 @@ mod tests {
             .style(Tone::Border)
             .add_modifier
             .contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn the_selection_bar_reverses_and_underlines_only_without_colour() {
+        use ratatui::style::Modifier;
+        // One rule for every selection bar: reverse everywhere,
+        // underlined where no colour reaches.
+        for depth in [
+            ColorDepth::Ansi16,
+            ColorDepth::Palette256,
+            ColorDepth::Truecolor,
+        ] {
+            let bar = Palette::resolve(Theme::Dark, depth).selected(Tone::Text);
+            assert!(
+                bar.add_modifier.contains(Modifier::REVERSED),
+                "{depth:?} reverses the bar"
+            );
+            assert!(
+                !bar.add_modifier.contains(Modifier::UNDERLINED),
+                "{depth:?} keeps colour bars underline-free"
+            );
+        }
+        let bare = Palette::resolve(Theme::Dark, ColorDepth::None).selected(Tone::Text);
+        assert!(
+            bare.add_modifier.contains(Modifier::REVERSED),
+            "NO_COLOR keeps the reverse"
+        );
+        assert!(
+            bare.add_modifier.contains(Modifier::UNDERLINED),
+            "NO_COLOR underlines the bar"
+        );
+        assert_eq!(
+            bare.fg,
+            Palette::resolve(Theme::Dark, ColorDepth::None)
+                .style(Tone::Text)
+                .fg,
+            "the bar keeps its tone"
+        );
+    }
+
+    #[test]
+    fn the_hit_badge_reverses_and_underlines_only_without_colour() {
+        use ratatui::style::Modifier;
+        // One rule for every search-hit badge: warn reversed
+        // everywhere, underlined where no colour reaches.
+        for depth in [
+            ColorDepth::Ansi16,
+            ColorDepth::Palette256,
+            ColorDepth::Truecolor,
+        ] {
+            let badge = Palette::resolve(Theme::Dark, depth).marked();
+            assert!(
+                badge.add_modifier.contains(Modifier::REVERSED),
+                "{depth:?} reverses the badge"
+            );
+            assert!(
+                !badge.add_modifier.contains(Modifier::UNDERLINED),
+                "{depth:?} keeps colour badges underline-free"
+            );
+        }
+        let bare = Palette::resolve(Theme::Dark, ColorDepth::None).marked();
+        assert!(
+            bare.add_modifier.contains(Modifier::REVERSED),
+            "NO_COLOR keeps the reverse"
+        );
+        assert!(
+            bare.add_modifier.contains(Modifier::UNDERLINED),
+            "NO_COLOR underlines the badge"
+        );
+        assert_eq!(
+            bare.fg,
+            Palette::resolve(Theme::Dark, ColorDepth::None)
+                .style(Tone::Warn)
+                .fg,
+            "the badge keeps its tone"
+        );
     }
 
     #[test]

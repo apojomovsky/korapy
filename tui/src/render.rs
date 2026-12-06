@@ -900,27 +900,47 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
     // an agent popup; on a Decision the rows choose, the confirm
     // line sends, the box confirms and the risky screen never
     // sends. The generic popup keeps its shipped line.
+    //
+    // Two modes read their own keys: with a text box open `q` and
+    // `?` type into it, so the line names the box verbs instead of
+    // close and help; while a post is in flight `Enter` is debounced
+    // to the same send and the note key stays quiet (the send
+    // already ran without `--message`), so the line drops both.
+    let sending = crate::app::answer_sending_for_popup(app);
     let keys = if pop.kind == popup::PopupKind::Agent {
         "Enter open agent  y yank  Esc back  q close  ? help".to_string()
     } else if pop.kind == popup::PopupKind::Decision {
         match &pop.answer_mode {
             popup::AnswerMode::Confirm { .. } => {
-                "Enter send  m note  Esc back  y yank  q close  ? help".to_string()
+                if sending {
+                    "Esc back".to_string()
+                } else {
+                    "Enter send  m note  Esc back".to_string()
+                }
             }
             popup::AnswerMode::ConfirmTyped { .. } => {
-                "Enter send  Esc back  y yank  q close  ? help".to_string()
+                if sending {
+                    "Esc back".to_string()
+                } else {
+                    "Enter send  Esc back".to_string()
+                }
             }
-            popup::AnswerMode::ConfirmRisky { .. } => {
-                "y yank command  Esc back  q close  ? help".to_string()
-            }
+            popup::AnswerMode::ConfirmRisky { .. } => "Esc back".to_string(),
             popup::AnswerMode::Edit { target } => match target {
                 popup::EditTarget::Note { .. } => {
-                    "Enter keep  Esc back  q close  ? help".to_string()
+                    "Enter keep  Esc back  Alt-Enter newline".to_string()
                 }
-                _ => "Enter confirm  Esc keep draft  q close  ? help".to_string(),
+                _ => "Enter confirm  Esc keep draft  Alt-Enter newline".to_string(),
             },
             popup::AnswerMode::Pick => {
-                "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help".to_string()
+                // While a post is in flight the rows arm nothing:
+                // only the step back still acts.
+                if sending {
+                    "Esc back".to_string()
+                } else {
+                    "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help"
+                        .to_string()
+                }
             }
         }
     } else {
@@ -1460,8 +1480,8 @@ fn agent_fact_lines(
 }
 
 /// The Summary tab: scrollable facts plus the pinned footer
-/// (options, confirm line and URL stay pinned with the more-lines
-/// marker above them).
+/// (options, who-acts, confirm line and URL stay pinned with the
+/// more-lines marker above them).
 fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<String>) {
     let pop = match app.popup.as_ref() {
         Some(pop) => pop,
@@ -1527,7 +1547,9 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                 });
                 body.push(crate::answer_run::display_command(&argv));
                 body.push(String::new());
-                body.push("Esc back y yank the command".to_string());
+                // No `y` hint: the armed-confirm guard swallows
+                // stray keys, so the command prints for manual use.
+                body.push("Esc back".to_string());
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
             } else if let popup::AnswerMode::Edit { target } = &pop.answer_mode {
                 // The text box: the title, the kept-draft line when
@@ -1590,53 +1612,50 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                         body.push(clean(line));
                     }
                 }
-                // Whether anything will act on the answer: the loop
-                // resumes a live agent row, a coordinator reads a
-                // configured project, and nothing watches a repo
-                // with no configured project.
-                body.push(String::new());
-                body.push(
-                    popup::watcher_word(agent_row.as_ref().is_some(), item.project.as_deref())
-                        .to_string(),
-                );
                 pinned.extend(decision_answer_rows(
                     item,
                     ascii,
                     Some(answer_row_max(term_w)),
                 ));
+                // Whether anything will act on the answer: the loop
+                // resumes a live agent row, a coordinator reads a
+                // configured project, and nothing watches a repo
+                // with no configured project. Pinned under the rows,
+                // never scrolled out, so a short box keeps naming
+                // who the send reaches.
+                pinned.push(
+                    popup::watcher_word(agent_row.as_ref().is_some(), item.project.as_deref())
+                        .to_string(),
+                );
                 // The confirm line pins under the rows while one
                 // reads; `Enter` sends through `korapy answer`,
                 // `m` opens the note box, `Esc` steps back to the
                 // rows. The typed confirm echoes the first line of
-                // the text being sent.
-                match &pop.answer_mode {
-                    popup::AnswerMode::Confirm { number, note } => {
-                        pinned.push(words::answer_confirm_line(
-                            &reference,
-                            *number,
-                            note.as_deref(),
-                        ));
-                    }
-                    popup::AnswerMode::ConfirmTyped { discuss } => {
-                        let first = pop.answer_text.lines().next().unwrap_or("");
-                        if *discuss {
-                            pinned.push(words::question_send_confirm_line(&reference, first));
-                        } else {
-                            pinned.push(words::answer_send_confirm_line(&reference, first));
-                        }
-                    }
-                    _ => {}
-                }
-                // While a post is in flight the screen says so
-                // instead of sitting on the stale confirm line: the
-                // send runs on a worker thread and the fold reports
-                // it.
-                if app.answer_inflight.as_ref().is_some_and(|pending| {
-                    item.ref_
-                        .as_deref()
-                        .is_some_and(|shown| shown == pending.reference)
-                }) {
+                // the text being sent. While a post is in flight the
+                // screen says so instead of sitting on the stale
+                // confirm line (and its dead key hints): the send
+                // runs on a worker thread and the fold reports it.
+                if crate::app::answer_sending_for_popup(app) {
                     pinned.push(words::ANSWER_SENDING.to_string());
+                } else {
+                    match &pop.answer_mode {
+                        popup::AnswerMode::Confirm { number, note } => {
+                            pinned.push(words::answer_confirm_line(
+                                &reference,
+                                *number,
+                                note.as_deref(),
+                            ));
+                        }
+                        popup::AnswerMode::ConfirmTyped { discuss } => {
+                            let first = pop.answer_text.lines().next().unwrap_or("");
+                            if *discuss {
+                                pinned.push(words::question_send_confirm_line(&reference, first));
+                            } else {
+                                pinned.push(words::answer_send_confirm_line(&reference, first));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
                 // A Decision with a live agent row merges both: the
@@ -2535,22 +2554,14 @@ fn draw_popup_overlay(
         // underlined where no colour reaches, the shared selection
         // convention); the recommended mark reads the `you` tone
         // inside it. Everything else reads plain.
-        let mut selected_style = body_style.add_modifier(Modifier::REVERSED);
-        if palette.depth == theme::ColorDepth::None {
-            selected_style = selected_style.add_modifier(Modifier::UNDERLINED);
-        }
+        let selected_style = palette.selected(Tone::Text);
         // The mark keeps the bar's own modifiers, so the cell
         // never drops out of the selection (underlined where no
         // colour reaches, like the bar itself).
-        let depth_none = palette.depth == theme::ColorDepth::None;
         let pick_selected = |span: &crate::table::ToneSpan| {
-            let mut style = palette.style(span.tone);
+            let mut style = palette.selected(span.tone);
             if span.bold {
                 style = style.add_modifier(Modifier::BOLD);
-            }
-            style = style.add_modifier(Modifier::REVERSED);
-            if depth_none {
-                style = style.add_modifier(Modifier::UNDERLINED);
             }
             style
         };
@@ -3214,23 +3225,18 @@ fn draw_agents(
         {
             style = palette.style(Tone::Accent);
         }
-        // The selection bar reverses a neutral row, as on Home:
-        // every other cell reads the text tier, so only the spans
-        // (the glyph, the long mark) keep their hue on the bar.
+        // The selection bar reverses a neutral row, as on Home
+        // (underlined under NO_COLOR): every other cell reads the
+        // text tier, so only the spans (the glyph, the long mark)
+        // keep their hue on the bar.
         let is_selected = Some(index) == fr.selected;
         if is_selected {
-            style = palette.style(Tone::Text).add_modifier(Modifier::REVERSED);
+            style = palette.selected(Tone::Text);
         }
         // Every hit is a badge (warn + reverse, underlined under
         // `NO_COLOR`); the selected row holds the current hit, so
         // its badge is also underlined at every depth.
-        let highlight = {
-            let mut marked = palette.style(Tone::Warn).add_modifier(Modifier::REVERSED);
-            if palette.depth == theme::ColorDepth::None {
-                marked = marked.add_modifier(Modifier::UNDERLINED);
-            }
-            marked
-        };
+        let highlight = palette.marked();
         let highlight = if is_selected {
             highlight.add_modifier(Modifier::UNDERLINED)
         } else {
@@ -3247,12 +3253,13 @@ fn draw_agents(
             style,
             spans,
             &|span| {
-                let mut span_style = palette.style(span.tone);
+                let mut span_style = if is_selected {
+                    palette.selected(span.tone)
+                } else {
+                    palette.style(span.tone)
+                };
                 if span.bold {
                     span_style = span_style.add_modifier(Modifier::BOLD);
-                }
-                if is_selected {
-                    span_style = span_style.add_modifier(Modifier::REVERSED);
                 }
                 span_style
             },
@@ -3475,8 +3482,9 @@ pub fn draw_home<B: Backend>(
         // words, bold and reverse carry the meaning alone. Headers
         // read text bold; the focused chrome reads accent bold; the
         // selection is a reverse bar over a neutral row with the
-        // glyph cell keeping its hue; the search hit reads warn
-        // reversed (reversed and underlined under NO_COLOR).
+        // glyph cell keeping its hue (underlined under NO_COLOR);
+        // the search hit reads warn reversed (reversed and
+        // underlined under NO_COLOR).
         let text = palette.style(Tone::Text);
         let half_base = |half: &crate::home::BodyHalf| -> Style {
             let mut base = match half.role {
@@ -3490,9 +3498,7 @@ pub fn draw_home<B: Backend>(
                 crate::home::LineRole::Header => {
                     palette.style(Tone::Text).add_modifier(Modifier::BOLD)
                 }
-                crate::home::LineRole::Row if half.selected => {
-                    palette.style(Tone::Text).add_modifier(Modifier::REVERSED)
-                }
+                crate::home::LineRole::Row if half.selected => palette.selected(Tone::Text),
                 _ => palette.style(half.tone),
             };
             if half.dim {
@@ -3504,12 +3510,13 @@ pub fn draw_home<B: Backend>(
         // when the span reads bold in it, reversed on the selection
         // bar, dim on dimmed rows.
         let span_pick = |half: &crate::home::BodyHalf, span: &crate::table::ToneSpan| -> Style {
-            let mut style = palette.style(span.tone);
+            let mut style = if half.selected {
+                palette.selected(span.tone)
+            } else {
+                palette.style(span.tone)
+            };
             if span.bold {
                 style = style.add_modifier(Modifier::BOLD);
-            }
-            if half.selected {
-                style = style.add_modifier(Modifier::REVERSED);
             }
             if half.dim {
                 style = style.add_modifier(Modifier::DIM);
@@ -3538,13 +3545,7 @@ pub fn draw_home<B: Backend>(
         // Every hit is a badge (warn + reverse, underlined under
         // `NO_COLOR`); the row under the cursor is the current hit
         // and its badge is also underlined at every depth.
-        let highlight = {
-            let mut marked = palette.style(Tone::Warn).add_modifier(Modifier::REVERSED);
-            if palette.depth == theme::ColorDepth::None {
-                marked = marked.add_modifier(Modifier::UNDERLINED);
-            }
-            marked
-        };
+        let highlight = palette.marked();
         let highlight_current = palette
             .style(Tone::Warn)
             .add_modifier(Modifier::REVERSED | Modifier::UNDERLINED);
@@ -5858,6 +5859,51 @@ mod tests {
     /// size. Markers prove the five rows, the recommended mark, the
     /// text box, the confirm line and screen, and the posted and
     /// failed toasts read on screen.
+    /// One answer-flow buffer at a size through the real draw path:
+    /// the popup opened and the keys driven, no markers, no bless.
+    fn answer_buffer(width: u16, height: u16, keys: &[&str], risky: bool) -> String {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(if risky {
+            risky_snapshot()
+        } else {
+            fixture_snapshot()
+        });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = width as usize;
+        app.home.view_height = height as usize;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        for pressed in keys {
+            crate::app::update(&mut app, key(pressed));
+        }
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, false).unwrap();
+        rendered(&terminal)
+    }
+
+    /// The decision fixture carrying a risky label: the confirm
+    /// screen prints the exact `--confirm` command instead of a send.
+    fn risky_snapshot() -> Snapshot {
+        let mut snapshot = fixture_snapshot();
+        if let Some(crate::model::Section::Data(needs)) = snapshot.needs_you.as_mut() {
+            for item in &mut needs.items {
+                if item.kind.as_deref() == Some("decision") {
+                    item.labels = vec!["needs-decision".to_string(), "security".to_string()];
+                }
+            }
+        }
+        snapshot
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn answer_screen(
         width: u16,
@@ -5870,17 +5916,11 @@ mod tests {
     ) {
         use crate::layout::Pane;
         let mut app = App::default();
-        let mut snapshot = fixture_snapshot();
-        if risky {
-            if let Some(crate::model::Section::Data(needs)) = snapshot.needs_you.as_mut() {
-                for item in &mut needs.items {
-                    if item.kind.as_deref() == Some("decision") {
-                        item.labels = vec!["needs-decision".to_string(), "security".to_string()];
-                    }
-                }
-            }
-        }
-        app.snapshot = Some(snapshot);
+        app.snapshot = Some(if risky {
+            risky_snapshot()
+        } else {
+            fixture_snapshot()
+        });
         app.footer = Some(Footer::Ok {
             age_s: 3,
             read_s: None,
@@ -5923,6 +5963,132 @@ mod tests {
             );
         }
         check_screen(name, &out);
+    }
+
+    /// One popup chrome line after driving keys: the same fixture
+    /// and popup open as the answer screens use.
+    fn chrome_keys_for(keys: &[&str]) -> String {
+        chrome_keys_for_risky(keys, false)
+    }
+
+    /// One popup chrome line, with the risky labels when asked: the
+    /// same fixture switch the answer screens use.
+    fn chrome_keys_for_risky(keys: &[&str], risky: bool) -> String {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(if risky {
+            risky_snapshot()
+        } else {
+            fixture_snapshot()
+        });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        for pressed in keys {
+            crate::app::update(&mut app, key(pressed));
+        }
+        popup_chrome(&app, false).2
+    }
+
+    /// The popup chrome names what each mode's keys do: with a text
+    /// box open `q` and `?` type into it, so the line carries no
+    /// close or help pair; while a post is in flight `Enter` is
+    /// debounced to the same send and the note key stays quiet, so
+    /// the line carries neither pair.
+    #[test]
+    fn popup_chrome_names_each_modes_keys() {
+        let confirm = chrome_keys_for(&["1"]);
+        assert!(
+            confirm.contains("Enter send"),
+            "the idle confirm sends, got {confirm:?}"
+        );
+        let typed = chrome_keys_for(&["o", "h", "i", "Enter"]);
+        assert!(
+            typed.contains("Enter send"),
+            "the idle typed confirm sends, got {typed:?}"
+        );
+        let sending = chrome_keys_for(&["1", "Enter"]);
+        assert!(
+            !sending.contains("Enter send"),
+            "no send pair while in flight, got {sending:?}"
+        );
+        assert!(
+            sending.contains("Esc back"),
+            "the flight still steps back, got {sending:?}"
+        );
+        let sending_typed = chrome_keys_for(&["o", "h", "i", "Enter", "Enter"]);
+        assert!(
+            !sending_typed.contains("Enter send"),
+            "no send pair on a typed flight, got {sending_typed:?}"
+        );
+        let edit = chrome_keys_for(&["o"]);
+        for pair in ["q close", "? help"] {
+            assert!(
+                !edit.contains(pair),
+                "no {pair:?} with the box open, got {edit:?}"
+            );
+        }
+        assert!(
+            edit.contains("Alt-Enter newline"),
+            "the box names its newline, got {edit:?}"
+        );
+        let note = chrome_keys_for(&["1", "m"]);
+        for pair in ["q close", "? help"] {
+            assert!(
+                !note.contains(pair),
+                "no {pair:?} with the note box open, got {note:?}"
+            );
+        }
+        assert!(
+            note.contains("Alt-Enter newline"),
+            "the note box names its newline, got {note:?}"
+        );
+    }
+
+    /// The confirm chrome names only what still acts there: the
+    /// send, the note key and the step back on an option confirm,
+    /// the send and the step back on a typed one, and only the step
+    /// back on the risky screen.
+    #[test]
+    fn popup_chrome_narrows_the_confirm_keys() {
+        let confirm = chrome_keys_for(&["1"]);
+        assert_eq!(confirm, "Enter send  m note  Esc back");
+        let typed = chrome_keys_for(&["o", "h", "i", "Enter"]);
+        assert_eq!(typed, "Enter send  Esc back");
+        let sending = chrome_keys_for(&["1", "Enter"]);
+        assert_eq!(sending, "Esc back");
+        let sending_typed = chrome_keys_for(&["o", "h", "i", "Enter", "Enter"]);
+        assert_eq!(sending_typed, "Esc back");
+        // Stepping back to the rows mid-flight arms nothing, so the
+        // row keys read quiet there too.
+        let sending_pick = chrome_keys_for(&["1", "Enter", "Esc"]);
+        assert_eq!(sending_pick, "Esc back");
+        let risky = chrome_keys_for_risky(&["1"], true);
+        assert_eq!(risky, "Esc back");
+    }
+
+    /// While a post is in flight the pinned line reads as sending,
+    /// not as the stale confirm line: no dead `Enter send` hint
+    /// survives under the rows.
+    #[test]
+    fn sending_pins_no_key_hints() {
+        let out = answer_buffer(80, 24, &["1", "Enter"], false);
+        assert!(
+            out.contains("sending..."),
+            "the flight reads as sending, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Enter send"),
+            "no dead send hint survives mid-flight, got:\n{out}"
+        );
     }
 
     /// The answer-flow screens: the confirm line, the text box, the
@@ -5969,7 +6135,12 @@ mod tests {
                 &["o", "h", "i"],
                 None,
                 &format!("answer-box-{size}.txt"),
-                &["My own answer", "hi", "Enter confirm Esc keep draft"],
+                &[
+                    "My own answer",
+                    "hi",
+                    "Enter confirm Esc keep draft",
+                    "Alt-Enter newline",
+                ],
             );
             // The note box names its option and keeps its words on
             // the confirm line.
@@ -5980,7 +6151,22 @@ mod tests {
                 &["1", "m", "h", "i"],
                 None,
                 &format!("answer-note-{size}.txt"),
-                &["Note on option 1", "hi", "Enter keep Esc back"],
+                &[
+                    "Note on option 1",
+                    "hi",
+                    "Enter keep Esc back",
+                    "Alt-Enter newline",
+                ],
+            );
+            // The noted confirm echoes the note's first line.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["1", "m", "h", "i", "Enter"],
+                None,
+                &format!("answer-noted-{size}.txt"),
+                &["+ note \"hi\"? Enter send", "Enter send  m note  Esc back"],
             );
             // The typed confirm echoes the first line being sent.
             answer_screen(
@@ -6011,7 +6197,7 @@ mod tests {
                 &["1", "Enter"],
                 None,
                 &format!("answer-sending-{size}.txt"),
-                &["sending..."],
+                &["sending...", "Esc back"],
             );
             // The risky ticket prints why and the exact command.
             answer_screen(
@@ -6024,7 +6210,7 @@ mod tests {
                 &[
                     "needs --confirm: carries security",
                     "korapy answer repo-a#38 2 --confirm",
-                    "yank the command",
+                    "Esc back",
                 ],
             );
             // The posted answer toasts its result.
@@ -6059,6 +6245,36 @@ mod tests {
                 &["failed, draft kept (exit 3)"],
             );
         }
+    }
+
+    /// The who-acts line pins under the rows at every size: a
+    /// 44x16 box keeps naming who the send reaches instead of
+    /// scrolling the line out.
+    #[test]
+    fn tiny_confirm_keeps_the_watcher_visible() {
+        for keys in [&["1"][..], &["o", "h", "i", "Enter"][..]] {
+            let out = answer_buffer(44, 16, keys, false);
+            assert!(
+                out.contains("a coordinator reads it"),
+                "44x16 {keys:?} keeps the watcher, got:\n{out}"
+            );
+        }
+    }
+
+    /// The risky screen names no dead keys: `y` stays quiet on an
+    /// armed confirm, so the body prints the exact command for
+    /// manual use and offers only the step back.
+    #[test]
+    fn risky_screen_names_no_dead_key() {
+        let out = answer_buffer(80, 24, &["2"], true);
+        assert!(
+            out.contains("korapy answer repo-a#38 2 --confirm"),
+            "the risky screen prints the command, got:\n{out}"
+        );
+        assert!(
+            !out.contains("yank the command"),
+            "no dead `y` hint survives, got:\n{out}"
+        );
     }
 
     /// The Enter popup matrix: a Decision, a merged agent item and
@@ -8285,6 +8501,10 @@ mod tests {
                     buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                     "{tag}: every selected cell reverses, got {row:?}"
                 );
+                assert!(
+                    !buffer[(x, y)].modifier.contains(Modifier::UNDERLINED),
+                    "{tag}: no underline reaches a coloured bar, got {row:?}"
+                );
                 if x != mx {
                     assert_eq!(
                         buffer[(x, y)].fg,
@@ -8389,6 +8609,10 @@ mod tests {
                     buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                     "{tag}: the selection keeps reverse without colour"
                 );
+                assert!(
+                    buffer[(x, y)].modifier.contains(Modifier::UNDERLINED),
+                    "{tag}: the selection underlines without colour"
+                );
             }
             // A dead row's bar keeps the glyph hue under colour: the
             // prefix still reads err while reversed.
@@ -8409,6 +8633,47 @@ mod tests {
                 buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                 "{tag}: the lost glyph reverses on the bar"
             );
+        }
+    }
+
+    /// The Home selection bar underlines only without colour: the
+    /// cursor row reverses at every depth, and NO_COLOR adds the
+    /// underline so the bar reads with no hue to carry it.
+    #[test]
+    fn home_selection_bar_underlines_only_without_colour() {
+        use crate::theme::{ColorDepth, Palette, Theme};
+        use ratatui::style::Modifier;
+        for (depth, underlined) in [(ColorDepth::Ansi16, false), (ColorDepth::None, true)] {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
+            app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+            app.palette = Palette::resolve(Theme::Dark, depth);
+            app.home.focus = crate::layout::Pane::NeedsYou;
+            app.home.need_cursor = 0;
+            let mut terminal = backend(120, 40);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out = rendered(&terminal);
+            let y = out
+                .lines()
+                .position(|row| row.contains("Choose a cache layout"))
+                .unwrap_or_else(|| panic!("{depth:?}: the cursor row draws"))
+                as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            let mut reversed = false;
+            for x in 0..row.chars().count() as u16 {
+                let cell = &terminal.backend().buffer()[(x, y)];
+                assert_eq!(
+                    cell.modifier.contains(Modifier::UNDERLINED),
+                    underlined,
+                    "{depth:?}: the cursor row underline reads {underlined}"
+                );
+                reversed |= cell.modifier.contains(Modifier::REVERSED);
+            }
+            assert!(reversed, "{depth:?}: the cursor row reverses");
         }
     }
 

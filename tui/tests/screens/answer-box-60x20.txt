@@ -15,6 +15,6 @@ p┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━━
 └┃Ticket URL: https://example.com/repo-a/38               ┃┘
 ┌┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38          ┃┐
 │┃                                                        ┃│
-├┗ Enter confirm  Esc keep draft  q close  ? help━━━━━━━━━┛┤
+├┗ Enter confirm  Esc keep draft  Alt-Enter newline━━━━━━━┛┤
 └─ 7 more below ───────────────────────────────────────────┘
 q Tab a j/k Enter y za / : r ?
