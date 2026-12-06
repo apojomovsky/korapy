@@ -113,8 +113,8 @@ dashboard URL under the polled address. On an agent row (the
 Agents screen, the Home Running-now focus, or the agent view)
 `y` copies the dashboard address for the row's ticket under the
 polled address instead. `Y` copies the reference (`repo#n`)
-wherever a ticket reads: the needs-you cursor's (or the detail
-view's) ref, else the selected agent row's. A ticketless row
+wherever a ticket reads: the needs-you cursor's ref, else the
+selected agent row's. A ticketless row
 (or a missing ref) flashes `nothing to yank: this item names no
 link` instead of copying.
 Inside tmux (`$TMUX`
