@@ -1552,12 +1552,19 @@ class TuiSmoke(unittest.TestCase):
             # as-of line: the diff painter only repaints changed
             # cells, so the as-of line can arrive split (no contiguous
             # `data as of`), while the verdict replaces the waiting
-            # sentence wholesale.
-            seen += read_until_pattern(
-                master,
-                gap_pattern(b"7 things need you"),
-                timeout_s=30,
-            )
+            # sentence wholesale. The saved copy paints in the same
+            # burst as the alternate screen, so under load the whole
+            # first frame (verdict included) can land in the read
+            # above; the diff painter never re-emits the unchanged
+            # verdict (ticks repaint only the countdown digit), so
+            # only wait for it when it has not arrived yet.
+            verdict = gap_pattern(b"7 things need you")
+            if verdict.search(seen) is None:
+                seen += read_until_pattern(
+                    master,
+                    verdict,
+                    timeout_s=30,
+                )
             seen = self._drain(master, seen)
             self.assertIn(
                 b"\x1b[9;1H\x1b[7m",
