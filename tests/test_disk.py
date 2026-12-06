@@ -40,6 +40,44 @@ def _forbidden_remove(roots):
 
 diskcli.production_remove = _forbidden_remove  # ty: ignore[invalid-assignment]
 
+
+def _direct_real_seam_users():
+    """Qualified names of test members whose source reaches the real seam.
+
+    Pins the module docstring's exception set: exactly two tests call
+    `_REAL_PRODUCTION_REMOVE` directly, and the `cmd_disk` apply tests
+    reach it only through the contained `HygieneDiskCliTest.run_disk`
+    helper. A new direct caller or a second installer shows up here and
+    fails the guard instead of letting the docstring go stale.
+    """
+    users = set()
+    for func_name, func in globals().items():
+        if func_name in ("_direct_real_seam_users", "test_no_test_reaches_a_real_removal"):
+            continue
+        if not inspect.isfunction(func) or func.__module__ != __name__:
+            continue
+        try:
+            source = inspect.getsource(func)
+        except OSError:
+            continue
+        if "_REAL_PRODUCTION_REMOVE" in source:
+            users.add(func_name)
+    for cls_name, cls in globals().items():
+        if not inspect.isclass(cls) or cls.__module__ != __name__:
+            continue
+        for member_name, member in inspect.getmembers(cls, predicate=inspect.isfunction):
+            qualified = f"{cls_name}.{member_name}"
+            if member_name == "test_no_test_reaches_a_real_removal":
+                continue
+            try:
+                source = inspect.getsource(member)
+            except OSError:
+                continue
+            if "_REAL_PRODUCTION_REMOVE" in source:
+                users.add(qualified)
+    return frozenset(users)
+
+
 T0 = 1_700_000_000
 
 
@@ -525,6 +563,16 @@ class ApplyTest(DiskCase):
 
     def test_no_test_reaches_a_real_removal(self):
         self.assertIs(diskcli.production_remove, _forbidden_remove)
+        self.assertEqual(
+            _direct_real_seam_users(),
+            frozenset(
+                {
+                    "ApplyTest.test_real_production_remove_contained_to_temp_dir",
+                    "ApplyTest.test_real_production_remove_refuses_a_sibling_prefix",
+                    "HygieneDiskCliTest.run_disk",
+                }
+            ),
+        )
 
     def test_real_production_remove_contained_to_temp_dir(self):
         remove = _REAL_PRODUCTION_REMOVE(self.roots)
