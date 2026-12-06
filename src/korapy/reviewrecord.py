@@ -34,11 +34,14 @@ from korapy import paths, prompts, units
 REVIEWS_DIRNAME = "reviews"
 
 #: The reviewer role: only a session the drive launched under this
-#: role can back a record. The spelling agrees with `prompts.ROLES`
-#: and with the role leaves the drive starts; `test_reviewrecord`
-#: pins the three together, so a rename fails there instead of
-#: silently unproving every review. `drive` spells the role through
-#: this constant, and the same test fails on any inline copy.
+#: role can back a record. The spelling agrees with `prompts.ROLES`,
+#: with the role leaves the drive starts, and with the bundled
+#: `/next` UI's `REVIEWER_ROLE` wire spelling; `test_reviewrecord`
+#: pins the Python spellings together and `test_web_tickets_view`
+#: pins the UI spelling to this constant, so a rename fails there
+#: instead of silently unproving every review. `drive` spells the
+#: role through this constant, and the same test fails on any
+#: inline copy.
 REVIEWER_ROLE = "reviewer"
 
 
