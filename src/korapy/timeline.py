@@ -514,11 +514,19 @@ def _started_work(start, take_events, releases, work_times):
     never started work: the ticket was still waiting through it, so a
     later re-take after the released claim keeps the wait's first
     productive end. A start that was never released, or had work
-    before its release, ended the wait.
+    before its release, ended the wait. A release lands on the claim
+    it closed: one stamped exactly at the next take closes the old
+    claim, never the take stamped with it, since the drive releases
+    before it re-takes.
     """
     later = [moment for moment in take_events if moment > start]
     horizon = min(later) if later else float("inf")
-    bare = [moment for moment in releases if start <= moment < horizon]
+    earlier = [moment for moment in take_events if moment < start]
+    bare = [
+        moment
+        for moment in releases
+        if start <= moment <= horizon and not (moment == start and earlier)
+    ]
     if not bare:
         return True
     end = min(bare)
@@ -635,7 +643,7 @@ def build_timeline(bundle, now):
         at = _epoch(entry.get("started_at"))
         if at is not None:
             worker_starts.append(at)
-    worker_start = min(worker_starts) if worker_starts else None
+    worker_start = max(worker_starts) if worker_starts else None
     latest = workers[-1] if workers else None
     running = latest is not None and _epoch(latest.get("ended_at")) is None
     latest_end = _epoch(latest.get("ended_at")) if latest is not None else None

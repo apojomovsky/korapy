@@ -195,7 +195,12 @@ class WorkerRunningNoPull(unittest.TestCase):
         return doc
 
     def test_current_step_is_the_worker(self):
-        steps = main_steps(self.run_case())
+        doc = self.run_case()
+        steps = main_steps(doc)
+        for row in doc["steps"]:
+            self.assertNotIn("date", row)
+        for event in doc["events"]:
+            self.assertNotIn("date", event)
         self.assertEqual(steps["filed"], {**steps["filed"], "state": "done", "at": T})
         self.assertEqual(steps["ready"]["state"], "done")
         self.assertEqual(steps["ready"]["at"], T1)
@@ -334,6 +339,75 @@ class RetakenTicket(unittest.TestCase):
         steps = main_steps(doc)
         self.assertEqual(steps["ready"]["until"], self.A1)
         self.assertEqual(steps["taken"]["at"], self.A3)
+
+    def test_second_worker_restores_the_take_handoff(self):
+        journal = [
+            journal_event("skip", self.W0, code="cap", reason="acme/app#7: cap, skipped"),
+            journal_event("start", self.A1, kind="start", reason="started"),
+            journal_event("release", self.R1, agent="worker-1"),
+            journal_event("start", self.A3, kind="start", reason="started"),
+        ]
+        agents = [
+            agent("worker-1", "worker", self.A1 + 50.0, ended=self.R2, outcome="ok"),
+            agent("worker-2", "worker", self.A3),
+        ]
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=self.A3,
+                claim_agent="worker-2",
+                journal=journal,
+                agents=agents,
+            ),
+            self.NOW2,
+        )
+        check_shape(self, doc, now=self.NOW2)
+        steps = main_steps(doc)
+        self.assertEqual(steps["ready"]["until"], self.A1)
+        self.assertEqual(steps["taken"]["at"], self.A3)
+        self.assertEqual(steps["taken"]["until"], self.A3)
+        self.assertEqual(steps["taken"]["detail"], "claimed by worker 2")
+        self.assertEqual(steps["worker"]["state"], "now")
+        self.assertEqual(steps["worker"]["at"], self.A3)
+
+    def test_release_stamped_at_the_retake_closes_the_old_claim(self):
+        journal = [
+            journal_event("start", self.A1, kind="start", reason="started"),
+            journal_event("release", self.A2, agent="worker-1"),
+            journal_event("start", self.A2, kind="start", reason="started"),
+        ]
+        agents = [agent("worker-1", "worker", self.A3)]
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=self.A3,
+                claim_agent="worker-1",
+                journal=journal,
+                agents=agents,
+            ),
+            self.NOW2,
+        )
+        check_shape(self, doc, now=self.NOW2)
+        steps = main_steps(doc)
+        self.assertEqual(steps["ready"]["until"], self.A2)
+        self.assertEqual(steps["taken"]["at"], self.A3)
+        self.assertEqual(steps["taken"]["until"], self.A3)
+
+    def test_pull_opened_before_all_takes_clamps_ready(self):
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=self.A3,
+                claim_agent="worker-1",
+                journal=[],
+                agents=[],
+                pull={"number": 12, "state": "open", "opened_at": self.A1},
+            ),
+            self.NOW2,
+        )
+        check_shape(self, doc, now=self.NOW2)
+        steps = main_steps(doc)
+        self.assertEqual(steps["ready"]["until"], self.A1)
+        self.assertEqual(steps["ready"]["at"], self.A1)
+        self.assertEqual(steps["taken"]["at"], self.A3)
+        self.assertNotIn("until", steps["taken"])
 
 
 class InReviewTwoFixRounds(unittest.TestCase):
