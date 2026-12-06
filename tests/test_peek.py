@@ -1201,6 +1201,56 @@ class PeekRealFixture(unittest.TestCase):
         self.assertEqual((rows[-1]["kind"], rows[-1]["text"]), ("says", long))
 
 
+class PeekRefreshPair(unittest.TestCase):
+    """The two-document refresh fixture (ticket 1790).
+
+    `tui/tests/fixtures/real-muse-peek-refresh.json` holds the serve
+    reader's own answers over the captured real stream: `old` reads
+    the records through the second `make check` result (its newest
+    multi-row entry keeps its full body), `new` reads the whole
+    stream (that entry collapses to head plus count and five entries
+    arrive after it). The pair lives beside the crate's screens so
+    the image build carries it; the TUI re-anchor tests hold the
+    middle entry across it, so it pins the collapse here: if the
+    serve shape ever changes, this fails before the pane tests do.
+    """
+
+    FIXTURE = os.path.join(
+        os.path.dirname(__file__), "..", "tui", "tests", "fixtures", "real-muse-peek-refresh.json"
+    )
+
+    def pair(self):
+        with open(self.FIXTURE, encoding="utf-8") as handle:
+            pair = json.load(handle)
+        self.assertEqual(pair["old"]["state"], "ready")
+        self.assertEqual(pair["new"]["state"], "ready")
+        return pair["old"]["lines"], pair["new"]["lines"]
+
+    def test_the_old_newest_keeps_its_body(self):
+        old, _ = self.pair()
+        body = [row for row in old if row["text"].startswith("check line")]
+        self.assertEqual(len(body), 8)
+        self.assertTrue(all(row["kind"] == "bash" and not row["head"] for row in body))
+
+    def test_the_new_document_collapses_and_arrives(self):
+        old, new = self.pair()
+        head = "make check"
+        self.assertEqual(
+            [
+                (row["kind"], row["text"], row["head"])
+                for row in new
+                if row["kind"] == "bash" and row["text"] in (head, "+8 lines")
+            ],
+            [("bash", head, True), ("bash", "+8 lines", False)],
+        )
+        self.assertFalse(any(row["text"].startswith("check line") for row in new))
+        self.assertEqual(
+            [(row["kind"], row["text"]) for row in old[:5]],
+            [(row["kind"], row["text"]) for row in new[:5]],
+        )
+        self.assertGreater(len(new), len(old))
+
+
 class PeekRecordBoundary(unittest.TestCase):
     """Every peek row names its record's head (ticket 1788).
 

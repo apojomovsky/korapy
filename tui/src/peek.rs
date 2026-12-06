@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::app::{App, Effect};
 use crate::client::ClientError;
 use crate::keys::Action;
-use crate::model::{AgentRow, PeekDoc, PeekLine, Snapshot};
+use crate::model::{AgentRow, PeekDoc, Snapshot};
 use crate::popup::TAIL_SCROLL;
 
 /// Debounce: a new selection must rest this long before a follow
@@ -570,24 +570,23 @@ pub fn on_fetched(
     }
 }
 
-/// One peek line's identity across refreshes: the stamp, the kind
-/// and the text together. One session record keeps all three across
-/// refreshes, so the same entry matches itself after the window moves;
-/// a bare text would collide on repeated log lines.
-fn line_key(line: &PeekLine) -> (&str, &str, &str) {
-    (line.at.as_str(), line.kind.as_str(), line.text.as_str())
-}
-
-/// The overlap between the old window and the new one: how many of the
-/// new window's head lines continue the old window's tail. The session
-/// only appends, so the true shift is the longest such run; a shorter
-/// run would mistake repeated lines for the seam.
-fn window_overlap(old: &[PeekLine], fresh: &[PeekLine]) -> usize {
+/// The overlap between the old window and the new one in entries:
+/// how many of the new window's head entries continue the old
+/// window's tail. The session only appends, so the true shift is the
+/// longest such run; a shorter run would mistake repeated entries for
+/// the seam. Entries match on their head (stamp, kind, head text),
+/// never the whole texts: the serve side demotes an older multi-row
+/// entry from head plus body to head plus count once a newer
+/// multi-row entry arrives, so the same entry's full texts never
+/// equal its re-sent self while its head still does.
+fn entry_overlap(old: &[Entry], fresh: &[Entry]) -> usize {
     let mut overlap = 0;
     for len in 1..=old.len().min(fresh.len()) {
-        let tail = old[old.len() - len..].iter().map(line_key);
-        let head = fresh[..len].iter().map(line_key);
-        if tail.eq(head) {
+        if old[old.len() - len..]
+            .iter()
+            .zip(fresh[..len].iter())
+            .all(|(a, b)| a.same_head(b))
+        {
             overlap = len;
         }
     }
@@ -606,7 +605,6 @@ struct EntryLayout {
     row_rule: Vec<bool>,
     row_intra: Vec<usize>,
     entry_first_row: Vec<usize>,
-    entry_span: Vec<(usize, usize)>,
 }
 
 /// Lay out one document's entry structure at the draw width: the same
@@ -621,10 +619,8 @@ fn entry_layout(doc: &PeekDoc, width: usize, ascii: bool) -> EntryLayout {
         row_rule: Vec::new(),
         row_intra: Vec::new(),
         entry_first_row: Vec::new(),
-        entry_span: Vec::new(),
     };
     let kind_w = kind_width(&entries);
-    let mut line = 0;
     for (index, entry) in entries.iter().enumerate() {
         // One rule between every pair of entries, like the draw
         // path: consecutive tool rows never group, so the anchor
@@ -645,8 +641,6 @@ fn entry_layout(doc: &PeekDoc, width: usize, ascii: bool) -> EntryLayout {
             layout.row_intra.push(intra);
         }
         layout.rows += shown;
-        layout.entry_span.push((line, entry.texts.len()));
-        line += entry.texts.len();
     }
     layout
 }
@@ -656,7 +650,11 @@ fn entry_layout(doc: &PeekDoc, width: usize, ascii: bool) -> EntryLayout {
 /// caller hands both documents with the draw width and glyph set; the
 /// held row maps through the folded layout both draws share, and the
 /// anchor (the entry plus the offset inside it) maps back through the
-/// new layout. A parked tail stays parked for the frame to window onto
+/// new layout. The shift counts in entries matched on their head, the
+/// same head the arrival count anchors on: the serve side collapses a
+/// demoted multi-row entry from head plus body to head plus count, so
+/// a whole-line match would find no overlap and jump the paused pane
+/// to the top. A parked tail stays parked for the frame to window onto
 /// the new tail; an anchor the new window dropped reads the top, never
 /// a stale row.
 fn reanchored_scroll(
@@ -674,35 +672,41 @@ fn reanchored_scroll(
     if before.rows == 0 || after.rows == 0 {
         return scroll;
     }
-    let held = scroll.min(before.rows - 1);
+    // The body leads with the truncation note when the server cut the
+    // tail; the entry layout below starts at the first entry, so the
+    // held body row converts to layout space and back. Holding the
+    // note itself anchors the first entry, the row below it.
+    let body_rows = before.rows + usize::from(old.truncated);
+    let held = scroll
+        .min(body_rows - 1)
+        .saturating_sub(usize::from(old.truncated));
     let entry = before.row_entry[held];
-    let dropped = old
-        .lines
+    let old_entries = entries_for(old);
+    let new_entries = entries_for(fresh);
+    let dropped = old_entries
         .len()
-        .saturating_sub(window_overlap(&old.lines, &fresh.lines));
-    let (first, _) = before.entry_span[entry];
-    if first < dropped {
+        .saturating_sub(entry_overlap(&old_entries, &new_entries));
+    if entry < dropped {
         return 0;
     }
-    let shifted = first - dropped;
-    let found = after
-        .entry_span
-        .iter()
-        .position(|(start, len)| shifted >= *start && shifted < start + len);
-    let index = match found {
-        Some(index) => index,
-        None => return 0,
-    };
-    let first_row = after.entry_first_row[index];
+    let index = entry - dropped;
+    if index >= after.entry_first_row.len() {
+        return 0;
+    }
+    // Back to body space: the new body leads with its own note.
+    let shift = usize::from(fresh.truncated);
+    let first_row = after.entry_first_row[index] + shift;
     if before.row_rule[held] {
         return first_row;
     }
-    let mut end = first_row;
+    let mut end = after.entry_first_row[index];
     while end < after.rows && after.row_entry[end] == index {
         end += 1;
     }
-    let rule = usize::from(after.row_rule[first_row]);
-    let shown = (end - first_row).saturating_sub(rule).max(1);
+    let rule = usize::from(after.row_rule[after.entry_first_row[index]]);
+    let shown = (end - after.entry_first_row[index])
+        .saturating_sub(rule)
+        .max(1);
     first_row + rule + before.row_intra[held].min(shown - 1)
 }
 
@@ -3158,6 +3162,157 @@ mod tests {
             after.last().is_some_and(|row| row.contains('h')),
             "the new tail shows, got {after:?}"
         );
+    }
+
+    /// The serve reader's own answers over the captured real stream
+    /// in `tests/fixtures/real-muse-stream.jsonl`: `old` reads the
+    /// records through the second `make check` result (its newest
+    /// multi-row entry keeps its full body), `new` reads the whole
+    /// stream (that entry collapses to head plus count and five
+    /// entries arrive after it). Scrubbed with the stream: generic
+    /// stand-ins only, the run structure the real capture. The pair
+    /// lives beside the crate's screens, so the image build carries
+    /// it like every other render fixture.
+    fn refresh_pair() -> (PeekDoc, PeekDoc) {
+        let text = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/real-muse-peek-refresh.json"),
+        )
+        .expect("the refresh fixture reads");
+        let pair: serde_json::Value =
+            serde_json::from_str(&text).expect("the refresh fixture parses");
+        let doc = |key: &str| serde_json::from_value(pair[key].clone()).expect("a peek doc parses");
+        (doc("old"), doc("new"))
+    }
+
+    #[test]
+    fn a_paused_refresh_survives_a_collapsed_newest() {
+        // Ticket 1790: one new entry arrives while the previous
+        // newest multi-row entry collapses from head plus body to
+        // head plus count. A whole-line overlap finds no match on
+        // these real documents and jumps the paused pane to the
+        // oldest entry; matching entries by their head keeps the
+        // held entry under the cursor and marks only the arrivals.
+        let (old, new) = refresh_pair();
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(old);
+        let before = body_for(&state);
+        let held = before
+            .iter()
+            .position(|row| row.contains("Suite rerun"))
+            .expect("the message shows");
+        state.scroll = held;
+        on_fetched(&mut state, &target(), Ok(new), Some(&target()));
+        assert_eq!(
+            state.fresh, 5,
+            "the five entries after the collapse mark new"
+        );
+        let after = body_for(&state);
+        assert_eq!(
+            state.scroll, held,
+            "no entry dropped, so the offset holds, got {after:?}"
+        );
+        assert!(
+            after[state.scroll].contains("Suite rerun"),
+            "the held entry stays under the cursor, got {after:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|row| row.contains("make check") && row.contains("+8 lines")),
+            "the demoted entry reads head plus count, got {after:?}"
+        );
+        assert!(
+            !after.iter().any(|row| row.contains("check line 0 ok")),
+            "the demoted body stays folded, got {after:?}"
+        );
+        let marked = after.iter().filter(|row| row.ends_with(" new")).count();
+        assert_eq!(marked, 5, "only the arrivals mark, got {after:?}");
+    }
+
+    #[test]
+    fn a_paused_refresh_survives_a_shift_with_a_collapse() {
+        // Ticket 1790: the window shifts old head entries out while
+        // the previous newest collapses. The held entry still maps by
+        // index through the head-matched shift, whatever happens to
+        // the entries after it.
+        let says = |n: usize| PeekLine {
+            at: format!("19:40:{n:02}"),
+            kind: String::new(),
+            text: format!("entry {n}"),
+            head: true,
+        };
+        let bash = |head: bool, text: &str| PeekLine {
+            at: "19:41:00".to_string(),
+            kind: "bash".to_string(),
+            text: text.to_string(),
+            head,
+        };
+        let mut old_lines: Vec<PeekLine> = (0..39).map(says).collect();
+        old_lines.push(bash(true, "make check 2>&1 | tail -25"));
+        for n in 0..8 {
+            old_lines.push(bash(false, &format!("check output line {n}")));
+        }
+        let mut new_lines: Vec<PeekLine> = (1..39).map(says).collect();
+        new_lines.push(bash(true, "make check 2>&1 | tail -25"));
+        new_lines.push(bash(false, "+8 lines"));
+        new_lines.push(says(39));
+        new_lines.push(says(40));
+        let old = PeekDoc {
+            state: "ready".to_string(),
+            lines: old_lines,
+            truncated: true,
+        };
+        let new = PeekDoc {
+            state: "ready".to_string(),
+            lines: new_lines,
+            truncated: true,
+        };
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(old);
+        let before = body_for(&state);
+        let held = before
+            .iter()
+            .position(|row| row.contains("entry 20"))
+            .expect("the held entry shows");
+        state.scroll = held;
+        on_fetched(&mut state, &target(), Ok(new), Some(&target()));
+        assert_eq!(state.fresh, 2, "the two arrivals mark");
+        let after = body_for(&state);
+        let at = after
+            .iter()
+            .position(|row| row.contains("entry 20"))
+            .expect("the held entry survives");
+        assert_eq!(
+            state.scroll, at,
+            "the held entry stays under the cursor, got {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_refresh_with_no_change_keeps_a_multi_row_scroll() {
+        // The same collapsed document twice: the offset holds, and
+        // nothing marks, even with multi-row entries in the window.
+        let (_, new) = refresh_pair();
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(new.clone());
+        let before = body_for(&state);
+        let held = before
+            .iter()
+            .position(|row| row.contains("Waiting on the suite result"))
+            .expect("the message shows");
+        state.scroll = held;
+        on_fetched(&mut state, &target(), Ok(new), Some(&target()));
+        assert_eq!(state.fresh, 0, "no arrival, no mark");
+        assert_eq!(state.scroll, held, "the offset holds");
+        let after = body_for(&state);
+        assert_eq!(before, after, "the rows read unchanged");
     }
 
     #[test]
