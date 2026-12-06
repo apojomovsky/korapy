@@ -449,7 +449,7 @@ exactly these routes, all GET, all read-only:
 | --- | --- | --- |
 | `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 14 after T0) and compares with the pair it was built for |
 | `GET /v1/snapshot` | every poll (default 5 s, section 2.2) | the one document Home formats |
-| `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; `last` at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
+| `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; no `last` reads the newest entries (`peek.MAX_ENTRIES`, 40), an explicit `last` reads lines at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
 | `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (a newer snapshot generation, at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
 
 The one exception to read-only is the copy key. `y` runs
@@ -531,16 +531,26 @@ own ticket.
 
 The peek document is `{peek: {state, lines, truncated}}`
 (`peek_for_ticket` through the one bounded reader in `peek.py`):
-at most 50 lines and 32 KiB read from the end of the live
-session file of the ticket and role (the most recently written
-activity, whichever directory holds it), each line
-`{at, kind, text, head}` with the entry's local-offset stamp, its
-kind (`says`, a tool name, `result`, `error`, or `unknown` for a
-diagnosed-unparseable record), the one-line text, and whether the
-row opens its session record. A result carries its output lines
-behind the one-line summary head row, so the pane folds them
-without re-inferring the boundary from the summary's text.
-Streamed text fragments join into one `says` line per message. A
+the newest 40 entries from the end of the live session file of
+the ticket and role (the most recently written activity, whichever
+directory holds it), each line `{at, kind, text, head}` with the
+entry's local-offset stamp (`--:--:--` when the entry carries no
+time), its kind (`says`, `prompt` for the run header, a tool name
+for a tool call or result, `error` for a failing result, or
+`unknown` for a diagnosed-unparseable record; older servers send
+`result` for a result), the one-line text, and whether the row
+opens its session record.
+The read starts at 32 KiB and quadruples toward 40 rendered
+entries, never past 1 MiB. Streamed text fragments join into one
+`says` line per message, and a run's terminal echo drops whenever
+its run streamed any delta, so a finished turn shows its message
+once even with tool results in between; a tool result keeps its
+head row (the one-line command, description, or first output line)
+and a count of the cut output, and the newest multi-row entry keeps
+a bounded body behind the head so the pane can fold them on the
+contract instead of re-inferring the boundary from the text shape.
+An explicit `last` asks for the newest lines instead, clamped to
+50. A
 missing or unreadable session answers 200 with
 `state: not-available` (the pane states the miss, never an empty
 pane); a peek never answers 404 for a missing session, and the

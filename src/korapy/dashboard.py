@@ -249,6 +249,12 @@ _WINDOWS_PATH = _re.compile(r"^[A-Za-z]:[\\/]")
 #: truncated to `ACTIVITY_MAX`: the screen favors keeping SHAs over
 #: dropping them, and the digit mix is what marks a blob a secret.
 _BLOB_CHARS = _re.compile(r"[A-Za-z0-9+/=_-]+\Z")
+
+#: Provider-issued tokens too short for the blob floor: the short
+#: `gh` family and the long `github_pat_` form, dropped whole
+#: wherever they hide. Spelled as a class plus a prefix, never as a
+#: token: no staged line may carry anything token-shaped, even fake.
+_GH_TOKEN = _re.compile(r"github_pat_[A-Za-z0-9]+|gh[phousr]_[A-Za-z0-9]+")
 _BLOB_MIN = 32
 
 
@@ -290,6 +296,8 @@ def _screen_token(word):
     fragment, a credentialed URL, a long blob) are dropped whole.
     """
     if _SECRET_KV.search(word):
+        return None
+    if _GH_TOKEN.search(word):
         return None
     if "://" in word and "@" in word:
         return None

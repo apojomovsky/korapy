@@ -208,11 +208,17 @@ the snapshot only summarizes:
   one route-repo resolver (`timeline.resolve_route_repo`) the peek and
   timeline routes share.
 - `GET /v1/peek?repo=&number=&role=&last=`: the selected agent's
-  peek document via the one bounded reader in `peek`: at most 50
-  lines and 32 KiB read from the end of the live session file (the
-  most recently written activity of the ticket and role),
-  each line with its entry's timestamp carrying the local offset
-  and its tool call or text shortened to one capped line. `?repo=`
+  peek document via the one bounded reader in `peek`: the newest 40
+  entries from the end of the live session file (the most recently
+  written activity of the ticket and role), each line with its
+  entry's timestamp carrying the local offset (`--:--:--` when the
+  entry carries no time) and its tool call or text shortened to one
+  capped line. The read starts at 32 KiB and quadruples toward 40
+  rendered entries, never past 1 MiB; each kept entry reads head plus
+  count (the newest multi-row entry keeps a bounded body of at most
+  10 output rows behind the summary), so a long tool result never
+  crowds out the previous messages. An explicit `last` asks for the
+  newest lines instead, clamped to 50. `?repo=`
   takes the short entry name or the snapshot's tracker spelling,
   through the one route-repo resolver (`timeline.resolve_route_repo`)
   the tail and timeline routes share. A missing or unreadable

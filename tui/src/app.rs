@@ -2186,12 +2186,38 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         }
         "Tab" => {
             pop.tab = popup::next_tab(pop.tab);
-            pop.scroll = 0;
+            // A following Peek tab opens at the tail (newest entry
+            // visible under `following`); every other tab opens at
+            // the top. The parked offset resolves at draw time, so a
+            // fetch still in flight lands on the tail too.
+            if pop.tab == popup::PopupTab::Peek
+                && crate::peek::peek_tab_following(
+                    &app.peek,
+                    app.snapshot.as_ref(),
+                    pop.agent_id.as_deref(),
+                )
+            {
+                pop.scroll = popup::TAIL_SCROLL;
+            } else {
+                pop.scroll = 0;
+            }
             return Vec::new();
         }
         "Shift-Tab" => {
             pop.tab = popup::prev_tab(pop.tab);
-            pop.scroll = 0;
+            // Same tail park as `Tab`: the two keys share the tab
+            // cycle, so they share the opening offset too.
+            if pop.tab == popup::PopupTab::Peek
+                && crate::peek::peek_tab_following(
+                    &app.peek,
+                    app.snapshot.as_ref(),
+                    pop.agent_id.as_deref(),
+                )
+            {
+                pop.scroll = popup::TAIL_SCROLL;
+            } else {
+                pop.scroll = 0;
+            }
             return Vec::new();
         }
         "y" => {
@@ -2364,7 +2390,11 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 }
             }
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_add(count).min(scroll_max);
+                // A parked tail resolves first, so descending
+                // from the tail stays on the tail.
+                pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                    .saturating_add(count)
+                    .min(scroll_max);
             }
             Vec::new()
         }
@@ -2382,19 +2412,28 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 return Vec::new();
             }
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_sub(count).min(scroll_max);
+                // A parked tail resolves first, so climbing from
+                // the tail moves up one line instead of sticking
+                // on an unclamped huge offset.
+                pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                    .saturating_sub(count)
+                    .min(scroll_max);
             }
             Vec::new()
         }
         "Ctrl-d" | "PgDn" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_add(10 * count).min(scroll_max);
+                pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                    .saturating_add(10 * count)
+                    .min(scroll_max);
             }
             Vec::new()
         }
         "Ctrl-u" | "PgUp" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_sub(10 * count).min(scroll_max);
+                pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                    .saturating_sub(10 * count)
+                    .min(scroll_max);
             }
             Vec::new()
         }
@@ -2593,6 +2632,85 @@ fn peek_body_len(app: &App) -> usize {
     .len()
 }
 
+/// One Home frame build for peek keys: the laid-out body rows at the
+/// box inner width, the frame's own visible body rows, and the drawn
+/// first row for the current offset. Scroll keys clamp into these
+/// same rows the draw path paints, and the drawn anchor re-sticks to
+/// the same drawn row, so the keys, the anchor and the frame can
+/// never disagree about the body height or the row on screen. A
+/// hidden peek reads zero rows.
+struct HomePeekNumbers {
+    /// Laid-out body rows the frame windows (title excluded).
+    body_len: usize,
+    /// Body rows the pane shows (title excluded).
+    visible: usize,
+    /// Box inner width the rows lay out at.
+    width: usize,
+    /// Newest entry's head row, for the one-row pin.
+    head: Option<usize>,
+    /// The laid-out body rows themselves, for the post-motion window.
+    rows: Vec<Vec<crate::table::CellSeg>>,
+}
+
+fn home_peek_numbers(app: &App) -> HomePeekNumbers {
+    let width = app.home.view_width.min(u16::MAX as usize) as u16;
+    let height = app.home.view_height.min(u16::MAX as usize) as u16;
+    // The scroll math windows the same inner-width rows the draw
+    // path paints, so the offset clamps into the rows it shows. The
+    // rows lay out whether the pane is open or not (like the laid-out
+    // length they replace): a closed pane keeps the offset inside
+    // the document until the pane draws.
+    let peek_width = (width as usize).saturating_sub(crate::home::PEEK_BOX_CHROME);
+    let peek = peek::render_full_rows(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+    let peek_head = peek::newest_head(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+    let coloured = app.coloured();
+    let visible = crate::home::home_frame_with_scroll(
+        &app.home,
+        app.snapshot.as_ref(),
+        app.selected.as_deref(),
+        app.footer_age().unwrap_or(0),
+        crate::render::Outage::of(&app.footer, crate::render::cold_info(app)),
+        width,
+        height,
+        app.ascii,
+        &peek,
+        peek_head,
+        app.peek.scroll,
+        &app.search.query,
+        coloured,
+    )
+    .peek_visible;
+    let rows = if peek.is_empty() {
+        Vec::new()
+    } else {
+        peek[1..].to_vec()
+    };
+    HomePeekNumbers {
+        body_len: rows.len(),
+        visible,
+        width: peek_width,
+        head: peek_head,
+        rows,
+    }
+}
+
+/// Re-stick the drawn anchor after a Home peek scroll motion: the
+/// entry under the row the frame actually shows first for the new
+/// offset, windowed through the same rows the motion clamped into.
+/// The refresh then anchors the entry on screen instead of the raw
+/// offset, whatever the window adjustments did to it.
+fn restick_drawn(app: &mut App, numbers: &HomePeekNumbers) {
+    let window = peek::AnchorWindow {
+        rows: &numbers.rows,
+        head: numbers.head,
+        scroll: app.peek.scroll,
+        visible: numbers.visible,
+    };
+    app.peek.drawn = app.peek.doc.as_ref().and_then(|doc| {
+        peek::anchor_after_scroll(doc, numbers.width, app.ascii, app.peek.fresh, &window)
+    });
+}
+
 /// The peek body rows the current surface shows (title excluded):
 /// the agent view's rows under its header, else the Home frame's own
 /// number. Scroll keys never change the layout, so the pre-mutation
@@ -2603,25 +2721,7 @@ fn peek_visible_body(app: &App) -> usize {
     if app.screen == Screen::Agent {
         return crate::render::agent_peek_visible(app, app.home.view_height.max(1));
     }
-    let width = app.home.view_width.min(u16::MAX as usize) as u16;
-    let height = app.home.view_height.min(u16::MAX as usize) as u16;
-    let peek = crate::render::peek_rows(app, width as usize, app.ascii);
-    let coloured = app.coloured();
-    crate::home::home_frame_with_scroll(
-        &app.home,
-        app.snapshot.as_ref(),
-        app.selected.as_deref(),
-        app.footer_age().unwrap_or(0),
-        crate::render::Outage::of(&app.footer, crate::render::cold_info(app)),
-        width,
-        height,
-        app.ascii,
-        &peek,
-        app.peek.scroll,
-        &app.search.query,
-        coloured,
-    )
-    .peek_visible
+    home_peek_numbers(app).visible
 }
 
 /// The peek pane's current rows for the Home focus probe: the same
@@ -2897,9 +2997,18 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         // a retarget fetch landing after it still reaches the new
         // tail, and move the shown pane at once. The peek-focus arm
         // below re-applies the same tail, idempotently.
-        let visible = peek_visible_body(app);
-        let body_len = peek_body_len(app);
-        peek::goto_tail(&mut app.peek, body_len, visible);
+        if app.screen == Screen::Agent {
+            let visible = peek_visible_body(app);
+            let body_len = peek_body_len(app);
+            peek::goto_tail(&mut app.peek, body_len, visible);
+        } else {
+            // One frame build feeds the clamp and the anchor
+            // together, so the tail the keys park on and the entry
+            // the refresh anchors can never disagree.
+            let numbers = home_peek_numbers(app);
+            peek::goto_tail(&mut app.peek, numbers.body_len, numbers.visible);
+            restick_drawn(app, &numbers);
+        }
     }
     // T3: movement keys scroll the peek pane while it holds focus
     // (design 1.1, key map section 3). A count rides along with its
@@ -2909,22 +3018,67 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // number the draw path windows), so `G` parks exactly on the
     // end and one `k` moves one line.
     if app.home.focus == Pane::Peek && action.is_some_and(peek::is_scroll_action) {
-        let visible = peek_visible_body(app);
-        let body_len = peek_body_len(app);
+        if app.screen == Screen::Agent {
+            let visible = peek_visible_body(app);
+            let body_len = peek_body_len(app);
+            match (action.unwrap(), count) {
+                (Action::MoveUp, Some(n)) => {
+                    // A counted climb (`5k`) pauses like a plain `k`:
+                    // the reader is leaving the live tail.
+                    peek::pause_for_up_scroll(&mut app.peek);
+                    peek::scroll_by(&mut app.peek, -(n as i64), body_len, visible);
+                    return Vec::new();
+                }
+                (Action::MoveDown, Some(n)) => {
+                    peek::scroll_by(&mut app.peek, n as i64, body_len, visible);
+                    return Vec::new();
+                }
+                // Scroll motions never retarget: no re-follow comparison.
+                (other, _) => {
+                    return peek::on_action(&mut app.peek, other, None, body_len, visible);
+                }
+            }
+        }
+        // One frame build feeds the clamp and the anchor together,
+        // so the row the keys move to and the entry the refresh
+        // anchors can never disagree.
+        let numbers = home_peek_numbers(app);
         match (action.unwrap(), count) {
             (Action::MoveUp, Some(n)) => {
                 // A counted climb (`5k`) pauses like a plain `k`: the
                 // reader is leaving the live tail.
                 peek::pause_for_up_scroll(&mut app.peek);
-                peek::scroll_by(&mut app.peek, -(n as i64), body_len, visible);
+                peek::scroll_by(
+                    &mut app.peek,
+                    -(n as i64),
+                    numbers.body_len,
+                    numbers.visible,
+                );
+                restick_drawn(app, &numbers);
                 return Vec::new();
             }
             (Action::MoveDown, Some(n)) => {
-                peek::scroll_by(&mut app.peek, n as i64, body_len, visible);
+                peek::scroll_by(&mut app.peek, n as i64, numbers.body_len, numbers.visible);
+                restick_drawn(app, &numbers);
                 return Vec::new();
             }
             // Scroll motions never retarget: no re-follow comparison.
-            (other, _) => return peek::on_action(&mut app.peek, other, None, body_len, visible),
+            // A re-pin keeps the reader's place and its anchor; every
+            // motion that moves the offset re-sticks the anchor to
+            // the row the frame actually shows.
+            (other, _) => {
+                let out = peek::on_action(
+                    &mut app.peek,
+                    other,
+                    None,
+                    numbers.body_len,
+                    numbers.visible,
+                );
+                if !matches!(other, Action::PeekFollow) {
+                    restick_drawn(app, &numbers);
+                }
+                return out;
+            }
         }
     }
     // The Home focus probe sizes these lines; rendering them once per
@@ -4108,6 +4262,66 @@ mod tests {
         assert_eq!(
             app.popup.as_ref().map(|pop| pop.tab),
             Some(popup::PopupTab::Log)
+        );
+    }
+
+    #[test]
+    fn tab_onto_a_following_peek_parks_the_tail() {
+        // Ticket 1790: a following Peek tab opens at the tail (the
+        // newest entry visible under `following`), never the oldest
+        // entry, and a late fetch lands on the tail too. A paused
+        // pane still opens at the top, and leaving Peek parks the
+        // top again.
+        let mut app = app_with_snapshot();
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Agent,
+            tab: popup::PopupTab::Log,
+            agent_id: Some("agent-a9".to_string()),
+            ..Default::default()
+        });
+        app.peek.following = true;
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Peek)
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(popup::TAIL_SCROLL),
+            "a following Peek tab parks the tail offset"
+        );
+        // Climbing from the park spends it: the reader moves up one
+        // line instead of sticking on the huge offset.
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_ne!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(popup::TAIL_SCROLL),
+            "a climb spends the parked tail"
+        );
+        // Leaving Peek parks the top again.
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Summary)
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(0),
+            "leaving Peek resets to the top"
+        );
+        // A paused pane opens at the top: its title reads held, so
+        // the tail would contradict it.
+        app.peek.following = false;
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Peek)
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(0),
+            "a paused Peek tab opens at the top"
         );
     }
 
@@ -7351,6 +7565,407 @@ mod tests {
         assert!(app.peek.following, "`G` follows again away from Peek");
     }
 
+    /// Sixty one-line entries plus one multi-row tool result as the
+    /// newest, then the refresh that collapses it to head plus count
+    /// and appends arrivals: the serve shape of a real stream, long
+    /// enough that the Home peek at 120x40 windows into it.
+    fn collapse_pair(arrivals: usize) -> (crate::model::PeekDoc, crate::model::PeekDoc) {
+        use crate::model::{PeekDoc, PeekLine};
+        let says = |at: String, n: usize| PeekLine {
+            at,
+            kind: String::new(),
+            text: format!("entry {n}"),
+            head: true,
+        };
+        let elbows = |at: String, text: String, head: bool| PeekLine {
+            at,
+            kind: "bash".to_string(),
+            text,
+            head,
+        };
+        let mut old_lines: Vec<PeekLine> = (0..60)
+            .map(|n| says(format!("19:{:02}:{:02}", 40 + n / 60, n % 60), n))
+            .collect();
+        old_lines.push(elbows(
+            "19:41:00".to_string(),
+            "make check 2>&1 | tail -25".to_string(),
+            true,
+        ));
+        for n in 0..8 {
+            old_lines.push(elbows(
+                "19:41:00".to_string(),
+                format!("check output line {n}"),
+                false,
+            ));
+        }
+        let mut new_lines: Vec<PeekLine> = (0..60)
+            .map(|n| says(format!("19:{:02}:{:02}", 40 + n / 60, n % 60), n))
+            .collect();
+        new_lines.push(elbows(
+            "19:41:00".to_string(),
+            "make check 2>&1 | tail -25".to_string(),
+            true,
+        ));
+        new_lines.push(elbows(
+            "19:41:00".to_string(),
+            "+8 lines".to_string(),
+            false,
+        ));
+        for n in 0..arrivals {
+            new_lines.push(says(format!("19:42:{n:02}"), 60 + n));
+        }
+        let doc = |lines| PeekDoc {
+            state: "ready".to_string(),
+            lines,
+            truncated: false,
+        };
+        (doc(old_lines), doc(new_lines))
+    }
+
+    /// A running agent under an open Home peek pane at 120x40 with
+    /// the pane's target shown: the rig the paused-peek interaction
+    /// tests drive through the production key dispatch.
+    fn paused_peek_app(old: crate::model::PeekDoc) -> App {
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        app.home.focus = Pane::Peek;
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.open = true;
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(old);
+        app
+    }
+
+    /// The drawn Home peek body row texts at 120x40, in order.
+    fn home_peek_texts(app: &App) -> Vec<String> {
+        use crate::home::{LineRole, TableTag};
+        let peek_width = 120usize.saturating_sub(crate::home::PEEK_BOX_CHROME);
+        let peek =
+            crate::peek::render_full_rows(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+        let head =
+            crate::peek::newest_head(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+        let frame = crate::home::home_frame_with_scroll(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            app.ascii,
+            &peek,
+            head,
+            app.peek.scroll,
+            "",
+            app.coloured(),
+        );
+        frame
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .filter(|half| {
+                matches!(half.table, TableTag::Peek) && matches!(half.role, LineRole::Row)
+            })
+            .map(|half| half.text.clone())
+            .collect()
+    }
+
+    /// The first drawn peek row carrying a time and a kind: the
+    /// first visible head, never a continuation line. The box edges
+    /// ride along in the row text, so the match reads past them.
+    fn first_peek_head(app: &App) -> Option<String> {
+        first_head_in(home_peek_texts(app))
+    }
+
+    /// The first row carrying a time and a kind among drawn peek
+    /// texts: the first visible head on any surface, never a
+    /// continuation line. Box edges ride along in Home texts, so the
+    /// match reads past them.
+    fn first_head_in(texts: Vec<String>) -> Option<String> {
+        texts.into_iter().find(|text| {
+            let content = text.trim_start_matches(['\u{2502}', '|', ' ']);
+            content.get(2..3) == Some(":") && content.get(5..6) == Some(":")
+        })
+    }
+
+    /// The Agents screen peek body row texts at 120x40, in order: the
+    /// real table frame, so the taller pane windows like the screen
+    /// does. The peek title opens the section and the hint closes the
+    /// frame, so the body reads between them.
+    fn agents_peek_texts(app: &App) -> Vec<String> {
+        let frame = crate::agents_view::agents_frame(
+            crate::agents_view::SortKey::Running,
+            false,
+            true,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            1,
+            app.ascii,
+            false,
+            String::new(),
+            "",
+            &app.peek,
+            false,
+        );
+        let title = frame.lines.iter().position(|line| line.contains("Peek: "));
+        match title {
+            Some(at) => frame.lines[at + 1..frame.lines.len().saturating_sub(1)].to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The popup Peek tab body row texts in draw order: the exact
+    /// content builder the popup draws (box inner width, unfolded),
+    /// from its top, like `pop.scroll = 0` shows.
+    fn popup_peek_texts(app: &App) -> Vec<String> {
+        let wrap_w = crate::popup::popup_width(120).saturating_sub(2).max(1);
+        crate::peek::render_following_rows(
+            &app.peek,
+            app.snapshot.as_ref(),
+            wrap_w,
+            app.ascii,
+            false,
+            false,
+        )
+        .into_iter()
+        .map(|row| crate::peek::row_text(&row))
+        .collect()
+    }
+
+    #[test]
+    fn g_then_one_k_then_arrival_holds_the_first_visible_head() {
+        // `G`, then ONE `k`, then one multi-row arrival that
+        // collapses the previous newest entry. The raw offset names
+        // a row the frame never drew (the single row below pins the
+        // tail shut, and the box skips the separator the window
+        // opened on), so the refresh must anchor the drawn entry:
+        // the first visible head never moves.
+        let (old, new) = collapse_pair(1);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(app.peek.following, "`G` follows the tail");
+        let parked = app.peek.scroll;
+        assert!(parked > 0, "the tail window sits below the top");
+        assert!(app.peek.drawn.is_some(), "`G` re-sticks the drawn anchor");
+        assert!(
+            !home_peek_texts(&app)[0].contains("entry 0"),
+            "the window scrolled past the oldest entry"
+        );
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses");
+        assert_eq!(app.peek.scroll, parked - 1, "one `k` moves one row");
+        assert!(app.peek.drawn.is_some(), "`k` re-sticks the drawn anchor");
+        let head0 = first_peek_head(&app).expect("a head on screen");
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.fresh, 1, "the one arrival marks new");
+        assert!(app.peek.drawn.is_some(), "the refresh rebuilds the anchor");
+        let head1 = first_peek_head(&app).expect("a head on screen");
+        assert_eq!(head0, head1, "the held entry stays under the cursor");
+        // The arrival waits two rows below the held window (its rule
+        // and its head): a paused pane never jumps to the tail.
+        // Following again lands on the arrival; reaching the tail
+        // spends its mark, like every scroll.
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        let texts = home_peek_texts(&app);
+        assert!(
+            texts.last().is_some_and(|last| last.contains("entry 60")),
+            "the newest entry shows, got {texts:?}"
+        );
+    }
+
+    fn following_arrivals_track_the_tail(arrivals: usize) {
+        // `G`, then arrivals in one refresh while following: the pane
+        // tracks the tail, so the newest entry is visible, nothing
+        // hides below, and the title still reads following.
+        let (old, new) = collapse_pair(arrivals);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(app.peek.following, "`G` follows the tail");
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert!(app.peek.following, "the refresh keeps following the tail");
+        assert_eq!(
+            app.peek.scroll,
+            crate::popup::TAIL_SCROLL,
+            "a following refresh parks the tail offset"
+        );
+        assert!(
+            app.peek.drawn.is_none(),
+            "a following refresh drops the anchor"
+        );
+        assert_eq!(app.peek.fresh, arrivals, "the arrivals mark new");
+        let newest = format!("entry {}", 60 + arrivals - 1);
+        let texts = home_peek_texts(&app);
+        assert!(
+            texts.iter().any(|text| text.contains(&newest)),
+            "the newest entry shows, got {texts:?}"
+        );
+        assert!(
+            texts.last().is_some_and(|last| last.contains(&newest)),
+            "nothing hides below the newest entry, got {texts:?}"
+        );
+        let peek_width = 120usize.saturating_sub(crate::home::PEEK_BOX_CHROME);
+        let rows =
+            crate::peek::render_full_rows(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+        let title = crate::peek::row_text(&rows[0]);
+        assert!(
+            title.contains("following"),
+            "the title reads following, got {title:?}"
+        );
+        assert!(
+            !title.contains("scrolled"),
+            "a following pane never reads scrolled, got {title:?}"
+        );
+    }
+
+    #[test]
+    fn one_arrival_while_following_tracks_the_tail() {
+        following_arrivals_track_the_tail(1);
+    }
+
+    #[test]
+    fn two_arrivals_while_following_track_the_tail() {
+        following_arrivals_track_the_tail(2);
+    }
+
+    #[test]
+    fn three_arrivals_while_following_track_the_tail() {
+        following_arrivals_track_the_tail(3);
+    }
+
+    #[test]
+    fn two_arrivals_paused_at_the_tail_hold_the_first_visible_head() {
+        // The same window paused at the tail (`G`, one `k` back up,
+        // one `j` back down) with two arrivals in one refresh: the
+        // drawn anchor holds the entry under the cursor.
+        let (old, new) = collapse_pair(2);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        let parked = app.peek.scroll;
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses");
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.peek.scroll, parked, "`j` climbs back to the tail");
+        assert!(
+            app.peek.drawn.is_some(),
+            "the tail window re-sticks the drawn anchor"
+        );
+        let head0 = first_peek_head(&app).expect("a head on screen");
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.fresh, 2, "both arrivals mark new");
+        let head1 = first_peek_head(&app).expect("a head on screen");
+        assert_eq!(head0, head1, "the held entry stays under the cursor");
+    }
+
+    #[test]
+    fn k_at_the_oldest_entry_holds_the_top_across_an_arrival() {
+        // `G`, then `gg` to the oldest entry, then one `k` that has
+        // nowhere to climb: the offset stays at the top and the
+        // arrival keeps the first entry under the cursor.
+        let (old, new) = collapse_pair(1);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(app.peek.scroll, 0, "`gg` reaches the oldest entry");
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(app.peek.scroll, 0, "a climb at the top stays put");
+        let head0 = first_peek_head(&app).expect("a head on screen");
+        assert!(
+            head0.contains("entry 0"),
+            "the oldest entry shows, got {head0:?}"
+        );
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.scroll, 0, "the top holds across the arrival");
+        let head1 = first_peek_head(&app).expect("a head on screen");
+        assert_eq!(head0, head1, "the oldest entry stays under the cursor");
+    }
+
+    #[test]
+    fn paused_near_the_tail_holds_on_the_agents_screen_across_two_arrivals() {
+        // Home `G`, ONE `k`, then the Agents screen at 120x40 with two
+        // arrivals in one refresh. The Agents peek pane is taller than
+        // Home's, so clamping the Home-held offset into its own tail
+        // slid the reader off the held entry while the title still
+        // read paused. The paused window starts at the held entry
+        // instead: the first visible head never moves, the title keeps
+        // its held word, and both arrivals mark `new`.
+        let (old, new) = collapse_pair(2);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses");
+        app.screen = Screen::Agents;
+        let head0 = first_head_in(agents_peek_texts(&app)).expect("a head on screen");
+        assert!(
+            !head0.contains("entry 0"),
+            "one `k` off the tail never shows the oldest entry, got {head0:?}"
+        );
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.fresh, 2, "both arrivals mark new");
+        let texts = agents_peek_texts(&app);
+        let head1 = first_head_in(texts.clone()).expect("a head on screen");
+        assert_eq!(
+            head0, head1,
+            "the held entry stays under the cursor on Agents"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains(" new")),
+            "the arrivals mark new on Agents, got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_popup_peek_opened_from_a_paused_pane_holds_across_two_arrivals() {
+        // The same held entry through the popup Peek tab: opened from
+        // a pane paused near the tail, the tab content starts at the
+        // held entry in its own layout (never a Home-width offset into
+        // the narrower box), so two arrivals leave the first visible
+        // head in place and mark `new`. The popup parks at its top
+        // (`pop.scroll = 0`): the held entry is the content it opens
+        // on.
+        let (old, new) = collapse_pair(2);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses");
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Agent,
+            tab: popup::PopupTab::Peek,
+            agent_id: Some("agent-a9".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(0),
+            "a paused Peek tab opens at its top"
+        );
+        let head0 = first_head_in(popup_peek_texts(&app)).expect("a head on screen");
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.fresh, 2, "both arrivals mark new");
+        let texts = popup_peek_texts(&app);
+        let head1 = first_head_in(texts.clone()).expect("a head on screen");
+        assert_eq!(
+            head0, head1,
+            "the held entry stays under the cursor in the popup"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains(" new")),
+            "the arrivals mark new in the popup, got {texts:?}"
+        );
+    }
+
     #[test]
     fn a_count_keeps_its_direction_in_the_peek_scroll() {
         use crate::model::{PeekDoc, PeekLine};
@@ -7694,10 +8309,18 @@ mod tests {
                 "Esc",
             ] {
                 press(&mut app, key);
-                let peek = if app.peek.open {
-                    peek::render_full_rows(&app.peek, app.snapshot.as_ref(), width as usize, false)
+                let (peek, peek_head) = if app.peek.open {
+                    let rows = peek::render_full_rows(
+                        &app.peek,
+                        app.snapshot.as_ref(),
+                        width as usize,
+                        false,
+                    );
+                    let head =
+                        peek::newest_head(&app.peek, app.snapshot.as_ref(), width as usize, false);
+                    (rows, head)
                 } else {
-                    Vec::new()
+                    (Vec::new(), None)
                 };
                 // The offset rides with the unscrolled rows, the same
                 // pair the draw path assembles.
@@ -7711,6 +8334,7 @@ mod tests {
                     height,
                     false,
                     &peek,
+                    peek_head,
                     app.peek.scroll,
                     "",
                     app.coloured(),

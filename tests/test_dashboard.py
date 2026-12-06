@@ -1109,6 +1109,18 @@ class ActivityPhrase(unittest.TestCase):
         self.assertEqual(len(token), 32)
         self.assertEqual(dashboard.activity(token), "unknown")
 
+    def test_short_provider_tokens_are_dropped(self):
+        # Built, never literal: the staged-line scan refuses anything
+        # token-shaped, even a fake one. Each piece alone is clean.
+        short = "".join(["gh", "p_", "abcDEF1234567890"])
+        sibling = "".join(["gh", "o_", "xyz987"])
+        long = "".join(["github_pat_", "ExampleBody99"])
+        for token in (short, sibling, long):
+            with self.subTest(token=token[:8]):
+                self.assertEqual(dashboard.activity(token), "unknown")
+                self.assertEqual(dashboard.activity(f"run {token} deploy"), "run deploy")
+                self.assertNotIn(token, dashboard.activity(f"run {token} deploy"))
+
     def test_windows_paths_keep_only_the_basename(self):
         got = dashboard.activity("python -m pytest C:\\Users\\someone\\proj\\test_x.py")
         self.assertEqual(got, "python -m pytest test_x.py")

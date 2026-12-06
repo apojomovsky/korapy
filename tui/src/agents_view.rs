@@ -215,7 +215,8 @@ pub struct AgentLine {
     /// The last activity note (may be empty): the server's
     /// `activity` phrase only, never the raw `doing` word (a path
     /// or credential could ride there). Empty until the server
-    /// sends the phrase.
+    /// sends the phrase; the server's missing word reads empty
+    /// too, never as text.
     pub doing: String,
     /// The ticket title (may be empty).
     pub title: String,
@@ -266,7 +267,7 @@ pub fn build_lines(snapshot: &Snapshot) -> Vec<AgentLine> {
                 doing: crate::render::clean(
                     row.activity
                         .as_deref()
-                        .filter(|text| !text.is_empty())
+                        .filter(|text| !text.is_empty() && *text != words::UNKNOWN_WORD)
                         .unwrap_or(""),
                 ),
                 title: crate::render::clean(row.title.as_deref().unwrap_or("")),
@@ -1131,9 +1132,9 @@ pub(crate) fn next_starts_lines(snapshot: &Snapshot) -> Vec<String> {
 /// Lay out the Agents screen. `reserved` counts the rows the frame
 /// does not own (the prompt, the go-to candidates and the hint bar),
 /// so the body windows against the rows it really has; `--plain`
-/// passes no reservation and an unbounded height. `peek` carries the
-/// peek pane rows with their tone spans (empty while the pane is
-/// closed): they draw below the table on wide, tall screens only.
+/// passes no reservation and an unbounded height. `peek_state`
+/// carries the peek pane (closed while the pane is closed): its tail
+/// window draws below the table on wide, tall screens only.
 /// `is_saved` marks the table
 /// title with the saved mark, like every Home pane title carries on
 /// a saved copy, so the table never passes for live state; the mark
@@ -1155,7 +1156,7 @@ pub fn agents_frame(
     show_help: bool,
     hint: String,
     highlight: &str,
-    peek: &[Vec<CellSeg>],
+    peek_state: &crate::peek::PeekState,
     is_saved: bool,
 ) -> AgentsFrame {
     let width_usize = width as usize;
@@ -1449,15 +1450,20 @@ pub fn agents_frame(
         tones.push(Tone::Text);
         spans.push(Vec::new());
     }
-    if width_usize >= 120 && (height as usize) >= 40 && !peek.is_empty() {
+    // The peek windowed into the rows left under the table: the
+    // tail, never the oldest entries, through the same window the
+    // agent view reads, so the two surfaces never disagree.
+    if width_usize >= 120 && (height as usize) >= 40 && peek_state.open {
         let used: usize = shown.iter().map(|block| block.lines.len()).sum::<usize>()
             + usize::from(detail.is_some())
             + 1;
         let leftover = cap.saturating_sub(used);
-        for peek_row in peek.iter().take(leftover) {
-            lines.push(crate::peek::row_text(peek_row));
+        for peek_row in
+            crate::peek::render_windowed_rows(peek_state, snapshot, width_usize, ascii, leftover)
+        {
+            lines.push(crate::peek::row_text(&peek_row));
             tones.push(Tone::Text);
-            spans.push(crate::peek::measure_row(peek_row));
+            spans.push(crate::peek::measure_row(&peek_row));
         }
     }
     lines.push(hint);
@@ -2027,6 +2033,28 @@ mod tests {
     }
 
     #[test]
+    fn the_missing_activity_word_reads_empty_on_the_table() {
+        // Ticket 1790: a just-started agent carries the server's bare
+        // missing-activity word. The table reads it as no phrase (the
+        // cell marker, the foot detail line, never the word).
+        let mut row = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        row.doing = Some("/tmp/work/repo-a".to_string());
+        row.activity = Some(crate::words::UNKNOWN_WORD.to_string());
+        let doc = doc_with(vec![row], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(rows[0].doing, "", "the missing word never reaches the row");
+        assert_eq!(ColumnId::Doing.cell(&rows[0], false), "·");
+        let detail = detail_line(Some(&rows[0]), Some(1000.0), false).expect("a live row details");
+        assert!(
+            detail.starts_with("doing · "),
+            "the detail line dots the miss, got {detail:?}"
+        );
+        assert!(!detail.contains("unknown"), "no miss word, got {detail:?}");
+    }
+
+    #[test]
     fn the_reverse_sort_flips_every_key_and_keeps_ties_stable() {
         let doc = doc_with(
             vec![
@@ -2151,7 +2179,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 false,
             );
             let first = frame
@@ -2164,6 +2192,76 @@ mod tests {
                 "the narrow first line keeps the long mark {mark:?}, got {first:?}"
             );
         }
+    }
+
+    #[test]
+    fn agents_peek_windows_the_tail_at_120x40() {
+        // The Agents peek reads the newest entries: with sixty
+        // entries and room for a fraction, the newest entry draws
+        // under its follow title while the oldest never does, never
+        // the head of the document.
+        let row = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        let doc = doc_with(vec![row], 1000.0);
+        let lines: Vec<crate::model::PeekLine> = (0..60)
+            .map(|n| crate::model::PeekLine {
+                at: format!("19:40:{n:02}"),
+                kind: String::new(),
+                text: format!("entry {n}"),
+                head: true,
+            })
+            .collect();
+        let peek_state = crate::peek::PeekState {
+            open: true,
+            following: true,
+            scroll: usize::MAX,
+            shown: Some(crate::peek::PeekTarget {
+                id: "agent-1".to_string(),
+                repo: "repo-a".to_string(),
+                number: 1,
+                role: Some("worker".to_string()),
+            }),
+            doc: Some(crate::model::PeekDoc {
+                state: "ready".to_string(),
+                lines,
+                truncated: true,
+            }),
+            ..crate::peek::PeekState::default()
+        };
+        let frame = agents_frame(
+            SortKey::Running,
+            false,
+            true,
+            Some(&doc),
+            Some("agent-1"),
+            0,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            1,
+            false,
+            false,
+            "hint".to_string(),
+            "",
+            &peek_state,
+            false,
+        );
+        assert!(
+            frame.lines.iter().any(|line| line.contains("(following)")),
+            "the tail window keeps the follow title, got {:?}",
+            frame.lines
+        );
+        assert!(
+            frame.lines.iter().any(|line| line.contains("entry 59")),
+            "the newest entry draws, got {:?}",
+            frame.lines
+        );
+        assert!(
+            !frame.lines.iter().any(|line| line.contains("entry 0")),
+            "the oldest entry never draws, got {:?}",
+            frame.lines
+        );
     }
 
     /// The display-column start of a needle in a frame line: the
@@ -2356,7 +2454,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 false,
             )
         };
@@ -2882,7 +2980,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         for line in &frame.lines {
@@ -2919,7 +3017,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         assert!(
@@ -2958,7 +3056,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 false,
             );
             for line in &frame.lines {
@@ -3008,7 +3106,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 true,
             );
             let title = frame
@@ -3041,7 +3139,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 false,
             );
             assert!(
@@ -3080,7 +3178,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         let at = frame.selected.expect("the selection shows");
@@ -3130,7 +3228,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         assert!(
@@ -3478,7 +3576,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         let text = frame.lines.join("\n");
@@ -3548,7 +3646,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         let text = frame.lines.join("\n");
@@ -3604,7 +3702,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         assert!(
@@ -3614,6 +3712,34 @@ mod tests {
                 .any(|line| line.contains("doing working   model m1   id agent-1")),
             "the foot of the table details the selection, got {:?}",
             frame.lines
+        );
+    }
+
+    #[test]
+    fn the_detail_line_masks_a_token_in_the_activity_phrase() {
+        // Ticket 1790: the detail line reads the activity phrase
+        // through the shared scrub, so a pasted credential masks to
+        // the marker instead of reaching the screen. The token stays
+        // built, never literal.
+        let prefix = ["gh", "p_"].join("");
+        let mut row = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        row.activity = Some(format!("running tests {prefix}abcDEF123"));
+        let doc = doc_with(vec![row], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        let detail = detail_line(Some(&rows[0]), Some(1000.0), false).expect("a live row details");
+        assert!(
+            !detail.contains("abcDEF123"),
+            "no token body survives, got {detail:?}"
+        );
+        assert!(
+            detail.contains("[redacted]"),
+            "the mask names the redaction, got {detail:?}"
+        );
+        assert!(
+            detail.starts_with("doing running tests "),
+            "the phrase still reads, got {detail:?}"
         );
     }
 
@@ -3716,7 +3842,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         assert_eq!(frame.lines[1], "0 of 10 slots");
@@ -3749,7 +3875,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 false,
             );
             assert!(
