@@ -5201,11 +5201,13 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: "x".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: "y".to_string(),
+                    head: false,
                 },
             ],
             truncated: false,
@@ -5233,6 +5235,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -5271,6 +5274,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -5312,6 +5316,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -5506,6 +5511,7 @@ mod tests {
                 at: "t".to_string(),
                 kind: String::new(),
                 text: "curve summary written".to_string(),
+                head: false,
             }],
             truncated: false,
         };
@@ -5535,6 +5541,7 @@ mod tests {
                 at: "t".to_string(),
                 kind: String::new(),
                 text: "kept".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -5585,6 +5592,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -5699,6 +5707,7 @@ mod tests {
                         at: "t".to_string(),
                         kind: String::new(),
                         text: "stale".to_string(),
+                        head: false,
                     }],
                     truncated: false,
                 }),

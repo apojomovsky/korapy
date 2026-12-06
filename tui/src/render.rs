@@ -3994,31 +3994,45 @@ mod tests {
             peek_line(
                 "2026-11-07T19:40:00-03:00",
                 "says",
+                true,
                 "The cache layout is ready for review now",
             ),
             peek_line(
                 "2026-11-07T19:40:01-03:00",
                 "bash",
+                true,
                 &format!("{{\"command\": \"make check {}\"", "x".repeat(300)),
             ),
-            peek_line("2026-11-07T19:40:02-03:00", "result", "-> bash | success"),
+            peek_line(
+                "2026-11-07T19:40:02-03:00",
+                "result",
+                true,
+                "-> bash | success",
+            ),
         ];
         lines.extend((0..25).map(|n| {
             peek_line(
                 "2026-11-07T19:40:02-03:00",
                 "result",
+                false,
                 &format!("line {n} ok"),
             )
         }));
-        lines.push(peek_line("2026-11-07T19:40:03-03:00", "says", "Ship it."));
+        lines.push(peek_line(
+            "2026-11-07T19:40:03-03:00",
+            "says",
+            true,
+            "Ship it.",
+        ));
         lines
     }
 
-    fn peek_line(at: &str, kind: &str, text: &str) -> crate::model::PeekLine {
+    fn peek_line(at: &str, kind: &str, head: bool, text: &str) -> crate::model::PeekLine {
         crate::model::PeekLine {
             at: at.to_string(),
             kind: kind.to_string(),
             text: text.to_string(),
+            head,
         }
     }
 
@@ -4143,6 +4157,7 @@ mod tests {
                 at: "19:40:02".to_string(),
                 kind: String::new(),
                 text: "curve summary written".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -5844,6 +5859,7 @@ mod tests {
                 at: "19:40:00".to_string(),
                 kind: String::new(),
                 text: "last line before exit".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -6513,6 +6529,7 @@ mod tests {
                     at: String::new(),
                     kind: String::new(),
                     text: text.to_string(),
+                    head: false,
                 }],
                 truncated: false,
             });
@@ -6776,6 +6793,7 @@ mod tests {
                     at: format!("19:40:{n:02}"),
                     kind: String::new(),
                     text: format!("trace line {n}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -8302,16 +8320,19 @@ mod tests {
                     at: "19:40:00".to_string(),
                     kind: String::new(),
                     text: "curve summary written".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
                     kind: String::new(),
                     text: "review pass started".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:02".to_string(),
                     kind: String::new(),
                     text: "waiting on the checks".to_string(),
+                    head: false,
                 },
             ],
             truncated: true,
@@ -8401,6 +8422,7 @@ mod tests {
                     at: format!("19:40:{n:02}"),
                     kind: String::new(),
                     text: format!("tail line {n}"),
+                    head: false,
                 })
                 .collect(),
             truncated: true,
@@ -8500,6 +8522,7 @@ mod tests {
                 at: "19:40:00".to_string(),
                 kind: String::new(),
                 text: "curve summary written".to_string(),
+                head: false,
             }],
             truncated: true,
         });
@@ -8576,11 +8599,13 @@ mod tests {
                     at: "19:40:00".to_string(),
                     kind: String::new(),
                     text: "curve summary written".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
                     kind: String::new(),
                     text: "review pass started".to_string(),
+                    head: false,
                 },
             ],
             truncated: false,
@@ -8643,6 +8668,7 @@ mod tests {
                 at: "19:40:00".to_string(),
                 kind: String::new(),
                 text: "last line before exit".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -9587,6 +9613,7 @@ mod tests {
                         at: "19:40:00".to_string(),
                         kind: String::new(),
                         text: "curve summary written".to_string(),
+                        head: false,
                     }],
                     truncated: false,
                 }),

@@ -485,6 +485,96 @@ class PeekKinds(unittest.TestCase):
         self.assertEqual(rows[-1]["text"], "Ship it.")
 
 
+class PeekRecordBoundary(unittest.TestCase):
+    """Every peek row names its record's head (ticket 1788).
+
+    The serve side renders one `-> tool | outcome` summary row per
+    `tool.result` record with the output behind it; each row carries
+    whether it opens its record, so the pane folds on the contract
+    instead of re-inferring the boundary from the `-> ` text prefix
+    (an output line reading `-> next` opens no new record).
+    """
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(self._clean)
+
+    def _clean(self):
+        import shutil
+
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def path(self, *lines, tail_text=""):
+        target = os.path.join(self.dir, "session.jsonl")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("".join(line + "\n" for line in lines) + tail_text)
+        return target
+
+    def test_each_record_opens_with_a_head_row(self):
+        target = self.path(
+            omp_line("hello"),
+            omp_call(),
+            muse_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "bash"},
+                    "text": "line 0 ok\n",
+                },
+            ),
+            muse_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "edit"},
+                    "text": "applied\n",
+                },
+            ),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(
+            [(row["kind"], row["head"]) for row in got["lines"]],
+            [
+                ("says", True),
+                ("bash", True),
+                ("result", True),
+                ("result", False),
+                ("result", True),
+                ("result", False),
+            ],
+        )
+        self.assertEqual(
+            [row["text"] for row in got["lines"]][2:],
+            ["-> bash | success", "line 0 ok", "-> edit | success", "applied"],
+        )
+
+    def test_an_output_line_with_the_summary_marker_opens_no_new_record(self):
+        target = self.path(
+            muse_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "bash"},
+                    "text": "-> next\ndone\n",
+                },
+            ),
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(
+            [(row["text"], row["head"]) for row in got["lines"]],
+            [("-> bash | success", True), ("-> next", False), ("done", False)],
+        )
+
+    def test_a_fragment_span_and_a_corrupt_line_open_their_own_record(self):
+        target = self.path(
+            muse_line("run.output.delta", {"text": "Working"}),
+            muse_line("run.output.delta", {"text": " on it."}),
+            "not json",
+        )
+        got = peek.read_peek_file(target)
+        self.assertEqual(
+            [(row["kind"], row["text"], row["head"]) for row in got["lines"]],
+            [("says", "Working on it.", True), ("unknown", "not JSON", True)],
+        )
+
+
 class DoctorRecord(unittest.TestCase):
     """The cached doctor run: one writer, one reader, no checks run."""
 
@@ -753,6 +843,47 @@ class PeekView(ServeCase):
             kinds, ["says", "bash", "result", "error", "says", "says", "x" * peek.KIND_WIDTH]
         )
 
+    def test_peek_handler_names_the_reason_for_bare_rows(self):
+        """A bare `unknown` says why in the detail line (ticket 1788).
+
+        A non-dict row is no record at all; a dict row with no usable
+        text keeps its kind but reads the reason as its text, the way
+        `render_kinds` names corruption, instead of a bare `unknown`
+        no diagnosis can be told apart from.
+        """
+        from korapy.runtimes import tail
+
+        fake = FakePeek(
+            doc={
+                "state": "ready",
+                "lines": [
+                    "oops",
+                    {"at": "t", "kind": "says", "text": ""},
+                    {"at": "t", "kind": "", "text": "  "},
+                    {"at": "t", "kind": "result", "text": "-> bash | success", "head": True},
+                    {"at": "t", "kind": "result", "text": "line 0 ok", "head": False},
+                ],
+                "truncated": False,
+            }
+        )
+        server, _ = self.start(fake)
+        status, doc = self.get_json(server, "/v1/peek?repo=app&number=7")
+        self.assertEqual(status, 200)
+        rows = doc["peek"]["lines"]
+        self.assertEqual(
+            [(row["kind"], row["text"]) for row in rows[:3]],
+            [
+                ("unknown", tail.NOT_A_RECORD),
+                ("says", tail.EMPTY_TEXT),
+                ("says", tail.EMPTY_TEXT),
+            ],
+        )
+        self.assertEqual(
+            [(row["kind"], row["text"], row["head"]) for row in rows[3:]],
+            [("result", "-> bash | success", True), ("result", "line 0 ok", False)],
+        )
+        self.assertEqual([row["head"] for row in rows[:3]], [True, True, True])
+
     def test_peek_not_available_is_a_200_document(self):
         fake = FakePeek(doc={"state": "not-available", "lines": [], "truncated": False})
         server, _ = self.start(fake)
@@ -786,6 +917,62 @@ class PeekView(ServeCase):
         self.assertTrue(got["lines"])
         missing = reader("repo-a", 99, peek.MAX_LINES, None)
         self.assertEqual(missing["state"], "not-available")
+
+    def test_fixture_peek_names_bare_rows_and_passes_record_heads(self):
+        """The fixture fallback reads the shared words (ticket 1788).
+
+        A non-dict fixture row is no record and says so through the
+        same constants the live handler uses; a dict row with no
+        usable text reads the reason as its text with its head
+        defaulted, so the pane folds fixture records the way it
+        folds live ones.
+        """
+        import shutil
+        import tempfile
+
+        from korapy import serve
+        from korapy.runtimes import tail
+
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        fixture = {
+            "peek": {
+                "app#7": {
+                    "state": "ready",
+                    "lines": [
+                        {"at": "t", "kind": "result", "text": "-> bash | success", "head": True},
+                        {"at": "t", "kind": "result", "text": "line 0 ok", "head": False},
+                        {"at": "t", "kind": "says", "text": ""},
+                        "oops",
+                    ],
+                    "truncated": False,
+                }
+            }
+        }
+        target = os.path.join(tmp, "fixture.json")
+        with open(target, "w", encoding="utf-8") as handle:
+            json.dump(fixture, handle)
+        reader = serve.fixture_peek(target)
+        got = reader("app", 7, peek.MAX_LINES, None)
+        self.assertEqual(got["state"], "ready")
+        rows = got["lines"]
+        self.assertEqual(
+            [(row["kind"], row["text"], row["head"]) for row in rows[:2]],
+            [("result", "-> bash | success", True), ("result", "line 0 ok", False)],
+        )
+        self.assertEqual(
+            (rows[2]["kind"], rows[2]["text"], rows[2]["head"]),
+            ("says", tail.EMPTY_TEXT, True),
+        )
+        self.assertEqual(
+            rows[3],
+            {
+                "at": peek.MISSING_STAMP,
+                "kind": peek.UNKNOWN_KIND,
+                "text": tail.NOT_A_RECORD,
+                "head": True,
+            },
+        )
 
     def test_peek_failure_is_a_generic_500(self):
         fake = FakePeek(error=OSError("gone"))

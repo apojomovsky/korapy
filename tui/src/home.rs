@@ -9427,6 +9427,7 @@ mod tests {
                         at: format!("19:40:0{n}"),
                         kind: String::new(),
                         text: format!("tail line {n}"),
+                        head: false,
                     })
                     .collect(),
                 truncated: false,
