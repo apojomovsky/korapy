@@ -13,8 +13,8 @@ p┃Project: proj-a                                         ┃…
 ├┃3) no cache                                             ┃┤
 │┃d) Discuss it                                           ┃│
 └┃o) My own answer                                        ┃┘
-┌┃Answer repo-a#38 with option 1? Enter send, Esc back    ┃┐
+┌┃Answer repo-a#38 with option 1? Enter send, m note, Esc…┃┐
 │┃Ticket URL: https://example.com/repo-a/38               ┃│
 ├┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38          ┃┤
-└┗ Enter choose  d discuss  o answer  y yank  Esc back  q…┛┘
+└┗ Enter send  m note  Esc back  y yank  q close  ? help━━┛┘
 q Tab a j/k Enter y za / : r ?

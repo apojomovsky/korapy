@@ -1,21 +1,48 @@
 //! The answer-flow drafts: what the maintainer typed, kept locally.
 //!
 //! A failed post, a closed terminal or an `Esc` keeps the typed
-//! discuss or answer text, and the next open of the same Decision
+//! discuss or answer text, and the next open of the same box
 //! restores it with a `draft restored` line; the draft is deleted
-//! when the post succeeds. The draft lives under the TUI state
-//! directory (`<state>/tui-drafts/<ref>.md`, mode 0600, dir 0700),
-//! never the answer's only copy: the ticket comment is the answer,
-//! the draft only the unsent words. The file carries only the typed
-//! text: no paths, no personal data. Reads and writes run in `main`
-//! through the effects; `update` stays pure over `Env`.
+//! when the post lands. Each box kind keeps its own file under the
+//! TUI state directory (`<state>/tui-drafts/<ref>.answer.md` and
+//! `<ref>.discuss.md`, mode 0600, dir 0700), so a failed question
+//! never restores as an answer and back: the files carry only the
+//! typed text (no paths, no personal data), never the answer's only
+//! copy (the ticket comment is the answer; the draft only the
+//! unsent words). A file written before the split (`<ref>.md`,
+//! with no kind) still loads as an answer draft, then deletes with
+//! it. Reads and writes run in `main` through the effects; `update`
+//! stays pure over `Env`.
 
 use std::io;
 use std::path::PathBuf;
 
 /// The draft directory name under the state base: one file per
-/// decision ref lives here.
+/// decision ref and box kind lives here.
 pub const DRAFTS_DIRNAME: &str = "tui-drafts";
+
+/// Which box a draft belongs to: the discuss and answer boxes keep
+/// separate files per ref, so a failed question never restores as
+/// an answer (and back) after an `Esc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftKind {
+    /// The `d` box: posts a question under its own marker and keeps
+    /// `needs-decision`.
+    Discuss,
+    /// The `o` box: answers with free text.
+    Answer,
+}
+
+impl DraftKind {
+    /// The filename suffix for one kind: the keyed file reads
+    /// `<stem>.<suffix>.md` beside the legacy unkeyed `<stem>.md`.
+    fn suffix(self) -> &'static str {
+        match self {
+            DraftKind::Discuss => "discuss",
+            DraftKind::Answer => "answer",
+        }
+    }
+}
 
 /// The application suffix the XDG state base carries, mirroring
 /// `paths.state_dir` (kept as constants, like `saved.rs`, so the
@@ -220,9 +247,22 @@ fn draft_name(reference: &str) -> String {
     format!("{stem}.md")
 }
 
-/// The draft file for one decision ref, or `None` with no usable
-/// state base.
-pub fn path_for(reference: &str, env: &Env) -> Option<PathBuf> {
+/// The draft file for one decision ref and box kind, or `None`
+/// with no usable state base.
+pub fn path_for(reference: &str, kind: DraftKind, env: &Env) -> Option<PathBuf> {
+    let stem = draft_name(reference);
+    let stem = stem.strip_suffix(".md").unwrap_or(&stem);
+    Some(
+        state_base(env)?
+            .join(DRAFTS_DIRNAME)
+            .join(format!("{stem}.{}.md", kind.suffix())),
+    )
+}
+
+/// The unkeyed draft file for one decision ref, or `None` with no
+/// usable state base: files written before the box-kind split
+/// carry no kind and migrate as answer drafts.
+fn legacy_path_for(reference: &str, env: &Env) -> Option<PathBuf> {
     Some(
         state_base(env)?
             .join(DRAFTS_DIRNAME)
@@ -230,20 +270,31 @@ pub fn path_for(reference: &str, env: &Env) -> Option<PathBuf> {
     )
 }
 
-/// Load one draft: the kept text, or `None` when no draft waits. A
-/// missing file reads as no draft; an unreadable one does too, so a
-/// lost draft never blocks the box.
-pub fn load(reference: &str, env: &Env) -> Option<String> {
-    let bytes = std::fs::read(path_for(reference, env)?).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+/// Load one draft: the kept text, or `None` when no draft waits. An
+/// answer load also reads the unkeyed file from before the split,
+/// so existing words survive the migration; a discuss load never
+/// does, so a kept question cannot come back as an answer. A
+/// missing file reads as no draft; an unreadable one does too, so
+/// a lost draft never blocks the box.
+pub fn load(reference: &str, kind: DraftKind, env: &Env) -> Option<String> {
+    if let Some(path) = path_for(reference, kind, env) {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    if matches!(kind, DraftKind::Answer) {
+        let bytes = std::fs::read(legacy_path_for(reference, env)?).ok()?;
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    None
 }
 
 /// Save one draft atomically: the directory is created owner-only,
 /// the text goes to a temp file in the same directory (owner-only)
 /// and the rename makes the save all-or-nothing. Only the typed
 /// text lands: no ref, no paths, no personal data.
-pub fn save(reference: &str, env: &Env, text: &str) -> io::Result<()> {
-    let path = path_for(reference, env)
+pub fn save(reference: &str, kind: DraftKind, env: &Env, text: &str) -> io::Result<()> {
+    let path = path_for(reference, kind, env)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no draft base"))?;
     let dir = path
         .parent()
@@ -263,6 +314,7 @@ pub fn save(reference: &str, env: &Env, text: &str) -> io::Result<()> {
     }
     let stem = draft_name(reference);
     let stem = stem.strip_suffix(".md").unwrap_or(&stem);
+    let stem = format!("{stem}.{}", kind.suffix());
     let mut tmp = dir.join(format!(".{stem}.tmp"));
     // A stale temp file from a killed save never blocks: one
     // process-suffixed retry always lands beside it.
@@ -294,10 +346,18 @@ pub fn save(reference: &str, env: &Env, text: &str) -> io::Result<()> {
 }
 
 /// Delete one draft: a missing file deletes to success, so a retry
-/// after a posted answer never fails on its own earlier delete.
-pub fn delete(reference: &str, env: &Env) {
-    if let Some(path) = path_for(reference, env) {
+/// after a posted answer never fails on its own earlier delete. An
+/// answer delete also removes the unkeyed file from before the
+/// split, which migrates as an answer draft; a discuss delete
+/// leaves it alone, so answering never drops a kept answer.
+pub fn delete(reference: &str, kind: DraftKind, env: &Env) {
+    if let Some(path) = path_for(reference, kind, env) {
         let _ = std::fs::remove_file(path);
+    }
+    if matches!(kind, DraftKind::Answer) {
+        if let Some(legacy) = legacy_path_for(reference, env) {
+            let _ = std::fs::remove_file(legacy);
+        }
     }
 }
 
@@ -354,18 +414,71 @@ mod tests {
     fn round_trip_saves_loads_and_deletes() {
         let dir = tempdir();
         let env = env_in(&dir);
-        assert_eq!(load("repo-a#38", &env), None);
-        save("repo-a#38", &env, "hold on\ntwo lines").unwrap();
+        assert_eq!(load("repo-a#38", DraftKind::Answer, &env), None);
+        save("repo-a#38", DraftKind::Answer, &env, "hold on\ntwo lines").unwrap();
         assert_eq!(
-            load("repo-a#38", &env).as_deref(),
+            load("repo-a#38", DraftKind::Answer, &env).as_deref(),
             Some("hold on\ntwo lines")
         );
         // A sibling ref reads nothing: drafts never leak across tickets.
-        assert_eq!(load("repo-a#39", &env), None);
-        delete("repo-a#38", &env);
-        assert_eq!(load("repo-a#38", &env), None);
+        assert_eq!(load("repo-a#39", DraftKind::Answer, &env), None);
+        delete("repo-a#38", DraftKind::Answer, &env);
+        assert_eq!(load("repo-a#38", DraftKind::Answer, &env), None);
         // Deleting twice still succeeds.
-        delete("repo-a#38", &env);
+        delete("repo-a#38", DraftKind::Answer, &env);
+    }
+
+    #[test]
+    fn discuss_and_answer_drafts_keep_to_their_own_files() {
+        // A failed question never restores as an answer (and back):
+        // each box kind reads only its own file.
+        let dir = tempdir();
+        let env = env_in(&dir);
+        save("repo-a#38", DraftKind::Discuss, &env, "why not both?").unwrap();
+        save("repo-a#38", DraftKind::Answer, &env, "ship it").unwrap();
+        assert_ne!(
+            path_for("repo-a#38", DraftKind::Discuss, &env),
+            path_for("repo-a#38", DraftKind::Answer, &env),
+        );
+        assert_eq!(
+            load("repo-a#38", DraftKind::Discuss, &env).as_deref(),
+            Some("why not both?")
+        );
+        assert_eq!(
+            load("repo-a#38", DraftKind::Answer, &env).as_deref(),
+            Some("ship it")
+        );
+        // Posting the answer drops the answer draft and the legacy
+        // file, never the kept question.
+        delete("repo-a#38", DraftKind::Answer, &env);
+        assert_eq!(load("repo-a#38", DraftKind::Answer, &env), None);
+        assert_eq!(
+            load("repo-a#38", DraftKind::Discuss, &env).as_deref(),
+            Some("why not both?")
+        );
+        // Posting the question drops only the question draft.
+        delete("repo-a#38", DraftKind::Discuss, &env);
+        assert_eq!(load("repo-a#38", DraftKind::Discuss, &env), None);
+    }
+
+    #[test]
+    fn an_unkeyed_file_migrates_as_an_answer_draft() {
+        // Files written before the box-kind split carry no kind: an
+        // answer open restores them, a discuss open never does, and
+        // posting the answer deletes the legacy file with the draft.
+        let dir = tempdir();
+        let env = env_in(&dir);
+        let legacy = legacy_path_for("repo-a#38", &env).unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "kept words").unwrap();
+        assert_eq!(
+            load("repo-a#38", DraftKind::Answer, &env).as_deref(),
+            Some("kept words")
+        );
+        assert_eq!(load("repo-a#38", DraftKind::Discuss, &env), None);
+        delete("repo-a#38", DraftKind::Answer, &env);
+        assert!(!legacy.exists(), "the answer post deletes the legacy file");
+        assert_eq!(load("repo-a#38", DraftKind::Answer, &env), None);
     }
 
     #[cfg(unix)]
@@ -374,8 +487,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir();
         let env = env_in(&dir);
-        save("repo-a#38", &env, "words").unwrap();
-        let path = path_for("repo-a#38", &env).unwrap();
+        save("repo-a#38", DraftKind::Answer, &env, "words").unwrap();
+        let path = path_for("repo-a#38", DraftKind::Answer, &env).unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -397,8 +510,10 @@ mod tests {
             xdg_state_home: None,
             home: None,
         };
-        assert_eq!(path_for("repo-a#38", &env), None);
-        assert_eq!(load("repo-a#38", &env), None);
+        assert_eq!(path_for("repo-a#38", DraftKind::Answer, &env), None);
+        assert_eq!(path_for("repo-a#38", DraftKind::Discuss, &env), None);
+        assert_eq!(load("repo-a#38", DraftKind::Answer, &env), None);
+        assert_eq!(load("repo-a#38", DraftKind::Discuss, &env), None);
     }
 
     #[test]
@@ -429,7 +544,8 @@ mod tests {
             ..Env::default()
         };
         assert_eq!(state_base(&env), None);
-        assert_eq!(path_for("repo-a#38", &env), None);
+        assert_eq!(path_for("repo-a#38", DraftKind::Answer, &env), None);
+        assert_eq!(path_for("repo-a#38", DraftKind::Discuss, &env), None);
         // An empty override counts as unset and falls through, like
         // `paths._override`.
         let env = Env {
@@ -482,8 +598,12 @@ mod tests {
             ..Env::default()
         };
         assert_eq!(
-            path_for("repo-a#38", &env).unwrap(),
-            PathBuf::from("/o/state/tui-drafts/repo-a_38.md")
+            path_for("repo-a#38", DraftKind::Answer, &env).unwrap(),
+            PathBuf::from("/o/state/tui-drafts/repo-a_38.answer.md")
+        );
+        assert_eq!(
+            path_for("repo-a#38", DraftKind::Discuss, &env).unwrap(),
+            PathBuf::from("/o/state/tui-drafts/repo-a_38.discuss.md")
         );
         let env = Env {
             korapy_state: Some("~/state".to_string()),
@@ -491,8 +611,8 @@ mod tests {
             ..Env::default()
         };
         assert_eq!(
-            path_for("repo-a#38", &env).unwrap(),
-            PathBuf::from("/h/me/state/tui-drafts/repo-a_38.md")
+            path_for("repo-a#38", DraftKind::Answer, &env).unwrap(),
+            PathBuf::from("/h/me/state/tui-drafts/repo-a_38.answer.md")
         );
         let env = Env {
             xdg_state_home: Some("/x/state".to_string()),
@@ -500,24 +620,24 @@ mod tests {
             ..Env::default()
         };
         assert_eq!(
-            path_for("repo-a#38", &env).unwrap(),
-            PathBuf::from("/x/state/korapy/tui-drafts/repo-a_38.md")
+            path_for("repo-a#38", DraftKind::Answer, &env).unwrap(),
+            PathBuf::from("/x/state/korapy/tui-drafts/repo-a_38.answer.md")
         );
         let env = Env {
             home: Some("/h/me".to_string()),
             ..Env::default()
         };
         assert_eq!(
-            path_for("repo-a#38", &env).unwrap(),
-            PathBuf::from("/h/me/.local/state/korapy/tui-drafts/repo-a_38.md")
+            path_for("repo-a#38", DraftKind::Answer, &env).unwrap(),
+            PathBuf::from("/h/me/.local/state/korapy/tui-drafts/repo-a_38.answer.md")
         );
         let env = Env {
             korapy_state: Some("/a/b/../c".to_string()),
             ..Env::default()
         };
         assert_eq!(
-            path_for("repo-a#38", &env).unwrap(),
-            PathBuf::from("/a/c/tui-drafts/repo-a_38.md")
+            path_for("repo-a#38", DraftKind::Answer, &env).unwrap(),
+            PathBuf::from("/a/c/tui-drafts/repo-a_38.answer.md")
         );
         let env = Env {
             xdg_state_home: Some("~/s".to_string()),
@@ -525,8 +645,8 @@ mod tests {
             ..Env::default()
         };
         assert_eq!(
-            path_for("repo-a#38", &env).unwrap(),
-            PathBuf::from("/h/me/.local/state/korapy/tui-drafts/repo-a_38.md")
+            path_for("repo-a#38", DraftKind::Answer, &env).unwrap(),
+            PathBuf::from("/h/me/.local/state/korapy/tui-drafts/repo-a_38.answer.md")
         );
     }
 
@@ -538,7 +658,7 @@ mod tests {
             xdg_state_home: Some(dir.to_string_lossy().into_owned()),
             home: None,
         };
-        let path = path_for("repo-a#38", &env).unwrap();
+        let path = path_for("repo-a#38", DraftKind::Answer, &env).unwrap();
         assert!(path.starts_with(dir.join(STATE_SUFFIX).join(DRAFTS_DIRNAME)));
     }
 }

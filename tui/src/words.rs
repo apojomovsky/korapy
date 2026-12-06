@@ -445,13 +445,43 @@ pub const DISCUSS_IT: &str = "Discuss it";
 /// The Decision popup's own-answer row text (the `o` key).
 pub const OWN_ANSWER: &str = "My own answer";
 /// The confirm line after picking an option: `Enter` sends through
-/// `korapy answer`, `Esc` steps back to the rows.
-pub fn answer_confirm_line(reference: &str, number: usize) -> String {
-    format!("Answer {reference} with option {number}? Enter send, Esc back")
+/// `korapy answer`, `m` opens the note box, `Esc` steps back to the
+/// rows. A note rides along visibly (`+ note`), sent as the pick
+/// plus `-m`.
+pub fn answer_confirm_line(reference: &str, number: usize, note: Option<&str>) -> String {
+    if note.is_some_and(|text| !text.trim().is_empty()) {
+        format!("Answer {reference} with option {number} + note? Enter send, m edit note, Esc back")
+    } else {
+        format!("Answer {reference} with option {number}? Enter send, m note, Esc back")
+    }
 }
-/// The confirm line before sending a typed answer.
-pub fn answer_send_confirm_line(reference: &str) -> String {
-    format!("Send answer on {reference}? Enter send, Esc back")
+/// The confirm line before sending a typed answer: it echoes the
+/// first line of the text being sent, so the send names its words.
+pub fn answer_send_confirm_line(reference: &str, first: &str) -> String {
+    match confirm_echo(first) {
+        Some(echo) => format!("Send answer on {reference} {echo}? Enter send, Esc back"),
+        None => format!("Send answer on {reference}? Enter send, Esc back"),
+    }
+}
+/// The confirm line before sending a discuss question: it echoes
+/// the first line of the question, so the send names its words.
+pub fn question_send_confirm_line(reference: &str, first: &str) -> String {
+    match confirm_echo(first) {
+        Some(echo) => format!("Send question on {reference} {echo}? Enter send, Esc back"),
+        None => format!("Send question on {reference}? Enter send, Esc back"),
+    }
+}
+/// The quoted first line for a typed-text confirm line: cleaned and
+/// capped, so a long draft reads as its head and hostile text reads
+/// plain. `None` when the box holds no words.
+fn confirm_echo(first: &str) -> Option<String> {
+    let first = crate::render::clean(first.lines().next().unwrap_or(""));
+    let first = first.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let head: String = first.chars().take(48).collect();
+    Some(format!("\"{head}\""))
 }
 /// The toast once the ticket posts an option answer.
 pub fn toast_answered_option(reference: &str, number: usize) -> String {
@@ -477,8 +507,16 @@ pub const POSTED_NEXT_PASS: &str = "posted, the agent will pick it up on the nex
 pub const POSTED_NUDGED: &str = "posted, agent nudged";
 /// The draft line when opening a Decision restores kept text.
 pub const DRAFT_RESTORED: &str = "draft restored";
-/// The toast when a send fails and the typed text is kept.
-pub const DRAFT_KEPT: &str = "failed, draft kept";
+/// The toast when a send fails and the typed text is kept: it names
+/// the cause in words (the exit code rides along), so the toast
+/// says what failed, not only that the draft survived.
+pub fn draft_kept_cause(cause: &str) -> String {
+    format!("failed, draft kept ({cause})")
+}
+/// The pinned line while a post is in flight: the send happened on
+/// a worker thread, so the screen says it is sending instead of
+/// sitting on the old confirm line.
+pub const ANSWER_SENDING: &str = "sending...";
 /// The words when the ref's repository has no configured tracker
 /// and the write is refused: nothing is silent, and `y` copies the
 /// URL so the maintainer can open the ticket.
@@ -501,16 +539,26 @@ pub fn risky_confirm_title(labels: &str) -> String {
 /// `--confirm` on its own.
 pub const RISKY_CONFIRM_BODY: &str = "run korapy answer --confirm elsewhere; Enter never sends it";
 /// The text-box hint while typing a discuss question or an answer.
-pub const ANSWER_BOX_HINT: &str = "Enter send Esc keep draft Alt-Enter newline";
+pub const ANSWER_BOX_HINT: &str = "Enter confirm Esc keep draft Alt-Enter newline";
+/// The text-box hint while typing a note on a picked option: `Enter`
+/// keeps the note on the confirm line (nothing sends from the box).
+pub const NOTE_BOX_HINT: &str = "Enter keep Esc back Alt-Enter newline";
+/// The note-box title for a picked option.
+pub fn note_title(number: usize) -> String {
+    format!("Note on option {number}")
+}
 /// The discuss box title.
 pub const DISCUSS_TITLE: &str = "Discuss it: ask a question";
 /// The own-answer box title.
 pub const OWN_TITLE: &str = "My own answer";
 /// The saved-copy refusal: the answer flow never sends while the
 /// screen shows a saved copy, because the decision shown may
-/// already be answered or changed.
-pub fn answer_refused_saved(age: &str) -> String {
-    format!("not answering from a saved copy ({age}): refreshing first")
+/// already be answered or changed. The age reads once, not doubled.
+pub fn answer_refused_saved(age_s: u64) -> String {
+    format!(
+        "not answering from a saved copy ({} old): refreshing first",
+        compact_age(age_s)
+    )
 }
 /// The dead-server refusal: names why and when the data was taken.
 pub fn answer_refused_down(age: &str) -> String {
@@ -1033,8 +1081,14 @@ mod tests {
             goto_candidate_line("repo-a#41", "agent-a9"),
             NEED_GONE.to_string(),
             NOTHING_TO_YANK.to_string(),
-            answer_confirm_line("repo-a#38", 2),
-            answer_send_confirm_line("repo-a#38"),
+            answer_confirm_line("repo-a#38", 2, None),
+            answer_confirm_line("repo-a#38", 2, Some("cheap")),
+            answer_send_confirm_line("repo-a#38", "hold on"),
+            question_send_confirm_line("repo-a#38", "why not?"),
+            NOTE_BOX_HINT.to_string(),
+            note_title(2),
+            ANSWER_SENDING.to_string(),
+            draft_kept_cause("exit 4"),
             toast_answered_option("repo-a#38", 2),
             toast_answered_text("repo-a#38"),
             toast_asked("repo-a#38"),
@@ -1042,7 +1096,6 @@ mod tests {
             POSTED_NEXT_PASS.to_string(),
             POSTED_NUDGED.to_string(),
             DRAFT_RESTORED.to_string(),
-            DRAFT_KEPT.to_string(),
             CANNOT_ANSWER_HERE.to_string(),
             WATCH_LOOP.to_string(),
             WATCH_COORD.to_string(),
@@ -1050,7 +1103,7 @@ mod tests {
             risky_confirm_title("security"),
             RISKY_CONFIRM_BODY.to_string(),
             ANSWER_BOX_HINT.to_string(),
-            answer_refused_saved("saved copy, 4m"),
+            answer_refused_saved(240),
             answer_refused_down("40 s ago"),
             answer_refused_stale("6m ago"),
             sent_line("#/t/repo-a/38"),
@@ -1164,13 +1217,36 @@ mod tests {
     #[test]
     fn the_answer_words_name_the_ref_and_number() {
         assert_eq!(
-            answer_confirm_line("repo-a#38", 2),
-            "Answer repo-a#38 with option 2? Enter send, Esc back"
+            answer_confirm_line("repo-a#38", 2, None),
+            "Answer repo-a#38 with option 2? Enter send, m note, Esc back"
         );
         assert_eq!(
-            answer_send_confirm_line("repo-a#38"),
+            answer_confirm_line("repo-a#38", 2, Some("cheap")),
+            "Answer repo-a#38 with option 2 + note? Enter send, m edit note, Esc back"
+        );
+        assert_eq!(
+            answer_confirm_line("repo-a#38", 2, Some("   ")),
+            "Answer repo-a#38 with option 2? Enter send, m note, Esc back"
+        );
+        assert_eq!(
+            answer_send_confirm_line("repo-a#38", "hold on"),
+            "Send answer on repo-a#38 \"hold on\"? Enter send, Esc back"
+        );
+        assert_eq!(
+            answer_send_confirm_line("repo-a#38", "   "),
             "Send answer on repo-a#38? Enter send, Esc back"
         );
+        assert_eq!(
+            question_send_confirm_line("repo-a#38", "why not?"),
+            "Send question on repo-a#38 \"why not?\"? Enter send, Esc back"
+        );
+        assert_eq!(
+            question_send_confirm_line("repo-a#38", ""),
+            "Send question on repo-a#38? Enter send, Esc back"
+        );
+        assert_eq!(draft_kept_cause("exit 4"), "failed, draft kept (exit 4)");
+        assert_eq!(note_title(2), "Note on option 2");
+        assert_eq!(ANSWER_SENDING, "sending...");
         assert_eq!(
             toast_answered_option("repo-a#38", 2),
             "answered repo-a#38 with option 2"
@@ -1185,7 +1261,12 @@ mod tests {
             risky_confirm_title("security, money"),
             "needs --confirm: carries security, money"
         );
-        assert!(answer_refused_saved("saved copy, 4m").contains("refreshing first"));
+        assert!(answer_refused_saved(240).contains("refreshing first"));
+        assert!(
+            !answer_refused_saved(240).contains("saved copy,"),
+            "the age reads once, got {:?}",
+            answer_refused_saved(240)
+        );
         assert!(answer_refused_down("40 s ago").contains("40 s ago"));
         assert!(answer_refused_stale("6m ago").contains("refetch first"));
         assert_eq!(

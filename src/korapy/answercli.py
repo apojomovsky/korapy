@@ -121,9 +121,11 @@ def cmd_answer(args, *, tracker_factory=None, direct_tracker=None) -> int:
         return UNREACHABLE
     ref = f"{entry.tracker_repo}#{number}"
     verb = "asked" if args.discuss else "answered"
-    already = "already asked" if args.discuss else "already answered"
     if result.already:
-        print(f"{already} {ref}")
+        if args.discuss:
+            print(f"already asked {ref} (a question is still open)")
+        else:
+            print(f"already answered {ref}")
     else:
         print(f"{verb} {ref}")
     return OK

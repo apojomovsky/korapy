@@ -42,10 +42,13 @@ pub struct AnswerOutput {
 /// chatty traceback can never flood the toast path.
 pub const OUTPUT_MAX_BYTES: usize = 8192;
 
-/// The `korapy answer` argv for one send: `answer REF [N] [-m TEXT]
-/// [--discuss]`. `None` when the ref names no ticket: a doctor
-/// finding names a tool, not a ticket, so no argv is ever built
-/// around it and the caller refuses instead.
+/// The `korapy answer` argv for one send: `answer REF [N]
+/// [--message=TEXT] [--discuss]`. The message rides as one
+/// `--message=TEXT` argument (never `-m TEXT`), so a one-word
+/// answer starting with `-` can never read as a flag. `None` when
+/// the ref names no ticket: a doctor finding names a tool, not a
+/// ticket, so no argv is ever built around it and the caller
+/// refuses instead.
 pub fn answer_argv(
     reference: &str,
     option: Option<usize>,
@@ -60,8 +63,7 @@ pub fn answer_argv(
     if let Some(text) = message {
         let text = text.trim();
         if !text.is_empty() {
-            argv.push("-m".to_string());
-            argv.push(text.to_string());
+            argv.push(format!("--message={text}"));
         }
     }
     if discuss {
@@ -90,8 +92,14 @@ pub fn nudge_note(reference: &str) -> String {
     format!("The maintainer answered {reference}: the answer is in the ticket.")
 }
 
+/// The one-line nudge note for an asked ticket: the question keeps
+/// the label, so the note says asked, never answered.
+pub fn nudge_note_question(reference: &str) -> String {
+    format!("The maintainer asked on {reference}: the question is in the ticket.")
+}
+
 /// The display form of one argv for toasts and the risky screen:
-/// words joined with spaces, the `-m` text single-quoted so the
+/// words joined with spaces, the message text single-quoted so the
 /// shown command pastes. Control bytes never reach it: argv text
 /// rides through `clean_answer_text` at the box, never raw.
 pub fn display_command(argv: &[String]) -> String {
@@ -102,6 +110,9 @@ pub fn display_command(argv: &[String]) -> String {
         if message_next {
             out.push_str(&shell_quote(word));
             message_next = false;
+        } else if let Some(text) = word.strip_prefix("--message=") {
+            out.push_str("--message=");
+            out.push_str(&shell_quote(text));
         } else {
             out.push_str(word);
             message_next = word == "-m" || word == "--message";
@@ -114,7 +125,8 @@ pub fn display_command(argv: &[String]) -> String {
 /// quotes with embedded quotes escaped, so the shown line pastes.
 fn shell_quote(word: &str) -> String {
     if word.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':' | b'#')
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':' | b'#' | b'=')
     }) && !word.is_empty()
     {
         return word.to_string();
@@ -315,8 +327,7 @@ mod tests {
             Some(vec![
                 "answer".to_string(),
                 "repo-a#38".to_string(),
-                "-m".to_string(),
-                "hold on".to_string()
+                "--message=hold on".to_string(),
             ])
         );
         assert_eq!(
@@ -325,12 +336,12 @@ mod tests {
                 "answer".to_string(),
                 "repo-a#38".to_string(),
                 "1".to_string(),
-                "-m".to_string(),
-                "cheap".to_string(),
+                "--message=cheap".to_string(),
                 "--discuss".to_string()
             ])
         );
-        // A blank message sends no `-m`: an empty note is not an answer.
+        // A blank message sends no `--message`: an empty note is not
+        // an answer.
         assert_eq!(
             answer_argv("repo-a#38", Some(1), Some("   "), false),
             Some(vec![
@@ -338,6 +349,26 @@ mod tests {
                 "repo-a#38".to_string(),
                 "1".to_string()
             ])
+        );
+    }
+
+    #[test]
+    fn a_leading_dash_message_rides_one_equals_arg() {
+        // A one-word answer starting with `-` reads as the message,
+        // never as a flag: the argv carries one `--message=TEXT`.
+        assert_eq!(
+            answer_argv("repo-a#38", None, Some("-x"), false),
+            Some(vec![
+                "answer".to_string(),
+                "repo-a#38".to_string(),
+                "--message=-x".to_string(),
+            ])
+        );
+        assert_eq!(
+            display_command(
+                &answer_argv("repo-a#38", None, Some("-x"), false).expect("argv builds")
+            ),
+            "korapy answer repo-a#38 --message=-x"
         );
     }
 
@@ -379,19 +410,40 @@ mod tests {
             display_command(&[
                 "answer".to_string(),
                 "repo-a#38".to_string(),
-                "-m".to_string(),
-                "hold on".to_string()
+                "--message=hold on".to_string(),
             ]),
-            "korapy answer repo-a#38 -m 'hold on'"
+            "korapy answer repo-a#38 --message='hold on'"
         );
         assert_eq!(
             display_command(&[
                 "answer".to_string(),
                 "repo-a#38".to_string(),
-                "-m".to_string(),
-                "it's cheap".to_string()
+                "--message=it's cheap".to_string(),
             ]),
-            "korapy answer repo-a#38 -m 'it'\\''s cheap'"
+            "korapy answer repo-a#38 --message='it'\\''s cheap'"
+        );
+        // The legacy split form still pastes: the word after `-m`
+        // quotes on its own.
+        assert_eq!(
+            display_command(&[
+                "answer".to_string(),
+                "repo-a#38".to_string(),
+                "-m".to_string(),
+                "hold on".to_string()
+            ]),
+            "korapy answer repo-a#38 -m 'hold on'"
+        );
+    }
+
+    #[test]
+    fn nudge_note_says_asked_for_questions() {
+        assert_eq!(
+            nudge_note("repo-a#38"),
+            "The maintainer answered repo-a#38: the answer is in the ticket."
+        );
+        assert_eq!(
+            nudge_note_question("repo-a#38"),
+            "The maintainer asked on repo-a#38: the question is in the ticket."
         );
     }
 

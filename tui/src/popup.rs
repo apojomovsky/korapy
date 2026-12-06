@@ -142,6 +142,9 @@ pub enum AnswerMode {
     Confirm {
         /// The 1-based option number the confirm line names.
         number: usize,
+        /// The note the confirm line names (`m` opens the box),
+        /// sent as the pick plus `--message`.
+        note: Option<String>,
     },
     /// Typed text is ready: the confirm line shows, `Enter` sends.
     ConfirmTyped {
@@ -178,6 +181,14 @@ pub enum EditTarget {
     Discuss,
     /// `o`: answers with free text.
     Own,
+    /// `m` on the confirm line: a note on the picked option, kept
+    /// on the confirm line and sent as the pick plus `--message`.
+    /// Notes keep no draft file: the confirm line is their only
+    /// home, and `Esc` keeps the words there.
+    Note {
+        /// The 1-based option number the note rides with.
+        number: usize,
+    },
 }
 
 /// One answer row in the pinned footer, in screen order: the sent
@@ -259,6 +270,60 @@ pub fn answer_row_line(row: &AnswerRow, text: &str, recommended: bool, ascii: bo
         }
         AnswerRow::Discuss => format!("d) {}", crate::words::DISCUSS_IT),
         AnswerRow::Own => format!("o) {}", crate::words::OWN_ANSWER),
+    }
+}
+
+/// One answer row fitted to `max` display columns: the option text
+/// shortens first, never the recommended mark, so a narrow box
+/// reads the mark (`★ recommended`) instead of truncating it to
+/// `recommend…` or dropping it. Non-marked rows truncate whole at
+/// the draw layer as before.
+pub fn fit_answer_row_line(
+    row: &AnswerRow,
+    text: &str,
+    recommended: bool,
+    ascii: bool,
+    max: usize,
+) -> String {
+    let AnswerRow::Option { .. } = row else {
+        let line = answer_row_line(row, text, recommended, ascii);
+        return crate::render::truncate_line(&line, max as u16, ascii);
+    };
+    let full = answer_row_line(row, text, recommended, ascii);
+    if crate::table::display_width(&full) <= max {
+        return full;
+    }
+    if !recommended {
+        return crate::render::truncate_line(&full, max as u16, ascii);
+    }
+    // Shorten the option text so head plus mark still fit: the mark
+    // is the decision, the text only its gloss.
+    let head = match row {
+        AnswerRow::Option { number } => match answer_row_key(row) {
+            Some(key) => format!("{key})"),
+            None => format!("{number})"),
+        },
+        _ => String::new(),
+    };
+    let mark = recommended_mark(ascii);
+    let overhead = crate::table::display_width(&head) + 1 + 1 + crate::table::display_width(mark);
+    let Some(budget) = max.checked_sub(overhead) else {
+        return format!("{head} {mark}");
+    };
+    let clean_text = clean(text);
+    let cut = if budget == 0 || crate::table::display_width(&clean_text) <= budget {
+        if budget == 0 {
+            String::new()
+        } else {
+            clean_text
+        }
+    } else {
+        crate::render::truncate_line(&clean_text, budget as u16, ascii)
+    };
+    if cut.is_empty() {
+        format!("{head} {mark}")
+    } else {
+        format!("{head} {cut} {mark}")
     }
 }
 
@@ -749,6 +814,50 @@ mod tests {
             })
         );
         assert!(answer_guard(false, 0, false, ANSWER_STALE_AFTER_S).is_none());
+    }
+
+    #[test]
+    fn fitted_rows_keep_the_recommended_mark_whole() {
+        use crate::table::display_width;
+        let row = AnswerRow::Option { number: 1 };
+        let text = "ship the cache layout today with friends";
+        // A wide box keeps the full line.
+        assert_eq!(
+            fit_answer_row_line(&row, text, true, false, 80),
+            answer_row_line(&row, text, true, false)
+        );
+        for (ascii, mark) in [(false, "★ recommended"), (true, "(recommended)")] {
+            // The 60x20 and 44x16 boxes fit 56 and 42 inner columns:
+            // the text shortens there while the mark reads whole.
+            for width in [56usize, 42, 40, 30, 20] {
+                let line = fit_answer_row_line(&row, text, true, ascii, width);
+                assert!(
+                    line.contains(mark),
+                    "narrow box drops the mark at {width}: {line:?}"
+                );
+                assert!(
+                    !line.contains("recommend…"),
+                    "the mark truncates instead of the text at {width}: {line:?}"
+                );
+                assert!(
+                    display_width(&line) <= width,
+                    "row overruns {width}: {line:?}"
+                );
+            }
+            // A tiny box keeps head plus mark, never the gloss.
+            let line = fit_answer_row_line(&row, text, true, ascii, 16);
+            assert!(line.contains(mark), "got {line:?}");
+            assert!(display_width(&line) <= 16, "got {line:?}");
+        }
+        // Unmarked rows still truncate whole at the draw rule.
+        let long = fit_answer_row_line(&row, text, false, false, 20);
+        assert!(display_width(&long) <= 20, "got {long:?}");
+        assert!(!long.contains("recommended"));
+        // Short rows pass through untouched either way.
+        assert_eq!(
+            fit_answer_row_line(&row, "ship", true, false, 40),
+            answer_row_line(&row, "ship", true, false)
+        );
     }
 
     #[test]

@@ -896,7 +896,10 @@ fn stashed_keys(bytes: &[u8]) -> Vec<String> {
 
 /// The input thread: keypresses into the one channel. Raw mode (held
 /// by the terminal guard) turns `Ctrl-C` into a key event instead of
-/// a signal, so the core's `QuitNow` arm always quits at once.
+/// a signal, so the core's `QuitNow` arm always quits at once. A
+/// bracketed paste lands as one `Paste` event (the guard enabled
+/// mode 2004 on take), so the fold inserts it literally instead of
+/// firing a key per line.
 fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
     thread::spawn(move || loop {
         match crossterm::event::read() {
@@ -905,6 +908,11 @@ fn spawn_input(tx: Sender<Event>) -> thread::JoinHandle<()> {
                     if tx.send(Event::Key { key: name }).is_err() {
                         return;
                     }
+                }
+            }
+            Ok(crossterm::event::Event::Paste(text)) => {
+                if tx.send(Event::Paste { text }).is_err() {
+                    return;
                 }
             }
             Ok(crossterm::event::Event::Resize(width, height)) => {
@@ -1780,18 +1788,23 @@ fn main() {
                 // tiny local files, so no thread, and in-order by
                 // construction (a later keystroke never lands ahead
                 // of an earlier one).
-                Effect::DraftLoad { reference } => {
-                    let text = korapy_tui::drafts::load(reference, &draft_env);
+                Effect::DraftLoad { reference, kind } => {
+                    let text = korapy_tui::drafts::load(reference, *kind, &draft_env);
                     let _ = tx.send(Event::DraftLoaded {
                         reference: reference.clone(),
+                        kind: *kind,
                         text,
                     });
                 }
-                Effect::DraftSave { reference, text } => {
-                    let _ = korapy_tui::drafts::save(reference, &draft_env, text);
+                Effect::DraftSave {
+                    reference,
+                    kind,
+                    text,
+                } => {
+                    let _ = korapy_tui::drafts::save(reference, *kind, &draft_env, text);
                 }
-                Effect::DraftDelete { reference } => {
-                    korapy_tui::drafts::delete(reference, &draft_env);
+                Effect::DraftDelete { reference, kind } => {
+                    korapy_tui::drafts::delete(reference, *kind, &draft_env);
                 }
             }
             i += 1;
@@ -1883,6 +1896,38 @@ mod tests {
             decode_key(key(Enter, KeyModifiers::ALT | KeyModifiers::CONTROL)),
             None
         );
+    }
+
+    #[test]
+    fn both_confirm_lines_stamp_the_send_debounce() {
+        // The debounce stamps the pick on entering either confirm
+        // line, so a reflex `Enter` inside the window drops on both
+        // sends: the option pick and the typed text alike.
+        use korapy_tui::popup::{AnswerMode, Popup};
+        let confirming = |mode| {
+            let mut app = App::default();
+            app.popup = Some(Popup {
+                answer_mode: mode,
+                ..Default::default()
+            });
+            is_confirming(&app)
+        };
+        assert!(confirming(AnswerMode::Confirm {
+            number: 1,
+            note: None
+        }));
+        assert!(confirming(AnswerMode::ConfirmTyped { discuss: false }));
+        assert!(confirming(AnswerMode::ConfirmTyped { discuss: true }));
+        assert!(!confirming(AnswerMode::Pick));
+        assert!(!confirming(AnswerMode::Edit {
+            target: korapy_tui::popup::EditTarget::Own,
+        }));
+        assert!(!confirming(AnswerMode::ConfirmRisky {
+            labels: vec!["security".to_string()],
+            option: Some(1),
+            message: None,
+            discuss: false,
+        }));
     }
 
     #[test]

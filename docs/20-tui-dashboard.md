@@ -477,31 +477,45 @@ unverified (the toast says `copy sent, terminal did not answer`).
 
 The second exception to read-only is the answer flow. A Decision
 popup answers from the dashboard: its rows list the sent options
-(one marked recommended), `d` for discuss and `o` for a free-text
-answer; the confirm line (or the risky confirm screen, which
-prints why and never sends `--confirm` on its own) sends through
-`korapy answer <ref> <N> [-m TEXT] [--discuss]` run as a
-subprocess with argv only, never a shell string. The TUI holds no
-token and calls no forge. Both runs go through the one injected
-answer seam (`tui/src/answer_run.rs`, `run_answer` and
-`run_nudge` with the `korapy` literal): stdout and stderr capped,
-the exit read on a bounded wait (60 s, killed on expiry, missing
+(one marked recommended; the text shortens before the mark at
+narrow widths, never the reverse), `d` for discuss and `o` for a
+free-text answer; the confirm line (or the risky confirm screen,
+which prints why and never sends `--confirm` on its own) sends
+through `korapy answer <ref> <N> [--message=TEXT] [--discuss]`
+run as a subprocess with argv only, never a shell string (the
+message rides one `--message=TEXT` argument, so a leading-dash
+word never parses as a flag). `m` on the confirm line opens a
+note box, sent as the pick plus the note. Pastes insert literally:
+the terminal wraps them (bracketed paste, restored on every exit
+path including signals), so a multi-line paste lands in the box
+instead of firing keys. The TUI holds no token and calls no forge.
+Both runs go through the one injected answer seam
+(`tui/src/answer_run.rs`, `run_answer` and `run_nudge` with the
+`korapy` literal): stdout and stderr drain on threads while the
+exit polls on a bounded wait (60 s, killed on expiry, missing
 `korapy` reporting `NotFound` so the exact command shows to yank
 instead), each run on a worker thread posting `AnswerDone` /
 `NudgeDone` back through the one channel, like the copy path. An
 `Enter` inside 250 ms of the pick is the same reflex, not a send
-(the loop drops it before the fold). Right after a posted answer
+(the loop drops it before the fold, on the option and typed
+confirms alike). Right after a posted answer
 that named a live agent row, `korapy resume <repo> <N>
---message` nudges the waiting session with a one-line note; the
+--message` nudges the waiting session with a one-line note (asked,
+not answered, after a question); the
 answer stands however the nudge lands (`posted, the agent will
-pick it up on the next pass`). Kept text lives in a draft file
-under the TUI state directory (`tui-drafts/<ref>.md`, mode 0600,
-owner-only dir, atomic write), never the answer's only copy: a
-failed post, a closed terminal or an `Esc` keeps it, the next open
-restores it with a `draft restored` line, and the post deletes it.
-A test pins this allowlist: the two binaries (`tmux`, `korapy`)
-with their exact argv forms, and no other spawn, exist in
-`tui/src`.
+pick it up on the next pass`). Kept text lives in per-box draft
+files under the TUI state directory (`tui-drafts/<ref>.answer.md`
+and `<ref>.discuss.md`, mode 0600, owner-only dir, atomic
+write), never the answer's only copy: a failed post, a closed
+terminal or an `Esc` keeps it, the next open of the same box
+restores it with a `draft restored` line (an unkeyed file from
+before the split restores as an answer draft), and the post
+deletes it. A decision whose repo has no configured project still
+posts the marker comment through the forge seam when one reads,
+else refuses in words (`cannot answer from here: open the ticket`,
+`y` copying the URL). A test pins this allowlist: the two
+binaries (`tmux`, `korapy`) with their exact argv forms, and no
+other spawn, exist in `tui/src`.
 
 The filtered views (`/v1/agents`, `/v1/quota`, `/v1/capacity`,
 `/v1/disks`, `/v1/projects`, `/v1/events`, `/v1/journal`),
@@ -838,8 +852,8 @@ from the one key table in section 6, rule 3):
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
 | `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside an agent popup opens the full-screen agent view; an Agents-screen row opens the popup for the row (`Esc` closes it, `Enter` inside opens the agent view) |
-| `1`–`9`, `d`, `o` on a Decision | pick an option row (`1`–`9`, showing `Answer <ref> with option N? Enter send, Esc back` under the rows), open the discuss box (`d`, asking under its own marker while `needs-decision` stays) or the own-answer box (`o`); an `Enter` inside the 250 ms pick window is the same reflex, not a send; a ticket carrying `security`, `money` or `public-interface` shows the confirm screen printing why instead (`Enter` never sends `--confirm` on its own; `y` yanks the exact command to run elsewhere) |
-| `Enter`, `Ctrl-Enter`, `Alt-Enter` in the box | move the typed text to its confirm line (`Enter`, `Ctrl-Enter`), break the line (`Alt-Enter`); a second `Enter` sends through `korapy answer` and toasts the result (`answered <ref> with option N`, `asked on <ref>, still waiting`, `answer failed: exit N`); a posted answer nudges the waiting agent when the popup named a live row, else the toast says the loop picks it up on the next pass; a failed typed send keeps its draft |
+| `1`–`9`, `d`, `o` on a Decision | pick an option row (`1`–`9`, showing `Answer <ref> with option N? Enter send, m note, Esc back` under the rows), open the discuss box (`d`, asking under its own marker while `needs-decision` stays) or the own-answer box (`o`); an `Enter` inside the 250 ms pick window is the same reflex, not a send; `m` on the confirm line opens a note box, sent as the pick plus `--message`; a ticket carrying `security`, `money` or `public-interface` shows the confirm screen printing why instead (`Enter` never sends `--confirm` on its own; `y` yanks the exact command to run elsewhere) |
+| `Enter`, `Ctrl-Enter`, `Alt-Enter` in the box | move the typed text to its confirm line (`Enter`, `Ctrl-Enter`), break the line (`Alt-Enter`); a second `Enter` sends through `korapy answer` and toasts the result (`answered <ref> with option N`, `asked on <ref>, still waiting`, `answer failed: exit N`); a send in flight reads `sending...` under the confirm line; a posted answer nudges the waiting agent when the popup named a live row, else the toast says the loop picks it up on the next pass; a failed typed send keeps its draft with its cause (`failed, draft kept (exit N)`); a refused post on a decision whose repo has no configured project reads `cannot answer from here: open the ticket` (`y` copies the ticket URL) |
 | `Esc` in the popup | step back (confirm line, then the text box with the draft kept, then help in place, then the closed popup), else close overlays and the agent view; never quits |
 | `L` | open the same popup straight on its Log tab (on a Needs you or Running now row, an Agents screen row or a search result; inside the popup, jump to the Log tab) |
 | `y` | yank the shown ticket's URL, never sending (the ticket URL the server sends, else the dashboard URL under the polled address; on an agent row, the row's ticket route under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; a toast bottom-right names the outcome (`copied ticket URL, 42 chars`, `copy sent, terminal did not answer`, `copy failed: <reason>`), success 2 s and error 4 s, a new toast replacing the old; a ticketless row flashes instead of copying |

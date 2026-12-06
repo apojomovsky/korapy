@@ -15,6 +15,9 @@ once and says so. The comment posts before the label leaves, so a
 failed post keeps the label and the retry still converges; removing
 an absent label succeeds. One operator at a time: the verb takes no
 lock, so two concurrent answers of the same ticket can each post.
+A question stays open until an answer lands after it: asking again
+while one is open says so instead of posting twice, and asking anew
+once the earlier question was answered posts again.
 
 Tickets go through the tracker, the seam every ticket write uses;
 only the GitHub adapter calls `gh`. The Options parse lives in
@@ -104,6 +107,19 @@ def _already_answered(comments, marker):
     return any(marker == line for body in comments or () for line in str(body).splitlines())
 
 
+def _last_marker_index(comments, marker):
+    """The newest comment index carrying the marker as a whole line.
+
+    Comments read oldest first, so the last index is the newest
+    post. `None` when no comment carries the marker.
+    """
+    last = None
+    for index, body in enumerate(comments or ()):
+        if any(marker == line for line in str(body).splitlines()):
+            last = index
+    return last
+
+
 def answer(
     *,
     repo,
@@ -147,9 +163,18 @@ def answer(
         question_marker_line(tracker_repo, number) if discuss else marker_line(tracker_repo, number)
     )
     if _already_answered(bodies, marker):
-        if not discuss:
+        if discuss:
+            # A question stays open until an answer lands after it:
+            # asking again while one is open says so, and only a
+            # question answered since (an answer marker newer than
+            # the open question) posts anew.
+            asked_at = _last_marker_index(bodies, marker)
+            answered_at = _last_marker_index(bodies, marker_line(tracker_repo, number))
+            if answered_at is None or (asked_at is not None and asked_at > answered_at):
+                return AnswerResult(marker, True)
+        else:
             tracker.remove_label(tracker_repo, number, iface.NEEDS_DECISION)
-        return AnswerResult(marker, True)
+            return AnswerResult(marker, True)
     labels = list(getattr(item, "labels", None) or ())
     if iface.NEEDS_DECISION not in labels:
         raise Refused(f"{repo}#{number}: no {iface.NEEDS_DECISION} label, nothing to do")

@@ -1,10 +1,15 @@
-//! The terminal guard: raw mode and the alternate screen leave
-//! with the program on every exit path, including a panic hook and
-//! a signal watcher for SIGTERM, SIGHUP and SIGINT.
+//! The terminal guard: raw mode, the alternate screen, bracketed
+//! paste and the hidden cursor all leave with the program on every
+//! exit path, including a panic hook and a signal watcher for
+//! SIGTERM, SIGHUP and SIGINT.
 //!
-//! One `restore_terminal` runs every step (raw mode off, alternate
-//! screen left, cursor shown); `Drop`, the panic hook and the signal
-//! watcher all call it, so the paths can never disagree.
+//! One `restore_terminal` runs every step (bracketed paste off, raw
+//! mode off, alternate screen left, cursor shown); `Drop`, the
+//! panic hook and the signal watcher all call it, so the paths can
+//! never disagree. Bracketed paste matters for correctness, not
+//! convenience: without mode 2004 a multi-line paste arrives as
+//! keystrokes (`Enter` per line), and the answer flow would send
+//! half-pasted text.
 
 /// The guard: restores the terminal when dropped. It holds the
 /// backend it restores through, so `Drop`, the panic hook and the
@@ -42,6 +47,12 @@ impl TerminalGuard {
             return Err(e);
         }
         if let Err(e) = backend.hide_cursor() {
+            backend.leave_alternate_screen();
+            backend.disable_raw_mode();
+            return Err(e);
+        }
+        if let Err(e) = backend.enable_bracketed_paste() {
+            backend.show_cursor();
             backend.leave_alternate_screen();
             backend.disable_raw_mode();
             return Err(e);
@@ -148,6 +159,11 @@ pub trait RestoreBackend {
     fn enter_alternate_screen(&mut self) -> std::io::Result<()>;
     /// Hide the cursor.
     fn hide_cursor(&mut self) -> std::io::Result<()>;
+    /// Ask the terminal to wrap pastes (mode 2004), so a paste
+    /// arrives as one event instead of keystrokes.
+    fn enable_bracketed_paste(&mut self) -> std::io::Result<()>;
+    /// Stop wrapping pastes.
+    fn disable_bracketed_paste(&mut self);
     /// Leave raw mode.
     fn disable_raw_mode(&mut self);
     /// Leave the alternate screen.
@@ -173,6 +189,15 @@ impl RestoreBackend for CrosstermBackend {
         Ok(())
     }
 
+    fn enable_bracketed_paste(&mut self) -> std::io::Result<()> {
+        crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste)?;
+        Ok(())
+    }
+
+    fn disable_bracketed_paste(&mut self) {
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+    }
+
     fn disable_raw_mode(&mut self) {
         let _ = crossterm::terminal::disable_raw_mode();
     }
@@ -186,15 +211,19 @@ impl RestoreBackend for CrosstermBackend {
     }
 }
 
-/// Run every restore step against one backend, in order.
+/// Run every restore step against one backend, in order:
+/// bracketed paste off first (so no more paste events arrive),
+/// then raw mode, the screen and the cursor.
 pub fn restore_with(backend: &mut (impl RestoreBackend + ?Sized)) {
+    backend.disable_bracketed_paste();
     backend.disable_raw_mode();
     backend.leave_alternate_screen();
     backend.show_cursor();
 }
 
-/// Restore the terminal: raw mode off, alternate screen left,
-/// cursor shown. Called from `Drop` and the panic hook alike.
+/// Restore the terminal: bracketed paste off, raw mode off,
+/// alternate screen left, cursor shown. Called from `Drop`, the
+/// panic hook and the signal watcher alike.
 pub fn restore_terminal() {
     restore_with(&mut CrosstermBackend);
 }
@@ -354,6 +383,15 @@ mod tests {
             Ok(())
         }
 
+        fn enable_bracketed_paste(&mut self) -> std::io::Result<()> {
+            self.calls.push("enable_paste");
+            Ok(())
+        }
+
+        fn disable_bracketed_paste(&mut self) {
+            self.calls.push("paste");
+        }
+
         fn disable_raw_mode(&mut self) {
             self.calls.push("raw");
         }
@@ -417,6 +455,15 @@ mod tests {
         fn hide_cursor(&mut self) -> std::io::Result<()> {
             self.calls.lock().unwrap().push("hide_cursor");
             self.answer("hide_cursor")
+        }
+
+        fn enable_bracketed_paste(&mut self) -> std::io::Result<()> {
+            self.calls.lock().unwrap().push("enable_paste");
+            self.answer("enable_paste")
+        }
+
+        fn disable_bracketed_paste(&mut self) {
+            self.calls.lock().unwrap().push("paste");
         }
 
         fn disable_raw_mode(&mut self) {
@@ -504,8 +551,8 @@ mod tests {
         // the end of the test restores, like every other guard.
         assert_eq!(
             *calls.lock().unwrap(),
-            ["enable_raw", "enter_screen", "hide_cursor"],
-            "take enters raw mode, then the alternate screen, then hides the cursor"
+            ["enable_raw", "enter_screen", "hide_cursor", "enable_paste"],
+            "take enters raw mode, the alternate screen, the cursor hide and bracketed paste"
         );
     }
 
@@ -544,7 +591,28 @@ mod tests {
         assert_eq!(
             *calls.lock().unwrap(),
             ["enable_raw", "enter_screen", "hide_cursor", "screen", "raw"],
-            "a failed cursor step leaves the screen and raw mode again, in reverse order"
+            "a failed cursor step leaves the screen and raw mode again"
+        );
+    }
+
+    #[test]
+    fn take_failing_paste_unwinds_cursor_screen_and_raw_mode() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let result =
+            TerminalGuard::take_with(Box::new(SharedRecording::failing(&calls, "enable_paste")));
+        assert!(result.is_err());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "enable_raw",
+                "enter_screen",
+                "hide_cursor",
+                "enable_paste",
+                "cursor",
+                "screen",
+                "raw"
+            ],
+            "a failed paste step shows the cursor and leaves the screen and raw mode again"
         );
     }
 
@@ -561,11 +629,13 @@ mod tests {
                 "enable_raw",
                 "enter_screen",
                 "hide_cursor",
+                "enable_paste",
+                "paste",
                 "raw",
                 "screen",
                 "cursor",
             ],
-            "drop restores raw mode off, the screen left and the cursor shown: one undo per enter step"
+            "drop disables paste first, then restores raw mode, the screen and the cursor"
         );
     }
 
@@ -580,8 +650,8 @@ mod tests {
         }
         assert_eq!(
             *calls.lock().unwrap(),
-            ["raw", "screen", "cursor"],
-            "drop runs raw mode off, alternate screen left, cursor shown"
+            ["paste", "raw", "screen", "cursor"],
+            "drop disables paste first, then raw mode, the screen and the cursor"
         );
     }
 
@@ -593,7 +663,7 @@ mod tests {
         assert!(!guard.is_active());
         assert_eq!(
             *calls.lock().unwrap(),
-            ["raw", "screen", "cursor"],
+            ["paste", "raw", "screen", "cursor"],
             "restore actually restores, exactly what drop does"
         );
     }
@@ -608,7 +678,7 @@ mod tests {
         }
         assert_eq!(
             *calls.lock().unwrap(),
-            ["raw", "screen", "cursor"],
+            ["paste", "raw", "screen", "cursor"],
             "explicit restore plus drop restores exactly once"
         );
     }
@@ -617,7 +687,7 @@ mod tests {
     fn restore_runs_every_step_in_order() {
         let mut backend = Recording::ok();
         restore_with(&mut backend);
-        assert_eq!(backend.calls, ["raw", "screen", "cursor"]);
+        assert_eq!(backend.calls, ["paste", "raw", "screen", "cursor"]);
     }
 
     /// The panic hook is process-wide, so the test swapping it holds
@@ -689,7 +759,7 @@ mod tests {
             }
             assert_eq!(
                 *calls.lock().unwrap(),
-                ["raw", "screen", "cursor"],
+                ["paste", "raw", "screen", "cursor"],
                 "signal {signum} plus drop restores exactly once",
             );
             assert_eq!(
@@ -722,7 +792,7 @@ mod tests {
             }
             assert_eq!(
                 *calls.lock().unwrap(),
-                ["raw", "screen", "cursor"],
+                ["paste", "raw", "screen", "cursor"],
                 "explicit restore plus signal {signum} restores exactly once",
             );
             assert_eq!(
@@ -764,8 +834,8 @@ mod tests {
             assert_eq!(got, signum, "the watcher reports which signal fired");
             assert_eq!(
                 *calls.lock().unwrap(),
-                ["raw", "screen", "cursor"],
-                "signal {signum} runs raw mode off, alternate screen left, cursor shown"
+                ["paste", "raw", "screen", "cursor"],
+                "signal {signum} disables paste, then runs raw mode off, screen left, cursor shown"
             );
         }
     }
@@ -814,7 +884,7 @@ mod tests {
         std::panic::set_hook(previous);
         assert_eq!(
             *calls.lock().unwrap(),
-            ["raw", "screen", "cursor"],
+            ["paste", "raw", "screen", "cursor"],
             "the hook restores before the previous hook runs"
         );
     }

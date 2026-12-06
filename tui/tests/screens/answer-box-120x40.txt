@@ -16,7 +16,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 ├─ Running n┃                                                                                              ┃┬──────────┤
 │ STATUS    ┃hi                                                                                            ┃│ NOTE     │
 ├───────────┃                                                                                              ┃┴──────────┤
-│ ✕ lost    ┃Enter send Esc keep draft Alt-Enter newline                                                   ┃  weekly   │
+│ ✕ lost    ┃Enter confirm Esc keep draft Alt-Enter newline                                                ┃  weekly   │
 │ ● running ┃1) cache on disk                                                                              ┃  daily    │
 │ ● running ┃2) cache in memory ★ recommended                                                              ┃ The tick… │
 │ ✕ failed  ┃3) no cache                                                                                   ┃           │
@@ -25,7 +25,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 └─ ○ 1 ended┃Ticket URL: https://example.com/repo-a/38                                                     ┃───────────┘
             ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38                                                ┃
             ┃                                                                                              ┃
-            ┗ Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━┛
+            ┗ Enter confirm  Esc keep draft  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
 
 

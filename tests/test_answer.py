@@ -311,6 +311,73 @@ class DiscussTest(unittest.TestCase):
         self.assertEqual(len(fake.posted_comments[(TRACKER_REPO, NUMBER)]), 1)
         self.assertIn("needs-decision", fake.item(TRACKER_REPO, NUMBER).labels)
 
+    def test_second_question_posts_after_the_first_is_answered(self):
+        fake = fake_tracker()
+        asked = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            message="first question",
+            discuss=True,
+            tracker=fake,
+        )
+        self.assertFalse(asked.already)
+        answered = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            option=1,
+            tracker=fake,
+        )
+        self.assertFalse(answered.already)
+        # The ticket waits again on a new decision round.
+        current = fake.by_key[(TRACKER_REPO, NUMBER)]
+        fake.by_key[(TRACKER_REPO, NUMBER)] = current._replace(
+            labels=tuple(current.labels) + ("needs-decision",)
+        )
+        again = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            message="second question",
+            discuss=True,
+            tracker=fake,
+        )
+        self.assertFalse(again.already)
+        self.assertEqual(
+            len(fake.posted_comments[(TRACKER_REPO, NUMBER)]),
+            3,
+            "question, answer, then the new question all post",
+        )
+        retry = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            message="second question",
+            discuss=True,
+            tracker=fake,
+        )
+        self.assertTrue(retry.already)
+        self.assertEqual(
+            len(fake.posted_comments[(TRACKER_REPO, NUMBER)]),
+            3,
+            "repeating the open question posts nothing more",
+        )
+
+    def test_open_question_says_plainly_that_it_is_open(self):
+        fake = fake_tracker()
+        for _ in range(2):
+            result = answer.answer(
+                repo=ENTRY,
+                tracker_repo=TRACKER_REPO,
+                number=NUMBER,
+                message="still open?",
+                discuss=True,
+                tracker=fake,
+            )
+        self.assertTrue(result.already)
+        self.assertEqual(len(fake.posted_comments[(TRACKER_REPO, NUMBER)]), 1)
+
     def test_answer_and_question_markers_do_not_cover_each_other(self):
         fake = fake_tracker()
         asked = answer.answer(
@@ -479,6 +546,7 @@ class CliTest(unittest.TestCase):
         code, out, _ = self.run_answer(self.args(message="a question", discuss=True))
         self.assertEqual(code, 0)
         self.assertIn("already asked", out)
+        self.assertIn("still open", out)
 
     def test_discuss_without_text_is_allowed(self):
         code, out, _ = self.run_answer(self.args(discuss=True))

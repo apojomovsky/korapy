@@ -943,15 +943,33 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
         title = format!("{title} ({})", words::SAVED_MARK);
     }
     let tabs = popup_tabs(pop.tab, ascii);
-    // The Enter verb names what Enter does: the agent view on an
-    // agent popup, the answer flow on a Decision (rows, the confirm
-    // line, the text boxes). Every other kind keeps the shipped
-    // line, which already names `Enter choose` though `Enter` acts
-    // only on Decisions and agent popups.
+    // The Enter verb names what Enter does here: the agent view on
+    // an agent popup; on a Decision the rows choose, the confirm
+    // line sends, the box confirms and the risky screen never
+    // sends. The generic popup keeps its shipped line.
     let keys = if pop.kind == popup::PopupKind::Agent {
         "Enter open agent  y yank  Esc back  q close  ? help".to_string()
     } else if pop.kind == popup::PopupKind::Decision {
-        "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help".to_string()
+        match &pop.answer_mode {
+            popup::AnswerMode::Confirm { .. } => {
+                "Enter send  m note  Esc back  y yank  q close  ? help".to_string()
+            }
+            popup::AnswerMode::ConfirmTyped { .. } => {
+                "Enter send  Esc back  y yank  q close  ? help".to_string()
+            }
+            popup::AnswerMode::ConfirmRisky { .. } => {
+                "y yank command  Esc back  q close  ? help".to_string()
+            }
+            popup::AnswerMode::Edit { target } => match target {
+                popup::EditTarget::Note { .. } => {
+                    "Enter keep  Esc back  q close  ? help".to_string()
+                }
+                _ => "Enter confirm  Esc keep draft  q close  ? help".to_string(),
+            },
+            popup::AnswerMode::Pick => {
+                "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help".to_string()
+            }
+        }
     } else {
         "Enter choose  y yank  Esc back  q close  ? help".to_string()
     };
@@ -1376,7 +1394,7 @@ fn popup_body(
             }
         }
         popup::PopupTab::Summary => {
-            let (body, pinned) = popup_summary(app, ascii);
+            let (body, pinned) = popup_summary(app, ascii, term_w);
             (plain(body), plain(pinned))
         }
     }
@@ -1492,7 +1510,7 @@ fn agent_fact_lines(
 /// The Summary tab: scrollable facts plus the pinned footer
 /// (options, confirm line and URL stay pinned with the more-lines
 /// marker above them).
-fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
+fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<String>) {
     let pop = match app.popup.as_ref() {
         Some(pop) => pop,
         None => return (Vec::new(), Vec::new()),
@@ -1562,12 +1580,21 @@ fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
             } else if let popup::AnswerMode::Edit { target } = &pop.answer_mode {
                 // The text box: the title, the kept-draft line when
                 // the last open restored one, the typed lines and
-                // the send hint. Lines split before cleaning so a
-                // multi-line draft keeps its rows.
-                body.push(match target {
-                    popup::EditTarget::Discuss => words::DISCUSS_TITLE.to_string(),
-                    popup::EditTarget::Own => words::OWN_TITLE.to_string(),
-                });
+                // the confirm hint. Lines split before cleaning so a
+                // multi-line draft keeps its rows. The note box
+                // names its option and keeps no draft.
+                let (title, hint) = match target {
+                    popup::EditTarget::Discuss => {
+                        (words::DISCUSS_TITLE.to_string(), words::ANSWER_BOX_HINT)
+                    }
+                    popup::EditTarget::Own => {
+                        (words::OWN_TITLE.to_string(), words::ANSWER_BOX_HINT)
+                    }
+                    popup::EditTarget::Note { number } => {
+                        (words::note_title(*number), words::NOTE_BOX_HINT)
+                    }
+                };
+                body.push(title);
                 if pop.draft_restored {
                     body.push(words::DRAFT_RESTORED.to_string());
                 }
@@ -1580,8 +1607,12 @@ fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
                     }
                 }
                 body.push(String::new());
-                body.push(words::ANSWER_BOX_HINT.to_string());
-                pinned.extend(decision_answer_rows(item, ascii));
+                body.push(hint.to_string());
+                pinned.extend(decision_answer_rows(
+                    item,
+                    ascii,
+                    Some(answer_row_max(term_w)),
+                ));
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
             } else {
                 let title = clean(item.title.as_deref().unwrap_or(""));
@@ -1616,19 +1647,44 @@ fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
                     popup::watcher_word(agent_row.as_ref().is_some(), item.project.as_deref())
                         .to_string(),
                 );
-                pinned.extend(decision_answer_rows(item, ascii));
+                pinned.extend(decision_answer_rows(
+                    item,
+                    ascii,
+                    Some(answer_row_max(term_w)),
+                ));
                 // The confirm line pins under the rows while one
                 // reads; `Enter` sends through `korapy answer`,
-                // `Esc` steps back to the rows.
+                // `m` opens the note box, `Esc` steps back to the
+                // rows. The typed confirm echoes the first line of
+                // the text being sent.
                 match &pop.answer_mode {
-                    popup::AnswerMode::Confirm { number } => {
-                        pinned.push(words::answer_confirm_line(&reference, *number));
+                    popup::AnswerMode::Confirm { number, note } => {
+                        pinned.push(words::answer_confirm_line(
+                            &reference,
+                            *number,
+                            note.as_deref(),
+                        ));
                     }
                     popup::AnswerMode::ConfirmTyped { discuss } => {
-                        let _ = discuss;
-                        pinned.push(words::answer_send_confirm_line(&reference));
+                        let first = pop.answer_text.lines().next().unwrap_or("");
+                        if *discuss {
+                            pinned.push(words::question_send_confirm_line(&reference, first));
+                        } else {
+                            pinned.push(words::answer_send_confirm_line(&reference, first));
+                        }
                     }
                     _ => {}
+                }
+                // While a post is in flight the screen says so
+                // instead of sitting on the stale confirm line: the
+                // send runs on a worker thread and the fold reports
+                // it.
+                if app.answer_inflight.as_ref().is_some_and(|pending| {
+                    item.ref_
+                        .as_deref()
+                        .is_some_and(|shown| shown == pending.reference)
+                }) {
+                    pinned.push(words::ANSWER_SENDING.to_string());
                 }
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
                 // A Decision with a live agent row merges both: the
@@ -1747,11 +1803,24 @@ fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
     (body, pinned)
 }
 
+/// The box inner width for the answer rows: the popup module
+/// alone sizes the box, so the rows fit what the draw path paints
+/// instead of recomputing it.
+fn answer_row_max(term_w: usize) -> usize {
+    popup::popup_width(term_w).saturating_sub(2).max(1)
+}
+
 /// The pinned answer rows for a Decision: every sent option number
 /// first (the recommended one marked), then the discuss and
 /// own-answer rows. Written numbers past `9` list with no key word:
-/// arrows and `Enter` still reach them.
-fn decision_answer_rows(item: &crate::model::NeedsYouItem, ascii: bool) -> Vec<String> {
+/// arrows and `Enter` still reach them. A boxed `max` shortens the
+/// option text first, never the recommended mark; the plain print
+/// keeps the full lines.
+fn decision_answer_rows(
+    item: &crate::model::NeedsYouItem,
+    ascii: bool,
+    max: Option<usize>,
+) -> Vec<String> {
     let numbers = popup::decision_option_numbers(item);
     let mut rows = Vec::new();
     for row in popup::answer_rows(&numbers) {
@@ -1768,7 +1837,10 @@ fn decision_answer_rows(item: &crate::model::NeedsYouItem, ascii: bool) -> Vec<S
             }
             _ => (String::new(), false),
         };
-        rows.push(popup::answer_row_line(&row, &text, recommended, ascii));
+        rows.push(match max {
+            Some(width) => popup::fit_answer_row_line(&row, &text, recommended, ascii, width),
+            None => popup::answer_row_line(&row, &text, recommended, ascii),
+        });
     }
     rows
 }
@@ -2799,7 +2871,7 @@ pub fn plain_choices_lines(app: &App, ascii: bool, ref_: &str) -> Option<Vec<Str
     if !title.is_empty() {
         lines.push(format!("Title: {title}"));
     }
-    lines.extend(decision_answer_rows(&item, ascii));
+    lines.extend(decision_answer_rows(&item, ascii, None));
     let has_agent = app
         .snapshot
         .as_ref()
@@ -5775,7 +5847,8 @@ mod tests {
                     "recommended",
                     "d) Discuss it",
                     "o) My own answer",
-                    "Answer repo-a#38 with option 1? Enter send, Esc back",
+                    "Answer repo-a#38 with option 1? Enter send, m note",
+                    "Enter send  m note  Esc back",
                 ],
             );
             // The own-answer box shows the typed lines and the hint.
@@ -5786,7 +5859,49 @@ mod tests {
                 &["o", "h", "i"],
                 None,
                 &format!("answer-box-{size}.txt"),
-                &["My own answer", "hi", "Enter send Esc keep draft"],
+                &["My own answer", "hi", "Enter confirm Esc keep draft"],
+            );
+            // The note box names its option and keeps its words on
+            // the confirm line.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["1", "m", "h", "i"],
+                None,
+                &format!("answer-note-{size}.txt"),
+                &["Note on option 1", "hi", "Enter keep Esc back"],
+            );
+            // The typed confirm echoes the first line being sent.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["o", "h", "i", "Enter"],
+                None,
+                &format!("answer-typed-{size}.txt"),
+                &["Send answer on repo-a#38 \"hi\"? Enter send, Esc back"],
+            );
+            // The discuss confirm sends a question, not an answer.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["d", "w", "h", "y", "Enter"],
+                None,
+                &format!("answer-question-{size}.txt"),
+                &["Send question on repo-a#38 \"why\"? Enter send, Esc back"],
+            );
+            // A send in flight reads as sending, not as the stale
+            // confirm line.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["1", "Enter"],
+                None,
+                &format!("answer-sending-{size}.txt"),
+                &["sending..."],
             );
             // The risky ticket prints why and the exact command.
             answer_screen(
@@ -5821,6 +5936,17 @@ mod tests {
                 Some(refused()),
                 &format!("answer-failed-{size}.txt"),
                 &["answer failed: exit 3"],
+            );
+            // A refused typed send names its cause and keeps the
+            // draft.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["o", "x", "Enter", "Enter"],
+                Some(refused()),
+                &format!("answer-kept-{size}.txt"),
+                &["failed, draft kept (exit 3)"],
             );
         }
     }
@@ -6056,7 +6182,10 @@ mod tests {
         assert!(
             app.popup.as_ref().is_some_and(|pop| matches!(
                 pop.answer_mode,
-                popup::AnswerMode::Confirm { number: 2 }
+                popup::AnswerMode::Confirm {
+                    number: 2,
+                    note: None
+                }
             )),
             "Enter chooses the pre-selected recommended option"
         );

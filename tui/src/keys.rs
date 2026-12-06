@@ -100,6 +100,9 @@ pub enum Action {
     Discuss,
     /// Open the own-answer box on a Decision (`o` in the popup).
     OwnAnswer,
+    /// Open the note box on a picked option (`m` on the confirm
+    /// line): the note rides with the pick as `--message`.
+    Note,
     /// Move the open box text to its confirm line (`Ctrl-Enter` in
     /// the popup; `Enter` in the box does the same).
     BoxConfirm,
@@ -333,6 +336,12 @@ pub const KEY_TABLE: &[KeyBinding] = &[
         key: "o",
         help: "my own answer",
         action: Action::OwnAnswer,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "m",
+        help: "note on the picked option",
+        action: Action::Note,
     },
     KeyBinding {
         mode: Mode::Popup,

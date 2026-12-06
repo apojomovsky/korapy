@@ -843,7 +843,7 @@ class TuiDrafts(unittest.TestCase):
     def test_both_resolvers_build_byte_identical_paths(self):
         from korapy import paths
 
-        stem = "repo-a_38.md"
+        stem = "repo-a_38.answer.md"
         cases = (
             ({"KORAPY_STATE": "/o/state"}, f"/o/state/tui-drafts/{stem}"),
             ({"KORAPY_STATE": "~/state"}, f"/h/me/state/tui-drafts/{stem}"),
@@ -872,6 +872,13 @@ class TuiDrafts(unittest.TestCase):
         text = (ROOT / "tui" / "src" / "drafts.rs").read_text(encoding="utf-8")
         for expected in (case[1] for case in cases):
             self.assertIn(expected, text, f"rust no longer builds {expected}; see drafts.rs")
+        # The discuss box keys its own file beside the answer one, so
+        # a kept question never restores as an answer (and back).
+        self.assertIn(
+            "/o/state/tui-drafts/repo-a_38.discuss.md",
+            text,
+            "rust no longer keys the discuss draft; see drafts.rs",
+        )
 
     def test_a_relative_override_is_an_error_not_a_fallback(self):
         from korapy import paths

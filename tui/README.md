@@ -60,6 +60,7 @@ and `Peek` tabs (`L` jumps straight to `Log`); `j` / `k` / `g` /
 pick an option, `d` opens the discuss box, `o` the own-answer box
 and `Enter` chooses (the confirm line sends through
 `korapy answer`, opening the full agent view on an agent popup),
+`m` on the confirm line adds a note to the pick,
 `y` yanks the URL and `Y` the reference, `r`
 refetches (snapshot, peek and timeline), `?`
 shows help in place (`Esc` returns), `Esc` steps back (confirm
