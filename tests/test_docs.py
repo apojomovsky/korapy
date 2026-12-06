@@ -210,6 +210,19 @@ def exit_codes_mentioned(text):
     return found
 
 
+def startup_plain_names_the_prints(paragraph):
+    """Whether the Startup-flags paragraph names every `--plain` print.
+
+    The `--plain` sentence leads with the `(Home, ...)` print list,
+    mirroring the `--plain` wording in `tui/README.md` and `--help`,
+    and names the Agents table with `agents`, the Log ladder with
+    `log <ref>` and the peek rows with `peek`: a reader scanning only
+    the flags reference learns every print that exists.
+    """
+    prints = ("`agents`", "`log <ref>`", "`peek`")
+    return "(Home," in paragraph and all(print in paragraph for print in prints)
+
+
 def render_settings_table():
     """The settings table `docs/configuration.md` embeds, from the registry.
 
@@ -925,6 +938,25 @@ class TuiReference(unittest.TestCase):
     def test_terminal_section_names_the_tui_exit_codes(self):
         section = self.section()
         self.assertEqual(sorted(set(exit_codes_mentioned(section))), [0, 3, 4])
+
+    def startup_paragraph(self):
+        """The Startup-flags paragraph of the Terminal dashboard section."""
+        section = self.section()
+        start = section.index("Startup flags:")
+        return section[start : section.index("Startup exits", start)]
+
+    def test_startup_paragraph_names_every_plain_print(self):
+        # Ticket 1682 (a review low from #1541): the `--plain`
+        # sentence named Home only, so a reader scanning the flags
+        # reference never learned the Agents print exists. The
+        # sentence must list every print, mirroring `tui/README.md`.
+        self.assertTrue(startup_plain_names_the_prints(self.startup_paragraph()))
+
+    def test_startup_paragraph_without_the_print_list_stales(self):
+        """The ticket's failing scenario: the bare Home-only sentence."""
+        stale = re.sub(r"\(Home,[^)]*\)", "", self.startup_paragraph())
+        self.assertNotIn("(Home,", stale)
+        self.assertFalse(startup_plain_names_the_prints(stale))
 
 
 if __name__ == "__main__":
