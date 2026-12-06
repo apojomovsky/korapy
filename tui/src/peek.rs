@@ -1661,6 +1661,9 @@ mod tests {
                     at: format!("19:40:{:02}", base + i),
                     kind: String::new(),
                     text: text.to_string(),
+                    // Kindless `says` fixtures never fold, so the
+                    // record-head mark stays off.
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -2766,6 +2769,9 @@ mod tests {
                         at: at.to_string(),
                         kind: kind.to_string(),
                         text: text.to_string(),
+                        // Kindless `says` fixtures never fold, so the
+                        // record-head mark stays off.
+                        head: false,
                     })
                     .collect(),
                 truncated: false,
