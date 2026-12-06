@@ -4398,10 +4398,11 @@ mod tests {
         // unfolded popup rows, or `--plain peek`.
         use crate::model::{PeekDoc, PeekLine};
         use crate::peek::PeekTarget;
-        fn line(kind: &str, text: &str) -> PeekLine {
+        fn line(kind: &str, head: bool, text: &str) -> PeekLine {
             PeekLine {
                 at: "19:40:02".to_string(),
                 kind: kind.to_string(),
+                head,
                 text: text.to_string(),
             }
         }
@@ -4429,12 +4430,12 @@ mod tests {
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
             lines: vec![
-                line("says", "Route the subagent verdict."),
-                line("result", "-> subagent_spawn | success"),
-                line("result", "accepted, count 2"),
-                line("result", "-> subagent_spawn | success"),
-                line("result", "done"),
-                line("says", "Routed both verdicts."),
+                line("says", true, "Route the subagent verdict."),
+                line("result", true, "-> subagent_spawn | success"),
+                line("result", false, "accepted, count 2"),
+                line("result", true, "-> subagent_spawn | success"),
+                line("result", false, "done"),
+                line("says", true, "Routed both verdicts."),
             ],
             truncated: false,
         });
