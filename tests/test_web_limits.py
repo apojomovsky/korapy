@@ -1167,8 +1167,8 @@ class LimitsViewSource(unittest.TestCase):
         names = " ".join(imports)
         for helper in ("formatBytes", "formatCountdown", "formatClock"):
             self.assertIn(helper, names, helper)
-        # Stamped ages read through the pane's age words, never a
-        # second wording: one age resolver in the shell.
+        # The stamped lines read through the pane's age words (stampAgo),
+        # never the retired formatAge import.
         self.assertNotIn("formatAge", names)
         agent = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', app)
         self.assertTrue(agent, "app.js imports from ./agent.js")

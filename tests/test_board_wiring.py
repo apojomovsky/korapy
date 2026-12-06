@@ -707,9 +707,10 @@ class ProductionTrackersTest(WiringCase):
 
         ``show --ticket`` builds its tracker with ``caller="profile"``
         (launches with ``"launch"``); the board branch ignores the
-        threaded tag the way it ignores the priority, so the single-item
-        GraphQL read and the per-item REST read both log ``board``,
-        apart from the same verb's labels reads.
+        threaded tag the way it ignores the priority, so the schema
+        two-alias read, the single-item GraphQL read and the per-item
+        REST read all log ``board``, apart from the same verb's labels
+        reads.
         """
         from korapy.github import board as boardmod
         from korapy.github import gh
@@ -724,6 +725,7 @@ class ProductionTrackersTest(WiringCase):
                 return single_payload([single_node("PVT_1", 7)])
 
             def fake_two_alias(query, variables, run, pacer, **kwargs):
+                seen.append(kwargs.get("caller"))
                 return schema_payload(*full_schema_fields())
 
             def fake_paced(args, **kwargs):
@@ -742,7 +744,7 @@ class ProductionTrackersTest(WiringCase):
                             self.assertIsNone(problem)
                             item = mapping["demo"].tracker.item("example/demo", 7)
             self.assertEqual(item.number, 7)
-            self.assertGreaterEqual(len(seen), 2)
+            self.assertGreaterEqual(len(seen), 3)
             self.assertEqual(seen, ["board"] * len(seen))
 
     def test_rest_budget_stops_board_per_item_reads(self):
