@@ -25,7 +25,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 └─ ○ 1 ended┃Ticket URL: https://example.com/repo-a/38                                                     ┃───────────┘
             ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38                                                ┃
             ┃                                                                                              ┃
-            ┗ Enter keep  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+            ┗ Enter keep  Esc back  Alt-Enter newline━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
 
 

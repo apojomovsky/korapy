@@ -17,7 +17,7 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ┃Ticket URL: https://example.com/repo-a/38                                 ┃ │
 ├─┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38                            ┃─┤
 │ ┃                                                                          ┃ │
-│ ┗ Enter confirm  Esc keep draft  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━━━┛ │
+│ ┗ Enter confirm  Esc keep draft  Alt-Enter newline━━━━━━━━━━━━━━━━━━━━━━━━━┛ │
 │ ● running   repo-a#42   reviewer     30m │   provider     New starts use pr… │
 │ ✕ failed    repo-a#40   worker        1h │   github       Pacing is normal.  │
 └─ ○ 1 ended, za to unfold  +1 more ───────┴─ 3 more below ────────────────────┘
