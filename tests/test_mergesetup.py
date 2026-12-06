@@ -71,7 +71,7 @@ class PureCheck(unittest.TestCase):
     def test_an_unreadable_attributes_file_names_the_restore(self):
         row = mergesetup.check_row(full_setup(attributes_text=None))
         self.assertEqual(row.status, "warn")
-        self.assertIn("git checkout -- .gitattributes", row.fix)
+        self.assertIn("git checkout -- :/.gitattributes", row.fix)
 
     def test_comments_and_blanks_do_not_count_as_routes(self):
         text = "# a comment\n\n" + "\n".join(mergesetup.ATTRIBUTE_LINES) + "\n"
