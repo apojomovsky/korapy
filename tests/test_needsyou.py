@@ -96,6 +96,7 @@ def decision(
     source="label",
     options=(),
     options_problems=(),
+    labels=(),
 ):
     """One gathered decision as `needsyou.gather` returns it."""
     return {
@@ -106,6 +107,7 @@ def decision(
         "source": source,
         "options": list(options),
         "options_problems": list(options_problems),
+        "labels": list(labels),
     }
 
 
@@ -432,8 +434,21 @@ class DecisionItems(unittest.TestCase):
                 "url": "https://example.com/repo-a/1",
                 "options": [],
                 "options_problems": [],
+                "labels": [],
             },
         )
+
+    def test_decision_labels_ride_the_item(self):
+        section = build(
+            collected={
+                "decisions": [decision(labels=["needs-decision", "security"])],
+                "claims": set(),
+                "failed_checks": {},
+                "urls": {},
+            }
+        )
+        got = item_of(section, "decision")
+        self.assertEqual(got["labels"], ["needs-decision", "security"])
 
     def test_options_decision_counts_options(self):
         options = [
@@ -1136,6 +1151,18 @@ class GatherWiring(unittest.TestCase):
         )
         self.assertEqual(found["failed_checks"], {})
 
+    def test_gather_carries_the_ticket_labels_on_decisions(self):
+        from korapy import needsyou
+
+        self.write_host()
+        self.write_project("proj-a", "repo-a", "owner/repo-a")
+        self.write_project("proj-b", "repo-b", "owner/repo-b")
+        self.seed_store()
+        found = needsyou.gather()
+        by_ref = {row["ref"]: row for row in found["decisions"]}
+        self.assertEqual(by_ref["owner/repo-a#1"]["labels"], [])
+        self.assertEqual(by_ref["owner/repo-b#7"]["labels"], ["needs-decision"])
+
     def test_gather_without_a_store_reads_no_decisions(self):
         from korapy import needsyou
 
@@ -1543,11 +1570,13 @@ class FixtureContract(ServeCase):
         self.assertTrue(items)
         for item in items:
             self.assertEqual(
-                set(item) - {"options", "options_problems"},
+                set(item) - {"options", "options_problems", "labels"},
                 {"kind", "project", "ref", "title", "why", "do", "since", "link", "url"},
                 item.get("ref"),
             )
             if item["kind"] == "decision":
+                self.assertIsInstance(item["labels"], list)
+                self.assertTrue(all(isinstance(label, str) for label in item["labels"]))
                 self.assertIsInstance(item["options"], list)
                 self.assertTrue(item["options"])
                 for option in item["options"]:

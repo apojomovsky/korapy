@@ -1,0 +1,24 @@
+host-1  data as of 19:42:16, 3 s ago          ● Loop running, next pass in 3 min
+◆ 7 things need you (2 running, 1 waiting, 1 held).
+▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
+pi┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ 1
+┌─┃Title: Choose a cache layout                                              ┃─┐
+│ ┃Project: proj-a                                                           ┃ │
+├─┃Waiting: not reported                                                     ┃─┤
+│ ┃Label: needs-decision                                                     ┃ │
+│ ┃                                                                          ┃ │
+│ ┃An Options block asks for a decision: 3 options, one recommended.         ┃ │
+│ ┃                                                                          ┃ │
+│ ┃a coordinator reads it                                                    ┃ │
+│ ┃1) cache on disk                                                          ┃ │
+│ ┃2) cache in memory ★ recommended                                          ┃ │
+│ ┃3) no cache                                                               ┃ │
+├─┃d) Discuss it                                                             ┃─┤
+│ ┃o) My own answer                                                          ┃ │
+├─┃Answer repo-a#38 with option 1? Enter send, Esc back                      ┃─┤
+│ ┃Ticket URL: https://example.com/repo-a/38                                 ┃ │
+│ ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38      ┌───────────────────────┐
+│ ┃                                                    │answer failed: exit 3  │
+│ ┗ Enter choose  d discuss  o answer  y yank  Esc back└───────────────────────┘
+└─ ○ 1 ended, za to unfold  +1 more ───────┴─ 3 more below ────────────────────┘
+q quit Tab panes a j/k move Enter details y yank / search : command ? help

@@ -82,7 +82,11 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: consumers) but no shipped dashboard renders it: the web list, the
 #: web agent pane and terminal screens all read `activity` and never
 #: print a raw command line.
-SCHEMA_VERSION = 13
+#: Version 14 adds the ticket `labels` on decision items in
+#: `needs_you` (the tracker's label names in row order, so the
+#: terminal's answer flow can show the risky-label confirm screen
+#: before sending instead of failing the send after it).
+SCHEMA_VERSION = 14
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.

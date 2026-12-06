@@ -878,16 +878,17 @@ fn fit_kind(kind: &str, ascii: bool) -> String {
     format!("{cut}{}", " ".repeat(KIND_COL - wide))
 }
 
-/// One entry head row: the dim wall-clock time (blank when the entry
-/// carries none), the accent kind word, and the entry text. A `new`
-/// mark rides the head row for entries that arrived since the last
-/// scroll.
+/// One entry head row: the text-3 wall-clock time (blank when the
+/// entry carries none), the accent kind word, and the entry text
+/// (result lines in text-2, error lines in err, prose in text). A
+/// `new` mark rides the head row for entries that arrived since the
+/// last scroll.
 fn head_row(entry: &Entry, text: &str, ascii: bool, is_new: bool) -> Vec<crate::table::CellSeg> {
     use crate::table::CellSeg;
     use crate::theme::Tone;
     let time = wall_time(&entry.at).unwrap_or_else(|| " ".repeat(TIME_COL));
     let mut segs = vec![
-        CellSeg::plain(time, Tone::Dim),
+        CellSeg::plain(time, Tone::Faint),
         CellSeg::plain(" ".to_string(), Tone::Text),
         CellSeg::plain(fit_kind(&entry.kind, ascii), Tone::Accent),
         CellSeg::plain(" ".to_string(), Tone::Text),
@@ -3418,27 +3419,40 @@ mod tests {
                     .collect()
             })
             .collect();
-        // Time dim, kind accent, then the per-kind text tier on every
-        // head row (rules carry no kind span).
+        // Time text-3, kind accent, then the per-kind text tier on
+        // every head row (rules carry no kind span): result text-2,
+        // error text err, prose text.
         assert_eq!(
             tones[0],
-            vec![Tone::Dim, Tone::Text, Tone::Accent, Tone::Text, Tone::Text]
+            vec![
+                Tone::Faint,
+                Tone::Text,
+                Tone::Accent,
+                Tone::Text,
+                Tone::Text
+            ]
         );
         assert_eq!(
             tones[2],
-            vec![Tone::Dim, Tone::Text, Tone::Accent, Tone::Text, Tone::Text]
+            vec![
+                Tone::Faint,
+                Tone::Text,
+                Tone::Accent,
+                Tone::Text,
+                Tone::Text
+            ]
         );
         assert_eq!(
             tones[4],
-            vec![Tone::Dim, Tone::Text, Tone::Accent, Tone::Text, Tone::Dim]
+            vec![Tone::Faint, Tone::Text, Tone::Accent, Tone::Text, Tone::Dim]
         );
         assert_eq!(
             tones[6],
-            vec![Tone::Dim, Tone::Text, Tone::Accent, Tone::Text, Tone::Err]
+            vec![Tone::Faint, Tone::Text, Tone::Accent, Tone::Text, Tone::Err]
         );
         assert_eq!(
             tones[8],
-            vec![Tone::Dim, Tone::Text, Tone::Accent, Tone::Text, Tone::Err]
+            vec![Tone::Faint, Tone::Text, Tone::Accent, Tone::Text, Tone::Err]
         );
     }
 
@@ -3631,11 +3645,53 @@ mod tests {
         // screen alone.
         use crate::theme::{ColorDepth, Palette, Theme, Tone};
         let palette = Palette::resolve(Theme::Dark, ColorDepth::None);
-        for tone in [Tone::Dim, Tone::Accent, Tone::Text, Tone::Err] {
+        for tone in [Tone::Faint, Tone::Accent, Tone::Text, Tone::Dim, Tone::Err] {
             assert!(
                 palette.style(tone).fg.is_none(),
                 "no foreground for {tone:?} without colour"
             );
         }
+    }
+
+    #[test]
+    fn peek_tail_colours_resolve_to_their_escape_sequences() {
+        // The tail palette as the terminal sees it at 16 colours:
+        // the stamp reads text-3 (dim, no foreground), the kind
+        // word accent (cyan), result lines text-2 (dim), failures
+        // err (red) and the agent's prose text (the default
+        // foreground). With `kinds_read_their_tones...` pinning
+        // which tier each cell carries, this pins the bytes.
+        use crate::theme::{ColorDepth, Palette, Theme, Tone};
+        use ratatui::style::{Color, Modifier};
+        let palette = Palette::resolve(Theme::Dark, ColorDepth::Ansi16);
+        let faint = palette.style(Tone::Faint);
+        assert_eq!(faint.fg, None, "text-3 paints no foreground");
+        assert!(
+            faint.add_modifier.contains(Modifier::DIM),
+            "text-3 reads dim, got {:?}",
+            faint.add_modifier
+        );
+        assert_eq!(
+            palette.style(Tone::Accent).fg,
+            Some(Color::Cyan),
+            "the kind word paints cyan"
+        );
+        let dim = palette.style(Tone::Dim);
+        assert_eq!(dim.fg, None, "text-2 paints no foreground");
+        assert!(
+            dim.add_modifier.contains(Modifier::DIM),
+            "text-2 reads dim, got {:?}",
+            dim.add_modifier
+        );
+        assert_eq!(
+            palette.style(Tone::Err).fg,
+            Some(Color::Red),
+            "failures paint red"
+        );
+        assert_eq!(
+            palette.style(Tone::Text).fg,
+            None,
+            "prose paints the terminal default"
+        );
     }
 }

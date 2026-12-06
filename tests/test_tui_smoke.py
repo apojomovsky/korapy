@@ -442,17 +442,32 @@ class TuiSmoke(unittest.TestCase):
 
         Needs you opens with the decision row selected, so one Enter
         shows the modal popup with the ticket ref, its ticket URL
-        above the dashboard URL; a second Enter toasts the answer
-        command; ``y`` then emits the OSC 52 copy of the ticket URL,
+        above the dashboard URL; ``1`` picks the first option (the
+        confirm line shows), a later ``Enter`` sends through a stub
+        ``korapy`` that records its argv and toasts the posted
+        result; ``y`` then emits the OSC 52 copy of the ticket URL,
         and Esc steps back with ``q`` closing the popup and a second
         ``q`` quitting cleanly from Home.
         """
         import base64
+        import stat
 
         port = self._stub_port()
         ticket_url = b"https://example.com/repo-a/38"
         dashboard_url = f"http://127.0.0.1:{port}/#/t/repo-a/38".encode()
-        proc, master = self._spawn_tui(port)
+        scratch = tempfile.mkdtemp(prefix="korapy-smoke-answer-")
+        self.addCleanup(shutil.rmtree, scratch, True)
+        argv_log = os.path.join(scratch, "argv.log")
+        stub = os.path.join(scratch, "korapy")
+        with open(stub, "w", encoding="utf-8") as handle:
+            handle.write('#!/bin/sh\nprintf \'%s\\n\' "$@" >> "$KORAPY_ARGV_LOG"\nexit 0\n')
+        os.chmod(stub, os.stat(stub).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        env = {
+            "PATH": scratch + os.pathsep + os.environ.get("PATH", ""),
+            "KORAPY_ARGV_LOG": argv_log,
+            "KORAPY_STATE": os.path.join(scratch, "state"),
+        }
+        proc, master = self._spawn_tui(port, extra_env=env)
         try:
             seen = read_until(master, ENTER_ALTERNATE)
             if b"data as of" not in seen:
@@ -473,11 +488,21 @@ class TuiSmoke(unittest.TestCase):
                 seen,
                 "the popup shows the server-sent ticket URL",
             )
-            self.assertIn(
-                b"Dashboard: " + dashboard_url,
+            # The long URL can paint split across cells (the diff
+            # painter skips unchanged cells), so match the drained
+            # bytes with the gap-tolerant needle instead of a
+            # contiguous literal.
+            seen = self._drain(master, seen)
+            self.assertRegex(
                 seen,
+                gap_pattern(b"Dashboard: " + dashboard_url),
                 "the popup shows the dashboard URL under the polled address",
             )
+            # Pick the first option: the confirm line shows under
+            # the rows. The send waits out the 250 ms pick window,
+            # so the refresh below lands after it.
+            os.write(master, b"1")
+            time.sleep(0.6)
             os.write(master, b"\r")
             # The fresh toast paints over the popup with the same
             # diff reuse, so bounce back to 80 columns for one full
@@ -488,13 +513,20 @@ class TuiSmoke(unittest.TestCase):
             # (the diff painter skips unchanged cells), so the needle
             # tolerates gaps like the help text below.
             seen = read_until_pattern(
-                master, gap_pattern(b"gh issue view 38 -R repo-a"), timeout_s=10
+                master, gap_pattern(b"answered repo-a#38 with option 1"), timeout_s=10
             )
             seen = self._drain(master, seen)
             self.assertRegex(
                 seen,
-                gap_pattern(b"gh issue view 38 -R repo-a"),
-                "Enter toasts the command that answers the ticket",
+                gap_pattern(b"answered repo-a#38 with option 1"),
+                "Enter sends through korapy answer and toasts the posted result",
+            )
+            with open(argv_log, encoding="utf-8") as handle:
+                recorded = handle.read().split()
+            self.assertEqual(
+                recorded,
+                ["answer", "repo-a#38", "1"],
+                "the stub korapy records argv only, never a shell string",
             )
             os.write(master, b"y")
             seen = read_until(master, b"\x1b]52;c;", timeout_s=10)

@@ -625,6 +625,22 @@ class TuiBuiltFor(unittest.TestCase):
         assert match is not None
         self.assertEqual(match.group(1), tracker.NEEDS_DECISION)
 
+    def test_the_tui_risky_labels_match_the_answer_verb(self):
+        """One fact, one place: the risky labels live in `answer`.
+
+        The popup confirm screen only carries a copy (`RISKY_LABELS`
+        in `tui/src/popup.rs`); a rename on the server fails here
+        instead of sending where the verb would refuse.
+        """
+        from korapy import answer
+
+        text = (ROOT / "tui" / "src" / "popup.rs").read_text(encoding="utf-8")
+        match = re.search(r"RISKY_LABELS:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\]", text)
+        self.assertIsNotNone(match, "RISKY_LABELS missing in popup.rs")
+        assert match is not None
+        names = re.findall(r'"([^"]+)"', match.group(1))
+        self.assertEqual(sorted(names), sorted(answer.RISKY_LABELS))
+
 
 class TuiSavedCopy(unittest.TestCase):
     """One fact, one place: the saved-copy location lives in `paths`.

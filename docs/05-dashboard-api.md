@@ -465,11 +465,13 @@ forge, built by the tracker adapter and cleaned like every external
 string; empty on doctor items, which name no ticket, and on items
 whose ticket carries no address on file). Decision items also carry
 `options` (the parsed `Options:` block as a list of `{number, text,
-recommended}`, empty on label-sourced decisions) and
+recommended}`, empty on label-sourced decisions),
 `options_problems` (the block's data problems: a skipped line, an
 empty option, an extra `(recommended)` marker, options past the
 sixth; empty when the block parsed clean; problems ride only emitted
-items, so a malformed-only block with no label lists nothing).
+items, so a malformed-only block with no label lists nothing) and
+`labels` (the ticket's label names in row order, so the terminal's
+answer flow can show the risky-label confirm screen before sending).
 
 The kinds, each from local evidence only, never a GitHub call:
 

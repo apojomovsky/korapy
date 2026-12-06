@@ -1,0 +1,40 @@
+host-1  data as of 19:42:16, 3 s ago                                                  ● Loop running, next pass in 3 min
+◆ 7 things need you (2 running, 1 waiting, 1 held).
+▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
+pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1 │ merged 1 │ 4 of 50 starts today
+┌─ Needs you (7) ─┬────────────┬───────────────────────────────────────────────┬───────┬───────────────────────────────┐
+│ KIND            │ REF        │ TITLE                                         │   AGE │ NEXT STEP                     │
+├─────────────────┴────────────┴───────────────────────────────────────────────┴───────┴───────────────────────────────┤
+│ ◆ Decision        repo-a#38    Choose a cache layout                               ·   Answer on the ticket.         │
+│ ✕ Agent lost      repo-a#41    Sync the board twice                              16m   Resume it, or release the cl… │
+│ ✕ Agent failed    repo-a#40    Land the dashboard fix                             5m   Fix the cause and resume, or… │
+│ ▲ Stuck           repo-a#44    Board says review, no pull open                   30h   Open the ticket's timeline f… │
+│ ✕ CI failed       repo-b#5     Ship the quota tile                               50m   Fix the failing checks, then… │
+│ ‖ Limit blocked   repo-a#41    Sync the board twice                                ·   Free the limit or wait for t… │
+│ ▲ Doctor          deps:exam…   deps:example-tool                                   ·   install example-tool, then r… │
+│ why An Opt┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓1) cache … │
+├─ Running n┃needs --confirm: carries security                                                             ┃┬──────────┤
+│ STATUS    ┃                                                                                              ┃│ NOTE     │
+├───────────┃run korapy answer --confirm elsewhere; Enter never sends it                                   ┃┴──────────┤
+│ ✕ lost    ┃Pending: option 2 on repo-a#38                                                                ┃  weekly   │
+│ ● running ┃korapy answer repo-a#38 2 --confirm                                                           ┃  daily    │
+│ ● running ┃                                                                                              ┃ The tick… │
+│ ✕ failed  ┃Esc back y yank the command                                                                   ┃           │
+│           ┃Ticket URL: https://example.com/repo-a/38                                                     ┃           │
+│           ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38                                                ┃.          │
+└─ ○ 1 ended┃                                                                                              ┃───────────┘
+            ┗ Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━┛
+
+
+
+
+
+
+
+
+
+
+
+
+
+q quit Tab panes a agents j/k move Enter details y yank / search : command ? help

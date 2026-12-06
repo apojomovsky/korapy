@@ -440,9 +440,90 @@ pub const NEEDS_DECISION_LABEL: &str = "needs-decision";
 pub const NEED_GONE: &str = "this item is no longer listed";
 /// The prompt-row flash when `y` finds no URL to copy.
 pub const NOTHING_TO_YANK: &str = "nothing to yank: this item names no link";
+/// The Decision popup's discuss row text (the `d` key).
+pub const DISCUSS_IT: &str = "Discuss it";
+/// The Decision popup's own-answer row text (the `o` key).
+pub const OWN_ANSWER: &str = "My own answer";
+/// The confirm line after picking an option: `Enter` sends through
+/// `korapy answer`, `Esc` steps back to the rows.
+pub fn answer_confirm_line(reference: &str, number: usize) -> String {
+    format!("Answer {reference} with option {number}? Enter send, Esc back")
+}
+/// The confirm line before sending a typed answer.
+pub fn answer_send_confirm_line(reference: &str) -> String {
+    format!("Send answer on {reference}? Enter send, Esc back")
+}
+/// The toast once the ticket posts an option answer.
+pub fn toast_answered_option(reference: &str, number: usize) -> String {
+    format!("answered {reference} with option {number}")
+}
+/// The toast once a typed answer posts.
+pub fn toast_answered_text(reference: &str) -> String {
+    format!("answered {reference}")
+}
+/// The toast once a discuss question posts (the label stays, so the
+/// ticket still waits).
+pub fn toast_asked(reference: &str) -> String {
+    format!("asked on {reference}, still waiting")
+}
+/// The toast when the answer run exits nonzero.
+pub fn toast_answer_failed(code: i32) -> String {
+    format!("answer failed: exit {code}")
+}
+/// The toast when the nudge cannot be delivered: the answer stands
+/// and the loop picks it up on the next pass.
+pub const POSTED_NEXT_PASS: &str = "posted, the agent will pick it up on the next pass";
+/// The toast when the nudge lands on the waiting agent.
+pub const POSTED_NUDGED: &str = "posted, agent nudged";
+/// The draft line when opening a Decision restores kept text.
+pub const DRAFT_RESTORED: &str = "draft restored";
+/// The toast when a send fails and the typed text is kept.
+pub const DRAFT_KEPT: &str = "failed, draft kept";
+/// The words when the ref's repository has no configured tracker
+/// and the write is refused: nothing is silent, and `y` copies the
+/// URL so the maintainer can open the ticket.
+pub const CANNOT_ANSWER_HERE: &str = "cannot answer from here: open the ticket";
+/// The watcher line when the decision names a live agent row: the
+/// loop resumes the agent once the label leaves.
+pub const WATCH_LOOP: &str = "the loop resumes the agent";
+/// The watcher line when the decision's project is configured but
+/// no agent row runs on it: a coordinator reads the answer.
+pub const WATCH_COORD: &str = "a coordinator reads it";
+/// The watcher line when the decision's repository has no
+/// configured project: nothing on this host watches the answer.
+pub const WATCH_NONE: &str = "nothing watches this repository";
+/// The risky-label confirm title: the verb's `--confirm` reason,
+/// printed before any send is even built.
+pub fn risky_confirm_title(labels: &str) -> String {
+    format!("needs --confirm: carries {labels}")
+}
+/// The risky-label confirm body: why the dashboard never sends
+/// `--confirm` on its own.
+pub const RISKY_CONFIRM_BODY: &str = "run korapy answer --confirm elsewhere; Enter never sends it";
+/// The text-box hint while typing a discuss question or an answer.
+pub const ANSWER_BOX_HINT: &str = "Enter send Esc keep draft Alt-Enter newline";
+/// The discuss box title.
+pub const DISCUSS_TITLE: &str = "Discuss it: ask a question";
+/// The own-answer box title.
+pub const OWN_TITLE: &str = "My own answer";
+/// The saved-copy refusal: the answer flow never sends while the
+/// screen shows a saved copy, because the decision shown may
+/// already be answered or changed.
+pub fn answer_refused_saved(age: &str) -> String {
+    format!("not answering from a saved copy ({age}): refreshing first")
+}
+/// The dead-server refusal: names why and when the data was taken.
+pub fn answer_refused_down(age: &str) -> String {
+    format!("not answering: server down, showing data from {age}")
+}
+/// The stale-data refusal: live footer, but the data is older than
+/// the answer bound.
+pub fn answer_refused_stale(age: &str) -> String {
+    format!("not answering: data is {age} old, refetch first")
+}
 
 /// Split a ticket ref into its repo and number (`owner/repo#N`)
-/// on the last `#`: the shape `gh issue view` pastes. `None` when
+/// on the last `#`: the shape `korapy answer` takes. `None` when
 /// the ref names no ticket: a doctor finding names a tool, not a
 /// ticket, and an empty or numberless ref answers nothing.
 pub fn ticket_parts(reference: &str) -> Option<(&str, u64)> {
@@ -451,18 +532,6 @@ pub fn ticket_parts(reference: &str) -> Option<(&str, u64)> {
         return None;
     }
     Some((repo, number.parse::<u64>().ok()?))
-}
-
-/// The one command that answers a ticket: `gh issue view` with the
-/// number and `-R` repo, so the line works when pasted (a bare
-/// `owner/repo#N` is not valid `gh` syntax). `None` when the ref
-/// names no ticket: a doctor finding names a tool, not a ticket,
-/// and formatting a command around it would paste a failure, so
-/// the caller shows no Answer line instead. The ref rides through
-/// `render::clean` at the call site, never raw.
-pub fn answer_command(reference: &str) -> Option<String> {
-    let (repo, number) = ticket_parts(reference)?;
-    Some(format!("gh issue view {number} -R {repo}"))
 }
 
 /// The gate for a server-sent ticket URL: only `http://` and
@@ -964,7 +1033,26 @@ mod tests {
             goto_candidate_line("repo-a#41", "agent-a9"),
             NEED_GONE.to_string(),
             NOTHING_TO_YANK.to_string(),
-            answer_command("repo-a#38").expect("the fixture ref answers"),
+            answer_confirm_line("repo-a#38", 2),
+            answer_send_confirm_line("repo-a#38"),
+            toast_answered_option("repo-a#38", 2),
+            toast_answered_text("repo-a#38"),
+            toast_asked("repo-a#38"),
+            toast_answer_failed(3),
+            POSTED_NEXT_PASS.to_string(),
+            POSTED_NUDGED.to_string(),
+            DRAFT_RESTORED.to_string(),
+            DRAFT_KEPT.to_string(),
+            CANNOT_ANSWER_HERE.to_string(),
+            WATCH_LOOP.to_string(),
+            WATCH_COORD.to_string(),
+            WATCH_NONE.to_string(),
+            risky_confirm_title("security"),
+            RISKY_CONFIRM_BODY.to_string(),
+            ANSWER_BOX_HINT.to_string(),
+            answer_refused_saved("saved copy, 4m"),
+            answer_refused_down("40 s ago"),
+            answer_refused_stale("6m ago"),
             sent_line("#/t/repo-a/38"),
             copied_line(COPIED_THROUGH_TMUX, "#/t/repo-a/38"),
             DETAIL_TICKET_URL_LABEL.to_string(),
@@ -1074,11 +1162,32 @@ mod tests {
     }
 
     #[test]
-    fn the_answer_command_and_copy_lines_carry_the_url() {
+    fn the_answer_words_name_the_ref_and_number() {
         assert_eq!(
-            answer_command("repo-a#38").expect("the fixture ref answers"),
-            "gh issue view 38 -R repo-a"
+            answer_confirm_line("repo-a#38", 2),
+            "Answer repo-a#38 with option 2? Enter send, Esc back"
         );
+        assert_eq!(
+            answer_send_confirm_line("repo-a#38"),
+            "Send answer on repo-a#38? Enter send, Esc back"
+        );
+        assert_eq!(
+            toast_answered_option("repo-a#38", 2),
+            "answered repo-a#38 with option 2"
+        );
+        assert_eq!(toast_answered_text("repo-a#38"), "answered repo-a#38");
+        assert_eq!(
+            toast_asked("repo-a#38"),
+            "asked on repo-a#38, still waiting"
+        );
+        assert_eq!(toast_answer_failed(3), "answer failed: exit 3");
+        assert_eq!(
+            risky_confirm_title("security, money"),
+            "needs --confirm: carries security, money"
+        );
+        assert!(answer_refused_saved("saved copy, 4m").contains("refreshing first"));
+        assert!(answer_refused_down("40 s ago").contains("40 s ago"));
+        assert!(answer_refused_stale("6m ago").contains("refetch first"));
         assert_eq!(
             sent_line("#/t/repo-a/38"),
             "sent, unverified: #/t/repo-a/38"
@@ -1120,31 +1229,27 @@ mod tests {
     }
 
     #[test]
-    fn the_answer_command_pastes() {
-        // `gh` rejects a bare `owner/repo#N`, so the command splits
-        // the ref on the last `#`: a hyphenated repo and a nested
-        // owner both paste as `view <N> -R <repo>`.
+    fn the_ticket_ref_splits_on_the_last_hash() {
+        // A hyphenated repo and a nested owner both split on the
+        // last `#`, so the answer argv names the right ticket.
         assert_eq!(
-            answer_command("my-org/my-repo#12").expect("a hyphenated repo answers"),
-            "gh issue view 12 -R my-org/my-repo"
+            ticket_parts("my-org/my-repo#12"),
+            Some(("my-org/my-repo", 12))
         );
-        assert_eq!(
-            answer_command("org/team/repo#7").expect("a nested owner answers"),
-            "gh issue view 7 -R org/team/repo"
-        );
+        assert_eq!(ticket_parts("org/team/repo#7"), Some(("org/team/repo", 7)));
+        assert_eq!(ticket_parts("repo-a#38"), Some(("repo-a", 38)));
     }
 
     #[test]
-    fn the_answer_command_refuses_a_non_ticket_ref() {
-        // `gh issue view` rejects a bare `owner/repo#N`, and a
-        // doctor ref names a tool rather than a ticket: the one
+    fn the_ticket_ref_refuses_a_non_ticket_ref() {
+        // A doctor ref names a tool rather than a ticket: the one
         // caller gates on the returned `Option`, so a non-ticket
         // ref answers nothing instead of a pasted failure.
         for reference in ["deps:example-tool", "", "repo-a#", "repo-a#x", "#38"] {
             assert_eq!(
-                answer_command(reference),
+                ticket_parts(reference),
                 None,
-                "no command answers {reference:?}"
+                "no ticket parts in {reference:?}"
             );
         }
     }

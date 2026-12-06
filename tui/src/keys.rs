@@ -96,6 +96,15 @@ pub enum Action {
     Help,
     /// Pick a Decision option (`1`–`9` in the popup).
     PickOption,
+    /// Open the discuss box on a Decision (`d` in the popup).
+    Discuss,
+    /// Open the own-answer box on a Decision (`o` in the popup).
+    OwnAnswer,
+    /// Move the open box text to its confirm line (`Ctrl-Enter` in
+    /// the popup; `Enter` in the box does the same).
+    BoxConfirm,
+    /// Break the line in the open box (`Alt-Enter` in the popup).
+    BoxNewline,
 }
 
 /// One row of the key table.
@@ -310,8 +319,32 @@ pub const KEY_TABLE: &[KeyBinding] = &[
     KeyBinding {
         mode: Mode::Popup,
         key: "Enter",
-        help: "choose option / open agent view",
+        help: "choose / confirm / send",
         action: Action::Open,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "d",
+        help: "discuss it",
+        action: Action::Discuss,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "o",
+        help: "my own answer",
+        action: Action::OwnAnswer,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "Ctrl-Enter",
+        help: "confirm the box text",
+        action: Action::BoxConfirm,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "Alt-Enter",
+        help: "newline in the box",
+        action: Action::BoxNewline,
     },
     KeyBinding {
         mode: Mode::Popup,
@@ -370,13 +403,13 @@ pub const KEY_TABLE: &[KeyBinding] = &[
     KeyBinding {
         mode: Mode::Popup,
         key: "j",
-        help: "move option / scroll down",
+        help: "move row / scroll down",
         action: Action::MoveDown,
     },
     KeyBinding {
         mode: Mode::Popup,
         key: "k",
-        help: "move option / scroll up",
+        help: "move row / scroll up",
         action: Action::MoveUp,
     },
     KeyBinding {

@@ -52,8 +52,16 @@ pub struct Popup {
     pub agent_id: Option<String>,
     /// Body scroll offset in wrapped rows.
     pub scroll: usize,
-    /// The selected option index on a Decision.
+    /// The selected answer row on a Decision: an index into
+    /// [`answer_rows`] (every sent option, then discuss, then
+    /// own-answer), so the arrow keys reach every choice.
     pub option_idx: usize,
+    /// What the Decision answer flow is doing (ticket 1554).
+    pub answer_mode: AnswerMode,
+    /// The open text box buffer (discuss or own-answer).
+    pub answer_text: String,
+    /// The last open of this Decision restored a kept draft.
+    pub draft_restored: bool,
     /// Whether `?` shows help in place of the popup (`Esc` returns).
     pub help_in_popup: bool,
     /// Whether the gone toast already fired for this popup (so polls
@@ -109,8 +117,237 @@ pub const TOAST_ERR_TICKS: u8 = 4;
 
 /// The empty Log tab line until ticket 1568 feeds it.
 pub const NO_LOG_YET: &str = "no log yet";
-/// The Other option line on a Decision popup.
-pub const OTHER_LINE: &str = "Other";
+/// Labels that need an explicit `--confirm` before an answer lands:
+/// the Rust mirror of `answer.RISKY_LABELS` on the server, pinned by
+/// `tests/test_tui_contract.py`, so the popup's confirm screen and
+/// the verb refuse the same tickets.
+pub const RISKY_LABELS: [&str; 3] = ["security", "money", "public-interface"];
+/// Data older than this with a live footer still refuses to answer:
+/// the screen may have missed refetches behind a live-looking
+/// header, so the send waits for `r`. The answer-guard ticket owns
+/// this bound and may tighten it.
+pub const ANSWER_STALE_AFTER_S: u64 = 300;
+/// The minimum gap between picking an option and sending it: an
+/// `Enter` inside the window is the same reflex as the pick, not a
+/// second decision.
+pub const CHOOSE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What the Decision popup's answer flow is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AnswerMode {
+    /// Browsing the answer rows.
+    #[default]
+    Pick,
+    /// An option is picked: the confirm line shows, `Enter` sends.
+    Confirm {
+        /// The 1-based option number the confirm line names.
+        number: usize,
+    },
+    /// Typed text is ready: the confirm line shows, `Enter` sends.
+    ConfirmTyped {
+        /// Whether the text asks (`true`) or answers (`false`).
+        discuss: bool,
+    },
+    /// The ticket carries a risky label: the confirm screen prints
+    /// why instead of building a send. The dashboard never sends
+    /// `--confirm` on its own.
+    ConfirmRisky {
+        /// The risky labels in row order, as the screen prints them.
+        labels: Vec<String>,
+        /// The picked option number the screen names, when the send
+        /// that reached it picked one.
+        option: Option<usize>,
+        /// The typed text the screen names, when the send that
+        /// reached it typed one.
+        message: Option<String>,
+        /// Whether the pending send asks instead of answering.
+        discuss: bool,
+    },
+    /// A text box is open for a discuss question or an answer.
+    Edit {
+        /// Which box reads.
+        target: EditTarget,
+    },
+}
+
+/// Which text box the Decision popup has open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditTarget {
+    /// `d`: posts a question under its own marker and keeps
+    /// `needs-decision`, so the ticket still waits.
+    Discuss,
+    /// `o`: answers with free text.
+    Own,
+}
+
+/// One answer row in the pinned footer, in screen order: the sent
+/// options first, then the discuss and own-answer rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerRow {
+    /// A sent option by its 1-based number.
+    Option {
+        /// The written `Options:` block number this row answers with.
+        number: usize,
+    },
+    /// `d`: open the discuss box.
+    Discuss,
+    /// `o`: open the own-answer box.
+    Own,
+}
+
+/// The written `Options:` block numbers on a Decision item, for the
+/// answer rows: positive numbers only, in block order. Written
+/// numbers past `9` list with no key word; arrows and `Enter`
+/// still reach them. One function, so the key handler and the draw
+/// path can never disagree on which rows a Decision shows.
+pub fn decision_option_numbers(item: &NeedsYouItem) -> Vec<usize> {
+    item.options
+        .iter()
+        .filter_map(|opt| opt.number)
+        .filter(|number| *number >= 1)
+        .map(|number| number as usize)
+        .collect()
+}
+
+/// The answer rows for a Decision: every sent option number in
+/// order, then discuss, then own-answer. Empty options still list
+/// the two rows, so a label-sourced decision answers with text.
+pub fn answer_rows(option_numbers: &[usize]) -> Vec<AnswerRow> {
+    let mut rows: Vec<AnswerRow> = option_numbers
+        .iter()
+        .map(|number| AnswerRow::Option { number: *number })
+        .collect();
+    rows.push(AnswerRow::Discuss);
+    rows.push(AnswerRow::Own);
+    rows
+}
+
+/// The key word for one answer row: the digit for options `1`–`9`
+/// (`None` past `9`: arrows and `Enter` still reach those rows),
+/// `d` and `o` for the boxes.
+pub fn answer_row_key(row: &AnswerRow) -> Option<char> {
+    match row {
+        AnswerRow::Option { number } => {
+            if (1..=9).contains(number) {
+                char::from_digit(*number as u32, 10)
+            } else {
+                None
+            }
+        }
+        AnswerRow::Discuss => Some('d'),
+        AnswerRow::Own => Some('o'),
+    }
+}
+
+/// One numbered answer row: `1) text ★ recommended` (or
+/// `(recommended)` in ASCII), `d) Discuss it`, `o) My own answer`.
+/// Option text rides through `clean`, like the pre-flow lines did.
+/// A row past `9` prints its written number with no key word.
+pub fn answer_row_line(row: &AnswerRow, text: &str, recommended: bool, ascii: bool) -> String {
+    let clean_text = clean(text);
+    match row {
+        AnswerRow::Option { number } => {
+            let head = match answer_row_key(row) {
+                Some(key) => format!("{key})"),
+                None => format!("{number})"),
+            };
+            if recommended {
+                format!("{head} {clean_text} {}", recommended_mark(ascii))
+            } else {
+                format!("{head} {clean_text}")
+            }
+        }
+        AnswerRow::Discuss => format!("d) {}", crate::words::DISCUSS_IT),
+        AnswerRow::Own => format!("o) {}", crate::words::OWN_ANSWER),
+    }
+}
+
+/// The risky labels on a ticket, in row order and lowercased for the
+/// screen. Pure: the popup's confirm screen prints exactly these.
+pub fn risky_labels(labels: &[String]) -> Vec<String> {
+    labels
+        .iter()
+        .filter(|label| RISKY_LABELS.contains(&label.to_lowercase().as_str()))
+        .map(|label| label.to_lowercase())
+        .collect()
+}
+
+/// Whether the popup must show the risky confirm screen for these
+/// labels instead of building a send.
+pub fn is_risky(labels: &[String]) -> bool {
+    !risky_labels(labels).is_empty()
+}
+
+/// Why the answer flow refuses to send. The key handler and the
+/// `--plain` choices path both call [`answer_guard`], so the two
+/// can never disagree on when a send may go out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerRefusal {
+    /// The screen shows a saved copy: the decision shown may
+    /// already be answered or changed.
+    Saved {
+        /// The saved copy's age in seconds, for the sentence.
+        age_s: u64,
+    },
+    /// The server is down: names when the shown data was taken.
+    Down {
+        /// The shown data's age in seconds, for the sentence.
+        age_s: u64,
+    },
+    /// The footer reads live but the data is older than
+    /// [`ANSWER_STALE_AFTER_S`].
+    Stale {
+        /// The shown data's age in seconds, for the sentence.
+        age_s: u64,
+    },
+}
+
+/// Whether a send may go out: saved copies, dead servers and stale
+/// reads refuse with a visible sentence, everything else answers.
+/// One function for the key handler and the plain path alike.
+pub fn answer_guard(
+    is_saved: bool,
+    saved_age_s: u64,
+    down: bool,
+    age_s: u64,
+) -> Option<AnswerRefusal> {
+    if is_saved {
+        return Some(AnswerRefusal::Saved { age_s: saved_age_s });
+    }
+    if down {
+        return Some(AnswerRefusal::Down { age_s });
+    }
+    if age_s > ANSWER_STALE_AFTER_S {
+        return Some(AnswerRefusal::Stale { age_s });
+    }
+    None
+}
+
+/// Whether anything will act on an answer, for the watcher line:
+/// a live agent row means the loop resumes the agent; a configured
+/// project without one means a coordinator reads it; a decision
+/// from a repository with no configured project (`project` none)
+/// means nothing on this host watches the answer.
+pub fn watcher_word(has_agent: bool, project: Option<&str>) -> &'static str {
+    if has_agent {
+        crate::words::WATCH_LOOP
+    } else if project.is_some_and(|name| !name.is_empty()) {
+        crate::words::WATCH_COORD
+    } else {
+        crate::words::WATCH_NONE
+    }
+}
+
+/// Whether an `Enter` may send after an option pick: picks inside
+/// [`CHOOSE_DEBOUNCE`] of the pick are the same reflex, not a
+/// second decision. Pure over the two instants, so tests pin it
+/// with fake clocks.
+pub fn send_allowed(last_pick_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    match last_pick_at {
+        None => true,
+        Some(pick) => now.duration_since(pick) >= CHOOSE_DEBOUNCE,
+    }
+}
 /// The gone line when the item leaves Needs you (the popup stays open).
 pub const POPUP_GONE: &str = "This item left Needs you.";
 
@@ -417,6 +654,103 @@ mod tests {
     /// the joined value names the directory.
     fn home_path(dir: &str, user: &str, rest: &str) -> String {
         ["/", dir, "/", user, rest].join("")
+    }
+
+    #[test]
+    fn decision_option_numbers_keep_positive_block_order() {
+        use crate::model::{DecisionOption, NeedsYouItem};
+        let item = NeedsYouItem {
+            options: vec![
+                DecisionOption { number: Some(2), text: None, recommended: None },
+                DecisionOption { number: Some(0), text: None, recommended: None },
+                DecisionOption { number: Some(-1), text: None, recommended: None },
+                DecisionOption { number: None, text: None, recommended: None },
+                DecisionOption { number: Some(12), text: None, recommended: None },
+            ],
+            ..Default::default()
+        };
+        // Non-positive and missing numbers list no row: the send
+        // would refuse them, so the popup never offers them.
+        assert_eq!(decision_option_numbers(&item), vec![2, 12]);
+    }
+
+    #[test]
+    fn answer_rows_list_options_then_discuss_then_own() {
+        let rows = answer_rows(&[1, 2, 3]);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0], AnswerRow::Option { number: 1 });
+        assert_eq!(rows[3], AnswerRow::Discuss);
+        assert_eq!(rows[4], AnswerRow::Own);
+        // A label-sourced decision still answers with text.
+        assert_eq!(answer_rows(&[]), vec![AnswerRow::Discuss, AnswerRow::Own]);
+    }
+
+    #[test]
+    fn answer_row_keys_and_lines() {
+        assert_eq!(answer_row_key(&AnswerRow::Option { number: 2 }), Some('2'));
+        assert_eq!(answer_row_key(&AnswerRow::Option { number: 12 }), None);
+        assert_eq!(answer_row_key(&AnswerRow::Discuss), Some('d'));
+        assert_eq!(answer_row_key(&AnswerRow::Own), Some('o'));
+        let line = answer_row_line(&AnswerRow::Discuss, "", false, false);
+        assert_eq!(line, "d) Discuss it");
+        let line = answer_row_line(&AnswerRow::Own, "", false, true);
+        assert_eq!(line, "o) My own answer");
+        let line = answer_row_line(&AnswerRow::Option { number: 1 }, "ship", true, false);
+        assert!(line.starts_with("1) ship"), "got {line:?}");
+        assert!(line.contains("recommended"), "got {line:?}");
+    }
+
+    #[test]
+    fn risky_labels_match_the_verb_case_insensitively() {
+        assert!(risky_labels(&[]).is_empty());
+        assert_eq!(
+            risky_labels(&["needs-decision".to_string(), "Money".to_string()]),
+            vec!["money".to_string()]
+        );
+        assert!(is_risky(&["security".to_string()]));
+        assert!(!is_risky(&["needs-decision".to_string()]));
+    }
+
+    #[test]
+    fn guard_refuses_saved_down_and_stale() {
+        assert!(answer_guard(false, 0, false, 3).is_none());
+        assert_eq!(
+            answer_guard(true, 240, false, 3),
+            Some(AnswerRefusal::Saved { age_s: 240 })
+        );
+        assert_eq!(
+            answer_guard(false, 0, true, 60),
+            Some(AnswerRefusal::Down { age_s: 60 })
+        );
+        assert_eq!(
+            answer_guard(false, 0, false, ANSWER_STALE_AFTER_S + 1),
+            Some(AnswerRefusal::Stale {
+                age_s: ANSWER_STALE_AFTER_S + 1
+            })
+        );
+        assert!(answer_guard(false, 0, false, ANSWER_STALE_AFTER_S).is_none());
+    }
+
+    #[test]
+    fn watcher_words_name_who_acts() {
+        assert_eq!(watcher_word(true, Some("proj-a")), crate::words::WATCH_LOOP);
+        assert_eq!(
+            watcher_word(false, Some("proj-a")),
+            crate::words::WATCH_COORD
+        );
+        assert_eq!(watcher_word(false, None), crate::words::WATCH_NONE);
+        assert_eq!(watcher_word(false, Some("")), crate::words::WATCH_NONE);
+    }
+
+    #[test]
+    fn sends_inside_the_pick_window_are_the_same_reflex() {
+        use std::time::{Duration, Instant};
+        let pick = Instant::now();
+        assert!(send_allowed(None, pick));
+        assert!(!send_allowed(Some(pick), pick + Duration::from_millis(100)));
+        assert!(!send_allowed(Some(pick), pick + Duration::from_millis(249)));
+        assert!(send_allowed(Some(pick), pick + CHOOSE_DEBOUNCE));
+        assert!(send_allowed(Some(pick), pick + Duration::from_secs(2)));
     }
 
     #[test]
