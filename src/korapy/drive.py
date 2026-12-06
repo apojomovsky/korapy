@@ -11334,23 +11334,15 @@ def run_pass(
     `pacer-starvation` row reads. `unknown_streak_path` (None keeps
     no count, so a blind sensor stays fail-open exactly as before)
     persists the consecutive-blind-load count the load gate fails
-    closed on: the claiming pass records this pass's reading and a
-    plan pass never writes; `max_unknown_passes` (None reads the
+    closed on: the claiming pass records this pass's reading inside
+    the single-instance lock after the pause checks, so a paused or
+    lock-contended pass touches no streak state; a plan pass reads
+    the file and never writes; `max_unknown_passes` (None reads the
     `admission.max_unknown_passes` default) bounds the blind run the
     gate still starts through. Returns
     the exit code.
     """
     moment = time.time() if now is None else now
-    if unknown_streak_path is not None:
-        recorded = load_unknown_streak(unknown_streak_path)
-    else:
-        recorded = 0
-    unknown_passes = next_unknown_streak(recorded, load_per_cpu)
-    if unknown_streak_path is not None and not plan:
-        try:
-            save_unknown_streak(unknown_streak_path, unknown_passes)
-        except OSError as problem:
-            print(f"korapy drive: cannot record the load streak: {problem}", file=err)
     if hard_pause_path is not None:
         try:
             held = pause.hard_holds(hard_pause_path)
@@ -11406,6 +11398,11 @@ def run_pass(
         "pool": pool,
     }
     if plan:
+        if unknown_streak_path is not None:
+            recorded = load_unknown_streak(unknown_streak_path)
+        else:
+            recorded = 0
+        unknown_passes = next_unknown_streak(recorded, load_per_cpu)
         return _pass(
             store,
             out,
@@ -11440,6 +11437,18 @@ def run_pass(
         )
     try:
         with drive_lock(lock_path):
+            if unknown_streak_path is not None:
+                recorded = load_unknown_streak(unknown_streak_path)
+                unknown_passes = next_unknown_streak(recorded, load_per_cpu)
+                try:
+                    save_unknown_streak(unknown_streak_path, unknown_passes)
+                except OSError as problem:
+                    print(
+                        f"korapy drive: cannot record the load streak: {problem}",
+                        file=err,
+                    )
+            else:
+                unknown_passes = next_unknown_streak(0, load_per_cpu)
             return _launching_pass(
                 store,
                 out,
