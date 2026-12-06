@@ -284,25 +284,35 @@ def _session_runtime(ticket, session_path, sessions, want):
     """The runtime name resolving one session dir.
 
     Every dir keeps its recorded runtime, except a legacy ticket root
-    with no `runtime` file of its own: it prefers the newest
-    same-role leaf's usable record (see `_inherited_runtime`), but
-    only when that adapter actually has an activity file in the
-    root, so a mixed-adapter history cannot point the root at the
-    wrong stream; otherwise the first known adapter with a file in
-    the root wins, and with no file at all the session's own default
-    stands and the usual skip applies.
+    with no `runtime` file of its own: the root can hold one stream
+    per adapter (a stale stream from one generation, the resumed
+    run's from another), so every known adapter's activity file in
+    the root is compared by modification time and the newest file's
+    adapter wins; the newest same-role leaf's usable record (see
+    `_inherited_runtime`) only breaks ties, so a mixed-adapter
+    history cannot point the root at a stale stream. With no file at
+    all the session's own default stands and the usual skip applies.
     """
     if session_path == ticket and runtimes.recorded_or_none(ticket) is None:
         inherited = _inherited_runtime(ticket, sessions, want)
         names = ([inherited] if inherited else []) + [
             name for name in runtimes.NAMES if name != inherited
         ]
+        best = None
         for name in names:
             try:
-                if runtimes.get(name).activity_file(ticket) is not None:
-                    return name
+                target = runtimes.get(name).activity_file(ticket)
             except OSError:
                 continue
+            if target is None:
+                continue
+            mtime = _activity_mtime(target)
+            if mtime is None:
+                continue
+            if best is None or mtime > best[0]:
+                best = (mtime, name)
+        if best is not None:
+            return best[1]
         return inherited or runtimes.recorded(session_path)
     return runtimes.recorded(session_path)
 

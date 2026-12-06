@@ -1004,6 +1004,26 @@ class PeekLiveSession(unittest.TestCase):
         self.assertEqual(got["state"], "ready")
         self.assertEqual([row["text"] for row in got["lines"]], ["live run"])
 
+    def test_a_mixed_root_reads_the_newest_stream_not_the_inherited_one(self):
+        stale = self.leaf("worker-0")
+        self.write_log(stale, muse_line("run.output.delta", {"text": "stale run"}) + "\n", self.OLD)
+        other = self.leaf("worker-1", runtime="omp")
+        handle = os.path.join(other, "session-1.jsonl")
+        with open(handle, "w", encoding="utf-8") as stream:
+            stream.write(omp_line("other run") + "\n")
+        os.utime(handle, (self.OLD, self.OLD))
+        ticket = self.ticket()
+        os.makedirs(ticket, exist_ok=True)
+        stale_handle = os.path.join(ticket, "session-1.jsonl")
+        with open(stale_handle, "w", encoding="utf-8") as stream:
+            stream.write(omp_line("stale root run") + "\n")
+        os.utime(stale_handle, (self.OLD, self.OLD))
+        self.write_log(ticket, muse_line("run.output.delta", {"text": "live run"}) + "\n", self.NEW)
+        self.assertFalse(os.path.exists(os.path.join(ticket, "runtime")))
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["live run"])
+
     def test_a_damaged_legacy_role_record_still_reads_the_healthy_leaf(self):
         healthy = self.leaf("worker-0")
         self.write_log(
