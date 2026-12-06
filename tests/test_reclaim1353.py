@@ -661,6 +661,27 @@ class WorktreeSweepTest(unittest.TestCase):
         self.assertEqual(removed, [])
         self.assertIn((path, "live units unreadable"), outcome.kept)
 
+    def test_planned_dangling_row_removed_when_live_unreadable(self):
+        ops = self.write_ops()
+        path = os.path.join(ops, "main", ".worktrees", "leftover-dir")
+        os.makedirs(path, exist_ok=True)
+        plan = gc.Plan(
+            repo="clone",
+            base="main",
+            base_ok=True,
+            root=os.path.dirname(path),
+            audits=[],
+            dangling=[gc.DanglingRow(path, True, "empty directory")],
+        )
+        outcome, removed = self.sweep(
+            ops,
+            gc_plan=lambda clone, **kwargs: plan,
+            pr_index_fn=lambda clone: ({}, None),
+            git_run=lambda args, cwd: None,
+            live=None,
+        )
+        self.assertIn(path, removed)
+
     def test_unpushed_merged_worktree_is_kept_with_its_reason(self):
         ops = self.write_ops()
         path = self.wt_path(ops)
