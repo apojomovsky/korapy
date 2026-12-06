@@ -697,7 +697,10 @@ fn wrap_detail_line(line: &str, width: u16, ascii: bool) -> Vec<String> {
                     let mut cut = String::new();
                     let mut used = 0usize;
                     for ch in rest.chars() {
-                        let cell = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+                        // No `max(1)`: the cut fills by the same
+                        // display-width ruler the word measured with,
+                        // so a combining mark never steals a column.
+                        let cell = UnicodeWidthChar::width(ch).unwrap_or(0);
                         if !cut.is_empty() && used + cell > room {
                             break;
                         }
@@ -2344,7 +2347,11 @@ fn paint_resolved(
     let mut at = 0usize;
     cols.push(0);
     for ch in &chars {
-        at += UnicodeWidthChar::width(*ch).unwrap_or(0).max(1);
+        // No `max(1)`: a combining mark rides its base with no
+        // column of its own, exactly like the display-width ruler
+        // the spans were measured with, so a boundary after a mark
+        // paints its own column instead of one off.
+        at += UnicodeWidthChar::width(*ch).unwrap_or(0);
         cols.push(at);
     }
     for (start, end, style) in spans {
@@ -3982,6 +3989,54 @@ mod tests {
             wrap_detail_line("ab", 1, false),
             vec!["a".to_string(), "b".to_string()],
             "at one column a word splits across rows with no room to mark"
+        );
+    }
+
+    #[test]
+    fn detail_wrap_counts_a_combining_mark_as_zero_columns() {
+        // `e` plus U+0301 rides one display column: the cut fills
+        // by the ruler, so the mark never steals a column from the
+        // room the way a per-char `max(1)` count would.
+        assert_eq!(crate::table::display_width("ae\u{301}bcd"), 5);
+        assert_eq!(
+            wrap_detail_line("ae\u{301}bcd", 4, false),
+            vec!["ae\u{301}b…".to_string(), "cd".to_string()]
+        );
+    }
+
+    #[test]
+    fn tone_spans_count_a_combining_mark_as_zero_columns() {
+        use ratatui::style::Color;
+        // Display columns: `a` one, `e` plus U+0301 one, `b` one.
+        let text = "ae\u{301}b";
+        assert_eq!(crate::table::display_width(text), 3);
+        let base = Style::default();
+        let tone = Style::default().fg(Color::Red);
+        // The span covers the whole measured width: columns 0..3
+        // hold every character including the mark riding its base.
+        // A per-char `max(1)` count shifts the mark's followers one
+        // column right, so the trailing `b` keeps the base style.
+        let mut terminal = backend(8, 1);
+        terminal
+            .draw(|frame| {
+                paint_resolved(frame.buffer_mut(), 0, 0, text, base, &[(0, 3, tone)]);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        assert_eq!(
+            buffer[(0, 0)].fg,
+            Color::Red,
+            "the span paints the first column"
+        );
+        assert_eq!(
+            buffer[(2, 0)].fg,
+            Color::Red,
+            "the span paints the column after a combining mark"
+        );
+        assert_ne!(
+            buffer[(3, 0)].fg,
+            Color::Red,
+            "the span paints nothing past the measured width"
         );
     }
 
