@@ -236,9 +236,9 @@ Observed overlap. When two live branches begin to edit the same
 hunks, the later one is told to integrate the earlier one's branch
 now. Because worktrees share one object store the later agent merges
 the other local branch directly (`git merge --no-ff
-<earlier-branch>`), with no fetch and no remote round trip, so the
-stack always lands as a merge commit even when the later branch is
-strictly behind: a fast-forward would leave the unwind below without
+<earlier-branch>`), with no fetch and no remote round trip, so a
+strictly-behind stack still lands as a merge commit: a fast-forward
+would leave the unwind below without
 the stack-merge commit its replay range anchors on. The ship order is
 made explicit at
 the same time through a separate `ships_after` edge stored beside the
