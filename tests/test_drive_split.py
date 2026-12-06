@@ -64,6 +64,7 @@ DRIVESTATE_NAMES = (
 #: Every per-project map name living in `repomaps`, re-exported by `drive`.
 REPOMAPS_NAMES = (
     "production_repo_maps",
+    "resolved_entries",
     "is_project_maps",
     "tracker_key",
     "project_tracker_key",
@@ -151,6 +152,19 @@ class DriveSplitTest(unittest.TestCase):
         for name in REPOMAPS_NAMES:
             with self.subTest(name=name):
                 self.assertIs(getattr(drive, name), getattr(repomaps, name))
+
+    def test_drive_uses_the_bare_resolved_entries_spelling(self):
+        tree = ast.parse((SRC / "drive.py").read_text(encoding="utf-8"))
+        hits = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "repomaps"
+            and node.func.attr == "resolved_entries"
+        ]
+        self.assertEqual(hits, [])
 
     def test_repomaps_takes_the_public_git_runner(self):
         from korapy import syncli

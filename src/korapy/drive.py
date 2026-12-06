@@ -2969,7 +2969,7 @@ def shared_hold_label_problem(registered, git, *, resolved=None) -> str | None:
                 return None
         else:
             try:
-                entries = repomaps.resolved_entries(resolved, project.root)
+                entries = resolved_entries(resolved, project.root)
             except settings.SettingsError as err:
                 return str(err)
         for name, (tracker_repo, _ops) in entries.items():
@@ -3900,7 +3900,7 @@ def production_operators(registered, git, *, resolved=None):
                 return None, problem
         else:
             try:
-                entries = repomaps.resolved_entries(resolved, project.root)
+                entries = resolved_entries(resolved, project.root)
             except settings.SettingsError as err:
                 return None, str(err)
         for name, (tracker_repo, ops) in entries.items():
@@ -6102,7 +6102,7 @@ def driven_repos(project, *, resolved=None, git=None):
     against a guess. A root with no entries drives nothing.
     """
     if resolved is not None:
-        entries = repomaps.resolved_entries(resolved, project.root)
+        entries = resolved_entries(resolved, project.root)
         return frozenset(tracker for _name, (tracker, _ops) in entries.items())
     runner = syncli.git if git is None else git
     return frozenset(syncli.root_short_map(project.root, runner).values())
