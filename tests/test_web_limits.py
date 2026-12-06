@@ -403,12 +403,14 @@ class SlotsSentence(unittest.TestCase):
 
 
 class ReservedTickAgreement(unittest.TestCase):
-    """The reserved-share tick predicate lives twice, so the twins must agree.
+    """The reserved-share tick has one resolver, never twins.
 
-    `_tick_drawable` in `korapy.limits` drives the slots sentence's tick
-    suffix while `reservedShare` in `next/app.js` drives whether each bar
-    draws its tick. The sentence promises a tick exactly when a bar draws
-    one: finite non-negative shares over a positive total on either bar.
+    `_slot_ticks` in `korapy.limits` computes the tick behind each bar
+    and drives both the slots sentence's tick suffix and the
+    `cpu_tick`/`mem_tick` payload the bars draw, so the sentence and
+    the ticks agree by construction: finite non-negative shares over a
+    positive total on either bar. `next/app.js` carries no predicate of
+    its own.
     """
 
     def drawable(self, cpu=None, ncpu=4, mem=None, total=7812.5):
@@ -453,22 +455,47 @@ class ReservedTickAgreement(unittest.TestCase):
         ):
             self.assertFalse(limits._tick_drawable(resources), resources)
 
-    def test_reserved_share_body_is_pinned(self):
+    def test_slots_carry_the_reserved_ticks(self):
+        doc = section()
+        self.assertEqual(doc["slots"]["cpu_tick"], 25.0)
+        self.assertEqual(doc["slots"]["mem_tick"], 26.214399999999998)
+
+    def test_overcommitted_share_still_draws(self):
+        made = resources_with()
+        made["charged"] = {"cpu_m": 5000, "memory_mb": 2048}
+        doc = section(resources=made)
+        self.assertEqual(doc["slots"]["cpu_tick"], 125.0)
+        self.assertIn(RESERVED, doc["slots"]["so_what"])
+
+    def test_tick_sentence_matches_the_payload_ticks(self):
+        shaped = resources_with()
+        unshaped = {"pressure": None, "charged": None}
+        zero_total = resources_with()
+        zero_total["pressure"] = dict(zero_total["pressure"], mem_total_mb=0)
+        missing_charges = resources_with()
+        missing_charges["charged"] = None
+        missing_charges["host_budget"] = None
+        negative_cpu = resources_with()
+        negative_cpu["charged"] = {"cpu_m": -5}
+        negative_mem = resources_with()
+        negative_mem["charged"] = {"memory_mb": -5}
+        for made in (shaped, unshaped, zero_total, missing_charges, negative_cpu, negative_mem):
+            doc = section(resources=made)
+            sentence = doc["slots"]["so_what"] or ""
+            ticks = (doc["slots"]["cpu_tick"], doc["slots"]["mem_tick"])
+            self.assertEqual(RESERVED in sentence, any(tick is not None for tick in ticks), made)
+
+    def test_no_second_tick_predicate_in_js(self):
+        app = next_text("app.js")
+        self.assertNotIn("reservedShare", app)
+
+    def test_slots_card_draws_ticks_from_the_payload(self):
         from tests.test_web_next import function_body
 
-        app = next_text("app.js")
-        self.assertIn("Number.isFinite", function_body(app, "numberOrNull"))
-        self.assertEqual(
-            function_body(app, "reservedShare"),
-            "function reservedShare(charged, total) {\n"
-            "  const part = numberOrNull(charged);\n"
-            "  const whole = numberOrNull(total);\n"
-            "  if (part === null || whole === null || whole <= 0 || part < 0) {\n"
-            "    return null;\n"
-            "  }\n"
-            "  return (part / whole) * 100;\n"
-            "}",
-        )
+        body = function_body(next_text("app.js"), "renderSlotsCard")
+        self.assertIn("cpu_tick", body)
+        self.assertIn("mem_tick", body)
+        self.assertNotIn("reservedShare", body)
 
 
 class ChipCardAgreement(unittest.TestCase):
@@ -923,11 +950,16 @@ class LimitsContract(ServeCase):
             doc["provider"]["so_what"] is None or isinstance(doc["provider"]["so_what"], str)
         )
         self.assertIsInstance(doc["provider"]["low_pct"], (int, float))
-        for card in ("github", "slots", "disk"):
+        for card in ("github", "disk"):
             self.assertEqual(set(doc[card]), {"so_what"}, card)
             self.assertTrue(
                 doc[card]["so_what"] is None or isinstance(doc[card]["so_what"], str), card
             )
+        self.assertEqual(set(doc["slots"]), {"so_what", "cpu_tick", "mem_tick"})
+        self.assertTrue(doc["slots"]["so_what"] is None or isinstance(doc["slots"]["so_what"], str))
+        for tick in ("cpu_tick", "mem_tick"):
+            value = doc["slots"][tick]
+            self.assertTrue(value is None or isinstance(value, (int, float)), tick)
 
     def test_quota_windows_may_be_null_at_every_level(self):
         found = quota_view()
@@ -1051,8 +1083,9 @@ class LimitsFallback(unittest.TestCase):
             setattr(korapy, "limits", saved_attr)
         self.assertEqual(doc["verdict"], [])
         self.assertEqual(doc["provider"], {"so_what": None, "low_pct": quota.DEFAULT_LOW_PCT})
-        for card in ("github", "slots", "disk"):
+        for card in ("github", "disk"):
             self.assertEqual(doc[card], {"so_what": None}, card)
+        self.assertEqual(doc["slots"], {"so_what": None, "cpu_tick": None, "mem_tick": None})
 
 
 class FixtureLimits(unittest.TestCase):

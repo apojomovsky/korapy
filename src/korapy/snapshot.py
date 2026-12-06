@@ -933,7 +933,7 @@ def build(
             "verdict": [],
             "provider": {"so_what": None, "low_pct": line},
             "github": {"so_what": None},
-            "slots": {"so_what": None},
+            "slots": {"so_what": None, "cpu_tick": None, "mem_tick": None},
             "disk": {"so_what": None},
         }
     if isinstance(agents, list):
