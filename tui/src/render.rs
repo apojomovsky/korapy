@@ -816,6 +816,18 @@ fn popup_tabs(active: popup::PopupTab, ascii: bool) -> String {
     )
 }
 
+/// Whether a post is in flight for the ticket the popup shows: the
+/// chrome and the pinned lines say sending instead of sitting on the
+/// stale confirm words. One helper, so the two never disagree.
+fn answer_sending_for(app: &App, pop: &popup::Popup) -> bool {
+    let shown = popup::popup_item(app.snapshot.as_ref(), pop).and_then(|item| item.ref_);
+    app.answer_inflight.as_ref().is_some_and(|pending| {
+        shown
+            .as_deref()
+            .is_some_and(|reference| reference == pending.reference)
+    })
+}
+
 /// The popup title, tabs and bottom keys for one popup.
 fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
     let pop = match app.popup.as_ref() {
@@ -847,24 +859,38 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
     // an agent popup; on a Decision the rows choose, the confirm
     // line sends, the box confirms and the risky screen never
     // sends. The generic popup keeps its shipped line.
+    //
+    // Two modes read their own keys: with a text box open `q` and
+    // `?` type into it, so the line names the box verbs instead of
+    // close and help; while a post is in flight `Enter` is debounced
+    // to the same send, so the line drops the send pair.
+    let sending = answer_sending_for(app, pop);
     let keys = if pop.kind == popup::PopupKind::Agent {
         "Enter open agent  y yank  Esc back  q close  ? help".to_string()
     } else if pop.kind == popup::PopupKind::Decision {
         match &pop.answer_mode {
             popup::AnswerMode::Confirm { .. } => {
-                "Enter send  m note  Esc back  y yank  q close  ? help".to_string()
+                if sending {
+                    "m note  Esc back  y yank  q close  ? help".to_string()
+                } else {
+                    "Enter send  m note  Esc back  y yank  q close  ? help".to_string()
+                }
             }
             popup::AnswerMode::ConfirmTyped { .. } => {
-                "Enter send  Esc back  y yank  q close  ? help".to_string()
+                if sending {
+                    "Esc back  y yank  q close  ? help".to_string()
+                } else {
+                    "Enter send  Esc back  y yank  q close  ? help".to_string()
+                }
             }
             popup::AnswerMode::ConfirmRisky { .. } => {
                 "y yank command  Esc back  q close  ? help".to_string()
             }
             popup::AnswerMode::Edit { target } => match target {
                 popup::EditTarget::Note { .. } => {
-                    "Enter keep  Esc back  q close  ? help".to_string()
+                    "Enter keep  Esc back  Alt-Enter newline".to_string()
                 }
-                _ => "Enter confirm  Esc keep draft  q close  ? help".to_string(),
+                _ => "Enter confirm  Esc keep draft  Alt-Enter newline".to_string(),
             },
             popup::AnswerMode::Pick => {
                 "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help".to_string()
@@ -1579,11 +1605,7 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                 // instead of sitting on the stale confirm line: the
                 // send runs on a worker thread and the fold reports
                 // it.
-                if app.answer_inflight.as_ref().is_some_and(|pending| {
-                    item.ref_
-                        .as_deref()
-                        .is_some_and(|shown| shown == pending.reference)
-                }) {
+                if answer_sending_for(app, pop) {
                     pinned.push(words::ANSWER_SENDING.to_string());
                 }
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
@@ -5726,6 +5748,83 @@ mod tests {
         check_screen(name, &out);
     }
 
+    /// One popup chrome line after driving keys: the same fixture
+    /// and popup open as the answer screens use.
+    fn chrome_keys_for(keys: &[&str]) -> String {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        for pressed in keys {
+            crate::app::update(&mut app, key(pressed));
+        }
+        popup_chrome(&app, false).2
+    }
+
+    /// The popup chrome names what each mode's keys do: with a text
+    /// box open `q` and `?` type into it, so the line carries no
+    /// close or help pair; while a post is in flight `Enter` is
+    /// debounced to the same send, so the line carries no send pair.
+    #[test]
+    fn popup_chrome_names_each_modes_keys() {
+        let confirm = chrome_keys_for(&["1"]);
+        assert!(
+            confirm.contains("Enter send"),
+            "the idle confirm sends, got {confirm:?}"
+        );
+        let typed = chrome_keys_for(&["o", "h", "i", "Enter"]);
+        assert!(
+            typed.contains("Enter send"),
+            "the idle typed confirm sends, got {typed:?}"
+        );
+        let sending = chrome_keys_for(&["1", "Enter"]);
+        assert!(
+            !sending.contains("Enter send"),
+            "no send pair while in flight, got {sending:?}"
+        );
+        assert!(
+            sending.contains("Esc back"),
+            "the flight still steps back, got {sending:?}"
+        );
+        let sending_typed = chrome_keys_for(&["o", "h", "i", "Enter", "Enter"]);
+        assert!(
+            !sending_typed.contains("Enter send"),
+            "no send pair on a typed flight, got {sending_typed:?}"
+        );
+        let edit = chrome_keys_for(&["o"]);
+        for pair in ["q close", "? help"] {
+            assert!(
+                !edit.contains(pair),
+                "no {pair:?} with the box open, got {edit:?}"
+            );
+        }
+        assert!(
+            edit.contains("Alt-Enter newline"),
+            "the box names its newline, got {edit:?}"
+        );
+        let note = chrome_keys_for(&["1", "m"]);
+        for pair in ["q close", "? help"] {
+            assert!(
+                !note.contains(pair),
+                "no {pair:?} with the note box open, got {note:?}"
+            );
+        }
+        assert!(
+            note.contains("Alt-Enter newline"),
+            "the note box names its newline, got {note:?}"
+        );
+    }
+
     /// The answer-flow screens: the confirm line, the text box, the
     /// risky confirm screen and the posted and failed toasts at
     /// 120x40, 80x24 and 60x20, pinned under `tests/screens/`.
@@ -5770,7 +5869,12 @@ mod tests {
                 &["o", "h", "i"],
                 None,
                 &format!("answer-box-{size}.txt"),
-                &["My own answer", "hi", "Enter confirm Esc keep draft"],
+                &[
+                    "My own answer",
+                    "hi",
+                    "Enter confirm Esc keep draft",
+                    "Alt-Enter newline",
+                ],
             );
             // The note box names its option and keeps its words on
             // the confirm line.
@@ -5781,7 +5885,12 @@ mod tests {
                 &["1", "m", "h", "i"],
                 None,
                 &format!("answer-note-{size}.txt"),
-                &["Note on option 1", "hi", "Enter keep Esc back"],
+                &[
+                    "Note on option 1",
+                    "hi",
+                    "Enter keep Esc back",
+                    "Alt-Enter newline",
+                ],
             );
             // The typed confirm echoes the first line being sent.
             answer_screen(
@@ -5812,7 +5921,7 @@ mod tests {
                 &["1", "Enter"],
                 None,
                 &format!("answer-sending-{size}.txt"),
-                &["sending..."],
+                &["sending...", "m note  Esc back  y yank"],
             );
             // The risky ticket prints why and the exact command.
             answer_screen(
