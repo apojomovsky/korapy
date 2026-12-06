@@ -963,6 +963,18 @@ class SectionErrors(unittest.TestCase):
         doc = doc_of()
         self.assertNotIn("stale_s", doc["fleet_header"])
 
+    def test_ops_root_rides_the_header_when_given(self):
+        doc = doc_of(ops_root="/srv/ops")
+        self.assertEqual(doc["fleet_header"]["ops_root"], "/srv/ops")
+
+    def test_ops_root_key_is_absent_by_default(self):
+        doc = doc_of()
+        self.assertNotIn("ops_root", doc["fleet_header"])
+
+    def test_ops_root_never_lands_on_an_errored_header(self):
+        doc = doc_of(registry_view=OSError("agents dir gone"), ops_root="/srv/ops")
+        self.assertEqual(doc["fleet_header"], {"error": "agents dir gone"})
+
     def test_unusable_quiet_bound_stamps_and_reads_the_registry_default(self):
         rows = view((entry("q1", age=700), "live"))
         doc = doc_of(registry_view=rows, stale_s="soon")

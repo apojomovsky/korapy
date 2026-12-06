@@ -722,6 +722,7 @@ def build(
     projects_view=None,
     quota_low_pct=None,
     unit_trees=None,
+    ops_root=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -777,6 +778,9 @@ def build(
     the registry state agree. `unit_trees` maps unit names to
     their `units.tree_table` readings for the rows' command facts; None
     reads every row heartbeat-only, exactly as before.
+    `ops_root` is the ops root the server serves from, stamped on the
+    fleet header so senders can scope their writes to it; None leaves
+    the key absent, like an older server.
     `projects_view` is the list `collect_kwargs` builds from
     `projects.project_modes`, or the exception collecting it raised;
     None reads the section as not collected. `quota_low_pct` is the
@@ -819,6 +823,8 @@ def build(
                 header["now_iso"] = "unknown"
             if stale_s is not None:
                 header["stale_s"] = bound
+            if ops_root is not None:
+                header["ops_root"] = ops_root
     if isinstance(quota_view, Exception):
         quota = _section_error(quota_view)
     else:
@@ -1347,7 +1353,8 @@ def collect_kwargs() -> dict:
         units,
     )
 
-    resolved = settings.load(root=_settings_root(os.getcwd()))
+    ops_root = _settings_root(os.getcwd())
+    resolved = settings.load(root=ops_root)
     cfg = registry.config(resolved)
     plain = {
         "admission.total_cap": resolved["admission.total_cap"],
@@ -1535,6 +1542,7 @@ def collect_kwargs() -> dict:
         "stale_s": cfg["stale_s"],
         "quota_low_pct": low_pct,
         "unit_trees": unit_trees,
+        "ops_root": ops_root,
     }
 
 

@@ -45,7 +45,10 @@ def cmd_answer(args, *, tracker_factory=None, direct_tracker=None) -> int:
     from korapy import tracker as iface
     from korapy.github import gh
 
-    root = settings.find_root(os.getcwd())
+    if args.root and not os.path.isfile(os.path.join(args.root, settings.PROJECT_FILE)):
+        _err(f"no {settings.PROJECT_FILE} in --root {args.root}")
+        return USAGE
+    root = args.root or settings.find_root(os.getcwd())
     if root is None:
         _err("korapy answer needs an ops root (korapy.toml): no korapy.toml upward")
         return USAGE
@@ -161,6 +164,9 @@ def _add_flags(p) -> None:
         "--discuss",
         action="store_true",
         help="post a question without removing needs-decision",
+    )
+    p.add_argument(
+        "--root", default=None, help="the ops root (default: nearest korapy.toml upward)"
     )
     p.set_defaults(func=cmd_answer)
 

@@ -59,7 +59,8 @@ and `Peek` tabs (`L` jumps straight to `Log`); `j` / `k` / `g` /
 `G` / `Ctrl-d` / `Ctrl-u` move the answer row or scroll, `1`–`9`
 pick an option, `d` opens the discuss box, `o` the own-answer box
 and `Enter` chooses (the confirm line sends through
-`korapy answer`, opening the full agent view on an agent popup),
+`korapy answer` scoped with `--root` to the snapshot header's ops
+root, opening the full agent view on an agent popup),
 `m` on the confirm line adds a note to the pick,
 `y` yanks the URL and `Y` the reference, `r`
 refetches (snapshot, peek and timeline), `?`

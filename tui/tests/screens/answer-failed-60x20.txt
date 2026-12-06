@@ -13,8 +13,8 @@ p┃Project: proj-a                                         ┃…
 ├┃d) Discuss it                                           ┃┤
 │┃o) My own answer                                        ┃│
 └┃a coordinator reads it                                  ┃┘
-┌┃Answer repo-a#38 with option 1? E┌───────────────────────┐
-│┃Ticket URL: https://example.com/r│answer failed: exit 3  │
-├┃Dashboard: http://127.0.0.1:8420/└───────────────────────┘
+┌┃Answer repo-┌────────────────────────────────────────────┐
+│┃Ticket URL: │answer failed: exit 3: tracker unreachable  │
+├┃Dashboard: h└────────────────────────────────────────────┘
 └┗ Enter send  m note  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘
 q Tab a j/k Enter y za / : r ?

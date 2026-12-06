@@ -460,6 +460,7 @@ class CliTest(unittest.TestCase):
             "message": None,
             "confirm": False,
             "discuss": False,
+            "root": None,
         }
         base.update(over)
         return argparse.Namespace(**base)
@@ -618,3 +619,30 @@ class CliTest(unittest.TestCase):
             code = answercli.cmd_answer(self.args(option="1"), tracker_factory=factory)
         self.assertEqual(code, 0)
         self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+    def test_root_flag_answers_from_a_directory_without_korapy_toml(self):
+        bare = tempfile.TemporaryDirectory()
+        self.addCleanup(bare.cleanup)
+        here = os.getcwd()
+        os.chdir(bare.name)
+        self.addCleanup(os.chdir, here)
+        code, out, _ = self.run_answer(self.args(option="2", root=self.root))
+        self.assertEqual(code, 0)
+        self.assertIn("answered", out)
+
+    def test_root_flag_without_korapy_toml_is_usage(self):
+        bare = tempfile.TemporaryDirectory()
+        self.addCleanup(bare.cleanup)
+        code, _, err = self.run_answer(self.args(option="2", root=bare.name))
+        self.assertEqual(code, 4)
+        self.assertIn("--root", err)
+
+    def test_no_ops_root_upward_is_usage(self):
+        bare = tempfile.TemporaryDirectory()
+        self.addCleanup(bare.cleanup)
+        here = os.getcwd()
+        os.chdir(bare.name)
+        self.addCleanup(os.chdir, here)
+        code, _, err = self.run_answer(self.args(option="2"))
+        self.assertEqual(code, 4)
+        self.assertIn("needs an ops root", err)

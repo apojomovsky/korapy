@@ -6231,7 +6231,7 @@ mod tests {
                 &["1", "Enter"],
                 Some(refused()),
                 &format!("answer-failed-{size}.txt"),
-                &["answer failed: exit 3"],
+                &["answer failed: exit 3: tracker unreachable"],
             );
             // A refused typed send names its cause and keeps the
             // draft.
@@ -6242,7 +6242,7 @@ mod tests {
                 &["o", "x", "Enter", "Enter"],
                 Some(refused()),
                 &format!("answer-kept-{size}.txt"),
-                &["failed, draft kept (exit 3)"],
+                &["failed, draft kept (exit 3: tracker unreachable)"],
             );
         }
     }

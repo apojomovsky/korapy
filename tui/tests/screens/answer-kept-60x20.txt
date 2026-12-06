@@ -13,8 +13,8 @@ p┃Project: proj-a                                         ┃…
 ├┃d) Discuss it                                           ┃┤
 │┃o) My own answer                                        ┃│
 └┃a coordinator reads it                                  ┃┘
-┌┃Send answer on repo-a#38 "x┌─────────────────────────────┐
-│┃Ticket URL: https://example│failed, draft kept (exit 3)  │
-├┃Dashboard: http://127.0.0.1└─────────────────────────────┘
+┌┃Send a┌──────────────────────────────────────────────────┐
+│┃Ticket│failed, draft kept (exit 3: tracker unreachable)  │
+├┃Dashbo└──────────────────────────────────────────────────┘
 └┗ Enter send  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘
 q Tab a j/k Enter y za / : r ?
