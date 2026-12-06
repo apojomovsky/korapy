@@ -1,5 +1,7 @@
-{"payload_type": "run.lifecycle.started", "payload": {"prompt": "Continue the migration."}, "sequence": 101}
+{"payload_type": "run.lifecycle.started", "payload": {"prompt": "Continue the migration.", "session_id": "sess-0101"}, "sequence": 101}
 {"payload_type": "run.output.delta", "payload": {"text": "Picking up where the previous run stopped."}, "sequence": 102}
-{"payload_type": "tool.result", "payload": {"call_id": "call-0000000101", "correlation_facts": {"outcome": "success", "tool_name": "subagent_spawn"}, "kind": "tool_result", "text": "{\"status\": \"accepted\", \"count\": 1, \"task_id\": \"task-3\"}"}, "sequence": 103}
-{"payload_type": "tool.result", "payload": {"call_id": "call-0000000102", "correlation_facts": {"outcome": "success", "tool_name": "subagent_wait"}, "kind": "tool_result", "text": "{\"status\": \"ready\", \"count\": 1}"}, "sequence": 104}
-{"payload_type": "run.terminal.completed", "payload": {"terminal": "completed", "text": "Resumed run finished."}, "sequence": 105}
+{"payload_type": "run.usage", "payload": {"input_tokens": 1200, "output_tokens": 300}, "sequence": 103}
+{"payload_type": "tool.result", "payload": {"call_id": "call-0000000101", "correlation_facts": {"outcome": "success", "tool_name": "subagent_spawn"}, "kind": "tool_result", "text": "{\"status\": \"accepted\", \"count\": 1, \"task_id\": \"task-3\"}"}, "sequence": 104}
+{"payload_type": "run.output.delta", "payload": {"text": "First verdict back, waiting on the second."}, "sequence": 105}
+{"payload_type": "tool.result", "payload": {"call_id": "call-0000000102", "correlation_facts": {"outcome": "success", "tool_name": "subagent_wait"}, "kind": "tool_result", "text": "{\"status\": \"ready\", \"count\": 1}"}, "sequence": 106}
+{"payload_type": "run.terminal.completed", "payload": {"terminal": "completed", "text": "Resumed run finished."}, "sequence": 107}

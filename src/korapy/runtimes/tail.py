@@ -175,16 +175,18 @@ def _result_kind(outcome):
     return RESULT
 
 
-#: Tool-name prefix of the result tools whose `text` carries a
-#: subagent verdict blob: only those bodies read the short status
-#: summary below, so every other tool keeps today's rendering and
-#: no real output is ever hidden behind a summary.
-_SUBAGENT_TOOL_PREFIX = "subagent"
+#: Names of the result tools whose `text` carries a subagent
+#: verdict blob: only those bodies read the short status summary
+#: below, so every other tool keeps today's rendering and no real
+#: output is ever hidden behind a summary. An exact set, never a
+#: prefix: a future `subagent_*` tool keeps its own rendering until
+#: it is listed here.
+_SUBAGENT_VERDICT_TOOLS = frozenset({"subagent_spawn", "subagent_wait"})
 
 
 def _is_subagent_tool(tool):
-    """Whether `tool` names a subagent result tool (pure)."""
-    return isinstance(tool, str) and tool.startswith(_SUBAGENT_TOOL_PREFIX)
+    """Whether `tool` names a subagent verdict tool (pure)."""
+    return tool in _SUBAGENT_VERDICT_TOOLS
 
 
 #: Result-body keys naming the short human status of a JSON result
@@ -192,14 +194,6 @@ def _is_subagent_tool(tool):
 #: under one of these, so the peek reads the status (`accepted`)
 #: instead of raw JSON.
 _STATUS_KEYS = ("status", "verdict", "outcome", "state", "result", "conclusion", "decision")
-
-#: Keys of the chunk wrapper a real bash result carries as its `text`.
-#: A body carrying the full wrapper key set keeps today's rendering
-#: (the real-session peek work owns that shape); only a JSON body
-#: without the full set reads the status summary below, so a verdict
-#: blob that merely shares one key still reads instead of raw JSON,
-#: while the common bash result never changes shape here.
-_WRAPPER_KEYS = frozenset({"command", "description", "output"})
 
 
 def _status_of(value):
@@ -270,15 +264,13 @@ def _result_body(payload, tool):
     """Readable output rows for one `tool.result` payload (pure).
 
     Plain text bodies read line by line, as before, and so does any
-    body from a tool outside the subagent family: only a subagent
+    body from a tool outside the verdict set: only a subagent
     verdict blob reads the short status summary, so other tools keep
-    today's rendering and none of their output is hidden. A subagent
-    body that parses as a JSON object or array never reads raw: an
-    object carrying the full wrapper key set keeps today's lines,
-    while any other JSON body reads its short status summary
-    (`accepted, count 2`), or nothing when it names neither a status
-    nor a count, so the `-> tool | outcome` head stands alone
-    instead of raw JSON.
+    today's rendering and none of their output is hidden. A verdict
+    blob that parses as a JSON object or array never reads raw: it
+    reads its short status summary (`accepted, count 2`), or nothing
+    when it names neither a status nor a count, so the
+    `-> tool | outcome` head stands alone instead of raw JSON.
     """
     text = payload.get("text")
     if not isinstance(text, str):
@@ -289,9 +281,7 @@ def _result_body(payload, tool):
         body = json.loads(text)
     except ValueError:
         body = None
-    if isinstance(body, (dict, list)) and not (
-        isinstance(body, dict) and _WRAPPER_KEYS <= body.keys()
-    ):
+    if isinstance(body, (dict, list)):
         summary = _json_summary(body)
         return [summary] if summary else []
     rows = []
@@ -303,9 +293,7 @@ def _result_body(payload, tool):
             item = json.loads(one)
         except ValueError:
             item = None
-        if isinstance(item, (dict, list)) and not (
-            isinstance(item, dict) and _WRAPPER_KEYS <= item.keys()
-        ):
+        if isinstance(item, (dict, list)):
             summary = _json_summary(item)
             if summary:
                 rows.append(summary)

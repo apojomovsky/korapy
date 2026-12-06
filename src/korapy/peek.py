@@ -203,15 +203,17 @@ def _activity_mtime(path):
 
 
 def _inherited_runtime(ticket, sessions, want):
-    """The newest same-role leaf's recorded runtime name, else None.
+    """The newest same-role leaf's usable runtime name, else None.
 
     A legacy ticket root from before runtime recording carries no
     `runtime` file, so its own `recorded` read would default to the
     wrong adapter and hide the resumed run's log. The newest
     same-role leaf with a record names the runtime the ticket runs
     on, so the root's log resolves through the adapter that wrote
-    it. A missing or blank record is no record: the pick falls back
-    to the session's own default. Read-only.
+    it. The record reads through `runtimes.recorded_or_none`, the
+    one record reader; a name no adapter accepts (a removed runtime,
+    a typo) is no record either, so a dead name never poisons the
+    live log. Read-only.
     """
     leaves = sorted(
         (session for session in sessions if session.path != ticket and session.role == want),
@@ -219,13 +221,14 @@ def _inherited_runtime(ticket, sessions, want):
         reverse=True,
     )
     for leaf in leaves:
-        try:
-            with open(os.path.join(leaf.path, runtimes.RUNTIME_FILE), encoding="utf-8") as handle:
-                name = handle.read().strip()
-        except OSError:
+        name = runtimes.recorded_or_none(leaf.path)
+        if name is None:
             continue
-        if name:
-            return name
+        try:
+            runtimes.get(name)
+        except runtimes.UnknownRuntime:
+            continue
+        return name
     return None
 
 
@@ -233,14 +236,26 @@ def _session_runtime(ticket, session_path, sessions, want):
     """The runtime name resolving one session dir.
 
     Every dir keeps its recorded runtime, except a legacy ticket root
-    with no `runtime` file of its own: it inherits the newest
-    same-role leaf's record (see `_inherited_runtime`), so a resumed
-    run writing to the root still resolves through the adapter that
-    wrote it. With no leaf record either, the session's own default
+    with no `runtime` file of its own: it prefers the newest
+    same-role leaf's usable record (see `_inherited_runtime`), but
+    only when that adapter actually has an activity file in the
+    root, so a mixed-adapter history cannot point the root at the
+    wrong stream; otherwise the first known adapter with a file in
+    the root wins, and with no file at all the session's own default
     stands and the usual skip applies.
     """
-    if session_path == ticket and not os.path.isfile(os.path.join(ticket, runtimes.RUNTIME_FILE)):
-        return _inherited_runtime(ticket, sessions, want) or runtimes.recorded(session_path)
+    if session_path == ticket and runtimes.recorded_or_none(ticket) is None:
+        inherited = _inherited_runtime(ticket, sessions, want)
+        names = ([inherited] if inherited else []) + [
+            name for name in runtimes.NAMES if name != inherited
+        ]
+        for name in names:
+            try:
+                if runtimes.get(name).activity_file(ticket) is not None:
+                    return name
+            except OSError:
+                continue
+        return inherited or runtimes.recorded(session_path)
     return runtimes.recorded(session_path)
 
 

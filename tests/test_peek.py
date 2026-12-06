@@ -836,6 +836,7 @@ class PeekLiveSession(unittest.TestCase):
                 ("says", "Picking up where the previous run stopped."),
                 ("result", "-> subagent_spawn | success"),
                 ("result", "accepted, count 1"),
+                ("says", "First verdict back, waiting on the second."),
                 ("result", "-> subagent_wait | success"),
                 ("result", "ready, count 1"),
                 ("says", "Resumed run finished."),
@@ -882,6 +883,74 @@ class PeekLiveSession(unittest.TestCase):
         self.assertEqual(got["state"], "ready")
         self.assertEqual([row["text"] for row in got["lines"]], ["healthy run"])
 
+    def test_a_removed_leaf_runtime_never_hides_the_live_root_log(self):
+        stale = self.leaf("worker-0")
+        self.write_log(stale, muse_line("run.output.delta", {"text": "stale run"}) + "\n", self.OLD)
+        removed = self.leaf("worker-1", runtime="opencode")
+        self.write_log(
+            removed, muse_line("run.output.delta", {"text": "removed run"}) + "\n", self.OLD
+        )
+        ticket = self.ticket()
+        os.makedirs(ticket, exist_ok=True)
+        self.write_log(ticket, muse_line("run.output.delta", {"text": "live run"}) + "\n", self.NEW)
+        self.assertFalse(os.path.exists(os.path.join(ticket, "runtime")))
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["live run"])
+
+    def test_a_mixed_history_never_points_the_root_at_the_wrong_stream(self):
+        stale = self.leaf("worker-0")
+        self.write_log(stale, muse_line("run.output.delta", {"text": "stale run"}) + "\n", self.OLD)
+        other = self.leaf("worker-1", runtime="omp")
+        handle = os.path.join(other, "session-1.jsonl")
+        with open(handle, "w", encoding="utf-8") as stream:
+            stream.write(omp_line("other run") + "\n")
+        os.utime(handle, (self.OLD, self.OLD))
+        ticket = self.ticket()
+        os.makedirs(ticket, exist_ok=True)
+        self.write_log(ticket, muse_line("run.output.delta", {"text": "live run"}) + "\n", self.NEW)
+        self.assertFalse(os.path.exists(os.path.join(ticket, "runtime")))
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["live run"])
+
+    def test_a_damaged_legacy_role_record_still_reads_the_healthy_leaf(self):
+        healthy = self.leaf("worker-0")
+        self.write_log(
+            healthy, muse_line("run.output.delta", {"text": "healthy run"}) + "\n", self.OLD
+        )
+        ticket = self.ticket()
+        os.makedirs(ticket, exist_ok=True)
+        with open(os.path.join(ticket, "role"), "w", encoding="utf-8") as handle:
+            handle.write("bogus\n")
+        self.write_log(ticket, muse_line("run.output.delta", {"text": "top run"}) + "\n", self.NEW)
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["healthy run"])
+
+    def test_an_unreadable_activity_file_still_reads_the_healthy_one(self):
+        from unittest import mock
+
+        healthy = self.leaf("worker-0")
+        self.write_log(
+            healthy, muse_line("run.output.delta", {"text": "healthy run"}) + "\n", self.OLD
+        )
+        bad = self.leaf("worker-1")
+        target = self.write_log(
+            bad, muse_line("run.output.delta", {"text": "bad run"}) + "\n", self.NEW
+        )
+        real_getmtime = os.path.getmtime
+
+        def _getmtime(path):
+            if path == target:
+                raise OSError("cannot read the activity file")
+            return real_getmtime(path)
+
+        with mock.patch("os.path.getmtime", side_effect=_getmtime):
+            got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["healthy run"])
+
     def test_the_fixture_reads_a_status_never_raw_json(self):
         import shutil
 
@@ -896,9 +965,11 @@ class PeekLiveSession(unittest.TestCase):
         self.assertEqual(
             [(row["kind"], row["text"]) for row in got["lines"]],
             [
-                ("says", "Route the subagent verdict."),
+                ("says", "Route the subagent verdicts."),
+                ("says", "Checking the roster first."),
                 ("result", "-> subagent_spawn | success"),
                 ("result", "accepted, count 2"),
+                ("says", "First verdict back, waiting on the second."),
                 ("result", "-> subagent_wait | success"),
                 ("result", "ready, count 2"),
                 ("says", "Routed both verdicts."),

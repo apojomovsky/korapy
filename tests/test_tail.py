@@ -577,14 +577,30 @@ class SubagentResults(unittest.TestCase):
         )
         self.assertNoBraces(kinds)
 
-    def test_a_full_wrapper_keeps_todays_lines(self):
+    def test_a_full_wrapper_from_a_verdict_tool_reads_no_raw_json(self):
         text = json.dumps(
             {"command": "make check", "description": "Run the checks", "output": "ok"}
         )
         kinds = tail.render_kinds(self.result(text))
+        self.assertEqual(kinds, [(tail.RESULT, "-> subagent_spawn | success")])
+        self.assertNoBraces(kinds)
+
+    def test_a_full_wrapper_from_another_tool_keeps_todays_lines(self):
+        text = json.dumps(
+            {"command": "make check", "description": "Run the checks", "output": "ok"}
+        )
+        kinds = tail.render_kinds(self.result(text, tool_name="bash"))
         self.assertEqual(
             kinds,
-            [(tail.RESULT, "-> subagent_spawn | success"), (tail.RESULT, text)],
+            [(tail.RESULT, "-> bash | success"), (tail.RESULT, text)],
+        )
+
+    def test_a_future_subagent_tool_name_keeps_its_own_rendering(self):
+        text = json.dumps({"status": "accepted", "count": 2})
+        kinds = tail.render_kinds(self.result(text, tool_name="subagent_watch"))
+        self.assertEqual(
+            kinds,
+            [(tail.RESULT, "-> subagent_watch | success"), (tail.RESULT, text)],
         )
 
     def test_a_failing_blob_still_reads_error(self):
@@ -610,9 +626,11 @@ class SubagentResults(unittest.TestCase):
         self.assertEqual(
             kinds,
             [
-                (tail.SAYS, "Route the subagent verdict."),
+                (tail.SAYS, "Route the subagent verdicts."),
+                (tail.SAYS, "Checking the roster first."),
                 (tail.RESULT, "-> subagent_spawn | success"),
                 (tail.RESULT, "accepted, count 2"),
+                (tail.SAYS, "First verdict back, waiting on the second."),
                 (tail.RESULT, "-> subagent_wait | success"),
                 (tail.RESULT, "ready, count 2"),
                 (tail.SAYS, "Routed both verdicts."),
