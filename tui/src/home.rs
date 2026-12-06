@@ -4275,10 +4275,12 @@ mod tests {
             .collect()
     }
 
-    /// Whether a table text names windowed-out rows: either scroll
-    /// count, alone or beside the other (`1 above, 3 below`).
+    /// Whether a table text names windowed-out rows: a directional
+    /// scroll count (`1 more below`, `1 above, 3 below`) or the
+    /// `+N more` hidden-rows marker, which ends the line with no
+    /// trailing space on a narrow title.
     fn names_hidden(text: &str) -> bool {
-        text.contains("more ") || text.contains("above") || text.contains("below")
+        text.contains("more") || text.contains("above") || text.contains("below")
     }
 
     /// The non-blank body-row texts of one table: the pair pads
@@ -6609,8 +6611,8 @@ mod tests {
     #[test]
     fn limits_takes_focus_only_where_it_can_show_title_rule_and_row() {
         // The one Tab/Enter predicate: the fixture draws Limits at
-        // 80x24, hides it at 40x12, and draws nothing with no
-        // snapshot at all.
+        // 80x24, draws its chrome with no rows at 40x12, and draws
+        // nothing with no snapshot at all.
         let doc = fixture_doc();
         let mut state = HomeState::default();
         state.view_width = 80;
@@ -6629,7 +6631,33 @@ mod tests {
         state.view_height = 12;
         assert!(
             !limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
-            "40x12 hides Limits entirely"
+            "40x12 leaves Limits its chrome with no rows"
+        );
+        // Pin the chrome the probe sees directly: focused at 40x12
+        // Limits keeps its title and rule with zero meter rows, so
+        // the message above cannot drift back to "title only" or
+        // "hidden entirely".
+        let mut probed = state.clone();
+        probed.focus = Pane::Limits;
+        let frame = home_frame(
+            &probed,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            40,
+            12,
+            false,
+            &[],
+            "",
+            true,
+        );
+        assert!(
+            !frame.limits_title.is_empty()
+                && !table_rule(&frame, TableTag::Limits).is_empty()
+                && table_rows(&frame, TableTag::Limits).is_empty(),
+            "40x12 leaves Limits its chrome with no rows, got {:?}",
+            frame.limits_block()
         );
         assert!(
             !limits_takes_focus(&state, None, None, &[], true),
@@ -8614,6 +8642,19 @@ mod tests {
     }
 
     #[test]
+    fn names_hidden_spots_every_hidden_marker() {
+        // Both hidden-rows wordings count: the directional scroll
+        // counts and the `+N more` marker, which ends the line with
+        // no trailing space on a narrow title.
+        assert!(names_hidden("Needs you +12 more"));
+        assert!(names_hidden("1 more below"));
+        assert!(names_hidden("2 more above"));
+        assert!(names_hidden("1 above, 3 below"));
+        assert!(!names_hidden("Needs you"));
+        assert!(!names_hidden(""));
+    }
+
+    #[test]
     fn narrow_tables_name_their_hidden_rows() {
         // Below 60 columns the Needs-you and Running-now panes are
         // unboxed: a windowed list names its hidden rows in its title,
@@ -8639,7 +8680,7 @@ mod tests {
             "the focused narrow list stays drawn"
         );
         assert!(
-            frame.needs_title.contains('+'),
+            names_hidden(&frame.needs_title),
             "the windowed narrow Needs-you names its hidden rows, got {:?}",
             frame.needs_title
         );

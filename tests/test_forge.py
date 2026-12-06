@@ -546,6 +546,19 @@ class ChecksPendingTest(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertIn(f"per_page={ghforge.PER_PAGE}", run.calls[0][1])
 
+    def test_known_in_flight_statuses_count_as_pending(self):
+        for status in ("queued", "in_progress", "waiting", "requested", "pending"):
+            with self.subTest(status=status):
+                count, _ = self.fetch(checks_payload(status, "completed"))
+                self.assertEqual(count, 1)
+
+    def test_unknown_run_status_is_forge_error(self):
+        for runs in (checks_payload("bogus"), checks_payload("in_progress", "bogus")):
+            with self.subTest(runs=runs):
+                run = FakeRun({checks_path(): runs})
+                with self.assertRaises(forge.ForgeError):
+                    ghforge.GithubForge(run).pending_checks("acme/lib", HEAD_SHA)
+
     def test_malformed_check_runs_are_forge_error(self):
         bad = [
             "not json",

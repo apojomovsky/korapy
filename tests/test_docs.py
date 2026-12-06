@@ -15,6 +15,9 @@ from pathlib import Path
 from korapy import cli, settings, snapshot, takeoff, verbs
 from tests.test_verbs import leaf_verbs
 
+TUI_CONSTANTS = Path(__file__).resolve().parent.parent / "tui" / "src" / "constants.rs"
+TUI_CLIENT = Path(__file__).resolve().parent.parent / "tui" / "src" / "client.rs"
+TUI_README = Path(__file__).resolve().parent.parent / "tui" / "README.md"
 COMMANDS = Path(__file__).resolve().parent.parent / "docs" / "commands.md"
 CONFIGURATION = Path(__file__).resolve().parent.parent / "docs" / "configuration.md"
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
@@ -143,10 +146,12 @@ def description_flag_text(description):
 def sentence_parts(description):
     """One prose sentence per entry, never splitting inside a span.
 
-    Sentences end at a `.` outside backticks: a dotted key like
-    `` `merge.method` `` carries no sentence boundary, so the `merge`
-    row's `, 2 ... , 3` claim stays in one sentence. The exit-code pin
-    links each stated code to the verbs its own sentence names.
+    Sentences end at a `.`, `?` or `!` outside backticks: a dotted key
+    like `` `merge.method` `` carries no sentence boundary, so the
+    `merge` row's `, 2 ... , 3` claim stays in one sentence, while a
+    code smuggled behind `?` or `!` starts a new sentence. The
+    exit-code pin links each stated code to the verbs its own sentence
+    names.
     """
     parts = []
     current = []
@@ -155,7 +160,7 @@ def sentence_parts(description):
         if char == "`":
             in_span = not in_span
             current.append(char)
-        elif char == "." and not in_span:
+        elif char in (".", "?", "!") and not in_span:
             parts.append("".join(current))
             current = []
         else:
@@ -188,15 +193,17 @@ def exit_codes_mentioned(text):
     The reference states several codes in one breath (`exit 0 listed,
     4 on a usage error`; `exit 75 when full, 2 when live, 4 on usage`),
     so a comma- or semicolon-joined number after an explicit `exit`
-    claim in the same sentence counts too. Backtick spans go first: a
-    dotted key like `merge.method` must not end the sentence mid-claim
-    (the `merge` row's `, 2 ... , 3` lives past one). Numbers before
-    any claim (the profile row's `layer 6, 4, 5`) stay out, as do
-    counts and versions elsewhere in the prose.
+    claim in the same sentence counts too. Spans go first per
+    fragment: a dotted key like `merge.method` must not end the
+    sentence mid-claim (the `merge` row's `, 2 ... , 3` lives past
+    one). Sentences come from `sentence_parts`, the one splitter, so
+    a comma number past `?` or `!` needs its own `exit` claim.
+    Numbers before any claim (the profile row's `layer 6, 4, 5`) stay
+    out, as do counts and versions elsewhere in the prose.
     """
-    text = SPAN_RE.sub("", text)
     found = []
-    for fragment in text.split("."):
+    for fragment in sentence_parts(text):
+        fragment = SPAN_RE.sub("", fragment)
         seen_exit = False
         for match in EXIT_OR_CONT_RE.finditer(fragment):
             if match.group(1) is not None:
@@ -205,6 +212,19 @@ def exit_codes_mentioned(text):
             elif seen_exit:
                 found.append(int(match.group(2)))
     return found
+
+
+def startup_plain_names_the_prints(paragraph):
+    """Whether the Startup-flags paragraph names every `--plain` print.
+
+    The `--plain` sentence leads with the `(Home, ...)` print list,
+    mirroring the `--plain` wording in `tui/README.md` and `--help`,
+    and names the Agents table with `agents`, the Log ladder with
+    `log <ref>` and the peek rows with `peek`: a reader scanning only
+    the flags reference learns every print that exists.
+    """
+    prints = ("`agents`", "`log <ref>`", "`peek`")
+    return "(Home," in paragraph and all(print in paragraph for print in prints)
 
 
 def render_settings_table():
@@ -416,9 +436,39 @@ class CommandsTable(unittest.TestCase):
         prose = "hold dispatch (the `korapy drive` pass still syncs and exits 1)"
         self.assertEqual(exit_code_violations(prose, codes["pause"], codes), [])
 
+    def test_exit_code_behind_a_question_mark_is_a_violation(self):
+        """A code smuggled behind `?` shares no sentence with its verb."""
+        codes = {"pause": {0, 4}, "drive": {0, 1, 2, 3, 4}}
+        prose = "names `korapy drive`? exit 2 when frozen"
+        self.assertEqual(exit_code_violations(prose, codes["pause"], codes), [2])
+
+    def test_exit_code_behind_an_exclamation_mark_is_a_violation(self):
+        """A code smuggled behind `!` shares no sentence with its verb."""
+        codes = {"pause": {0, 4}, "drive": {0, 1, 2, 3, 4}}
+        prose = "names `korapy drive`! exit 2 when frozen"
+        self.assertEqual(exit_code_violations(prose, codes["pause"], codes), [2])
+
     def test_sentences_survive_dotted_spans(self):
         """A dotted key spans no sentence boundary."""
         self.assertEqual(len(sentence_parts("exit 1 (see `merge.method`), 2 when Y")), 1)
+
+    def test_sentences_split_on_question_and_exclamation_marks(self):
+        """`?` and `!` outside spans end a sentence like `.` does."""
+        self.assertEqual(len(sentence_parts("names `korapy drive`? exit 2 when frozen")), 2)
+        self.assertEqual(len(sentence_parts("names `korapy drive`! exit 2 when frozen")), 2)
+        self.assertEqual(len(sentence_parts("exit 1 (see `a?b`), 2 when Y")), 1)
+        self.assertEqual(len(sentence_parts("exit 1 (see `a!b`), 2 when Y")), 1)
+
+    def test_exit_parsing_respects_question_and_exclamation_boundaries(self):
+        """A comma number past `?`/`!` needs its own `exit` claim."""
+        self.assertEqual(
+            exit_codes_mentioned("exit 75 when full, 2 when live? layer 6, 4, 5"),
+            [75, 2],
+        )
+        self.assertEqual(
+            exit_codes_mentioned("exit 75 when full, 2 when live! layer 6, 4, 5"),
+            [75, 2],
+        )
 
     def test_a_wrong_backticked_flag_is_seen(self):
         """A `` `--bogus` `` mention must reach the manifest check."""
@@ -860,14 +910,38 @@ class DocLinks(unittest.TestCase):
                         self.assertIn(anchor, other, f"{path.name}: no heading for {target}")
 
 
+def tui_readme_flags():
+    """Every `--flag` the TUI README's Flags block names.
+
+    The Rust `help_flag_lists_every_flag` test pins that block to
+    `--help`, so this set is the flag list both references agree on.
+    """
+    text = TUI_README.read_text(encoding="utf-8")
+    match = re.search(r"## Flags.*?```text\n(.*?)```", text, re.DOTALL)
+    assert match is not None, "no Flags block in tui/README.md"
+    flags = set(LONG_FLAG_RE.findall(match.group(1)))
+    assert flags, "no flags in the README Flags block"
+    return flags
+
+
+def tui_defaults():
+    """The TUI defaults from the Rust sources: addr, poll, timeouts."""
+    constants = TUI_CONSTANTS.read_text(encoding="utf-8")
+    client = TUI_CLIENT.read_text(encoding="utf-8")
+    addr = re.search(r'DEFAULT_ADDR\s*:\s*&str\s*=\s*"([^"]+)"', constants)
+    poll = re.search(r"POLL_S_DEFAULT\s*:\s*u\w+\s*=\s*(\d+)", constants)
+    connect = re.search(r"CONNECT_TIMEOUT_S\s*:\s*u\w+\s*=\s*(\d+)", client)
+    read = re.search(r"READ_TIMEOUT_S\s*:\s*u\w+\s*=\s*(\d+)", client)
+    assert addr and poll and connect and read, "a TUI default moved in Rust"
+    return addr.group(1), poll.group(1), connect.group(1), read.group(1)
+
+
 class TuiReference(unittest.TestCase):
     """The Terminal dashboard section names the TUI flags and exit codes.
 
     `korapy-tui` ships outside the `korapy` verb table, so an operator
     reading only the reference learns its flags and exit codes here.
     """
-
-    FLAGS = ("--addr", "--poll-s", "--plain", "--ascii", "--theme", "--version")
 
     def section(self):
         """The Terminal dashboard section of `docs/commands.md`, as text."""
@@ -878,13 +952,45 @@ class TuiReference(unittest.TestCase):
 
     def test_terminal_section_names_the_tui_flags(self):
         section = self.section()
-        for flag in self.FLAGS:
+        for flag in sorted(tui_readme_flags()):
             with self.subTest(flag=flag):
                 self.assertIn(flag, section)
+
+    def test_terminal_section_names_the_current_tui_defaults(self):
+        section = self.section()
+        addr, poll, connect, read = tui_defaults()
+        pairs = (
+            f"--addr HOST:PORT` (default `{addr}`",
+            f"--poll-s SECS` (default {poll})",
+            f"--connect-timeout-s SECS` (default {connect})",
+            f"--read-timeout-s SECS` (default {read})",
+        )
+        for pair in pairs:
+            with self.subTest(pair=pair):
+                self.assertIn(pair, section)
 
     def test_terminal_section_names_the_tui_exit_codes(self):
         section = self.section()
         self.assertEqual(sorted(set(exit_codes_mentioned(section))), [0, 3, 4])
+
+    def startup_paragraph(self):
+        """The Startup-flags paragraph of the Terminal dashboard section."""
+        section = self.section()
+        start = section.index("Startup flags:")
+        return section[start : section.index("Startup exits", start)]
+
+    def test_startup_paragraph_names_every_plain_print(self):
+        # Ticket 1682 (a review low from #1541): the `--plain`
+        # sentence named Home only, so a reader scanning the flags
+        # reference never learned the Agents print exists. The
+        # sentence must list every print, mirroring `tui/README.md`.
+        self.assertTrue(startup_plain_names_the_prints(self.startup_paragraph()))
+
+    def test_startup_paragraph_without_the_print_list_stales(self):
+        """The ticket's failing scenario: the bare Home-only sentence."""
+        stale = re.sub(r"\(Home,[^)]*\)", "", self.startup_paragraph())
+        self.assertNotIn("(Home,", stale)
+        self.assertFalse(startup_plain_names_the_prints(stale))
 
 
 if __name__ == "__main__":

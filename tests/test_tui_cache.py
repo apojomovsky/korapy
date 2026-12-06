@@ -15,7 +15,7 @@ recipes take live in `test_tui_contract.py` (`TuiImageGate`) and
 
 import re
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = ROOT / "tui" / "Dockerfile"
@@ -42,14 +42,15 @@ def cache_mounts(text):
 def target_mounts(text):
     """Cache mounts touching the crate target dir, if any.
 
-    The target spelling is normalized: a trailing slash names the
-    same directory to BuildKit but a different string, so compare
-    without it.
+    The target spelling is normalized with PurePosixPath: a
+    trailing slash, doubled slashes, or dot segments name the same
+    directory to BuildKit but a different string, so compare parsed
+    paths instead of raw strings.
     """
     return [
         mount
         for mount in cache_mounts(text)
-        if (mount.get("target") or "").rstrip("/") == TARGET_DIR
+        if PurePosixPath(mount.get("target") or "") == PurePosixPath(TARGET_DIR)
     ]
 
 
@@ -66,11 +67,17 @@ class TuiCacheIsolation(unittest.TestCase):
         text = DOCKERFILE.read_text(encoding="utf-8")
         anchor = f"--mount=type=cache,target={REGISTRY_DIR}"
         self.assertIn(anchor, text)
-        for suffix in ("", "/"):
-            with self.subTest(spelling=f"target={TARGET_DIR}{suffix}"):
+        spellings = (
+            TARGET_DIR,
+            f"{TARGET_DIR}/",
+            "/repo/tui//target",
+            "/repo/./tui/target",
+        )
+        for spelling in spellings:
+            with self.subTest(spelling=f"target={spelling}"):
                 poisoned = text.replace(
                     anchor,
-                    f"{anchor} \\\n    --mount=type=cache,target={TARGET_DIR}{suffix}",
+                    f"{anchor} \\\n    --mount=type=cache,target={spelling}",
                     1,
                 )
                 self.assertNotEqual(poisoned, text)

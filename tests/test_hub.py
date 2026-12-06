@@ -553,9 +553,9 @@ class IPv6LoopbackTest(unittest.TestCase):
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(thread.join, 10)
         self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(server.shutdown)
         conn = http.client.HTTPConnection("::1", port, timeout=10)
         try:
             conn.request("GET", "/v1/version")
