@@ -790,16 +790,46 @@ class ReleaseTest(unittest.TestCase):
     def test_release_comment_subtracts_earlier_releases_in_the_same_pass(self):
         self.assertEqual(
             backfill.release_comment_text(5, 2, released_here=1),
-            "released by backfill with 2 release room (5 free slots minus 2 proceeding rows)",
+            "released by backfill with 2 release room "
+            "(5 free slots minus 2 proceeding rows minus 1 earlier release)",
         )
         self.assertEqual(
             backfill.release_comment_text(5, 2, released_here=2),
-            "released by backfill with 1 release room (5 free slots minus 2 proceeding rows)",
+            "released by backfill with 1 release room "
+            "(5 free slots minus 2 proceeding rows minus 2 earlier releases)",
         )
         self.assertEqual(
             backfill.release_comment_text(5, 2, released_here=9),
-            "released by backfill with 0 release room (5 free slots minus 2 proceeding rows)",
+            "released by backfill with 0 release room "
+            "(5 free slots minus 2 proceeding rows minus 9 earlier releases)",
         )
+
+    def test_release_comment_omits_the_earlier_release_term_at_zero(self):
+        self.assertEqual(
+            backfill.release_comment_text(5, 2, released_here=0),
+            "released by backfill with 3 release room (5 free slots minus 2 proceeding rows)",
+        )
+        self.assertEqual(
+            backfill.release_comment_text(5, 2, released_here="bad"),
+            "released by backfill with 3 release room (5 free slots minus 2 proceeding rows)",
+        )
+
+    def test_release_comment_counts_boolean_slots_as_none(self):
+        self.assertEqual(
+            backfill.release_comment_text(True, 2),
+            "released by backfill with 0 release room (0 free slots minus 2 proceeding rows)",
+        )
+
+    def test_net_room_clamps_at_zero(self):
+        self.assertEqual(backfill.release_room_net(5, 2), 3)
+        self.assertEqual(backfill.release_room_net(5, 2, 1), 2)
+        self.assertEqual(backfill.release_room_net(5, 2, 9), 0)
+        self.assertEqual(backfill.release_room_net(2, 2, 1), 0)
+
+    def test_net_room_treats_bad_readings_as_no_slots(self):
+        self.assertEqual(backfill.release_room_net(None, 2, 1), 0)
+        self.assertEqual(backfill.release_room_net(5, "x", "y"), 5)
+        self.assertEqual(backfill.release_room_net(True, 2, True), 0)
 
     def test_release_posts_the_net_room_after_earlier_releases(self):
         tracker = FakeTracker(items=[reading(number=7, labels=["hold", "priority:low"])])
@@ -815,8 +845,29 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(outcome, "released")
         self.assertEqual(
             tracker.posted_comments[("acme/app", 7)],
-            ["released by backfill with 2 release room (5 free slots minus 2 proceeding rows)"],
+            [
+                "released by backfill with 2 release room "
+                "(5 free slots minus 2 proceeding rows minus 1 earlier release)"
+            ],
         )
+
+    def test_rerun_with_a_differently_numbered_comment_skips_the_post(self):
+        tracker = FakeTracker(items=[reading(number=7, labels=["hold", "priority:low"])])
+        tracker.comment_bodies[("acme/app", 7)] = [
+            "released by backfill with 3 release room (5 free slots minus 2 proceeding rows)"
+        ]
+        outcome = backfill.release(
+            tracker,
+            "acme/app",
+            7,
+            hold_label="hold",
+            free_slots=5,
+            proceeding=2,
+            released_here=1,
+        )
+        self.assertEqual(outcome, "released")
+        self.assertNotIn(("acme/app", 7), tracker.posted_comments)
+        self.assertIn(("remove_label", "acme/app", 7, "hold"), tracker.calls)
 
     def test_rerun_without_the_hold_is_a_noop(self):
         tracker = FakeTracker(items=[reading(number=7, labels=["priority:low"])])
@@ -1303,17 +1354,25 @@ class RunBackfillTest(unittest.TestCase):
         self.assertIn("backfill: released acme/app#7 with 3 release room", out)
         self.assertIn("backfill: released acme/app#8 with 2 release room", out)
         self.assertIn("backfill: released acme/app#9 with 1 release room", out)
+        self.assertIn("minus 2 proceeding rows minus 1 earlier release)", out)
+        self.assertIn("minus 2 proceeding rows minus 2 earlier releases)", out)
         self.assertEqual(
             tracker.posted_comments[("acme/app", 7)],
             ["released by backfill with 3 release room (5 free slots minus 2 proceeding rows)"],
         )
         self.assertEqual(
             tracker.posted_comments[("acme/app", 8)],
-            ["released by backfill with 2 release room (5 free slots minus 2 proceeding rows)"],
+            [
+                "released by backfill with 2 release room "
+                "(5 free slots minus 2 proceeding rows minus 1 earlier release)"
+            ],
         )
         self.assertEqual(
             tracker.posted_comments[("acme/app", 9)],
-            ["released by backfill with 1 release room (5 free slots minus 2 proceeding rows)"],
+            [
+                "released by backfill with 1 release room "
+                "(5 free slots minus 2 proceeding rows minus 2 earlier releases)"
+            ],
         )
         rooms = [entry["room"] for entry in events if entry.get("event") == "backfill-release"]
         self.assertEqual(rooms, [3, 2, 1])
@@ -1355,7 +1414,10 @@ class RunBackfillTest(unittest.TestCase):
         )
         self.assertEqual(
             tracker.posted_comments[("acme/other", 10)],
-            ["released by backfill with 2 release room (3 free slots minus 0 proceeding rows)"],
+            [
+                "released by backfill with 2 release room "
+                "(3 free slots minus 0 proceeding rows minus 1 earlier release)"
+            ],
         )
         rooms = [entry["room"] for entry in events if entry.get("event") == "backfill-release"]
         self.assertEqual(rooms, [3, 3, 2, 2])
@@ -1959,6 +2021,8 @@ class PlanPreviewTest(unittest.TestCase):
         self.assertIn("would release acme/app#7 class low with 3 release room", text)
         self.assertIn("would release acme/app#8 class low with 2 release room", text)
         self.assertIn("would release acme/app#9 class low with 1 release room", text)
+        self.assertIn("minus 1 earlier release)", text)
+        self.assertIn("minus 2 earlier releases)", text)
 
     def test_plan_with_disabled_backfill_shows_disabled_preview(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-plan-") as tmp:
