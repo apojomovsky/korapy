@@ -589,6 +589,8 @@ class SetupErrorTest(unittest.TestCase):
             why._production_plan_row(setup, ["owner/app"], 12)
         self.assertEqual(seen.get("load_per_cpu"), 1.5)
         self.assertEqual(seen.get("max_load_factor"), 2.0)
+        self.assertEqual(seen.get("unknown_passes"), 0)
+        self.assertIsNone(seen.get("max_unknown_passes"))
 
     def test_production_setup_threads_load_inputs(self):
         store = mock.Mock()
@@ -596,13 +598,15 @@ class SetupErrorTest(unittest.TestCase):
         with (
             mock.patch.object(board, "open_store", return_value=store),
             mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
-            mock.patch.object(drive, "production_load_inputs", return_value=(1.5, 2.0)),
+            mock.patch.object(drive, "production_load_inputs", return_value=(1.5, 2.0, 3)),
             mock.patch.object(drive, "pause_reason", return_value=None),
             mock.patch.object(why, "_production_forge", return_value=None),
         ):
             setup = why._production_setup()
         self.assertEqual(setup.load_per_cpu, 1.5)
         self.assertEqual(setup.max_load_factor, 2.0)
+        self.assertEqual(setup.unknown_passes, 0)
+        self.assertEqual(setup.max_unknown_passes, 3)
 
     def test_production_setup_reads_host_settings_once(self):
         store = mock.Mock()
@@ -616,7 +620,7 @@ class SetupErrorTest(unittest.TestCase):
 
         def fake_load(mapping):
             seen["load"] = mapping
-            return (None, 1.2)
+            return (None, 1.2, 3)
 
         with (
             mock.patch.object(board, "open_store", return_value=store),
@@ -759,7 +763,7 @@ class ProductionPlanRowBranchGreenTest(unittest.TestCase):
         with (
             mock.patch.object(board, "open_store", return_value=store),
             mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
-            mock.patch.object(drive, "production_load_inputs", return_value=(None, 1.2)),
+            mock.patch.object(drive, "production_load_inputs", return_value=(None, 1.2, 3)),
             mock.patch.object(drive, "pause_reason", return_value=None),
             mock.patch.object(why, "_production_forge", return_value=sentinel),
         ):
@@ -831,7 +835,7 @@ class ProductionSetupPauseTest(unittest.TestCase):
         with (
             mock.patch.object(board, "open_store", return_value=store),
             mock.patch.object(drive, "production_plan_inputs", return_value=(inputs, None, None)),
-            mock.patch.object(drive, "production_load_inputs", return_value=(None, 1.2)),
+            mock.patch.object(drive, "production_load_inputs", return_value=(None, 1.2, 3)),
             mock.patch.object(drive, "pause_reason", side_effect=fake_reason),
             mock.patch.object(why, "_production_forge", return_value=None),
         ):
