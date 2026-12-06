@@ -4715,6 +4715,40 @@ mod tests {
     }
 
     #[test]
+    fn r_on_agents_parks_the_id_keyed_refresh() {
+        // Ticket 1605: the Agents screen's explicit refresh keys its
+        // peek fetch by agent id, like Home does, so the worker's
+        // answer folds as current instead of dropping as stale.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.screen = Screen::Agents;
+        app.peek.open = true;
+        let effects = press(&mut app, "r");
+        assert_eq!(effects.len(), 2);
+        assert_eq!(effects[0], Effect::FetchSnapshot);
+        let parked = match &effects[1] {
+            Effect::FetchPeek {
+                id,
+                repo,
+                number,
+                role,
+            } => crate::peek::PeekTarget {
+                id: id.clone(),
+                repo: repo.clone(),
+                number: *number,
+                role: role.clone(),
+            },
+            other => panic!("an Agents refresh refetches peek, got {other:?}"),
+        };
+        assert_eq!(parked.id, "agent-a9", "the refresh names the agent");
+        assert_eq!(
+            Some(parked),
+            crate::peek::ask_for(&app),
+            "the parked refresh matches the fold's current"
+        );
+    }
+
+    #[test]
     fn r_costs_zero_peek_calls_while_the_pane_is_hidden() {
         // Home with the list focused hides the peek pane: `r` polls
         // the snapshot only, and the worker it wakes parks nothing
