@@ -1589,6 +1589,98 @@ class BlindStreakWiringTest(unittest.TestCase):
         self.assertIn("unreadable for 3 consecutive passes", out)
         self.assertEqual(drive.load_unknown_streak(self.streak), 3)
 
+    def test_hard_pause_leaves_the_streak_untouched(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        drive.save_unknown_streak(self.streak, 1)
+        hard_pause = os.path.join(self.tmp.name, "drive.pause.hard")
+        with open(hard_pause, "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\n")
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=[("blue", [("app", 7, "start")])],
+            policy_dir=self.policies,
+            unknown_streak_path=self.streak,
+            max_unknown_passes=3,
+            tracker_factory=lambda repo: FakeTracker(),
+            stale_after=10**12,
+            launcher=None,
+            load_per_cpu=None,
+            hard_pause_path=hard_pause,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("hard paused", err.getvalue())
+        self.assertEqual(drive.load_unknown_streak(self.streak), 1)
+
+    def test_soft_pause_leaves_the_streak_untouched(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        drive.save_unknown_streak(self.streak, 1)
+        soft_pause = os.path.join(self.tmp.name, "drive.pause")
+        with open(soft_pause, "w", encoding="utf-8") as handle:
+            handle.write("operator break\n")
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=[("blue", [("app", 7, "start")])],
+            policy_dir=self.policies,
+            unknown_streak_path=self.streak,
+            max_unknown_passes=3,
+            tracker_factory=lambda repo: FakeTracker(),
+            stale_after=10**12,
+            launcher=None,
+            load_per_cpu=None,
+            pause_path=soft_pause,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("paused", err.getvalue())
+        self.assertEqual(drive.load_unknown_streak(self.streak), 1)
+
+    def test_lock_contention_leaves_the_streak_untouched(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        drive.save_unknown_streak(self.streak, 1)
+        with open(self.lock, "w") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+            _code, _out, err = self.run_pass(store, plan=False, load_per_cpu=None)
+        self.assertIn("already running", err)
+        self.assertEqual(drive.load_unknown_streak(self.streak), 1)
+
+    def test_an_unwritable_streak_still_gates_from_memory(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        unwritable = os.path.join(self.tmp.name, "streak-dir")
+        os.makedirs(unwritable)
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=[("blue", [("app", 7, "start")])],
+            policy_dir=self.policies,
+            unknown_streak_path=unwritable,
+            max_unknown_passes=1,
+            tracker_factory=lambda repo: FakeTracker(),
+            stale_after=10**12,
+            launcher=None,
+            load_per_cpu=None,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("cannot record the load streak", err.getvalue())
+        self.assertIn("blue app#7: skip", out.getvalue())
+        self.assertIn("unreadable for 1 consecutive passes", out.getvalue())
+
 
 class UnreadableListingTest(unittest.TestCase):
     """A store whose repo listing cannot be read fails the pass cleanly.
