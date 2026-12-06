@@ -118,10 +118,10 @@ enum BarPart {
 /// The bar cells for a sent percent with the sent allowance tick:
 /// the one bar-math fact `meter_bar` and the toned segments share,
 /// so the two can never disagree. The percent and the tick both
-/// arrive ready made; the bar only draws them. A tick at or below
-/// zero reads as no tick (like none sent), and a non-finite tick
-/// never draws, so a zero or unreadable allowance never hides
-/// inside the fill over cell 1.
+/// arrive ready made; the bar only draws them. A tick rounding to
+/// cell 0 reads as no tick (like none sent), and a non-finite tick
+/// never draws, so a zero, near-zero or unreadable allowance never
+/// hides inside the fill over cell 1.
 fn meter_parts(pct: f64, tick: Option<f64>) -> Vec<BarPart> {
     let width = METER_WIDTH as f64;
     let fill = (pct / 100.0 * width).round().clamp(0.0, width) as usize;
@@ -837,6 +837,17 @@ mod t4_tests {
         assert_eq!(meter_bar(50.0, Some(0.0), false), "█████░░░░░");
         assert_eq!(meter_bar(50.0, Some(0.0), true), "#####.....");
         assert_eq!(meter_bar(50.0, Some(-5.0), false), "█████░░░░░");
+        // Review lows from #1666: a non-finite tick never draws (a
+        // `+inf` tick must not clamp to the last cell), and a small
+        // positive tick rounding to cell 0 reads as no tick.
+        assert_eq!(meter_bar(50.0, Some(f64::NAN), false), "█████░░░░░");
+        assert_eq!(meter_bar(50.0, Some(f64::INFINITY), false), "█████░░░░░");
+        assert_eq!(
+            meter_bar(50.0, Some(f64::NEG_INFINITY), false),
+            "█████░░░░░"
+        );
+        assert_eq!(meter_bar(50.0, Some(2.0), false), "█████░░░░░");
+        assert_eq!(meter_bar(50.0, Some(2.0), true), "#####.....");
     }
 
     #[test]
