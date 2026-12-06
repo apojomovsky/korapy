@@ -1595,6 +1595,50 @@ class SyncAllTest(StoreCase):
         self.assertEqual(failed, (REPO,))
         self.assertEqual(budget_skipped, {REPO})
 
+    def test_genuine_failure_and_budget_skip_coexist(self):
+        from korapy import trackers
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        budget = trackers.RestBudget(1)
+        down = FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)])
+        down.changes_error = "connection refused"
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: down,
+        }
+
+        def factory(repo):
+            if repo == self.OTHER:
+                budget.wrap(lambda args: "{}")(["api", "repos/acme/api/issues"])
+            return table[repo]
+
+        budget_skipped: set = set()
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(
+            self.store,
+            factory,
+            operators=["alice"],
+            now=T0,
+            rest_budget=budget,
+            budget_skipped=budget_skipped,
+        )
+        self.assertEqual(seen, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(self.OTHER, errors[0])
+        self.assertEqual(failed, (self.OTHER, REPO))
+        self.assertEqual(budget_skipped, {REPO})
+
 
 class StoreErrorKindTest(StoreCase):
     def test_sync_repo_routes_a_corrupt_row_to_store_errors(self):

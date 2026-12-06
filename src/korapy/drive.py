@@ -4513,12 +4513,13 @@ def _refusal_cause(repo, budget_skipped_repos) -> str:
     """`sync failed` or `rest budget spent` for one unverified repo. Pure.
 
     The one wording resolver for the refusal lines: a repo whose sync
-    never ran because a REST budget ran out names the spent budget, so
-    no line sends an operator chasing a tracker outage that never
-    happened; every other unverified repo still reads `sync failed`.
+    never ran because a REST budget ran out names the spent budget (the
+    `SHARE_SPENT_MARKER` text), so no line sends an operator chasing a
+    tracker outage that never happened; every other unverified repo
+    still reads `sync failed`.
     """
     if budget_skipped_repos is not None and repo in budget_skipped_repos:
-        return "rest budget spent"
+        return SHARE_SPENT_MARKER
     return "sync failed"
 
 
