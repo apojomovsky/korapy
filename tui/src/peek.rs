@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use crate::app::{App, Effect};
 use crate::client::ClientError;
 use crate::keys::Action;
-use crate::model::{AgentRow, PeekDoc, PeekLine, Snapshot};
+use crate::model::{AgentRow, PeekDoc, Snapshot};
+use crate::popup::TAIL_SCROLL;
 
 /// Debounce: a new selection must rest this long before a follow
 /// fetch fires, so rapid `j`/`k` motion costs one call, not one per
@@ -83,6 +84,18 @@ pub struct PeekState {
     /// the reader sits mid-document grows it; any scroll motion, a
     /// retarget, or reaching the tail clears it.
     pub fresh: usize,
+    /// The entry under the drawn first body row: the head key of the
+    /// row the last frame actually showed first, plus the offset
+    /// inside that entry. A held raw offset can name a row the frame
+    /// never draws (a snapped single tail row, a separator the box
+    /// skips, a trailing continuation the pin replaces), so a
+    /// refresh anchors this entry instead of the raw offset, and the
+    /// held entry stays under the cursor whatever happens to the
+    /// entries after it. The Home key path refreshes it after every
+    /// scroll motion; any other scroll motion, a retarget, or a
+    /// fetch that replaces the document clears it (the refresh then
+    /// falls back to the raw offset, exactly like before).
+    pub drawn: Option<DrawnAnchor>,
     /// A `G` tail request waiting out its retarget fetch: `G` after a
     /// retarget sets the old tail for display and parks this, so the
     /// fetch lands on the new tail instead of the top (the first `G`
@@ -122,6 +135,7 @@ impl Default for PeekState {
             unknown: false,
             want_tail: false,
             fresh: 0,
+            drawn: None,
         }
     }
 }
@@ -228,6 +242,26 @@ pub fn row_for_id<'a>(snapshot: Option<&'a Snapshot>, id: &str) -> Option<&'a Ag
         crate::model::Section::Error { .. } => return None,
     };
     rows.iter().find(|row| row.id.as_deref() == Some(id))
+}
+
+/// Whether the popup Peek tab tracks the tail for one agent: the
+/// pane is following and the agent may still write. A finished
+/// agent never writes again, so its Peek reads held instead of
+/// following. The draw path and the tab keys share this, so the
+/// title word and the opening offset never disagree.
+pub fn peek_tab_following(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    agent_id: Option<&str>,
+) -> bool {
+    if !state.following {
+        return false;
+    }
+    let finished = agent_id
+        .and_then(|id| row_for_id(snapshot, id))
+        .and_then(|row| row.status.as_deref())
+        .is_some_and(|status| matches!(status, "ended" | "failed" | "lost"));
+    !finished
 }
 
 /// The doing line for one agent row: the screen-safe phrase from
@@ -349,6 +383,8 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
                 state.unknown = true;
                 state.want_tail = false;
                 state.fresh = 0;
+                // No document, no drawn entry.
+                state.drawn = None;
                 return;
             }
         }
@@ -379,6 +415,8 @@ pub fn sync_shown(snapshot: Option<&Snapshot>, selected: Option<&str>, state: &m
     state.unknown = unknown;
     state.want_tail = false;
     state.fresh = 0;
+    // No document, no drawn entry.
+    state.drawn = None;
 }
 
 /// The worker's ask for one tick: the target to keep fresh, or `None`
@@ -431,10 +469,11 @@ pub fn refollow(state: &mut PeekState) {
 /// the park; fetches and invalidation spend it too.
 pub fn goto_tail(state: &mut PeekState, body_len: usize, visible_body: usize) {
     state.want_tail = true;
-    state.scroll = usize::MAX;
+    state.scroll = TAIL_SCROLL;
     // The tail shows every entry, so the `new` marks spend: the
     // reader stands on the live end.
     state.fresh = 0;
+    state.drawn = None;
     clamp_scroll(state, body_len, visible_body);
 }
 
@@ -457,37 +496,84 @@ pub fn on_fetched(
     match result {
         Ok(doc) if doc.state == "ready" => {
             if state.shown.as_ref() != Some(target) {
-                // A retarget opens at the top with no `new` marks,
-                // unless a `G` parked a tail request while the fetch
-                // was in flight: the first `G` after a retarget
-                // reaches the new tail.
-                if state.want_tail {
-                    state.scroll = usize::MAX;
+                // A retarget opens at the tail while following (the
+                // title reads following with the tail visible, never
+                // the oldest entry), unless a `G` parked a tail
+                // request while the fetch was in flight: the first
+                // `G` after a retarget reaches the new tail. A held
+                // (paused) pane still opens at the top.
+                if state.want_tail || state.following {
+                    state.scroll = TAIL_SCROLL;
                 } else {
                     state.scroll = 0;
                 }
                 state.fresh = 0;
+                // A new document replaces the anchor's entries: the
+                // fetch for the new target re-anchors from its own
+                // offset, never from the old document's drawn row.
+                state.drawn = None;
             } else {
                 // A refresh grows the `new` count by the entries that
-                // arrived, so the layout marks them. The count is in
-                // entries, never rows: wrapping never moves a mark.
-                let old = state
-                    .doc
-                    .as_ref()
-                    .map(entries_for)
-                    .unwrap_or_default()
-                    .len();
-                let new = entries_for(&doc).len();
-                state.fresh = state.fresh.saturating_add(new.saturating_sub(old));
+                // arrived since the last fetch: the new document's
+                // entries after the old document's newest entry
+                // (matched on stamp, kind and head text), so the
+                // layout marks them. The count is in entries, never
+                // rows: wrapping never moves a mark. The match reads
+                // the head only because the server demotes an older
+                // multi-row entry from head plus body to head plus
+                // count: full texts would miss the re-sent anchor and
+                // mark the whole window. The server always sends the
+                // newest window, so a full window never grows:
+                // counting lengths would mark nothing while old
+                // entries drop out and new ones arrive unmarked.
+                // When the old newest entry is gone (more arrived
+                // than the window holds), every entry is new.
+                let old_entries = state.doc.as_ref().map(entries_for).unwrap_or_default();
+                let new_entries = entries_for(&doc);
+                let arrived = match old_entries.last() {
+                    Some(anchor) => match new_entries
+                        .iter()
+                        .rposition(|entry| entry.same_head(anchor))
+                    {
+                        Some(pos) => new_entries.len().saturating_sub(pos + 1),
+                        None => new_entries.len(),
+                    },
+                    None => new_entries.len(),
+                };
+                state.fresh = state.fresh.saturating_add(arrived);
                 // A refresh also drops old head entries once the
                 // newest-entry window moves past them. The held offset
                 // is a row into the laid-out body, so the same offset
                 // would name a different entry and the pane would slide
                 // under a still reader (ticket 1915): re-anchor it to
-                // the entry under the cursor instead.
-                if let Some(old_doc) = state.doc.as_ref() {
-                    let held = reanchored_scroll(old_doc, &doc, state.scroll, width, ascii);
-                    state.scroll = held;
+                // the entry under the cursor instead. While following,
+                // the pane tracks the tail, never an entry, so the
+                // anchor only holds a paused reader's place. A paused
+                // anchor names the entry the frame actually showed
+                // first (a held raw offset can name a row the frame
+                // never drew: a snapped single tail row, a separator
+                // the box skips, a trailing continuation the pin
+                // replaces), so it wins over the raw offset wherever
+                // both read; the rebuilt anchor rides along for the
+                // next refresh.
+                if state.following {
+                    // A following pane tracks the tail, never an entry:
+                    // park the tail offset and drop the drawn anchor so
+                    // the frame windows onto the newest entry. Only a
+                    // paused pane re-anchors the held entry.
+                    state.scroll = TAIL_SCROLL;
+                    state.drawn = None;
+                } else if let Some(old_doc) = state.doc.as_ref() {
+                    let held = reanchored_scroll(
+                        old_doc,
+                        &doc,
+                        state.scroll,
+                        state.drawn.as_ref(),
+                        width,
+                        ascii,
+                    );
+                    state.scroll = held.0;
+                    state.drawn = held.1;
                 }
             }
             state.want_tail = false;
@@ -513,6 +599,8 @@ pub fn on_fetched(
             state.scroll = 0;
             state.want_tail = false;
             state.fresh = 0;
+            // No document, no drawn entry.
+            state.drawn = None;
         }
         Err(err) => {
             // A failed fetch degrades only this pane: the failure
@@ -526,28 +614,29 @@ pub fn on_fetched(
             state.scroll = 0;
             state.want_tail = false;
             state.fresh = 0;
+            // No document, no drawn entry.
+            state.drawn = None;
         }
     }
 }
 
-/// One peek line's identity across refreshes: the stamp, the kind
-/// and the text together. One session record keeps all three across
-/// refreshes, so the same entry matches itself after the window moves;
-/// a bare text would collide on repeated log lines.
-fn line_key(line: &PeekLine) -> (&str, &str, &str) {
-    (line.at.as_str(), line.kind.as_str(), line.text.as_str())
-}
-
-/// The overlap between the old window and the new one: how many of the
-/// new window's head lines continue the old window's tail. The session
-/// only appends, so the true shift is the longest such run; a shorter
-/// run would mistake repeated lines for the seam.
-fn window_overlap(old: &[PeekLine], fresh: &[PeekLine]) -> usize {
+/// The overlap between the old window and the new one in entries:
+/// how many of the new window's head entries continue the old
+/// window's tail. The session only appends, so the true shift is the
+/// longest such run; a shorter run would mistake repeated entries for
+/// the seam. Entries match on their head (stamp, kind, head text),
+/// never the whole texts: the serve side demotes an older multi-row
+/// entry from head plus body to head plus count once a newer
+/// multi-row entry arrives, so the same entry's full texts never
+/// equal its re-sent self while its head still does.
+fn entry_overlap(old: &[Entry], fresh: &[Entry]) -> usize {
     let mut overlap = 0;
     for len in 1..=old.len().min(fresh.len()) {
-        let tail = old[old.len() - len..].iter().map(line_key);
-        let head = fresh[..len].iter().map(line_key);
-        if tail.eq(head) {
+        if old[old.len() - len..]
+            .iter()
+            .zip(fresh[..len].iter())
+            .all(|(a, b)| a.same_head(b))
+        {
             overlap = len;
         }
     }
@@ -566,7 +655,6 @@ struct EntryLayout {
     row_rule: Vec<bool>,
     row_intra: Vec<usize>,
     entry_first_row: Vec<usize>,
-    entry_span: Vec<(usize, usize)>,
 }
 
 /// Lay out one document's entry structure at the draw width: the same
@@ -581,26 +669,28 @@ fn entry_layout(doc: &PeekDoc, width: usize, ascii: bool) -> EntryLayout {
         row_rule: Vec::new(),
         row_intra: Vec::new(),
         entry_first_row: Vec::new(),
-        entry_span: Vec::new(),
     };
-    let mut line = 0;
+    let kind_w = kind_width(&entries);
     for (index, entry) in entries.iter().enumerate() {
-        if index > 0 && !shares_rule(&entries[index - 1], entry) {
+        // One rule between every pair of entries, like the draw
+        // path: consecutive tool rows never group, so the anchor
+        // maps onto the rows the pane actually shows.
+        if index > 0 {
             layout.row_entry.push(index);
             layout.row_rule.push(true);
             layout.row_intra.push(0);
             layout.rows += 1;
         }
         layout.entry_first_row.push(layout.rows);
-        let shown = entry_rows(entry, width, ascii, false, true).len().max(1);
+        let shown = entry_rows(entry, width, ascii, false, true, kind_w)
+            .len()
+            .max(1);
         for intra in 0..shown {
             layout.row_entry.push(index);
             layout.row_rule.push(false);
             layout.row_intra.push(intra);
         }
         layout.rows += shown;
-        layout.entry_span.push((line, entry.texts.len()));
-        line += entry.texts.len();
     }
     layout
 }
@@ -610,54 +700,141 @@ fn entry_layout(doc: &PeekDoc, width: usize, ascii: bool) -> EntryLayout {
 /// caller hands both documents with the draw width and glyph set; the
 /// held row maps through the folded layout both draws share, and the
 /// anchor (the entry plus the offset inside it) maps back through the
-/// new layout. A parked tail stays parked for the frame to window onto
+/// new layout. The shift counts in entries matched on their head, the
+/// same head the arrival count anchors on: the serve side collapses a
+/// demoted multi-row entry from head plus body to head plus count, so
+/// a whole-line match would find no overlap and jump the paused pane
+/// to the top. A parked tail stays parked for the frame to window onto
 /// the new tail; an anchor the new window dropped reads the top, never
-/// a stale row.
+/// a stale row. The rebuilt anchor rides along, so back-to-back
+/// refreshes with no keypress between them keep anchoring the same
+/// entry instead of degrading to the raw offset.
 fn reanchored_scroll(
     old: &PeekDoc,
     fresh: &PeekDoc,
     scroll: usize,
+    drawn: Option<&DrawnAnchor>,
     width: usize,
     ascii: bool,
-) -> usize {
-    if scroll == usize::MAX {
-        return scroll;
+) -> (usize, Option<DrawnAnchor>) {
+    if scroll == TAIL_SCROLL {
+        return (scroll, drawn.cloned());
     }
-    let before = entry_layout(old, width, ascii);
+    let old_entries = entries_for(old);
+    let new_entries = entries_for(fresh);
+    // The entry under the drawn first row, when the key path left
+    // one: the head key match is width-free, so a resize between the
+    // keypress and the fetch cannot misanchor it. The held raw
+    // offset can name a row the frame never drew (a snapped single
+    // tail row, a separator the box skips, a trailing continuation
+    // the pin replaces), so the anchor wins over it wherever both
+    // read. Without an anchor the raw offset maps through the folded
+    // layout both draws share, exactly like before.
     let after = entry_layout(fresh, width, ascii);
-    if before.rows == 0 || after.rows == 0 {
-        return scroll;
+    if after.rows == 0 {
+        return (scroll, None);
     }
-    let held = scroll.min(before.rows - 1);
-    let entry = before.row_entry[held];
-    let dropped = old
-        .lines
-        .len()
-        .saturating_sub(window_overlap(&old.lines, &fresh.lines));
-    let (first, _) = before.entry_span[entry];
-    if first < dropped {
-        return 0;
-    }
-    let shifted = first - dropped;
-    let found = after
-        .entry_span
-        .iter()
-        .position(|(start, len)| shifted >= *start && shifted < start + len);
-    let index = match found {
-        Some(index) => index,
-        None => return 0,
+    let anchored: Option<(usize, usize, bool, usize)> = drawn.and_then(|anchor| {
+        anchor
+            .entry_index(&old_entries)
+            .map(|index| (index, anchor.intra, anchor.rule, anchor.visible))
+    });
+    let held_entry: Option<(usize, usize, bool)> = anchored
+        .map(|(index, intra, rule, _)| (index, intra, rule))
+        .or_else(|| {
+            let before = entry_layout(old, width, ascii);
+            if before.rows == 0 {
+                return None;
+            }
+            // The body leads with the truncation note when the server
+            // cut the tail; the entry layout below starts at the first
+            // entry, so the held body row converts to layout space and
+            // back. Holding the note itself anchors the first entry,
+            // the row below it.
+            let body_rows = before.rows + usize::from(old.truncated);
+            let held = scroll
+                .min(body_rows - 1)
+                .saturating_sub(usize::from(old.truncated));
+            Some((
+                before.row_entry[held],
+                before.row_intra[held],
+                before.row_rule[held],
+            ))
+        });
+    let Some((entry, intra, rule)) = held_entry else {
+        return (scroll, None);
     };
-    let first_row = after.entry_first_row[index];
-    if before.row_rule[held] {
-        return first_row;
+    let dropped = old_entries
+        .len()
+        .saturating_sub(entry_overlap(&old_entries, &new_entries));
+    if entry < dropped {
+        return (0, None);
     }
-    let mut end = first_row;
+    let index = entry - dropped;
+    if index >= after.entry_first_row.len() {
+        return (0, None);
+    }
+    let new_entry = &new_entries[index];
+    // Back to body space: the new body leads with its own note.
+    let shift = usize::from(fresh.truncated);
+    let first_row = after.entry_first_row[index] + shift;
+    let rebuild = |intra: usize, rule: bool| DrawnAnchor {
+        at: new_entry.at.clone(),
+        kind: new_entry.kind.clone(),
+        head: new_entry.texts.first().cloned().unwrap_or_default(),
+        intra,
+        rule,
+        // The window rides along stale across a resize, like the
+        // offset it replaces: the head key still names the entry,
+        // and the inversion below degrades to the entry row itself.
+        visible: anchored.map(|(_, _, _, visible)| visible).unwrap_or(0),
+    };
+    // With an anchor the frame must hold the offset that draws the
+    // entry's new row first (the window math moves the drawn row
+    // past the offset); without one the entry row reads as before.
+    let invert = |first: usize| match anchored {
+        Some((_, _, _, visible)) => invert_window(first, &after, fresh.truncated, visible),
+        None => first,
+    };
+    if rule {
+        let held = invert(first_row);
+        return (held, Some(rebuild(0, true)));
+    }
+    let mut end = after.entry_first_row[index];
     while end < after.rows && after.row_entry[end] == index {
         end += 1;
     }
-    let rule = usize::from(after.row_rule[first_row]);
-    let shown = (end - first_row).saturating_sub(rule).max(1);
-    first_row + rule + before.row_intra[held].min(shown - 1)
+    let rule_rows = usize::from(after.row_rule[after.entry_first_row[index]]);
+    let shown = (end - after.entry_first_row[index])
+        .saturating_sub(rule_rows)
+        .max(1);
+    let intra = intra.min(shown - 1);
+    let first = first_row + rule_rows + intra;
+    let held = invert(first);
+    (held, Some(rebuild(intra, false)))
+}
+
+/// The scroll the frame must hold so it draws `first` first: the
+/// entry's new row is not the scroll to keep, because the frame
+/// re-windows the offset through its snap and rule skip (a single
+/// row below pins the tail shut, a separator yields to the next
+/// row). The largest offset at most two rows above that still draws
+/// the row wins (the adjustments move the drawn row at most two
+/// past the offset, and the same offset back keeps the most history
+/// on screen); else the row itself, which degrades to the anchored
+/// entry row exactly like before.
+fn invert_window(first: usize, after: &EntryLayout, truncated: bool, visible: usize) -> usize {
+    let shift = usize::from(truncated);
+    let len = after.rows + shift;
+    let head = after.entry_first_row.last().map(|head| head + shift);
+    let is_rule =
+        |row: usize| row >= shift && after.row_rule.get(row - shift).copied().unwrap_or(false);
+    for scroll in (first.saturating_sub(2)..=first).rev() {
+        if window_body(scroll, len, visible, head, &is_rule).first == first {
+            return scroll;
+        }
+    }
+    first
 }
 
 /// Record an out-of-band fetch for one target (the explicit `r`
@@ -729,6 +906,106 @@ pub fn clamp_visible(scroll: usize, len: usize, visible: usize) -> usize {
     scroll.min(len.saturating_sub(visible))
 }
 
+/// One windowed body window: the drawn first row, the drawn end, the
+/// rows hidden below, and whether the pane shows its newest head in
+/// the rule row's place (a starved pane with no body budget).
+pub struct BodyWindow {
+    /// The drawn first body row: the offset the frame actually
+    /// shows, after every pane adjustment. A held raw offset can
+    /// name a row the frame never draws (a snapped single tail row,
+    /// a separator the box skips, a trailing continuation the pin
+    /// replaces), so the key handler and the refresh anchor read
+    /// this, never the raw offset.
+    pub first: usize,
+    /// One past the drawn last body row.
+    pub end: usize,
+    /// Body rows hidden below the drawn window.
+    pub below: usize,
+    /// The starved-pane marker: the window collapsed onto the last
+    /// body row, which the frame replaces with the newest head.
+    pub skip_rule: bool,
+}
+
+/// Whether one laid-out peek row is a separator rule: a single dim
+/// run of rule glyphs. Rules size to the pane width (the layout
+/// builds them there), so the box rebuilds them at its inner width
+/// instead of cutting them with a marker.
+pub fn is_rule_row(row: &[crate::table::CellSeg]) -> bool {
+    use crate::theme::Tone;
+    row.len() == 1
+        && row[0].tone == Tone::Dim
+        && !row[0].text.is_empty()
+        && row[0].text.chars().all(|c| c == '\u{2500}' || c == '-')
+}
+
+/// Window one laid-out body into the visible rows: the one shared
+/// windowing every peek surface reads, so the offset a key leaves
+/// and the rows a frame draws can never disagree. `first_is_rule`
+/// names the separator rows (the refresh answers from its folded
+/// layout, the frame from its drawn rows). A single hidden row below
+/// pins the tail instead of spending the pane on its marker; a
+/// window opening on a separator yields to the next row (the
+/// separator counts above, so the pane never draws two rules in a
+/// row); a one-row tail window on a trailing continuation pins the
+/// newest head instead (a continuation names no time and no kind); a
+/// starved pane with no body budget shows the newest entry in the
+/// rule row's place. Above plus drawn plus below still equals the
+/// whole document, and a lone hidden row never stands.
+pub fn window_body(
+    scroll: usize,
+    len: usize,
+    visible: usize,
+    head: Option<usize>,
+    first_is_rule: &dyn Fn(usize) -> bool,
+) -> BodyWindow {
+    let mut first = clamp_visible(scroll, len, visible);
+    let mut end = (first + visible).min(len);
+    let mut below = len - end;
+    if below == 1 && end < len {
+        first += 1;
+        end += 1;
+        below = 0;
+    }
+    let skip_rule = end == first && len > 0;
+    if skip_rule {
+        first = len - 1;
+        end = len;
+        below = 0;
+    }
+    // Pin the newest head when the tail window holds no head row: a
+    // trailing continuation line names no time and no kind. The
+    // hidden continuations fold behind their shown head, so the
+    // window reports no rows below and the follow title stands.
+    if end == len {
+        if let Some(h) = head.filter(|&h| h < len) {
+            if end == first || (end - first == 1 && h < first) {
+                first = h;
+                end = h + 1;
+                below = 0;
+            }
+        }
+    }
+    if !skip_rule && first < end && first_is_rule(first) {
+        // A window opening on an entry separator would double the
+        // pane's own underline: the separator gives way to the next
+        // row, counted above, so the box keeps its one rule. A
+        // one-row window reaches one row further while rows still
+        // hide below, so above plus drawn plus below still equals
+        // the whole document.
+        first += 1;
+        if first == end && end < len {
+            end += 1;
+            below = below.saturating_sub(1);
+        }
+    }
+    BodyWindow {
+        first,
+        end,
+        below,
+        skip_rule,
+    }
+}
+
 /// The label for a target: `repo-a#41 worker`, or `repo-a#41` with no
 /// role.
 pub fn label(target: &PeekTarget) -> String {
@@ -759,7 +1036,7 @@ pub fn title_for(target: Option<&PeekTarget>, following: bool, row: Option<&Agen
 /// words read in the kind column. `unknown` is the serve side's for
 /// a diagnosed-unparseable record; matching it here is matching the
 /// contract, not a coincidence.
-pub const MISSING_STAMP: &str = "unknown";
+pub const MISSING_STAMP: &str = "--:--:--";
 /// The agent's own words.
 pub const KIND_SAYS: &str = "says";
 /// A tool result.
@@ -771,11 +1048,31 @@ pub const KIND_UNKNOWN: &str = "unknown";
 
 /// Display columns of the time field (`HH:MM:SS` or blank).
 pub const TIME_COL: usize = 8;
-/// Display columns of the kind field, padded; longer tool names cut
-/// to it with the shared marker.
+/// The narrow kind column: documents naming only short kinds (`says`,
+/// `bash`, `error`) keep this width, so their rows never shift.
 pub const KIND_COL: usize = 8;
-/// Columns before the entry text: time, one space, kind, one space.
-pub const PREFIX_COL: usize = TIME_COL + 1 + KIND_COL + 1;
+/// The widest the kind column grows: the longest kind name seen in
+/// the document, so a long tool name reads whole instead of cut.
+pub const KIND_COL_MAX: usize = 12;
+
+/// The kind column width for one laid-out document: the longest kind
+/// name seen, never below the narrow column and never past the max,
+/// so short documents keep their columns and long tool names read
+/// whole instead of cut with the shared marker.
+fn kind_width(entries: &[Entry]) -> usize {
+    let longest = entries
+        .iter()
+        .map(|entry| crate::table::display_width(&entry.kind))
+        .max()
+        .unwrap_or(0);
+    longest.clamp(KIND_COL, KIND_COL_MAX)
+}
+
+/// Columns before the entry text at one kind width: time, one space,
+/// kind, one space.
+fn prefix_width(kind_w: usize) -> usize {
+    TIME_COL + 1 + kind_w + 1
+}
 
 /// One peek stamp as wall-clock `HH:MM:SS`, like the web's
 /// `wallTime`: an ISO `YYYY-MM-DD[T ]HH:MM(:SS)?` stamp slices its
@@ -827,25 +1124,43 @@ pub fn wall_time(at: &str) -> Option<String> {
 }
 
 /// One laid-out entry: consecutive document lines folded together.
-/// Result and error output lines sharing one stamp read as one entry
-/// (the stream folds them, the popup unfolds them); every other line
-/// stands alone.
+/// Folding lines sharing one stamp read as one entry (the stream
+/// folds them, the popup unfolds them); every other line stands
+/// alone. A refresh anchors the old document's newest entry in the
+/// new one on [`Entry::same_head`] and marks only what arrived after
+/// it.
+#[derive(Debug, PartialEq, Eq)]
 struct Entry {
     kind: String,
     at: String,
     texts: Vec<String>,
 }
 
-/// Fold one peek document into entries: consecutive `result`/`error`
-/// continuation rows sharing one stamp join (one tool result with
-/// its output); every other line is its own entry. The record
-/// boundary rides the serve contract (`head` marks the first row of
-/// every record: a result's `-> tool | outcome` summary, a lone
-/// `says` line), never the text prefix, so an output line starting
-/// with `-> ` joins its own record instead of opening a phantom
-/// entry. A missing kind reads as the agent's words, like an older
-/// server's kindless lines. The kind is external text, so it reads
-/// through the same scrub as every other external string before
+impl Entry {
+    /// Whether two entries open the same head: one stamp, one kind,
+    /// one head text. The serve side demotes an older multi-row
+    /// entry from head plus body to head plus count once a newer
+    /// multi-row entry arrives, so the old newest entry's full texts
+    /// never equal its re-sent self while its head still does; one
+    /// stamp still names one record, so the head match anchors the
+    /// same entry, never a lookalike.
+    fn same_head(&self, other: &Entry) -> bool {
+        self.at == other.at && self.kind == other.kind && self.texts.first() == other.texts.first()
+    }
+}
+
+/// Fold one peek document into entries: consecutive folding lines
+/// sharing one stamp join (one tool result with its output); every
+/// other line is its own entry. Anything but the agent's words folds
+/// (tool calls, tool results under their own names, older `result`
+/// and `error` summaries), because new result heads are one-line
+/// targets under the tool's name, not a separate summary shape. The
+/// record boundary rides the serve contract (`head` marks the first
+/// row of every record), never the text shape, so an output line
+/// starting with `-> ` joins its own record instead of opening a
+/// phantom entry. A missing kind reads as the agent's words, like an
+/// older server's kindless lines. The kind is external text, so it
+/// reads through the same scrub as every other external string before
 /// anything matches on it.
 fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
@@ -855,11 +1170,14 @@ fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
         } else {
             crate::render::clean(&line.kind)
         };
-        let folds = kind == KIND_RESULT || kind == KIND_ERROR;
+        let folds = kind != KIND_SAYS && kind != KIND_UNKNOWN;
         // A head row always starts a new entry, so two consecutive
-        // records never fold into one and the second summary is
-        // never buried as another output line. Continuation rows
-        // join the entry their own head opened.
+        // records never fold into one and the second head is never
+        // buried as another output line: records on a real stream
+        // carry distinct microsecond stamps, so a same-kind,
+        // same-stamp continuation is an output line of the entry it
+        // follows. Continuation rows join the entry their own head
+        // opened.
         let joins = folds
             && !line.head
             && entries
@@ -882,23 +1200,226 @@ fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
     entries
 }
 
+/// The entry a drawn first body row belongs to: the head key the
+/// refresh matches on (stamp, kind, head text: the same triple the
+/// arrival count anchors on), plus the offset inside that entry. A
+/// separator row belongs to the entry below it, like the frame's
+/// rule skip, so a window that yields to the next row still anchors
+/// the row it shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawnAnchor {
+    /// The entry's stamp, matched exactly.
+    pub at: String,
+    /// The entry's kind, matched exactly.
+    pub kind: String,
+    /// The entry's head text, matched exactly.
+    pub head: String,
+    /// The offset of the drawn row inside the entry's folded rows.
+    pub intra: usize,
+    /// Whether the drawn row was a separator for this entry.
+    pub rule: bool,
+    /// The visible body rows the frame showed when the anchor stuck:
+    /// the refresh inverts the new scroll through this same window,
+    /// so the held entry lands on the row the frame will actually
+    /// draw first instead of a row its snap or rule skip moves past.
+    pub visible: usize,
+}
+
+impl DrawnAnchor {
+    /// The entry this anchor names, by its head key: the same head
+    /// match the arrival count anchors on, so a demoted multi-row
+    /// entry (head plus body re-sent as head plus count) still
+    /// matches its re-sent self whatever the widths lay out.
+    fn entry_index(&self, entries: &[Entry]) -> Option<usize> {
+        entries.iter().position(|entry| {
+            entry.at == self.at
+                && entry.kind == self.kind
+                && entry.texts.first().is_some_and(|head| head == &self.head)
+        })
+    }
+}
+
+/// The frame window an anchor sticks to: the drawn rows at the pane
+/// width, the newest entry's head for the one-row pin, the held
+/// offset, and the visible body rows. The key path hands the same
+/// window it clamped into, so the anchor always names the row on
+/// screen.
+pub struct AnchorWindow<'a> {
+    /// The drawn body rows at the pane width (title excluded).
+    pub rows: &'a [Vec<crate::table::CellSeg>],
+    /// The newest entry's head row, for the one-row pin.
+    pub head: Option<usize>,
+    /// The held offset after the motion.
+    pub scroll: usize,
+    /// The visible body rows the frame showed.
+    pub visible: usize,
+}
+
+/// The drawn anchor after a scroll motion: window the new offset
+/// through the same rows the frame shows and name the entry under
+/// the drawn first row. The Home key path calls this after every
+/// motion with the rows it clamped into, so the anchor always names
+/// the row on screen; callers on other surfaces leave the anchor
+/// cleared and the refresh falls back to the raw offset.
+pub fn anchor_after_scroll(
+    doc: &PeekDoc,
+    width: usize,
+    ascii: bool,
+    fresh: usize,
+    window: &AnchorWindow,
+) -> Option<DrawnAnchor> {
+    let len = window.rows.len();
+    let first = window_body(window.scroll, len, window.visible, window.head, &|row| {
+        is_rule_row(&window.rows[row])
+    })
+    .first;
+    let mut anchor = first_row_anchor(doc, width, ascii, fresh, first)?;
+    anchor.visible = window.visible;
+    Some(anchor)
+}
+
+/// The entry under one laid-out body row: walk the entries with the
+/// same folded rows the frame paints, so the anchor names the entry
+/// the frame actually shows first. The leading truncation note reads
+/// as row zero; a trailing session-ended line anchors nothing (the
+/// refresh falls back to the raw offset for it). `fresh` is the
+/// state's mark count, so the walk lays out exactly the rows the
+/// frame drew: every head reserves the mark's columns whether it
+/// carries the mark or not, so marks never move a row.
+pub fn first_row_anchor(
+    doc: &PeekDoc,
+    width: usize,
+    ascii: bool,
+    fresh: usize,
+    first: usize,
+) -> Option<DrawnAnchor> {
+    let entries = entries_for(doc);
+    if entries.is_empty() {
+        return None;
+    }
+    let kind_w = kind_width(&entries);
+    let new_from = entries.len().saturating_sub(fresh);
+    let mut row = usize::from(doc.truncated);
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            if first == row {
+                return Some(DrawnAnchor {
+                    at: entry.at.clone(),
+                    kind: entry.kind.clone(),
+                    head: entry.texts.first().cloned().unwrap_or_default(),
+                    intra: 0,
+                    rule: true,
+                    // The key path stamps the window it drew through;
+                    // a bare row anchor reads no window.
+                    visible: 0,
+                });
+            }
+            row += 1;
+        }
+        let shown = entry_rows(
+            entry,
+            width,
+            ascii,
+            index >= new_from && fresh > 0,
+            true,
+            kind_w,
+        )
+        .len()
+        .max(1);
+        if first >= row && first < row + shown {
+            return Some(DrawnAnchor {
+                at: entry.at.clone(),
+                kind: entry.kind.clone(),
+                head: entry.texts.first().cloned().unwrap_or_default(),
+                intra: first - row,
+                rule: false,
+                // The key path stamps the window it drew through;
+                // a bare row anchor reads no window.
+                visible: 0,
+            });
+        }
+        row += shown;
+    }
+    None
+}
+
+/// The body row a paused pane starts its window from: the held
+/// entry's head row in this layout, resolved through the drawn
+/// anchor's head key (stamp, kind, head text: the same triple the
+/// arrival count and the refresh anchor read, so a demoted multi-row
+/// entry still matches its re-sent self). `None` while following,
+/// with no anchor, or when the anchor names no entry of this
+/// document: those panes window the raw offset exactly like before.
+///
+/// One resolver feeds every surface that windows the peek document
+/// at its own width (the Agents table peek, the agent view, the popup
+/// Peek tab): the key path and the refresh hold the entry, and each
+/// surface starts from its held row in its own layout instead of
+/// clamping a foreign offset into its own tail, so a taller pane
+/// never slides a paused reader off the held entry. Home needs no
+/// call: its refresh already re-anchors the raw offset onto the same
+/// entry for its own height. A held start never clamps into the
+/// tail: the rows below pad instead, and the counts still sum to the
+/// whole document.
+pub fn paused_window_start(
+    state: &PeekState,
+    doc: &PeekDoc,
+    width: usize,
+    ascii: bool,
+    fold: bool,
+) -> Option<usize> {
+    if state.following {
+        return None;
+    }
+    let anchor = state.drawn.as_ref()?;
+    let entries = entries_for(doc);
+    let index = anchor.entry_index(&entries)?;
+    let kind_w = kind_width(&entries);
+    // The held row in layout order (rules included, like the draw
+    // path): marks never change a row count, so the walk lays out
+    // unmarked and still names the rows the frame draws. A rule
+    // anchor reads its entry's head, like the frame's rule yield,
+    // and an offset inside the entry rides along clamped to the
+    // rows this layout folds (a width change wraps differently),
+    // so a wrapped row stays inside its entry whatever the width.
+    let mut row = usize::from(doc.truncated);
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            row += 1;
+        }
+        if i == index {
+            if anchor.rule {
+                return Some(row);
+            }
+            let shown = entry_rows(entry, width, ascii, false, fold, kind_w)
+                .len()
+                .max(1);
+            return Some(row + anchor.intra.min(shown - 1));
+        }
+        row += entry_rows(entry, width, ascii, false, fold, kind_w)
+            .len()
+            .max(1);
+    }
+    None
+}
+
 /// Greedy word wrap without cut markers: words fill rows to the
-/// width, and a word longer than the row splits at a character
-/// boundary with no marker, so the continuation never passes for a
-/// cut. Blank words never open empty rows.
+/// width, and a word longer than the row splits on an extended
+/// grapheme cluster boundary with no marker, so the continuation
+/// never passes for a cut and a flag pair, a joiner sequence or a
+/// base with its marks never splits mid-cluster. Blank words never
+/// open empty rows.
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
     let width = width.max(1);
     let mut rows = vec![String::new()];
     let mut taken = 0usize;
     for word in text.split(' ').filter(|word| !word.is_empty()) {
-        // No `max(1)`: the word measures by the display-width
-        // ruler, so a combining mark rides its base with no column
-        // of its own instead of splitting the row early.
-        let cells: usize = word
-            .chars()
-            .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
-            .sum();
+        // By the display-width ruler: a combining mark rides its
+        // base with no column of its own (a cluster's width already
+        // counts that), instead of splitting the row early.
+        let cells: usize = word.graphemes(true).map(UnicodeWidthStr::width).sum();
         if taken > 0 && taken + 1 + cells <= width {
             rows.last_mut().expect("wrap row").push(' ');
             rows.last_mut().expect("wrap row").push_str(word);
@@ -919,16 +1440,16 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
             let mut cut = String::new();
             let mut used = 0usize;
             let mut split = 0usize;
-            for (index, ch) in rest.char_indices() {
-                // No `max(1)`: the split fills by the same ruler the
-                // word measured with, so a combining mark never
-                // steals a column from the room.
-                let cell = UnicodeWidthChar::width(ch).unwrap_or(0);
+            for cluster in rest.graphemes(true) {
+                // Same ruler as the measure above: a combining mark
+                // rides its cluster with no column of its own, so it
+                // never steals a column from the room.
+                let cell = UnicodeWidthStr::width(cluster);
                 if used + cell > width {
                     break;
                 }
                 used += cell;
-                split = index + ch.len_utf8();
+                split += cluster.len();
             }
             if split == 0 {
                 split = rest.len();
@@ -1013,14 +1534,14 @@ fn text_tone(kind: &str) -> crate::theme::Tone {
 }
 
 /// Pad one kind word to the kind column in display columns, cutting
-/// longer tool names with the shared marker.
-fn fit_kind(kind: &str, ascii: bool) -> String {
-    let cut = crate::render::truncate_line(kind, KIND_COL as u16, ascii);
+/// tool names past the document's width with the shared marker.
+fn fit_kind(kind: &str, ascii: bool, kind_w: usize) -> String {
+    let cut = crate::render::truncate_line(kind, kind_w as u16, ascii);
     let wide = crate::table::display_width(&cut);
-    if wide >= KIND_COL {
+    if wide >= kind_w {
         return cut;
     }
-    format!("{cut}{}", " ".repeat(KIND_COL - wide))
+    format!("{cut}{}", " ".repeat(kind_w - wide))
 }
 
 /// One entry head row: the text-3 wall-clock time (blank when the
@@ -1028,14 +1549,20 @@ fn fit_kind(kind: &str, ascii: bool) -> String {
 /// (result lines in text-2, error lines in err, prose in text). A
 /// `new` mark rides the head row for entries that arrived since the
 /// last scroll.
-fn head_row(entry: &Entry, text: &str, ascii: bool, is_new: bool) -> Vec<crate::table::CellSeg> {
+fn head_row(
+    entry: &Entry,
+    text: &str,
+    ascii: bool,
+    is_new: bool,
+    kind_w: usize,
+) -> Vec<crate::table::CellSeg> {
     use crate::table::CellSeg;
     use crate::theme::Tone;
     let time = wall_time(&entry.at).unwrap_or_else(|| " ".repeat(TIME_COL));
     let mut segs = vec![
         CellSeg::plain(time, Tone::Faint),
         CellSeg::plain(" ".to_string(), Tone::Text),
-        CellSeg::plain(fit_kind(&entry.kind, ascii), Tone::Accent),
+        CellSeg::plain(fit_kind(&entry.kind, ascii, kind_w), Tone::Accent),
         CellSeg::plain(" ".to_string(), Tone::Text),
         CellSeg::plain(text.to_string(), text_tone(&entry.kind)),
     ];
@@ -1045,73 +1572,126 @@ fn head_row(entry: &Entry, text: &str, ascii: bool, is_new: bool) -> Vec<crate::
     segs
 }
 
+/// The hidden count a `+N lines` (`+1 line`) count row names, else
+/// None: the serve side keeps one per capped entry, using the same
+/// words the folded marker below prints.
+fn count_value(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix('+')?;
+    let (digits, word) = rest.split_once(' ')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if word != "line" && word != "lines" {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The hidden output rows behind an entry's head: a count row the
+/// server kept names its whole cut, so it counts at face value
+/// instead of as one hidden line; every other body line counts once.
+fn hidden_lines(cleaned: &[String]) -> usize {
+    cleaned
+        .iter()
+        .skip(1)
+        .map(|text| count_value(text).unwrap_or(1))
+        .sum()
+}
+
 /// One entry's display rows: a message wraps into an indented block,
-/// a tool call cuts to one line, a result folds to its summary plus
-/// a `+N lines` marker (or unfolds every line for the popup). The
-/// `new` mark rides the head row only.
+/// any other entry folds to its head plus a `+N lines` marker (or
+/// unfolds every line for the popup). A single-row entry (a tool
+/// call, a bare result) reads its head alone. The `new` mark rides
+/// the head row only.
+// Display columns the `new` mark rides beside a fresh head row.
+const NEW_MARK_W: usize = 4; // " new"
+
 fn entry_rows(
     entry: &Entry,
     width: usize,
     ascii: bool,
     is_new: bool,
     fold: bool,
+    kind_w: usize,
 ) -> Vec<Vec<crate::table::CellSeg>> {
     use crate::table::CellSeg;
     use crate::theme::Tone;
-    let text_width = width.saturating_sub(PREFIX_COL).max(1);
+    let indent = prefix_width(kind_w);
+    let text_width = width.saturating_sub(indent).max(1);
+    // Every head row reserves the ` new` mark's columns, marked or
+    // not: the layout never changes when marks arrive or clear, so a
+    // keypress (which spends the marks) can never rewrap a head and
+    // move the pane height by a row under a paused reader. A fresh
+    // head carries the mark beside its text, so the mark and the
+    // `+N lines` count both survive instead of pushing the row over
+    // the pane width. Continuation lines keep the full width; only
+    // head rows pay.
+    let head_width = text_width.saturating_sub(NEW_MARK_W).max(1);
     let cleaned: Vec<String> = entry
         .texts
         .iter()
         .map(|text| crate::render::clean(text))
         .collect();
     let head_text = cleaned.first().cloned().unwrap_or_default();
-    if entry.kind == KIND_RESULT || entry.kind == KIND_ERROR {
+    if entry.kind != KIND_SAYS && entry.kind != KIND_UNKNOWN {
+        // Every folding entry cuts its head (never wrapped) on the
+        // shared boundary; the marker counts the hidden body. The
+        // head cuts at the marked width, so the `new` mark the head
+        // row carries still fits beside the count.
         if fold {
-            let extra = cleaned.len().saturating_sub(1);
+            let extra = hidden_lines(&cleaned);
             if extra == 0 {
-                let cut = crate::render::truncate_line(&head_text, text_width as u16, ascii);
-                return vec![head_row(entry, &cut, ascii, is_new)];
+                let cut = crate::render::truncate_line(&head_text, head_width as u16, ascii);
+                return vec![head_row(entry, &cut, ascii, is_new, kind_w)];
             }
             let marker = format!(" +{extra} {}", if extra == 1 { "line" } else { "lines" });
-            let room = text_width.saturating_sub(crate::table::display_width(&marker));
-            let mut summary = crate::render::truncate_line(&head_text, room.max(1) as u16, ascii);
+            let marker_w = crate::table::display_width(&marker);
+            // The marker never cuts: when the head leaves it no room
+            // the marker reads alone instead of losing its tail. The
+            // lone marker lays out at the full text width minus the
+            // mark it carries (never wrapped: folding heads cut, so
+            // the row count stays one whatever the mark does).
+            if head_width <= marker_w {
+                let room = text_width
+                    .saturating_sub(if is_new { NEW_MARK_W } else { 0 })
+                    .max(1);
+                let lone = crate::render::truncate_line(&marker, room as u16, ascii);
+                return vec![head_row(entry, &lone, ascii, is_new, kind_w)];
+            }
+            let room = head_width - marker_w;
+            let mut summary = crate::render::truncate_line(&head_text, room as u16, ascii);
             summary.push_str(&marker);
-            return vec![head_row(entry, &summary, ascii, is_new)];
+            return vec![head_row(entry, &summary, ascii, is_new, kind_w)];
         }
         let mut rows = Vec::new();
         for (index, text) in cleaned.iter().enumerate() {
-            let cut = crate::render::truncate_line(text, text_width as u16, ascii);
+            let cut_at = if index == 0 { head_width } else { text_width };
+            let cut = crate::render::truncate_line(text, cut_at as u16, ascii);
             if index == 0 {
-                rows.push(head_row(entry, &cut, ascii, is_new));
+                rows.push(head_row(entry, &cut, ascii, is_new, kind_w));
             } else {
                 rows.push(vec![
-                    CellSeg::plain(" ".repeat(PREFIX_COL), Tone::Text),
+                    CellSeg::plain(" ".repeat(indent), Tone::Text),
                     CellSeg::plain(cut, text_tone(&entry.kind)),
                 ]);
             }
         }
         return rows;
     }
-    if entry.kind != KIND_SAYS && entry.kind != KIND_UNKNOWN {
-        // A tool call is one line: its one-line target, cut (never
-        // wrapped) on the shared boundary.
-        let cut = crate::render::truncate_line(&head_text, text_width as u16, ascii);
-        return vec![head_row(entry, &cut, ascii, is_new)];
-    }
     let mut rows = Vec::new();
-    let wrapped = wrap_text(&head_text, text_width);
+    let wrapped = wrap_text(&head_text, head_width);
     for (index, row) in wrapped.iter().enumerate() {
         if index == 0 {
-            rows.push(head_row(entry, row, ascii, is_new));
+            rows.push(head_row(entry, row, ascii, is_new, kind_w));
         } else {
             rows.push(vec![
-                CellSeg::plain(" ".repeat(PREFIX_COL), Tone::Text),
+                CellSeg::plain(" ".repeat(indent), Tone::Text),
                 CellSeg::plain(row.clone(), text_tone(&entry.kind)),
             ]);
         }
     }
     if rows.is_empty() {
-        rows.push(head_row(entry, "", ascii, is_new));
+        rows.push(head_row(entry, "", ascii, is_new, kind_w));
     }
     rows
 }
@@ -1123,16 +1703,6 @@ fn rule_row(width: usize, ascii: bool) -> Vec<crate::table::CellSeg> {
     use crate::theme::Tone;
     let glyph = if ascii { "-" } else { "\u{2500}" };
     vec![CellSeg::plain(glyph.repeat(width.max(1)), Tone::Dim)]
-}
-
-/// Whether two adjacent entries share a rule: consecutive calls of
-/// the same tool read as one group, everything else separates.
-fn shares_rule(left: &Entry, right: &Entry) -> bool {
-    left.kind == right.kind
-        && left.kind != KIND_SAYS
-        && left.kind != KIND_RESULT
-        && left.kind != KIND_ERROR
-        && left.kind != KIND_UNKNOWN
 }
 
 /// Cut one laid-out row to the pane width when it overflows (only
@@ -1163,7 +1733,10 @@ fn fit_row(
 /// session-ended line for a finished agent, and the truncation marker
 /// when the server cut the tail. One core feeds every surface (the
 /// stream panes fold, the popup unfolds, plain prints the same rows),
-/// so the surfaces can never disagree.
+/// so the surfaces can never disagree. The second return names, for
+/// every entry, the body-row index its head row lands on, so a pane
+/// with room for one row can pin the newest head instead of a bare
+/// continuation line.
 #[allow(clippy::too_many_arguments)]
 fn layout_rows(
     doc: &PeekDoc,
@@ -1172,22 +1745,38 @@ fn layout_rows(
     fresh: usize,
     ended: Option<&str>,
     fold: bool,
-) -> Vec<Vec<crate::table::CellSeg>> {
+) -> (Vec<Vec<crate::table::CellSeg>>, Vec<usize>) {
     use crate::table::CellSeg;
     use crate::theme::Tone;
     let entries = entries_for(doc);
     let mut rows: Vec<Vec<crate::table::CellSeg>> = Vec::new();
+    let mut heads: Vec<usize> = Vec::new();
+    // The cut is at the old end, so the truncation marker reads
+    // first: a tail window below it never passes the newest line off
+    // as the whole run.
+    if doc.truncated {
+        rows.push(vec![CellSeg::plain(
+            crate::render::clean(crate::words::PEEK_TRUNCATED),
+            Tone::Text,
+        )]);
+    }
+    let kind_w = kind_width(&entries);
     let new_from = entries.len().saturating_sub(fresh);
     for (index, entry) in entries.iter().enumerate() {
-        if index > 0 && !shares_rule(&entries[index - 1], entry) {
+        // One rule between every pair of entries: consecutive tool
+        // rows never read as one group, so two results in a row
+        // still separate.
+        if index > 0 {
             rows.push(rule_row(width, ascii));
         }
+        heads.push(rows.len());
         rows.extend(entry_rows(
             entry,
             width,
             ascii,
             index >= new_from && fresh > 0,
             fold,
+            kind_w,
         ));
     }
     if let Some(status) = ended {
@@ -1196,15 +1785,24 @@ fn layout_rows(
             Tone::Text,
         )]);
     }
-    if doc.truncated {
-        rows.push(vec![CellSeg::plain(
-            crate::render::clean(crate::words::PEEK_TRUNCATED),
-            Tone::Text,
-        )]);
-    }
-    rows.into_iter()
-        .map(|row| fit_row(row, width, ascii))
-        .collect()
+    (
+        rows.into_iter()
+            .map(|row| fit_row(row, width, ascii))
+            .collect(),
+        heads,
+    )
+}
+
+/// The finished-agent word when the shown row has left the live
+/// set: ended, failed and lost agents read the session-ended line,
+/// every other state reads no line.
+fn ended_status<'a>(state: &PeekState, snapshot: Option<&'a Snapshot>) -> Option<&'a str> {
+    state
+        .shown
+        .as_ref()
+        .and_then(|target| row_for_target(snapshot, target))
+        .and_then(|row| row.status.as_deref())
+        .filter(|status| matches!(*status, "ended" | "failed" | "lost"))
 }
 
 /// The pane body's display rows for the state. Pure layout: every
@@ -1218,15 +1816,45 @@ pub fn body_rows(
 ) -> Vec<Vec<crate::table::CellSeg>> {
     match state.doc.as_ref() {
         Some(doc) if !doc.lines.is_empty() => {
-            let ended = state
-                .shown
-                .as_ref()
-                .and_then(|target| row_for_target(snapshot, target))
-                .and_then(|row| row.status.as_deref())
-                .filter(|status| matches!(*status, "ended" | "failed" | "lost"));
-            layout_rows(doc, width, ascii, state.fresh, ended, fold)
+            layout_rows(
+                doc,
+                width,
+                ascii,
+                state.fresh,
+                ended_status(state, snapshot),
+                fold,
+            )
+            .0
         }
         _ => Vec::new(),
+    }
+}
+
+/// The body-row index of the newest entry's head row, when the shown
+/// document has entries: the pin target when one body row is left,
+/// so a starved pane shows the head with its time and kind instead
+/// of a trailing continuation line. Parallel to the folded
+/// `body_rows` at the same width, so the index always names the same
+/// row; `None` with no document or no entries.
+pub fn newest_head(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+) -> Option<usize> {
+    match state.doc.as_ref() {
+        Some(doc) if !doc.lines.is_empty() => layout_rows(
+            doc,
+            width,
+            ascii,
+            state.fresh,
+            ended_status(state, snapshot),
+            true,
+        )
+        .1
+        .into_iter()
+        .last(),
+        _ => None,
     }
 }
 
@@ -1254,6 +1882,25 @@ pub fn measure_row(segs: &[crate::table::CellSeg]) -> Vec<crate::table::ToneSpan
         at += wide;
     }
     spans
+}
+
+/// The full pane rows plus the newest entry's head index at one
+/// width, or empty rows and no head while the pane is closed: the one
+/// head-aware read for boxed panes, so the rows and the head can
+/// never disagree on the layout. The head indexes the body rows (the
+/// title row excluded), matching the split every frame makes.
+pub fn full_rows_and_head(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+) -> (Vec<Vec<crate::table::CellSeg>>, Option<usize>) {
+    if !state.open {
+        return (Vec::new(), None);
+    }
+    let rows = render_full_rows(state, snapshot, width, ascii);
+    let head = newest_head(state, snapshot, width, ascii);
+    (rows, head)
 }
 
 /// The full pane rows with spans: the title plus the unscrolled
@@ -1385,7 +2032,24 @@ pub fn render_following_rows(
         )]];
     }
     let body = body_rows(state, snapshot, width, ascii, fold);
-    let start = state.scroll.min(body.len());
+    // A paused pane starts from the held entry in this layout (the
+    // same resolver the Agents and agent views read), so a popup
+    // opened from a paused pane near the tail holds its entry across
+    // arrivals instead of sliding on a Home-width offset. A parked
+    // tail offset (`TAIL_SCROLL`: a `G`, or a following retarget still
+    // holding its fetch offset) reads the whole document from the
+    // top: the popup box windows the tail itself and the pane paths
+    // window into their own rows, so slicing from the raw offset
+    // would draw an empty title-only pane.
+    let held = state
+        .doc
+        .as_ref()
+        .and_then(|doc| paused_window_start(state, doc, width, ascii, fold));
+    let start = match held {
+        Some(start) => start.min(body.len()),
+        None if state.scroll >= body.len() => 0,
+        None => state.scroll,
+    };
     let mut out = vec![vec![CellSeg::plain(
         title_line_following(state, snapshot, width, ascii, following),
         Tone::Text,
@@ -1451,7 +2115,19 @@ pub fn render_windowed_rows(
     }
     let body = body_rows(state, snapshot, width, ascii, true);
     let visible_body = visible.saturating_sub(1);
-    let eff = clamp_visible(state.scroll, body.len(), visible_body);
+    // A paused pane windows from the held entry, never from a foreign
+    // offset clamped into this view's tail: the Home key path holds an
+    // offset for Home's height, and clamping it into a taller box
+    // would slide the reader off the held entry. The rows below pad
+    // instead of pulling the start back.
+    let eff = match state
+        .doc
+        .as_ref()
+        .and_then(|doc| paused_window_start(state, doc, width, ascii, true))
+    {
+        Some(start) => start.min(body.len()),
+        None => clamp_visible(state.scroll, body.len(), visible_body),
+    };
     let end = (eff + visible_body).min(body.len());
     let mut title = agent_title_line(state, snapshot, width, ascii);
     // A fresh top reads `following` until the person scrolls: the
@@ -1486,8 +2162,12 @@ pub fn scroll_by(state: &mut PeekState, delta: i64, body_len: usize, visible_bod
     // Counted motions are never the `G` tail request: any pending
     // tail parks only through `LastRow`. Any scroll spends the `new`
     // marks: they name entries that arrived since the last scroll.
+    // The drawn anchor goes with the marks: the Home key path
+    // re-sticks it to the row the frame actually shows after the
+    // motion, and any other surface falls back to the raw offset.
     state.want_tail = false;
     state.fresh = 0;
+    state.drawn = None;
     if delta < 0 {
         clamp_scroll(state, body_len, visible_body);
         state.scroll = state.scroll.saturating_sub(delta.unsigned_abs() as usize);
@@ -1527,15 +2207,18 @@ pub fn on_action(
         Action::PeekFollow => {
             // Pin follow to the selection: opening the pane pins it,
             // and `G` re-pins it wherever focus sits. Idempotent.
-            // A retarget opens at the top (the title reads `following`
-            // until the person scrolls); a held target keeps the
-            // reader's place.
+            // A retarget opens at the tail (the title reads
+            // `following` with the tail visible); a held target keeps
+            // the reader's place.
             state.following = true;
             // Retargeting (or holding) is the worker's job: it sees
-            // the resolved target change on its next tick.
+            // the resolved target change on its next tick. A retarget
+            // drops the drawn anchor with the document it names; a
+            // held target keeps the reader's place and its anchor.
             if current != state.shown.as_ref() {
-                state.scroll = 0;
+                state.scroll = TAIL_SCROLL;
                 state.want_tail = false;
+                state.drawn = None;
             }
             Vec::new()
         }
@@ -1563,6 +2246,10 @@ pub fn on_action(
             state.scroll = 0;
             state.want_tail = false;
             state.fresh = 0;
+            // The Home key path re-sticks the drawn anchor to the
+            // top row; any other surface falls back to the raw
+            // offset, exactly like before.
+            state.drawn = None;
             Vec::new()
         }
         Action::LastRow => {
@@ -1823,7 +2510,10 @@ mod tests {
         };
         on_action(&mut state, Action::PeekFollow, Some(&other), 0);
         assert!(state.following);
-        assert_eq!(state.scroll, 0, "a changed target leaves no scroll behind");
+        assert_eq!(
+            state.scroll, TAIL_SCROLL,
+            "a changed target opens at the tail while following"
+        );
     }
 
     #[test]
@@ -2371,7 +3061,7 @@ mod tests {
         // document) pins the offset at zero.
         for len in 0..=60usize {
             for visible in [0usize, 1, 2, 5, 11, 21, 40] {
-                let end = clamp_visible(usize::MAX, len, visible);
+                let end = clamp_visible(TAIL_SCROLL, len, visible);
                 assert_eq!(
                     end,
                     len.saturating_sub(visible),
@@ -2414,7 +3104,7 @@ mod tests {
                 state.doc = Some(ready_doc(&refs));
                 let rows = laid_len(&state, 80);
                 assert_eq!(rows, 2 * len - 1, "len={len}: rules separate the entries");
-                state.scroll = usize::MAX;
+                state.scroll = TAIL_SCROLL;
                 let shown = render_windowed(&state, None, 80, false, visible);
                 let want = visible.min(1 + rows);
                 assert_eq!(
@@ -2571,7 +3261,30 @@ mod tests {
             role: None,
         };
         on_fetched(&mut state, &other, Ok(ready_doc(&["x"])), Some(&other));
-        assert_eq!(state.scroll, 0);
+        assert_eq!(
+            state.scroll,
+            usize::MAX,
+            "a retarget opens at the tail while following"
+        );
+        assert_eq!(state.shown, Some(other));
+    }
+
+    #[test]
+    fn a_paused_retarget_still_opens_at_the_top() {
+        // A held (paused) pane keeps its top-open retarget: only a
+        // following pane lands on the tail.
+        let mut state = PeekState::default();
+        state.following = false;
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.scroll = 1;
+        let other = PeekTarget {
+            id: String::new(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        on_fetched(&mut state, &other, Ok(ready_doc(&["x"])), Some(&other));
+        assert_eq!(state.scroll, 0, "a paused retarget opens at the top");
         assert_eq!(state.shown, Some(other));
     }
 
@@ -2614,11 +3327,11 @@ mod tests {
     }
 
     #[test]
-    fn a_retarget_without_g_opens_at_the_top() {
-        // Opening and switching rows start at the top with
-        // `following` in the title until the person scrolls: no parked
-        // tail means a retarget fetch resets to zero even from an old
-        // tail.
+    fn a_retarget_without_g_opens_at_the_tail() {
+        // Opening and switching rows land on the tail while following:
+        // the title reads `following` with the tail visible, never
+        // the oldest entry. A parked `G` is no longer special: the
+        // tail is where every following retarget opens.
         let mut state = PeekState::default();
         state.following = true;
         state.shown = Some(target());
@@ -2636,36 +3349,113 @@ mod tests {
             Ok(ready_doc(&["x", "y", "z"])),
             Some(&other),
         );
-        assert_eq!(state.scroll, 0, "a plain retarget opens at the top");
+        assert_eq!(
+            state.scroll, TAIL_SCROLL,
+            "a plain retarget opens at the tail while following"
+        );
         assert!(state.following, "a retarget stays following until a scroll");
         // No listed row here, so the agent title leads with the empty
-        // dot; the retarget fetch still reads following at the top.
+        // dot; the retarget fetch still reads following on the tail.
         let windowed = render_windowed(&state, Some(&snapshot_for(&other)), 80, false, 4);
         assert!(
             windowed[0].contains("(following)"),
-            "the title reads following at the top, got {:?}",
+            "the title reads following on the tail, got {:?}",
             windowed[0]
         );
-        // The windowed pane agrees with a cut tail: the fresh top
+        assert!(
+            windowed.iter().any(|line| line.contains("z")),
+            "the tail window shows the newest line, got {windowed:?}"
+        );
+        // The windowed pane agrees with a cut head: the fresh tail
         // reads following though nobody scrolled, never scrolled
-        // with zero above.
+        // with a cut below.
         let mut long = PeekState::default();
         long.shown = Some(other.clone());
         long.doc = Some(ready_doc(&[
             "one", "two", "three", "four", "five", "six", "seven", "eight",
         ]));
-        long.scroll = 0;
+        long.scroll = TAIL_SCROLL;
         let windowed = render_windowed(&long, None, 120, false, 4);
         assert!(
             windowed[0].contains("(following)"),
-            "the cut fresh top reads following, got {:?}",
+            "the tail reads following, got {:?}",
             windowed[0]
+        );
+        assert!(
+            windowed.iter().any(|line| line.contains("eight")),
+            "the tail window shows the newest line, got {windowed:?}"
+        );
+    }
+
+    #[test]
+    fn a_parked_tail_offset_reads_the_whole_document() {
+        // A following retarget parks `TAIL_SCROLL` until its fetch
+        // lands: the unwindowed rows must read the whole document
+        // from the top (the popup box windows the tail itself),
+        // never an empty title-only pane. A real offset still
+        // slices from its row.
+        let mut state = PeekState::default();
+        state.following = true;
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        let other = PeekTarget {
+            id: String::new(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        on_fetched(
+            &mut state,
+            &other,
+            Ok(ready_doc(&["x", "y", "z"])),
+            Some(&other),
+        );
+        assert_eq!(
+            state.scroll, TAIL_SCROLL,
+            "a following retarget parks the tail offset"
+        );
+        let rows = super::render_following_rows(&state, None, 80, false, true, false);
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|row| super::row_text(row.as_slice()))
+            .collect();
+        // Three entries read head, rule, head, rule, head under the
+        // title: the whole document paints, never a title alone.
+        assert_eq!(
+            texts.len(),
+            6,
+            "the parked tail reads every row, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|line| line.ends_with(" z")),
+            "the parked tail reads the newest line, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|line| line.ends_with(" x")),
+            "the parked tail reads the oldest line, got {texts:?}"
+        );
+        // A real offset still slices from its row: row 2 is the
+        // second entry's head.
+        state.scroll = 2;
+        let rows = super::render_following_rows(&state, None, 80, false, true, false);
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|row| super::row_text(row.as_slice()))
+            .collect();
+        assert!(
+            texts[1].ends_with(" y"),
+            "a scrolled pane starts at its row, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|line| line.ends_with(" x")),
+            "a scrolled pane skips the rows above, got {texts:?}"
         );
     }
 
     #[test]
     fn a_same_target_refresh_keeps_the_scroll() {
         let mut state = PeekState::default();
+        state.following = false;
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         state.scroll = 2;
@@ -2680,6 +3470,448 @@ mod tests {
             "a refresh must not lose the reader's place"
         );
         assert!(!state.miss);
+    }
+
+    #[test]
+    fn a_same_target_refresh_while_following_parks_the_tail() {
+        // A following pane tracks the tail, never a mid-document
+        // offset: the refresh parks the tail offset and drops the
+        // anchor so the frame windows onto the newest entry.
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b", "c"]));
+        state.scroll = 2;
+        on_fetched(
+            &mut state,
+            &target(),
+            Ok(ready_doc(&["a", "b", "c", "d"])),
+            Some(&target()),
+        );
+        assert_eq!(
+            state.scroll,
+            crate::popup::TAIL_SCROLL,
+            "a following refresh parks the tail offset"
+        );
+        assert!(
+            state.drawn.is_none(),
+            "a following refresh drops the anchor"
+        );
+        assert!(!state.miss);
+    }
+
+    /// Plain laid-out rows for windowing tests: single text
+    /// segments, never separators, so the rule skip stays quiet
+    /// unless the case plants a rule.
+    fn plain_rows(len: usize) -> Vec<Vec<crate::table::CellSeg>> {
+        (0..len)
+            .map(|_| {
+                vec![crate::table::CellSeg::plain(
+                    "x".to_string(),
+                    crate::theme::Tone::Text,
+                )]
+            })
+            .collect()
+    }
+
+    /// Window `len` rows with separators at `rules_at`: the shared
+    /// windowing over controlled rows, so the cases pin the rule
+    /// skip exactly.
+    fn windowed(
+        scroll: usize,
+        len: usize,
+        visible: usize,
+        head: Option<usize>,
+        rules_at: &[usize],
+    ) -> BodyWindow {
+        let mut rows = plain_rows(len);
+        for &i in rules_at {
+            if i < len {
+                rows[i] = super::rule_row(80, false);
+            }
+        }
+        super::window_body(scroll, len, visible, head, &|row| {
+            super::is_rule_row(&rows[row])
+        })
+    }
+
+    fn window_tuple(window: BodyWindow) -> (usize, usize, usize, bool) {
+        (window.first, window.end, window.below, window.skip_rule)
+    }
+
+    #[test]
+    fn window_pins_the_tail_and_never_strands_one_row() {
+        // A single hidden row below pins the tail instead of spending
+        // the pane on its marker; a starved pane with no body budget
+        // shows the newest entry in the rule row's place instead of a
+        // marker-only pane.
+        let win =
+            |scroll, len, visible, head| window_tuple(windowed(scroll, len, visible, head, &[]));
+        assert_eq!(win(0, 10, 5, None), (0, 5, 5, false));
+        assert_eq!(
+            win(4, 10, 5, None),
+            (5, 10, 0, false),
+            "one hidden row pins to the tail"
+        );
+        assert_eq!(
+            win(0, 6, 5, None),
+            (1, 6, 0, false),
+            "a following top with one row below shows the newest"
+        );
+        assert_eq!(
+            win(0, 5, 0, None),
+            (4, 5, 0, true),
+            "a starved pane shows the newest entry, not only its count"
+        );
+        assert_eq!(win(0, 0, 5, None), (0, 0, 0, false));
+        assert_eq!(win(0, 5, 10, None), (0, 5, 0, false));
+        // Above plus drawn plus below still equals the total, and a
+        // lone hidden row never stands.
+        for len in 0..=20usize {
+            for visible in 0..=8usize {
+                for scroll in 0..=len.saturating_add(2) {
+                    let window = windowed(scroll, len, visible, None, &[]);
+                    assert_eq!(
+                        window.first + (window.end - window.first) + window.below,
+                        len,
+                        "len={len} visible={visible} scroll={scroll}"
+                    );
+                    assert_ne!(
+                        window.below, 1,
+                        "len={len} visible={visible} scroll={scroll}: one row pins"
+                    );
+                    if window.skip_rule {
+                        assert_eq!((window.first, window.end), (len - 1, len));
+                    } else {
+                        assert!(
+                            window.end - window.first <= visible,
+                            "len={len} visible={visible} scroll={scroll}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_opening_on_a_separator_yields_to_the_next_row() {
+        // The pane draws its own underline above the body, so a
+        // window opening on an entry separator would show two rules
+        // in a row. The separator counts above instead; above plus
+        // drawn plus below still equals the total.
+        let win = |scroll, len, visible, rule| {
+            let window = windowed(scroll, len, visible, None, &[rule]);
+            (window.first, window.end, window.below)
+        };
+        assert_eq!(win(3, 10, 3, 3), (4, 6, 4));
+        assert_eq!(
+            win(3, 10, 1, 3),
+            (4, 5, 5),
+            "a one-row window reaches one row further"
+        );
+        assert_eq!(
+            win(9, 10, 1, 9),
+            (10, 10, 0),
+            "a trailing separator at the tail yields an empty window"
+        );
+        assert_eq!(
+            window_tuple(windowed(3, 10, 3, None, &[])),
+            (3, 6, 4, false),
+            "no separator: the window stands"
+        );
+        assert_eq!(
+            window_tuple(windowed(5, 10, 0, None, &[])),
+            (9, 10, 0, true),
+            "an empty window reads the tail, never a bare count"
+        );
+        for len in 0..=20usize {
+            for visible in 0..=8usize {
+                for scroll in 0..=len.saturating_add(2) {
+                    // Separators at the even rows, and none at all:
+                    // both shapes conserve every row.
+                    let shapes: Vec<Vec<usize>> =
+                        vec![Vec::new(), (0..len).filter(|i| i % 2 == 0).collect()];
+                    for rules_at in &shapes {
+                        let window = windowed(scroll, len, visible, None, rules_at);
+                        assert_eq!(
+                            window.first + (window.end - window.first) + window.below,
+                            len,
+                            "len={len} visible={visible} scroll={scroll} rules={rules_at:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_pins_the_newest_head_when_one_row_is_left() {
+        // A one-row tail window on a trailing continuation names no
+        // time and no kind: with the newest head alongside, the pane
+        // pins the head instead, and a starved pane shows the head in
+        // the rule row's place. A scrolled window keeps its exact
+        // offset: pinning only ever moves a window already on the
+        // tail.
+        let win =
+            |scroll, len, visible, head| window_tuple(windowed(scroll, len, visible, head, &[]));
+        assert_eq!(
+            win(usize::MAX, 5, 1, Some(3)),
+            (3, 4, 0, false),
+            "one row left shows the newest head, not its continuation"
+        );
+        assert_eq!(
+            win(usize::MAX, 5, 1, Some(4)),
+            (4, 5, 0, false),
+            "a head tail row stays put"
+        );
+        assert_eq!(
+            win(usize::MAX, 5, 0, Some(3)),
+            (3, 4, 0, true),
+            "a starved pane shows the newest head in the rule row's place"
+        );
+        assert_eq!(
+            win(1, 5, 1, Some(3)),
+            (1, 2, 3, false),
+            "a scrolled window keeps its exact row"
+        );
+        assert_eq!(
+            win(usize::MAX, 5, 2, Some(3)),
+            (3, 5, 0, false),
+            "room for the head and its continuation shows both"
+        );
+        assert_eq!(
+            win(usize::MAX, 5, 1, Some(9)),
+            (4, 5, 0, false),
+            "an out-of-range head falls back to the tail row"
+        );
+    }
+
+    #[test]
+    fn a_snapped_offset_anchors_the_drawn_entry_not_the_raw_row() {
+        // One `k` from the tail leaves a raw offset the frame never
+        // draws: the single row below pins the tail shut, and the box
+        // skips the separator the window opened on. The refresh must
+        // anchor the drawn entry, not the raw row, or the pane jumps
+        // an entry on every arrival while paused one row off the tail.
+        fn doc(texts: &[(&str, &str)]) -> PeekDoc {
+            PeekDoc {
+                state: "ready".to_string(),
+                lines: texts
+                    .iter()
+                    .map(|(at, text)| PeekLine {
+                        at: at.to_string(),
+                        kind: String::new(),
+                        text: text.to_string(),
+                        head: true,
+                    })
+                    .collect(),
+                truncated: false,
+            }
+        }
+        let old = doc(&[("19:40:00", "a"), ("19:40:01", "b"), ("19:40:02", "c")]);
+        let rows = super::layout_rows(&old, 80, false, 0, None, true).0;
+        assert_eq!(rows.len(), 5, "heads with their rules, got {rows:?}");
+        // Offset 2 with two rows visible: the single row below pins
+        // the tail shut (first 3) and the separator yields (first 4):
+        // the frame shows `c` while the held offset names `b`.
+        let rule_at = |row: usize| super::is_rule_row(&rows[row]);
+        let window = super::window_body(2, rows.len(), 2, None, &rule_at);
+        assert_eq!(window.first, 4, "the frame draws `c`, not `b`");
+        let mut drawn = super::first_row_anchor(&old, 80, false, 0, window.first)
+            .expect("the drawn row anchors");
+        assert_eq!(drawn.head, "c", "the anchor names the drawn entry");
+        drawn.visible = 2;
+        // One arrival after `a` drops out: the drawn entry `c` maps
+        // onto its re-sent self, and the scroll parks one row up so
+        // the frame draws the entry instead of re-snapping past it.
+        let new = doc(&[("19:40:01", "b"), ("19:40:02", "c"), ("19:40:03", "d")]);
+        let (held, rebuilt) = super::reanchored_scroll(&old, &new, 2, Some(&drawn), 80, false);
+        assert_eq!(held, 1, "the scroll parks so `c` draws first");
+        assert_eq!(
+            rebuilt.as_ref().map(|anchor| anchor.head.as_str()),
+            Some("c"),
+            "the rebuilt anchor rides along for the next refresh"
+        );
+        // Without the anchor the raw row maps onto `b`: the pane
+        // jumps to the top while the drawn entry `c` sits two rows
+        // down, exactly the jump the anchor fixes.
+        let (raw_held, raw_rebuilt) = super::reanchored_scroll(&old, &new, 2, None, 80, false);
+        assert_eq!(raw_held, 0, "the raw row names the older entry");
+        assert_eq!(
+            raw_rebuilt.as_ref().map(|anchor| anchor.head.as_str()),
+            Some("b"),
+            "the raw row anchors `b`, not the drawn `c`"
+        );
+    }
+
+    #[test]
+    fn a_rebuilt_anchor_survives_a_second_refresh_with_no_keypress() {
+        // Two arrivals in two refreshes with no keypress between
+        // them: the first refresh rebuilds the anchor onto the new
+        // document, so the second keeps anchoring the same entry
+        // instead of degrading to the raw offset.
+        fn doc(texts: &[(&str, &str)]) -> PeekDoc {
+            PeekDoc {
+                state: "ready".to_string(),
+                lines: texts
+                    .iter()
+                    .map(|(at, text)| PeekLine {
+                        at: at.to_string(),
+                        kind: String::new(),
+                        text: text.to_string(),
+                        head: true,
+                    })
+                    .collect(),
+                truncated: false,
+            }
+        }
+        let old = doc(&[("19:40:00", "a"), ("19:40:01", "b"), ("19:40:02", "c")]);
+        let rows = super::layout_rows(&old, 80, false, 0, None, true).0;
+        let rule_at = |row: usize| super::is_rule_row(&rows[row]);
+        let window = super::window_body(2, rows.len(), 2, None, &rule_at);
+        let mut drawn = super::first_row_anchor(&old, 80, false, 0, window.first)
+            .expect("the drawn row anchors");
+        drawn.visible = 2;
+        let mid = doc(&[("19:40:01", "b"), ("19:40:02", "c"), ("19:40:03", "d")]);
+        let (held, rebuilt) = super::reanchored_scroll(&old, &mid, 2, Some(&drawn), 80, false);
+        assert_eq!(held, 1, "the scroll parks so `c` draws first");
+        let rebuilt = rebuilt.expect("the anchor rebuilds");
+        let newer = doc(&[("19:40:02", "c"), ("19:40:03", "d"), ("19:40:04", "e")]);
+        let (again, again_rebuilt) =
+            super::reanchored_scroll(&mid, &newer, held, Some(&rebuilt), 80, false);
+        assert_eq!(
+            again, 0,
+            "the entry follows its new position after `b` drops out"
+        );
+        assert_eq!(
+            again_rebuilt.as_ref().map(|anchor| anchor.head.as_str()),
+            Some("c"),
+            "the anchor still names the held entry"
+        );
+    }
+
+    #[test]
+    fn paused_window_start_names_the_held_head_in_each_layout() {
+        // The one resolver every windowed surface reads: the held
+        // entry's head row in the caller's own layout (width and
+        // fold), `None` while following, with no anchor, or when the
+        // anchor names no entry of the document.
+        use crate::model::{PeekDoc, PeekLine};
+        let line = |at: &str, kind: &str, text: &str, head: bool| PeekLine {
+            at: at.to_string(),
+            kind: kind.to_string(),
+            text: text.to_string(),
+            head,
+        };
+        let doc = PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![
+                line("19:40:00", "", "first words", false),
+                line("19:40:01", "", "second words", false),
+                line("19:40:02", "bash", "make check 2>&1 | tail -3", true),
+                line("19:40:02", "bash", "check output line 0", false),
+                line("19:40:02", "bash", "check output line 1", false),
+                line("19:40:03", "", "third words", false),
+            ],
+            truncated: false,
+        };
+        let mut state = PeekState {
+            following: false,
+            drawn: Some(DrawnAnchor {
+                at: "19:40:03".to_string(),
+                kind: "says".to_string(),
+                head: "third words".to_string(),
+                intra: 0,
+                rule: false,
+                visible: 5,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, true),
+            Some(6),
+            "the folded layout reads the tool head plus its count on one row"
+        );
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 40, false, true),
+            Some(6),
+            "the head row is width-free while nothing wraps"
+        );
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, false),
+            Some(8),
+            "the unfolded layout shows the tool output lines"
+        );
+        // An offset inside a single-row entry clamps to its head, and
+        // a rule anchor reads the head the frame yields to.
+        let held = |intra: usize, rule: bool| DrawnAnchor {
+            at: "19:40:01".to_string(),
+            kind: "says".to_string(),
+            head: "second words".to_string(),
+            intra,
+            rule,
+            visible: 5,
+        };
+        state.drawn = Some(held(1, false));
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, true),
+            Some(2),
+            "the intra-entry offset clamps to the entry's only row"
+        );
+        state.drawn = Some(held(0, true));
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, true),
+            Some(2),
+            "a rule anchor reads its entry's head"
+        );
+        state.following = true;
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, true),
+            None,
+            "a following pane windows the tail, never the anchor"
+        );
+        state.following = false;
+        state.drawn = None;
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, true),
+            None,
+            "no anchor windows the raw offset"
+        );
+    }
+
+    #[test]
+    fn scroll_motions_drop_the_drawn_anchor() {
+        // Any motion that moves the offset drops the anchor: the Home
+        // key path re-sticks it to the row the frame actually shows,
+        // and any other surface falls back to the raw offset.
+        fn drawn() -> Option<DrawnAnchor> {
+            Some(DrawnAnchor {
+                at: "19:40:00".to_string(),
+                kind: "says".to_string(),
+                head: "a".to_string(),
+                intra: 0,
+                rule: false,
+                visible: 5,
+            })
+        }
+        let mut state = PeekState {
+            drawn: drawn(),
+            ..Default::default()
+        };
+        scroll_by(&mut state, -1, 5);
+        assert_eq!(state.drawn, None, "a climb drops the anchor");
+        state.drawn = drawn();
+        goto_tail(&mut state, 10, 5);
+        assert_eq!(state.drawn, None, "`G` drops the anchor");
+        state.drawn = drawn();
+        on_action(&mut state, Action::FirstRow, None, 5);
+        assert_eq!(state.drawn, None, "a jump to the top drops the anchor");
+        // A re-pin onto the shown target is no motion: the anchor
+        // stays, so the next refresh still names the drawn row.
+        state.drawn = drawn();
+        let target = target();
+        state.shown = Some(target.clone());
+        on_action(&mut state, Action::PeekFollow, Some(&target), 5);
+        assert_eq!(state.drawn, drawn(), "a no-op re-pin keeps the anchor");
     }
 
     #[test]
@@ -2731,11 +3963,13 @@ mod tests {
         state.shown = Some(target());
         state.doc = Some(ready_at(&old_texts, 0));
         // Nine rows at width 40: the long entry wraps to three, so row
-        // 3 is its second wrapped row.
+        // 3 is its last wrapped row (every head reserves the `new`
+        // mark's columns, so the pieces wrap earlier).
         state.scroll = 3;
         let before = render_windowed(&state, None, 40, false, 6);
+        let inner = before[1].trim();
         assert!(
-            before[1].contains(&"a".repeat(22)),
+            !inner.is_empty() && inner.chars().all(|c| c == 'a'),
             "the cursor sits inside the wrapped entry, got {before:?}"
         );
         super::on_fetched(
@@ -2843,6 +4077,157 @@ mod tests {
         );
     }
 
+    /// The serve reader's own answers over the captured real stream
+    /// in `tests/fixtures/real-muse-stream.jsonl`: `old` reads the
+    /// records through the second `make check` result (its newest
+    /// multi-row entry keeps its full body), `new` reads the whole
+    /// stream (that entry collapses to head plus count and five
+    /// entries arrive after it). Scrubbed with the stream: generic
+    /// stand-ins only, the run structure the real capture. The pair
+    /// lives beside the crate's screens, so the image build carries
+    /// it like every other render fixture.
+    fn refresh_pair() -> (PeekDoc, PeekDoc) {
+        let text = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/real-muse-peek-refresh.json"),
+        )
+        .expect("the refresh fixture reads");
+        let pair: serde_json::Value =
+            serde_json::from_str(&text).expect("the refresh fixture parses");
+        let doc = |key: &str| serde_json::from_value(pair[key].clone()).expect("a peek doc parses");
+        (doc("old"), doc("new"))
+    }
+
+    #[test]
+    fn a_paused_refresh_survives_a_collapsed_newest() {
+        // Ticket 1790: one new entry arrives while the previous
+        // newest multi-row entry collapses from head plus body to
+        // head plus count. A whole-line overlap finds no match on
+        // these real documents and jumps the paused pane to the
+        // oldest entry; matching entries by their head keeps the
+        // held entry under the cursor and marks only the arrivals.
+        let (old, new) = refresh_pair();
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(old);
+        let before = body_for(&state);
+        let held = before
+            .iter()
+            .position(|row| row.contains("Suite rerun"))
+            .expect("the message shows");
+        state.scroll = held;
+        on_fetched(&mut state, &target(), Ok(new), Some(&target()));
+        assert_eq!(
+            state.fresh, 5,
+            "the five entries after the collapse mark new"
+        );
+        let after = body_for(&state);
+        assert_eq!(
+            state.scroll, held,
+            "no entry dropped, so the offset holds, got {after:?}"
+        );
+        assert!(
+            after[state.scroll].contains("Suite rerun"),
+            "the held entry stays under the cursor, got {after:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|row| row.contains("make check") && row.contains("+8 lines")),
+            "the demoted entry reads head plus count, got {after:?}"
+        );
+        assert!(
+            !after.iter().any(|row| row.contains("check line 0 ok")),
+            "the demoted body stays folded, got {after:?}"
+        );
+        let marked = after.iter().filter(|row| row.ends_with(" new")).count();
+        assert_eq!(marked, 5, "only the arrivals mark, got {after:?}");
+    }
+
+    #[test]
+    fn a_paused_refresh_survives_a_shift_with_a_collapse() {
+        // Ticket 1790: the window shifts old head entries out while
+        // the previous newest collapses. The held entry still maps by
+        // index through the head-matched shift, whatever happens to
+        // the entries after it.
+        let says = |n: usize| PeekLine {
+            at: format!("19:40:{n:02}"),
+            kind: String::new(),
+            text: format!("entry {n}"),
+            head: true,
+        };
+        let bash = |head: bool, text: &str| PeekLine {
+            at: "19:41:00".to_string(),
+            kind: "bash".to_string(),
+            text: text.to_string(),
+            head,
+        };
+        let mut old_lines: Vec<PeekLine> = (0..39).map(says).collect();
+        old_lines.push(bash(true, "make check 2>&1 | tail -25"));
+        for n in 0..8 {
+            old_lines.push(bash(false, &format!("check output line {n}")));
+        }
+        let mut new_lines: Vec<PeekLine> = (1..39).map(says).collect();
+        new_lines.push(bash(true, "make check 2>&1 | tail -25"));
+        new_lines.push(bash(false, "+8 lines"));
+        new_lines.push(says(39));
+        new_lines.push(says(40));
+        let old = PeekDoc {
+            state: "ready".to_string(),
+            lines: old_lines,
+            truncated: true,
+        };
+        let new = PeekDoc {
+            state: "ready".to_string(),
+            lines: new_lines,
+            truncated: true,
+        };
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(old);
+        let before = body_for(&state);
+        let held = before
+            .iter()
+            .position(|row| row.contains("entry 20"))
+            .expect("the held entry shows");
+        state.scroll = held;
+        on_fetched(&mut state, &target(), Ok(new), Some(&target()));
+        assert_eq!(state.fresh, 2, "the two arrivals mark");
+        let after = body_for(&state);
+        let at = after
+            .iter()
+            .position(|row| row.contains("entry 20"))
+            .expect("the held entry survives");
+        assert_eq!(
+            state.scroll, at,
+            "the held entry stays under the cursor, got {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_refresh_with_no_change_keeps_a_multi_row_scroll() {
+        // The same collapsed document twice: the offset holds, and
+        // nothing marks, even with multi-row entries in the window.
+        let (_, new) = refresh_pair();
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(new.clone());
+        let before = body_for(&state);
+        let held = before
+            .iter()
+            .position(|row| row.contains("Waiting on the suite result"))
+            .expect("the message shows");
+        state.scroll = held;
+        on_fetched(&mut state, &target(), Ok(new), Some(&target()));
+        assert_eq!(state.fresh, 0, "no arrival, no mark");
+        assert_eq!(state.scroll, held, "the offset holds");
+        let after = body_for(&state);
+        assert_eq!(before, after, "the rows read unchanged");
+    }
+
     #[test]
     fn a_failed_fetch_states_the_miss() {
         let mut state = PeekState::default();
@@ -2943,8 +4328,9 @@ mod tests {
 
     #[test]
     fn a_truncated_answer_marks_the_cut() {
-        // The server cut the tail: the marker line says so instead of
-        // passing the newest line off as the whole run.
+        // The server cut the old end: the marker line reads first so
+        // the tail below it never passes the newest line off as the
+        // whole run.
         let mut state = PeekState::default();
         on_fetched(
             &mut state,
@@ -2965,8 +4351,8 @@ mod tests {
         assert_eq!(
             body,
             vec![
-                "19:40:02 says     newest".to_string(),
                 "Older lines are in the session file.".to_string(),
+                "19:40:02 says     newest".to_string(),
             ]
         );
     }
@@ -3085,11 +4471,11 @@ mod tests {
     }
 
     #[test]
-    fn a_line_without_a_stamp_reads_a_blank_time_never_unknown() {
+    fn a_line_without_a_stamp_reads_a_blank_time_never_a_word() {
         // Fragment lines carry no time (`at` is the serve contract's
         // missing word, pinned in `tests/test_peek.py::PeekKinds` and
         // mirrored by `MISSING_STAMP`): the time column reads blank,
-        // never the word `unknown`.
+        // never the missing word and never `unknown`.
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(PeekDoc {
@@ -3115,8 +4501,9 @@ mod tests {
         assert_eq!(text[2], "─".repeat(80));
         assert_eq!(text[3], "19:40:01 says     second");
         assert!(
-            text.iter().all(|line| !line.contains("unknown")),
-            "no row reads unknown, got {text:?}"
+            text.iter()
+                .all(|line| !line.contains(MISSING_STAMP) && !line.contains("unknown")),
+            "no row reads a missing-time word, got {text:?}"
         );
     }
 
@@ -3135,6 +4522,39 @@ mod tests {
     }
 
     #[test]
+    fn an_over_long_word_splits_on_grapheme_boundaries() {
+        // Ticket 1790: an over-long word splits between extended
+        // grapheme clusters, never mid-cluster: a flag pair, a joiner
+        // family or a base with its combining mark keeps whole, so
+        // no continuation opens with half a flag or a bare mark. The
+        // pieces rejoin to the word and to its cluster list, and no
+        // piece overfills the width.
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+        let word = format!(
+            "{}{}{}{}",
+            "\u{1F1EB}\u{1F1EE}".repeat(3),
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "ae\u{301}b",
+            "\u{1F44B}\u{1F3FD}"
+        );
+        let rows = wrap_text(&word, 6);
+        assert!(rows.len() > 1, "the word must split, got {rows:?}");
+        let joined = rows.join("");
+        assert_eq!(joined, word, "no cluster is lost or split");
+        let clusters: Vec<&str> = word.graphemes(true).collect();
+        let rejoined: Vec<&str> = joined.graphemes(true).collect();
+        assert_eq!(rejoined, clusters, "every split lands on a boundary");
+        for row in &rows {
+            assert!(
+                UnicodeWidthStr::width(row.as_str()) <= 6,
+                "a piece never overfills, got {row:?}"
+            );
+            assert!(!row.is_empty(), "no empty piece, got {rows:?}");
+        }
+    }
+
+    #[test]
     fn wide_text_wraps_by_columns_not_characters() {
         // Two CJK columns count two: the message wraps so the text
         // column holds whole columns, and the continuation indents
@@ -3144,12 +4564,18 @@ mod tests {
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["日本語ab"]));
+        // Every head reserves the `new` mark's columns: at width 26
+        // the head keeps four columns, so the word wraps after two
+        // CJK columns.
         let text = render(&state, None, 26, false);
-        assert_eq!(text.len(), 2);
-        assert_eq!(text[1], "19:40:00 says     日本語ab");
+        assert_eq!(text.len(), 3);
+        assert_eq!(text[1], "19:40:00 says     日本");
+        assert_eq!(text[2], "                  語ab");
         let narrow = render(&state, None, 24, false);
-        assert_eq!(narrow[1], "19:40:00 says     日本語");
-        assert_eq!(narrow[2], "                  ab");
+        assert_eq!(narrow[1], "19:40:00 says     日");
+        assert_eq!(narrow[2], "                  本");
+        assert_eq!(narrow[3], "                  語");
+        assert_eq!(narrow[4], "                  ab");
         assert!(
             narrow
                 .iter()
@@ -3229,6 +4655,61 @@ mod tests {
         assert!(
             !text.iter().any(|line| line.contains("alice")),
             "no user name survives, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn hostile_records_scrub_before_they_reach_the_pane() {
+        // Ticket 1790: the other half of the hostile-records contract
+        // (`tests/test_peek.py` pins the serve shape). An escape in
+        // the prompt, a home path and a token-shaped word in a delta
+        // and in a tool head, and control bytes in the tool body all
+        // scrub through the one `render::clean` pass: no control byte
+        // reaches the screen, no home user or token body survives,
+        // and the entry still reads head plus its folded count. The
+        // pieces join only here, never as one literal.
+        let home = ["/", "home", "/"].join("");
+        let user = [&home, "peer", "/proj"].join("");
+        let token = [["gh", "p_"].join(""), "abcDEF1234567890".to_string()].join("");
+        let says = format!("see {user}/plan.md and rotate {token}");
+        let head = format!("run \u{1b}[2J {user}/run.sh {token}");
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(case_doc(&[
+            ("t", "prompt", true, "Ship it \u{1b}[2J now."),
+            ("t", "says", true, says.as_str()),
+            ("t", "bash", true, head.as_str()),
+            ("t", "bash", false, "ok"),
+        ]));
+        let text = render(&state, None, 120, false);
+        assert!(
+            text.iter()
+                .all(|line| line.chars().all(|c| !c.is_control())),
+            "no control byte survives, got {text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains(&home)),
+            "no home path survives, got {text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains("peer")),
+            "no user name survives, got {text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains("abcDEF1234567890")),
+            "no token body survives, got {text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.contains("[redacted]")),
+            "the mask names the redaction, got {text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.contains("prompt")),
+            "the run header keeps its label, got {text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.contains("+1 line")),
+            "the tool entry keeps its fold, got {text:?}"
         );
     }
 
@@ -3562,6 +5043,7 @@ mod tests {
         assert_eq!(wall_time("19:40:01"), Some("19:40:01".to_string()));
         for bad in [
             "unknown",
+            MISSING_STAMP,
             "",
             "t",
             "19:40",
@@ -3614,7 +5096,7 @@ mod tests {
         assert_eq!(entries.len(), 2, "one entry per record summary");
         assert_eq!(entries[0].texts.len(), 2);
         assert_eq!(entries[1].texts.len(), 2);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec![
@@ -3626,6 +5108,168 @@ mod tests {
     }
 
     #[test]
+    fn entries_fold_a_count_row_under_its_summary() {
+        // The serve side caps each entry at head, count, bounded body
+        // (ticket 1790): the count row joins the entry it follows
+        // instead of opening a new entry or splitting the record,
+        // and it counts at face value, so the marker names the whole
+        // cut (290) plus the kept body behind the head (1).
+        let doc = case_doc(&[
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "+290 lines"),
+            ("t", "result", false, "line 299 ok"),
+            ("t", "says", true, "All done."),
+        ]);
+        let entries = entries_for(&doc);
+        assert_eq!(entries.len(), 2, "the count row joins its summary");
+        assert_eq!(entries[0].texts.len(), 3);
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
+        assert_eq!(
+            rows,
+            vec![
+                "         result   -> bash | success +291 lines".to_string(),
+                "\u{2500}".repeat(80),
+                "         says     All done.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_name_results_fold_head_and_body() {
+        // New-shape results head their one-line target under the
+        // tool's own name: the head and its output fold one entry,
+        // and consecutive results with distinct stamps stay split
+        // with a rule between them.
+        let doc = case_doc(&[
+            ("t1", "bash", true, "make check"),
+            ("t1", "bash", false, "check line 0 ok"),
+            ("t1", "bash", false, "check line 1 ok"),
+            ("t2", "bash", true, "git merge origin/master"),
+            ("t2", "bash", false, "CONFLICT"),
+            ("t3", "says", true, "Ship it."),
+        ]);
+        let entries = entries_for(&doc);
+        assert_eq!(entries.len(), 3, "one entry per head, got {entries:?}");
+        assert_eq!(entries[0].texts.len(), 3);
+        assert_eq!(entries[1].texts.len(), 2);
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
+        assert_eq!(
+            rows,
+            vec![
+                "         bash     make check +2 lines".to_string(),
+                "\u{2500}".repeat(80),
+                "         bash     git merge origin/master +1 line".to_string(),
+                "\u{2500}".repeat(80),
+                "         says     Ship it.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_kind_column_widens_to_the_longest_name_seen() {
+        // A long tool name reads whole instead of cut with the shared
+        // marker (the old `write_t…`), capped at twelve columns; a
+        // document naming only short kinds keeps the narrow column.
+        let doc = case_doc(&[
+            ("t", "write_todos", true, "done"),
+            ("t", "says", true, "ok"),
+        ]);
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
+        assert_eq!(
+            rows,
+            vec![
+                "         write_todos done".to_string(),
+                "\u{2500}".repeat(80),
+                "         says        ok".to_string(),
+            ]
+        );
+        let wide = case_doc(&[("t", "a_tool_name_far_too_long", true, "done")]);
+        let rows = row_texts(layout_rows(&wide, 80, false, 0, None, true).0);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].contains("a_tool_name\u{2026}"),
+            "past twelve columns the name cuts, got {:?}",
+            rows[0]
+        );
+        assert!(
+            !rows[0].contains("a_tool_name_far_too_long"),
+            "the full name never reads, got {:?}",
+            rows[0]
+        );
+        let narrow = case_doc(&[("t", "says", true, "ok")]);
+        let rows = row_texts(layout_rows(&narrow, 80, false, 0, None, true).0);
+        assert_eq!(rows, vec!["         says     ok".to_string()]);
+    }
+
+    #[test]
+    fn a_folded_marker_never_loses_its_tail() {
+        // A boxed pane narrower than head plus marker reads the whole
+        // marker (the old cut `+3 l…`): the head yields, never the
+        // count.
+        let doc = case_doc(&[
+            ("t", "bash", true, "make check"),
+            ("t", "bash", false, "line 0 ok"),
+            ("t", "bash", false, "line 1 ok"),
+            ("t", "bash", false, "line 2 ok"),
+        ]);
+        let rows = row_texts(layout_rows(&doc, 28, false, 0, None, true).0);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].ends_with("+3 lines"),
+            "the marker reads whole, got {:?}",
+            rows[0]
+        );
+        assert!(
+            !rows[0].contains("l\u{2026}"),
+            "no cut tail, got {:?}",
+            rows[0]
+        );
+    }
+
+    #[test]
+    fn multi_row_tool_results_never_share_a_rule() {
+        // Two results of one tool stay separate entries even with no
+        // stamp or kind break between them, and a rule separates
+        // every pair of entries, bare single rows included.
+        let doc = case_doc(&[
+            ("t1", "bash", true, "make check"),
+            ("t1", "bash", false, "ok"),
+            ("t2", "bash", true, "make lint"),
+            ("t2", "bash", false, "ok"),
+        ]);
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
+        assert_eq!(
+            rows,
+            vec![
+                "         bash     make check +1 line".to_string(),
+                "\u{2500}".repeat(80),
+                "         bash     make lint +1 line".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn count_value_reads_count_rows_only() {
+        assert_eq!(count_value("+290 lines"), Some(290));
+        assert_eq!(count_value("+1 line"), Some(1));
+        assert_eq!(count_value("+0 lines"), Some(0));
+        for plain in [
+            "line 0 ok",
+            "-> bash | success",
+            "All done.",
+            "+ lines",
+            "+x lines",
+            "+1  lines",
+            "+1 songs",
+            " +1 line",
+            "+1 line ",
+            "",
+        ] {
+            assert_eq!(count_value(plain), None, "{plain:?} is no count row");
+        }
+    }
+
+    #[test]
     fn a_message_wraps_into_an_indented_block() {
         let doc = case_doc(&[(
             "2026-11-07T19:40:00-03:00",
@@ -3633,16 +5277,82 @@ mod tests {
             true,
             "The cache layout is ready for review now",
         )]);
-        let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true).0);
+        // Every head reserves the `new` mark's columns, so the block
+        // wraps one word earlier than the full text width.
         assert_eq!(
             rows,
             vec![
-                "19:40:00 says     The cache".to_string(),
-                "                  layout is".to_string(),
-                "                  ready for".to_string(),
-                "                  review now".to_string(),
+                "19:40:00 says     The".to_string(),
+                "                  cache".to_string(),
+                "                  layout".to_string(),
+                "                  is ready".to_string(),
+                "                  for".to_string(),
+                "                  review".to_string(),
+                "                  now".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn newest_head_names_the_newest_entry_head_row() {
+        // Heads land on entry head rows: the newest head names the
+        // newest entry's first row, so a one-row pane can pin it. A
+        // wrapped newest message keeps its head first with its time
+        // and kind; a single-row newest entry is the last row.
+        let doc = case_doc(&[
+            ("2026-11-07T19:40:00-03:00", "says", true, "first"),
+            (
+                "2026-11-07T19:40:01-03:00",
+                "says",
+                true,
+                "a second message long enough to wrap onto more rows",
+            ),
+            ("2026-11-07T19:40:02-03:00", "bash", true, "make check"),
+        ]);
+        let state = PeekState {
+            open: true,
+            doc: Some(doc),
+            ..Default::default()
+        };
+        let rows = row_texts(body_rows(&state, None, 30, false, true));
+        let head = newest_head(&state, None, 30, false).expect("a head");
+        assert!(
+            rows[head].starts_with("19:40:02 bash"),
+            "the newest head carries its time and kind, got {:?}",
+            rows
+        );
+        assert_eq!(head, rows.len() - 1, "a single-row entry ends the body");
+        // Newest entry wrapping: the head is its first row with
+        // continuations behind it.
+        let doc = case_doc(&[
+            ("2026-11-07T19:40:00-03:00", "says", true, "first"),
+            (
+                "2026-11-07T19:40:01-03:00",
+                "says",
+                true,
+                "a second message long enough to wrap onto more rows",
+            ),
+        ]);
+        let state = PeekState {
+            open: true,
+            doc: Some(doc),
+            ..Default::default()
+        };
+        let rows = row_texts(body_rows(&state, None, 30, false, true));
+        let head = newest_head(&state, None, 30, false).expect("a head");
+        assert!(
+            rows[head].starts_with("19:40:01 says"),
+            "the newest head carries its time and kind, got {:?}",
+            rows
+        );
+        assert!(
+            rows.len() > head + 1,
+            "the wrapped entry keeps continuations behind its head, got {:?}",
+            rows
+        );
+        // No document, no head.
+        assert_eq!(newest_head(&PeekState::default(), None, 30, false), None);
     }
 
     #[test]
@@ -3653,9 +5363,11 @@ mod tests {
             true,
             &format!("{{\"command\": \"make check {}\"", "x".repeat(100)),
         )]);
-        let rows = row_texts(layout_rows(&doc, 40, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 40, false, 0, None, true).0);
         assert_eq!(rows.len(), 1, "a tool call never wraps");
-        assert_eq!(rows[0].chars().count(), 40);
+        // The head reserves the `new` mark's columns, so the cut
+        // lands four columns earlier.
+        assert_eq!(rows[0].chars().count(), 36);
         assert!(
             rows[0].ends_with('\u{2026}'),
             "the cut is marked, got {:?}",
@@ -3666,7 +5378,7 @@ mod tests {
         // `docs/` prefixes: the image contract test reads those as
         // repo files the image must carry.
         let doc = case_doc(&[("t", "edit", true, "lib/peek.py")]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(rows, vec!["         edit     lib/peek.py".to_string()]);
     }
 
@@ -3677,7 +5389,7 @@ mod tests {
             ("t", "result", false, "line 0 ok"),
             ("t", "result", false, "line 1 ok"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec!["         result   -> bash | success +2 lines".to_string()]
@@ -3687,13 +5399,13 @@ mod tests {
             ("t", "result", true, "-> bash | success"),
             ("t", "result", false, "only"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec!["         result   -> bash | success +1 line".to_string()]
         );
         let doc = case_doc(&[("t", "result", true, "-> bash | success")]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec!["         result   -> bash | success".to_string()]
@@ -3707,7 +5419,7 @@ mod tests {
             ("t", "result", false, "line 0 ok"),
             ("t", "result", false, "line 1 ok"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, false));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, false).0);
         assert_eq!(
             rows,
             vec![
@@ -3719,7 +5431,7 @@ mod tests {
     }
 
     #[test]
-    fn rules_separate_entries_but_share_same_kind_tool_runs() {
+    fn rules_separate_every_pair_of_entries() {
         // says, tool, result, says: a rule between every pair.
         let doc = case_doc(&[
             ("t0", "says", true, "working"),
@@ -3727,28 +5439,30 @@ mod tests {
             ("t2", "result", true, "-> bash | success"),
             ("t3", "says", true, "done"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true).0);
         assert_eq!(rows.len(), 7, "four entries read seven rows, got {rows:?}");
         assert!(rows[1].chars().all(|c| c == '\u{2500}'));
         assert!(rows[3].chars().all(|c| c == '\u{2500}'));
         assert!(rows[5].chars().all(|c| c == '\u{2500}'));
         assert!(rows[0].contains("working"));
-        // Consecutive calls of the same tool share one rule.
+        // Consecutive calls of the same tool still separate: one rule
+        // between every pair of entries, never a shared group.
         let doc = case_doc(&[
             ("t0", "bash", true, "make test"),
             ("t1", "bash", true, "make lint"),
             ("t2", "edit", true, "lib/peek.py"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 40, true, 0, None, true));
-        assert_eq!(
-            rows.len(),
-            4,
-            "one rule for the run break only, got {rows:?}"
+        let rows = row_texts(layout_rows(&doc, 40, true, 0, None, true).0);
+        assert_eq!(rows.len(), 5, "one rule between every pair, got {rows:?}");
+        assert!(
+            rows[1].chars().all(|c| c == '-'),
+            "ascii rules read dashes, got {:?}",
+            rows[1]
         );
         assert!(
-            rows[2].chars().all(|c| c == '-'),
-            "ascii rules read dashes, got {:?}",
-            rows[2]
+            rows[3].chars().all(|c| c == '-'),
+            "the second pair separates too, got {:?}",
+            rows[3]
         );
     }
 
@@ -3773,7 +5487,7 @@ mod tests {
             ),
             ("unknown", "unknown", true, "not JSON"),
         ]);
-        let rows = layout_rows(&doc, 80, false, 0, None, true);
+        let rows = layout_rows(&doc, 80, false, 0, None, true).0;
         let tones: Vec<Vec<Tone>> = rows
             .iter()
             .map(|row| {
@@ -3827,7 +5541,7 @@ mod tests {
             ("t1", "says", true, "b"),
             ("t2", "says", true, "c"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 2, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 2, None, true).0);
         assert!(
             !rows[0].ends_with(" new"),
             "older entries never mark, got {:?}",
@@ -3894,6 +5608,24 @@ mod tests {
             1,
             "no session end for a live agent, got {body:?}"
         );
+    }
+
+    #[test]
+    fn the_agent_title_dots_a_missing_activity_word() {
+        // Ticket 1790: a just-started agent carries the server's bare
+        // missing-activity word. The agent view title reads the empty
+        // dot for it, never the word, following or held.
+        let mut row = agent_row("agent-a9", "repo-a", 41, "worker");
+        row.activity = Some(crate::words::UNKNOWN_WORD.to_string());
+        let snapshot = snapshot_with(vec![row]);
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["working"]));
+        let text = render_windowed(&state, Some(&snapshot), 80, false, 10);
+        assert_eq!(text[0], "Peek: · (following)");
+        state.following = false;
+        let text = render_windowed(&state, Some(&snapshot), 80, false, 10);
+        assert_eq!(text[0], "Peek: · (paused, G to follow)");
     }
 
     #[test]
@@ -3987,6 +5719,43 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_refresh_still_marks_the_arrivals() {
+        // Ticket 1790: a paused pane holds its target and still
+        // refreshes it. Entries arriving while held mark new, the
+        // held scroll never moves, and the title keeps the paused
+        // word until the reader re-pins.
+        let shown = target();
+        let mut state = PeekState::default();
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(ready_doc(&["first", "second"])),
+            Some(&shown),
+        );
+        state.following = false;
+        state.scroll = 0;
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(ready_doc(&["first", "second", "third"])),
+            Some(&shown),
+        );
+        assert!(!state.following, "the pane stays held");
+        assert_eq!(state.fresh, 1, "one entry arrived while paused");
+        assert_eq!(state.scroll, 0, "the held scroll never moves");
+        let text = render(&state, None, 80, false);
+        assert!(
+            text[0].contains("paused"),
+            "the title keeps the held word, got {:?}",
+            text[0]
+        );
+        assert!(
+            text.iter().any(|line| line.ends_with(" new")),
+            "the arrival marks, got {text:?}"
+        );
+    }
+
+    #[test]
     fn a_refresh_marks_only_the_arrivals() {
         // A same-target refresh grows `fresh` by the entries that
         // arrived, so the layout marks exactly the new tail.
@@ -4005,6 +5774,261 @@ mod tests {
             Some(&shown),
         );
         assert_eq!(state.fresh, 1);
+    }
+
+    #[test]
+    fn a_full_window_refresh_marks_only_the_arrivals() {
+        // Ticket 1790: the server always sends the newest window, so
+        // a full 40-entry window never grows: two entries arriving
+        // push two old ones out and the length count stays 0. The
+        // entries after the old newest entry (matched on stamp, kind
+        // and head text) still mark, both of them.
+        let line = |n: usize| PeekLine {
+            at: format!("19:40:{n:02}"),
+            kind: String::new(),
+            text: format!("entry {n}"),
+            head: true,
+        };
+        let shown = target();
+        let mut state = PeekState::default();
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: (0..40).map(line).collect(),
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 0);
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: (2..42).map(line).collect(),
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 2, "two entries arrived into the full window");
+        let rows = row_texts(
+            layout_rows(
+                state.doc.as_ref().expect("doc"),
+                80,
+                false,
+                state.fresh,
+                None,
+                true,
+            )
+            .0,
+        );
+        let marked: Vec<&String> = rows.iter().filter(|row| row.ends_with(" new")).collect();
+        assert_eq!(marked.len(), 2, "both arrivals mark, got {rows:?}");
+        assert!(
+            marked[0].contains("entry 40"),
+            "the older arrival marks, got {marked:?}"
+        );
+        assert!(
+            marked[1].contains("entry 41"),
+            "the newest arrival marks, got {marked:?}"
+        );
+    }
+
+    #[test]
+    fn a_demoted_entry_still_anchors_the_arrivals() {
+        // The serve side demotes an older multi-row entry from head
+        // plus body to head plus count once a newer multi-row entry
+        // arrives, so the old newest entry's full texts never equal
+        // its re-sent self: anchoring on the whole entry would mark
+        // every entry in the window new. The stamp, kind and head
+        // text still match, so only the entries after it mark.
+        let shown = target();
+        let mut state = PeekState::default();
+        let check_head = "make check 2>&1 | tail -25";
+        let lint_head = "make lint 2>&1 | tail -5";
+        let mut old_lines = vec![
+            PeekLine {
+                at: "19:40:58".to_string(),
+                kind: String::new(),
+                text: "working late".to_string(),
+                head: true,
+            },
+            PeekLine {
+                at: "19:41:00".to_string(),
+                kind: "bash".to_string(),
+                text: check_head.to_string(),
+                head: true,
+            },
+        ];
+        for n in 0..8 {
+            old_lines.push(PeekLine {
+                at: "19:41:00".to_string(),
+                kind: "bash".to_string(),
+                text: format!("check output line {n}"),
+                head: false,
+            });
+        }
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: old_lines,
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 0);
+        let mut new_lines = vec![
+            PeekLine {
+                at: "19:40:58".to_string(),
+                kind: String::new(),
+                text: "working late".to_string(),
+                head: true,
+            },
+            PeekLine {
+                at: "19:41:00".to_string(),
+                kind: "bash".to_string(),
+                text: check_head.to_string(),
+                head: true,
+            },
+            PeekLine {
+                at: "19:41:00".to_string(),
+                kind: "bash".to_string(),
+                text: "+8 lines".to_string(),
+                head: false,
+            },
+            PeekLine {
+                at: "19:41:05".to_string(),
+                kind: "bash".to_string(),
+                text: lint_head.to_string(),
+                head: true,
+            },
+        ];
+        for n in 0..2 {
+            new_lines.push(PeekLine {
+                at: "19:41:05".to_string(),
+                kind: "bash".to_string(),
+                text: format!("lint output line {n}"),
+                head: false,
+            });
+        }
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: new_lines,
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 1, "only the lint entry arrived");
+        let rows = row_texts(
+            layout_rows(
+                state.doc.as_ref().expect("doc"),
+                80,
+                false,
+                state.fresh,
+                None,
+                true,
+            )
+            .0,
+        );
+        let marked: Vec<&String> = rows.iter().filter(|row| row.ends_with(" new")).collect();
+        assert_eq!(marked.len(), 1, "only the arrival marks, got {rows:?}");
+        assert!(
+            marked[0].contains("lint"),
+            "the arrival marks, got {marked:?}"
+        );
+    }
+
+    #[test]
+    fn a_refresh_past_the_window_marks_everything_new() {
+        // When more entries arrive than the window holds, the old
+        // newest entry is gone: every entry in the new document is
+        // new, so all of it marks.
+        let line = |n: usize| PeekLine {
+            at: format!("19:40:{n:02}"),
+            kind: String::new(),
+            text: format!("entry {n}"),
+            head: true,
+        };
+        let shown = target();
+        let mut state = PeekState::default();
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: (0..40).map(line).collect(),
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: (40..80).map(line).collect(),
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 40);
+    }
+
+    #[test]
+    fn a_long_new_tool_row_keeps_its_count_and_its_mark() {
+        // Ticket 1790: the head of a fresh entry cuts four columns
+        // narrower, so the ` new` mark lands beside the `+N lines`
+        // count instead of pushing the row over the pane width. At
+        // 120 columns a long new tool row keeps its whole count and
+        // its mark, and every laid-out row fits the pane.
+        let head = "make check 2>&1 | tail -25 && make format 2>&1 | tail -3 && git diff --stat && git status --short";
+        assert!(head.len() > 89, "the head must overfill the marked room");
+        let doc = case_doc(&[
+            ("t", "bash", true, head),
+            ("t", "bash", false, "line one"),
+            ("t", "bash", false, "line two"),
+            ("t", "bash", false, "line three"),
+            ("t", "bash", false, "line four"),
+        ]);
+        let rows = layout_rows(&doc, 120, false, 1, None, true).0;
+        let texts = row_texts(rows);
+        assert_eq!(
+            texts.len(),
+            1,
+            "one folded entry reads one row, got {texts:?}"
+        );
+        assert!(
+            texts[0].ends_with(" new"),
+            "the mark survives beside the count, got {:?}",
+            texts[0]
+        );
+        assert!(
+            texts[0].contains("+4 lines"),
+            "no cut count survives, got {:?}",
+            texts[0]
+        );
+        for text in &texts {
+            assert!(
+                crate::table::display_width(text) <= 120,
+                "a marked row never overflows its pane, got {text:?}"
+            );
+        }
+        // The same head without the mark keeps four more columns.
+        let rows = layout_rows(&doc, 120, false, 0, None, true).0;
+        let texts = row_texts(rows);
+        assert!(!texts[0].ends_with(" new"), "no mark, got {:?}", texts[0]);
+        assert!(
+            texts[0].contains("+4 lines"),
+            "the count reads unmarked too, got {:?}",
+            texts[0]
+        );
     }
 
     #[test]

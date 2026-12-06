@@ -2642,8 +2642,10 @@ pub fn home_frame(
     highlight: &str,
     coloured: bool,
 ) -> HomeFrame {
+    // Unscrolled callers pin nothing: with the offset parked at zero
+    // the tail pin can never move the window, so no head rides along.
     home_frame_with_scroll(
-        state, snapshot, selected, age_s, outage, width, height, ascii, peek, 0, highlight,
+        state, snapshot, selected, age_s, outage, width, height, ascii, peek, None, 0, highlight,
         coloured,
     )
 }
@@ -2651,8 +2653,10 @@ pub fn home_frame(
 /// Lay out the Home screen with the peek pane's scroll offset: the
 /// peek rows arrive unscrolled (the title plus the full body), so the
 /// offset rides alongside while the frame windows the rows it shows.
-/// Every caller without a scrolled peek uses [`home_frame`], which
-/// parks the offset at zero.
+/// `peek_head` is the newest entry's head row in those same rows:
+/// when one body row is left, the window pins the head instead of a
+/// bare continuation line. Every caller without a scrolled peek uses
+/// [`home_frame`], which parks the offset at zero.
 #[allow(clippy::too_many_arguments)]
 pub fn home_frame_with_scroll(
     state: &HomeState,
@@ -2664,6 +2668,7 @@ pub fn home_frame_with_scroll(
     height: u16,
     ascii: bool,
     peek: &[Vec<CellSeg>],
+    peek_head: Option<usize>,
     peek_scroll: usize,
     highlight: &str,
     coloured: bool,
@@ -2741,6 +2746,7 @@ pub fn home_frame_with_scroll(
         width,
         height,
         peek,
+        peek_head,
         peek_scroll,
         wide,
         coloured,
@@ -2764,6 +2770,7 @@ fn ledger_frame(
     width: usize,
     height: u16,
     peek: &[Vec<CellSeg>],
+    peek_head: Option<usize>,
     peek_scroll: usize,
     wide: bool,
     coloured: bool,
@@ -3120,6 +3127,7 @@ fn ledger_frame(
             k_cap,
             take_of[2],
             &peek_rows,
+            peek_head,
             peek_scroll,
         );
     } else {
@@ -3216,6 +3224,7 @@ fn assemble_pair_tables(
     k_cap: usize,
     k_take: usize,
     peek_rows: &[Vec<CellSeg>],
+    peek_head: Option<usize>,
     peek_scroll: usize,
 ) {
     use crate::table::header_row;
@@ -3353,14 +3362,20 @@ fn assemble_pair_tables(
         // The offset usually arrives window-clamped from the scroll
         // keys, but a parked `G` tail request lands as past-the-end
         // while its retarget fetch is in flight, and a shrunk
-        // document or a smaller pane overshoots too: clamp into the
-        // visible window here so the end state fills the pane
-        // instead of drawing no rows. Above plus drawn plus below
-        // still equals the whole document.
-        let eff_scroll = crate::peek::clamp_visible(peek_scroll, peek_rows.len(), visible_k);
-        let end = (eff_scroll + visible_k).min(peek_rows.len());
+        // document or a smaller pane overshoots too: the shared
+        // windowing clamps into the visible window here so the end
+        // state fills the pane instead of drawing no rows. Above
+        // plus drawn plus below still equals the whole document. A
+        // window opening on an entry separator yields to the next
+        // row, so the box keeps its one rule; a starved pane keeps
+        // its newest entry in the underline's place instead.
+        let window =
+            crate::peek::window_body(peek_scroll, peek_rows.len(), visible_k, peek_head, &|row| {
+                crate::peek::is_rule_row(&peek_rows[row])
+            });
+        let (eff_scroll, end, below_k, skip_rule) =
+            (window.first, window.end, window.below, window.skip_rule);
         let rows: Vec<Vec<CellSeg>> = peek_rows[eff_scroll..end].to_vec();
-        let below_k = peek_rows.len() - end;
         // `following` shows at the fresh top and with the tail
         // visible: the rewrite applies only once the offset leaves
         // the top, so a retarget fetch landing at zero reads
@@ -3380,6 +3395,7 @@ fn assemble_pair_tables(
             share_pair,
             share_pair.then(|| pair_left.saturating_sub(1)),
             ascii,
+            skip_rule,
         );
     } else {
         frame.peek_title.clear();
@@ -3644,16 +3660,11 @@ fn run_selected_index(shown: &[FittedRow], full: &[FittedRow], cursor: usize) ->
 /// splits on reads `┴` on that row (`+` in ASCII), closing the pair
 /// above. Title text wins over the stamp, so a title reaching the
 /// split keeps its character.
-/// Whether one laid-out peek row is a separator rule: a single dim
-/// run of rule glyphs. Rules size to the box inner width (the layout
-/// builds them at the pane width), so the box rebuilds them instead
-/// of cutting them with a marker.
-fn is_rule_row(row: &[CellSeg]) -> bool {
-    row.len() == 1
-        && row[0].tone == Tone::Dim
-        && !row[0].text.is_empty()
-        && row[0].text.chars().all(|c| c == '\u{2500}' || c == '-')
-}
+/// Columns the peek box keeps for its borders and padding: body
+/// rows lay out at the frame width minus this, so a wrapped row fits
+/// the pane instead of losing its tail to the box cut marker. The
+/// draw path lays out at this inner width; the frame fits to it.
+pub const PEEK_BOX_CHROME: usize = 4;
 
 #[allow(clippy::too_many_arguments)]
 fn push_peek_table(
@@ -3665,12 +3676,13 @@ fn push_peek_table(
     attached: bool,
     junction: Option<usize>,
     ascii: bool,
+    skip_rule: bool,
 ) {
     use crate::table::{
         body_row_spans, bottom_border, stamp_junction, top_border, top_border_attached, underline,
     };
     let outer = width;
-    let widths = vec![outer.saturating_sub(4)];
+    let widths = vec![outer.saturating_sub(PEEK_BOX_CHROME)];
     let title = frame.peek_title.clone();
     let (mut top, marks) = if attached {
         top_border_attached(&title, &widths, hot, ascii)
@@ -3709,20 +3721,25 @@ fn push_peek_table(
         dim: false,
         table: TableTag::Peek,
     }));
-    frame.body.push(BodyLine::full(BodyHalf {
-        text: underline(&widths, hot, ascii),
-        tone: if hot { Tone::Accent } else { Tone::Border },
-        spans: Vec::new(),
-        role: LineRole::Rule,
-        hot,
-        selected: false,
-        dim: false,
-        table: TableTag::Peek,
-    }));
+    // A starved pane with no body budget shows the newest entry in
+    // the rule row's place instead of a marker-only pane: the entry
+    // names the live tail where the marker only counted it.
+    if !skip_rule {
+        frame.body.push(BodyLine::full(BodyHalf {
+            text: underline(&widths, hot, ascii),
+            tone: if hot { Tone::Accent } else { Tone::Border },
+            spans: Vec::new(),
+            role: LineRole::Rule,
+            hot,
+            selected: false,
+            dim: false,
+            table: TableTag::Peek,
+        }));
+    }
     for row in rows {
         // Rules span the box inner width exactly: rebuilding them
         // here keeps the cut marker for real text, never for chrome.
-        let cells = if is_rule_row(&row) {
+        let cells = if crate::peek::is_rule_row(&row) {
             let glyph = if ascii { "-" } else { "\u{2500}" };
             vec![CellSeg::plain(glyph.repeat(widths[0]), Tone::Dim)]
         } else {
@@ -4163,7 +4180,9 @@ pub fn home_lines_with_scroll(
     }
     // The text flattening carries no style: matched spans are
     // styled in the draw path from the threaded query, so the
-    // plain print stays clean while the screen highlights.
+    // plain print stays clean while the screen highlights. The flat
+    // print pins nothing: it reads the window the offset names, like
+    // every caller without a head index.
     home_frame_with_scroll(
         state,
         snapshot,
@@ -4174,6 +4193,7 @@ pub fn home_lines_with_scroll(
         height,
         ascii,
         peek,
+        None,
         peek_scroll,
         highlight,
         coloured,
@@ -4258,6 +4278,152 @@ mod tests {
     /// the frame tests pin.
     fn prow(text: &str) -> Vec<CellSeg> {
         vec![CellSeg::plain(text.to_string(), Tone::Text)]
+    }
+
+    /// One laid-out peek document whose newest entry wraps: the
+    /// head row carries the time and kind, continuations behind it.
+    /// The frame test pins the one-row window below onto this head.
+    fn wrapping_peek() -> (Vec<Vec<CellSeg>>, Option<usize>) {
+        use crate::model::{PeekDoc, PeekLine};
+        let lines = vec![
+            PeekLine {
+                at: "19:40:00".to_string(),
+                kind: String::new(),
+                text: "first".to_string(),
+                head: true,
+            },
+            PeekLine {
+                at: "19:40:01".to_string(),
+                kind: String::new(),
+                text: "a second message long enough to wrap onto more rows ".repeat(4),
+                head: true,
+            },
+        ];
+        let state = crate::peek::PeekState {
+            open: true,
+            doc: Some(PeekDoc {
+                state: "ready".to_string(),
+                lines,
+                truncated: true,
+            }),
+            ..crate::peek::PeekState::default()
+        };
+        // The draw path lays the rows out at the box inner width, so
+        // the probe reads the same rows the screen shows.
+        let width = 120usize.saturating_sub(crate::home::PEEK_BOX_CHROME);
+        let (peek, head) = crate::peek::full_rows_and_head(&state, None, width, false);
+        (peek, head)
+    }
+
+    /// Wrapped peek rows fit the box: laid out at the inner width,
+    /// no body row loses its tail to the box cut marker. A full-width
+    /// layout would cut four columns off every wrapped row and mark
+    /// it.
+    #[test]
+    fn home_peek_wraps_at_the_box_inner_width() {
+        let doc = fixture_doc();
+        let (peek, head) = wrapping_peek();
+        for ascii in [false, true] {
+            let (edge, mark) = if ascii {
+                ('|', '~')
+            } else {
+                ('\u{2502}', '\u{2026}')
+            };
+            let home_state = HomeState {
+                focus: Pane::Peek,
+                ..HomeState::default()
+            };
+            let frame = home_frame_with_scroll(
+                &home_state,
+                Some(&doc),
+                None,
+                3,
+                crate::render::Outage::Live { read_s: None },
+                120,
+                40,
+                ascii,
+                &peek,
+                head,
+                usize::MAX,
+                "",
+                true,
+            );
+            let rows = table_rows(&frame, TableTag::Peek);
+            // The frame boxes every row with its edges: judge the
+            // content inside them.
+            let inner: Vec<&str> = rows
+                .iter()
+                .map(|row| {
+                    row.strip_prefix(edge)
+                        .and_then(|row| row.strip_prefix(' '))
+                        .and_then(|row| row.strip_suffix(edge))
+                        .and_then(|row| row.strip_suffix(' '))
+                        .unwrap_or_else(|| panic!("ascii={ascii}: a boxed row, got {row:?}"))
+                })
+                .collect();
+            assert!(
+                inner
+                    .iter()
+                    .any(|row| !row.contains("19:40") && row.contains("more rows")),
+                "ascii={ascii}: a message wraps into continuation rows, got {inner:?}"
+            );
+            assert!(
+                !inner.iter().any(|row| row.ends_with(mark)),
+                "ascii={ascii}: no wrapped row loses its tail to the box, got {inner:?}"
+            );
+        }
+    }
+
+    /// The one-row Home peek shows the newest entry's head with its
+    /// time and kind, never a bare continuation line: focused with a
+    /// short pane, and unfocused with the lists leaving one row. The
+    /// title keeps following with nothing below.
+    #[test]
+    fn home_peek_pins_the_newest_head_with_one_body_row() {
+        let doc = fixture_doc();
+        let (peek, head) = wrapping_peek();
+        assert!(head.is_some(), "the probe document wraps its newest entry");
+        for (focus, height) in [(Pane::Peek, 16u16), (Pane::Agents, 30u16)] {
+            let home_state = HomeState {
+                focus,
+                ..HomeState::default()
+            };
+            let frame = home_frame_with_scroll(
+                &home_state,
+                Some(&doc),
+                None,
+                3,
+                crate::render::Outage::Live { read_s: None },
+                120,
+                height,
+                false,
+                &peek,
+                head,
+                usize::MAX,
+                "",
+                true,
+            );
+            assert_eq!(
+                frame.peek_visible, 1,
+                "focus={focus:?} height={height}: one body row is left"
+            );
+            let rows = table_rows(&frame, TableTag::Peek);
+            assert_eq!(
+                rows.len(),
+                1,
+                "focus={focus:?} height={height}: the pane shows one row, got {rows:?}"
+            );
+            assert!(
+                rows[0].contains("19:40:01") && rows[0].contains("says"),
+                "focus={focus:?} height={height}: the row is the newest head, got {:?}",
+                rows[0]
+            );
+            assert!(
+                frame.peek_title.contains("(following)"),
+                "focus={focus:?} height={height}: the tail reads following, got {:?}",
+                frame.peek_title
+            );
+        }
     }
 
     fn state_on_agents() -> HomeState {
@@ -5816,13 +5982,27 @@ mod tests {
             let (above, below) = parse_counts(&border.text);
             // The frame clamps the offset into its visible window, so
             // the named above never runs past the requested scroll;
-            // at the end it is the smaller, windowed count.
-            assert!(
-                above <= peek_scroll,
-                "{tag}: peek names at most its scrolled rows above, got {above} for scroll \
-                 {peek_scroll} in {:?}",
-                border.text
-            );
+            // at the end it is the smaller, windowed count. Ticket
+            // 1790 lets the pin pass the scroll: a single hidden row
+            // pins the tail (exactly one row past), and a starved
+            // pane shows the newest entry instead of a marker-only
+            // pane. Both land on the newest with nothing below.
+            if above > peek_scroll {
+                assert_eq!(
+                    below, 0,
+                    "{tag}: a pin shows the newest, got {above} above, {below} below in {:?}",
+                    border.text
+                );
+                if frame.peek_visible != 0 {
+                    assert_eq!(
+                        above,
+                        peek_scroll + 1,
+                        "{tag}: a pin moves one row past the scroll, got {above} for scroll \
+                         {peek_scroll} in {:?}",
+                        border.text
+                    );
+                }
+            }
             // `following` shows at the fresh top and with the
             // tail visible; a cut tail below the top on a tracking
             // pane reads scrolled with the rows hidden above
@@ -5946,6 +6126,7 @@ mod tests {
             height,
             false,
             &peek,
+            None,
             peek_scroll,
             "",
             true,
@@ -6214,6 +6395,7 @@ mod tests {
                             200,
                             ascii,
                             &[],
+                            None,
                             0,
                             "",
                             true,
@@ -8131,6 +8313,7 @@ mod tests {
                         height,
                         false,
                         &peek,
+                        None,
                         scroll,
                         "",
                         true,
@@ -8241,6 +8424,7 @@ mod tests {
                 40,
                 false,
                 &peek,
+                None,
                 scroll,
                 "",
                 true,
@@ -8272,10 +8456,11 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_retarget_frames_following_with_a_cut_tail() {
-        // A retarget fetch landing at zero opens at the top: the
-        // frame keeps `following` with a cut tail until the person
-        // scrolls, never `scrolled` with zero above.
+    fn a_following_retarget_frames_the_tail() {
+        // A following retarget opens at the tail: the frame windows
+        // the parked tail offset onto the newest rows and keeps
+        // `following` with nothing below, never the oldest entry
+        // with a cut tail.
         let doc = fixture_doc();
         let mut peek = vec![prow("Peek: repo-a#900 worker (following)")];
         peek.extend((0..20).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
@@ -8293,7 +8478,8 @@ mod tests {
             40,
             false,
             &peek,
-            0,
+            None,
+            usize::MAX,
             "",
             true,
         );
@@ -8310,12 +8496,17 @@ mod tests {
             .text
             .clone();
         let (above, below) = parse_counts(&border);
-        assert!(below > 0, "setup: the fresh top cuts the tail");
-        assert_eq!(above, 0, "nothing hides above the fresh top");
+        assert_eq!(below, 0, "nothing hides below the tail, got {above} above");
         assert!(
             frame.peek_title.contains("(following)"),
-            "the fresh top reads following, got {:?}",
+            "the tail reads following, got {:?}",
             frame.peek_title
+        );
+        let rows = table_rows(&frame, TableTag::Peek);
+        let last = rows.last().expect("the tail draws rows");
+        assert!(
+            last.contains("tail line 19"),
+            "the tail window shows the newest entry, got {last:?}"
         );
     }
 
@@ -8347,6 +8538,7 @@ mod tests {
                 40,
                 ascii,
                 &peek,
+                None,
                 0,
                 "",
                 true,

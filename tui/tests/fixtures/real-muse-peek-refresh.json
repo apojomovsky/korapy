@@ -1,0 +1,176 @@
+{
+ "old": {
+  "state": "ready",
+  "lines": [
+   {
+    "at": "2026-12-02T09:24:03.096335-03:00",
+    "kind": "prompt",
+    "text": "Fix the login bug.",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:29:11.791545-03:00",
+    "kind": "result",
+    "text": "make check",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:29:11.791545-03:00",
+    "kind": "result",
+    "text": "+8 lines",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:29:17.879797-03:00",
+    "kind": "says",
+    "text": "Suite rerun in progress for a concise failure list; will act on its verdict when it lands.",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "make check",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "check line 0 ok",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "check line 1 ok",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "check line 2 ok",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "check line 3 ok",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "check line 4 ok",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "check line 5 ok",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "check line 6 ok",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "check line 7 ok",
+    "head": false
+   }
+  ],
+  "truncated": false
+ },
+ "new": {
+  "state": "ready",
+  "lines": [
+   {
+    "at": "2026-12-02T09:24:03.096335-03:00",
+    "kind": "prompt",
+    "text": "Fix the login bug.",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:29:11.791545-03:00",
+    "kind": "result",
+    "text": "make check",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:29:11.791545-03:00",
+    "kind": "result",
+    "text": "+8 lines",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:29:17.879797-03:00",
+    "kind": "says",
+    "text": "Suite rerun in progress for a concise failure list; will act on its verdict when it lands.",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "make check",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:30:06.392574-03:00",
+    "kind": "bash",
+    "text": "+8 lines",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:06.438529-03:00",
+    "kind": "read",
+    "text": "Read text file `notes.md`.",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:30:06.438529-03:00",
+    "kind": "read",
+    "text": "+3 lines",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:06.438640-03:00",
+    "kind": "error",
+    "text": "git merge origin/master",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:30:06.438640-03:00",
+    "kind": "error",
+    "text": "Auto-merging notes.md",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:06.438640-03:00",
+    "kind": "error",
+    "text": "CONFLICT (content): merge conflict in notes.md",
+    "head": false
+   },
+   {
+    "at": "2026-12-02T09:30:10.680737-03:00",
+    "kind": "says",
+    "text": "Waiting on the suite result before diagnosing the post-merge failure.",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:31:43.284606-03:00",
+    "kind": "prompt",
+    "text": "Continue.",
+    "head": true
+   },
+   {
+    "at": "2026-12-02T09:36:54.006916-03:00",
+    "kind": "says",
+    "text": "Gate rerun underway on the merged tree; its result will wake this session. Then the takeoff ritual, the review round, and the PR once every gate stays green on both interpreters, with the full log kept for the record.",
+    "head": true
+   }
+  ],
+  "truncated": false
+ }
+}

@@ -345,7 +345,7 @@ def read_tail(repo: str, number: int, last: int) -> str:
     return out.getvalue()
 
 
-def read_peek(repo: str, number: int, last: int, role: str | None = None) -> dict:
+def read_peek(repo: str, number: int, last: int | None, role: str | None = None) -> dict:
     """The ticket's peek document, through the one peek reader.
 
     The production peek reader: `?repo=` reads through
@@ -354,10 +354,11 @@ def read_peek(repo: str, number: int, last: int, role: str | None = None) -> dic
     or the snapshot's tracker spelling reaches the ticket's session
     files; a spelling no checkout knows reads as given, the
     `not-available` miss. `peek.peek_for_ticket` reads the session
-    files, bounded on bytes and lines, with no quota-ledger touch
-    (the peek never calls `launch.tail`). A missing or unreadable
-    session reads `not-available` inside the document, never an
-    exception, so the handler answers it as a 200.
+    files, bounded on bytes and entries (on lines for an explicit
+    `last`), with no quota-ledger touch (the peek never calls
+    `launch.tail`). A missing or unreadable session reads
+    `not-available` inside the document, never an exception, so the
+    handler answers it as a 200.
     """
     from korapy import peek
 
@@ -832,7 +833,7 @@ class _State:
         projects_fn: Callable[[], list] | None = None,
         tail_fn: Callable[[str, int, int], str] | None = None,
         tail_max: int = TAIL_MAX_DEFAULT,
-        peek_fn: Callable[[str, int, int, "str | None"], object] | None = None,
+        peek_fn: Callable[[str, int, "int | None", "str | None"], object] | None = None,
         events_fn: Callable[[str], list] | None = None,
         journal_fn: Callable[[str], list] | None = None,
         shipped_fn: Callable[[], list] | None = None,
@@ -1498,12 +1499,15 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_text(200, text)
 
     def _serve_peek(self) -> None:
-        """The peek pane's document: bounded lines with local stamps.
+        """The peek pane's document: bounded entries with local stamps.
 
         Validation mirrors the tail route (the caller must know its
         request is not what it asked), while a missing session is a
         200 `not-available` document, never a 404: the pane states
-        the miss in its own words instead of an error body.
+        the miss in its own words instead of an error body. With no
+        `?last=` the reader answers the newest entries; an explicit
+        `last` asks for the newest lines instead, clamped to the
+        reader's line cap.
         """
         from korapy import peek as peek_module
 
@@ -1518,7 +1522,7 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_json(400, {"error": f"number {raw_number!r} is not an integer"})
             return
-        limit = peek_module.MAX_LINES
+        limit: int | None = None
         raw_last = query.get("last")
         if raw_last is not None:
             try:
@@ -1529,7 +1533,7 @@ class _Handler(BaseHTTPRequestHandler):
             if limit < 1:
                 self._send_json(400, {"error": f"last {raw_last!r} must be 1 or more"})
                 return
-        limit = min(limit, peek_module.MAX_LINES)
+            limit = min(limit, peek_module.MAX_LINES)
         role = query.get("role") or None
         reader = self.server_state.peek_fn or read_peek
         try:
@@ -1542,13 +1546,17 @@ class _Handler(BaseHTTPRequestHandler):
             print("korapy serve: peek reader returned a non-dict document", file=sys.stderr)
             self._send_json(500, {"error": "peek unavailable"})
             return
-        # The bound holds at the seam, whichever reader answered:
-        # newest `limit` lines through `peek.normalize_line`, the one
-        # row normalizer the fixture reader shares, so every row
-        # carries its record head, each stamp and text is capped, and
-        # a bare `unknown` says why in the text.
+        # The bound holds at the seam, whichever reader answered, through
+        # `peek.normalize_line`, the one row normalizer the fixture
+        # reader shares: an explicit `last` keeps the newest lines, the
+        # entry-bounded default passes through whole (the reader's entry
+        # cap is the bound), every row carries its record head, each
+        # stamp, kind and text is capped, and a bare `unknown` says why
+        # in the text. Says rows keep the wider message width through
+        # the one peek cap, so a message is never cut mid-word here
+        # after surviving the reader whole.
         raw_lines = doc.get("lines") or []
-        kept = raw_lines[-limit:] if limit else []
+        kept = raw_lines if limit is None else raw_lines[-limit:]
         lines = [peek_module.normalize_line(row) for row in kept]
         state = (
             doc.get("state") if doc.get("state") in ("ready", "not-available") else "not-available"
@@ -2175,7 +2183,7 @@ def make_server(
     projects_fn: Callable[[], list] | None = None,
     tail_fn: Callable[[str, int, int], str] | None = None,
     tail_max: int = TAIL_MAX_DEFAULT,
-    peek_fn: Callable[[str, int, int, "str | None"], object] | None = None,
+    peek_fn: Callable[[str, int, "int | None", "str | None"], object] | None = None,
     events_fn: Callable[[str], list] | None = None,
     journal_fn: Callable[[str], list] | None = None,
     shipped_fn: Callable[[], list] | None = None,
@@ -2322,7 +2330,7 @@ def fixture_build(path: str) -> Callable[[], dict]:
     return lambda: doc
 
 
-def fixture_peek(path: str) -> Callable[[str, int, int, "str | None"], dict]:
+def fixture_peek(path: str) -> Callable[[str, int, "int | None", "str | None"], dict]:
     """A peek reader answering a fixture file's `peek` entry.
 
     Keys are `"<repo>#<number>"`; an unlisted ticket reads
@@ -2341,12 +2349,17 @@ def fixture_peek(path: str) -> Callable[[str, int, int, "str | None"], dict]:
     if not isinstance(table, dict):
         table = {}
 
-    def reader(repo: str, number: int, last: int, role: str | None = None) -> dict:
+    def reader(repo: str, number: int, last: int | None, role: str | None = None) -> dict:
         found = table.get(f"{repo}#{number}")
         if not isinstance(found, dict) or not isinstance(found.get("lines"), list):
             return peek_module._not_available()
         lines = [peek_module.normalize_line(row) for row in found["lines"]]
-        kept = lines[-last:] if last else []
+        if last is None:
+            kept = lines
+        elif last:
+            kept = lines[-last:]
+        else:
+            kept = []
         return {
             "state": found.get("state")
             if found.get("state") in ("ready", "not-available")
