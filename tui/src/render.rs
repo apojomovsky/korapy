@@ -5924,6 +5924,19 @@ mod tests {
                     "Alt-Enter newline",
                 ],
             );
+            // The noted confirm echoes the note's first line.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["1", "m", "h", "i", "Enter"],
+                None,
+                &format!("answer-noted-{size}.txt"),
+                &[
+                    "+ note \"hi\"? Enter send",
+                    "Enter send  m note  Esc back",
+                ],
+            );
             // The typed confirm echoes the first line being sent.
             answer_screen(
                 width,
