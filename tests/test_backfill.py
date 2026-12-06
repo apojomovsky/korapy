@@ -670,6 +670,46 @@ class PickTest(unittest.TestCase):
         for _, reason in found.skipped:
             self.assertEqual(backfill.skip_category(reason), "no-room")
 
+    def test_no_room_skip_names_earlier_releases_in_the_same_pass(self):
+        tickets = [held(n) for n in (7, 8, 9, 10)]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(max_per_pass=10),
+            **base(free_slots={"acme": 2}),
+        )
+        self.assertEqual([t.number for t in found.picked], [7, 8])
+        self.assertEqual(len(found.skipped), 2)
+        for _, reason in found.skipped:
+            self.assertIn("minus 2 earlier releases", reason)
+            self.assertEqual(backfill.skip_category(reason), "no-room")
+
+    def test_no_room_skip_uses_the_singular_for_one_earlier_release(self):
+        tickets = [held(n) for n in (7, 8)]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(max_per_pass=10),
+            **base(free_slots={"acme": 1}),
+        )
+        self.assertEqual([t.number for t in found.picked], [7])
+        self.assertEqual(len(found.skipped), 1)
+        self.assertIn("minus 1 earlier release,", found.skipped[0][1])
+        self.assertNotIn("releases,", found.skipped[0][1])
+        self.assertEqual(backfill.skip_category(found.skipped[0][1]), "no-room")
+
+    def test_no_room_skip_omits_the_earlier_release_term_at_zero(self):
+        tickets = [held(7)]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(),
+            **base(free_slots={"acme": 2}, proceeding={"acme": 2}),
+        )
+        self.assertEqual(found.picked, ())
+        self.assertNotIn("earlier release", found.skipped[0][1])
+        self.assertEqual(backfill.skip_category(found.skipped[0][1]), "no-room")
+
     def test_no_free_slots_releases_nothing(self):
         tickets = [held(7)]
         found = backfill.pick(

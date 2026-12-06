@@ -4385,6 +4385,101 @@ mod tests {
     }
 
     #[test]
+    fn subagent_results_read_a_status_never_raw_json() {
+        // Ticket 1884: the serve side renders a one-line subagent
+        // verdict blob as a short status behind the `-> tool |
+        // outcome` head, so no JSON brace reaches the peek pane, the
+        // unfolded popup rows, or `--plain peek`.
+        use crate::model::{PeekDoc, PeekLine};
+        use crate::peek::PeekTarget;
+        fn line(kind: &str, head: bool, text: &str) -> PeekLine {
+            PeekLine {
+                at: "19:40:02".to_string(),
+                kind: kind.to_string(),
+                head,
+                text: text.to_string(),
+            }
+        }
+        let mut app = App::default();
+        app.snapshot = Some(Snapshot {
+            agents: Some(crate::model::Section::Data(vec![crate::model::AgentRow {
+                id: Some("agent-a9".to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                model: Some("model-x".to_string()),
+                activity: Some("routing the verdict".to_string()),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        });
+        app.selected = Some("agent-a9".to_string());
+        app.peek.shown = Some(PeekTarget {
+            id: String::new(),
+            repo: "repo-a".to_string(),
+            number: 41,
+            role: Some("worker".to_string()),
+        });
+        app.peek.doc = Some(PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![
+                line("says", true, "Route the subagent verdict."),
+                line("result", true, "-> subagent_spawn | success"),
+                line("result", false, "accepted, count 2"),
+                line("result", true, "-> subagent_wait | success"),
+                line("result", false, "ready, count 2"),
+                line("result", true, "-> subagent_read_result | success"),
+                line("result", false, "ready, count 1"),
+                line("result", true, "-> subagent_status | success"),
+                line("result", false, "rejected"),
+                line("result", true, "-> subagent_send_message | success"),
+                line("result", false, "sent, count 1"),
+                line("says", true, "Routed both verdicts."),
+            ],
+            truncated: false,
+        });
+        let text = render_peek(&app, 80, false);
+        assert!(
+            text.contains("-> subagent_spawn | success"),
+            "the pane keeps the readable head, got {text:?}"
+        );
+        assert!(
+            !text.contains('{') && !text.contains('}'),
+            "no JSON brace reaches the pane, got {text:?}"
+        );
+        let unfolded = crate::peek::render_following_rows(
+            &app.peek,
+            app.snapshot.as_ref(),
+            80,
+            false,
+            true,
+            false,
+        )
+        .iter()
+        .map(|row| crate::peek::row_text(row))
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert!(
+            unfolded.contains("accepted, count 2"),
+            "the unfolded rows show the readable status, got {unfolded:?}"
+        );
+        assert!(
+            !unfolded.contains('{') && !unfolded.contains('}'),
+            "no JSON brace reaches the unfolded rows, got {unfolded:?}"
+        );
+        let plain = plain_peek_lines(&app, false).join("\n");
+        assert!(
+            plain.contains("-> subagent_spawn | success"),
+            "the plain print keeps the readable head, got {plain:?}"
+        );
+        assert!(
+            !plain.contains('{') && !plain.contains('}'),
+            "no JSON brace reaches the plain print, got {plain:?}"
+        );
+    }
+
+    #[test]
     fn skeleton_renders_at_80x24() {
         let mut terminal = backend(80, 24);
         let mut app = App::default();
