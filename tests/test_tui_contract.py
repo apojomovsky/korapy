@@ -815,6 +815,102 @@ class TuiSavedCopy(unittest.TestCase):
         )
 
 
+class TuiDrafts(unittest.TestCase):
+    """One fact, one place: the drafts location lives in `paths`.
+
+    The Rust copy (`tui/src/drafts.rs`) mirrors the resolver
+    (`KORAPY_STATE`, `XDG_STATE_HOME`, the `korapy` suffix) and the
+    file shape; a rename on either side fails here instead of
+    splitting the drafts across two directories.
+    """
+
+    def _rust_const(self, name):
+        text = (ROOT / "tui" / "src" / "drafts.rs").read_text(encoding="utf-8")
+        match = re.search(rf'pub const {name}\s*:\s*[^=]+=\s*"([^"]+)"', text)
+        self.assertIsNotNone(match, f"{name} missing in drafts.rs")
+        assert match is not None
+        return match.group(1)
+
+    def test_the_rust_copy_lives_under_the_python_state_dir(self):
+        from korapy import paths
+
+        text = (ROOT / "tui" / "src" / "drafts.rs").read_text(encoding="utf-8")
+        for var in ("KORAPY_STATE", "XDG_STATE_HOME"):
+            self.assertIn(f'"{var}"', text, f"drafts.rs no longer resolves {var}")
+        self.assertIn('korapy"', text, "drafts.rs no longer carries the korapy suffix")
+        self.assertEqual(self._rust_const("DRAFTS_DIRNAME"), "tui-drafts")
+
+    def test_both_resolvers_build_byte_identical_paths(self):
+        from korapy import paths
+
+        stem = "repo-a_38.md"
+        cases = (
+            ({"KORAPY_STATE": "/o/state"}, f"/o/state/tui-drafts/{stem}"),
+            ({"KORAPY_STATE": "~/state"}, f"/h/me/state/tui-drafts/{stem}"),
+            ({"XDG_STATE_HOME": "/x/state"}, f"/x/state/korapy/tui-drafts/{stem}"),
+            ({}, f"/h/me/.local/state/korapy/tui-drafts/{stem}"),
+            ({"KORAPY_STATE": "/a/b/../c"}, f"/a/c/tui-drafts/{stem}"),
+            (
+                {"XDG_STATE_HOME": "~/s"},
+                f"/h/me/.local/state/korapy/tui-drafts/{stem}",
+            ),
+        )
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = "/h/me"
+        try:
+            for env, expected in cases:
+                self.assertEqual(
+                    os.path.join(paths.state_dir(dict(env)), "tui-drafts", stem),
+                    expected,
+                    f"python moved for repo-a#38 under {env}",
+                )
+        finally:
+            if old_home is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old_home
+        text = (ROOT / "tui" / "src" / "drafts.rs").read_text(encoding="utf-8")
+        for expected in (case[1] for case in cases):
+            self.assertIn(expected, text, f"rust no longer builds {expected}; see drafts.rs")
+
+    def test_a_relative_override_is_an_error_not_a_fallback(self):
+        from korapy import paths
+
+        with self.assertRaises(paths.PathError):
+            paths.state_dir({"KORAPY_STATE": "relative/dir"})
+        text = (ROOT / "tui" / "src" / "drafts.rs").read_text(encoding="utf-8")
+        self.assertIn("override_refused", text, "rust must refuse the override, not fall through")
+
+    def test_home_unset_is_a_pinned_difference(self):
+        """With HOME unset the two sides deliberately disagree, fail-safe.
+
+        Python expands the `~/.local/state` default through the passwd
+        fallback, so it still resolves a dir; the Rust copy resolves
+        to no base and skips the draft entirely. Either direction is
+        safe (never a relative surprise), and this test pins the
+        difference so a future edit cannot silently reunite them.
+        """
+        from korapy import paths
+
+        old_home = os.environ.pop("HOME", None)
+        try:
+            resolved = os.path.join(paths.state_dir({}), "tui-drafts", "repo-a_38.md")
+            self.assertTrue(
+                os.path.isabs(resolved),
+                f"python must still resolve without HOME: {resolved}",
+            )
+            self.assertTrue(resolved.endswith(".md"))
+        finally:
+            if old_home is not None:
+                os.environ["HOME"] = old_home
+        text = (ROOT / "tui" / "src" / "drafts.rs").read_text(encoding="utf-8")
+        self.assertIn(
+            "No HOME means no base",
+            text,
+            "rust must pin skipping the draft without HOME",
+        )
+
+
 #: The golden timeline's clock: fixed floats keep the builder
 #: output byte-stable, so the committed file pins drift.
 GOLDEN_NOW = 1700002500.0

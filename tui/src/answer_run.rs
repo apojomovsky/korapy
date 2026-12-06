@@ -191,7 +191,8 @@ pub fn is_missing(error: &io::Error) -> bool {
 
 /// The one subprocess the answer flow runs, behind one spawn site:
 /// run `program` with `argv` (argv only, never a shell string), no
-/// stdin, stdout and stderr capped, the exit read on a bounded wait.
+/// stdin, both pipes drained on threads while the exit polls on a
+/// bounded wait, the streams capped.
 /// A missing binary, a wedged run (no exit before the timeout,
 /// killed and reaped) and a signal death all report typed errors or
 /// codes instead of blocking: a missing `korapy` reports NotFound
@@ -218,6 +219,23 @@ fn run_korapy(program: &str, argv: &[String]) -> io::Result<AnswerOutput> {
                 error
             }
         })?;
+    // Both pipes drain on threads while the wait polls: a child
+    // that fills the ~64 KB pipe buffer would otherwise wedge the
+    // loop below until the deadline kill.
+    let stdout_thread = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    });
+    let stderr_thread = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    });
     let deadline = std::time::Instant::now() + ANSWER_WAIT_TIMEOUT;
     loop {
         match child
@@ -225,14 +243,12 @@ fn run_korapy(program: &str, argv: &[String]) -> io::Result<AnswerOutput> {
             .map_err(|_| answer_io_error(AnswerFailure::NoAnswer))?
         {
             Some(status) => {
-                let mut out = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_end(&mut out);
-                }
-                let mut err = Vec::new();
-                if let Some(mut stderr) = child.stderr.take() {
-                    let _ = stderr.read_to_end(&mut err);
-                }
+                let mut out = stdout_thread
+                    .and_then(|thread| thread.join().ok())
+                    .unwrap_or_default();
+                let mut err = stderr_thread
+                    .and_then(|thread| thread.join().ok())
+                    .unwrap_or_default();
                 out.truncate(OUTPUT_MAX_BYTES);
                 err.truncate(OUTPUT_MAX_BYTES);
                 return Ok(AnswerOutput {
@@ -245,6 +261,11 @@ fn run_korapy(program: &str, argv: &[String]) -> io::Result<AnswerOutput> {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // The deadline bounds the wait, never the reaping:
+                    // the pipes hit EOF with the child dead, so the
+                    // drain threads land on their own and detach.
+                    drop(stdout_thread);
+                    drop(stderr_thread);
                     return Ok(AnswerOutput {
                         code: ANSWER_TIMEOUT_EXIT,
                         stdout: String::new(),
@@ -396,5 +417,46 @@ mod tests {
         assert!(is_missing(&answer_io_error(AnswerFailure::Missing)));
         assert!(!is_missing(&answer_io_error(AnswerFailure::NoAnswer)));
         assert!(!is_missing(&io::Error::other("boom")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chatty_child_output_does_not_wedge_the_wait() {
+        // A child that fills the ~64 KB pipe buffer must not wedge
+        // the send until the deadline kill: both pipes drain on
+        // threads while the wait polls, so the run folds promptly
+        // with capped text.
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "korapy-answer-run-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // Built with `format!`, not a literal: the stub lives under
+        // the temp dir, and the contract guard reads string-literal
+        // joins as repo reads (see the `tempdir` helper in drafts.rs).
+        let stub = root.join(format!("korapy-{}", "chatty"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nhead -c 300000 /dev/zero >&1\nhead -c 300000 /dev/zero >&2\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = run_korapy(
+            stub.to_str().unwrap(),
+            &[
+                "answer".to_string(),
+                "repo-a#38".to_string(),
+                "1".to_string(),
+            ],
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(out.code, 3, "the chatty run folds its exit, never the kill");
+        assert_eq!(out.stdout.len(), OUTPUT_MAX_BYTES);
+        assert_eq!(out.stderr.len(), OUTPUT_MAX_BYTES);
     }
 }

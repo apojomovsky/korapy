@@ -49,51 +49,151 @@ impl Env {
     }
 }
 
-/// The absolute override value, else `None`: empty counts as unset
-/// and a relative value is refused (never a directory the
-/// configuration never named).
-fn override_value(value: Option<&str>) -> Option<PathBuf> {
-    let raw = value.filter(|text| !text.is_empty())?;
-    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-        // Only `~` itself expands here; the state default below
-        // owns the `~/.local/state` shape.
-        rest.to_string()
-    } else {
-        raw.to_string()
-    };
-    let path = PathBuf::from(expanded);
-    if !path.is_absolute() {
-        return None;
-    }
-    Some(path)
-}
-
 /// The state base, mirroring `paths.state_dir`: the absolute
 /// `KORAPY_STATE` value used as given, else the absolute
 /// `XDG_STATE_HOME` value plus `korapy`, else
 /// `~/.local/state/korapy`. A set-but-unusable override reads as no
-/// base instead of falling through.
+/// base instead of falling through: Python reports it as a
+/// configuration error, and the TUI must never read or write a
+/// directory the configuration never named. An empty override
+/// counts as unset and falls through, like `paths._override`.
 fn state_base(env: &Env) -> Option<PathBuf> {
-    if let Some(path) = override_value(env.korapy_state.as_deref()) {
-        return Some(path);
-    }
-    if override_value(env.korapy_state.as_deref()).is_none()
-        && env
-            .korapy_state
-            .as_deref()
-            .is_some_and(|text| !text.is_empty())
-    {
+    if override_refused(env) {
         return None;
     }
-    if let Some(xdg) = override_value(env.xdg_state_home.as_deref()) {
-        return Some(xdg.join(STATE_SUFFIX));
+    if let Some(dir) = absolute_override(env.korapy_state.as_deref(), env.home.as_deref()) {
+        return Some(dir);
     }
-    let home = env.home.as_deref().filter(|text| !text.is_empty())?;
-    Some(
-        PathBuf::from(home)
-            .join(STATE_DEFAULT_DIR)
-            .join(STATE_SUFFIX),
-    )
+    if let Some(base) = absolute_xdg(env.xdg_state_home.as_deref()) {
+        return Some(base.join(STATE_SUFFIX));
+    }
+    let home = env.home.as_deref()?;
+    if home.is_empty() {
+        return None;
+    }
+    let mut base = PathBuf::from(home);
+    if base.is_relative() {
+        return None;
+    }
+    base.push(STATE_DEFAULT_DIR);
+    base.push(STATE_SUFFIX);
+    Some(base)
+}
+
+/// The absolute override path in `value`, or `None` when unset,
+/// empty or relative. Mirrors `paths._override`: `~` and `~/...`
+/// expand against HOME, `~user/...` against that user's home, then
+/// the result must be absolute; the result is normalized like
+/// `os.path.normpath`, so `/a/b/../c` reads as `/a/c` on both
+/// sides and the byte-identical-path claim holds.
+fn absolute_override(value: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    let raw = value?;
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = expand_user(raw, home)?;
+    if !expanded.starts_with('/') {
+        return None;
+    }
+    Some(normalize_absolute(&expanded))
+}
+
+/// The absolute XDG base in `value`, or `None` when unset, empty or
+/// relative. Mirrors `paths._xdg_base`: the XDG value itself is
+/// never tilde-expanded, so a relative value (including `~/...`,
+/// which is relative until expanded) is ignored and the caller
+/// falls back to the HOME default. An absolute value is normalized
+/// like `os.path.normpath`.
+fn absolute_xdg(value: Option<&str>) -> Option<PathBuf> {
+    let raw = value?;
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.starts_with('/') {
+        return None;
+    }
+    Some(normalize_absolute(raw))
+}
+
+/// Expand a leading `~`, `~/...` or `~user/...` like
+/// `os.path.expanduser`: a bare `~` names HOME, `~user` names that
+/// user's home (unknown users read as unusable, matching the
+/// `PathError` side which never resolves them to an absolute
+/// path). Anything else passes through unchanged.
+fn expand_user(raw: &str, home: Option<&str>) -> Option<String> {
+    if !raw.starts_with('~') {
+        return Some(raw.to_string());
+    }
+    if raw == "~" || raw.starts_with("~/") {
+        let home = home?;
+        if home.is_empty() {
+            return None;
+        }
+        return Some(raw.replacen('~', home, 1));
+    }
+    let end = raw.find('/').unwrap_or(raw.len());
+    let user = &raw[1..end];
+    let rest = &raw[end..];
+    let dir = user_home(user)?;
+    Some(format!("{dir}{rest}"))
+}
+
+/// Look up one user's home directory, or `None` when unknown.
+#[cfg(unix)]
+fn user_home(user: &str) -> Option<String> {
+    use std::ffi::CString;
+    let name = CString::new(user).ok()?;
+    // SAFETY: `getpwnam` reads the user database for a name and
+    // has no other effects; the returned pointer is checked for
+    // null before use and never freed.
+    let entry = unsafe { libc::getpwnam(name.as_ptr()) };
+    if entry.is_null() {
+        return None;
+    }
+    let dir = unsafe { (*entry).pw_dir };
+    if dir.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_dir` is a null-terminated C string owned by the
+    // user database; it is read, never freed.
+    let dir = unsafe { std::ffi::CStr::from_ptr(dir) };
+    Some(dir.to_string_lossy().into_owned())
+}
+
+/// The non-Unix fallback: no user database, so `~user` is unusable.
+#[cfg(not(unix))]
+fn user_home(_user: &str) -> Option<String> {
+    None
+}
+
+/// Collapse an absolute path lexically like `os.path.normpath`:
+/// duplicate slashes collapse, `.` drops out, `..` pops the last
+/// part (never above the root), and a trailing slash goes away
+/// (the root stays `/`).
+fn normalize_absolute(path: &str) -> PathBuf {
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&parts.join("/"));
+    PathBuf::from(out)
+}
+
+/// Whether `KORAPY_STATE` is set but unusable: present and
+/// non-empty, yet neither absolute nor expandable against HOME.
+/// Python raises `PathError` for the same input; the TUI resolves
+/// to no base instead, so both sides agree never to use a
+/// directory the configuration never named.
+fn override_refused(env: &Env) -> bool {
+    matches!(env.korapy_state.as_deref(), Some(raw) if !raw.is_empty())
+        && absolute_override(env.korapy_state.as_deref(), env.home.as_deref()).is_none()
 }
 
 /// The file name for one decision ref: letters and digits ride
@@ -299,6 +399,135 @@ mod tests {
         };
         assert_eq!(path_for("repo-a#38", &env), None);
         assert_eq!(load("repo-a#38", &env), None);
+    }
+
+    #[test]
+    fn state_base_mirrors_the_python_resolver() {
+        // `KORAPY_STATE` wins as given, with `~` expanded against
+        // HOME, exactly like `paths.state_dir`.
+        let env = Env {
+            korapy_state: Some("~/state".to_string()),
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(state_base(&env).unwrap(), PathBuf::from("/h/me/state"),);
+        // A bare `~` names HOME itself.
+        let env = Env {
+            korapy_state: Some("~".to_string()),
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(state_base(&env).unwrap(), PathBuf::from("/h/me"));
+        // A relative override is refused outright, never fallen
+        // through to XDG: Python raises `PathError` for the same
+        // input, and neither side may use a directory the
+        // configuration never named.
+        let env = Env {
+            korapy_state: Some("relative/state".to_string()),
+            xdg_state_home: Some("/x/state".to_string()),
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(state_base(&env), None);
+        assert_eq!(path_for("repo-a#38", &env), None);
+        // An empty override counts as unset and falls through, like
+        // `paths._override`.
+        let env = Env {
+            korapy_state: Some(String::new()),
+            xdg_state_home: Some("/x/state".to_string()),
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(state_base(&env).unwrap(), PathBuf::from("/x/state/korapy"),);
+        // An XDG value with a leading tilde is ignored, never
+        // expanded: `paths._xdg_base` only accepts an absolute
+        // value, so `~/s` falls back to HOME on both sides.
+        let env = Env {
+            xdg_state_home: Some("~/s".to_string()),
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            state_base(&env).unwrap(),
+            PathBuf::from("/h/me/.local/state/korapy"),
+        );
+        // A `..` part normalizes away, like `os.path.normpath`,
+        // so both sides build the same bytes.
+        let env = Env {
+            korapy_state: Some("/a/b/../c".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(state_base(&env).unwrap(), PathBuf::from("/a/c"));
+        // An unknown `~user` override is refused, never resolved
+        // against the cwd: the Python side never turns it into an
+        // absolute path either.
+        let env = Env {
+            korapy_state: Some("~no-such-user-korapy/state".to_string()),
+            xdg_state_home: Some("/x/state".to_string()),
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(state_base(&env), None);
+        // No HOME means no base, never a relative surprise.
+        assert_eq!(state_base(&Env::default()), None);
+    }
+
+    #[test]
+    fn exact_paths_match_the_python_resolver() {
+        // The literals `tests/test_tui_contract.py` pins on the
+        // Python side: both resolvers build byte-identical paths
+        // for the same environment and decision ref.
+        let env = Env {
+            korapy_state: Some("/o/state".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            path_for("repo-a#38", &env).unwrap(),
+            PathBuf::from("/o/state/tui-drafts/repo-a_38.md")
+        );
+        let env = Env {
+            korapy_state: Some("~/state".to_string()),
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            path_for("repo-a#38", &env).unwrap(),
+            PathBuf::from("/h/me/state/tui-drafts/repo-a_38.md")
+        );
+        let env = Env {
+            xdg_state_home: Some("/x/state".to_string()),
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            path_for("repo-a#38", &env).unwrap(),
+            PathBuf::from("/x/state/korapy/tui-drafts/repo-a_38.md")
+        );
+        let env = Env {
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            path_for("repo-a#38", &env).unwrap(),
+            PathBuf::from("/h/me/.local/state/korapy/tui-drafts/repo-a_38.md")
+        );
+        let env = Env {
+            korapy_state: Some("/a/b/../c".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            path_for("repo-a#38", &env).unwrap(),
+            PathBuf::from("/a/c/tui-drafts/repo-a_38.md")
+        );
+        let env = Env {
+            xdg_state_home: Some("~/s".to_string()),
+            home: Some("/h/me".to_string()),
+            ..Env::default()
+        };
+        assert_eq!(
+            path_for("repo-a#38", &env).unwrap(),
+            PathBuf::from("/h/me/.local/state/korapy/tui-drafts/repo-a_38.md")
+        );
     }
 
     #[test]

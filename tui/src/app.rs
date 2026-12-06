@@ -164,6 +164,11 @@ pub struct App {
     pub answer_seq: u64,
     /// The in-flight answer send, while one answers.
     pub answer_inflight: Option<AnswerInflight>,
+    /// The exact `korapy answer ...` command the last send showed
+    /// when no `korapy` sat on PATH, so `y` yanks it while its
+    /// toast still shows. The toast gates the yank: any newer
+    /// toast (or none) falls back to the ticket URL.
+    pub answer_yank: Option<String>,
     /// Whether the last fold saw the server down (for the
     /// outage-change toast: an outage stays in the title row and a
     /// toast fires only on a change).
@@ -495,8 +500,10 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                 pending.discuss,
             )
             .unwrap_or_else(|| vec!["answer".to_string(), pending.reference.clone()]);
+            let command = crate::answer_run::display_command(&argv);
             app.answer_inflight = None;
-            toast_error(app, crate::answer_run::display_command(&argv));
+            app.answer_yank = Some(command.clone());
+            toast_error(app, command);
             Vec::new()
         }
         AnswerRunResult::Failed(kind) => {
@@ -1919,6 +1926,18 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 {
                     argv.push("--confirm".to_string());
                     let command = crate::answer_run::display_command(&argv);
+                    return vec![Effect::Yank(command)];
+                }
+            }
+            // A send that found no `korapy` on PATH showed its exact
+            // command to yank instead: while that toast still shows,
+            // `y` yanks the command, not the ticket URL.
+            if let Some(command) = app.answer_yank.clone() {
+                if app
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.message == command)
+                {
                     return vec![Effect::Yank(command)];
                 }
             }
@@ -4563,6 +4582,47 @@ mod tests {
         assert_eq!(
             app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
             Some(popup::AnswerMode::Confirm { number: 1 })
+        );
+    }
+
+    #[test]
+    fn y_yanks_the_shown_command_when_korapy_is_missing() {
+        // No `korapy` on PATH shows the exact command so the
+        // maintainer can yank it: `y` yanks that command, not the
+        // ticket URL. A newer toast retires the command and `y`
+        // falls back to the URL.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Failed(std::io::ErrorKind::NotFound),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank("korapy answer repo-a#38 1".to_string())],
+            "`y` yanks the shown command, not the ticket URL"
+        );
+        // A newer toast retires the command: `y` yanks the URL.
+        app.toast = Some(popup::Toast {
+            message: "refetching".to_string(),
+            error: false,
+            ticks_left: popup::TOAST_OK_TICKS,
+        });
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
+            )],
+            "a replaced toast falls back to the ticket URL"
         );
     }
 
