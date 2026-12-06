@@ -531,8 +531,9 @@ own ticket.
 
 The peek document is `{peek: {state, lines, truncated}}`
 (`peek_for_ticket` through the one bounded reader in `peek.py`):
-the newest 40 entries from the end of the newest session file of
-the ticket and role, each line `{at, kind, text, head}` with the
+the newest 40 entries from the end of the live session file of
+the ticket and role (the most recently written activity, whichever
+directory holds it), each line `{at, kind, text, head}` with the
 entry's local-offset stamp (`--:--:--` when the entry carries no
 time), its kind (`says`, `prompt` for the run header, a tool name
 for a tool call or result, `error` for a failing result, or

@@ -1,0 +1,6 @@
+{"payload_type": "run.lifecycle.started", "payload": {"prompt": "Route the subagent verdicts.", "session_id": "sess-0007"}, "sequence": 1}
+{"payload_type": "run.output.delta", "payload": {"text": "Checking the roster first."}, "sequence": 2}
+{"payload_type": "tool.result", "payload": {"call_id": "call-000000000001", "correlation_facts": {"outcome": "success", "tool_name": "subagent_spawn"}, "kind": "tool_result", "text": "{\"status\": \"accepted\", \"count\": 2, \"task_id\": \"task-7\"}"}, "sequence": 3}
+{"payload_type": "run.output.delta", "payload": {"text": "First verdict back, waiting on the second."}, "sequence": 4}
+{"payload_type": "tool.result", "payload": {"call_id": "call-000000000002", "correlation_facts": {"outcome": "success", "tool_name": "subagent_wait"}, "kind": "tool_result", "text": "{\"status\": \"ready\", \"count\": 2}"}, "sequence": 5}
+{"payload_type": "run.terminal.completed", "payload": {"terminal": "completed", "text": "Routed both verdicts."}, "sequence": 6}

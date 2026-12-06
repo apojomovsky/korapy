@@ -224,8 +224,25 @@ def _result_kind(outcome):
 #: Payload keys of the chunk wrapper a real bash result carries as
 #: its `text`: the run's one-line target (`command`, else the readable
 #: `description`) and its `output`, so the entry heads the target and
-#: folds the output behind it.
+#: folds the output behind it. Only a body carrying the `chunk_id`
+#: marker below counts as a wrapper: a bare object with the same keys
+#: but no marker is not a chunk the stream wrote.
 _WRAPPER_KEYS = frozenset({"command", "description", "output"})
+
+#: The key marking a real chunk wrapper: every wrapper the stream
+#: writes carries its chunk id beside the target and the output.
+_CHUNK_KEY = "chunk_id"
+
+
+def _is_chunk_wrapper(body):
+    """Whether `body` is a real chunk wrapper (pure).
+
+    A real wrapper carries its `chunk_id` marker beside the target
+    keys (`command`, `description`, `output`); a bare object with the
+    same keys but no marker is not a chunk the stream wrote, so it
+    reads as plain text instead of unwrapping.
+    """
+    return isinstance(body, dict) and _CHUNK_KEY in body and bool(_WRAPPER_KEYS.intersection(body))
 
 
 def _wrapper_target(body):
@@ -256,16 +273,17 @@ def _body_lines(output):
 def _result_target(payload):
     """The `(head, body)` of one `tool.result` payload, else `(None, [])` (pure).
 
-    A real bash result carries the chunk wrapper as `text`: the head
-    is the one-line `command` (else `description`), the body the
-    `output` lines, so the wrapper JSON itself never reaches the pane.
-    Any other result heads its first text line with the rest behind
-    it, including a single-line JSON summary (a small todos verdict).
-    A multi-line JSON object or array that is not the wrapper is no
-    one-line target either (a subagent verdict blob), so the caller
-    falls back to the summary naming the tool instead of printing raw
-    JSON. With no usable text there is no target, so the caller falls
-    back to the `-> tool | outcome` summary.
+    A real bash result carries the chunk wrapper as `text`
+    (`_is_chunk_wrapper`): the head is the one-line `command` (else
+    `description`), the body the `output` lines, so the wrapper JSON
+    itself never reaches the pane. Any other result heads its first
+    text line with the rest behind it, including a single-line JSON
+    summary (a small todos verdict). A multi-line JSON object or array
+    is no one-line target, so the caller falls back to the summary
+    naming the tool instead of printing raw JSON. Subagent verdict
+    blobs never reach here: the caller routes `subagent_*` tools to
+    the status summary first. With no usable text there is no target,
+    so the caller falls back to the `-> tool | outcome` summary.
     """
     text = payload.get("text")
     if not isinstance(text, str):
@@ -274,7 +292,7 @@ def _result_target(payload):
         body = json.loads(text)
     except ValueError:
         body = None
-    if isinstance(body, dict) and _WRAPPER_KEYS.intersection(body):
+    if isinstance(body, dict) and _is_chunk_wrapper(body):
         lines = _body_lines(body.get("output"))
         head = _wrapper_target(body)
         if head is None:
@@ -290,21 +308,149 @@ def _result_target(payload):
     return lines[0], lines[1:]
 
 
+#: Prefix of the result tools whose `text` carries a subagent
+#: verdict blob: every `subagent_*` tool reports its verdict as one
+#: line of JSON, so every one reads the short status summary below
+#: and no JSON brace ever reaches the pane. A prefix, never an exact
+#: set: a new `subagent_*` tool summarizes from the day it appears
+#: instead of regressing to raw JSON.
+_SUBAGENT_TOOL_PREFIX = "subagent_"
+
+
+def _is_subagent_tool(tool):
+    """Whether `tool` names a subagent verdict tool (pure)."""
+    return isinstance(tool, str) and tool.startswith(_SUBAGENT_TOOL_PREFIX)
+
+
+#: Result-body keys naming the short human status of a JSON result
+#: body, in lookup order: a subagent verdict blob carries its status
+#: under one of these, so the peek reads the status (`accepted`)
+#: instead of raw JSON.
+_STATUS_KEYS = ("status", "verdict", "outcome", "state", "result", "conclusion", "decision")
+
+
+def _status_of(value):
+    """The short human status of a JSON object body, else None (pure).
+
+    The first non-blank string under a status key wins; a list of
+    plain values under one joins the same way, so a `verdict` list
+    still reads instead of raw JSON. Anything else is no status.
+    """
+    for key in _STATUS_KEYS:
+        text = value.get(key)
+        if isinstance(text, str):
+            text = " ".join(text.split())
+            if text:
+                return text
+        elif (
+            isinstance(text, list)
+            and text
+            and all(
+                isinstance(item, (str, int, float)) and not isinstance(item, bool) for item in text
+            )
+        ):
+            return _one_line(", ".join(str(item) for item in text)) or None
+    return None
+
+
+def _json_summary(value):
+    """A readable one-line summary of a JSON result body, else None (pure).
+
+    A JSON object reads its status with its counts (every integer
+    beside it) behind it: `accepted, count 2`. A JSON array of plain
+    values joins them, any other array reads its length. A body with
+    neither a status nor a count has no readable target and reads
+    None, so the caller falls back to the `-> tool | outcome` summary
+    alone instead of raw JSON.
+    """
+    if isinstance(value, dict):
+        status = _status_of(value)
+        counts = [
+            f"{key} {number}"
+            for key, number in value.items()
+            if isinstance(number, int) and not isinstance(number, bool)
+        ]
+        summary = ", ".join(([status] if status else []) + counts)
+        return _one_line(summary) if summary else None
+    if isinstance(value, list):
+        if not value:
+            return None
+        if all(
+            isinstance(item, (str, int, float)) and not isinstance(item, bool) for item in value
+        ):
+            return _one_line(", ".join(str(item) for item in value)) or None
+        return _one_line(f"{len(value)} items")
+    return None
+
+
+def _plain_rows(text):
+    """One capped row per non-blank line of `text` (pure)."""
+    rows = []
+    for raw in text.splitlines():
+        one = _one_line(raw)
+        if one:
+            rows.append(one)
+    return rows
+
+
+def _result_body(payload, tool):
+    """Readable output rows for one `tool.result` payload (pure).
+
+    Plain text bodies read line by line, as before, and so does any
+    body from a tool outside the subagent prefix: only a subagent
+    verdict blob reads the short status summary, so other tools keep
+    today's rendering and none of their output is hidden. A verdict
+    blob that parses as a JSON object or array never reads raw: it
+    reads its short status summary (`accepted, count 2`), or nothing
+    when it names neither a status nor a count, so the
+    `-> tool | outcome` head stands alone instead of raw JSON.
+    """
+    text = payload.get("text")
+    if not isinstance(text, str):
+        return []
+    if not _is_subagent_tool(tool):
+        return _plain_rows(text)
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = None
+    if isinstance(body, (dict, list)):
+        summary = _json_summary(body)
+        return [summary] if summary else []
+    rows = []
+    for raw in text.splitlines():
+        one = _one_line(raw)
+        if not one:
+            continue
+        try:
+            item = json.loads(one)
+        except ValueError:
+            item = None
+        if isinstance(item, (dict, list)):
+            summary = _json_summary(item)
+            if summary:
+                rows.append(summary)
+            continue
+        rows.append(one)
+    return rows
+
+
 def _result_kinds(payload):
     """`(kind, text)` rows for one `tool.result` payload (pure).
 
     The head row carries the tool's own name as its kind and the
-    one-line target (`command`, `description`, else the first text
-    line) as its text; each output line follows as its own row, so the
-    peek can fold them under the target with a `+N lines` marker and
-    unfold them in full elsewhere. A failing outcome still reads
-    `error`, so failures keep their tone. A record without
-    `correlation_facts` is a result all the same (a background check
-    names no outcome): its kind is `result` and it heads its target
-    with its output behind it, so it shows instead of vanishing; only
-    a fact-less record with no usable text at all shows nothing. A
-    result with no usable text keeps the `-> tool | outcome` summary
-    the tail shows.
+    one-line target as its text: the wrapper's `command` (else
+    `description`) for a real chunk wrapper, the short status summary
+    for a subagent verdict blob, else the first text line; each output
+    line follows as its own row, so the peek can fold them under the
+    target with a `+N lines` marker and unfold them in full elsewhere.
+    A failing outcome still reads `error`, so failures keep their tone.
+    A record without `correlation_facts` is a result all the same (a
+    background check names no outcome): its kind is `result` and it
+    heads its target with its output behind it, so it shows instead of
+    vanishing; only a fact-less record with no usable text at all shows
+    nothing. A result with no usable text keeps the `-> tool | outcome`
+    summary the tail shows.
     """
     facts = _dict(payload.get("correlation_facts"))
     tool = _text(facts.get("tool_name")) or "tool"
@@ -314,6 +460,12 @@ def _result_kinds(payload):
         kind = ERROR
     else:
         kind = tool
+    if _is_subagent_tool(tool):
+        if not facts:
+            return []
+        outcome = facts.get("outcome") or NO_OUTPUT
+        head = (kind, _one_line(f"-> {tool} | {outcome}"))
+        return [head] + [(kind, line) for line in _result_body(payload, tool)]
     head, body = _result_target(payload)
     if head is None:
         if not facts:
