@@ -1397,7 +1397,16 @@ pub fn render_following_rows(
         )]];
     }
     let body = body_rows(state, snapshot, width, ascii, fold);
-    let start = state.scroll.min(body.len());
+    // A parked tail offset (`usize::MAX`: a `G`, or a following
+    // retarget still holding its fetch offset) reads the whole
+    // document from the top: the popup box windows the tail itself
+    // and the pane paths window into their own rows, so slicing
+    // from the raw offset would draw an empty title-only pane.
+    let start = if state.scroll >= body.len() {
+        0
+    } else {
+        state.scroll
+    };
     let mut out = vec![vec![CellSeg::plain(
         title_line_following(state, snapshot, width, ascii, following),
         Tone::Text,
@@ -2671,6 +2680,72 @@ mod tests {
         assert!(
             windowed.iter().any(|line| line.contains("eight")),
             "the tail window shows the newest line, got {windowed:?}"
+        );
+    }
+
+    #[test]
+    fn a_parked_tail_offset_reads_the_whole_document() {
+        // A following retarget parks `usize::MAX` until its fetch
+        // lands: the unwindowed rows must read the whole document
+        // from the top (the popup box windows the tail itself),
+        // never an empty title-only pane. A real offset still
+        // slices from its row.
+        let mut state = PeekState::default();
+        state.following = true;
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b"]));
+        let other = PeekTarget {
+            id: String::new(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        on_fetched(
+            &mut state,
+            &other,
+            Ok(ready_doc(&["x", "y", "z"])),
+            Some(&other),
+        );
+        assert_eq!(
+            state.scroll,
+            usize::MAX,
+            "a following retarget parks the tail offset"
+        );
+        let rows = super::render_following_rows(&state, None, 80, false, true, false);
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|row| super::row_text(row.as_slice()))
+            .collect();
+        // Three entries read head, rule, head, rule, head under the
+        // title: the whole document paints, never a title alone.
+        assert_eq!(
+            texts.len(),
+            6,
+            "the parked tail reads every row, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|line| line.ends_with(" z")),
+            "the parked tail reads the newest line, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|line| line.ends_with(" x")),
+            "the parked tail reads the oldest line, got {texts:?}"
+        );
+        // A real offset still slices from its row: row 2 is the
+        // second entry's head.
+        state.scroll = 2;
+        let rows = super::render_following_rows(&state, None, 80, false, true, false);
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|row| super::row_text(row.as_slice()))
+            .collect();
+        assert!(
+            texts[1].ends_with(" y"),
+            "a scrolled pane starts at its row, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|line| line.ends_with(" x")),
+            "a scrolled pane skips the rows above, got {texts:?}"
         );
     }
 

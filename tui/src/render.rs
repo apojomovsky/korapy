@@ -6902,6 +6902,109 @@ mod tests {
         );
     }
 
+    /// A retargeted peek parks the tail offset while its fetch is in
+    /// flight: the popup Peek tab must still paint the entry rows
+    /// (the box windows the tail itself), never a bare title over
+    /// blank rows. Drawn at 120x40 and 80x24, scoped to the popup
+    /// box so the Home panes behind it cannot satisfy the assert.
+    #[test]
+    fn the_popup_peek_tab_paints_entries_after_a_retarget() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::{PeekDoc, PeekLine};
+        let target = crate::peek::PeekTarget {
+            id: "agent-b2".to_string(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: Some("worker".to_string()),
+        };
+        let doc = || PeekDoc {
+            state: "ready".to_string(),
+            lines: [
+                "popup oldest entry words",
+                "popup middle entry words",
+                "popup newest entry words",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(n, text)| PeekLine {
+                at: format!("19:40:0{n}"),
+                kind: "says".to_string(),
+                text: text.to_string(),
+            })
+            .collect(),
+            truncated: false,
+        };
+        let key = |key: &str| Event::Key {
+            key: key.to_string(),
+        };
+        // The 80x24 box is too short for the whole document: it
+        // paints the head of the body under the title there, the
+        // full body at 120x40. Both prove the parked tail no longer
+        // draws an empty title-only pane.
+        for (width, height, newest) in [(120u16, 40u16, true), (80u16, 24u16, false)] {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
+            app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+            app.selected = Some("agent-b2".to_string());
+            app.home.focus = Pane::Agents;
+            app.home.view_width = 80;
+            app.home.view_height = 24;
+            // A following retarget parks the tail offset: the fetch
+            // for the popup agent lands after the target changed.
+            app.peek.following = true;
+            crate::peek::on_fetched(&mut app.peek, &target, Ok(doc()), Some(&target));
+            assert_eq!(
+                app.peek.scroll,
+                usize::MAX,
+                "a following retarget parks the tail offset"
+            );
+            crate::app::update(&mut app, key("Enter"));
+            assert!(
+                app.popup
+                    .as_ref()
+                    .is_some_and(|pop| pop.agent_id.as_deref() == Some("agent-b2")),
+                "Enter opens the pure agent popup"
+            );
+            // Summary, then Log: two Tabs reach Peek.
+            crate::app::update(&mut app, key("Tab"));
+            crate::app::update(&mut app, key("Tab"));
+            assert!(
+                app.popup
+                    .as_ref()
+                    .is_some_and(|pop| pop.tab == popup::PopupTab::Peek),
+                "two Tabs reach the Peek tab"
+            );
+            let mut terminal = backend(width, height);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out: Vec<String> = rendered(&terminal).lines().map(str::to_string).collect();
+            let top = out
+                .iter()
+                .position(|line| line.contains("agent agent-b2"))
+                .expect("the popup title reads");
+            let bottom = out[top..]
+                .iter()
+                .position(|line| line.contains('┘'))
+                .map(|n| top + n)
+                .unwrap_or(out.len());
+            let boxed = &out[top..bottom];
+            let mut want = vec!["popup oldest entry words"];
+            if newest {
+                want.push("popup newest entry words");
+            }
+            for words in want {
+                assert!(
+                    boxed.iter().any(|line| line.contains(words)),
+                    "{width}x{height}: the popup box paints {words:?}, got {boxed:?}"
+                );
+            }
+        }
+    }
+
     /// Ticket 1775 item 4: a running agent's popup sized to the
     /// tallest tab, so its Summary read with a large blank gap. The
     /// box hugs the visible tab instead: with a long peek planted
