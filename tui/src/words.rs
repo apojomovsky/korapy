@@ -466,10 +466,21 @@ pub const OWN_ANSWER: &str = "My own answer";
 /// rows. A note rides along visibly (`+ note`), sent as the pick
 /// plus `-m`.
 pub fn answer_confirm_line(reference: &str, number: usize, note: Option<&str>) -> String {
-    if note.is_some_and(|text| !text.trim().is_empty()) {
-        format!("Answer {reference} with option {number} + note? Enter send, m edit note, Esc back")
-    } else {
-        format!("Answer {reference} with option {number}? Enter send, m note, Esc back")
+    // A note rides along visibly: the line echoes its first line
+    // like the typed-text confirm does, so the send names its
+    // words.
+    match note.filter(|text| !text.trim().is_empty()) {
+        Some(text) => match confirm_echo(text.lines().next().unwrap_or("")) {
+            Some(echo) => format!(
+                "Answer {reference} with option {number} + note {echo}? Enter send, m edit note, Esc back"
+            ),
+            None => format!(
+                "Answer {reference} with option {number} + note? Enter send, m edit note, Esc back"
+            ),
+        },
+        None => {
+            format!("Answer {reference} with option {number}? Enter send, m note, Esc back")
+        }
     }
 }
 /// The confirm line before sending a typed answer: it echoes the
@@ -1243,7 +1254,11 @@ mod tests {
         );
         assert_eq!(
             answer_confirm_line("repo-a#38", 2, Some("cheap")),
-            "Answer repo-a#38 with option 2 + note? Enter send, m edit note, Esc back"
+            "Answer repo-a#38 with option 2 + note \"cheap\"? Enter send, m edit note, Esc back"
+        );
+        assert_eq!(
+            answer_confirm_line("repo-a#38", 2, Some("cheap\ncheaper")),
+            "Answer repo-a#38 with option 2 + note \"cheap\"? Enter send, m edit note, Esc back"
         );
         assert_eq!(
             answer_confirm_line("repo-a#38", 2, Some("   ")),
