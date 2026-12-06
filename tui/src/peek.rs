@@ -779,6 +779,9 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let mut rows = vec![String::new()];
     let mut taken = 0usize;
     for word in text.split(' ').filter(|word| !word.is_empty()) {
+        // By the display-width ruler: a combining mark rides its
+        // base with no column of its own (a cluster's width already
+        // counts that), instead of splitting the row early.
         let cells: usize = word.graphemes(true).map(UnicodeWidthStr::width).sum();
         if taken > 0 && taken + 1 + cells <= width {
             rows.last_mut().expect("wrap row").push(' ');
@@ -801,6 +804,9 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
             let mut used = 0usize;
             let mut split = 0usize;
             for cluster in rest.graphemes(true) {
+                // Same ruler as the measure above: a combining mark
+                // rides its cluster with no column of its own, so it
+                // never steals a column from the room.
                 let cell = UnicodeWidthStr::width(cluster);
                 if used + cell > width {
                     break;
@@ -817,7 +823,9 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
                 rows.push(String::new());
             }
             *rows.last_mut().expect("wrap row") = cut;
-            taken = used.max(1);
+            // No `max(1)`: a cut of only combining marks holds no
+            // columns, like the ruler reads it.
+            taken = used;
         }
     }
     rows
@@ -3029,6 +3037,25 @@ mod tests {
                 .iter()
                 .all(|line| UnicodeWidthStr::width(line.as_str()) <= 24),
             "every row counts columns, got {narrow:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_text_counts_a_combining_mark_as_zero_columns() {
+        // `e` plus U+0301 rides one display column: the word measures
+        // by the ruler, so it fits a row its columns fit instead of
+        // splitting early the way a per-char `max(1)` count would.
+        assert_eq!(crate::table::display_width("ae\u{301}bc"), 4);
+        assert_eq!(wrap_text("ae\u{301}bc", 4), vec!["ae\u{301}bc".to_string()]);
+        assert_eq!(
+            wrap_text("ae\u{301}bcd", 4),
+            vec!["ae\u{301}bc".to_string(), "d".to_string()]
+        );
+        // Stacked marks on one base hold no columns together.
+        assert_eq!(crate::table::display_width("a\u{301}\u{327}b"), 2);
+        assert_eq!(
+            wrap_text("a\u{301}\u{327}b", 2),
+            vec!["a\u{301}\u{327}b".to_string()]
         );
     }
 

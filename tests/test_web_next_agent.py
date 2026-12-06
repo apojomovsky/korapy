@@ -307,7 +307,7 @@ class NextAgentSourceDiscipline(unittest.TestCase):
 
         app = next_text("app.js")
         agent = next_text("agent.js")
-        # One wording resolver in the shell: the pane's age words.
+        # The stamped lines share the pane's age words through stampAgo.
         # A stamped line quoting a second wording must fail here.
         self.assertNotIn("formatStampAge", app)
         self.assertNotIn("coexist by decision", app)
@@ -316,6 +316,9 @@ class NextAgentSourceDiscipline(unittest.TestCase):
         self.assertIn("formatAgo(", bridge)
         self.assertIn('"not reported"', bridge)
         self.assertIn("Math.max(0,", bridge)
+        # Fresh stamped reads render "0 s ago" through the clamp, never
+        # the retired fmt.js "just now" wording.
+        self.assertNotIn("just now", app)
         self.assertIn("stampAgo", app)
         note = function_body(app, "providerReadNote")
         self.assertIn("stampAgo(readAt, nowMs)", note)

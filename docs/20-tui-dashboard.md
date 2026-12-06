@@ -65,7 +65,7 @@ the top border, a header row of column names (upper case, bold)
 and an underline, each formatting only what the snapshot sent:
 
 - **Title bar with freshness.** The host, then `data as of
-  HH:MM:SS, N s old` from the snapshot's own `now`, ticked by the
+  HH:MM:SS, N s ago` from the snapshot's own `now`, ticked by the
   1 Hz ticker between polls so old data reads as old instead of
   passing for current. Freshness counts on a monotonic clock,
   never the wall clock. Down, the title bar keeps the host and
@@ -199,8 +199,11 @@ dashboard URL for the route the snapshot sent (under the polled
 server address), the why and do lines in full, the label that put
 a decision here, its age, and the one command that answers it
 (`gh issue view <number> -R <repo>`, which pastes). The popup
-carries the `Summary`, `Log` and `Peek` tabs (`Tab` switches;
-`Log` reads `no log yet`); `Enter` inside an agent popup, or
+carries the `Summary`, `Log` and `Peek` tabs (`Tab` switches, `L`
+jumps straight to `Log`); `Enter` on a Needs you or Running now
+row, an Agents screen row or a search result opens it (drawn over
+the Agents table too), `L` on any
+of those opens it on `Log`; `Enter` inside an agent popup, or
 inside a Decision popup that merged an agent row, opens the
 full-screen agent view, which complements the popup. The box hugs
 the visible tab (each tab sizes from its own content, so a short
@@ -209,14 +212,73 @@ the snapshot reads `this agent is no longer listed` and toasts it
 once, staying open like the Needs-you gone path; a Peek tab with
 no session text reads the one unavailable line instead of a
 doubled header; and a finished agent's peek title reads `ended`,
-never the follow word (the full agent view reads the same). A limit item,
-which names no ticket of its own, parks focus on the Limits pane
-that shows its sentence instead. `Esc` steps back (confirm, help,
-closed) and never quits; `q` closes the popup, backs out one level
-elsewhere, and quits on Home; `Ctrl-C` always quits at once. The
-Tickets, Limits and Log full views stay later work (section 1.4):
-version 1 has Home, the Enter popup, the agent view, peek focus,
-search, the `:` line, help, the Agents screen, and nothing else.
+never the follow word (the full agent view reads the same). The
+`Log` tab shows the ticket's progress as twelve steps (`Filed`,
+`Ready`, `Taken by a worker`, `Worker running`, `Pull request`,
+`Code review`, `Fix rounds`, `UI review`, `Checks green`,
+`Approved`, `Merged`, `Closed`) with `STATE`, `STEP`, `WHEN`,
+`FOR` and `DETAIL` columns, a now line above them
+(`Now: <step>, <reason>` while a step runs,
+`Now <state>: <step>, <reason>` otherwise), and the header
+(title, project, round, pull number, filed age, the
+`data as of` age). Every state pairs its glyph with its word
+(`✓` done, `●` now, `▲` waiting with the reason, `✕` failed,
+`–` skipped, `·` n/a, `?` unknown, `○` next; `--ascii` maps
+them to `v`, `>`, `^`, `x`, `-`, `.`, `?`, `o`); an approximate
+time carries `~`. Step 1 derives the ladder only from the
+snapshot (the ticket row plus the agent rows): every gap reads
+`?`, the UI review step stays hidden, and `Filed` always reads
+`?` with `filed ? ago` in the header, because `since` names the
+current stage's entry, never the filed time. Past the queue no
+earlier step reads next or waiting (a missing worker row still
+reads done once the stage proves the run, except on `working`,
+where no joined row reads `?` unknown with `worker not seen`),
+the checks rollup is
+never guessed from the activity text, and exactly one step is
+current: the wait reason stays on the `▲` step that stalls while
+later steps read plain `○` next. When `GET /v1/timeline`
+answers, the tab maps its steps instead (normalised so the
+story stays honest: once `Merged` or `Closed` reads done, an
+earlier `now`, `waiting` or `next` row reads `?` and the now
+line names the last done step; past the current step a live or
+waiting row reads plain `○` next; only the current row reads
+bold), with the `Recent events (repeats folded)` list below.
+The snapshot's agent rows fill the timeline's `unknown` worker
+and review steps (the server looks its agents up under another
+repo spelling, so without this a running worker reads `?`).
+A row joins its ticket by number plus the full repo spelling on
+both sides or the project both sides name (agent rows file
+under a short or aliased spelling on live data; the bare repo
+name alone never joins), and an agent popup resolves the
+ticket's full spelling for the fetch, so its header names the
+real project and round. The header's pull falls back to the
+timeline's number when the snapshot row carries none. A failed fetch falls back to
+step 1 with an `older data` note. The timeline
+fetch waits up to 15 s (past the 5 s snapshot budget) with a
+`loading timeline…` mark over the snapshot ladder meanwhile.
+The tab refetches when the snapshot generation changes
+and at most every 10 s while open; a saved copy reads
+`saved copy, 4m`, and a down server reads
+`server down, showing 14:05:31` with frozen durations. `j` `k`
+`g` `G` (`G` clamps to the drawn bottom, so `k` moves up from
+it) `Ctrl-d` `Ctrl-u` scroll, `y` copies the URL and `Y` the
+reference, `Esc` goes back one level and `q` closes. A limit
+item, which names no ticket of its own, parks focus on the
+Limits pane that shows its sentence instead. `Esc` steps back
+(confirm, help, closed) and never quits; `q` closes the popup,
+backs out one level elsewhere, and quits on Home; `Ctrl-C`
+always quits at once. The Tickets, Limits and Log full views stay
+later work (section 1.4): version 1 has Home, the Enter popup,
+the agent view, peek focus, search, the `:` line, help, the
+Agents screen, and nothing else. `korapy-tui --plain log <ref>`
+prints the same ladder without a box and without cutting text
+(a header line, the now line and the table); for a ticket
+outside the snapshot the timeline still prints when it
+answers (with `?` for project and round, and the timeline's
+pull when it names one), exiting 0; only a ticket with
+neither source reads `no log yet`. The now step reads bold
+only on a colour terminal, and a pipe carries no escapes in
+any mode. `NO_COLOR` keeps every glyph and word.
 
 ### 1.3 The Agents screen: one table of every agent
 
@@ -387,6 +449,7 @@ exactly these routes, all GET, all read-only:
 | `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 13 after T0) and compares with the pair it was built for |
 | `GET /v1/snapshot` | every poll (default 5 s, section 2.2) | the one document Home formats |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; no `last` reads the newest entries (`peek.MAX_ENTRIES`, 40), an explicit `last` reads lines at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
+| `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (a newer snapshot generation, at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
 
 The one exception to read-only is the copy key. `y` runs
 `tmux` (only inside tmux, only on `y`): first `tmux load-buffer
@@ -669,7 +732,7 @@ from the web, unchanged:
   verdict sentence.
 - `Loop running, next pass in N min` and `Loop paused` for the
   chip line.
-- `data as of HH:MM:SS, N s old` for freshness, and `old data`
+- `data as of HH:MM:SS, N s ago` for freshness, and `old data`
   beside a card whose reading the server marked old.
 - `Cannot reach the server; showing data from N ago.` for the
   down state with data, and `Cannot reach the server at ADDR;
@@ -754,9 +817,10 @@ from the one key table in section 6, rule 3):
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
-| `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside it (or inside a Decision popup that merged an agent row) opens the full-screen agent view; an Agents-screen row opens the full-screen agent view directly (`Esc` there returns to Agents) |
+| `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside it (or inside a Decision popup that merged an agent row) opens the full-screen agent view; an Agents-screen row opens the popup for the row (`Esc` closes it, `Enter` inside opens the agent view) |
+| `L` | open the same popup straight on its Log tab (on a Needs you or Running now row, an Agents screen row or a search result; inside the popup, jump to the Log tab) |
 | `y` | yank the shown ticket's URL, never sending (the ticket URL the server sends, else the dashboard URL under the polled address; on an agent row, the row's ticket route under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; a toast bottom-right names the outcome (`copied ticket URL, 42 chars`, `copy sent, terminal did not answer`, `copy failed: <reason>`), success 2 s and error 4 s, a new toast replacing the old; a ticketless row flashes instead of copying |
-| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; a missing ref flashes like a missing URL |
+| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; in the popup, the shown ref; a missing ref flashes like a missing URL |
 | `Esc` | step back (help in place, then the closed popup), else close overlays and the agent view; never quits |
 | `q` | close the popup, back out one level elsewhere, quit on Home |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`); on the Agents screen, open the peek below the table (120x40 and up) and pin follow |
@@ -764,7 +828,7 @@ from the one key table in section 6, rule 3):
 | `gn`, `ga`, `gp` | on Home, jump to Needs you, Running now, Peek (`n` stays `next match` as in vim); quiet on the Agents screen, which keeps the one focus |
 | `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match |
 | `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:agents`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
-| `r` | refetch the snapshot and the peek now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
+| `r` | refetch the snapshot, the peek and the timeline now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
 | `?` | heavy-boxed help popup over the dimmed Home (three columns at 120, two at 80, one under 60; key rows grouped per mode under warn heads with the prose wrapped full-width, scrollable with `j`/`k`/`g`/`G`/`Ctrl-d`/`Ctrl-u` under the pinned glyph legend and the `colour: ...` detection line), generated from the same key table as the hint bar; `Esc` returns when opened inside the Enter popup |
 
 The full-width Needs-you hint bar omits `r refetch` for room at 80
@@ -901,7 +965,7 @@ attribute, so the reference shows it plain and the bar lives in
 the words-and-attributes contract, section 4):
 
 ```
- host-1  data as of 19:42:16, 3 s old        ● Loop running, next pass in 3 min
+ host-1  data as of 19:42:16, 3 s ago        ● Loop running, next pass in 3 min
  ◆ 7 things need you (2 running, 1 waiting, 1 held).
  ▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
  queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1
@@ -931,7 +995,7 @@ the words-and-attributes contract, section 4):
 heavy underline `=`, meter tick `:`, truncation `~`):
 
 ```
- host-1  data as of 19:42:16, 3 s old        * Loop running, next pass in 3 min
+ host-1  data as of 19:42:16, 3 s ago        * Loop running, next pass in 3 min
  ! 7 things need you (2 running, 1 waiting, 1 held).
  ^ 2 tickets wait on a limit   ^ 1 reading too old to trust   = 1 ticket held
  queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1

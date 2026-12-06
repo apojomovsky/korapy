@@ -1196,6 +1196,28 @@ class NoteFailureTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(starve.load_state(self.state), before)
 
+    def test_a_stale_start_after_a_failure_end_still_records(self):
+        # A dangling start older than the start timeout is not a live
+        # holder: the hook still records the stale failure end instead
+        # of staying quiet or reading it as a death.
+        write_journal(
+            self.journal,
+            [
+                {"event": "pass_start", "at": 1000.0},
+                {"event": "pass_end", "at": 1100.0, "exit": 3},
+                {"event": "pass_start", "at": 1200.0},
+            ],
+        )
+        now = 1200.0 + drive.SERVICE_TIMEOUT_START_SEC + 1
+        self.assertEqual(self.note(now=now), 0)
+        episode = starve.load_state(self.state)
+        assert episode is not None
+        self.assertEqual(episode["kind"], "failed-pass")
+        self.assertIn("last exit 3", episode["detail"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.note(now=now + 60.0), 0)
+        self.assertEqual(len(self.sent), 1)
+
     def test_a_stale_dangling_start_reads_as_a_death(self):
         write_journal(self.journal, [{"event": "pass_start", "at": 1000.0}])
         self.assertEqual(self.note(now=1000.0 + drive.SERVICE_TIMEOUT_START_SEC + 1), 0)

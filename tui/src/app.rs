@@ -14,7 +14,7 @@ use crate::home::HomeState;
 use crate::keys::{is_sequence_prefix, lookup, Action, Mode};
 use crate::layout::Pane;
 use crate::limits::LimitsState;
-use crate::model::{PeekDoc, Snapshot, VersionDoc};
+use crate::model::{PeekDoc, Snapshot, TimelineDoc, VersionDoc};
 use crate::peek::{PeekState, PeekTarget};
 use crate::search::{self, Command};
 use crate::theme::{self, Theme};
@@ -217,6 +217,10 @@ pub struct App {
     pub footer: Option<Footer>,
     /// Whether the program asked to quit.
     pub quit: bool,
+    /// The ticker second of the last `Tick`: the Log tab paces its
+    /// timeline refetch from here (at most every 10 s while open),
+    /// so the pure core needs no clock of its own.
+    pub tick_s: u64,
 }
 
 /// Events into the pure transition: time arrives inside them.
@@ -268,6 +272,19 @@ pub enum Event {
         /// The client answer for that target.
         result: Result<PeekDoc, ClientError>,
     },
+    /// A timeline fetch answered: the worker hands the client result
+    /// over untouched and `update` folds it. `None` is the route's
+    /// 404 (an unknown repo or a ticket no source knows): the Log
+    /// tab keeps the snapshot ladder with the older-data note, like
+    /// any other failed fetch, and invents nothing.
+    TimelineFetched {
+        /// The ticket repo the fetch went out for.
+        repo: String,
+        /// The ticket number the fetch went out for.
+        number: u64,
+        /// The client answer for that target.
+        result: Result<Option<TimelineDoc>, ClientError>,
+    },
     /// A copy finished: the main loop performed `Yank` through
     /// the clipboard routes and hands the outcome back, and the
     /// core flashes the status line from it. The loop carries the
@@ -312,6 +329,16 @@ pub enum Effect {
         number: u64,
         /// The agent role.
         role: Option<String>,
+    },
+    /// Fetch the timeline for one popup ticket (repo and number):
+    /// the Log tab maps its steps and events while it answers and
+    /// falls back to the snapshot ladder with the older-data note
+    /// when the fetch fails.
+    FetchTimeline {
+        /// The ticket repo.
+        repo: String,
+        /// The ticket number.
+        number: u64,
     },
     /// Copy one URL through the clipboard routes (tmux inside
     /// tmux, else OSC 52). The main loop performs the copy and folds
@@ -379,6 +406,14 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                 if toast.ticks_left == 0 {
                     app.toast = None;
                 }
+            }
+            // The Log tab refetches while its popup stays open: a
+            // newer snapshot generation refetches at once, otherwise
+            // at most every 10 s. The fetch runs on the worker, so
+            // the beat never blocks on a silent server.
+            app.tick_s = now_epoch_s;
+            if app.popup.is_some() && log_fetch_due(app, now_epoch_s) {
+                return timeline_fetch_for_popup(app);
             }
             Vec::new()
         }
@@ -504,6 +539,37 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                     error: true,
                     ticks_left: popup::TOAST_ERR_TICKS,
                 });
+            }
+            Vec::new()
+        }
+        Event::TimelineFetched {
+            repo,
+            number,
+            result,
+        } => {
+            // The Log tab fold: a stale answer for a closed (or
+            // repointed) popup is dropped. A miss or a failure keeps
+            // the step-1 snapshot ladder with the older-data note,
+            // never a blank tab and never an invented step.
+            let stale = app
+                .popup
+                .as_ref()
+                .and_then(|pop| pop.log.as_ref())
+                .is_none_or(|log| log.repo != repo || log.number != number);
+            if !stale {
+                if let Some(log) = app.popup.as_mut().and_then(|pop| pop.log.as_mut()) {
+                    log.inflight = false;
+                    log.fetched_at_s = Some(app.tick_s);
+                    match result {
+                        Ok(doc) => {
+                            log.doc = doc;
+                            log.failed = log.doc.is_none();
+                        }
+                        Err(_) => {
+                            log.failed = true;
+                        }
+                    }
+                }
             }
             Vec::new()
         }
@@ -785,6 +851,62 @@ fn update_search_key(app: &mut App, key: &str) -> Vec<Effect> {
 /// agent row when one reads. Returns the peek fetch for the agent
 /// row (one `/v1/peek` call when the popup opens), like the agent
 /// view does.
+/// Open the Enter popup for Enter's target (a needs-you or
+/// running-now row on Home). `L` (`to_log`) opens the same target
+/// with the Log tab active instead of the default tab.
+fn open_for_enter(app: &mut App, peek: &[Vec<crate::table::CellSeg>], to_log: bool) -> Vec<Effect> {
+    // Enter opens the modal popup over a dimmed Home (ticket
+    // 1553): one popup with both merged for a needs-you item
+    // that has an agent row, a decision/stuck/failed popup
+    // otherwise. The full-screen agent view stays one `Enter`
+    // deeper from an agent popup. Limit items still focus the
+    // Limits pane; everything else stays quiet.
+    let mut effects = Vec::new();
+    if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
+        match home::need_enter_target(
+            app.snapshot.as_ref(),
+            app.home.need_cursor,
+            app.home.fold_ended,
+        ) {
+            home::NeedTarget::Agent(id) => {
+                app.selected = Some(id.clone());
+                effects = open_popup_for_need(app, Some(id));
+            }
+            home::NeedTarget::Limits => {
+                if home::limits_takes_focus(
+                    &app.home,
+                    app.snapshot.as_ref(),
+                    app.selected.as_deref(),
+                    peek,
+                    app.coloured(),
+                ) {
+                    app.home.focus = crate::layout::Pane::Limits;
+                }
+            }
+            home::NeedTarget::Detail => {
+                effects = open_popup_for_need(app, None);
+            }
+            home::NeedTarget::None => {}
+        }
+    } else if app.screen == Screen::Home
+        && app.home.focus == crate::layout::Pane::Agents
+        && app
+            .selected
+            .as_deref()
+            .is_some_and(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some())
+    {
+        app.agent_return = Screen::Home;
+        effects = open_popup_for_agent(app);
+    }
+    if to_log {
+        if let Some(pop) = app.popup.as_mut() {
+            pop.tab = popup::PopupTab::Log;
+            pop.scroll = 0;
+        }
+    }
+    effects
+}
+
 fn open_popup_for_need(app: &mut App, agent_id: Option<String>) -> Vec<Effect> {
     let detail = home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor);
     let Some(detail) = detail else {
@@ -805,6 +927,7 @@ fn open_popup_for_need(app: &mut App, agent_id: Option<String>) -> Vec<Effect> {
         option_idx: preselected_option(app.snapshot.as_ref(), app.home.need_cursor),
         help_in_popup: false,
         gone_announced: false,
+        log: None,
     };
     // A decision with no agent row still keeps its identity for the
     // gone check and the yank; an agent row additionally keys peek.
@@ -814,9 +937,12 @@ fn open_popup_for_need(app: &mut App, agent_id: Option<String>) -> Vec<Effect> {
         pop.agent_id = None;
     }
     app.home.show_help = false;
+    pop.log = log_target_for_need(&detail.ref_, app.snapshot.as_ref(), agent_id.as_deref());
     app.popup = Some(pop);
     app.need_detail = Some(detail);
-    peek_fetch_for_popup(app)
+    let mut effects = peek_fetch_for_popup(app);
+    effects.extend(timeline_fetch_for_popup(app));
+    effects
 }
 
 /// Open the Enter popup for the selected Running now row.
@@ -828,6 +954,7 @@ fn open_popup_for_agent(app: &mut App) -> Vec<Effect> {
     // A stale standalone help overlay never rides under the
     // popup: `?` inside the popup shows help in place of it instead.
     app.home.show_help = false;
+    let log = log_target_for_agent(app.snapshot.as_ref(), &id);
     app.popup = Some(popup::Popup {
         kind: popup::PopupKind::Agent,
         tab: popup::initial_tab(popup::PopupKind::Agent),
@@ -838,8 +965,34 @@ fn open_popup_for_agent(app: &mut App) -> Vec<Effect> {
         option_idx: 0,
         help_in_popup: false,
         gone_announced: false,
+        log,
     });
-    peek_fetch_for_popup(app)
+    let mut effects = peek_fetch_for_popup(app);
+    effects.extend(timeline_fetch_for_popup(app));
+    effects
+}
+
+/// Open the Enter popup for an Agents screen row (ticket 1568):
+/// an agent row opens the popup, and `Enter` inside it opens the
+/// full-screen agent view. `L` (`to_log`) opens the same popup
+/// with the Log tab active.
+fn open_for_agent_row(app: &mut App, to_log: bool) -> Vec<Effect> {
+    if app
+        .selected
+        .as_deref()
+        .is_some_and(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some())
+    {
+        app.agent_return = Screen::Agents;
+        let effects = open_popup_for_agent(app);
+        if to_log {
+            if let Some(pop) = app.popup.as_mut() {
+                pop.tab = popup::PopupTab::Log;
+                pop.scroll = 0;
+            }
+        }
+        return effects;
+    }
+    Vec::new()
 }
 
 /// The one peek fetch for a popup showing an agent row: the row's
@@ -866,6 +1019,101 @@ fn peek_fetch_for_popup(app: &App) -> Vec<Effect> {
         number,
         role: row.role.clone(),
     }]
+}
+
+/// The Log tab ticket for a needs-you popup: the item's
+/// `repo#number` ref when it parses, else the merged agent row's
+/// repo and number. `None` when neither names a ticket, so the tab
+/// reads `no log yet` instead of another ticket's ladder.
+fn log_target_for_need(
+    ref_: &str,
+    snapshot: Option<&Snapshot>,
+    agent_id: Option<&str>,
+) -> Option<popup::LogState> {
+    if let Some((repo, number)) = crate::logtab::parse_ref(ref_) {
+        return Some(popup::LogState {
+            repo,
+            number,
+            ..Default::default()
+        });
+    }
+    let id = agent_id?;
+    log_target_for_agent(snapshot, id)
+}
+
+/// The Log tab ticket for an agent popup: the row's repo and
+/// number, resolved to the snapshot ticket's full repo spelling
+/// when one reads (agent rows carry a short or aliased spelling
+/// while the ticket files the full one, and the fetch needs the
+/// full spelling). `None` when the row names none, so the tab
+/// reads `no log yet`.
+fn log_target_for_agent(snapshot: Option<&Snapshot>, id: &str) -> Option<popup::LogState> {
+    let row = peek::row_for_id(snapshot, id)?;
+    let (repo, number) = row.repo.as_deref().zip(row.number)?;
+    let repo = snapshot
+        .and_then(|doc| {
+            crate::logtab::ticket_repo_for_agent(
+                doc,
+                repo,
+                row.project.as_deref().unwrap_or(""),
+                number,
+            )
+        })
+        .unwrap_or_else(|| repo.to_string());
+    Some(popup::LogState {
+        repo,
+        number,
+        ..Default::default()
+    })
+}
+
+/// The one timeline fetch for a popup naming a ticket: the Log
+/// tab's repo and number, so the worker fetches while the popup is
+/// open and the fold keys on the same target. Marks the fetch in
+/// flight, so the beat paces from the fold instead of doubling an
+/// open with the next tick. Stamps the generation the fetch goes
+/// out under: the fold keeps it, so a snapshot regeneration
+/// mid-flight reads as a newer generation (and refetches) instead
+/// of silently adopting a stale document as current.
+fn timeline_fetch_for_popup(app: &mut App) -> Vec<Effect> {
+    let Some(log) = app.popup.as_mut().and_then(|pop| pop.log.as_mut()) else {
+        return Vec::new();
+    };
+    if log.inflight {
+        return Vec::new();
+    }
+    log.inflight = true;
+    log.etag = app.etag.clone();
+    vec![Effect::FetchTimeline {
+        repo: log.repo.clone(),
+        number: log.number,
+    }]
+}
+
+/// Whether the Log tab wants a (re)fetch: a newer snapshot
+/// generation refetches at once, otherwise at most every 10 s.
+/// Retries after a failed fetch pace like refreshes instead of
+/// hammering the route every tick. Never
+/// while a fetch is in flight: the fold restarts the pace. Never
+/// with no snapshot: the ladder needs the ticket row, so a cold
+/// popup never spends a fetch.
+fn log_fetch_due(app: &App, now_s: u64) -> bool {
+    if app.snapshot.is_none() {
+        return false;
+    }
+    let Some(log) = app.popup.as_ref().and_then(|pop| pop.log.as_ref()) else {
+        return false;
+    };
+    if log.inflight {
+        return false;
+    }
+    if log.etag != app.etag {
+        return true;
+    }
+    match log.fetched_at_s {
+        Some(fetched) => now_s.saturating_sub(fetched) >= 10,
+        None => true,
+    }
 }
 
 /// The pre-selected Decision option: the recommended one when the
@@ -916,6 +1164,24 @@ fn popup_yank_url(app: &App) -> Option<String> {
         &app.server_addr,
         &format!("#/t/{repo}/{number}"),
     ))
+}
+
+/// The reference the popup's `Y` yanks: the shown item's
+/// `repo#number` ref, else the agent row's ticket ref. `None` when
+/// the popup names no ticket, so `Y` flashes instead of yanking an
+/// invented reference.
+fn popup_yank_ref(app: &App) -> Option<String> {
+    let pop = app.popup.as_ref()?;
+    if let Some((_, ref_, _)) = pop.need_id.clone() {
+        if !ref_.is_empty() {
+            return Some(crate::render::clean(&ref_));
+        }
+    }
+    let id = pop.agent_id.clone()?;
+    let doc = app.snapshot.as_ref()?;
+    let row = peek::row_for_id(Some(doc), &id)?;
+    let reference = crate::home::ticket_ref(row);
+    (reference != words::NO_TICKET).then(|| crate::render::clean(&reference))
 }
 
 /// One keystroke while the Enter popup is open: the popup is modal,
@@ -995,12 +1261,34 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             app.arm_retry();
             let mut effects = vec![Effect::FetchSnapshot];
             effects.extend(peek_fetch_for_popup(app));
+            effects.extend(timeline_fetch_for_popup(app));
             app.toast = Some(popup::Toast {
                 message: "refetching".to_string(),
                 error: false,
                 ticks_left: popup::TOAST_OK_TICKS,
             });
             return effects;
+        }
+        "L" => {
+            // `L` jumps straight to the Log tab from any tab.
+            if let Some(pop) = app.popup.as_mut() {
+                pop.tab = popup::PopupTab::Log;
+                pop.scroll = 0;
+            }
+            return timeline_fetch_for_popup(app);
+        }
+        "Y" => {
+            return match popup_yank_ref(app) {
+                Some(reference) => vec![Effect::Yank(reference)],
+                None => {
+                    app.toast = Some(popup::Toast {
+                        message: words::NOTHING_TO_YANK.to_string(),
+                        error: true,
+                        ticks_left: popup::TOAST_ERR_TICKS,
+                    });
+                    Vec::new()
+                }
+            };
         }
         _ => {}
     }
@@ -1022,6 +1310,14 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             return Vec::new();
         }
     }
+    // The scroll ceiling of the last drawn box: `G` lands on the
+    // real bottom offset and every motion clamps into it, so `G`
+    // then `k` moves up one line instead of sticking on a huge
+    // unclamped offset the draw silently clips.
+    let scroll_max = {
+        let ascii = crate::theme::resolve_ascii(app.ascii, app.ascii, app.auto_ascii);
+        crate::render::popup_max_scroll(app, ascii, app.home.view_width, app.home.view_height)
+    };
     match key {
         "j" | "Down" => {
             let total = popup_option_count(app);
@@ -1032,7 +1328,7 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 {
                     pop.option_idx = (pop.option_idx + count).min(total.saturating_sub(1));
                 } else {
-                    pop.scroll = pop.scroll.saturating_add(count);
+                    pop.scroll = pop.scroll.saturating_add(count).min(scroll_max);
                 }
             }
             Vec::new()
@@ -1046,20 +1342,20 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 {
                     pop.option_idx = pop.option_idx.saturating_sub(count);
                 } else {
-                    pop.scroll = pop.scroll.saturating_sub(count);
+                    pop.scroll = pop.scroll.saturating_sub(count).min(scroll_max);
                 }
             }
             Vec::new()
         }
         "Ctrl-d" | "PgDn" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_add(10 * count);
+                pop.scroll = pop.scroll.saturating_add(10 * count).min(scroll_max);
             }
             Vec::new()
         }
         "Ctrl-u" | "PgUp" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_sub(10 * count);
+                pop.scroll = pop.scroll.saturating_sub(10 * count).min(scroll_max);
             }
             Vec::new()
         }
@@ -1071,7 +1367,7 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         }
         "G" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = usize::MAX / 2;
+                pop.scroll = scroll_max;
             }
             Vec::new()
         }
@@ -1307,19 +1603,8 @@ fn dispatch_agents(app: &mut App, action: Option<Action>, count: Option<u32>) ->
             }
             Vec::new()
         }
-        Some(Action::Open) => {
-            if app
-                .selected
-                .as_deref()
-                .is_some_and(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some())
-            {
-                app.agent_return = Screen::Agents;
-                app.screen = Screen::Agent;
-                app.peek.open_before_agent = app.peek.open;
-                app.peek.open = true;
-            }
-            Vec::new()
-        }
+        Some(Action::Open) => open_for_agent_row(app, false),
+        Some(Action::OpenLog) => open_for_agent_row(app, true),
         Some(Action::Yank) => {
             // `y` copies the selected row's ticket URL: the dashboard
             // address for the row's ticket under the polled server
@@ -1616,51 +1901,8 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Some(Action::Open) => {
-            // Enter opens the modal popup over a dimmed Home (ticket
-            // 1553): one popup with both merged for a needs-you item
-            // that has an agent row, a decision/stuck/failed popup
-            // otherwise. The full-screen agent view stays one `Enter`
-            // deeper from an agent popup. Limit items still focus the
-            // Limits pane; everything else stays quiet.
-            if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
-                match home::need_enter_target(
-                    app.snapshot.as_ref(),
-                    app.home.need_cursor,
-                    app.home.fold_ended,
-                ) {
-                    home::NeedTarget::Agent(id) => {
-                        app.selected = Some(id.clone());
-                        return open_popup_for_need(app, Some(id));
-                    }
-                    home::NeedTarget::Limits => {
-                        if home::limits_takes_focus(
-                            &app.home,
-                            app.snapshot.as_ref(),
-                            app.selected.as_deref(),
-                            &peek,
-                            app.coloured(),
-                        ) {
-                            app.home.focus = crate::layout::Pane::Limits;
-                        }
-                    }
-                    home::NeedTarget::Detail => {
-                        return open_popup_for_need(app, None);
-                    }
-                    home::NeedTarget::None => {}
-                }
-            } else if app.screen == Screen::Home
-                && app.home.focus == crate::layout::Pane::Agents
-                && app
-                    .selected
-                    .as_deref()
-                    .is_some_and(|id| peek::row_for_id(app.snapshot.as_ref(), id).is_some())
-            {
-                app.agent_return = Screen::Home;
-                return open_popup_for_agent(app);
-            }
-            Vec::new()
-        }
+        Some(Action::Open) => open_for_enter(app, &peek, false),
+        Some(Action::OpenLog) => open_for_enter(app, &peek, true),
         Some(Action::OpenAgents) => {
             // `a` opens the Agents table from Home: peek focus
             // returns to the list first (a peek scroll must never
@@ -2503,8 +2745,9 @@ mod tests {
     #[test]
     fn enter_on_needs_you_opens_one_merged_popup_first() {
         // Ticket 1553: Enter opens one modal popup with both merged
-        // for a needs-you item that has an agent row (plus one peek
-        // fetch when it opens); Enter inside opens the full agent view.
+        // for a needs-you item that has an agent row (plus the peek
+        // and timeline fetches when it opens); Enter inside opens the
+        // full agent view.
         use crate::layout::Pane;
         use crate::model::Section;
         let mut app = app_with_snapshot();
@@ -2530,12 +2773,18 @@ mod tests {
         assert_eq!(app.home.focus, Pane::NeedsYou);
         assert_eq!(
             press(&mut app, "Enter"),
-            vec![Effect::FetchPeek {
-                id: "agent-a9".to_string(),
-                repo: "repo-a".to_string(),
-                number: 41,
-                role: Some("worker".to_string()),
-            }]
+            vec![
+                Effect::FetchPeek {
+                    id: "agent-a9".to_string(),
+                    repo: "repo-a".to_string(),
+                    number: 41,
+                    role: Some("worker".to_string()),
+                },
+                Effect::FetchTimeline {
+                    repo: "repo-a".to_string(),
+                    number: 41,
+                },
+            ]
         );
         assert_eq!(app.selected.as_deref(), Some("agent-a9"));
         assert!(app.popup.is_some(), "the first Enter opens the popup");
@@ -2619,7 +2868,13 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(app.home.focus, Pane::NeedsYou);
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         assert!(
             app.popup.is_some(),
             "Enter opens the popup, not the detail view"
@@ -2641,7 +2896,13 @@ mod tests {
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert!(app.popup.is_none(), "Esc closes the popup");
         // A fresh popup closes on `q` the same way.
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         assert_eq!(press(&mut app, "q"), Vec::new());
         assert!(app.popup.is_none());
         assert_eq!(app.screen, Screen::Home);
@@ -2684,13 +2945,19 @@ mod tests {
         assert_eq!(app.home.focus, Pane::NeedsYou);
         assert_eq!(
             press(&mut app, "Enter"),
-            vec![Effect::FetchPeek {
-                id: "agent-x".to_string(),
-                repo: "repo-a".to_string(),
-                number: 38,
-                role: Some("worker".to_string()),
-            }],
-            "the merged popup fetches the agent peek when it opens"
+            vec![
+                Effect::FetchPeek {
+                    id: "agent-x".to_string(),
+                    repo: "repo-a".to_string(),
+                    number: 38,
+                    role: Some("worker".to_string()),
+                },
+                Effect::FetchTimeline {
+                    repo: "repo-a".to_string(),
+                    number: 38,
+                },
+            ],
+            "the merged popup fetches the agent peek and the timeline when it opens"
         );
         assert_eq!(
             app.popup.as_ref().map(|pop| pop.kind),
@@ -2715,7 +2982,7 @@ mod tests {
     #[test]
     fn popup_tabs_switch_tabs_and_reset_scroll() {
         // `Tab` / `Shift-Tab` switch Summary, Log and Peek; the Log
-        // tab reads `no log yet` until ticket 1568.
+        // tab reads the snapshot ladder until the timeline answers.
         use crate::model::Section;
         let mut app = app_with_snapshot();
         app.snapshot = Some(crate::model::Snapshot {
@@ -2730,7 +2997,13 @@ mod tests {
             })),
             ..Default::default()
         });
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         assert_eq!(
             app.popup.as_ref().map(|pop| pop.tab),
             Some(popup::PopupTab::Summary),
@@ -2750,6 +3023,326 @@ mod tests {
         assert_eq!(
             app.popup.as_ref().map(|pop| pop.tab),
             Some(popup::PopupTab::Log)
+        );
+    }
+
+    #[test]
+    fn l_opens_the_popup_straight_on_the_log_tab() {
+        // `L` opens the same target `Enter` would, with the Log tab
+        // active; inside the popup `L` jumps back to Log from any
+        // tab. Both park one timeline fetch for the ticket.
+        use crate::model::Section;
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let timeline = || {
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        };
+        assert_eq!(press(&mut app, "L"), timeline());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Log),
+            "`L` opens straight on Log"
+        );
+        assert_eq!(
+            app.popup
+                .as_ref()
+                .and_then(|pop| pop.log.as_ref())
+                .map(|log| log.inflight),
+            Some(true),
+            "the open parks one fetch"
+        );
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Peek)
+        );
+        assert_eq!(
+            press(&mut app, "L"),
+            Vec::new(),
+            "no second park mid-flight"
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Log),
+            "`L` jumps back to Log"
+        );
+    }
+
+    #[test]
+    fn g_then_k_moves_up_one_line_in_the_popup() {
+        // `G` clamps to the drawn box's maximum scroll, so `k`
+        // moves up one line from the bottom instead of sticking on
+        // an unclamped huge offset the draw silently clips.
+        let mut app = app_with_snapshot();
+        app.home.view_width = 60;
+        app.home.view_height = 20;
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(crate::model::Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            tickets: Some(crate::model::Section::Data(serde_json::json!([{
+                "repo": "repo-a",
+                "number": 38,
+                "title": "Dig out the slow test",
+                "project": "proj-a",
+                "stage": "working",
+                "round": 1,
+                "blocked_by": [],
+                "pull": null,
+                "since": 1_794_091_336.0,
+                "wait": null,
+            }]))),
+            ..Default::default()
+        });
+        assert_eq!(
+            press(&mut app, "L").len(),
+            1,
+            "`L` opens the Log tab and parks its fetch"
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Log)
+        );
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        let bottom = app.popup.as_ref().map(|pop| pop.scroll).unwrap_or(0);
+        assert!(bottom > 0, "the Log tab overflows 60x20, got {bottom}");
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(bottom.saturating_sub(1)),
+            "`k` moves up one line from `G`"
+        );
+    }
+
+    #[test]
+    fn timeline_fold_keeps_the_document_and_marks_failures() {
+        // The Log tab fold stores the timeline answer under the open
+        // ticket's generation; a failure (or a 404 miss) keeps the
+        // snapshot ladder with the older-data note. A stale answer
+        // for a closed popup is dropped.
+        use crate::model::{Section, TimelineDoc};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        app.etag = Some("tag-1".to_string());
+        assert_eq!(
+            press(&mut app, "L"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
+        update(&mut app, Event::Tick { now_epoch_s: 1000 });
+        assert!(app.tick_s == 1000);
+        let doc = TimelineDoc {
+            ref_: "repo-a#38".to_string(),
+            ..Default::default()
+        };
+        update(
+            &mut app,
+            Event::TimelineFetched {
+                repo: "repo-a".to_string(),
+                number: 38,
+                result: Ok(Some(doc)),
+            },
+        );
+        let log = app
+            .popup
+            .as_ref()
+            .and_then(|pop| pop.log.as_ref())
+            .expect("the log target reads");
+        assert!(log.doc.is_some(), "the document folds in");
+        assert!(!log.failed, "a good fetch clears the note");
+        assert!(!log.inflight, "the fold releases the flight");
+        assert_eq!(log.etag.as_deref(), Some("tag-1"));
+        assert_eq!(log.fetched_at_s, Some(1000));
+        // A failure keeps the ladder and marks older data.
+        update(&mut app, Event::Tick { now_epoch_s: 1011 });
+        update(
+            &mut app,
+            Event::TimelineFetched {
+                repo: "repo-a".to_string(),
+                number: 38,
+                result: Err(ClientError::Down("silent".to_string())),
+            },
+        );
+        let log = app
+            .popup
+            .as_ref()
+            .and_then(|pop| pop.log.as_ref())
+            .expect("the log target reads");
+        assert!(log.failed, "the failure marks older data");
+        assert!(log.doc.is_some(), "the old document stays");
+        // A stale answer for a closed popup is dropped.
+        app.popup = None;
+        update(
+            &mut app,
+            Event::TimelineFetched {
+                repo: "repo-a".to_string(),
+                number: 38,
+                result: Err(ClientError::Down("silent".to_string())),
+            },
+        );
+    }
+
+    #[test]
+    fn timeline_fold_keeps_the_park_generation_on_mid_flight_regen() {
+        // The fold keeps the generation the fetch went out under: a
+        // snapshot regeneration mid-flight reads as a newer
+        // generation (and refetches at once) instead of silently
+        // adopting a stale document as current.
+        use crate::model::{Section, TimelineDoc};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        app.etag = Some("tag-1".to_string());
+        assert_eq!(
+            press(&mut app, "L"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
+        update(&mut app, Event::Tick { now_epoch_s: 1000 });
+        app.etag = Some("tag-2".to_string());
+        update(
+            &mut app,
+            Event::TimelineFetched {
+                repo: "repo-a".to_string(),
+                number: 38,
+                result: Ok(Some(TimelineDoc::default())),
+            },
+        );
+        assert_eq!(
+            app.popup
+                .as_ref()
+                .and_then(|pop| pop.log.as_ref())
+                .and_then(|log| log.etag.clone())
+                .as_deref(),
+            Some("tag-1"),
+            "the fold keeps the park generation"
+        );
+        assert_eq!(
+            update(&mut app, Event::Tick { now_epoch_s: 1001 }),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }],
+            "the newer generation refetches at once"
+        );
+    }
+
+    #[test]
+    fn log_tab_paces_generation_changes_and_ten_seconds() {
+        // The beat refetches while the popup stays open: a newer
+        // snapshot generation refetches at once, otherwise at most
+        // every 10 s. A folded fetch restarts the pace.
+        use crate::model::{Section, TimelineDoc};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![crate::model::NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        app.etag = Some("tag-1".to_string());
+        assert_eq!(
+            press(&mut app, "L"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }],
+            "the open parks the first fetch"
+        );
+        update(&mut app, Event::Tick { now_epoch_s: 1000 });
+        update(
+            &mut app,
+            Event::TimelineFetched {
+                repo: "repo-a".to_string(),
+                number: 38,
+                result: Ok(Some(TimelineDoc::default())),
+            },
+        );
+        // Same generation inside 10 s: quiet.
+        assert_eq!(
+            update(&mut app, Event::Tick { now_epoch_s: 1005 }),
+            Vec::new()
+        );
+        // A newer generation refetches at once.
+        app.etag = Some("tag-2".to_string());
+        assert_eq!(
+            update(&mut app, Event::Tick { now_epoch_s: 1006 }),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
+        update(
+            &mut app,
+            Event::TimelineFetched {
+                repo: "repo-a".to_string(),
+                number: 38,
+                result: Err(ClientError::Down("silent".to_string())),
+            },
+        );
+        // Same generation inside 10 s of the failed fetch: quiet.
+        assert_eq!(
+            update(&mut app, Event::Tick { now_epoch_s: 1010 }),
+            Vec::new()
+        );
+        // Ten seconds on: refetch.
+        assert_eq!(
+            update(&mut app, Event::Tick { now_epoch_s: 1016 }),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
         );
     }
 
@@ -2783,7 +3376,13 @@ mod tests {
             })),
             ..Default::default()
         });
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         // The recommended option pre-selects.
         assert_eq!(app.popup.as_ref().map(|pop| pop.option_idx), Some(1));
         assert_eq!(press(&mut app, "1"), Vec::new());
@@ -2839,7 +3438,13 @@ mod tests {
             })),
             ..Default::default()
         });
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         assert!(app.popup.is_some());
         // The refetch reorders: cursor 0 now names the other ticket.
         app.snapshot = Some(crate::model::Snapshot {
@@ -2895,7 +3500,13 @@ mod tests {
             })),
             ..Default::default()
         });
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         assert_eq!(app.popup.as_ref().map(|pop| pop.option_idx), Some(1));
         assert_eq!(press(&mut app, "9"), Vec::new());
         assert_eq!(
@@ -2954,7 +3565,13 @@ mod tests {
             })),
             ..Default::default()
         });
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         assert_eq!(press(&mut app, "?"), Vec::new());
         assert!(
             app.popup.as_ref().is_some_and(|pop| pop.help_in_popup),
@@ -3017,7 +3634,13 @@ mod tests {
             })),
             ..Default::default()
         });
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         assert!(app.popup.is_some());
         update(
             &mut app,
@@ -3189,7 +3812,13 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(app.home.focus, Pane::NeedsYou);
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         assert!(app.popup.is_some());
         assert_eq!(app.home.focus, Pane::NeedsYou, "focus stays put");
         assert_eq!(press(&mut app, "j"), Vec::new());
@@ -3248,6 +3877,8 @@ mod tests {
         for key in [
             "Enter",
             "y",
+            "Y",
+            "L",
             "Esc",
             "q",
             "r",
@@ -3413,7 +4044,13 @@ mod tests {
             })),
             ..Default::default()
         });
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         assert!(app.popup.is_some());
         assert_eq!(
             press(&mut app, "y"),
@@ -3524,7 +4161,7 @@ mod tests {
         // ref, or the selected agent row's ticket ref (on Home, on
         // Agents, and on the agent view). A ticketless row flashes
         // like a missing URL; Peek and Limits stay quiet. The modal
-        // popup takes no `Y`: `y` is its yank key.
+        // popup yanks its shown ref with `Y` beside the URL on `y`.
         use crate::layout::Pane;
         use crate::model::Section;
         let mut app = app_with_snapshot();
@@ -3552,13 +4189,23 @@ mod tests {
             press(&mut app, "Y"),
             vec![Effect::Yank("repo-a#38".to_string())]
         );
-        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![Effect::FetchTimeline {
+                repo: "repo-a".to_string(),
+                number: 38,
+            }]
+        );
         assert!(
             app.popup.is_some(),
             "Enter opens the popup, not the detail view"
         );
         assert_eq!(app.screen, Screen::Home, "the popup overlays Home");
-        assert_eq!(press(&mut app, "Y"), Vec::new(), "`y` yanks in the popup");
+        assert_eq!(
+            press(&mut app, "Y"),
+            vec![Effect::Yank("repo-a#38".to_string())],
+            "`Y` yanks the shown ref in the popup"
+        );
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         app.screen = Screen::Agents;
         assert_eq!(
@@ -3720,8 +4367,9 @@ mod tests {
         // `:agents` does the same. `s` cycles the sort and `S`
         // reverses it, `y` yanks the ticket URL and `Y` the ticket
         // reference (one meaning per key, as on Home), `za` folds
-        // the ended rows, and `q` (and `Esc`) go back Home, never
-        // quitting.
+        // the ended rows, `Enter` opens the popup for the row (and
+        // `Enter` inside the agent view), and `q` (and `Esc`) go
+        // back Home, never quitting.
         use crate::agents_view::SortKey;
         use crate::layout::Pane;
         let mut app = app_with_snapshot();
@@ -3771,14 +4419,53 @@ mod tests {
             vec![Effect::Yank("repo-a#41".to_string())],
             "`Y` yanks the ticket reference"
         );
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![
+                Effect::FetchPeek {
+                    id: "agent-a9".to_string(),
+                    repo: "repo-a".to_string(),
+                    number: 41,
+                    role: Some("worker".to_string()),
+                },
+                Effect::FetchTimeline {
+                    repo: "repo-a".to_string(),
+                    number: 41,
+                },
+            ],
+            "Enter opens the popup for the row"
+        );
+        assert!(app.popup.is_some(), "Enter opens the popup first");
+        assert_eq!(app.screen, Screen::Agents, "the popup overlays Agents");
         assert_eq!(press(&mut app, "Enter"), Vec::new());
-        assert_eq!(app.screen, Screen::Agent, "Enter opens the agent view");
+        assert_eq!(
+            app.screen,
+            Screen::Agent,
+            "Enter inside opens the agent view"
+        );
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert_eq!(
             app.screen,
             Screen::Agents,
             "Esc in the agent view returns to Agents"
         );
+        assert_eq!(
+            press(&mut app, "Enter"),
+            vec![
+                Effect::FetchPeek {
+                    id: "agent-a9".to_string(),
+                    repo: "repo-a".to_string(),
+                    number: 41,
+                    role: Some("worker".to_string()),
+                },
+                Effect::FetchTimeline {
+                    repo: "repo-a".to_string(),
+                    number: 41,
+                },
+            ],
+            "Enter opens the popup again"
+        );
+        assert!(app.popup.is_some());
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.screen, Screen::Agent);
         assert_eq!(press(&mut app, "q"), Vec::new());
@@ -4227,7 +4914,7 @@ mod tests {
 
     #[test]
     fn the_down_footer_keeps_counting_while_data_ages() {
-        // Data 40 s old reads 40 s old, and the down age keeps
+        // Data 40 s ago reads 40 s ago, and the down age keeps
         // counting across ticks: the age always derives from the
         // snapshot's own `now`, never from the tick itself.
         let mut app = app_with_now(1000.0);
@@ -4720,6 +5407,40 @@ mod tests {
     }
 
     #[test]
+    fn r_on_agents_parks_the_id_keyed_refresh() {
+        // Ticket 1605: the Agents screen's explicit refresh keys its
+        // peek fetch by agent id, like Home does, so the worker's
+        // answer folds as current instead of dropping as stale.
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.screen = Screen::Agents;
+        app.peek.open = true;
+        let effects = press(&mut app, "r");
+        assert_eq!(effects.len(), 2);
+        assert_eq!(effects[0], Effect::FetchSnapshot);
+        let parked = match &effects[1] {
+            Effect::FetchPeek {
+                id,
+                repo,
+                number,
+                role,
+            } => crate::peek::PeekTarget {
+                id: id.clone(),
+                repo: repo.clone(),
+                number: *number,
+                role: role.clone(),
+            },
+            other => panic!("an Agents refresh refetches peek, got {other:?}"),
+        };
+        assert_eq!(parked.id, "agent-a9", "the refresh names the agent");
+        assert_eq!(
+            Some(parked),
+            crate::peek::ask_for(&app),
+            "the parked refresh matches the fold's current"
+        );
+    }
+
+    #[test]
     fn r_costs_zero_peek_calls_while_the_pane_is_hidden() {
         // Home with the list focused hides the peek pane: `r` polls
         // the snapshot only, and the worker it wakes parks nothing
@@ -4738,11 +5459,12 @@ mod tests {
     fn r_refetches_peek_on_the_agent_screen() {
         // Opening the agent view opens the pane too, so `r`
         // refetches peek there whatever holds Home's focus. Enter
-        // opens the popup first (one peek fetch), then the view.
+        // opens the popup first (one peek and one timeline fetch),
+        // then the view.
         let mut app = app_with_snapshot();
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         app.home.focus = Pane::Agents;
-        assert_eq!(press(&mut app, "Enter").len(), 1);
+        assert_eq!(press(&mut app, "Enter").len(), 2);
         assert!(app.popup.is_some(), "Enter opens the popup first");
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.screen, Screen::Agent);
@@ -5153,7 +5875,7 @@ mod tests {
         app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
         app.selected = Some("agent-a9".to_string());
         app.home.focus = Pane::Agents;
-        assert_eq!(press(&mut app, "Enter").len(), 1);
+        assert_eq!(press(&mut app, "Enter").len(), 2);
         assert!(app.popup.is_some(), "Enter opens the popup first");
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.screen, Screen::Agent);
@@ -5244,7 +5966,7 @@ mod tests {
         app.selected = Some("agent-a9".to_string());
         app.home.focus = Pane::Agents;
         assert!(!app.peek.open);
-        assert_eq!(press(&mut app, "Enter").len(), 1);
+        assert_eq!(press(&mut app, "Enter").len(), 2);
         assert!(app.popup.is_some(), "Enter opens the popup first");
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(app.screen, Screen::Agent);
@@ -5256,7 +5978,7 @@ mod tests {
         assert!(app.peek.open);
         assert_eq!(press(&mut app, "Tab"), Vec::new());
         app.home.focus = Pane::Agents;
-        assert_eq!(press(&mut app, "Enter").len(), 1);
+        assert_eq!(press(&mut app, "Enter").len(), 2);
         assert_eq!(press(&mut app, "Enter"), Vec::new());
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert!(app.peek.open, "Esc keeps a prior open pane");

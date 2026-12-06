@@ -1055,12 +1055,12 @@ def check_max_time(limit_s, rows, reviewer_limit_s=None) -> list[Check]:
     worker = [
         (entry, state)
         for entry, state in (rows or ())
-        if not (isinstance(entry, Mapping) and entry.get("role") == "reviewer")
+        if not (isinstance(entry, Mapping) and entry.get("role") == reviewrecord.REVIEWER_ROLE)
     ]
     reviewing = [
         (entry, state)
         for entry, state in (rows or ())
-        if isinstance(entry, Mapping) and entry.get("role") == "reviewer"
+        if isinstance(entry, Mapping) and entry.get("role") == reviewrecord.REVIEWER_ROLE
     ]
     return [
         *_max_time_rows("agents.max_time", limit_s, worker, ""),

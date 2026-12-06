@@ -13,6 +13,7 @@ loopback, no real state dirs.
 import hashlib
 import http.client
 import json
+import math
 import pathlib
 import re
 import threading
@@ -221,7 +222,11 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertIn("isErrorSection", text)
         self.assertIn("stampAgo", text)
         self.assertNotIn("formatAge", text)
-        self.assertIn("formatDuration", text)
+        # Durations read through the pane words, never the fmt.js
+        # duration: one duration resolver in the home view.
+        self.assertNotIn("formatDuration", text)
+        agent = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', text)
+        self.assertTrue(any("formatSpan" in chunk for chunk in agent))
         self.assertIn("export function renderHome(", text)
 
     def test_home_ages_share_the_pane_wording(self):
@@ -229,8 +234,44 @@ class HomeSourceDiscipline(unittest.TestCase):
         fmt = resources.files("korapy").joinpath("web/fmt.js").read_bytes().decode("utf-8")
         self.assertNotIn("formatAge", fmt)
         self.assertNotIn("formatAge", text)
+        # The retired fmt.js duration is gone too: its "just now" and
+        # "5s" words were the second resolver beside the pane words.
+        self.assertNotIn("formatDuration", fmt)
+        # No second duration resolver lives in the home view: the
+        # quiet spans and the running-for column read through the
+        # pane's formatSpan instead of keeping a local copy.
+        self.assertIsNone(re.search(r"function formatSpan\(", text))
         agent = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', text)
         self.assertTrue(any("stampAgo" in chunk for chunk in agent))
+        self.assertTrue(any("formatSpan" in chunk for chunk in agent))
+        self.assertIn("formatSpan(idle)", js_body(text, "function statusText("))
+        doing = js_body(text, "function doingSub(")
+        self.assertIn("formatSpan(row.idle_s)", doing)
+        self.assertIn("stampAgo(seenMs, nowMs)", doing)
+
+    def test_home_running_for_column_shares_the_pane_wording(self):
+        text = self.text()
+        # The running-for column is a duration, never an age: it
+        # reads through the pane's formatSpan, with the miss wording
+        # when either stamp is missing.
+        body = js_body(text, "function runningFor(")
+        self.assertIn("formatSpan(", body)
+        self.assertIn('"not reported"', body)
+        self.assertNotIn('" ago"', body)
+        section = js_body(text, "function runningSection(")
+        self.assertIn("runningFor(parseEpoch(row.started_at), nowMs)", section)
+        self.assertNotIn("formatDuration(", section)
+
+    def test_loop_chip_shares_the_pane_wording(self):
+        text = self.text()
+        body = js_body(text, "function loopChip(")
+        # The loop chip names a wait in pane words, never a private
+        # minute computation: Math.round(90 / 60) reads "2 min" next to
+        # the pane's "1 min" for the same wait.
+        self.assertIn("formatSpan(", body)
+        self.assertNotIn("Math.round", body)
+        self.assertNotIn("Math.max", body)
+        self.assertNotIn('" min"', body)
 
     def test_in_page_anchors_stay_on_home(self):
         shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
@@ -339,6 +380,15 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertIn('"ci"', body)
         self.assertIn('"CI"', body)
         self.assertIn("charAt(0).toUpperCase()", body)
+        # The shape, not just the words: capitalizing every part or
+        # changing the separator keeps every substring above while
+        # changing each rendered title, so the guard, the single
+        # uppercasing and the separator are pinned too.
+        self.assertIn("if (index === 0)", body)
+        self.assertEqual(body.count("toUpperCase()"), 1)
+        self.assertIn('.split("-")', body)
+        self.assertIn("part.slice(1)", body)
+        self.assertIn('.join(" ")', body)
 
     def test_tile_note_words_are_pinned(self):
         text = self.text()
@@ -375,6 +425,21 @@ class HomeSourceDiscipline(unittest.TestCase):
         text = self.text()
         body = js_body(text, "function stageName(")
         self.assertIn('"Merged today"', body)
+        # The shape, not just the merged word: only the first letter
+        # is uppercased, so "In review" never becomes "In Review".
+        self.assertIn('stage === "merged"', body)
+        self.assertEqual(body.count("toUpperCase()"), 1)
+        self.assertIn("stage.slice(1)", body)
+        # One fact, one place: the Tickets view labels the same
+        # stages with the same words as the Home tiles, so the
+        # second resolver is pinned to the same list.
+        shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+        labels_match = re.search(r"STAGE_LABELS\s*=\s*\{(.*?)\};", shell, re.S)
+        self.assertIsNotNone(labels_match, "STAGE_LABELS")
+        assert labels_match is not None
+        labels = re.findall(r'"?([\w][\w ]*)"?\s*:\s*"([^"]+)"', labels_match.group(1))
+        self.assertEqual([key for key, _ in labels], stages)
+        self.assertEqual([label for _, label in labels], [stage_name(stage) for stage in stages])
 
     def test_ended_count_is_text_not_a_link(self):
         text = self.text()
@@ -429,6 +494,70 @@ class HomeSourceDiscipline(unittest.TestCase):
         # The one reader passes the server word through untouched.
         body = js_body(agent, "export function rowStatus(")
         self.assertIn("row.status", body)
+
+
+def js_format_span(total_s):
+    """The `formatSpan` twin in `next/agent.js`, transliterated.
+
+    Bools are never numbers and only finite numbers pass, exactly like
+    the shipped body. `test_home_ages_share_the_pane_wording`,
+    `test_home_running_for_column_shares_the_pane_wording` and
+    `test_loop_chip_shares_the_pane_wording` fail on any edit to the
+    shipped bodies, which is the signal to update this mirror and
+    re-check the matrix below.
+    """
+    if isinstance(total_s, bool) or not isinstance(total_s, (int, float)):
+        return "not reported"
+    if not math.isfinite(total_s):
+        return "not reported"
+    secs = max(0, math.floor(total_s))
+    if secs < 60:
+        return str(secs) + " s"
+    mins = secs // 60
+    if mins < 60:
+        return str(mins) + " min"
+    hours = mins // 60
+    if hours < 48:
+        rest = mins - hours * 60
+        return str(hours) + " h" if rest == 0 else str(hours) + " h " + str(rest) + " m"
+    return str(hours // 24) + " d"
+
+
+class HomePaneSpanAgreement(unittest.TestCase):
+    """Home spans read the pane's words: one shared resolver.
+
+    The quiet line, the running-for column and the loop chip all read
+    through the pane's `formatSpan`, so the matrix below pins the
+    ticket's own divergence examples in pane words: a 90 s idle reads
+    "1 min" (the retired local copy read "2 min") and a 2 s-old start
+    reads "2 s" (the retired fmt.js duration read "just now").
+    """
+
+    MATRIX = (
+        (2, "2 s"),
+        (30, "30 s"),
+        (90, "1 min"),
+        (3600, "1 h"),
+        (3900, "1 h 5 m"),
+        (7200, "2 h"),
+        # Boundaries the shipped branches turn on: the minute break,
+        # the hour break, and the 48 h day break, plus the miss
+        # wordings for non-countable and non-finite inputs.
+        (0, "0 s"),
+        (-5, "0 s"),
+        (59, "59 s"),
+        (60, "1 min"),
+        (169200, "47 h"),
+        (172800, "2 d"),
+        (float("inf"), "not reported"),
+        (float("nan"), "not reported"),
+        (True, "not reported"),
+        ("90", "not reported"),
+    )
+
+    def test_ticket_scenarios_read_pane_words(self):
+        for seconds, words in self.MATRIX:
+            self.assertEqual(js_format_span(seconds), words, seconds)
 
 
 class HomeContract(unittest.TestCase):

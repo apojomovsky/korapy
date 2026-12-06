@@ -1,0 +1,24 @@
+host-1  data as of 22:43:56, 3 s ago
+◆ The verdict is unavailable.
+pi┏ ● running repo-a#41  Summary [Log] Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┌─┃Sync the board twice (repo-a#41)                                          ┃─┐
+│ ┃project proj-a round 1 pull ? filed ? ago                                 ┃ │
+├─┃data as of 3 s ago                                                        ┃─┤
+│ ┃Now: Worker running, running the checks, started by loop                  ┃ │
+│ ┃loading timeline…                                                         ┃ │
+├─┃STATE     STEP              WHEN      FOR DETAIL                          ┃─┤
+│ ┃? unknown Filed             ?         ?   filed time not recorded         ┃ │
+├─┃✓ done    Ready             ?         ?   no wait                         ┃─┤
+│ ┃✓ done    Taken by a worker ~22:42:16 1m  started by loop                 ┃ │
+│ ┃● now     Worker running    ~22:42:16 1m  running the checks, started by  ┃ │
+│ ┃                                          loop                            ┃ │
+│ ┃○ next    Pull request      ?         ?   no pull yet                     ┃ │
+└─┃? unknown Code review       ?         ?   no review yet                   ┃─┘
+  ┃? unknown Fix rounds        ?         ?   no fix rounds yet               ┃
+  ┃? unknown Checks green      ?         ?   no pull yet                     ┃
+  ┃? unknown Approved          ?         ?   no pull yet                     ┃
+  ┃? unknown Merged            ?         ?   no pull yet                     ┃
+  ┃? unknown Closed            ?         ?   close not recorded              ┃
+  ┗ Enter open agent  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━┛
+
+q quit Tab panes a j/k move Enter open y yank / search : command ? help

@@ -2007,15 +2007,6 @@ function hasStr(row, key) {
   return row !== null && typeof row === "object" && typeof row[key] === "string";
 }
 
-function reservedShare(charged, total) {
-  const part = numberOrNull(charged);
-  const whole = numberOrNull(total);
-  if (part === null || whole === null || whole <= 0 || part < 0) {
-    return null;
-  }
-  return (part / whole) * 100;
-}
-
 function renderSlotsCard(capacity, drive, resources, limitsSlots, nowMs) {
   const card = limitCard(
     "host-h",
@@ -2066,10 +2057,9 @@ function renderSlotsCard(capacity, drive, resources, limitsSlots, nowMs) {
   } else {
     const pressure =
       res.pressure !== null && typeof res.pressure === "object" ? res.pressure : {};
-    const charged =
-      res.charged !== null && typeof res.charged === "object" ? res.charged : {};
     const load = numberOrNull(pressure.load_per_cpu);
-    const ncpu = numberOrNull(pressure.ncpu);
+    const cpuTick =
+      limitsSlots !== null && typeof limitsSlots === "object" ? limitsSlots.cpu_tick : null;
     const cpuRow = document.createElement("li");
     cpuRow.className = "row";
     cpuRow.appendChild(rowLabel("CPU", null));
@@ -2077,13 +2067,13 @@ function renderSlotsCard(capacity, drive, resources, limitsSlots, nowMs) {
     if (pressure.saturated === true) {
       cpuTone = "err";
     }
-    cpuRow.appendChild(
-      meter(load === null ? null : load * 100, cpuTone, reservedShare(charged.cpu_m, ncpu !== null ? ncpu * 1000 : null)),
-    );
+    cpuRow.appendChild(meter(load === null ? null : load * 100, cpuTone, cpuTick));
     cpuRow.appendChild(
       rowValueText(load === null ? "not reported" : Math.round(load * 100) + "% busy"),
     );
     rows.appendChild(cpuRow);
+    const memTick =
+      limitsSlots !== null && typeof limitsSlots === "object" ? limitsSlots.mem_tick : null;
     const totalMb = numberOrNull(pressure.mem_total_mb);
     const availMb = numberOrNull(pressure.mem_available_mb);
     const saneMem =
@@ -2096,11 +2086,7 @@ function renderSlotsCard(capacity, drive, resources, limitsSlots, nowMs) {
       memTone = "err";
     }
     memRow.appendChild(
-      meter(
-        saneMem ? ((totalMb - availMb) / totalMb) * 100 : null,
-        memTone,
-        reservedShare(charged.memory_mb, totalMb),
-      ),
+      meter(saneMem ? ((totalMb - availMb) / totalMb) * 100 : null, memTone, memTick),
     );
     memRow.appendChild(
       rowValueText(
