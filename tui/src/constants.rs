@@ -27,8 +27,6 @@ pub fn retry_interval_s(poll_s: u64, missed: u32) -> u64 {
     doubled.min(u128::from(POLL_BACKOFF_MAX_S)) as u64
 }
 
-/// Missed polls before panes dim, data still shown (section 2.4).
-pub const MISSED_DIM_AFTER: u32 = 3;
 /// Default loopback address (section 2.1).
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8420";
 /// Crate version plus the built-for pair, for `--version`.
@@ -49,7 +47,6 @@ mod tests {
     fn poll_defaults_match_the_design() {
         assert_eq!(POLL_S_DEFAULT, 5);
         assert_eq!(POLL_BACKOFF_MAX_S, 30);
-        assert_eq!(MISSED_DIM_AFTER, 3);
     }
 
     #[test]
