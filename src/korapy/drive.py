@@ -8502,8 +8502,8 @@ def reclaim_sweep(
     planning and just before `hygiene.apply`, so a reopened entry or
     a unit started since the plan is kept too; without them the plan
     snapshot stands (the `drive reclaim` verb's single pass). A
-    re-read that finds the registry unreadable keeps every due row:
-    nothing is proven.
+    re-read that finds the registry unreadable (a None return or a
+    raising reader) keeps every due row: nothing is proven.
     A root whose rules are unusable is skipped with a note; other
     roots still sweep. Roots sharing ground across different ops
     roots are all skipped: one tree never sweeps under two owners.
@@ -8659,8 +8659,14 @@ def reclaim_sweep(
     if not removed and not ordered:
         return ReclaimOutcome([], kept, tuple(notes), True)
     wanted = set(ordered)
-    apply_entries = entries_fn() if entries_fn is not None else entries
-    apply_live = live_fn() if live_fn is not None else live
+    try:
+        apply_entries = entries_fn() if entries_fn is not None else entries
+    except (settings.SettingsError, OSError):
+        apply_entries = None
+    try:
+        apply_live = live_fn() if live_fn is not None else live
+    except (settings.SettingsError, OSError):
+        apply_live = None
     if apply_entries is None:
         for row in ordered:
             kept.append((row.path, "registry unreadable at apply"))
