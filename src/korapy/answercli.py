@@ -33,7 +33,14 @@ def _coerce_option(raw):
     return value
 
 
-def cmd_answer(args, *, tracker_factory=None) -> int:
+def _direct_tracker():
+    """One labels-variant tracker for an unconfigured tracker spelling."""
+    from korapy import trackers
+
+    return trackers.build_tracker(variant="labels", board=None, max_pages=1, run=None)
+
+
+def cmd_answer(args, *, tracker_factory=None, direct_tracker=None) -> int:
     from korapy import reviewrecord, settings, syncli, trackers
     from korapy import tracker as iface
     from korapy.github import gh
@@ -49,20 +56,41 @@ def cmd_answer(args, *, tracker_factory=None) -> int:
         return USAGE
     try:
         ticket_repo = reviewrecord.local_repo(repo_part, syncli.short_to_tracker(root, syncli.git))
-    except ValueError as err:
-        _err(f"korapy answer: {err}")
-        return USAGE
-    factory = tracker_factory if tracker_factory is not None else trackers.production_trackers
-    # The answer write is productive, so it draws the agent class,
-    # spending the reserve the loop's own reads stop at.
-    mapping, problem = factory(root, [ticket_repo], git=syncli.git, priority=gh.AGENT_PRIORITY)
-    if problem is not None:
-        _err(f"korapy answer: {problem}")
-        return USAGE
-    entry = mapping.get(ticket_repo)
+    except ValueError:
+        ticket_repo = None
+    entry = None
+    if ticket_repo is not None:
+        factory = tracker_factory if tracker_factory is not None else trackers.production_trackers
+        # The answer write is productive, so it draws the agent class,
+        # spending the reserve the loop's own reads stop at.
+        mapping, problem = factory(root, [ticket_repo], git=syncli.git, priority=gh.AGENT_PRIORITY)
+        if problem is not None:
+            _err(f"korapy answer: {problem}")
+            return USAGE
+        entry = mapping.get(ticket_repo)
     if entry is None:
-        _err(f"korapy answer: unknown repo {repo_part!r} (not a [[repo]] entry)")
-        return USAGE
+        # No configured project for this repo: a tracker spelling
+        # (`owner/name`) still answers direct through the labels
+        # tracker, posting the marker comment and removing
+        # `needs-decision` like the configured path. A short name
+        # with no entry stays unresolvable, never a guessed repo.
+        if "/" not in repo_part:
+            _err(f"korapy answer: unknown repo {repo_part!r} (not a [[repo]] entry)")
+            return USAGE
+        make = direct_tracker if direct_tracker is not None else _direct_tracker
+        try:
+            tracker = make()
+        except iface.TrackerError as err:
+            _err(f"korapy answer: tracker unreachable: {err}")
+            return UNREACHABLE
+        entry = trackers.RepoTracker(
+            name=repo_part,
+            tracker_repo=repo_part,
+            operators=[],
+            variant="labels",
+            tracker=tracker,
+        )
+        ticket_repo = repo_part
     if args.option is not None:
         try:
             option = _coerce_option(args.option)
@@ -79,6 +107,7 @@ def cmd_answer(args, *, tracker_factory=None) -> int:
             option=option,
             message=args.message,
             confirm=args.confirm,
+            discuss=args.discuss,
             tracker=entry.tracker,
         )
     except answer.UsageError as err:
@@ -91,10 +120,14 @@ def cmd_answer(args, *, tracker_factory=None) -> int:
         _err(f"korapy answer: tracker unreachable: {err}")
         return UNREACHABLE
     ref = f"{entry.tracker_repo}#{number}"
+    verb = "asked" if args.discuss else "answered"
     if result.already:
-        print(f"already answered {ref}")
+        if args.discuss:
+            print(f"already asked {ref} (a question is still open)")
+        else:
+            print(f"already answered {ref}")
     else:
-        print(f"answered {ref}")
+        print(f"{verb} {ref}")
     return OK
 
 
@@ -123,6 +156,11 @@ def _add_flags(p) -> None:
         "--confirm",
         action="store_true",
         help="confirm answering a ticket carrying a risky label",
+    )
+    p.add_argument(
+        "--discuss",
+        action="store_true",
+        help="post a question without removing needs-decision",
     )
     p.set_defaults(func=cmd_answer)
 

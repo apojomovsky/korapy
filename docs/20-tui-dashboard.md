@@ -29,10 +29,10 @@ generic stand-ins (`host-1`, `repo-a`, `provider-a`) come from the
 committed fixture.
 
 Built-for pair, one statement: `serve.API_VERSION` is 1 and
-`snapshot.SCHEMA_VERSION` is 13 in the tree (the fixture carries
-`schema_version` 13). Ticket T0, the first implementation ticket,
+`snapshot.SCHEMA_VERSION` is 14 in the tree (the fixture carries
+`schema_version` 14). Ticket T0, the first implementation ticket,
 adds one status word per agent row on the server and bumps the
-schema to 11; the TUI is built for API 1, schema 13, and every
+schema to 11; the TUI is built for API 1, schema 14, and every
 reference below to the per-agent status word assumes T0 has landed.
 Ticket 1402, the ledger Home prerequisite, adds the pipeline
 counts section and the parsed decision options, and bumps the schema
@@ -446,7 +446,7 @@ exactly these routes, all GET, all read-only:
 
 | Route | When | What the TUI does with it |
 | --- | --- | --- |
-| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 13 after T0) and compares with the pair it was built for |
+| `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 14 after T0) and compares with the pair it was built for |
 | `GET /v1/snapshot` | every poll (default 5 s, section 2.2) | the one document Home formats |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; `last` at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
 | `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (a newer snapshot generation, at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
@@ -474,8 +474,48 @@ works with the stock `allow-passthrough off` plus
 `set-clipboard` set on tmux 3.2 or newer (the `-w` flag needs
 3.2); a server reporting `set-clipboard off` still reads as
 unverified (the toast says `copy sent, terminal did not answer`).
-A test pins this allowlist: no other spawn exists in
-`tui/src`.
+
+The second exception to read-only is the answer flow. A Decision
+popup answers from the dashboard: its rows list the sent options
+(one marked recommended; the text shortens before the mark at
+narrow widths, never the reverse), `d` for discuss and `o` for a
+free-text answer; the confirm line (or the risky confirm screen,
+which prints why and never sends `--confirm` on its own) sends
+through `korapy answer <ref> <N> [--message=TEXT] [--discuss]`
+run as a subprocess with argv only, never a shell string (the
+message rides one `--message=TEXT` argument, so a leading-dash
+word never parses as a flag). `m` on the confirm line opens a
+note box, sent as the pick plus the note. Pastes insert literally:
+the terminal wraps them (bracketed paste, restored on every exit
+path including signals), so a multi-line paste lands in the box
+instead of firing keys. The TUI holds no token and calls no forge.
+Both runs go through the one injected answer seam
+(`tui/src/answer_run.rs`, `run_answer` and `run_nudge` with the
+`korapy` literal): stdout and stderr drain on threads while the
+exit polls on a bounded wait (60 s, killed on expiry, missing
+`korapy` reporting `NotFound` so the exact command shows to yank
+instead), each run on a worker thread posting `AnswerDone` /
+`NudgeDone` back through the one channel, like the copy path. An
+`Enter` inside 250 ms of the pick is the same reflex, not a send
+(the loop drops it before the fold, on the option and typed
+confirms alike). Right after a posted answer
+that named a live agent row, `korapy resume <repo> <N>
+--message` nudges the waiting session with a one-line note (asked,
+not answered, after a question); the
+answer stands however the nudge lands (`posted, the agent will
+pick it up on the next pass`). Kept text lives in per-box draft
+files under the TUI state directory (`tui-drafts/<ref>.answer.md`
+and `<ref>.discuss.md`, mode 0600, owner-only dir, atomic
+write), never the answer's only copy: a failed post, a closed
+terminal or an `Esc` keeps it, the next open of the same box
+restores it with a `draft restored` line (an unkeyed file from
+before the split restores as an answer draft), and the post
+deletes it. A decision whose repo has no configured project still
+posts the marker comment through the forge seam when one reads,
+else refuses in words (`cannot answer from here: open the ticket`,
+`y` copying the URL). A test pins this allowlist: the two
+binaries (`tmux`, `korapy`) with their exact argv forms, and no
+other spawn, exist in `tui/src`.
 
 The filtered views (`/v1/agents`, `/v1/quota`, `/v1/capacity`,
 `/v1/disks`, `/v1/projects`, `/v1/events`, `/v1/journal`),
@@ -633,7 +673,7 @@ The never-derive rule, enforced there:
   as null or absent and render as the no-reading wording in
   section 1.1, and no field is renamed on the way to the screen.
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
-  (schema version 13 in the tree) must deserialize into the model
+  (schema version 14 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
   (section 7).
 
@@ -667,7 +707,7 @@ Schema change, detected two ways and handled before rendering:
 1. At startup, and again whenever a snapshot's `schema_version`
    differs from the last one seen, the TUI reads
    `GET /v1/version` and compares `api` and `schema_version`
-   against the pair it was built for (API 1, schema 13 after
+   against the pair it was built for (API 1, schema 14 after
    T0, named as constants in `constants.rs`).
 2. `api` different from the built-for major: the TUI refuses to
    render fleet data, shows this TUI was built for API 1, the
@@ -783,8 +823,11 @@ sentence with the retry countdown (the slow sentence with the
 elapsed read when the build outlasts the read timeout), and the age
 keeps counting while
 the copy stays on screen. `Enter` on a Decision shows the popup,
-`y` still yanks, the dashboard answer flow must refuse
-while the copy shows (issue #1596 tracks that wiring), and `r`
+`y` still yanks, the dashboard answer flow refuses
+while the copy shows (a saved copy, a dead server or a stale read
+refuses to send with a visible sentence naming why and when; one
+guard function serves the popup keys and the `--plain choices`
+print alike), and `r`
 refetches at once. A
 missing, unreadable, corrupt, oversized (over 5 MB), future-dated,
 wrong-schema or wrong-API copy is ignored silently (one debug line
@@ -810,16 +853,18 @@ from the one key table in section 6, rule 3):
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
-| `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside it (or inside a Decision popup that merged an agent row) opens the full-screen agent view; an Agents-screen row opens the popup for the row (`Esc` closes it, `Enter` inside opens the agent view) |
+| `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside an agent popup opens the full-screen agent view; an Agents-screen row opens the popup for the row (`Esc` closes it, `Enter` inside opens the agent view) |
+| `1`–`9`, `d`, `o` on a Decision | pick an option row (`1`–`9`, showing `Answer <ref> with option N? Enter send, m note, Esc back` under the rows), open the discuss box (`d`, asking under its own marker while `needs-decision` stays) or the own-answer box (`o`); an `Enter` inside the 250 ms pick window is the same reflex, not a send; `m` on the confirm line opens a note box, sent as the pick plus `--message`; a ticket carrying `security`, `money` or `public-interface` shows the confirm screen printing why instead (`Enter` never sends `--confirm` on its own; `y` yanks the exact command to run elsewhere) |
+| `Enter`, `Ctrl-Enter`, `Alt-Enter` in the box | move the typed text to its confirm line (`Enter`, `Ctrl-Enter`), break the line (`Alt-Enter`); a second `Enter` sends through `korapy answer` and toasts the result (`answered <ref> with option N`, `asked on <ref>, still waiting`, `answer failed: exit N`); a send in flight reads `sending...` under the confirm line; a posted answer nudges the waiting agent when the popup named a live row, else the toast says the loop picks it up on the next pass; a failed typed send keeps its draft with its cause (`failed, draft kept (exit N)`); a refused post on a decision whose repo has no configured project reads `cannot answer from here: open the ticket` (`y` copies the ticket URL) |
+| `Esc` in the popup | step back (confirm line, then the text box with the draft kept, then help in place, then the closed popup), else close overlays and the agent view; never quits |
 | `L` | open the same popup straight on its Log tab (on a Needs you or Running now row, an Agents screen row or a search result; inside the popup, jump to the Log tab) |
 | `y` | yank the shown ticket's URL, never sending (the ticket URL the server sends, else the dashboard URL under the polled address; on an agent row, the row's ticket route under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; a toast bottom-right names the outcome (`copied ticket URL, 42 chars`, `copy sent, terminal did not answer`, `copy failed: <reason>`), success 2 s and error 4 s, a new toast replacing the old; a ticketless row flashes instead of copying |
 | `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; in the popup, the shown ref; a missing ref flashes like a missing URL |
-| `Esc` | step back (help in place, then the closed popup), else close overlays and the agent view; never quits |
 | `q` | close the popup, back out one level elsewhere, quit on Home |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`); on the Agents screen, open the peek below the table (120x40 and up) and pin follow |
 | `za` | fold or unfold the ended rows |
 | `gn`, `ga`, `gp` | on Home, jump to Needs you, Running now, Peek (`n` stays `next match` as in vim); quiet on the Agents screen, which keeps the one focus |
-| `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match |
+| `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match; each hit is a warn+reverse badge (the current hit also underlined), the prompt shows the kept position in text-2 or `no match` in err |
 | `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:agents`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
 | `r` | refetch the snapshot, the peek and the timeline now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |
 | `?` | heavy-boxed help popup over the dimmed Home (three columns at 120, two at 80, one under 60; key rows grouped per mode under warn heads with the prose wrapped full-width, scrollable with `j`/`k`/`g`/`G`/`Ctrl-d`/`Ctrl-u` under the pinned glyph legend and the `colour: ...` detection line), generated from the same key table as the hint bar; `Esc` returns when opened inside the Enter popup |
@@ -1088,11 +1133,13 @@ as-of title with no residue.
    word text, not only a style.
 9. Built-for constants are checked by a Python test against
    `serve.API_VERSION` and `snapshot.SCHEMA_VERSION`.
-10. The TUI spawns at most one subprocess binary, `tmux`
+10. The TUI spawns at most two subprocess binaries: `tmux`
     (`load-buffer -w -`, then `show-options -gv set-clipboard`
-    only after a `load-buffer` success), on `y` inside tmux,
-    through the one injected clipboard seam; a Python test pins
-    the spawn allowlist.
+    only after a `load-buffer` success) on `y` inside tmux through
+    the one injected clipboard seam, and `korapy` (`answer` with
+    its argv, then `resume` with its argv for the nudge) on the
+    answer flow through the one injected answer seam; a Python
+    test pins the spawn allowlist.
 
 ## 7. Build rules
 

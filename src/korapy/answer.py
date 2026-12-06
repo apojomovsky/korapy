@@ -15,6 +15,9 @@ once and says so. The comment posts before the label leaves, so a
 failed post keeps the label and the retry still converges; removing
 an absent label succeeds. One operator at a time: the verb takes no
 lock, so two concurrent answers of the same ticket can each post.
+A question stays open until an answer lands after it: asking again
+while one is open says so instead of posting twice, and asking anew
+once the earlier question was answered posts again.
 
 Tickets go through the tracker, the seam every ticket write uses;
 only the GitHub adapter calls `gh`. The Options parse lives in
@@ -58,6 +61,11 @@ def marker_line(tracker_repo, number):
     return f"Maintainer answer on {tracker_repo}#{number}"
 
 
+def question_marker_line(tracker_repo, number):
+    """The idempotency key for a discuss post: the comment's first line."""
+    return f"Maintainer question on {tracker_repo}#{number}"
+
+
 def parse_ref(text):
     """`(repo, number)` for a `REPO#N` ticket ref, else `UsageError`."""
     repo, mark, raw = str(text or "").rpartition("#")
@@ -99,6 +107,19 @@ def _already_answered(comments, marker):
     return any(marker == line for body in comments or () for line in str(body).splitlines())
 
 
+def _last_marker_index(comments, marker):
+    """The newest comment index carrying the marker as a whole line.
+
+    Comments read oldest first, so the last index is the newest
+    post. `None` when no comment carries the marker.
+    """
+    last = None
+    for index, body in enumerate(comments or ()):
+        if any(marker == line for line in str(body).splitlines()):
+            last = index
+    return last
+
+
 def answer(
     *,
     repo,
@@ -107,19 +128,24 @@ def answer(
     option=None,
     message=None,
     confirm=False,
+    discuss=False,
     tracker,
 ):
     """Answer one ticket: comment, label removal. Returns `AnswerResult`.
 
     `repo` names the entry for messages; `tracker_repo` is the tracker's
     `owner/name`. `option` is the 1-based Options-block number and
-    `message` the free-text note; at least one is required. A retry that
-    finds the marker returns `Already` and replays the label removal,
-    even when `needs-decision` already left; only a ticket with no
-    marker and no `needs-decision` is a `Refused`. A risky label without
-    `confirm` is a `UsageError`. A `TrackerError` propagates to the
-    caller (exit 3 at the CLI). The next `korapy sync` refreshes the
-    ticket from these writes.
+    `message` the free-text note; at least one is required, except a
+    `discuss` post which may carry no text at all. A `discuss` post
+    writes under the question marker and keeps `needs-decision` so the
+    ticket still waits; an answer writes under the answer marker and
+    removes the label. A retry that finds its marker returns `Already`
+    (replaying the label removal for an answer, leaving labels alone
+    for a question), even when `needs-decision` already left; only a
+    ticket with no marker and no `needs-decision` is a `Refused`. A
+    risky label without `confirm` is a `UsageError`. A `TrackerError`
+    propagates to the caller (exit 3 at the CLI). The next `korapy
+    sync` refreshes the ticket from these writes.
     """
     if option is not None and (isinstance(option, bool) or not isinstance(option, int)):
         raise UsageError(f"korapy answer needs an option number, got {option!r}")
@@ -129,14 +155,26 @@ def answer(
     if cleaned is not None and not cleaned.strip():
         raise UsageError("korapy answer needs non-empty text for -m/--message")
     note = cleaned.strip() if cleaned is not None else None
-    if option is None and note is None:
+    if option is None and note is None and not discuss:
         raise UsageError("korapy answer needs an option number or -m/--message")
     item = tracker.item(tracker_repo, number)
     bodies = tracker.comments(tracker_repo, number)
-    marker = marker_line(tracker_repo, number)
+    marker = (
+        question_marker_line(tracker_repo, number) if discuss else marker_line(tracker_repo, number)
+    )
     if _already_answered(bodies, marker):
-        tracker.remove_label(tracker_repo, number, iface.NEEDS_DECISION)
-        return AnswerResult(marker, True)
+        if discuss:
+            # A question stays open until an answer lands after it:
+            # asking again while one is open says so, and only a
+            # question answered since (an answer marker newer than
+            # the open question) posts anew.
+            asked_at = _last_marker_index(bodies, marker)
+            answered_at = _last_marker_index(bodies, marker_line(tracker_repo, number))
+            if answered_at is None or (asked_at is not None and asked_at > answered_at):
+                return AnswerResult(marker, True)
+        else:
+            tracker.remove_label(tracker_repo, number, iface.NEEDS_DECISION)
+            return AnswerResult(marker, True)
     labels = list(getattr(item, "labels", None) or ())
     if iface.NEEDS_DECISION not in labels:
         raise Refused(f"{repo}#{number}: no {iface.NEEDS_DECISION} label, nothing to do")
@@ -162,5 +200,6 @@ def answer(
         number,
         comment_body(marker=marker, chosen=chosen, option=option, total=total, note=note),
     )
-    tracker.remove_label(tracker_repo, number, iface.NEEDS_DECISION)
+    if not discuss:
+        tracker.remove_label(tracker_repo, number, iface.NEEDS_DECISION)
     return AnswerResult(marker, False)

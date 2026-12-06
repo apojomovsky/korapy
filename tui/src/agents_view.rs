@@ -199,9 +199,13 @@ pub struct AgentLine {
     pub last_seen: Option<f64>,
     /// The `RUNNING` word, `?` with no reading.
     pub running: String,
-    /// The server's running-long verdict for this row (schema 13):
-    /// true marks the `RUNNING` cell and the detail clause, and the
-    /// TUI never derives it itself.
+    /// The server's running-long verdict for this row (schema 13),
+    /// read verbatim: the TUI never derives the verdict itself. For
+    /// a live row only, true marks the `RUNNING` cell and the detail
+    /// clause; on an ended, failed or lost row the stale verdict
+    /// marks nothing. The header tally reads `agents_summary.long`
+    /// when the snapshot carries it and falls back to counting live
+    /// rows with the verdict on older schemas.
     pub long: bool,
     /// The typical run time in seconds for this project's role
     /// (schema 13), when the server sends one.
@@ -569,8 +573,9 @@ fn summary_longs(snapshot: &Snapshot) -> Option<u64> {
 
 /// The header counts line: `3 of 6 slots | 2 workers, 1 reviewer
 /// | proj-a 1, proj-b 1`. Roles lead sorted by count then name,
-/// projects follow the same order. The TUI counts nothing itself:
-/// roles come from `agents_summary.by_role`, projects from
+/// projects follow the same order. The TUI counts nothing itself
+/// except the old-schema running-long backstop below: roles come
+/// from `agents_summary.by_role`, projects from
 /// `capacity.by_project`, the leading total sums the role counts,
 /// the running-long clause reads `agents_summary.long`, and the cap
 /// reads `capacity.total_cap`. A part the snapshot does

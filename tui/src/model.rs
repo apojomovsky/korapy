@@ -373,6 +373,11 @@ pub struct NeedsYouItem {
     /// options past the sixth): empty when the block parsed clean.
     #[serde(default)]
     pub options_problems: Vec<String>,
+    /// The ticket's label names in row order (new in schema 14):
+    /// the answer flow reads them for the risky-label confirm
+    /// screen. Absent on older schemas.
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// The `needs_you` section: items plus the verdict.
