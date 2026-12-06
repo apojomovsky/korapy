@@ -403,23 +403,26 @@ class SlotsSentence(unittest.TestCase):
 
 
 class ReservedTickAgreement(unittest.TestCase):
-    """The reserved-share tick guard, pinned where the one resolver lives.
+    """The one tick resolver feeds the sentence, the payload and the bars.
 
-    `_tick_drawable` in `korapy.limits` drives the slots sentence's tick
-    suffix while the shipped slots card draws each bar's tick from the
-    payload's `cpu_tick`/`mem_tick`. The sentence promises a tick exactly
-    when a payload tick is present: finite non-negative shares over a
-    positive total on either bar. The matrix below pins that guard
-    behavior row by row; the live parity contract is
-    `test_tick_sentence_matches_the_payload_ticks` plus
-    `test_no_second_tick_predicate_in_js`.
+    `_slot_ticks` in `korapy.limits` is the single resolver: the slots
+    sentence's tick suffix, the `cpu_tick`/`mem_tick` payload fields and
+    (through the payload) each bar's tick all read it. The sentence
+    promises a tick exactly when a bar draws one: finite non-negative
+    shares over a positive total on either bar. Every row of one shared
+    matrix runs through the drawable predicate and the payload ticks,
+    so a later edit that re-guards, caps or rescales one reader only
+    fails here.
     """
 
-    #: One matrix for the guard behavior: each row is
+    #: One shared matrix for the resolver and its readers: each row is
     #: `(cpu_m, ncpu, memory_mb, mem_total_mb, drawable)`. The
     #: over-committed row is the ticket's own divergence example: the
-    #: share runs past 100% and the tick still draws, so a cap
-    #: (`part > whole`) fails here.
+    #: share runs past 100% and the resolver still draws, so a
+    #: one-sided cap (`part > whole` on one reader only) fails here.
+    #: The overflow row pins scale-then-validate: `ncpu * 1000`
+    #: overflows to infinity, which reads as no whole and draws no
+    #: tick even though the raw `ncpu` is positive.
     MATRIX = (
         (1600, 4, 1000, 7812.5, True),
         (1600, 4, None, 7812.5, True),
@@ -445,6 +448,7 @@ class ReservedTickAgreement(unittest.TestCase):
         (1600, -4, None, 7812.5, False),
         (1600, "4", None, 7812.5, False),
         (float("nan"), 4, 1000, 7812.5, True),
+        (1600, 1e308, None, 7812.5, False),
     )
 
     def drawable(self, cpu=None, ncpu=4, mem=None, total=7812.5):
@@ -464,6 +468,19 @@ class ReservedTickAgreement(unittest.TestCase):
         for cpu, ncpu, mem, total, expected in self.MATRIX:
             if not expected:
                 self.assertFalse(self.drawable(cpu, ncpu, mem, total), (cpu, ncpu, mem, total))
+
+    def test_payload_ticks_agree_over_the_shared_matrix(self):
+        for cpu, ncpu, mem, total, expected in self.MATRIX:
+            row = (cpu, ncpu, mem, total)
+            ticks = limits._slot_ticks(
+                {
+                    "pressure": {"ncpu": ncpu, "mem_total_mb": total},
+                    "charged": {"cpu_m": cpu, "memory_mb": mem},
+                }
+            )
+            drawable = ticks["cpu"] is not None or ticks["memory"] is not None
+            self.assertEqual(drawable, expected, row)
+            self.assertEqual(self.drawable(cpu, ncpu, mem, total), drawable, row)
 
     def test_unshaped_resources_draw_no_tick(self):
         for resources in (
