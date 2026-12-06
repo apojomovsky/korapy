@@ -816,18 +816,6 @@ fn popup_tabs(active: popup::PopupTab, ascii: bool) -> String {
     )
 }
 
-/// Whether a post is in flight for the ticket the popup shows: the
-/// chrome and the pinned lines say sending instead of sitting on the
-/// stale confirm words. One helper, so the two never disagree.
-fn answer_sending_for(app: &App, pop: &popup::Popup) -> bool {
-    let shown = popup::popup_item(app.snapshot.as_ref(), pop).and_then(|item| item.ref_);
-    app.answer_inflight.as_ref().is_some_and(|pending| {
-        shown
-            .as_deref()
-            .is_some_and(|reference| reference == pending.reference)
-    })
-}
-
 /// The popup title, tabs and bottom keys for one popup.
 fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
     let pop = match app.popup.as_ref() {

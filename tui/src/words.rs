@@ -117,23 +117,6 @@ pub fn age_old(age_s: u64) -> String {
     format!("{age_s} s ago")
 }
 
-/// An age noun without `ago` (`40 s`, `5 m`, `2 h`, `28 d`): the
-/// stale-data refusal reads `data is ... old`, so the phrase must
-/// never carry `ago`. Large ages collapse to minutes, hours and
-/// days like the table AGE column does.
-pub fn age_noun(age_s: u64) -> String {
-    if age_s < 60 {
-        return format!("{age_s} s");
-    }
-    if age_s / 60 < 60 {
-        return format!("{} m", age_s / 60);
-    }
-    if age_s / 3600 < 48 {
-        return format!("{} h", age_s / 3600);
-    }
-    format!("{} d", age_s / 86_400)
-}
-
 /// The kept-query word when a `/` query matches nothing.
 pub const NO_MATCHES: &str = "no matches";
 
@@ -1561,11 +1544,6 @@ mod tests {
             "Cannot reach the server; showing data from 40 s ago."
         );
         assert_eq!(age_old(40), "40 s ago");
-        assert_eq!(age_noun(4), "4 s");
-        assert_eq!(age_noun(40), "40 s");
-        assert_eq!(age_noun(300), "5 m");
-        assert_eq!(age_noun(7200), "2 h");
-        assert_eq!(age_noun(2462229), "28 d");
         assert_eq!(
             waiting_line("127.0.0.1:8420"),
             "no snapshot yet (trying 127.0.0.1:8420)"
