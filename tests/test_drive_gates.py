@@ -633,7 +633,9 @@ class LoadGateTest(unittest.TestCase):
 
     The load skip reports like any other refusal, so `drive --plan`
     and the pass summary name it; resumes and fixes are never gated by
-    it, and unknown load never blocks.
+    it. Unknown load never blocks below the blind-pass limit, then
+    refuses like any other load gate, so a dead sensor cannot wedge
+    the fleet open forever.
     """
 
     def test_a_quiet_host_starts(self):
@@ -680,6 +682,56 @@ class LoadGateTest(unittest.TestCase):
     def test_unknown_load_never_blocks(self):
         gated = gate(entry(), load_per_cpu=None, max_load_factor=1.2)
         self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+    def test_a_short_blind_run_starts(self):
+        gated = gate(entry(), load_per_cpu=None, max_load_factor=1.2, unknown_passes=2)
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+    def test_a_blind_run_past_the_limit_skips_like_a_hot_host(self):
+        gated = gate(
+            entry(),
+            load_per_cpu=None,
+            max_load_factor=1.2,
+            unknown_passes=3,
+            max_unknown_passes=3,
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+        self.assertIn("app#7", gated.reason)
+        self.assertIn("unreadable for 3 consecutive passes", gated.reason)
+
+    def test_a_blind_run_past_the_limit_skips_research_too(self):
+        gated = gate(
+            entry(kind="research"),
+            load_per_cpu=None,
+            max_load_factor=1.2,
+            unknown_passes=3,
+            max_unknown_passes=3,
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+
+    def test_a_blind_run_past_the_limit_still_resumes_and_fixes(self):
+        held = row(agent="drive-host-1-x")
+        for kind in ("resume", "fix"):
+            with self.subTest(kind=kind):
+                gated = gate(
+                    entry(kind=kind, row_=held),
+                    load_per_cpu=None,
+                    max_load_factor=1.2,
+                    unknown_passes=3,
+                    max_unknown_passes=3,
+                    live=frozenset({("blue", "app", 7)}),
+                )
+                self.assertNotEqual(gated.code, "load")
+
+    def test_a_blind_holderless_resume_routes_to_a_fresh_start_and_waits(self):
+        gated = gate(
+            entry(kind="resume"),
+            load_per_cpu=None,
+            max_load_factor=1.2,
+            unknown_passes=3,
+            max_unknown_passes=3,
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
 
     def test_an_unusable_factor_is_a_configuration_error(self):
         with self.assertRaises(admission.LimitsError):
@@ -2439,6 +2491,60 @@ class WorkerResumeStateTest(unittest.TestCase):
         self.assertEqual(drive.worker_limit(0, 9), 0)
         for bad in (True, False, "3", 3.0, None):
             self.assertEqual(drive.worker_limit(bad, 9), 9)
+
+
+class BlindStreakTest(unittest.TestCase):
+    """The consecutive-blind-load count the load gate fails closed on.
+
+    Pure step over the prior count and the fresh reading, plus the
+    once-a-pass state file beside the other drive state: a readable
+    load clears the run, a blind one extends it, and a missing or
+    broken counter reads as no run, so the count self-heals on the
+    next recorded pass.
+    """
+
+    def test_a_reading_clears_the_run(self):
+        self.assertEqual(drive.next_unknown_streak(2, 0.4), 0)
+        self.assertEqual(drive.next_unknown_streak(0, 0.4), 0)
+
+    def test_a_blind_reading_extends_the_run(self):
+        self.assertEqual(drive.next_unknown_streak(0, None), 1)
+        self.assertEqual(drive.next_unknown_streak(2, None), 3)
+
+    def test_an_unusable_prior_count_starts_a_new_run(self):
+        for bad in (True, "2", 2.0, -1, None):
+            with self.subTest(prior=bad):
+                self.assertEqual(drive.next_unknown_streak(bad, None), 1)
+
+    def test_state_round_trips_through_a_file(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-load-unknown-") as tmp:
+            path = os.path.join(tmp, "streak.json")
+            drive.save_unknown_streak(path, 2)
+            self.assertEqual(drive.load_unknown_streak(path), 2)
+
+    def test_a_missing_or_corrupt_file_reads_no_run(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-load-unknown-") as tmp:
+            missing = os.path.join(tmp, "missing.json")
+            self.assertEqual(drive.load_unknown_streak(missing), 0)
+            corrupt = os.path.join(tmp, "corrupt.json")
+            with open(corrupt, "w", encoding="utf-8") as handle:
+                handle.write("not json")
+            self.assertEqual(drive.load_unknown_streak(corrupt), 0)
+
+    def test_an_unusable_file_reads_no_run(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-load-unknown-") as tmp:
+            for bad in ('"streak"', "[1]", '{"unknown_passes": true}', '{"unknown_passes": -1}'):
+                path = os.path.join(tmp, "streak.json")
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(bad)
+                with self.subTest(doc=bad):
+                    self.assertEqual(drive.load_unknown_streak(path), 0)
+
+    def test_the_streak_path_is_the_only_join(self):
+        self.assertEqual(
+            drive.unknown_streak_path(),
+            os.path.join(drive.paths.state_dir(), drive.UNKNOWN_STREAK_NAME),
+        )
 
 
 class ReviewCommitReadyTest(unittest.TestCase):
