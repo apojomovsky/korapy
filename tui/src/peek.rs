@@ -13,6 +13,7 @@ use crate::app::{App, Effect};
 use crate::client::ClientError;
 use crate::keys::Action;
 use crate::model::{AgentRow, PeekDoc, Snapshot};
+use crate::popup::TAIL_SCROLL;
 
 /// Debounce: a new selection must rest this long before a follow
 /// fetch fires, so rapid `j`/`k` motion costs one call, not one per
@@ -451,7 +452,7 @@ pub fn refollow(state: &mut PeekState) {
 /// the park; fetches and invalidation spend it too.
 pub fn goto_tail(state: &mut PeekState, body_len: usize, visible_body: usize) {
     state.want_tail = true;
-    state.scroll = usize::MAX;
+    state.scroll = TAIL_SCROLL;
     // The tail shows every entry, so the `new` marks spend: the
     // reader stands on the live end.
     state.fresh = 0;
@@ -481,7 +482,7 @@ pub fn on_fetched(
                 // `G` after a retarget reaches the new tail. A held
                 // (paused) pane still opens at the top.
                 if state.want_tail || state.following {
-                    state.scroll = usize::MAX;
+                    state.scroll = TAIL_SCROLL;
                 } else {
                     state.scroll = 0;
                 }
@@ -490,18 +491,25 @@ pub fn on_fetched(
                 // A refresh grows the `new` count by the entries that
                 // arrived since the last fetch: the new document's
                 // entries after the old document's newest entry
-                // (matched on stamp, kind and text), so the layout
-                // marks them. The count is in entries, never rows:
-                // wrapping never moves a mark. The server always
-                // sends the newest window, so a full window never
-                // grows: counting lengths would mark nothing while
-                // old entries drop out and new ones arrive unmarked.
+                // (matched on stamp, kind and head text), so the
+                // layout marks them. The count is in entries, never
+                // rows: wrapping never moves a mark. The match reads
+                // the head only because the server demotes an older
+                // multi-row entry from head plus body to head plus
+                // count: full texts would miss the re-sent anchor and
+                // mark the whole window. The server always sends the
+                // newest window, so a full window never grows:
+                // counting lengths would mark nothing while old
+                // entries drop out and new ones arrive unmarked.
                 // When the old newest entry is gone (more arrived
                 // than the window holds), every entry is new.
                 let old_entries = state.doc.as_ref().map(entries_for).unwrap_or_default();
                 let new_entries = entries_for(&doc);
                 let arrived = match old_entries.last() {
-                    Some(anchor) => match new_entries.iter().rposition(|entry| entry == anchor) {
+                    Some(anchor) => match new_entries
+                        .iter()
+                        .rposition(|entry| entry.same_head(anchor))
+                    {
                         Some(pos) => new_entries.len().saturating_sub(pos + 1),
                         None => new_entries.len(),
                     },
@@ -738,14 +746,27 @@ pub fn wall_time(at: &str) -> Option<String> {
 /// One laid-out entry: consecutive document lines folded together.
 /// Folding lines sharing one stamp read as one entry (the stream
 /// folds them, the popup unfolds them); every other line stands
-/// alone. Entries compare by value (stamp, kind, text), so a refresh
-/// can anchor the old document's newest entry in the new one and
-/// mark only what arrived after it.
+/// alone. A refresh anchors the old document's newest entry in the
+/// new one on [`Entry::same_head`] and marks only what arrived after
+/// it.
 #[derive(Debug, PartialEq, Eq)]
 struct Entry {
     kind: String,
     at: String,
     texts: Vec<String>,
+}
+
+impl Entry {
+    /// Whether two entries open the same head: one stamp, one kind,
+    /// one head text. The serve side demotes an older multi-row
+    /// entry from head plus body to head plus count once a newer
+    /// multi-row entry arrives, so the old newest entry's full texts
+    /// never equal its re-sent self while its head still does; one
+    /// stamp still names one record, so the head match anchors the
+    /// same entry, never a lookalike.
+    fn same_head(&self, other: &Entry) -> bool {
+        self.at == other.at && self.kind == other.kind && self.texts.first() == other.texts.first()
+    }
 }
 
 /// Fold one peek document into entries: consecutive folding lines
@@ -1419,7 +1440,7 @@ pub fn render_following_rows(
         )]];
     }
     let body = body_rows(state, snapshot, width, ascii, fold);
-    // A parked tail offset (`usize::MAX`: a `G`, or a following
+    // A parked tail offset (`TAIL_SCROLL`: a `G`, or a following
     // retarget still holding its fetch offset) reads the whole
     // document from the top: the popup box windows the tail itself
     // and the pane paths window into their own rows, so slicing
@@ -1577,7 +1598,7 @@ pub fn on_action(
             // Retargeting (or holding) is the worker's job: it sees
             // the resolved target change on its next tick.
             if current != state.shown.as_ref() {
-                state.scroll = usize::MAX;
+                state.scroll = TAIL_SCROLL;
                 state.want_tail = false;
             }
             Vec::new()
@@ -1827,8 +1848,7 @@ mod tests {
         on_action(&mut state, Action::PeekFollow, Some(&other), 0);
         assert!(state.following);
         assert_eq!(
-            state.scroll,
-            usize::MAX,
+            state.scroll, TAIL_SCROLL,
             "a changed target opens at the tail while following"
         );
     }
@@ -2378,7 +2398,7 @@ mod tests {
         // document) pins the offset at zero.
         for len in 0..=60usize {
             for visible in [0usize, 1, 2, 5, 11, 21, 40] {
-                let end = clamp_visible(usize::MAX, len, visible);
+                let end = clamp_visible(TAIL_SCROLL, len, visible);
                 assert_eq!(
                     end,
                     len.saturating_sub(visible),
@@ -2421,7 +2441,7 @@ mod tests {
                 state.doc = Some(ready_doc(&refs));
                 let rows = laid_len(&state, 80);
                 assert_eq!(rows, 2 * len - 1, "len={len}: rules separate the entries");
-                state.scroll = usize::MAX;
+                state.scroll = TAIL_SCROLL;
                 let shown = render_windowed(&state, None, 80, false, visible);
                 let want = visible.min(1 + rows);
                 assert_eq!(
@@ -2667,8 +2687,7 @@ mod tests {
             Some(&other),
         );
         assert_eq!(
-            state.scroll,
-            usize::MAX,
+            state.scroll, TAIL_SCROLL,
             "a plain retarget opens at the tail while following"
         );
         assert!(state.following, "a retarget stays following until a scroll");
@@ -2692,7 +2711,7 @@ mod tests {
         long.doc = Some(ready_doc(&[
             "one", "two", "three", "four", "five", "six", "seven", "eight",
         ]));
-        long.scroll = usize::MAX;
+        long.scroll = TAIL_SCROLL;
         let windowed = render_windowed(&long, None, 120, false, 4);
         assert!(
             windowed[0].contains("(following)"),
@@ -2707,7 +2726,7 @@ mod tests {
 
     #[test]
     fn a_parked_tail_offset_reads_the_whole_document() {
-        // A following retarget parks `usize::MAX` until its fetch
+        // A following retarget parks `TAIL_SCROLL` until its fetch
         // lands: the unwindowed rows must read the whole document
         // from the top (the popup box windows the tail itself),
         // never an empty title-only pane. A real offset still
@@ -2729,8 +2748,7 @@ mod tests {
             Some(&other),
         );
         assert_eq!(
-            state.scroll,
-            usize::MAX,
+            state.scroll, TAIL_SCROLL,
             "a following retarget parks the tail offset"
         );
         let rows = super::render_following_rows(&state, None, 80, false, true, false);
@@ -4274,7 +4292,7 @@ mod tests {
         // a full 40-entry window never grows: two entries arriving
         // push two old ones out and the length count stays 0. The
         // entries after the old newest entry (matched on stamp, kind
-        // and text) still mark, both of them.
+        // and head text) still mark, both of them.
         let line = |n: usize| PeekLine {
             at: format!("19:40:{n:02}"),
             kind: String::new(),
@@ -4324,6 +4342,107 @@ mod tests {
         assert!(
             marked[1].contains("entry 41"),
             "the newest arrival marks, got {marked:?}"
+        );
+    }
+
+    #[test]
+    fn a_demoted_entry_still_anchors_the_arrivals() {
+        // The serve side demotes an older multi-row entry from head
+        // plus body to head plus count once a newer multi-row entry
+        // arrives, so the old newest entry's full texts never equal
+        // its re-sent self: anchoring on the whole entry would mark
+        // every entry in the window new. The stamp, kind and head
+        // text still match, so only the entries after it mark.
+        let shown = target();
+        let mut state = PeekState::default();
+        let check_head = "make check 2>&1 | tail -25";
+        let lint_head = "make lint 2>&1 | tail -5";
+        let mut old_lines = vec![
+            PeekLine {
+                at: "19:40:58".to_string(),
+                kind: String::new(),
+                text: "working late".to_string(),
+            },
+            PeekLine {
+                at: "19:41:00".to_string(),
+                kind: "bash".to_string(),
+                text: check_head.to_string(),
+            },
+        ];
+        for n in 0..8 {
+            old_lines.push(PeekLine {
+                at: "19:41:00".to_string(),
+                kind: "bash".to_string(),
+                text: format!("check output line {n}"),
+            });
+        }
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: old_lines,
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 0);
+        let mut new_lines = vec![
+            PeekLine {
+                at: "19:40:58".to_string(),
+                kind: String::new(),
+                text: "working late".to_string(),
+            },
+            PeekLine {
+                at: "19:41:00".to_string(),
+                kind: "bash".to_string(),
+                text: check_head.to_string(),
+            },
+            PeekLine {
+                at: "19:41:00".to_string(),
+                kind: "bash".to_string(),
+                text: "+8 lines".to_string(),
+            },
+            PeekLine {
+                at: "19:41:05".to_string(),
+                kind: "bash".to_string(),
+                text: lint_head.to_string(),
+            },
+        ];
+        for n in 0..2 {
+            new_lines.push(PeekLine {
+                at: "19:41:05".to_string(),
+                kind: "bash".to_string(),
+                text: format!("lint output line {n}"),
+            });
+        }
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: new_lines,
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 1, "only the lint entry arrived");
+        let rows = row_texts(
+            layout_rows(
+                state.doc.as_ref().expect("doc"),
+                80,
+                false,
+                state.fresh,
+                None,
+                true,
+            )
+            .0,
+        );
+        let marked: Vec<&String> = rows.iter().filter(|row| row.ends_with(" new")).collect();
+        assert_eq!(marked.len(), 1, "only the arrival marks, got {rows:?}");
+        assert!(
+            marked[0].contains("lint"),
+            "the arrival marks, got {marked:?}"
         );
     }
 

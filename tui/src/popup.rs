@@ -276,9 +276,9 @@ pub fn more_lines_mark(count: usize, ascii: bool) -> String {
     }
 }
 
-/// The parked tail offset: a popup scroll reading the newest rows,
-/// resolved against the drawn box at draw and key time (like the
-/// peek pane's own parked tail).
+/// The parked tail offset, shared with the peek pane: a scroll
+/// reading the newest rows, resolved against the drawn box at draw
+/// and key time.
 pub const TAIL_SCROLL: usize = usize::MAX;
 
 /// Resolve a popup scroll into a drawn box: a parked tail reads the
