@@ -173,7 +173,11 @@ commit and abort) before the stash pop, and the journal and the
 snapshot row record it as kept, trivially unchanged. A conflicting
 pop on any stashed path stops the merge-up as a precise task under
 the exit below, never a silent loss, so no uncommitted work is lost,
-per the proof-before-removal rule. Pops apply only when the pass
+per the proof-before-removal rule, and the journal and the snapshot
+row record it as `pop-conflict`, distinct from `kept`, `aborted` and
+`dirty-deferred`. On the kept path the committed merge stays while
+only the restore stops, so recording `kept` would hide the unrestored
+edits and the conflict. Pops apply only when the pass
 pushed a stash; a clean tree that never stashed pops nothing. A kept
 merge-up stays local until ship: pushing it now would spend a CI run
 per master move on every branch, and section 4 pushes the merged head
@@ -406,7 +410,8 @@ every ticket below: the radar and the integrator are all local git).
    check (type check plus affected tests), clean-tree proof or stash
    push before the merge with a stash pop after on every stashed path
    (kept, aborted, and no-op all restore the working tree; a
-   conflicting pop stops as a precise task under section 2),
+   conflicting pop stops as a precise task under section 2 with the
+   record `pop-conflict`),
    keep-or-abort with the branch head byte-identical and the working
    tree restored on abort, `dirty-deferred` only when the stash push
    itself fails (no merge started) versus `aborted` when a started
@@ -421,8 +426,10 @@ every ticket below: the radar and the integrator are all local git).
    trivially unchanged, dirty idle tree stashed then merged with the pop
    restoring the edits on the kept path and on the aborted path (head
    byte-identical, working tree restored), conflicting pop stops as a
-   precise task, failed stash push defers with no merge started and
-   records `dirty-deferred`. Cost:
+   precise task with the journal plus snapshot row asserting
+   `pop-conflict` (including on the kept path, where the committed
+   merge stays while only the restore stops), failed stash push
+   defers with no merge started and records `dirty-deferred`. Cost:
    one
    local merge per idle branch per default-tip move, zero GitHub
    calls.

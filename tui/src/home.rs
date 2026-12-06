@@ -9099,6 +9099,117 @@ mod tests {
     }
 
     #[test]
+    fn narrow_running_title_counts_the_fold_line_once() {
+        // Ticket 1698: narrow, folded, selection near the top with a
+        // starved cap that cuts the trailing fold line. The title
+        // marker must read the true hidden-row total, not one
+        // higher: the window counts whole line-pairs, so the single
+        // fold line never inflates above/below, and hidden_ended
+        // counts the ended rows beside them.
+        let doc = fixture_doc();
+        assert_eq!(ended_count(&doc), 1, "fixture carries one ended row");
+        let mut state = state_on_agents();
+        state.fold_ended = true;
+        let (rows, _) = agents_body(
+            &state,
+            &doc,
+            Some("agent-a9"),
+            fixture_now(&doc),
+            false,
+            true,
+        );
+        let (title, rows, _) = split_title(rows, None);
+        assert!(
+            title.starts_with(words::AGENTS_TITLE),
+            "split strips the title only, got {title:?}"
+        );
+        let ended = ended_count(&doc);
+        let fold_line = words::ended_line(ended);
+        assert_eq!(
+            rows.last().map(|(line, _)| line.as_str()),
+            Some(fold_line.as_str()),
+            "the fold line rides the windowed rows"
+        );
+        let visible = agent_rows(&doc, true).len();
+        // Every cap from starved to ample, cursor parked or on any
+        // agent row: the marker always reads the true total.
+        let cursors: Vec<Option<usize>> = std::iter::once(None)
+            .chain((0..visible).map(|k| Some(2 * k)))
+            .collect();
+        for cap in 0..=rows.len() + 2 {
+            for cursor in cursors.iter().copied() {
+                let (shown, above, below) = window_capped(&rows, cursor, cap, 2);
+                let fold_shown = usize::from(shown.iter().any(|(line, _)| line == &fold_line));
+                assert_eq!(
+                    (shown.len() - fold_shown) % 2,
+                    0,
+                    "pairs never split (cap {cap}, cursor {cursor:?})"
+                );
+                let shown_pairs = (shown.len() - fold_shown) / 2;
+                assert_eq!(
+                    above + below + ended,
+                    visible - shown_pairs + ended,
+                    "marker exact (cap {cap}, cursor {cursor:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_running_frame_names_the_true_hidden_total() {
+        // Ticket 1698 end to end: narrow folded frames name every
+        // hidden row in the Running-now title, and the count always
+        // matches the rows the frame actually drew.
+        let doc = fixture_doc();
+        let ended = ended_count(&doc);
+        assert_eq!(ended, 1, "fixture carries one ended row");
+        let visible = agent_rows(&doc, true).len();
+        let fold_line = words::ended_line(ended);
+        for height in [12u16, 13, 14, 15, 16, 18, 20] {
+            let mut state = state_on_agents();
+            state.fold_ended = true;
+            let frame = home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-a9"),
+                0,
+                crate::render::Outage::Live { read_s: None },
+                50,
+                height,
+                false,
+                &[],
+                "",
+                true,
+            );
+            if frame.agents_title.is_empty() {
+                continue;
+            }
+            let drawn = table_content_rows(&frame, TableTag::Agents);
+            let fold_drawn = drawn.iter().filter(|line| *line == &fold_line).count();
+            assert_eq!(
+                (drawn.len() - fold_drawn) % 2,
+                0,
+                "height {height}: pairs never split, drew {drawn:?}"
+            );
+            let hidden = visible - (drawn.len() - fold_drawn) / 2 + ended;
+            if hidden == 0 {
+                assert!(
+                    !frame.agents_title.contains('+'),
+                    "height {height}: a fitting list keeps a plain title, got {:?}",
+                    frame.agents_title
+                );
+            } else {
+                let marker = words::more_hidden(hidden);
+                assert!(
+                    frame.agents_title.contains(&marker),
+                    "height {height}: title {:?} names {marker:?}, drew {drawn:?}",
+                    frame.agents_title
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ages_mirror_the_web_words() {
         let now = Some(1_000_000.0);
         assert_eq!(format_age(None, now), "not reported");

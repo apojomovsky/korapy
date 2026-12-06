@@ -427,8 +427,25 @@ class TicketsSource(unittest.TestCase):
         self.assertNotIn("polls reset", comment)
 
     def test_source_pins_point_at_the_dom_harness_follow_up(self):
+        # The needle is built, never written, so this body holds no
+        # literal of its own: deleting every real pointer must fail.
+        needle = "#" + "1480"
         own = Path(__file__).read_text(encoding="utf-8")
-        self.assertIn("#1480", own)
+        docstring = own.split('"""', 2)[1]
+        self.assertIn(needle, docstring, "module docstring names the harness follow-up")
+        for name in (
+            "test_candidates_link_to_the_full_ref",
+            "test_failed_timeline_retries_on_the_next_poll",
+            "test_timeline_refetches_while_the_detail_stays_open",
+        ):
+            marker = "def " + name + "("
+            self.assertIn(marker, own, name)
+            start = own.index(marker)
+            tail = own[start:]
+            end = tail.find("\n    def ", 1)
+            if end == -1:
+                end = len(tail)
+            self.assertIn(needle, tail[:end], name)
 
     def test_unknown_stages_keep_a_visible_notice(self):
         app = next_text("app.js")
