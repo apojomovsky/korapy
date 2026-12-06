@@ -1150,9 +1150,9 @@ struct OscRead {
     stashed: Vec<u8>,
 }
 
-/// Read the OSC 11 reply with a 100 ms budget over the injected
-/// input: one byte at a time, stopping at the completed reply, at
-/// the timeout, or at the first byte that cannot continue one (a
+/// Read the OSC 11 reply with the [`theme::query_timeout`] budget over
+/// the injected input: one byte at a time, stopping at the completed
+/// reply, at the timeout, or at the first byte that cannot continue one (a
 /// mid-query keypress, decided by [`theme::osc11_continues`]). That
 /// byte and its same-burst tail are stashed, never appended: the
 /// query falls back to dark and the event loop still sees the
