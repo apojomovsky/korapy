@@ -227,7 +227,7 @@ class LedgerDocContent(unittest.TestCase):
                 self.assertIsNone(re.search(r"(?<!in )review \d", line))
 
     def test_the_strip_selector_catches_a_renamed_review_without_queued(self):
-        """Low 1448/1451: the pin keys on any STAGES word, never `queued`.
+        """Low 1448/1451/1691: the pin keys on any STAGES word, never `queued`.
 
         A strip line reading `working 1 │ review 2 │ fixing 0`
         renames the `in review` stage with no `queued` token; a
@@ -238,7 +238,10 @@ class LedgerDocContent(unittest.TestCase):
         stage-word rule must still reject the renamed one; a
         `queued`-keyed selector let the first escape, and the old
         `review` + pipe pin let the other two escape. Boxed table
-        rows mentioning review never count.
+        rows mentioning review never count, and a ruled line with
+        no STAGES word at all never counts either (Low 1691 pins
+        both branches on synthetic lines, never on live doc
+        content).
         """
         for evil in (
             "working 1 │ review 2 │ fixing 0",
@@ -250,16 +253,8 @@ class LedgerDocContent(unittest.TestCase):
         renamed = "working 1 │ review 2 │ fixing 0"
         self.assertNotIn("in review", renamed)
         self.assertIsNotNone(re.search(r"(?<!in )review \d", renamed))
-        boxed = next(
-            (
-                line
-                for line in self.text.splitlines()
-                if line.startswith(BORDER_OPENERS) and "review" in line
-            ),
-            None,
-        )
-        self.assertIsNotNone(boxed)
-        self.assertEqual(pipeline_strip_lines([boxed]), [])
+        self.assertEqual(pipeline_strip_lines(["foo 1 │ bar 2"]), [])
+        self.assertEqual(pipeline_strip_lines(["│ in review 1 │"]), [])
 
     def test_the_status_word_names_its_key(self):
         """Low 1431/1: the never-derive rule names the `status` key.
