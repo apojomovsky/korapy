@@ -982,8 +982,11 @@ class _State:
         created-time, pull-discovery and check-rollup caches, so a
         cold first view answers instantly with the forge-fed steps
         unknown (`partial` true) instead of blocking on the tracker
-        and forge seams. A partial answer triggers one background
-        refresh that fills the caches for the next poll.
+        and forge seams. The exception is a ticket no local source
+        knows, which costs one synchronous tracker read (never the
+        forge) to tell apart from an unknown ticket. A partial answer
+        triggers one background refresh that fills the caches for the
+        next poll.
         """
         if self.timeline_fn is not None:
             return self.timeline_fn(repo, number)

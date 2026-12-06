@@ -50,7 +50,10 @@ and no unit name, session path, claim host, absolute path or user
 name ever emitted. ``partial`` is true while a cold cache is still
 filling the forge-fed parts (created time, pull discovery, checks)
 in the background, so a first view answers instantly with those
-steps unknown instead of blocking.
+steps unknown instead of blocking. The exception is a ticket no
+local source knows: telling a tracker-only ticket from an unknown
+one costs one synchronous tracker read, so that first view waits
+out the tracker (never the forge) and still answers ``partial``.
 """
 
 import datetime
@@ -148,6 +151,31 @@ EVENT_KINDS = {
     "worker-resume": "resume",
     "give_up": "give-up",
 }
+
+#: Release causes the drive journals, one per release site: research
+#: hands the ticket back, orphan, stuck and worker-failed free a held
+#: claim, reviewed releases after handoff, takeover after a refused
+#: reprompt. Anything outside this vocabulary reads as absent, so a
+#: future free-text cause (a path, a holder, a reason sentence) never
+#: reaches the wire.
+RELEASE_CAUSES = (
+    "research",
+    "orphan",
+    "reviewed",
+    "stuck",
+    "takeover",
+    "worker-failed",
+)
+
+#: Worker-resume outcomes the drive journals: the failed-run
+#: vocabulary (`drive.WORKER_FAILURE_OUTCOMES`), the only outcomes a
+#: resume event carries. Anything else reads as absent.
+RESUME_OUTCOMES = ("failed", "timed-out")
+
+#: Start kinds the drive journals: the admission fresh kinds plus the
+#: resume, fix and review proceedings (`drive.SUMMARY_KINDS`).
+#: Anything else reads as a plain start.
+START_KINDS = admission.FRESH_KINDS + ("resume", "fix", "review")
 
 #: The pulls-listing budget for one timeline read: the drive pass's
 #: own cap vocabulary would pull ``drive`` (and its socket seam) into
@@ -340,6 +368,19 @@ def _step(key, state, detail="", at=None, approx=False, until=None, count=None):
     return row
 
 
+def _known(value, allowed):
+    """The journal token when it names a known token, else ``""``. Pure.
+
+    Structured journal fields are the drive's small enumerated
+    vocabulary, so anything outside the allowlist reads as absent: a
+    future free-text value (a path, a holder, a reason sentence)
+    never reaches an event or a step.
+    """
+    if isinstance(value, str) and value.strip() in allowed:
+        return value.strip()
+    return ""
+
+
 def _event_text(entry, table):
     """Display text for one journal entry: never raw prose. Pure.
 
@@ -349,28 +390,30 @@ def _event_text(entry, table):
     so echoing them would leak all three to the wire. Release,
     restart, resume and give-up rows are rebuilt from their structured
     fields (cause, outcome) so the holder id the event names never
-    reaches the wire. Anything unlisted reads as its event name, so a
-    new pass event never vanishes, but its payload never does.
+    reaches the wire. Codes, kinds, causes and outcomes render only
+    when they name a known token (`WAIT_CODES`, `START_KINDS`,
+    `RELEASE_CAUSES`, `RESUME_OUTCOMES`); anything else reads as the
+    bare shape, so a future free-text value never reaches the wire.
+    Anything unlisted reads as its event name, so a new pass event
+    never vanishes, but its payload never does.
     """
     event = entry.get("event")
     if event in ("skip", "waiting"):
-        code = entry.get("code")
-        if isinstance(code, str) and code.strip():
-            return _clean(f"wait: {code.strip()}")
-        return "wait"
+        code = _known(entry.get("code"), WAIT_CODES)
+        return _clean(f"wait: {code}") if code else "wait"
     if event == "start":
-        kind = entry.get("kind")
-        if isinstance(kind, str) and kind.strip() and kind.strip() != "start":
-            return _clean(f"started ({kind.strip()})")
+        kind = _known(entry.get("kind"), START_KINDS)
+        if kind and kind != "start":
+            return _clean(f"started ({kind})")
         return "started"
     if event == "release":
-        cause = entry.get("cause")
-        return _clean(f"claim released ({cause})" if cause else "claim released")
+        cause = _known(entry.get("cause"), RELEASE_CAUSES)
+        return _clean(f"claim released ({cause})") if cause else "claim released"
     if event == "restart":
         return "worker restarted"
     if event == "worker-resume":
-        outcome = entry.get("outcome")
-        return _clean(f"worker resumed after {outcome}" if outcome else "worker resumed")
+        outcome = _known(entry.get("outcome"), RESUME_OUTCOMES)
+        return _clean(f"worker resumed after {outcome}") if outcome else "worker resumed"
     if event == "give_up":
         return "gave up, claim released"
     return _clean(str(event or "event"))
@@ -464,7 +507,8 @@ def _waits(journal):
 
     Skip rows with one of the ``WAIT_CODES`` plus waiting rows (a
     stuck restart is a wait with no code); rows without a usable time
-    drop out, like the events.
+    drop out, like the events. Codes read through the same allowlist
+    as the events, so a free-text code never reaches a step detail.
     """
     waits = []
     for entry in journal or ():
@@ -474,11 +518,11 @@ def _waits(journal):
         if at is None:
             continue
         event = entry.get("event")
-        code = entry.get("code")
-        if event == "skip" and code in WAIT_CODES:
+        code = _known(entry.get("code"), WAIT_CODES)
+        if event == "skip" and code:
             waits.append((at, code))
         elif event == "waiting":
-            waits.append((at, code if isinstance(code, str) else ""))
+            waits.append((at, code))
     waits.sort()
     return waits
 
@@ -1487,11 +1531,15 @@ def assemble_bundle(
     caches without a new network read and reports ``partial`` while a
     background refresh is still filling them, so a cold first view
     answers instantly instead of blocking on the tracker and forge
-    seams. Unknown repos raise ``RepoUnknown`` and tickets no source
-    knows raise ``TicketUnknown``; a source failure degrades its
-    fields to unknown, never the whole bundle, except the board-missed
-    ticket whose tracker and pulls reads fail, which propagates for
-    the route's 500.
+    seams. The exception is a ticket no local source knows: telling
+    a tracker-only ticket from an unknown one costs one synchronous
+    tracker read (the forge stays untouched), so that cold view waits
+    out the tracker and still answers ``partial``. Unknown repos
+    raise ``RepoUnknown`` and tickets no source knows raise
+    ``TicketUnknown``; a source failure degrades its fields to
+    unknown, never the whole bundle, except the board-missed ticket
+    whose tracker and pulls reads fail, which propagates for the
+    route's 500.
     """
     if created_cache is None:
         created_cache = {}
