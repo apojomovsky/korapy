@@ -688,7 +688,9 @@
    "so_what": "Pacing is normal."
   },
   "slots": {
-   "so_what": "Room for 4 more agents. The tick is the share the loop reserved for its agents."
+   "so_what": "Room for 4 more agents. The tick is the share the loop reserved for its agents.",
+   "cpu_tick": 37.5,
+   "mem_tick": 39.321600000000004
   },
   "disk": {
    "so_what": "The state disk is 45% full."

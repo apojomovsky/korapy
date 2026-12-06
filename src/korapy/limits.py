@@ -165,19 +165,37 @@ def _slots_sentence(capacity, drive, resources):
 _RESERVED_TICK = "The tick is the share the loop reserved for its agents."
 
 
-def _tick_drawable(resources):
-    """Whether the CPU or memory bar carries a reserved-share tick."""
+def _reserved_share(charged, total):
+    """The reserved share as a percent, or None when it draws no tick.
+
+    The one tick resolver the slots card reads: a finite non-negative
+    share over a positive total draws, anything else reads as no tick.
+    """
+    part = _number(charged)
+    whole = _number(total)
+    if part is None or whole is None or whole <= 0 or part < 0:
+        return None
+    return (part / whole) * 100
+
+
+def _slot_ticks(resources):
+    """The tick behind each slots bar, None where no bar draws one."""
+    if not isinstance(resources, dict):
+        return {"cpu": None, "memory": None}
     pressure = resources.get("pressure")
     charged = resources.get("charged")
     if not isinstance(pressure, dict) or not isinstance(charged, dict):
-        return False
-    cpu = _number(charged.get("cpu_m"))
+        return {"cpu": None, "memory": None}
     ncpu = _number(pressure.get("ncpu"))
-    if cpu is not None and ncpu is not None and ncpu > 0 and cpu >= 0:
-        return True
-    memory = _number(charged.get("memory_mb"))
-    total = _number(pressure.get("mem_total_mb"))
-    return memory is not None and total is not None and total > 0 and memory >= 0
+    return {
+        "cpu": _reserved_share(charged.get("cpu_m"), ncpu * 1000 if ncpu is not None else None),
+        "memory": _reserved_share(charged.get("memory_mb"), pressure.get("mem_total_mb")),
+    }
+
+
+def _tick_drawable(resources):
+    """Whether the CPU or memory bar carries a reserved-share tick."""
+    return any(tick is not None for tick in _slot_ticks(resources).values())
 
 
 def _disk_label(row):
@@ -325,10 +343,15 @@ def build_section(
     the provider meters draw reads it back from here.
     """
     line = _low_pct(low_pct)
+    ticks = _slot_ticks(resources)
     return {
         "verdict": _waiting_chips(drive) + _old_data_chips(quota) + _held_chips(holds),
         "provider": {"so_what": _provider_sentence(quota, line), "low_pct": line},
         "github": {"so_what": _github_sentence(github)},
-        "slots": {"so_what": _slots_sentence(capacity, drive, resources)},
+        "slots": {
+            "so_what": _slots_sentence(capacity, drive, resources),
+            "cpu_tick": ticks["cpu"],
+            "mem_tick": ticks["memory"],
+        },
         "disk": {"so_what": _disk_sentence(disk)},
     }

@@ -421,7 +421,7 @@ class FullDocument(unittest.TestCase):
                     "github": {
                         "so_what": "No reading yet; the first GitHub call records the budget."
                     },
-                    "slots": {"so_what": None},
+                    "slots": {"so_what": None, "cpu_tick": None, "mem_tick": None},
                     "disk": {"so_what": "The state disk is 40% full."},
                 },
                 "resources": {
