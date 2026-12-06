@@ -307,7 +307,7 @@ class NextAgentSourceDiscipline(unittest.TestCase):
 
         app = next_text("app.js")
         agent = next_text("agent.js")
-        # One wording resolver in the shell: the pane's age words.
+        # The stamped lines share the pane's age words through stampAgo.
         # A stamped line quoting a second wording must fail here.
         self.assertNotIn("formatStampAge", app)
         self.assertNotIn("coexist by decision", app)
