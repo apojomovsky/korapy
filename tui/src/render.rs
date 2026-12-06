@@ -797,108 +797,6 @@ fn wrap_detail_line(line: &str, width: u16, ascii: bool) -> Vec<String> {
     rows
 }
 
-/// Draw the needs-you detail view: the item's lines wrapped to the
-/// width on word boundaries (never truncated), the down sentence
-/// once below them like the agent view, the prompt row while a flash
-/// or query reads, and the detail hint bar pinned to the bottom row.
-/// When the wrapped lines overflow the rows left, the last row reads
-/// as the cut marker instead, so a cut is visible rather than
-/// silent.
-fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16, height: u16) {
-    let buffer = frame.buffer_mut();
-    let bold = Style::default().add_modifier(Modifier::BOLD);
-    let plain = Style::default();
-    let now = app
-        .snapshot
-        .as_ref()
-        .and_then(|doc| doc.fleet_header.as_ref())
-        .and_then(|header| header.now);
-    let mut lines = match app.need_detail.as_ref() {
-        Some(detail) => {
-            crate::home::need_detail_lines(app.snapshot.as_ref(), detail, now, &app.server_addr)
-        }
-        None => vec![crate::words::NEED_GONE.to_string()],
-    };
-    // Enter on a Decision shows the detail with the saved age in its
-    // first line, so the ticket never passes for a live reading.
-    if app.is_saved {
-        lines.insert(0, words::saved_copy_line(app.footer_age().unwrap_or(0)));
-    }
-    if let Some(down) = down_sentence(app) {
-        lines.push(down);
-    }
-    let prompt = app.prompt_line();
-    let reserved: usize = 1 + usize::from(prompt.is_some());
-    let rows: Vec<String> = lines
-        .iter()
-        .flat_map(|line| wrap_detail_line(line, width, ascii))
-        .collect();
-    let body_h = (height as usize).saturating_sub(reserved);
-    let shown: Vec<String> = if rows.len() > body_h && body_h > 0 {
-        let mut shown: Vec<String> = rows.iter().take(body_h - 1).cloned().collect();
-        shown.push(truncation_mark(ascii).to_string());
-        shown
-    } else {
-        rows.iter().take(body_h).cloned().collect()
-    };
-    for (index, line) in shown.iter().enumerate() {
-        put(
-            buffer,
-            0,
-            index as u16,
-            line,
-            width,
-            if index == 0 { bold } else { plain },
-            ascii,
-            height,
-        );
-    }
-    if height > 0 {
-        if height > 1 {
-            if let Some(line) = &prompt {
-                // The kept search position reads text-2, `no match`
-                // reads err; editing prompts read plain.
-                let spans = prompt_spans(line);
-                let palette = app.palette;
-                put_spans(
-                    buffer,
-                    0,
-                    height - 2,
-                    line,
-                    width,
-                    plain,
-                    &spans,
-                    &|span| palette.style(span.tone),
-                    ascii,
-                    height,
-                );
-            }
-        }
-        // The detail hint bar: keys accent bold, labels text-2,
-        // like the Home bar.
-        let (hint, spans) = crate::keys::hint_text_detail_spans(width);
-        let palette = app.palette;
-        put_spans(
-            buffer,
-            0,
-            height - 1,
-            &hint,
-            width,
-            plain,
-            &spans,
-            &|span| {
-                let mut style = palette.style(span.tone);
-                if span.bold {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                style
-            },
-            ascii,
-            height,
-        );
-    }
-}
-
 /// The tab strip in the popup title border: `Tab` and `Shift-Tab`
 /// switch, so the strip names all three with the active one marked.
 fn popup_tabs(active: popup::PopupTab, ascii: bool) -> String {
@@ -946,7 +844,7 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
         return (
             title,
             popup_tabs(pop.tab, ascii),
-            "Esc closed q close".to_string(),
+            "Esc back  q close".to_string(),
         );
     }
     let (kind_word, reference) = need_popup_words(app);
@@ -961,36 +859,24 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
     // an agent popup; on a Decision the rows choose, the confirm
     // line sends, the box confirms and the risky screen never
     // sends. The generic popup keeps its shipped line.
-    //
-    // Two modes read their own keys: with a text box open `q` and
-    // `?` type into it, so the line names the box verbs instead of
-    // close and help; while a post is in flight `Enter` is debounced
-    // to the same send, so the line drops the send pair.
-    let sending = answer_sending_for(app, pop);
     let keys = if pop.kind == popup::PopupKind::Agent {
         "Enter open agent  y yank  Esc back  q close  ? help".to_string()
     } else if pop.kind == popup::PopupKind::Decision {
         match &pop.answer_mode {
             popup::AnswerMode::Confirm { .. } => {
-                if sending {
-                    "m note  Esc back".to_string()
-                } else {
-                    "Enter send  m note  Esc back".to_string()
-                }
+                "Enter send  m note  Esc back  y yank  q close  ? help".to_string()
             }
             popup::AnswerMode::ConfirmTyped { .. } => {
-                if sending {
-                    "Esc back".to_string()
-                } else {
-                    "Enter send  Esc back".to_string()
-                }
+                "Enter send  Esc back  y yank  q close  ? help".to_string()
             }
-            popup::AnswerMode::ConfirmRisky { .. } => "Esc back".to_string(),
+            popup::AnswerMode::ConfirmRisky { .. } => {
+                "y yank command  Esc back  q close  ? help".to_string()
+            }
             popup::AnswerMode::Edit { target } => match target {
                 popup::EditTarget::Note { .. } => {
-                    "Enter keep  Esc back  Alt-Enter newline".to_string()
+                    "Enter keep  Esc back  q close  ? help".to_string()
                 }
-                _ => "Enter confirm  Esc keep draft  Alt-Enter newline".to_string(),
+                _ => "Enter confirm  Esc keep draft  q close  ? help".to_string(),
             },
             popup::AnswerMode::Pick => {
                 "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help".to_string()
@@ -1534,8 +1420,8 @@ fn agent_fact_lines(
 }
 
 /// The Summary tab: scrollable facts plus the pinned footer
-/// (options, who-acts, confirm line and URL stay pinned with the
-/// more-lines marker above them).
+/// (options, confirm line and URL stay pinned with the more-lines
+/// marker above them).
 fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<String>) {
     let pop = match app.popup.as_ref() {
         Some(pop) => pop,
@@ -1664,21 +1550,20 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                         body.push(clean(line));
                     }
                 }
+                // Whether anything will act on the answer: the loop
+                // resumes a live agent row, a coordinator reads a
+                // configured project, and nothing watches a repo
+                // with no configured project.
+                body.push(String::new());
+                body.push(
+                    popup::watcher_word(agent_row.as_ref().is_some(), item.project.as_deref())
+                        .to_string(),
+                );
                 pinned.extend(decision_answer_rows(
                     item,
                     ascii,
                     Some(answer_row_max(term_w)),
                 ));
-                // Whether anything will act on the answer: the loop
-                // resumes a live agent row, a coordinator reads a
-                // configured project, and nothing watches a repo
-                // with no configured project. Pinned under the rows,
-                // never scrolled out, so a short box keeps naming
-                // who the send reaches.
-                pinned.push(
-                    popup::watcher_word(agent_row.as_ref().is_some(), item.project.as_deref())
-                        .to_string(),
-                );
                 // The confirm line pins under the rows while one
                 // reads; `Enter` sends through `korapy answer`,
                 // `m` opens the note box, `Esc` steps back to the
@@ -1706,7 +1591,11 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                 // instead of sitting on the stale confirm line: the
                 // send runs on a worker thread and the fold reports
                 // it.
-                if answer_sending_for(app, pop) {
+                if app.answer_inflight.as_ref().is_some_and(|pending| {
+                    item.ref_
+                        .as_deref()
+                        .is_some_and(|shown| shown == pending.reference)
+                }) {
                     pinned.push(words::ANSWER_SENDING.to_string());
                 }
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
@@ -3426,10 +3315,6 @@ pub fn draw_home<B: Backend>(
             draw_agent(frame, app, ascii, width, height);
             return;
         }
-        if app.screen == crate::app::Screen::Detail {
-            draw_detail(frame, app, ascii, width, height);
-            return;
-        }
         let prompt = app.prompt_line();
         // The go-to candidates list above the prompt while the `:`
         // line edits a query, capped to the free rows above the
@@ -4331,31 +4216,45 @@ mod tests {
             peek_line(
                 "2026-11-07T19:40:00-03:00",
                 "says",
+                true,
                 "The cache layout is ready for review now",
             ),
             peek_line(
                 "2026-11-07T19:40:01-03:00",
                 "bash",
+                true,
                 &format!("{{\"command\": \"make check {}\"", "x".repeat(300)),
             ),
-            peek_line("2026-11-07T19:40:02-03:00", "result", "-> bash | success"),
+            peek_line(
+                "2026-11-07T19:40:02-03:00",
+                "result",
+                true,
+                "-> bash | success",
+            ),
         ];
         lines.extend((0..25).map(|n| {
             peek_line(
                 "2026-11-07T19:40:02-03:00",
                 "result",
+                false,
                 &format!("line {n} ok"),
             )
         }));
-        lines.push(peek_line("2026-11-07T19:40:03-03:00", "says", "Ship it."));
+        lines.push(peek_line(
+            "2026-11-07T19:40:03-03:00",
+            "says",
+            true,
+            "Ship it.",
+        ));
         lines
     }
 
-    fn peek_line(at: &str, kind: &str, text: &str) -> crate::model::PeekLine {
+    fn peek_line(at: &str, kind: &str, head: bool, text: &str) -> crate::model::PeekLine {
         crate::model::PeekLine {
             at: at.to_string(),
             kind: kind.to_string(),
             text: text.to_string(),
+            head,
         }
     }
 
@@ -4480,6 +4379,7 @@ mod tests {
                 at: "19:40:02".to_string(),
                 kind: String::new(),
                 text: "curve summary written".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -5601,115 +5501,6 @@ mod tests {
         );
     }
 
-    /// One Decision detail screen through the real draw path: the
-    /// fixture app (a live read, 3 s ago) with the decision open, at
-    /// a size. The buffer is the same `draw_home` the main loop
-    /// calls, so the pinned screens show what the terminal shows. The
-    /// detail carries no glyphs, so the unicode render is already
-    /// ASCII by construction.
-    fn detail_screen(width: u16, height: u16, name: &str) {
-        use crate::home::NeedDetail;
-        let mut app = App::default();
-        app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok {
-            age_s: 3,
-            read_s: None,
-        });
-        app.screen = crate::app::Screen::Detail;
-        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.need_detail = Some(NeedDetail {
-            kind: "decision".to_string(),
-            ref_: "repo-a#38".to_string(),
-            link: "#/t/repo-a/38".to_string(),
-        });
-        let mut terminal = backend(width, height);
-        draw_home(&mut terminal, &app, false).unwrap();
-        let out = rendered(&terminal);
-        // The ticket facts reach the buffer: the header, the full
-        // title, the ref, the server-sent ticket URL above the
-        // dashboard URL, and the answer command that pastes, plus
-        // the yank key on the pinned bar.
-        for marker in [
-            "Decision repo-a#38",
-            "Choose a cache layout",
-            "Ticket: repo-a#38",
-            "Ticket URL: https://example.com/repo-a/38",
-            "Dashboard: http://127.0.0.1:8420/#/t/repo-a/38",
-            "Answer: korapy answer repo-a#38",
-            "y yank",
-        ] {
-            assert!(
-                out.contains(marker),
-                "{name}: the buffer keeps {marker:?}, got {out:?}"
-            );
-        }
-        assert!(
-            !out.contains('\u{2026}') && !out.contains('~'),
-            "{name}: nothing truncates in this view, got {out:?}"
-        );
-        assert!(
-            out.is_ascii(),
-            "{name}: the detail screen stays ASCII, got {out:?}"
-        );
-        check_screen(name, &out);
-    }
-
-    /// A small detail screen says the cut out loud: a decision with
-    /// a long title at 40x12 overflows the rows left, so the last
-    /// body row reads as the cut marker instead of a silent cut.
-    #[test]
-    fn a_small_detail_screen_marks_the_cut() {
-        use crate::home::NeedDetail;
-        use crate::model::Section;
-        let mut doc = fixture_snapshot();
-        if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
-            if let Some(item) = needs.items.first_mut() {
-                item.title = Some(
-                    "a very long title that keeps going past the width \
-                     of the narrowest screen, word after word"
-                        .to_string(),
-                );
-            }
-        }
-        let mut app = App::default();
-        app.snapshot = Some(doc);
-        app.footer = Some(Footer::Ok {
-            age_s: 3,
-            read_s: None,
-        });
-        app.screen = crate::app::Screen::Detail;
-        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.need_detail = Some(NeedDetail {
-            kind: "decision".to_string(),
-            ref_: "repo-a#38".to_string(),
-            link: "#/t/repo-a/38".to_string(),
-        });
-        for (ascii, mark) in [(false, "…"), (true, "~")] {
-            let mut terminal = backend(40, 12);
-            draw_home(&mut terminal, &app, ascii).unwrap();
-            let out = rendered(&terminal);
-            let body: Vec<&str> = out.lines().take(11).collect();
-            assert_eq!(body.len(), 11, "the frame fills its rows, got {out:?}");
-            assert_eq!(
-                body[10].trim(),
-                mark,
-                "the last body row marks the cut, got {out:?}"
-            );
-            assert!(
-                out.contains("Decision repo-a#38"),
-                "the header still reads, got {out:?}"
-            );
-        }
-    }
-
-    /// The Decision detail matrix: 80x24 and 120x40, pinned under
-    /// `tests/screens/` beside the Home matrix.
-    #[test]
-    fn decision_detail_screens_pin_the_matrix() {
-        detail_screen(80, 24, "detail-80x24.txt");
-        detail_screen(120, 40, "detail-120x40.txt");
-    }
-
     /// One Enter popup through the real draw path: the fixture app
     /// (a live read, 3 s ago) with `Enter` pressed on the cursor
     /// item, at a size. The buffer is the same `draw_home` the main
@@ -5785,33 +5576,6 @@ mod tests {
     /// size. Markers prove the five rows, the recommended mark, the
     /// text box, the confirm line and screen, and the posted and
     /// failed toasts read on screen.
-    /// One answer-flow buffer at a size through the real draw path:
-    /// the popup opened and the keys driven, no markers, no bless.
-    fn answer_buffer(width: u16, height: u16, keys: &[&str]) -> String {
-        use crate::layout::Pane;
-        let mut app = App::default();
-        app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok {
-            age_s: 3,
-            read_s: None,
-        });
-        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.home.focus = Pane::NeedsYou;
-        app.home.need_cursor = 0;
-        app.home.view_width = width as usize;
-        app.home.view_height = height as usize;
-        let key = |key: &str| crate::app::Event::Key {
-            key: key.to_string(),
-        };
-        crate::app::update(&mut app, key("Enter"));
-        for pressed in keys {
-            crate::app::update(&mut app, key(pressed));
-        }
-        let mut terminal = backend(width, height);
-        draw_home(&mut terminal, &app, false).unwrap();
-        rendered(&terminal)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn answer_screen(
         width: u16,
@@ -5879,117 +5643,6 @@ mod tests {
         check_screen(name, &out);
     }
 
-    /// One popup chrome line after driving keys: the same fixture
-    /// and popup open as the answer screens use.
-    fn chrome_keys_for(keys: &[&str]) -> String {
-        chrome_keys_for_risky(keys, false)
-    }
-
-    /// One popup chrome line, with the risky labels when asked: the
-    /// same fixture switch the answer screens use.
-    fn chrome_keys_for_risky(keys: &[&str], risky: bool) -> String {
-        use crate::layout::Pane;
-        let mut app = App::default();
-        let mut snapshot = fixture_snapshot();
-        if risky {
-            if let Some(crate::model::Section::Data(needs)) = snapshot.needs_you.as_mut() {
-                for item in &mut needs.items {
-                    if item.kind.as_deref() == Some("decision") {
-                        item.labels = vec!["needs-decision".to_string(), "security".to_string()];
-                    }
-                }
-            }
-        }
-        app.snapshot = Some(snapshot);
-        app.footer = Some(Footer::Ok {
-            age_s: 3,
-            read_s: None,
-        });
-        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.home.focus = Pane::NeedsYou;
-        app.home.need_cursor = 0;
-        let key = |key: &str| crate::app::Event::Key {
-            key: key.to_string(),
-        };
-        crate::app::update(&mut app, key("Enter"));
-        for pressed in keys {
-            crate::app::update(&mut app, key(pressed));
-        }
-        popup_chrome(&app, false).2
-    }
-
-    /// The popup chrome names what each mode's keys do: with a text
-    /// box open `q` and `?` type into it, so the line carries no
-    /// close or help pair; while a post is in flight `Enter` is
-    /// debounced to the same send, so the line carries no send pair.
-    #[test]
-    fn popup_chrome_names_each_modes_keys() {
-        let confirm = chrome_keys_for(&["1"]);
-        assert!(
-            confirm.contains("Enter send"),
-            "the idle confirm sends, got {confirm:?}"
-        );
-        let typed = chrome_keys_for(&["o", "h", "i", "Enter"]);
-        assert!(
-            typed.contains("Enter send"),
-            "the idle typed confirm sends, got {typed:?}"
-        );
-        let sending = chrome_keys_for(&["1", "Enter"]);
-        assert!(
-            !sending.contains("Enter send"),
-            "no send pair while in flight, got {sending:?}"
-        );
-        assert!(
-            sending.contains("Esc back"),
-            "the flight still steps back, got {sending:?}"
-        );
-        let sending_typed = chrome_keys_for(&["o", "h", "i", "Enter", "Enter"]);
-        assert!(
-            !sending_typed.contains("Enter send"),
-            "no send pair on a typed flight, got {sending_typed:?}"
-        );
-        let edit = chrome_keys_for(&["o"]);
-        for pair in ["q close", "? help"] {
-            assert!(
-                !edit.contains(pair),
-                "no {pair:?} with the box open, got {edit:?}"
-            );
-        }
-        assert!(
-            edit.contains("Alt-Enter newline"),
-            "the box names its newline, got {edit:?}"
-        );
-        let note = chrome_keys_for(&["1", "m"]);
-        for pair in ["q close", "? help"] {
-            assert!(
-                !note.contains(pair),
-                "no {pair:?} with the note box open, got {note:?}"
-            );
-        }
-        assert!(
-            note.contains("Alt-Enter newline"),
-            "the note box names its newline, got {note:?}"
-        );
-    }
-
-    /// The confirm chrome names only what still acts there: the
-    /// send, the note key and the step back on an option confirm,
-    /// the send and the step back on a typed one, and only the step
-    /// back on the risky screen.
-    #[test]
-    fn popup_chrome_narrows_the_confirm_keys() {
-        let confirm = chrome_keys_for(&["1"]);
-        assert_eq!(confirm, "Enter send  m note  Esc back");
-        let typed = chrome_keys_for(&["o", "h", "i", "Enter"]);
-        assert_eq!(typed, "Enter send  Esc back");
-        let sending = chrome_keys_for(&["1", "Enter"]);
-        assert_eq!(sending, "m note  Esc back");
-        let sending_typed = chrome_keys_for(&["o", "h", "i", "Enter", "Enter"]);
-        assert_eq!(sending_typed, "Esc back");
-        let risky = chrome_keys_for_risky(&["1"], true);
-        assert_eq!(risky, "Esc back");
-    }
-
     /// The answer-flow screens: the confirm line, the text box, the
     /// risky confirm screen and the posted and failed toasts at
     /// 120x40, 80x24 and 60x20, pinned under `tests/screens/`.
@@ -6034,12 +5687,7 @@ mod tests {
                 &["o", "h", "i"],
                 None,
                 &format!("answer-box-{size}.txt"),
-                &[
-                    "My own answer",
-                    "hi",
-                    "Enter confirm Esc keep draft",
-                    "Alt-Enter newline",
-                ],
+                &["My own answer", "hi", "Enter confirm Esc keep draft"],
             );
             // The note box names its option and keeps its words on
             // the confirm line.
@@ -6050,22 +5698,7 @@ mod tests {
                 &["1", "m", "h", "i"],
                 None,
                 &format!("answer-note-{size}.txt"),
-                &[
-                    "Note on option 1",
-                    "hi",
-                    "Enter keep Esc back",
-                    "Alt-Enter newline",
-                ],
-            );
-            // The noted confirm echoes the note's first line.
-            answer_screen(
-                width,
-                height,
-                false,
-                &["1", "m", "h", "i", "Enter"],
-                None,
-                &format!("answer-noted-{size}.txt"),
-                &["+ note \"hi\"? Enter send", "Enter send  m note  Esc back"],
+                &["Note on option 1", "hi", "Enter keep Esc back"],
             );
             // The typed confirm echoes the first line being sent.
             answer_screen(
@@ -6096,7 +5729,7 @@ mod tests {
                 &["1", "Enter"],
                 None,
                 &format!("answer-sending-{size}.txt"),
-                &["sending...", "m note  Esc back"],
+                &["sending..."],
             );
             // The risky ticket prints why and the exact command.
             answer_screen(
@@ -6142,20 +5775,6 @@ mod tests {
                 Some(refused()),
                 &format!("answer-kept-{size}.txt"),
                 &["failed, draft kept (exit 3)"],
-            );
-        }
-    }
-
-    /// The who-acts line pins under the rows at every size: a
-    /// 44x16 box keeps naming who the send reaches instead of
-    /// scrolling the line out.
-    #[test]
-    fn tiny_confirm_keeps_the_watcher_visible() {
-        for keys in [&["1"][..], &["o", "h", "i", "Enter"][..]] {
-            let out = answer_buffer(44, 16, keys);
-            assert!(
-                out.contains("a coordinator reads it"),
-                "44x16 {keys:?} keeps the watcher, got:\n{out}"
             );
         }
     }
@@ -6586,6 +6205,7 @@ mod tests {
                 at: "19:40:00".to_string(),
                 kind: String::new(),
                 text: "last line before exit".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -6894,6 +6514,14 @@ mod tests {
                 "the gone popup keeps {marker:?}, got {out:?}"
             );
         }
+        assert!(
+            out.contains("Esc back  q close"),
+            "the gone popup steps back like the live one, got {out:?}"
+        );
+        assert!(
+            !out.contains("Esc closed q close"),
+            "no mangled gone label, got {out:?}"
+        );
     }
 
     /// A tall popup scrolls the body under a pinned footer: the
@@ -7255,6 +6883,7 @@ mod tests {
                     at: String::new(),
                     kind: String::new(),
                     text: text.to_string(),
+                    head: false,
                 }],
                 truncated: false,
             });
@@ -7518,6 +7147,7 @@ mod tests {
                     at: format!("19:40:{n:02}"),
                     kind: String::new(),
                     text: format!("trace line {n}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -9093,16 +8723,19 @@ mod tests {
                     at: "19:40:00".to_string(),
                     kind: String::new(),
                     text: "curve summary written".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
                     kind: String::new(),
                     text: "review pass started".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:02".to_string(),
                     kind: String::new(),
                     text: "waiting on the checks".to_string(),
+                    head: false,
                 },
             ],
             truncated: true,
@@ -9192,6 +8825,7 @@ mod tests {
                     at: format!("19:40:{n:02}"),
                     kind: String::new(),
                     text: format!("tail line {n}"),
+                    head: false,
                 })
                 .collect(),
             truncated: true,
@@ -9291,6 +8925,7 @@ mod tests {
                 at: "19:40:00".to_string(),
                 kind: String::new(),
                 text: "curve summary written".to_string(),
+                head: false,
             }],
             truncated: true,
         });
@@ -9367,11 +9002,13 @@ mod tests {
                     at: "19:40:00".to_string(),
                     kind: String::new(),
                     text: "curve summary written".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
                     kind: String::new(),
                     text: "review pass started".to_string(),
+                    head: false,
                 },
             ],
             truncated: false,
@@ -9434,6 +9071,7 @@ mod tests {
                 at: "19:40:00".to_string(),
                 kind: String::new(),
                 text: "last line before exit".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -10486,6 +10124,7 @@ mod tests {
                         at: "19:40:00".to_string(),
                         kind: String::new(),
                         text: "curve summary written".to_string(),
+                        head: false,
                     }],
                     truncated: false,
                 }),

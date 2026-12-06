@@ -31,8 +31,6 @@ pub enum Screen {
     Agents,
     /// The full-screen agent view for one agent id.
     Agent,
-    /// The one-screen detail view for one needs-you item.
-    Detail,
 }
 
 /// The copy-status flash: the prompt-row line plus the ticks it
@@ -142,15 +140,12 @@ pub struct App {
     pub last_schema: Option<u32>,
     /// The selected agent id (never a row index).
     pub selected: Option<String>,
-    /// The `--addr` base the TUI polls (`HOST:PORT`): the detail view
+    /// The `--addr` base the TUI polls (`HOST:PORT`): the TUI
     /// prefixes it onto the snapshot's hash routes, so the shown and
     /// yanked dashboard URLs open where this TUI reads. Set once at
     /// startup from the client address; the draw paths never parse
     /// flags or the environment themselves.
     pub server_addr: String,
-    /// The needs-you item the detail view shows, by kind and ref so
-    /// a refetch never shows the wrong ticket behind the view.
-    pub need_detail: Option<home::NeedDetail>,
     /// The modal Enter popup (ticket 1553): `None` on Home with no
     /// popup, `Some` while the popup holds focus over a dimmed Home.
     pub popup: Option<popup::Popup>,
@@ -960,7 +955,14 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             let failed = result.is_err();
             let current =
                 peek::resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek);
-            peek::on_fetched(&mut app.peek, &target, result, current.as_ref());
+            peek::on_fetched(
+                &mut app.peek,
+                &target,
+                result,
+                current.as_ref(),
+                app.home.view_width.max(1),
+                app.ascii,
+            );
             if failed {
                 app.toast = Some(popup::Toast {
                     message: "peek unavailable".to_string(),
@@ -1370,7 +1372,6 @@ fn open_popup_for_need(app: &mut App, agent_id: Option<String>) -> Vec<Effect> {
     app.home.show_help = false;
     pop.log = log_target_for_need(&detail.ref_, app.snapshot.as_ref(), agent_id.as_deref());
     app.popup = Some(pop);
-    app.need_detail = Some(detail);
     let mut effects = peek_fetch_for_popup(app);
     effects.extend(timeline_fetch_for_popup(app));
     effects
@@ -1622,7 +1623,9 @@ pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
     let sentence = match &refusal {
         popup::AnswerRefusal::Saved { age_s } => words::answer_refused_saved(*age_s),
         popup::AnswerRefusal::Down { age_s } => words::answer_refused_down(&words::age_old(*age_s)),
-        popup::AnswerRefusal::Stale { age_s } => words::answer_refused_stale(*age_s),
+        popup::AnswerRefusal::Stale { age_s } => {
+            words::answer_refused_stale(&words::age_old(*age_s))
+        }
     };
     Some((refusal, sentence))
 }
@@ -2071,21 +2074,6 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         && !app.popup.as_ref().is_some_and(|pop| pop.help_in_popup);
     if box_open {
         return update_answer_box_key(app, key);
-    }
-    // On a Decision confirm line only the send, the step back and
-    // the note key act: without bracketed paste a terminal leaks
-    // pasted text as keystrokes, and no stray `y`, `q` or `k` may
-    // copy, close or move from an armed confirm. Every `Enter` is
-    // debounced at the send, so nothing here can double-send.
-    let confirm_armed = on_decision_summary(app)
-        && matches!(
-            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
-            Some(popup::AnswerMode::Confirm { .. })
-                | Some(popup::AnswerMode::ConfirmTyped { .. })
-                | Some(popup::AnswerMode::ConfirmRisky { .. })
-        );
-    if confirm_armed && !matches!(key, "Enter" | "Esc" | "m" | "Ctrl-C") {
-        return Vec::new();
     }
     let pop = match app.popup.as_mut() {
         Some(pop) => pop,
@@ -2545,13 +2533,12 @@ fn update_key(app: &mut App, key: &str) -> Vec<Effect> {
     // feedback reads until the operator acts again.
     app.command.notice = None;
     app.yank = None;
-    // One table resolves every key: the detail screen falls back to
-    // the Home rows exactly like the agent view does.
+    // One table resolves every key: the agent view falls back
+    // to the Home rows.
     let mode = match app.screen {
         Screen::Home => Mode::Home,
         Screen::Agents => Mode::Agents,
         Screen::Agent => Mode::Agent,
-        Screen::Detail => Mode::Detail,
     };
     // Esc clears a pending count or prefix instead of closing.
     if key == "Esc" && (app.keys.prefix.is_some() || app.keys.count.is_some()) {
@@ -2975,16 +2962,14 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         Some(Action::Close) => {
             // Esc closes the help overlay first and never quits;
             // with no overlay open it closes the agent view (restoring
-            // the pane's prior openness) and the detail view, and on
-            // the peek pane it returns focus to the list (the spec:
-            // Esc back to the list). The pane stays open on Home.
+            // the pane's prior openness), and on the peek pane it
+            // returns focus to the list (the spec: Esc back to the
+            // list). The pane stays open on Home.
             if app.home.show_help {
                 app.home.show_help = false;
             } else if app.screen == Screen::Agent {
                 app.screen = app.agent_return;
                 app.peek.open = app.peek.open_before_agent;
-            } else if app.screen == Screen::Detail {
-                app.screen = Screen::Home;
             } else if app.home.focus == crate::layout::Pane::Peek {
                 app.home.focus = crate::layout::Pane::Agents;
             }
@@ -3017,23 +3002,20 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         Some(Action::Yank) => {
             // `y` copies the shown ticket URL: the server-sent ticket
             // URL when one reads, else the cursor item's route on
-            // Needs you (the shown item's on the detail view) under
-            // the polled server address; on an agent row (the Home
-            // Running-now focus, or the full-screen agent view) the
-            // row's ticket route under the polled address. The effect
-            // runs the clipboard routes; the loop folds the outcome
-            // back as `CopyDone`, which sets the prompt-row flash, so
-            // the line always names what happened. Anywhere else `y`
-            // stays quiet, and an item with no URL flashes that
-            // instead of copying nothing.
-            let detail = if app.screen == Screen::Detail {
-                app.need_detail.clone()
-            } else if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou
-            {
-                home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor)
-            } else {
-                None
-            };
+            // Needs you under the polled server address; on an agent
+            // row (the Home Running-now focus, or the full-screen
+            // agent view) the row's ticket route under the polled
+            // address. The effect runs the clipboard routes; the loop
+            // folds the outcome back as `CopyDone`, which sets the
+            // prompt-row flash, so the line always names what
+            // happened. Anywhere else `y` stays quiet, and an item
+            // with no URL flashes that instead of copying nothing.
+            let detail =
+                if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou {
+                    home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor)
+                } else {
+                    None
+                };
             match detail {
                 Some(detail) => {
                     match home::need_link_for(app.snapshot.as_ref(), &detail, &app.server_addr) {
@@ -3082,15 +3064,11 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         }
         Some(Action::YankRef) => {
             // `Y` copies the shown ticket reference (`repo#number`):
-            // the needs-you cursor's (or the detail view's) ref, else
-            // the selected agent row's. A missing ref flashes like a
-            // missing URL; anywhere else `Y` stays quiet.
-            let reference = if app.screen == Screen::Detail {
-                app.need_detail.as_ref().and_then(|detail| {
-                    let reference = crate::render::clean(&detail.ref_);
-                    (!reference.is_empty()).then_some(reference)
-                })
-            } else if app.screen == Screen::Home && app.home.focus == crate::layout::Pane::NeedsYou
+            // the needs-you cursor's ref, else the selected agent
+            // row's. A missing ref flashes like a missing URL;
+            // anywhere else `Y` stays quiet.
+            let reference = if app.screen == Screen::Home
+                && app.home.focus == crate::layout::Pane::NeedsYou
             {
                 home::need_detail_for(app.snapshot.as_ref(), app.home.need_cursor).and_then(
                     |detail| {
@@ -3117,8 +3095,7 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
             match reference {
                 Some(reference) => vec![Effect::Yank(reference)],
                 None => {
-                    if app.screen == Screen::Detail
-                        || app.screen == Screen::Agent
+                    if app.screen == Screen::Agent
                         || app.screen == Screen::Home
                             && !matches!(
                                 app.home.focus,
@@ -3923,12 +3900,12 @@ mod tests {
         );
         assert_eq!(app.screen, Screen::Home, "the popup overlays Home");
         assert_eq!(
-            app.need_detail,
-            Some(home::NeedDetail {
-                kind: "doctor".to_string(),
-                ref_: "deps:example-tool".to_string(),
-                link: "#/limits".to_string(),
-            })
+            app.popup.as_ref().and_then(|pop| pop.need_id.clone()),
+            Some((
+                "doctor".to_string(),
+                "deps:example-tool".to_string(),
+                "#/limits".to_string(),
+            ))
         );
         // Esc closes the popup to Home; a following `q` quits there.
         assert_eq!(press(&mut app, "Esc"), Vec::new());
@@ -3970,12 +3947,12 @@ mod tests {
         );
         assert_eq!(app.screen, Screen::Home, "the popup overlays Home");
         assert_eq!(
-            app.need_detail,
-            Some(home::NeedDetail {
-                kind: "decision".to_string(),
-                ref_: "repo-a#38".to_string(),
-                link: "#/t/repo-a/38".to_string(),
-            })
+            app.popup.as_ref().and_then(|pop| pop.need_id.clone()),
+            Some((
+                "decision".to_string(),
+                "repo-a#38".to_string(),
+                "#/t/repo-a/38".to_string(),
+            ))
         );
         // A decision with no options still answers with text:
         // `Enter` opens the discuss box on the first row, `Esc`
@@ -5029,12 +5006,11 @@ mod tests {
     }
 
     #[test]
-    fn failed_send_leaves_the_confirm_armed_and_quiet() {
-        // No `korapy` on PATH shows the exact command on the armed
-        // confirm so it reads on screen: `y` and `q` stay quiet
-        // there, `Esc` steps back, and `y` on the rows yanks the
-        // shown command. A newer toast retires the command and `y`
-        // on the rows falls back to the URL.
+    fn y_yanks_the_shown_command_when_korapy_is_missing() {
+        // No `korapy` on PATH shows the exact command so the
+        // maintainer can yank it: `y` yanks that command, not the
+        // ticket URL. A newer toast retires the command and `y`
+        // falls back to the URL.
         let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
         assert_eq!(press(&mut app, "1"), Vec::new());
         assert!(press(&mut app, "Enter")
@@ -5050,21 +5026,10 @@ mod tests {
             ),
             Vec::new()
         );
-        assert!(
-            matches!(
-                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
-                Some(popup::AnswerMode::Confirm { .. })
-            ),
-            "the failed send stays on the confirm"
-        );
-        assert_eq!(press(&mut app, "y"), Vec::new(), "`y` stays quiet");
-        assert_eq!(press(&mut app, "q"), Vec::new(), "`q` stays quiet");
-        assert!(app.popup.is_some(), "no stray key closed the popup");
-        assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert_eq!(
             press(&mut app, "y"),
             vec![Effect::Yank("korapy answer repo-a#38 1".to_string())],
-            "`y` on the rows yanks the shown command"
+            "`y` yanks the shown command, not the ticket URL"
         );
         // A newer toast retires the command: `y` yanks the URL.
         app.toast = Some(popup::Toast {
@@ -5159,8 +5124,8 @@ mod tests {
     #[test]
     fn risky_ticket_shows_the_confirm_screen_and_never_sends() {
         // A `security` label shows the confirm screen printing why
-        // instead of building a send. `Enter` sends nothing, stray
-        // keys (`y`, `q`) stay quiet, `Esc` steps back.
+        // instead of building a send. `Enter` sends nothing, `y`
+        // yanks the exact `--confirm` command, `Esc` steps back.
         let mut app = decision_popup(vec![(1, "ship it", true)], vec!["security"], false);
         assert_eq!(press(&mut app, "1"), Vec::new());
         assert!(
@@ -5172,14 +5137,12 @@ mod tests {
         );
         assert_eq!(press(&mut app, "Enter"), Vec::new(), "Enter never sends");
         assert!(app.answer_inflight.is_none());
-        assert_eq!(press(&mut app, "y"), Vec::new(), "`y` stays quiet");
-        assert_eq!(press(&mut app, "q"), Vec::new(), "`q` stays quiet");
-        assert!(
-            matches!(
-                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
-                Some(popup::AnswerMode::ConfirmRisky { .. })
-            ),
-            "no stray key left the screen"
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "korapy answer repo-a#38 1 --confirm".to_string()
+            )],
+            "`y` yanks the command to run elsewhere"
         );
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert_eq!(
@@ -5572,25 +5535,10 @@ mod tests {
         );
         assert_eq!(
             press(&mut app, "y"),
-            Vec::new(),
-            "`y` stays quiet on the refused confirm"
-        );
-        // Stepping back re-saves the kept draft, like leaving the
-        // box did; `y` on the rows then copies the ticket URL.
-        assert_eq!(
-            press(&mut app, "Esc"),
-            vec![Effect::DraftSave {
-                reference: "repo-a#38".to_string(),
-                kind: crate::drafts::DraftKind::Answer,
-                text: "x".to_string(),
-            }]
-        );
-        assert_eq!(
-            press(&mut app, "y"),
             vec![Effect::Yank(
                 "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
             )],
-            "`y` on the rows copies the ticket URL while the sentence shows"
+            "`y` copies the ticket URL while the sentence shows"
         );
         // An option-only refusal on the same ticket reads the
         // sentence too, with no draft to keep.
@@ -7418,11 +7366,13 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: "x".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: "y".to_string(),
+                    head: false,
                 },
             ],
             truncated: false,
@@ -7450,6 +7400,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -7488,6 +7439,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -7529,6 +7481,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -7723,6 +7676,7 @@ mod tests {
                 at: "t".to_string(),
                 kind: String::new(),
                 text: "curve summary written".to_string(),
+                head: false,
             }],
             truncated: false,
         };
@@ -7752,6 +7706,7 @@ mod tests {
                 at: "t".to_string(),
                 kind: String::new(),
                 text: "kept".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -7802,6 +7757,7 @@ mod tests {
                     at: "t".to_string(),
                     kind: String::new(),
                     text: format!("line {i}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -7916,6 +7872,7 @@ mod tests {
                         at: "t".to_string(),
                         kind: String::new(),
                         text: "stale".to_string(),
+                        head: false,
                     }],
                     truncated: false,
                 }),

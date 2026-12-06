@@ -1063,7 +1063,14 @@ fn run_plain_peek(client: &Client, app: &mut App) {
     };
     let result = client.peek(&target.repo, target.number, target.role.as_deref(), None);
     let current = peek::resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek);
-    peek::on_fetched(&mut app.peek, &target, result, current.as_ref());
+    peek::on_fetched(
+        &mut app.peek,
+        &target,
+        result,
+        current.as_ref(),
+        app.home.view_width.max(1),
+        app.ascii,
+    );
 }
 
 /// The `--plain` print and exit code for a finished app state:
@@ -2850,10 +2857,11 @@ mod tests {
             }])),
             ..Default::default()
         };
-        let line = |at: &str, kind: &str, text: &str| PeekLine {
+        let line = |at: &str, kind: &str, head: bool, text: &str| PeekLine {
             at: at.to_string(),
             kind: kind.to_string(),
             text: text.to_string(),
+            head,
         };
         let app = App {
             snapshot: Some(snapshot),
@@ -2873,15 +2881,21 @@ mod tests {
                 doc: Some(PeekDoc {
                     state: "ready".to_string(),
                     lines: vec![
-                        line("2026-11-07T19:40:00-03:00", "says", "Working on it."),
+                        line("2026-11-07T19:40:00-03:00", "says", true, "Working on it."),
                         line(
                             "2026-11-07T19:40:01-03:00",
                             "bash",
+                            true,
                             "{\"command\": \"make test\"}",
                         ),
-                        line("2026-11-07T19:40:02-03:00", "result", "-> bash | success"),
-                        line("2026-11-07T19:40:02-03:00", "result", "line 0 ok"),
-                        line("2026-11-07T19:40:02-03:00", "result", "line 1 ok"),
+                        line(
+                            "2026-11-07T19:40:02-03:00",
+                            "result",
+                            true,
+                            "-> bash | success",
+                        ),
+                        line("2026-11-07T19:40:02-03:00", "result", false, "line 0 ok"),
+                        line("2026-11-07T19:40:02-03:00", "result", false, "line 1 ok"),
                     ],
                     truncated: true,
                 }),
@@ -3614,6 +3628,98 @@ mod tests {
             1,
             "the down sentence reads once, in the title, got {text:?}"
         );
+    }
+
+    #[test]
+    fn plain_choices_refuses_through_the_same_answer_guard() {
+        // Ticket 1596: `--plain choices` prints through the one
+        // guard the popup keys call (`app::refusal_for` over
+        // `popup::answer_guard`), so the two can never disagree. A
+        // live read prints the choices (exit 0); a saved copy, a
+        // dead server and a stale read print the refusal sentence
+        // with exit 1, never a silent no-op.
+        use korapy_tui::model::{DecisionOption, NeedsYou, NeedsYouItem, Section};
+        use korapy_tui::popup::ANSWER_STALE_AFTER_S;
+        let decided = || {
+            let mut app = App::default();
+            app.snapshot = Some(korapy_tui::model::Snapshot {
+                needs_you: Some(Section::Data(NeedsYou {
+                    items: vec![NeedsYouItem {
+                        kind: Some("decision".to_string()),
+                        ref_: Some("repo-a#38".to_string()),
+                        title: Some("Pick one".to_string()),
+                        project: Some("proj-a".to_string()),
+                        options: vec![DecisionOption {
+                            number: Some(1),
+                            text: Some("ship it".to_string()),
+                            recommended: Some(true),
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            app
+        };
+        let choices = || PlainView::Choices("repo-a#38".to_string());
+        // A live read prints the choices.
+        let mut live = decided();
+        live.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        assert!(app::refusal_for(&live).is_none());
+        let (text, code) = plain_result(&live, false, choices());
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("Decision repo-a#38"),
+            "a live read prints the choices, got {text:?}"
+        );
+        // A saved copy, a dead server and a stale read refuse with
+        // the guard's own sentence and exit 1.
+        for (saved, footer, why) in [
+            (
+                true,
+                Footer::Ok {
+                    age_s: 240,
+                    read_s: None,
+                },
+                "saved copy",
+            ),
+            (
+                false,
+                Footer::Down {
+                    age_s: 60,
+                    addr: None,
+                },
+                "server down",
+            ),
+            (
+                false,
+                Footer::Ok {
+                    age_s: ANSWER_STALE_AFTER_S + 1,
+                    read_s: None,
+                },
+                "refetch first",
+            ),
+        ] {
+            let mut app = decided();
+            app.is_saved = saved;
+            app.footer = Some(footer);
+            let sentence = app::refusal_for(&app)
+                .map(|(_, sentence)| sentence)
+                .expect("the guard refuses this screen");
+            assert!(
+                sentence.contains(why),
+                "the guard names {why:?}, got {sentence:?}"
+            );
+            assert_eq!(
+                plain_result(&app, false, choices()),
+                (sentence, 1),
+                "the plain path prints the guard's sentence with exit 1"
+            );
+        }
     }
 
     fn app_with_stale_read() -> App {

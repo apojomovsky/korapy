@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::app::{App, Effect};
 use crate::client::ClientError;
 use crate::keys::Action;
-use crate::model::{AgentRow, PeekDoc, Snapshot};
+use crate::model::{AgentRow, PeekDoc, PeekLine, Snapshot};
 
 /// Debounce: a new selection must rest this long before a follow
 /// fetch fires, so rapid `j`/`k` motion costs one call, not one per
@@ -439,7 +439,8 @@ pub fn goto_tail(state: &mut PeekState, body_len: usize, visible_body: usize) {
 }
 
 /// Fold one peek answer into the pane state. Pure: the caller
-/// performs the IO and hands the answer over. A stale answer (its
+/// performs the IO and hands the answer over, with the draw width and
+/// glyph set the pane lays its rows out with. A stale answer (its
 /// target no longer the resolved one) is dropped; the worker's next
 /// tick fetches the current target instead.
 pub fn on_fetched(
@@ -447,6 +448,8 @@ pub fn on_fetched(
     target: &PeekTarget,
     result: Result<PeekDoc, ClientError>,
     current: Option<&PeekTarget>,
+    width: usize,
+    ascii: bool,
 ) {
     if current != Some(target) {
         return;
@@ -476,6 +479,16 @@ pub fn on_fetched(
                     .len();
                 let new = entries_for(&doc).len();
                 state.fresh = state.fresh.saturating_add(new.saturating_sub(old));
+                // A refresh also drops old head entries once the
+                // newest-entry window moves past them. The held offset
+                // is a row into the laid-out body, so the same offset
+                // would name a different entry and the pane would slide
+                // under a still reader (ticket 1915): re-anchor it to
+                // the entry under the cursor instead.
+                if let Some(old_doc) = state.doc.as_ref() {
+                    let held = reanchored_scroll(old_doc, &doc, state.scroll, width, ascii);
+                    state.scroll = held;
+                }
             }
             state.want_tail = false;
             state.shown = Some(target.clone());
@@ -483,8 +496,8 @@ pub fn on_fetched(
             state.miss = false;
             state.fail = None;
             state.unknown = false;
-            // No clamp here: the fetch path knows no pane width, and
-            // every draw path windows the offset into its own rows
+            // No clamp here: the width only re-anchors the held entry,
+            // and every draw path windows the offset into its own rows
             // (a parked past-the-end offset lands the frame on the
             // tail), so clamping here could only fight the frame.
         }
@@ -515,6 +528,136 @@ pub fn on_fetched(
             state.fresh = 0;
         }
     }
+}
+
+/// One peek line's identity across refreshes: the stamp, the kind
+/// and the text together. One session record keeps all three across
+/// refreshes, so the same entry matches itself after the window moves;
+/// a bare text would collide on repeated log lines.
+fn line_key(line: &PeekLine) -> (&str, &str, &str) {
+    (line.at.as_str(), line.kind.as_str(), line.text.as_str())
+}
+
+/// The overlap between the old window and the new one: how many of the
+/// new window's head lines continue the old window's tail. The session
+/// only appends, so the true shift is the longest such run; a shorter
+/// run would mistake repeated lines for the seam.
+fn window_overlap(old: &[PeekLine], fresh: &[PeekLine]) -> usize {
+    let mut overlap = 0;
+    for len in 1..=old.len().min(fresh.len()) {
+        let tail = old[old.len() - len..].iter().map(line_key);
+        let head = fresh[..len].iter().map(line_key);
+        if tail.eq(head) {
+            overlap = len;
+        }
+    }
+    overlap
+}
+
+/// The entry structure behind one laid-out body: every content row
+/// (entries plus their separating rules, never the trailing ended or
+/// truncation marker) mapped back to its entry. A rule row belongs to
+/// the entry below it, so a held rule re-anchors onto that entry; the
+/// `row_rule` flag tells an entry head (which follows its rule) from
+/// the rule itself.
+struct EntryLayout {
+    rows: usize,
+    row_entry: Vec<usize>,
+    row_rule: Vec<bool>,
+    row_intra: Vec<usize>,
+    entry_first_row: Vec<usize>,
+    entry_span: Vec<(usize, usize)>,
+}
+
+/// Lay out one document's entry structure at the draw width: the same
+/// folded rows the stream panes window, so a held row maps to the same
+/// entry the draw path shows. Marks never change a row count, so every
+/// entry lays out unmarked.
+fn entry_layout(doc: &PeekDoc, width: usize, ascii: bool) -> EntryLayout {
+    let entries = entries_for(doc);
+    let mut layout = EntryLayout {
+        rows: 0,
+        row_entry: Vec::new(),
+        row_rule: Vec::new(),
+        row_intra: Vec::new(),
+        entry_first_row: Vec::new(),
+        entry_span: Vec::new(),
+    };
+    let mut line = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 && !shares_rule(&entries[index - 1], entry) {
+            layout.row_entry.push(index);
+            layout.row_rule.push(true);
+            layout.row_intra.push(0);
+            layout.rows += 1;
+        }
+        layout.entry_first_row.push(layout.rows);
+        let shown = entry_rows(entry, width, ascii, false, true).len().max(1);
+        for intra in 0..shown {
+            layout.row_entry.push(index);
+            layout.row_rule.push(false);
+            layout.row_intra.push(intra);
+        }
+        layout.rows += shown;
+        layout.entry_span.push((line, entry.texts.len()));
+        line += entry.texts.len();
+    }
+    layout
+}
+
+/// Re-anchor a held row offset onto the entry under the cursor when the
+/// newest-entry window shifts old head entries out (ticket 1915). The
+/// caller hands both documents with the draw width and glyph set; the
+/// held row maps through the folded layout both draws share, and the
+/// anchor (the entry plus the offset inside it) maps back through the
+/// new layout. A parked tail stays parked for the frame to window onto
+/// the new tail; an anchor the new window dropped reads the top, never
+/// a stale row.
+fn reanchored_scroll(
+    old: &PeekDoc,
+    fresh: &PeekDoc,
+    scroll: usize,
+    width: usize,
+    ascii: bool,
+) -> usize {
+    if scroll == usize::MAX {
+        return scroll;
+    }
+    let before = entry_layout(old, width, ascii);
+    let after = entry_layout(fresh, width, ascii);
+    if before.rows == 0 || after.rows == 0 {
+        return scroll;
+    }
+    let held = scroll.min(before.rows - 1);
+    let entry = before.row_entry[held];
+    let dropped = old
+        .lines
+        .len()
+        .saturating_sub(window_overlap(&old.lines, &fresh.lines));
+    let (first, _) = before.entry_span[entry];
+    if first < dropped {
+        return 0;
+    }
+    let shifted = first - dropped;
+    let found = after
+        .entry_span
+        .iter()
+        .position(|(start, len)| shifted >= *start && shifted < start + len);
+    let index = match found {
+        Some(index) => index,
+        None => return 0,
+    };
+    let first_row = after.entry_first_row[index];
+    if before.row_rule[held] {
+        return first_row;
+    }
+    let mut end = first_row;
+    while end < after.rows && after.row_entry[end] == index {
+        end += 1;
+    }
+    let rule = usize::from(after.row_rule[first_row]);
+    let shown = (end - first_row).saturating_sub(rule).max(1);
+    first_row + rule + before.row_intra[held].min(shown - 1)
 }
 
 /// Record an out-of-band fetch for one target (the explicit `r`
@@ -694,11 +837,16 @@ struct Entry {
 }
 
 /// Fold one peek document into entries: consecutive `result`/`error`
-/// lines sharing one stamp join (one tool result with its output);
-/// every other line is its own entry. A missing kind reads as the
-/// agent's words, like an older server's kindless lines. The kind is
-/// external text, so it reads through the same scrub as every other
-/// external string before anything matches on it.
+/// continuation rows sharing one stamp join (one tool result with
+/// its output); every other line is its own entry. The record
+/// boundary rides the serve contract (`head` marks the first row of
+/// every record: a result's `-> tool | outcome` summary, a lone
+/// `says` line), never the text prefix, so an output line starting
+/// with `-> ` joins its own record instead of opening a phantom
+/// entry. A missing kind reads as the agent's words, like an older
+/// server's kindless lines. The kind is external text, so it reads
+/// through the same scrub as every other external string before
+/// anything matches on it.
 fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     for line in &doc.lines {
@@ -708,15 +856,12 @@ fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
             crate::render::clean(&line.kind)
         };
         let folds = kind == KIND_RESULT || kind == KIND_ERROR;
-        // Each result record opens with its one-line summary (the
-        // `-> tool | outcome` shape the serve side renders per
-        // record): a summary always starts a new entry, so two
-        // consecutive records never fold into one and the second
-        // summary is never buried as another output line. Output
-        // lines join the entry their own summary opened.
-        let summary = line.text.starts_with("-> ");
+        // A head row always starts a new entry, so two consecutive
+        // records never fold into one and the second summary is
+        // never buried as another output line. Continuation rows
+        // join the entry their own head opened.
         let joins = folds
-            && !summary
+            && !line.head
             && entries
                 .last()
                 .is_some_and(|prev: &Entry| prev.kind == kind && prev.at == line.at);
@@ -1502,6 +1647,29 @@ mod tests {
         ready_kinded(&texts.iter().map(|text| ("", *text)).collect::<Vec<_>>())
     }
 
+    /// A ready document with stable stamps across a window shift:
+    /// the stamp names the entry's absolute session position, so an
+    /// entry kept by both windows carries the same stamp, the way one
+    /// session record keeps its own stamp across refreshes.
+    fn ready_at(texts: &[&str], base: usize) -> PeekDoc {
+        PeekDoc {
+            state: "ready".to_string(),
+            lines: texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| PeekLine {
+                    at: format!("19:40:{:02}", base + i),
+                    kind: String::new(),
+                    text: text.to_string(),
+                    // Kindless `says` fixtures never fold, so the
+                    // record-head mark stays off.
+                    head: false,
+                })
+                .collect(),
+            truncated: false,
+        }
+    }
+
     /// A ready document with explicit kinds: the layout's fixed
     /// fixture, mirroring the serve shape (`at`, `kind`, `text`) so
     /// the pane tests read against the serve contract, not tidy
@@ -1516,6 +1684,10 @@ mod tests {
                     at: format!("19:40:{i:02}"),
                     kind: kind.to_string(),
                     text: text.to_string(),
+                    // The fold only reads `head` on `result`/`error`
+                    // rows; these kindless `says` fixtures never fold,
+                    // so the mark stays off.
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -1555,6 +1727,19 @@ mod tests {
     fn scroll_by(state: &mut PeekState, delta: i64, visible_body: usize) {
         let body_len = laid_len(state, 80);
         super::scroll_by(state, delta, body_len, visible_body)
+    }
+
+    /// Test-only fetch fold at the fixed probe width: the production
+    /// paths pass the draw width explicitly, but the fold tests share
+    /// one width, so this shim fills it from the state. Tests that
+    /// need another width call `super::on_fetched` directly.
+    fn on_fetched(
+        state: &mut PeekState,
+        target: &PeekTarget,
+        result: Result<PeekDoc, ClientError>,
+        current: Option<&PeekTarget>,
+    ) {
+        super::on_fetched(state, target, result, current, 80, false)
     }
 
     #[test]
@@ -2498,6 +2683,167 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_refresh_keeps_the_held_entry_under_the_cursor() {
+        // Ticket 1915: a paused pane holds a raw row offset while the
+        // newest-entry window drops old head entries. The same offset
+        // then names a different entry and the pane slides under a
+        // still reader. The refresh re-anchors the held offset to the
+        // entry under the cursor instead.
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(ready_at(&["a", "b", "c", "d", "e", "f", "g"], 0));
+        // Thirteen rows with the rules; row 4 is the head of `c`.
+        state.scroll = 4;
+        let before = render_windowed(&state, None, 80, false, 6);
+        assert!(
+            before[1].contains('c'),
+            "the cursor sits on `c`, got {before:?}"
+        );
+        on_fetched(
+            &mut state,
+            &target(),
+            Ok(ready_at(&["b", "c", "d", "e", "f", "g", "h"], 1)),
+            Some(&target()),
+        );
+        // `c` moved from row 4 to row 2 with the dropped head; the
+        // held entry stays under the cursor instead of sliding to `d`.
+        assert_eq!(
+            state.scroll, 2,
+            "the held offset re-anchors to the held entry"
+        );
+        let after = render_windowed(&state, None, 80, false, 6);
+        assert!(
+            after[1].contains('c'),
+            "the held entry stays under the cursor, got {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_refresh_keeps_the_wrapped_row_inside_its_entry() {
+        // Ticket 1915, wrapped rows: the held row can sit inside one
+        // entry's wrapped block. The refresh keeps the offset inside
+        // the entry, not just the entry head.
+        let long = "a".repeat(50);
+        let old_texts = ["head", long.as_str(), "t1", "t2"];
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(ready_at(&old_texts, 0));
+        // Nine rows at width 40: the long entry wraps to three, so row
+        // 3 is its second wrapped row.
+        state.scroll = 3;
+        let before = render_windowed(&state, None, 40, false, 6);
+        assert!(
+            before[1].contains(&"a".repeat(22)),
+            "the cursor sits inside the wrapped entry, got {before:?}"
+        );
+        super::on_fetched(
+            &mut state,
+            &target(),
+            Ok(ready_at(&[long.as_str(), "t1", "t2", "t3"], 1)),
+            Some(&target()),
+            40,
+            false,
+        );
+        assert_eq!(state.scroll, 1, "the held offset stays inside its entry");
+        let after = render_windowed(&state, None, 40, false, 6);
+        assert_eq!(
+            &before[1..],
+            &after[1..],
+            "the viewport shows the same rows, got {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_refresh_anchors_through_repeated_lines() {
+        // Ticket 1915 re-review: two records can share stamp, kind
+        // and text. The overlap takes the longest run, so repeated
+        // lines never misanchor the held entry onto an earlier copy.
+        fn doc(triples: &[(&str, &str, &str)]) -> PeekDoc {
+            PeekDoc {
+                state: "ready".to_string(),
+                lines: triples
+                    .iter()
+                    .map(|(at, kind, text)| PeekLine {
+                        at: at.to_string(),
+                        kind: kind.to_string(),
+                        text: text.to_string(),
+                        // Kindless `says` fixtures never fold, so the
+                        // record-head mark stays off.
+                        head: false,
+                    })
+                    .collect(),
+                truncated: false,
+            }
+        }
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(doc(&[("19:40:00", "", "x"), ("19:40:00", "", "x")]));
+        // Three rows with the rule; row 2 is the second `x`.
+        state.scroll = 2;
+        super::on_fetched(
+            &mut state,
+            &target(),
+            Ok(doc(&[
+                ("19:40:00", "", "x"),
+                ("19:40:00", "", "x"),
+                ("19:40:01", "", "b"),
+            ])),
+            Some(&target()),
+            80,
+            false,
+        );
+        assert_eq!(state.scroll, 2, "repeated lines keep the longest run");
+    }
+
+    #[test]
+    fn a_paused_refresh_past_the_held_entry_reads_the_top() {
+        // Ticket 1915: when the window moves past the held entry
+        // itself, nothing survives to anchor to. The pane reads the
+        // top, never a stale row.
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(ready_at(&["a", "b", "c"], 0));
+        state.scroll = 0;
+        on_fetched(
+            &mut state,
+            &target(),
+            Ok(ready_at(&["x", "y", "z"], 10)),
+            Some(&target()),
+        );
+        assert_eq!(state.scroll, 0, "a dropped anchor reads the top");
+        let after = render_windowed(&state, None, 80, false, 6);
+        assert!(after[1].contains('x'), "the new head shows, got {after:?}");
+    }
+
+    #[test]
+    fn a_paused_tail_refresh_stays_parked_on_the_tail() {
+        // Ticket 1915: a parked tail is not an entry anchor. The
+        // refresh leaves it parked and the frame windows it onto the
+        // new tail.
+        let mut state = PeekState::default();
+        state.following = false;
+        state.shown = Some(target());
+        state.doc = Some(ready_at(&["a", "b", "c", "d", "e", "f", "g"], 0));
+        state.scroll = usize::MAX;
+        on_fetched(
+            &mut state,
+            &target(),
+            Ok(ready_at(&["b", "c", "d", "e", "f", "g", "h"], 1)),
+            Some(&target()),
+        );
+        assert_eq!(state.scroll, usize::MAX, "the tail stays parked");
+        let after = render_windowed(&state, None, 80, false, 6);
+        assert!(
+            after.last().is_some_and(|row| row.contains('h')),
+            "the new tail shows, got {after:?}"
+        );
+    }
+
+    #[test]
     fn a_failed_fetch_states_the_miss() {
         let mut state = PeekState::default();
         on_fetched(
@@ -2609,6 +2955,7 @@ mod tests {
                     at: "19:40:02".to_string(),
                     kind: String::new(),
                     text: "newest".to_string(),
+                    head: false,
                 }],
                 truncated: true,
             }),
@@ -2752,11 +3099,13 @@ mod tests {
                     at: MISSING_STAMP.to_string(),
                     kind: String::new(),
                     text: "Working on it.".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
                     kind: String::new(),
                     text: "second".to_string(),
+                    head: false,
                 },
             ],
             truncated: false,
@@ -2838,6 +3187,7 @@ mod tests {
                 at: "t\u{7}".to_string(),
                 kind: "ba\u{1b}sh".to_string(),
                 text: "a\u{1b}b\u{0}c".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -2866,6 +3216,7 @@ mod tests {
                 at: MISSING_STAMP.to_string(),
                 kind: String::new(),
                 text: format!("see {user}/plan.md and rotate the word"),
+                head: false,
             }],
             truncated: false,
         });
@@ -3178,15 +3529,16 @@ mod tests {
 
     /// A case doc: every line stamped, kinds explicit, mirroring the
     /// serve shape (`at`, `kind`, `text`).
-    fn case_doc(lines: &[(&str, &str, &str)]) -> PeekDoc {
+    fn case_doc(lines: &[(&str, &str, bool, &str)]) -> PeekDoc {
         PeekDoc {
             state: "ready".to_string(),
             lines: lines
                 .iter()
-                .map(|(at, kind, text)| PeekLine {
+                .map(|(at, kind, head, text)| PeekLine {
                     at: at.to_string(),
                     kind: kind.to_string(),
                     text: text.to_string(),
+                    head: *head,
                 })
                 .collect(),
             truncated: false,
@@ -3225,21 +3577,21 @@ mod tests {
     #[test]
     fn entries_fold_same_stamp_results_and_nothing_else() {
         let doc = case_doc(&[
-            ("t0", "says", "first"),
-            ("t1", "result", "-> bash | success"),
-            ("t1", "result", "line 0 ok"),
-            ("t1", "result", "line 1 ok"),
-            ("t1", "error", "-> bash | failed"),
-            ("t2", "result", "-> read | success"),
-            ("t2", "bash", "{\"command\": \"make check\"}"),
-            ("t2", "bash", "{\"command\": \"make lint\"}"),
+            ("t0", "says", true, "first"),
+            ("t1", "result", true, "-> bash | success"),
+            ("t1", "result", false, "line 0 ok"),
+            ("t1", "result", false, "line 1 ok"),
+            ("t1", "error", true, "-> bash | failed"),
+            ("t2", "result", true, "-> read | success"),
+            ("t2", "bash", true, "{\"command\": \"make check\"}"),
+            ("t2", "bash", true, "{\"command\": \"make lint\"}"),
         ]);
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 6, "only the same-stamp result run folds");
         assert_eq!(entries[1].texts.len(), 3);
         assert_eq!(entries[5].texts.len(), 1, "same-kind tool calls never fold");
         // A missing kind reads as the agent's words.
-        let doc = case_doc(&[("t0", "", "hi")]);
+        let doc = case_doc(&[("t0", "", true, "hi")]);
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].kind, KIND_SAYS);
@@ -3247,16 +3599,16 @@ mod tests {
 
     #[test]
     fn two_results_sharing_a_stamp_fold_as_two_entries() {
-        // Adjacent same-stamp, same-kind result lines split on the
-        // record boundary: each record opens with its `-> tool |
-        // outcome` summary, so the second summary starts a new entry
-        // instead of folding into the first. Output lines still join
-        // the entry their own summary opened.
+        // Adjacent same-stamp, same-kind result rows split on the
+        // record boundary the serve contract marks (`head`): each
+        // record's summary starts a new entry instead of folding
+        // into the first. Output rows still join the entry their own
+        // head opened.
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "line 0 ok"),
-            ("t", "result", "-> edit | success"),
-            ("t", "result", "applied"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "line 0 ok"),
+            ("t", "result", true, "-> edit | success"),
+            ("t", "result", false, "applied"),
         ]);
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 2, "one entry per record summary");
@@ -3278,6 +3630,7 @@ mod tests {
         let doc = case_doc(&[(
             "2026-11-07T19:40:00-03:00",
             "says",
+            true,
             "The cache layout is ready for review now",
         )]);
         let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true));
@@ -3297,6 +3650,7 @@ mod tests {
         let doc = case_doc(&[(
             "2026-11-07T19:40:01-03:00",
             "bash",
+            true,
             &format!("{{\"command\": \"make check {}\"", "x".repeat(100)),
         )]);
         let rows = row_texts(layout_rows(&doc, 40, false, 0, None, true));
@@ -3311,7 +3665,7 @@ mod tests {
         // A short tool row fits whole. The target avoids `src/` and
         // `docs/` prefixes: the image contract test reads those as
         // repo files the image must carry.
-        let doc = case_doc(&[("t", "edit", "lib/peek.py")]);
+        let doc = case_doc(&[("t", "edit", true, "lib/peek.py")]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
         assert_eq!(rows, vec!["         edit     lib/peek.py".to_string()]);
     }
@@ -3319,9 +3673,9 @@ mod tests {
     #[test]
     fn results_fold_to_the_summary_plus_a_line_count() {
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "line 0 ok"),
-            ("t", "result", "line 1 ok"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "line 0 ok"),
+            ("t", "result", false, "line 1 ok"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
         assert_eq!(
@@ -3330,15 +3684,15 @@ mod tests {
         );
         // One output line reads singular; none reads no marker.
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "only"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "only"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
         assert_eq!(
             rows,
             vec!["         result   -> bash | success +1 line".to_string()]
         );
-        let doc = case_doc(&[("t", "result", "-> bash | success")]);
+        let doc = case_doc(&[("t", "result", true, "-> bash | success")]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
         assert_eq!(
             rows,
@@ -3349,9 +3703,9 @@ mod tests {
     #[test]
     fn unfolded_results_show_every_line_for_the_popup() {
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "line 0 ok"),
-            ("t", "result", "line 1 ok"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "line 0 ok"),
+            ("t", "result", false, "line 1 ok"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, false));
         assert_eq!(
@@ -3368,10 +3722,10 @@ mod tests {
     fn rules_separate_entries_but_share_same_kind_tool_runs() {
         // says, tool, result, says: a rule between every pair.
         let doc = case_doc(&[
-            ("t0", "says", "working"),
-            ("t1", "bash", "make test"),
-            ("t2", "result", "-> bash | success"),
-            ("t3", "says", "done"),
+            ("t0", "says", true, "working"),
+            ("t1", "bash", true, "make test"),
+            ("t2", "result", true, "-> bash | success"),
+            ("t3", "says", true, "done"),
         ]);
         let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true));
         assert_eq!(rows.len(), 7, "four entries read seven rows, got {rows:?}");
@@ -3381,9 +3735,9 @@ mod tests {
         assert!(rows[0].contains("working"));
         // Consecutive calls of the same tool share one rule.
         let doc = case_doc(&[
-            ("t0", "bash", "make test"),
-            ("t1", "bash", "make lint"),
-            ("t2", "edit", "lib/peek.py"),
+            ("t0", "bash", true, "make test"),
+            ("t1", "bash", true, "make lint"),
+            ("t2", "edit", true, "lib/peek.py"),
         ]);
         let rows = row_texts(layout_rows(&doc, 40, true, 0, None, true));
         assert_eq!(
@@ -3403,11 +3757,21 @@ mod tests {
         use crate::table::ToneSpan;
         use crate::theme::Tone;
         let doc = case_doc(&[
-            ("2026-11-07T19:40:00-03:00", "says", "hi"),
-            ("2026-11-07T19:40:01-03:00", "bash", "make test"),
-            ("2026-11-07T19:40:02-03:00", "result", "-> bash | success"),
-            ("2026-11-07T19:40:03-03:00", "error", "-> bash | failed"),
-            ("unknown", "unknown", "not JSON"),
+            ("2026-11-07T19:40:00-03:00", "says", true, "hi"),
+            ("2026-11-07T19:40:01-03:00", "bash", true, "make test"),
+            (
+                "2026-11-07T19:40:02-03:00",
+                "result",
+                true,
+                "-> bash | success",
+            ),
+            (
+                "2026-11-07T19:40:03-03:00",
+                "error",
+                true,
+                "-> bash | failed",
+            ),
+            ("unknown", "unknown", true, "not JSON"),
         ]);
         let rows = layout_rows(&doc, 80, false, 0, None, true);
         let tones: Vec<Vec<Tone>> = rows
@@ -3459,9 +3823,9 @@ mod tests {
     #[test]
     fn new_marks_ride_the_last_fresh_entries_until_a_scroll() {
         let doc = case_doc(&[
-            ("t0", "says", "a"),
-            ("t1", "says", "b"),
-            ("t2", "says", "c"),
+            ("t0", "says", true, "a"),
+            ("t1", "says", true, "b"),
+            ("t2", "says", true, "c"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 2, None, true));
         assert!(
@@ -3554,24 +3918,25 @@ mod tests {
     fn consecutive_results_start_a_new_entry_at_each_summary() {
         // Two unstamped `tool.result` records share one stamp, so the
         // old fold read them as one entry and buried the second
-        // summary as another output line. Each record opens with its
-        // `-> tool | outcome` summary: summaries never join, so the
+        // summary as another output line. Each record's head row
+        // (marked by the serve contract) starts a new entry, so the
         // pane folds each record under its own head with its own
         // `+N lines` marker.
-        let line = |text: &str| PeekLine {
+        let line = |head: bool, text: &str| PeekLine {
             at: MISSING_STAMP.to_string(),
             kind: KIND_RESULT.to_string(),
             text: text.to_string(),
+            head,
         };
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(PeekDoc {
             state: "ready".to_string(),
             lines: vec![
-                line("-> bash | success"),
-                line("line 0 ok"),
-                line("-> edit | success"),
-                line("applied"),
+                line(true, "-> bash | success"),
+                line(false, "line 0 ok"),
+                line(true, "-> edit | success"),
+                line(false, "applied"),
             ],
             truncated: false,
         });
@@ -3579,6 +3944,30 @@ mod tests {
         assert_eq!(text[1], "         result   -> bash | success +1 line");
         assert_eq!(text[2], "\u{2500}".repeat(80));
         assert_eq!(text[3], "         result   -> edit | success +1 line");
+    }
+
+    #[test]
+    fn an_arrow_prefixed_output_line_joins_its_record() {
+        // A tool-result *output* line starting with `-> ` (shell
+        // progress like `-> next`) is no new record: the boundary
+        // rides the serve contract (`head`), never the text prefix,
+        // so one record renders as one entry instead of splitting a
+        // phantom entry that wears a summary it never had.
+        let doc = case_doc(&[
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "-> next"),
+            ("t", "result", false, "done"),
+            ("t", "result", true, "-> edit | success"),
+            ("t", "result", false, "applied"),
+        ]);
+        let entries = entries_for(&doc);
+        assert_eq!(
+            entries.len(),
+            2,
+            "an arrow-prefixed output joins its own record"
+        );
+        assert_eq!(entries[0].texts.len(), 3);
+        assert_eq!(entries[1].texts.len(), 2);
     }
 
     #[test]

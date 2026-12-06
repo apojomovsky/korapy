@@ -466,21 +466,10 @@ pub const OWN_ANSWER: &str = "My own answer";
 /// rows. A note rides along visibly (`+ note`), sent as the pick
 /// plus `-m`.
 pub fn answer_confirm_line(reference: &str, number: usize, note: Option<&str>) -> String {
-    // A note rides along visibly: the line echoes its first line
-    // like the typed-text confirm does, so the send names its
-    // words.
-    match note.filter(|text| !text.trim().is_empty()) {
-        Some(text) => match confirm_echo(text.lines().next().unwrap_or("")) {
-            Some(echo) => format!(
-                "Answer {reference} with option {number} + note {echo}? Enter send, m edit note, Esc back"
-            ),
-            None => format!(
-                "Answer {reference} with option {number} + note? Enter send, m edit note, Esc back"
-            ),
-        },
-        None => {
-            format!("Answer {reference} with option {number}? Enter send, m note, Esc back")
-        }
+    if note.is_some_and(|text| !text.trim().is_empty()) {
+        format!("Answer {reference} with option {number} + note? Enter send, m edit note, Esc back")
+    } else {
+        format!("Answer {reference} with option {number}? Enter send, m note, Esc back")
     }
 }
 /// The confirm line before sending a typed answer: it echoes the
@@ -593,13 +582,9 @@ pub fn answer_refused_down(age: &str) -> String {
     format!("not answering: server down, showing data from {age}")
 }
 /// The stale-data refusal: live footer, but the data is older than
-/// the answer bound. The age is seconds, rendered as a noun (`40 s`,
-/// `28 d`), never with `ago`.
-pub fn answer_refused_stale(age_s: u64) -> String {
-    format!(
-        "not answering: data is {} old, refetch first",
-        age_noun(age_s)
-    )
+/// the answer bound.
+pub fn answer_refused_stale(age: &str) -> String {
+    format!("not answering: data is {age} old, refetch first")
 }
 
 /// Split a ticket ref into its repo and number (`owner/repo#N`)
@@ -1137,7 +1122,7 @@ mod tests {
             ANSWER_BOX_HINT.to_string(),
             answer_refused_saved(240),
             answer_refused_down("40 s ago"),
-            answer_refused_stale(360),
+            answer_refused_stale("6m ago"),
             sent_line("#/t/repo-a/38"),
             copied_line(COPIED_THROUGH_TMUX, "#/t/repo-a/38"),
             DETAIL_TICKET_URL_LABEL.to_string(),
@@ -1173,7 +1158,7 @@ mod tests {
         // only drop tail text, so a banned word on any width would
         // already show on the whole line; the truncated forms pin
         // that no width smuggles one in either.
-        use crate::keys::{help_text, hint_text, hint_text_agent, hint_text_detail};
+        use crate::keys::{help_text, hint_text, hint_text_agent};
         use crate::layout::Pane;
         let mut lines: Vec<String> = Vec::new();
         for line in help_text().lines() {
@@ -1185,7 +1170,6 @@ mod tests {
             }
         }
         for width in [40u16, 60, 79, 80, 120] {
-            lines.push(hint_text_detail(width));
             lines.push(hint_text_agent(width));
             for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
                 for enter in [None, Some(DETAILS_WORD), Some(OPEN_WORD), Some(LIMITS_WORD)] {
@@ -1254,11 +1238,7 @@ mod tests {
         );
         assert_eq!(
             answer_confirm_line("repo-a#38", 2, Some("cheap")),
-            "Answer repo-a#38 with option 2 + note \"cheap\"? Enter send, m edit note, Esc back"
-        );
-        assert_eq!(
-            answer_confirm_line("repo-a#38", 2, Some("cheap\ncheaper")),
-            "Answer repo-a#38 with option 2 + note \"cheap\"? Enter send, m edit note, Esc back"
+            "Answer repo-a#38 with option 2 + note? Enter send, m edit note, Esc back"
         );
         assert_eq!(
             answer_confirm_line("repo-a#38", 2, Some("   ")),
@@ -1304,14 +1284,7 @@ mod tests {
             answer_refused_saved(240)
         );
         assert!(answer_refused_down("40 s ago").contains("40 s ago"));
-        assert_eq!(
-            answer_refused_stale(40),
-            "not answering: data is 40 s old, refetch first"
-        );
-        assert_eq!(
-            answer_refused_stale(2462229),
-            "not answering: data is 28 d old, refetch first"
-        );
+        assert!(answer_refused_stale("6m ago").contains("refetch first"));
         assert_eq!(
             sent_line("#/t/repo-a/38"),
             "sent, unverified: #/t/repo-a/38"

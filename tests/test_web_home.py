@@ -245,6 +245,10 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertTrue(any("stampAgo" in chunk for chunk in agent))
         self.assertTrue(any("formatSpan" in chunk for chunk in agent))
         self.assertIn("formatSpan(idle)", js_body(text, "function statusText("))
+        # A non-finite idle never reaches the span: the status line
+        # stays bare "quiet" while the sub-line explains, so the two
+        # never disagree on the same row.
+        self.assertIn("Number.isFinite", js_body(text, "function statusText("))
         doing = js_body(text, "function doingSub(")
         self.assertIn("formatSpan(row.idle_s)", doing)
         self.assertIn("stampAgo(seenMs, nowMs)", doing)
@@ -272,6 +276,12 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertNotIn("Math.round", body)
         self.assertNotIn("Math.max", body)
         self.assertNotIn('" min"', body)
+        # An overdue or zero wait never reads "0 s": the chip names
+        # the due-now word the countdown sibling uses for past
+        # targets, and only finite waits reach the span at all.
+        self.assertIn("Number.isFinite", body)
+        self.assertIn("<= 0", body)
+        self.assertIn("next pass due now", body)
 
     def test_in_page_anchors_stay_on_home(self):
         shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
@@ -502,9 +512,9 @@ def js_format_span(total_s):
     Bools are never numbers and only finite numbers pass, exactly like
     the shipped body. `test_home_ages_share_the_pane_wording`,
     `test_home_running_for_column_shares_the_pane_wording` and
-    `test_loop_chip_shares_the_pane_wording` fail on any edit to the
-    shipped bodies, which is the signal to update this mirror and
-    re-check the matrix below.
+    `test_loop_chip_shares_the_pane_wording` fail on any rewording
+    of the shipped bodies, which is the signal to update this mirror
+    and re-check the matrix below.
     """
     if isinstance(total_s, bool) or not isinstance(total_s, (int, float)):
         return "not reported"
@@ -521,6 +531,24 @@ def js_format_span(total_s):
         rest = mins - hours * 60
         return str(hours) + " h" if rest == 0 else str(hours) + " h " + str(rest) + " m"
     return str(hours // 24) + " d"
+
+
+def js_loop_chip_text(next_pass_in_s):
+    """The `loopChip` wait branch in `next/home.js`, transliterated.
+
+    Only finite waits reach the span, exactly like the shipped body:
+    a wait at or past zero reads the due-now word, anything else is
+    no chip. `test_loop_chip_wait_words` fails on any edit to the
+    shipped branch, which is the signal to update this mirror and
+    re-check the matrix below.
+    """
+    if isinstance(next_pass_in_s, bool) or not isinstance(next_pass_in_s, (int, float)):
+        return None
+    if not math.isfinite(next_pass_in_s):
+        return None
+    if next_pass_in_s <= 0:
+        return "Loop running, next pass due now"
+    return "Loop running, next pass in " + js_format_span(next_pass_in_s)
 
 
 class HomePaneSpanAgreement(unittest.TestCase):
@@ -558,6 +586,41 @@ class HomePaneSpanAgreement(unittest.TestCase):
     def test_ticket_scenarios_read_pane_words(self):
         for seconds, words in self.MATRIX:
             self.assertEqual(js_format_span(seconds), words, seconds)
+
+    def test_format_span_body_keeps_the_pane_words(self):
+        agent = resources.files("korapy").joinpath("web/next/agent.js").read_text(encoding="utf-8")
+        body = js_body(agent, "export function formatSpan(")
+        # The matrix above pins the mirror: this pins the shipped
+        # body it mirrors, so a rewording of the span (or a dropped
+        # branch) fails here instead of passing green beside a split
+        # Home and pane.
+        for token in (
+            '" s"',
+            '" min"',
+            '" h "',
+            '" m"',
+            '" d"',
+            '"not reported"',
+            "Math.floor",
+            "48",
+            "Math.max",
+        ):
+            self.assertIn(token, body, token)
+
+    def test_loop_chip_wait_words(self):
+        for seconds, words in (
+            (3900, "Loop running, next pass in 1 h 5 m"),
+            (60, "Loop running, next pass in 1 min"),
+            (1, "Loop running, next pass in 1 s"),
+            (0, "Loop running, next pass due now"),
+            (-30, "Loop running, next pass due now"),
+            (float("inf"), None),
+            (float("nan"), None),
+            (True, None),
+            ("90", None),
+            (None, None),
+        ):
+            self.assertEqual(js_loop_chip_text(seconds), words, seconds)
 
 
 class HomeContract(unittest.TestCase):

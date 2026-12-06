@@ -6,15 +6,15 @@ p┃Project: proj-a                                         ┃…
 │┃Label: needs-decision                                   ┃│
 ├┃                                                        ┃┤
 │┃An Options block asks for a decision: 3 options, one    ┃│
-│┃↓ 1 more lines                                          ┃│
-└┃1) cache on disk                                        ┃┘
-┌┃2) cache in memory ★ recommended                        ┃┐
-│┃3) no cache                                             ┃│
-├┃d) Discuss it                                           ┃┤
-│┃o) My own answer                                        ┃│
-└┃a coordinator reads it                                  ┃┘
+│┃recommended.                                            ┃│
+└┃↓ 2 more lines                                          ┃┘
+┌┃1) cache on disk                                        ┃┐
+│┃2) cache in memory ★ recommended                        ┃│
+├┃3) no cache                                             ┃┤
+│┃d) Discuss it                                           ┃│
+└┃o) My own answer                                        ┃┘
 ┌┃Answer repo-a#38 with option 1? E┌───────────────────────┐
 │┃Ticket URL: https://example.com/r│answer failed: exit 3  │
 ├┃Dashboard: http://127.0.0.1:8420/└───────────────────────┘
-└┗ Enter send  m note  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘
+└┗ Enter send  m note  Esc back  y yank  q close  ? help━━┛┘
 q Tab a j/k Enter y za / : r ?

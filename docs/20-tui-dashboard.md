@@ -79,10 +79,11 @@ and an underline, each formatting only what the snapshot sent:
   The TUI never rewords it.
 - **Chip line.** The loop chip from `holds.loop` and `plan`
   (`Loop paused` when the loop or drive record reads paused or
-  frozen, else `Loop running, next pass in N min` from
-  `plan.next_pass_in_s`, the web's `loopChip` rule), plus the
-  `limits.verdict[]` chips. Chips carry no counts the server did
-  not send.
+  frozen, else `Loop running, next pass in <pane words>` from
+  `plan.next_pass_in_s` (`1 h 5 m`), `Loop running, next pass
+  due now` when the wait is at or past zero, the web's
+  `loopChip` rule), plus the `limits.verdict[]` chips. Chips
+  carry no counts the server did not send.
 - **Pipeline strip.** One ruled line of the server-sent counts in
   stage order (`queued`, `blocked`, `working`, `in review`,
   `fixing`, `shipping`, `merged`: the seven `tickets.STAGES`
@@ -481,30 +482,22 @@ The second exception to read-only is the answer flow. A Decision
 popup answers from the dashboard: its rows list the sent options
 (one marked recommended; the text shortens before the mark at
 narrow widths, never the reverse), `d` for discuss and `o` for a
-free-text answer; under the rows a pinned who-acts line names who
-the send reaches, visible at every size. The confirm line (or the
-risky confirm screen, which prints why and never sends `--confirm`
-on its own) sends through `korapy answer <ref> <N>
-[--message=TEXT] [--discuss]` run as a subprocess with argv only,
-never a shell string (the message rides one `--message=TEXT`
-argument, so a leading-dash word never parses as a flag). `m` on
-the confirm line opens a note box, sent as the pick plus the note
-and echoed as its first line on the confirm line, like a typed
-answer echoes its own. Pastes insert literally: the terminal
-wraps them (bracketed paste, restored on every exit path including
-signals), so a multi-line paste lands in the box instead of firing
-keys; without bracketed paste an armed confirm still stays safe,
-because only `Enter`, `Esc` and `m` act there, and the bottom
-keys name what acts in each mode (no `q close` with a box open,
-no `Enter send` while a post is in flight). The TUI holds no token
-and calls no forge.
+free-text answer; the confirm line (or the risky confirm screen,
+which prints why and never sends `--confirm` on its own) sends
+through `korapy answer <ref> <N> [--message=TEXT] [--discuss]`
+run as a subprocess with argv only, never a shell string (the
+message rides one `--message=TEXT` argument, so a leading-dash
+word never parses as a flag). `m` on the confirm line opens a
+note box, sent as the pick plus the note. Pastes insert literally:
+the terminal wraps them (bracketed paste, restored on every exit
+path including signals), so a multi-line paste lands in the box
+instead of firing keys. The TUI holds no token and calls no forge.
 Both runs go through the one injected answer seam
 (`tui/src/answer_run.rs`, `run_answer` and `run_nudge` with the
 `korapy` literal): stdout and stderr drain on threads while the
 exit polls on a bounded wait (60 s, killed on expiry, missing
-`korapy` reporting `NotFound` so the exact command shows on the
-armed confirm instead, yanked with `y` from the rows while its
-toast shows), each run on a worker thread posting `AnswerDone` /
+`korapy` reporting `NotFound` so the exact command shows to yank
+instead), each run on a worker thread posting `AnswerDone` /
 `NudgeDone` back through the one channel, like the copy path. An
 `Enter` inside 250 ms of the pick is the same reflex, not a send
 (the loop drops it before the fold, on the option and typed
@@ -523,9 +516,7 @@ before the split restores as an answer draft), and the post
 deletes it. A decision whose repo has no configured project still
 posts the marker comment through the forge seam when one reads,
 else refuses in words (`cannot answer from here: open the ticket`,
-`y` on the rows copying the URL). A live read older than the
-answer bound refuses with its age as a noun (`not answering: data
-is 28 d old, refetch first`), never with `ago`. A test pins this allowlist: the two
+`y` copying the URL). A test pins this allowlist: the two
 binaries (`tmux`, `korapy`) with their exact argv forms, and no
 other spawn, exist in `tui/src`.
 
@@ -543,12 +534,14 @@ own ticket.
 The peek document is `{peek: {state, lines, truncated}}`
 (`peek_for_ticket` through the one bounded reader in `peek.py`):
 at most 50 lines and 32 KiB read from the end of the newest
-session file of the ticket and role, each line `{at, kind, text}`
-with the entry's local-offset stamp, its kind (`says`, a tool
-name, `result`, `error`, or `unknown` for a diagnosed-unparseable
-record) and the one-line text. Streamed text fragments join into
-one `says` line per message; a tool result carries its output
-lines behind the one-line summary so the pane can fold them. A
+session file of the ticket and role, each line
+`{at, kind, text, head}` with the entry's local-offset stamp, its
+kind (`says`, a tool name, `result`, `error`, or `unknown` for a
+diagnosed-unparseable record), the one-line text, and whether the
+row opens its session record. A result carries its output lines
+behind the one-line summary head row, so the pane folds them
+without re-inferring the boundary from the summary's text.
+Streamed text fragments join into one `says` line per message. A
 missing or unreadable session answers 200 with
 `state: not-available` (the pane states the miss, never an empty
 pane); a peek never answers 404 for a missing session, and the
@@ -773,8 +766,9 @@ from the web, unchanged:
   `Limit blocked`, `Doctor`. No new word.
 - `Nothing needs you.` for the empty list, plus the rest of the
   verdict sentence.
-- `Loop running, next pass in N min` and `Loop paused` for the
-  chip line.
+- `Loop running, next pass in <pane words>` (`1 h 5 m`), `Loop
+  running, next pass due now` for a wait at or past zero, and
+  `Loop paused` for the chip line.
 - `data as of HH:MM:SS, N s ago` for freshness, and `old data`
   beside a card whose reading the server marked old.
 - `Cannot reach the server; showing data from N ago.` for the
@@ -869,7 +863,7 @@ from the one key table in section 6, rule 3):
 | `Esc` in the popup | step back (confirm line, then the text box with the draft kept, then help in place, then the closed popup), else close overlays and the agent view; never quits |
 | `L` | open the same popup straight on its Log tab (on a Needs you or Running now row, an Agents screen row or a search result; inside the popup, jump to the Log tab) |
 | `y` | yank the shown ticket's URL, never sending (the ticket URL the server sends, else the dashboard URL under the polled address; on an agent row, the row's ticket route under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; a toast bottom-right names the outcome (`copied ticket URL, 42 chars`, `copy sent, terminal did not answer`, `copy failed: <reason>`), success 2 s and error 4 s, a new toast replacing the old; a ticketless row flashes instead of copying |
-| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; in the popup, the shown ref; a missing ref flashes like a missing URL |
+| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's ref, else the selected agent row's; in the popup, the shown ref; a missing ref flashes like a missing URL |
 | `q` | close the popup, back out one level elsewhere, quit on Home |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`); on the Agents screen, open the peek below the table (120x40 and up) and pin follow |
 | `za` | fold or unfold the ended rows |
