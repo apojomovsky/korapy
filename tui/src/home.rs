@@ -1259,76 +1259,6 @@ fn window_capped<T: Clone>(
     window(rows, cursor, cap, row_lines)
 }
 
-/// Window the peek body into its visible budget: the clamped offset,
-/// the end, the rows hidden below, and whether the newest entry takes
-/// the rule row's place. A single hidden row below pins the tail
-/// instead of spending the pane on its marker; a starved pane with no
-/// body budget still shows the newest entry, so a marker-only pane
-/// never stands in for the text. Above plus drawn plus below still
-/// equals the whole document. `head` is the newest entry's head row
-/// when laid out at the same width: when the tail window would show
-/// a bare continuation line (one body row left, or no body budget),
-/// the window pins the head instead, so the row names its time and
-/// kind. A scrolled window keeps its exact offset: pinning only ever
-/// moves a window already on the tail.
-fn peek_window(
-    scroll: usize,
-    len: usize,
-    visible: usize,
-    head: Option<usize>,
-) -> (usize, usize, usize, bool) {
-    let mut eff = crate::peek::clamp_visible(scroll, len, visible);
-    let mut end = (eff + visible).min(len);
-    let mut below = len - end;
-    if below == 1 && end < len {
-        eff += 1;
-        end += 1;
-        below = 0;
-    }
-    let skip_rule = end == eff && len > 0;
-    if skip_rule {
-        eff = len - 1;
-        end = len;
-        below = 0;
-    }
-    // Pin the newest head when the tail window holds no head row: a
-    // trailing continuation line names no time and no kind. The
-    // hidden continuations fold behind their shown head, so the
-    // window reports no rows below and the follow title stands.
-    if end == len {
-        if let Some(h) = head.filter(|&h| h < len) {
-            if end == eff || (end - eff == 1 && h < eff) {
-                eff = h;
-                end = h + 1;
-                below = 0;
-            }
-        }
-    }
-    (eff, end, below, skip_rule)
-}
-
-/// Window off a leading entry-separator row: the pane draws its own
-/// underline above the body, so a window opening on a separator
-/// would double it. The skipped rule counts above, and a one-row
-/// window reaches one row further while rows still hide below, so
-/// above plus drawn plus below still equals the whole document.
-fn skip_leading_rule(
-    eff: usize,
-    end: usize,
-    below: usize,
-    len: usize,
-    first_is_rule: bool,
-) -> (usize, usize, usize) {
-    if !first_is_rule || eff >= end {
-        return (eff, end, below);
-    }
-    let eff = eff + 1;
-    if eff == end && end < len {
-        return (eff, end + 1, below.saturating_sub(1));
-    }
-    (eff, end, below)
-}
-
 /// The bottom-border scroll label: both hidden counts when rows
 /// hide on both sides, else the one side that hides. Empty when the
 /// window shows every row, so a fitting table keeps a plain border.
@@ -3432,28 +3362,19 @@ fn assemble_pair_tables(
         // The offset usually arrives window-clamped from the scroll
         // keys, but a parked `G` tail request lands as past-the-end
         // while its retarget fetch is in flight, and a shrunk
-        // document or a smaller pane overshoots too: clamp into the
-        // visible window here so the end state fills the pane
-        // instead of drawing no rows. Above plus drawn plus below
-        // still equals the whole document.
+        // document or a smaller pane overshoots too: the shared
+        // windowing clamps into the visible window here so the end
+        // state fills the pane instead of drawing no rows. Above
+        // plus drawn plus below still equals the whole document. A
+        // window opening on an entry separator yields to the next
+        // row, so the box keeps its one rule; a starved pane keeps
+        // its newest entry in the underline's place instead.
+        let window =
+            crate::peek::window_body(peek_scroll, peek_rows.len(), visible_k, peek_head, &|row| {
+                crate::peek::is_rule_row(&peek_rows[row])
+            });
         let (eff_scroll, end, below_k, skip_rule) =
-            peek_window(peek_scroll, peek_rows.len(), visible_k, peek_head);
-        // A window opening on an entry separator would double the
-        // pane's own underline: the separator gives way to the next
-        // row, counted above, so the box keeps its one rule. A
-        // starved pane keeps its newest entry in the underline's
-        // place instead.
-        let (eff_scroll, end, below_k) = if skip_rule {
-            (eff_scroll, end, below_k)
-        } else {
-            skip_leading_rule(
-                eff_scroll,
-                end,
-                below_k,
-                peek_rows.len(),
-                eff_scroll < end && is_rule_row(&peek_rows[eff_scroll]),
-            )
-        };
+            (window.first, window.end, window.below, window.skip_rule);
         let rows: Vec<Vec<CellSeg>> = peek_rows[eff_scroll..end].to_vec();
         // `following` shows at the fresh top and with the tail
         // visible: the rewrite applies only once the offset leaves
@@ -3739,17 +3660,6 @@ fn run_selected_index(shown: &[FittedRow], full: &[FittedRow], cursor: usize) ->
 /// splits on reads `┴` on that row (`+` in ASCII), closing the pair
 /// above. Title text wins over the stamp, so a title reaching the
 /// split keeps its character.
-/// Whether one laid-out peek row is a separator rule: a single dim
-/// run of rule glyphs. Rules size to the box inner width (the layout
-/// builds them at the pane width), so the box rebuilds them instead
-/// of cutting them with a marker.
-fn is_rule_row(row: &[CellSeg]) -> bool {
-    row.len() == 1
-        && row[0].tone == Tone::Dim
-        && !row[0].text.is_empty()
-        && row[0].text.chars().all(|c| c == '\u{2500}' || c == '-')
-}
-
 /// Columns the peek box keeps for its borders and padding: body
 /// rows lay out at the frame width minus this, so a wrapped row fits
 /// the pane instead of losing its tail to the box cut marker. The
@@ -3829,7 +3739,7 @@ fn push_peek_table(
     for row in rows {
         // Rules span the box inner width exactly: rebuilding them
         // here keeps the cut marker for real text, never for chrome.
-        let cells = if is_rule_row(&row) {
+        let cells = if crate::peek::is_rule_row(&row) {
             let glyph = if ascii { "-" } else { "\u{2500}" };
             vec![CellSeg::plain(glyph.repeat(widths[0]), Tone::Dim)]
         } else {
@@ -6584,138 +6494,6 @@ mod tests {
                 "the halves join back to the line"
             );
         }
-    }
-
-    /// A single hidden row below pins the tail instead of spending
-    /// the pane on its marker; a starved pane with no body budget
-    /// shows the newest entry in the rule row's place.
-    #[test]
-    fn peek_window_pins_the_tail_and_never_strands_one_row() {
-        // A single hidden row below pins the tail instead of spending
-        // the pane on its marker; a starved pane with no body budget
-        // shows the newest entry in the rule row's place instead of a
-        // marker-only pane (ticket 1790).
-        assert_eq!(peek_window(0, 10, 5, None), (0, 5, 5, false));
-        assert_eq!(
-            peek_window(4, 10, 5, None),
-            (5, 10, 0, false),
-            "one hidden row pins to the tail"
-        );
-        assert_eq!(
-            peek_window(0, 6, 5, None),
-            (1, 6, 0, false),
-            "a following top with one row below shows the newest"
-        );
-        assert_eq!(
-            peek_window(0, 5, 0, None),
-            (4, 5, 0, true),
-            "a starved pane shows the newest entry, not only its count"
-        );
-        assert_eq!(peek_window(0, 0, 5, None), (0, 0, 0, false));
-        assert_eq!(peek_window(0, 5, 10, None), (0, 5, 0, false));
-        // Above plus drawn plus below still equals the total, and a
-        // lone hidden row never stands.
-        for len in 0..=20usize {
-            for visible in 0..=8usize {
-                for scroll in 0..=len.saturating_add(2) {
-                    let (eff, end, below, skip_rule) = peek_window(scroll, len, visible, None);
-                    assert_eq!(
-                        eff + (end - eff) + below,
-                        len,
-                        "len={len} visible={visible} scroll={scroll}"
-                    );
-                    assert_ne!(
-                        below, 1,
-                        "len={len} visible={visible} scroll={scroll}: one row pins"
-                    );
-                    if skip_rule {
-                        assert_eq!((eff, end), (len - 1, len));
-                    } else {
-                        assert!(
-                            end - eff <= visible,
-                            "len={len} visible={visible} scroll={scroll}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_window_opening_on_a_separator_yields_to_the_next_row() {
-        // Ticket 1790: the pane draws its own underline above the
-        // body, so a window opening on an entry separator would show
-        // two rules in a row. The separator counts above instead;
-        // above plus drawn plus below still equals the total.
-        assert_eq!(skip_leading_rule(3, 6, 4, 10, true), (4, 6, 4));
-        assert_eq!(
-            skip_leading_rule(3, 4, 6, 10, true),
-            (4, 5, 5),
-            "a one-row window reaches one row further"
-        );
-        assert_eq!(
-            skip_leading_rule(9, 10, 0, 10, true),
-            (10, 10, 0),
-            "a trailing separator at the tail yields an empty window"
-        );
-        assert_eq!(skip_leading_rule(3, 6, 4, 10, false), (3, 6, 4));
-        assert_eq!(skip_leading_rule(5, 5, 5, 10, true), (5, 5, 5));
-        for len in 0..=20usize {
-            for visible in 0..=8usize {
-                for scroll in 0..=len.saturating_add(2) {
-                    let (eff, end, below, _) = peek_window(scroll, len, visible, None);
-                    for first_is_rule in [false, true] {
-                        let (eff, end, below) =
-                            skip_leading_rule(eff, end, below, len, first_is_rule);
-                        assert_eq!(
-                            eff + (end - eff) + below,
-                            len,
-                            "len={len} visible={visible} scroll={scroll}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn peek_window_pins_the_newest_head_when_one_row_is_left() {
-        // A one-row tail window on a trailing continuation names no
-        // time and no kind: with the newest head alongside, the pane
-        // pins the head instead, and a starved pane shows the head in
-        // the rule row's place. A scrolled window keeps its exact
-        // offset: pinning only ever moves a window already on the
-        // tail.
-        assert_eq!(
-            peek_window(usize::MAX, 5, 1, Some(3)),
-            (3, 4, 0, false),
-            "one row left shows the newest head, not its continuation"
-        );
-        assert_eq!(
-            peek_window(usize::MAX, 5, 1, Some(4)),
-            (4, 5, 0, false),
-            "a head tail row stays put"
-        );
-        assert_eq!(
-            peek_window(usize::MAX, 5, 0, Some(3)),
-            (3, 4, 0, true),
-            "a starved pane shows the newest head in the rule row's place"
-        );
-        assert_eq!(
-            peek_window(1, 5, 1, Some(3)),
-            (1, 2, 3, false),
-            "a scrolled window keeps its exact row"
-        );
-        assert_eq!(
-            peek_window(usize::MAX, 5, 2, Some(3)),
-            (3, 5, 0, false),
-            "room for the head and its continuation shows both"
-        );
-        assert_eq!(
-            peek_window(usize::MAX, 5, 1, Some(9)),
-            (4, 5, 0, false),
-            "an out-of-range head falls back to the tail row"
-        );
     }
 
     /// Both scroll counts ride one label when rows hide on both

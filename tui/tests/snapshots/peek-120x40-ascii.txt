@@ -15,9 +15,9 @@ Peek: running the board sync (following)
 ------------------------------------------------------------------------------------------------------------------------
 09:31:43 prompt   Continue.
 ------------------------------------------------------------------------------------------------------------------------
-09:36:54 says     Gate rerun underway on the merged tree; its result will wake this session. Then the takeoff ritual,
-                  the review round, and the PR once every gate stays green on both interpreters, with the full log kept
-                  for the record.
+09:36:54 says     Gate rerun underway on the merged tree; its result will wake this session. Then the takeoff
+                  ritual, the review round, and the PR once every gate stays green on both interpreters, with the
+                  full log kept for the record.
 
 
 

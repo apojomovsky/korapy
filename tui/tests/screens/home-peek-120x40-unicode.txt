@@ -31,9 +31,9 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 │ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
 │ 19:40:02 says     waiting on the checks                                                                              │
 │ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
-│ 19:40:03 says     packing the fourth line with enough words to wrap onto more rows inside the box packing the fourth │
-│                   line with enough words to wrap onto more rows inside the box packing the fourth line with enough   │
-│                   words to wrap onto more rows inside the box                                                        │
+│ 19:40:03 says     packing the fourth line with enough words to wrap onto more rows inside the box packing the        │
+│                   fourth line with enough words to wrap onto more rows inside the box packing the fourth line        │
+│                   with enough words to wrap onto more rows inside the box                                            │
 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
 
