@@ -299,7 +299,7 @@ class SyncAllProjectsTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.db = os.path.join(self.tmp.name, "board.sqlite")
 
-    def sync(self, items, driven, budgets, order, starved):
+    def sync(self, items, driven, budgets, order, starved, budget_skipped=None):
         store = stored(self.db, [(repo, number, "open") for repo, number in items])
         self.addCleanup(store.close)
 
@@ -332,6 +332,7 @@ class SyncAllProjectsTest(unittest.TestCase):
             project_order=order,
             project_budgets=budgets,
             starved=starved,
+            budget_skipped=budget_skipped,
         )
 
     def test_second_project_gets_its_floor(self):
@@ -363,7 +364,7 @@ class SyncAllProjectsTest(unittest.TestCase):
         self.assertEqual(starved, {})
         self.assertEqual(result[1], [])
 
-    def test_starved_project_skips_remaining_repos_quietly(self):
+    def test_starved_project_marks_remaining_repos_failed(self):
         driven = {
             "blue": frozenset({"acme/app", "acme/extra"}),
             "red": frozenset({"acme/api"}),
@@ -373,19 +374,87 @@ class SyncAllProjectsTest(unittest.TestCase):
             "red": trackers.RestBudget(10, project="red"),
         }
         starved = {}
+        budget_skipped: set = set()
         result = self.sync(
             [("acme/app", 7), ("acme/extra", 8), ("acme/api", 2)],
             driven,
             budgets,
             ["blue", "red"],
             starved,
+            budget_skipped,
         )
         seen, errors = result[0], result[1]
         self.assertEqual(seen, 1)
         self.assertEqual(errors, [])
         self.assertEqual(starved, {"blue": 2})
+        # A slice-skipped repo never synced, so its rows are unverified
+        # like a rest-budget skip; the repo that spent the slice
+        # mid-sync ran, so it stays verified.
+        self.assertEqual(result[9], ("acme/extra",))
+        self.assertEqual(budget_skipped, {"acme/extra"})
         self.assertNotIn("acme/app", result[9])
-        self.assertNotIn("acme/extra", result[9])
+
+    def test_slice_skipped_claim_names_the_spent_budget(self):
+        driven = {
+            "blue": frozenset({"acme/app", "acme/extra"}),
+            "red": frozenset({"acme/api"}),
+        }
+        budgets = {
+            "blue": trackers.RestBudget(1, project="blue"),
+            "red": trackers.RestBudget(10, project="red"),
+        }
+        items = [("acme/app", 7), ("acme/extra", 8), ("acme/api", 2)]
+        store = stored(self.db, [(repo, number, "open") for repo, number in items])
+        self.addCleanup(store.close)
+        store.claim("acme/extra", 8, "drive-host-1-12000-acme--extra-8", "host-1", now=1000.0)
+
+        def factory(repo, budgets=budgets):
+            for project, repos in driven.items():
+                if repo in repos:
+                    budget = budgets[project]
+                    spend = 5 if project == "blue" else 1
+                    return SpendingTracker(
+                        [
+                            reading(repo=r, number=number, updated_at=2000.0)
+                            for r, number in items
+                            if r == repo
+                        ],
+                        budget,
+                        spend,
+                    )
+            raise KeyError(repo)
+
+        starved = {}
+        budget_skipped: set = set()
+        result = drive.sync_all(
+            store,
+            factory,
+            operators=["alice"],
+            now=2000.0,
+            driven=driven,
+            project_order=["blue", "red"],
+            project_budgets=budgets,
+            starved=starved,
+            budget_skipped=budget_skipped,
+        )
+        self.assertEqual(result[9], ("acme/extra",))
+        out = io.StringIO()
+        released = drive.release_orphans(
+            store,
+            now=2000.0,
+            gone_s=3600.0,
+            present_agents=frozenset(),
+            live_units=frozenset(),
+            out=out,
+            sync_failed_repos=set(result[9]),
+            budget_skipped_repos=budget_skipped,
+        )
+        self.assertEqual(released, 0)
+        self.assertIn(
+            "orphan recovery refused acme/extra: rest budget spent, claims kept",
+            out.getvalue(),
+        )
+        self.assertNotIn("sync failed", out.getvalue())
 
     def test_genuine_errors_still_fail_without_exhaustion(self):
         store = stored(self.db, [("acme/app", 7, "open")])

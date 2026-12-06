@@ -111,6 +111,22 @@ class FinishedHoldersTest(unittest.TestCase):
         self.assertEqual(captured, {})
         self.assertIn("finished holder capture refused app: sync failed", err.getvalue())
 
+    def test_a_budget_skipped_repo_names_the_spent_budget(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        err = io.StringIO()
+        captured = drive._capture_finished_holders(
+            store,
+            agent_states={WORKER: (FINISHED, NOW)},
+            err=err,
+            sync_failed_repos=frozenset({"app"}),
+            budget_skipped_repos=frozenset({"app"}),
+        )
+        self.assertEqual(captured, {})
+        self.assertIn("finished holder capture refused app: rest budget spent", err.getvalue())
+        self.assertNotIn("sync failed", err.getvalue())
+
     def test_live_stale_gone_foreign_and_unknown_holders_are_ignored(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 8, "open"), ("app", 9, "open")])
         self.addCleanup(store.close)
