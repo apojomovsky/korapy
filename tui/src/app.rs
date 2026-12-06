@@ -7676,10 +7676,66 @@ mod tests {
     /// first visible head, never a continuation line. The box edges
     /// ride along in the row text, so the match reads past them.
     fn first_peek_head(app: &App) -> Option<String> {
-        home_peek_texts(app).into_iter().find(|text| {
+        first_head_in(home_peek_texts(app))
+    }
+
+    /// The first row carrying a time and a kind among drawn peek
+    /// texts: the first visible head on any surface, never a
+    /// continuation line. Box edges ride along in Home texts, so the
+    /// match reads past them.
+    fn first_head_in(texts: Vec<String>) -> Option<String> {
+        texts.into_iter().find(|text| {
             let content = text.trim_start_matches(['\u{2502}', '|', ' ']);
             content.get(2..3) == Some(":") && content.get(5..6) == Some(":")
         })
+    }
+
+    /// The Agents screen peek body row texts at 120x40, in order: the
+    /// real table frame, so the taller pane windows like the screen
+    /// does. The peek title opens the section and the hint closes the
+    /// frame, so the body reads between them.
+    fn agents_peek_texts(app: &App) -> Vec<String> {
+        let frame = crate::agents_view::agents_frame(
+            crate::agents_view::SortKey::Running,
+            false,
+            true,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            1,
+            app.ascii,
+            false,
+            String::new(),
+            "",
+            &app.peek,
+            false,
+        );
+        let title = frame.lines.iter().position(|line| line.contains("Peek: "));
+        match title {
+            Some(at) => frame.lines[at + 1..frame.lines.len().saturating_sub(1)].to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The popup Peek tab body row texts in draw order: the exact
+    /// content builder the popup draws (box inner width, unfolded),
+    /// from its top, like `pop.scroll = 0` shows.
+    fn popup_peek_texts(app: &App) -> Vec<String> {
+        let wrap_w = crate::popup::popup_width(120).saturating_sub(2).max(1);
+        crate::peek::render_following_rows(
+            &app.peek,
+            app.snapshot.as_ref(),
+            wrap_w,
+            app.ascii,
+            false,
+            false,
+        )
+        .into_iter()
+        .map(|row| crate::peek::row_text(&row))
+        .collect()
     }
 
     #[test]
@@ -7832,6 +7888,82 @@ mod tests {
         assert_eq!(app.peek.scroll, 0, "the top holds across the arrival");
         let head1 = first_peek_head(&app).expect("a head on screen");
         assert_eq!(head0, head1, "the oldest entry stays under the cursor");
+    }
+
+    #[test]
+    fn paused_near_the_tail_holds_on_the_agents_screen_across_two_arrivals() {
+        // Home `G`, ONE `k`, then the Agents screen at 120x40 with two
+        // arrivals in one refresh. The Agents peek pane is taller than
+        // Home's, so clamping the Home-held offset into its own tail
+        // slid the reader off the held entry while the title still
+        // read paused. The paused window starts at the held entry
+        // instead: the first visible head never moves, the title keeps
+        // its held word, and both arrivals mark `new`.
+        let (old, new) = collapse_pair(2);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses");
+        app.screen = Screen::Agents;
+        let head0 = first_head_in(agents_peek_texts(&app)).expect("a head on screen");
+        assert!(
+            !head0.contains("entry 0"),
+            "one `k` off the tail never shows the oldest entry, got {head0:?}"
+        );
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.fresh, 2, "both arrivals mark new");
+        let texts = agents_peek_texts(&app);
+        let head1 = first_head_in(texts.clone()).expect("a head on screen");
+        assert_eq!(
+            head0, head1,
+            "the held entry stays under the cursor on Agents"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains(" new")),
+            "the arrivals mark new on Agents, got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_popup_peek_opened_from_a_paused_pane_holds_across_two_arrivals() {
+        // The same held entry through the popup Peek tab: opened from
+        // a pane paused near the tail, the tab content starts at the
+        // held entry in its own layout (never a Home-width offset into
+        // the narrower box), so two arrivals leave the first visible
+        // head in place and mark `new`. The popup parks at its top
+        // (`pop.scroll = 0`): the held entry is the content it opens
+        // on.
+        let (old, new) = collapse_pair(2);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses");
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Agent,
+            tab: popup::PopupTab::Peek,
+            agent_id: Some("agent-a9".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(0),
+            "a paused Peek tab opens at its top"
+        );
+        let head0 = first_head_in(popup_peek_texts(&app)).expect("a head on screen");
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.fresh, 2, "both arrivals mark new");
+        let texts = popup_peek_texts(&app);
+        let head1 = first_head_in(texts.clone()).expect("a head on screen");
+        assert_eq!(
+            head0, head1,
+            "the held entry stays under the cursor in the popup"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains(" new")),
+            "the arrivals mark new in the popup, got {texts:?}"
+        );
     }
 
     #[test]

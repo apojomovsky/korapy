@@ -1343,6 +1343,66 @@ pub fn first_row_anchor(
     None
 }
 
+/// The body row a paused pane starts its window from: the held
+/// entry's head row in this layout, resolved through the drawn
+/// anchor's head key (stamp, kind, head text: the same triple the
+/// arrival count and the refresh anchor read, so a demoted multi-row
+/// entry still matches its re-sent self). `None` while following,
+/// with no anchor, or when the anchor names no entry of this
+/// document: those panes window the raw offset exactly like before.
+///
+/// One resolver feeds every surface that windows the peek document
+/// at its own width (the Agents table peek, the agent view, the popup
+/// Peek tab): the key path and the refresh hold the entry, and each
+/// surface starts from its held row in its own layout instead of
+/// clamping a foreign offset into its own tail, so a taller pane
+/// never slides a paused reader off the held entry. Home needs no
+/// call: its refresh already re-anchors the raw offset onto the same
+/// entry for its own height. A held start never clamps into the
+/// tail: the rows below pad instead, and the counts still sum to the
+/// whole document.
+pub fn paused_window_start(
+    state: &PeekState,
+    doc: &PeekDoc,
+    width: usize,
+    ascii: bool,
+    fold: bool,
+) -> Option<usize> {
+    if state.following {
+        return None;
+    }
+    let anchor = state.drawn.as_ref()?;
+    let entries = entries_for(doc);
+    let index = anchor.entry_index(&entries)?;
+    let kind_w = kind_width(&entries);
+    // The held row in layout order (rules included, like the draw
+    // path): marks never change a row count, so the walk lays out
+    // unmarked and still names the rows the frame draws. A rule
+    // anchor reads its entry's head, like the frame's rule yield,
+    // and an offset inside the entry rides along clamped to the
+    // rows this layout folds (a width change wraps differently),
+    // so a wrapped row stays inside its entry whatever the width.
+    let mut row = usize::from(doc.truncated);
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            row += 1;
+        }
+        if i == index {
+            if anchor.rule {
+                return Some(row);
+            }
+            let shown = entry_rows(entry, width, ascii, false, fold, kind_w)
+                .len()
+                .max(1);
+            return Some(row + anchor.intra.min(shown - 1));
+        }
+        row += entry_rows(entry, width, ascii, false, fold, kind_w)
+            .len()
+            .max(1);
+    }
+    None
+}
+
 /// Greedy word wrap without cut markers: words fill rows to the
 /// width, and a word longer than the row splits on an extended
 /// grapheme cluster boundary with no marker, so the continuation
@@ -1972,15 +2032,23 @@ pub fn render_following_rows(
         )]];
     }
     let body = body_rows(state, snapshot, width, ascii, fold);
-    // A parked tail offset (`TAIL_SCROLL`: a `G`, or a following
-    // retarget still holding its fetch offset) reads the whole
-    // document from the top: the popup box windows the tail itself
-    // and the pane paths window into their own rows, so slicing
-    // from the raw offset would draw an empty title-only pane.
-    let start = if state.scroll >= body.len() {
-        0
-    } else {
-        state.scroll
+    // A paused pane starts from the held entry in this layout (the
+    // same resolver the Agents and agent views read), so a popup
+    // opened from a paused pane near the tail holds its entry across
+    // arrivals instead of sliding on a Home-width offset. A parked
+    // tail offset (`TAIL_SCROLL`: a `G`, or a following retarget still
+    // holding its fetch offset) reads the whole document from the
+    // top: the popup box windows the tail itself and the pane paths
+    // window into their own rows, so slicing from the raw offset
+    // would draw an empty title-only pane.
+    let held = state
+        .doc
+        .as_ref()
+        .and_then(|doc| paused_window_start(state, doc, width, ascii, fold));
+    let start = match held {
+        Some(start) => start.min(body.len()),
+        None if state.scroll >= body.len() => 0,
+        None => state.scroll,
     };
     let mut out = vec![vec![CellSeg::plain(
         title_line_following(state, snapshot, width, ascii, following),
@@ -2047,7 +2115,19 @@ pub fn render_windowed_rows(
     }
     let body = body_rows(state, snapshot, width, ascii, true);
     let visible_body = visible.saturating_sub(1);
-    let eff = clamp_visible(state.scroll, body.len(), visible_body);
+    // A paused pane windows from the held entry, never from a foreign
+    // offset clamped into this view's tail: the Home key path holds an
+    // offset for Home's height, and clamping it into a taller box
+    // would slide the reader off the held entry. The rows below pad
+    // instead of pulling the start back.
+    let eff = match state
+        .doc
+        .as_ref()
+        .and_then(|doc| paused_window_start(state, doc, width, ascii, true))
+    {
+        Some(start) => start.min(body.len()),
+        None => clamp_visible(state.scroll, body.len(), visible_body),
+    };
     let end = (eff + visible_body).min(body.len());
     let mut title = agent_title_line(state, snapshot, width, ascii);
     // A fresh top reads `following` until the person scrolls: the
@@ -3706,6 +3786,95 @@ mod tests {
             again_rebuilt.as_ref().map(|anchor| anchor.head.as_str()),
             Some("c"),
             "the anchor still names the held entry"
+        );
+    }
+
+    #[test]
+    fn paused_window_start_names_the_held_head_in_each_layout() {
+        // The one resolver every windowed surface reads: the held
+        // entry's head row in the caller's own layout (width and
+        // fold), `None` while following, with no anchor, or when the
+        // anchor names no entry of the document.
+        use crate::model::{PeekDoc, PeekLine};
+        let line = |at: &str, kind: &str, text: &str, head: bool| PeekLine {
+            at: at.to_string(),
+            kind: kind.to_string(),
+            text: text.to_string(),
+            head,
+        };
+        let doc = PeekDoc {
+            state: "ready".to_string(),
+            lines: vec![
+                line("19:40:00", "", "first words", false),
+                line("19:40:01", "", "second words", false),
+                line("19:40:02", "bash", "make check 2>&1 | tail -3", true),
+                line("19:40:02", "bash", "check output line 0", false),
+                line("19:40:02", "bash", "check output line 1", false),
+                line("19:40:03", "", "third words", false),
+            ],
+            truncated: false,
+        };
+        let mut state = PeekState {
+            following: false,
+            drawn: Some(DrawnAnchor {
+                at: "19:40:03".to_string(),
+                kind: "says".to_string(),
+                head: "third words".to_string(),
+                intra: 0,
+                rule: false,
+                visible: 5,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, true),
+            Some(6),
+            "the folded layout reads the tool head plus its count on one row"
+        );
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 40, false, true),
+            Some(6),
+            "the head row is width-free while nothing wraps"
+        );
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, false),
+            Some(8),
+            "the unfolded layout shows the tool output lines"
+        );
+        // An offset inside a single-row entry clamps to its head, and
+        // a rule anchor reads the head the frame yields to.
+        let held = |intra: usize, rule: bool| DrawnAnchor {
+            at: "19:40:01".to_string(),
+            kind: "says".to_string(),
+            head: "second words".to_string(),
+            intra,
+            rule,
+            visible: 5,
+        };
+        state.drawn = Some(held(1, false));
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, true),
+            Some(2),
+            "the intra-entry offset clamps to the entry's only row"
+        );
+        state.drawn = Some(held(0, true));
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, true),
+            Some(2),
+            "a rule anchor reads its entry's head"
+        );
+        state.following = true;
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, true),
+            None,
+            "a following pane windows the tail, never the anchor"
+        );
+        state.following = false;
+        state.drawn = None;
+        assert_eq!(
+            super::paused_window_start(&state, &doc, 80, false, true),
+            None,
+            "no anchor windows the raw offset"
         );
     }
 
