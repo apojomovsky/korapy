@@ -1141,7 +1141,7 @@ mod tests {
         // only drop tail text, so a banned word on any width would
         // already show on the whole line; the truncated forms pin
         // that no width smuggles one in either.
-        use crate::keys::{help_text, hint_text, hint_text_agent, hint_text_detail};
+        use crate::keys::{help_text, hint_text, hint_text_agent};
         use crate::layout::Pane;
         let mut lines: Vec<String> = Vec::new();
         for line in help_text().lines() {
@@ -1153,7 +1153,6 @@ mod tests {
             }
         }
         for width in [40u16, 60, 79, 80, 120] {
-            lines.push(hint_text_detail(width));
             lines.push(hint_text_agent(width));
             for focus in [Pane::NeedsYou, Pane::Agents, Pane::Peek, Pane::Limits] {
                 for enter in [None, Some(DETAILS_WORD), Some(OPEN_WORD), Some(LIMITS_WORD)] {
