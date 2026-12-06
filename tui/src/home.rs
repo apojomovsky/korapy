@@ -4275,10 +4275,12 @@ mod tests {
             .collect()
     }
 
-    /// Whether a table text names windowed-out rows: either scroll
-    /// count, alone or beside the other (`1 above, 3 below`).
+    /// Whether a table text names windowed-out rows: a directional
+    /// scroll count (`1 more below`, `1 above, 3 below`) or the
+    /// `+N more` hidden-rows marker, which ends the line with no
+    /// trailing space on a narrow title.
     fn names_hidden(text: &str) -> bool {
-        text.contains("more ") || text.contains("above") || text.contains("below")
+        text.contains("more") || text.contains("above") || text.contains("below")
     }
 
     /// The non-blank body-row texts of one table: the pair pads
@@ -8640,6 +8642,19 @@ mod tests {
     }
 
     #[test]
+    fn names_hidden_spots_every_hidden_marker() {
+        // Both hidden-rows wordings count: the directional scroll
+        // counts and the `+N more` marker, which ends the line with
+        // no trailing space on a narrow title.
+        assert!(names_hidden("Needs you +12 more"));
+        assert!(names_hidden("1 more below"));
+        assert!(names_hidden("2 more above"));
+        assert!(names_hidden("1 above, 3 below"));
+        assert!(!names_hidden("Needs you"));
+        assert!(!names_hidden(""));
+    }
+
+    #[test]
     fn narrow_tables_name_their_hidden_rows() {
         // Below 60 columns the Needs-you and Running-now panes are
         // unboxed: a windowed list names its hidden rows in its title,
@@ -8665,7 +8680,7 @@ mod tests {
             "the focused narrow list stays drawn"
         );
         assert!(
-            frame.needs_title.contains('+'),
+            names_hidden(&frame.needs_title),
             "the windowed narrow Needs-you names its hidden rows, got {:?}",
             frame.needs_title
         );
