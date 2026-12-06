@@ -2351,6 +2351,46 @@ class ReclaimSweepTest(unittest.TestCase):
             f"no unreadable-reread keep: {outcome.kept}",
         )
 
+    def test_sweep_apply_with_raising_registry_reread_keeps_everything(self):
+        target = self.old_build_dir()
+
+        def entries_fn():
+            raise OSError("registry dir unreadable")
+
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[finished_entry("acme", 1102)],
+            entries_fn=entries_fn,
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+        self.assertTrue(
+            any("unreadable at apply" in reason for _path, reason in outcome.kept),
+            f"no raising-reread keep: {outcome.kept}",
+        )
+
+    def test_sweep_apply_with_raising_live_reread_keeps_the_row(self):
+        target = self.old_build_dir()
+
+        def live_fn():
+            raise OSError("units unreadable")
+
+        outcome, removed, _seen = self.sweep(
+            self.write_ops(),
+            scan=lambda root: [dir_entry(target, mtime=NOW - 9 * HOUR)],
+            entries=[finished_entry("acme", 1102)],
+            live_fn=live_fn,
+        )
+        self.assertTrue(outcome.swept)
+        self.assertEqual(removed, [])
+        self.assertTrue(os.path.exists(target))
+        self.assertTrue(
+            any("live listing failed" in reason for _path, reason in outcome.kept),
+            f"no raising-live-reread keep: {outcome.kept}",
+        )
+
     def test_bound_applies_largest_first(self):
         big = self.old_build_dir("build-1102-big", size=512)
         small = self.old_build_dir("build-1103-small", size=64)
