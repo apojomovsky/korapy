@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "20-tui-dashboard.md"
 WORDS = ROOT / "src" / "korapy" / "web" / "next" / "words.js"
+WORDS_RS = ROOT / "tui" / "src" / "words.rs"
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 
 #: Boxed-ledger lines start with one of these; title, verdict, chip,
@@ -85,7 +86,9 @@ def pipeline_strip_lines(lines):
     `working 1 review 2` with no rule character; both escaped
     the old `review` + pipe pin. Scoping to ledger mockups keeps
     the prose stage list out, and the unboxed check keeps boxed
-    table rows (which may mention review) out.
+    table rows (which may mention review) out. Low 1692 pins the
+    `starts today` token to `starts_line` in `tui/src/words.rs`
+    (see the 120-strip test).
     """
     from korapy import tickets
 
@@ -341,7 +344,15 @@ class LedgerDocContent(unittest.TestCase):
         mockup must draw a ruled strip line carrying both, or the T4
         implementer ships the 80 six-stage strip at every width.
         Selection shares the `pipeline_strip_lines` pin (Low 1451).
+        Low 1692: the `starts today` selector token is pinned to its
+        owner, the `starts_line` formatter in `tui/src/words.rs`, the
+        way `in review` is pinned to `words.js` above. The pin matches
+        the formatter's `of {max}` literal, which only `starts_line`
+        carries, so a bare doc-comment mention cannot satisfy it. A
+        reworded drive count plus a reflowed strip carrying only that
+        count would otherwise let a rename escape the pin fail-open.
         """
+        self.assertIn("of {max} starts today", WORDS_RS.read_text(encoding="utf-8"))
         blocks = ledger_blocks(DOC.read_text(encoding="utf-8"))
         wide = [lines for _info, lines in blocks if max(map(display_width, lines)) == 120]
         self.assertTrue(wide)
