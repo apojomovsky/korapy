@@ -8286,7 +8286,7 @@ def _worktree_ticket(repo, branch):
     Only a `<type>/<n>-<slug>` branch proves its ticket: a worktree on
     any other branch never reads as a ticket's, so the live-unit hold
     check below cannot misfire on it. The hold check is ticket-scoped;
-    an unreadable live set keeps every planned row instead.
+    an unreadable live set keeps every planned registered row instead.
     """
     match = worktrees.TICKET_BRANCH_RE.match(branch or "")
     if match is None:
@@ -8317,7 +8317,7 @@ def sweep_worktree_rows(
     that were never candidates (the main checkout, open branches) stay
     silent. The live-unit hold check is ticket-scoped: only a
     ticket-named branch can read as held, while an unreadable live
-    set (`live is None`) keeps every planned row with the
+    set (`live is None`) keeps every planned registered row with the
     "live units unreadable" reason, ticket-named or not. `roots`
     holds the worktree roots the remover is contained to. A repo the
     sweep cannot read is noted and skipped, never fatal: other repos
