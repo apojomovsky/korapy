@@ -339,6 +339,15 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertIn('"ci"', body)
         self.assertIn('"CI"', body)
         self.assertIn("charAt(0).toUpperCase()", body)
+        # The shape, not just the words: capitalizing every part or
+        # changing the separator keeps every substring above while
+        # changing each rendered title, so the guard, the single
+        # uppercasing and the separator are pinned too.
+        self.assertIn("if (index === 0)", body)
+        self.assertEqual(body.count("toUpperCase()"), 1)
+        self.assertIn('.split("-")', body)
+        self.assertIn("part.slice(1)", body)
+        self.assertIn('.join(" ")', body)
 
     def test_tile_note_words_are_pinned(self):
         text = self.text()
@@ -375,6 +384,21 @@ class HomeSourceDiscipline(unittest.TestCase):
         text = self.text()
         body = js_body(text, "function stageName(")
         self.assertIn('"Merged today"', body)
+        # The shape, not just the merged word: only the first letter
+        # is uppercased, so "In review" never becomes "In Review".
+        self.assertIn('stage === "merged"', body)
+        self.assertEqual(body.count("toUpperCase()"), 1)
+        self.assertIn("stage.slice(1)", body)
+        # One fact, one place: the Tickets view labels the same
+        # stages with the same words as the Home tiles, so the
+        # second resolver is pinned to the same list.
+        shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
+        labels_match = re.search(r"STAGE_LABELS\s*=\s*\{(.*?)\};", shell, re.S)
+        self.assertIsNotNone(labels_match, "STAGE_LABELS")
+        assert labels_match is not None
+        labels = re.findall(r'"?([\w][\w ]*)"?\s*:\s*"([^"]+)"', labels_match.group(1))
+        self.assertEqual([key for key, _ in labels], stages)
+        self.assertEqual([label for _, label in labels], [stage_name(stage) for stage in stages])
 
     def test_ended_count_is_text_not_a_link(self):
         text = self.text()
