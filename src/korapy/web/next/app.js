@@ -2304,8 +2304,14 @@ function renderWaitingCard(drive, plan, nowMs) {
     let small = "A ticket that waits shows here with the limit that stopped it.";
     const nextIn =
       plan !== null && typeof plan === "object" ? plan.next_pass_in_s : null;
-    if (typeof nextIn === "number" && Number.isFinite(nextIn) && nextIn >= 0) {
-      small = "Next pass " + formatCountdown(nextIn * 1000, nowMs) + ". " + small;
+    // The same wait the Home chip names: the pane's formatSpan is
+    // the one resolver, never the epoch-target countdown fed a bare
+    // duration (which always read past and said "due now"). A wait
+    // at or past zero reads due, matching the chip's word.
+    if (typeof nextIn === "number" && Number.isFinite(nextIn)) {
+      small =
+        (nextIn <= 0 ? "Next pass due now. " : "Next pass in " + formatSpan(nextIn) + ". ") +
+        small;
     }
     const note = textEl("p", small);
     note.className = "small";
