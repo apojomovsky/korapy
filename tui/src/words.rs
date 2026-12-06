@@ -117,6 +117,23 @@ pub fn age_old(age_s: u64) -> String {
     format!("{age_s} s ago")
 }
 
+/// An age noun without `ago` (`40 s`, `5 m`, `2 h`, `28 d`): the
+/// stale-data refusal reads `data is ... old`, so the phrase must
+/// never carry `ago`. Large ages collapse to minutes, hours and
+/// days like the table AGE column does.
+pub fn age_noun(age_s: u64) -> String {
+    if age_s < 60 {
+        return format!("{age_s} s");
+    }
+    if age_s / 60 < 60 {
+        return format!("{} m", age_s / 60);
+    }
+    if age_s / 3600 < 48 {
+        return format!("{} h", age_s / 3600);
+    }
+    format!("{} d", age_s / 86_400)
+}
+
 /// The kept-query word when a `/` query matches nothing.
 pub const NO_MATCHES: &str = "no matches";
 
@@ -565,9 +582,13 @@ pub fn answer_refused_down(age: &str) -> String {
     format!("not answering: server down, showing data from {age}")
 }
 /// The stale-data refusal: live footer, but the data is older than
-/// the answer bound.
-pub fn answer_refused_stale(age: &str) -> String {
-    format!("not answering: data is {age} old, refetch first")
+/// the answer bound. The age is seconds, rendered as a noun (`40 s`,
+/// `28 d`), never with `ago`.
+pub fn answer_refused_stale(age_s: u64) -> String {
+    format!(
+        "not answering: data is {} old, refetch first",
+        age_noun(age_s)
+    )
 }
 
 /// Split a ticket ref into its repo and number (`owner/repo#N`)
@@ -1105,7 +1126,7 @@ mod tests {
             ANSWER_BOX_HINT.to_string(),
             answer_refused_saved(240),
             answer_refused_down("40 s ago"),
-            answer_refused_stale("6m ago"),
+            answer_refused_stale(360),
             sent_line("#/t/repo-a/38"),
             copied_line(COPIED_THROUGH_TMUX, "#/t/repo-a/38"),
             DETAIL_TICKET_URL_LABEL.to_string(),
@@ -1268,7 +1289,14 @@ mod tests {
             answer_refused_saved(240)
         );
         assert!(answer_refused_down("40 s ago").contains("40 s ago"));
-        assert!(answer_refused_stale("6m ago").contains("refetch first"));
+        assert_eq!(
+            answer_refused_stale(40),
+            "not answering: data is 40 s old, refetch first"
+        );
+        assert_eq!(
+            answer_refused_stale(2462229),
+            "not answering: data is 28 d old, refetch first"
+        );
         assert_eq!(
             sent_line("#/t/repo-a/38"),
             "sent, unverified: #/t/repo-a/38"
@@ -1545,6 +1573,11 @@ mod tests {
             "Cannot reach the server; showing data from 40 s ago."
         );
         assert_eq!(age_old(40), "40 s ago");
+        assert_eq!(age_noun(4), "4 s");
+        assert_eq!(age_noun(40), "40 s");
+        assert_eq!(age_noun(300), "5 m");
+        assert_eq!(age_noun(7200), "2 h");
+        assert_eq!(age_noun(2462229), "28 d");
         assert_eq!(
             waiting_line("127.0.0.1:8420"),
             "no snapshot yet (trying 127.0.0.1:8420)"
