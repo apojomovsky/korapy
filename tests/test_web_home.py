@@ -512,9 +512,9 @@ def js_format_span(total_s):
     Bools are never numbers and only finite numbers pass, exactly like
     the shipped body. `test_home_ages_share_the_pane_wording`,
     `test_home_running_for_column_shares_the_pane_wording` and
-    `test_loop_chip_shares_the_pane_wording` fail on any edit to the
-    shipped bodies, which is the signal to update this mirror and
-    re-check the matrix below.
+    `test_loop_chip_shares_the_pane_wording` fail on any rewording
+    of the shipped bodies, which is the signal to update this mirror
+    and re-check the matrix below.
     """
     if isinstance(total_s, bool) or not isinstance(total_s, (int, float)):
         return "not reported"
@@ -594,7 +594,17 @@ class HomePaneSpanAgreement(unittest.TestCase):
         # body it mirrors, so a rewording of the span (or a dropped
         # branch) fails here instead of passing green beside a split
         # Home and pane.
-        for token in ('" s"', '" min"', '" h "', '" m"', '" d"', '"not reported"', "Math.floor"):
+        for token in (
+            '" s"',
+            '" min"',
+            '" h "',
+            '" m"',
+            '" d"',
+            '"not reported"',
+            "Math.floor",
+            "48",
+            "Math.max",
+        ):
             self.assertIn(token, body, token)
 
     def test_loop_chip_wait_words(self):
