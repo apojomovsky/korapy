@@ -3,7 +3,7 @@
 One report over the checks that already exist, plus the host checks that do
 not. It installs nothing and changes no fleet state; its one write is
 recording the run itself (`doctorrecord`) for the dashboard. A failing
-check prints the command a human would run, in the style of `korapy deps`.
+check prints the command the maintainer would run, in the style of `korapy deps`.
 
 Every external call comes through `Env`: `run` reads `loginctl` and the
 slice dumps, `list_fn` lists the systemd user units, and the rest arrives
@@ -117,7 +117,7 @@ class MergeAutoSite(NamedTuple):
     """One project's auto-merge reading for the doctor rows.
 
     `auto` is the resolved `merge.auto` for the project: true means
-    the drive pass merges a ready pull request without a human.
+    the drive pass merges a ready pull request without the maintainer.
     """
 
     project: str
@@ -784,7 +784,7 @@ def _check_merge_auto(sites: Sequence[MergeAutoSite] | None) -> list[Check]:
 
     None means the caller has no reading: no rows. A project with
     `merge.auto` on warns: the drive pass merges a ready pull
-    request there without a human, so the opt-in stays visible
+    request there without the maintainer, so the opt-in stays visible
     after the default flip. A project with it off (the default)
     reports nothing.
     """
@@ -798,7 +798,7 @@ def _check_merge_auto(sites: Sequence[MergeAutoSite] | None) -> list[Check]:
                     f"merge-auto:{site.project}",
                     "warn",
                     f"project {site.project} sets merge.auto = true: the drive pass "
-                    "merges a ready pull request without a human",
+                    "merges a ready pull request without the maintainer",
                     "set merge.auto = false in korapy.toml to report readiness only, "
                     "then run `korapy doctor` again",
                 )
