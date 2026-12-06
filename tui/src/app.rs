@@ -2053,7 +2053,7 @@ fn popup_yank_ref(app: &App) -> Option<String> {
 /// discuss, own-answer) and `1`–`9` pick an option, `d`/`o` open the
 /// text boxes; `Enter` chooses (the confirm line sends through
 /// `korapy answer`, opening the full agent view on an agent popup);
-/// the risky confirm screen never sends. `y` yanks; `Esc` steps back
+/// the risky confirm screen never sends; `Esc` steps back
 /// (confirm line, box with the draft kept, help in place, closed);
 /// `q` closes; `r` refetches; `?` shows help in place with `Esc` back
 /// to the popup.
@@ -2209,30 +2209,8 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             return Vec::new();
         }
         "y" => {
-            // On the risky confirm screen `y` yanks the exact
-            // `korapy answer ... --confirm` command to run elsewhere:
-            // the dashboard never sends `--confirm` on its own.
-            if let Some(popup::AnswerMode::ConfirmRisky {
-                option,
-                message,
-                discuss,
-                ..
-            }) = app.popup.as_ref().map(|pop| pop.answer_mode.clone())
-            {
-                let reference = app
-                    .popup
-                    .as_ref()
-                    .and_then(|pop| popup::popup_item(app.snapshot.as_ref(), pop))
-                    .and_then(|item| item.ref_.clone())
-                    .unwrap_or_default();
-                if let Some(mut argv) =
-                    crate::answer_run::answer_argv(&reference, option, message.as_deref(), discuss)
-                {
-                    argv.push("--confirm".to_string());
-                    let command = crate::answer_run::display_command(&argv);
-                    return vec![Effect::Yank(command)];
-                }
-            }
+            // `y` stays quiet on an armed confirm (the guard above
+            // already returned): it only yanks here.
             // A send that found no `korapy` on PATH showed its exact
             // command to yank instead: while that toast still shows,
             // `y` yanks the command, not the ticket URL. A refused
@@ -2429,7 +2407,7 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             // the picked row chooses (the confirm line shows), the
             // confirm line sends through `korapy answer`, the boxes
             // send their text. The risky confirm screen never sends:
-            // only `Esc` (and `y` for the command) acts there. Off
+            // only `Esc` steps back there. Off
             // the Summary tab a Decision keeps its read-only shape.
             if on_decision_summary(app) {
                 let mode = app.popup.as_ref().map(|pop| pop.answer_mode.clone());
@@ -2486,7 +2464,7 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                     Some(popup::AnswerMode::ConfirmRisky { .. }) => {
                         // The dashboard never sends `--confirm` on its
                         // own: `Enter` here sends nothing. `Esc` steps
-                        // back, `y` yanks the command to run elsewhere.
+                        // back.
                         return Vec::new();
                     }
                     Some(popup::AnswerMode::Edit { .. }) => {
