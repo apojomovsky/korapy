@@ -230,6 +230,26 @@ pub fn row_for_id<'a>(snapshot: Option<&'a Snapshot>, id: &str) -> Option<&'a Ag
     rows.iter().find(|row| row.id.as_deref() == Some(id))
 }
 
+/// Whether the popup Peek tab tracks the tail for one agent: the
+/// pane is following and the agent may still write. A finished
+/// agent never writes again, so its Peek reads held instead of
+/// following. The draw path and the tab keys share this, so the
+/// title word and the opening offset never disagree.
+pub fn peek_tab_following(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    agent_id: Option<&str>,
+) -> bool {
+    if !state.following {
+        return false;
+    }
+    let finished = agent_id
+        .and_then(|id| row_for_id(snapshot, id))
+        .and_then(|row| row.status.as_deref())
+        .is_some_and(|status| matches!(status, "ended" | "failed" | "lost"));
+    !finished
+}
+
 /// The doing line for one agent row: the screen-safe phrase from
 /// the shared activity resolver under the doing word, never the
 /// raw `doing` command line.
@@ -468,16 +488,26 @@ pub fn on_fetched(
                 state.fresh = 0;
             } else {
                 // A refresh grows the `new` count by the entries that
-                // arrived, so the layout marks them. The count is in
-                // entries, never rows: wrapping never moves a mark.
-                let old = state
-                    .doc
-                    .as_ref()
-                    .map(entries_for)
-                    .unwrap_or_default()
-                    .len();
-                let new = entries_for(&doc).len();
-                state.fresh = state.fresh.saturating_add(new.saturating_sub(old));
+                // arrived since the last fetch: the new document's
+                // entries after the old document's newest entry
+                // (matched on stamp, kind and text), so the layout
+                // marks them. The count is in entries, never rows:
+                // wrapping never moves a mark. The server always
+                // sends the newest window, so a full window never
+                // grows: counting lengths would mark nothing while
+                // old entries drop out and new ones arrive unmarked.
+                // When the old newest entry is gone (more arrived
+                // than the window holds), every entry is new.
+                let old_entries = state.doc.as_ref().map(entries_for).unwrap_or_default();
+                let new_entries = entries_for(&doc);
+                let arrived = match old_entries.last() {
+                    Some(anchor) => match new_entries.iter().rposition(|entry| entry == anchor) {
+                        Some(pos) => new_entries.len().saturating_sub(pos + 1),
+                        None => new_entries.len(),
+                    },
+                    None => new_entries.len(),
+                };
+                state.fresh = state.fresh.saturating_add(arrived);
             }
             state.want_tail = false;
             state.shown = Some(target.clone());
@@ -708,8 +738,10 @@ pub fn wall_time(at: &str) -> Option<String> {
 /// One laid-out entry: consecutive document lines folded together.
 /// Folding lines sharing one stamp read as one entry (the stream
 /// folds them, the popup unfolds them); every other line stands
-/// alone.
-#[derive(Debug)]
+/// alone. Entries compare by value (stamp, kind, text), so a refresh
+/// can anchor the old document's newest entry in the new one and
+/// mark only what arrived after it.
+#[derive(Debug, PartialEq, Eq)]
 struct Entry {
     kind: String,
     at: String,
@@ -1060,19 +1092,6 @@ fn rule_row(width: usize, ascii: bool) -> Vec<crate::table::CellSeg> {
     vec![CellSeg::plain(glyph.repeat(width.max(1)), Tone::Dim)]
 }
 
-/// Whether two adjacent entries share a rule: consecutive
-/// single-row entries of the same tool read as one group, everything
-/// else separates. A result carries its output (or its count row)
-/// behind its head, so two results of one tool still separate even
-/// when their bare calls would group.
-fn shares_rule(left: &Entry, right: &Entry) -> bool {
-    left.kind == right.kind
-        && left.kind != KIND_SAYS
-        && left.kind != KIND_UNKNOWN
-        && left.texts.len() == 1
-        && right.texts.len() == 1
-}
-
 /// Cut one laid-out row to the pane width when it overflows (only
 /// degenerate widths under the column prefix overflow: wrapping and
 /// cutting size every other row). The fallback reads as one cut
@@ -1131,7 +1150,10 @@ fn layout_rows(
     let kind_w = kind_width(&entries);
     let new_from = entries.len().saturating_sub(fresh);
     for (index, entry) in entries.iter().enumerate() {
-        if index > 0 && !shares_rule(&entries[index - 1], entry) {
+        // One rule between every pair of entries: consecutive tool
+        // rows never read as one group, so two results in a row
+        // still separate.
+        if index > 0 {
             rows.push(rule_row(width, ascii));
         }
         heads.push(rows.len());
@@ -3758,8 +3780,8 @@ mod tests {
     #[test]
     fn multi_row_tool_results_never_share_a_rule() {
         // Two results of one tool stay separate entries even with no
-        // stamp or kind break between them: only bare single-row
-        // entries group under one rule.
+        // stamp or kind break between them, and a rule separates
+        // every pair of entries, bare single rows included.
         let doc = case_doc(&[
             ("t1", "bash", "make check"),
             ("t1", "bash", "ok"),
@@ -3949,7 +3971,7 @@ mod tests {
     }
 
     #[test]
-    fn rules_separate_entries_but_share_same_kind_tool_runs() {
+    fn rules_separate_every_pair_of_entries() {
         // says, tool, result, says: a rule between every pair.
         let doc = case_doc(&[
             ("t0", "says", "working"),
@@ -3963,22 +3985,24 @@ mod tests {
         assert!(rows[3].chars().all(|c| c == '\u{2500}'));
         assert!(rows[5].chars().all(|c| c == '\u{2500}'));
         assert!(rows[0].contains("working"));
-        // Consecutive calls of the same tool share one rule.
+        // Consecutive calls of the same tool still separate: one rule
+        // between every pair of entries, never a shared group.
         let doc = case_doc(&[
             ("t0", "bash", "make test"),
             ("t1", "bash", "make lint"),
             ("t2", "edit", "lib/peek.py"),
         ]);
         let rows = row_texts(layout_rows(&doc, 40, true, 0, None, true).0);
-        assert_eq!(
-            rows.len(),
-            4,
-            "one rule for the run break only, got {rows:?}"
+        assert_eq!(rows.len(), 5, "one rule between every pair, got {rows:?}");
+        assert!(
+            rows[1].chars().all(|c| c == '-'),
+            "ascii rules read dashes, got {:?}",
+            rows[1]
         );
         assert!(
-            rows[2].chars().all(|c| c == '-'),
-            "ascii rules read dashes, got {:?}",
-            rows[2]
+            rows[3].chars().all(|c| c == '-'),
+            "the second pair separates too, got {:?}",
+            rows[3]
         );
     }
 
@@ -4242,6 +4266,100 @@ mod tests {
             Some(&shown),
         );
         assert_eq!(state.fresh, 1);
+    }
+
+    #[test]
+    fn a_full_window_refresh_marks_only_the_arrivals() {
+        // Ticket 1790: the server always sends the newest window, so
+        // a full 40-entry window never grows: two entries arriving
+        // push two old ones out and the length count stays 0. The
+        // entries after the old newest entry (matched on stamp, kind
+        // and text) still mark, both of them.
+        let line = |n: usize| PeekLine {
+            at: format!("19:40:{n:02}"),
+            kind: String::new(),
+            text: format!("entry {n}"),
+        };
+        let shown = target();
+        let mut state = PeekState::default();
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: (0..40).map(line).collect(),
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 0);
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: (2..42).map(line).collect(),
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 2, "two entries arrived into the full window");
+        let rows = row_texts(
+            layout_rows(
+                state.doc.as_ref().expect("doc"),
+                80,
+                false,
+                state.fresh,
+                None,
+                true,
+            )
+            .0,
+        );
+        let marked: Vec<&String> = rows.iter().filter(|row| row.ends_with(" new")).collect();
+        assert_eq!(marked.len(), 2, "both arrivals mark, got {rows:?}");
+        assert!(
+            marked[0].contains("entry 40"),
+            "the older arrival marks, got {marked:?}"
+        );
+        assert!(
+            marked[1].contains("entry 41"),
+            "the newest arrival marks, got {marked:?}"
+        );
+    }
+
+    #[test]
+    fn a_refresh_past_the_window_marks_everything_new() {
+        // When more entries arrive than the window holds, the old
+        // newest entry is gone: every entry in the new document is
+        // new, so all of it marks.
+        let line = |n: usize| PeekLine {
+            at: format!("19:40:{n:02}"),
+            kind: String::new(),
+            text: format!("entry {n}"),
+        };
+        let shown = target();
+        let mut state = PeekState::default();
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: (0..40).map(line).collect(),
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(PeekDoc {
+                state: "ready".to_string(),
+                lines: (40..80).map(line).collect(),
+                truncated: false,
+            }),
+            Some(&shown),
+        );
+        assert_eq!(state.fresh, 40);
     }
 
     #[test]

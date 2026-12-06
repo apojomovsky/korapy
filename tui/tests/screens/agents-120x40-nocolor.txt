@@ -37,4 +37,4 @@ doing running the board sync   model m1   id agent-b2
 
 
 
-q home j/k move Enter open s/S sort za fold y yank / search : command ? help
+q home j/k move Enter open s/S sort za fold p y yank / search : command ? help

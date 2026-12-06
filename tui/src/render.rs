@@ -1377,14 +1377,13 @@ fn popup_body(
                 );
             }
             // A finished agent never writes again, so its Peek reads
-            // held instead of following.
-            let finished = pop
-                .agent_id
-                .as_deref()
-                .and_then(|id| crate::peek::row_for_id(app.snapshot.as_ref(), id))
-                .is_some_and(|row| {
-                    matches!(row.status.as_deref(), Some("ended" | "failed" | "lost"))
-                });
+            // held instead of following (the shared helper, so the
+            // title and the opening offset never disagree).
+            let following = crate::peek::peek_tab_following(
+                &app.peek,
+                app.snapshot.as_ref(),
+                pop.agent_id.as_deref(),
+            );
             // Entries unfold here: the full result text is one key
             // away, never dumped into the stream.
             let rows = crate::peek::render_following_rows(
@@ -1392,7 +1391,7 @@ fn popup_body(
                 app.snapshot.as_ref(),
                 wrap_w,
                 app.ascii,
-                app.peek.following && !finished,
+                following,
                 false,
             );
             if rows.is_empty() {
@@ -2368,7 +2367,10 @@ fn draw_popup_overlay(
     let pinned_h = (pinned.len() + usize::from(!pinned.is_empty())) as u16;
     let body_h = ih.saturating_sub(pinned_h);
     let max_scroll = wrapped.len().saturating_sub(body_h as usize);
-    let scroll = pop.scroll.min(max_scroll);
+    // A parked tail (`Tab` onto a following Peek tab) reads the
+    // bottom offset, so the newest entry is visible under
+    // `following`; a scrolled reader keeps their own offset.
+    let scroll = popup::resolve_scroll(pop.scroll, max_scroll);
     // The overflow marker reads above the footer when the body
     // scrolls: above the pinned rows where they read, else on the
     // last body row (the Log tab pins nothing).
@@ -6905,8 +6907,9 @@ mod tests {
     /// A retargeted peek parks the tail offset while its fetch is in
     /// flight: the popup Peek tab must still paint the entry rows
     /// (the box windows the tail itself), never a bare title over
-    /// blank rows. Drawn at 120x40 and 80x24, scoped to the popup
-    /// box so the Home panes behind it cannot satisfy the assert.
+    /// blank rows. Drawn at 120x40 and 80x24 against the whole
+    /// screen: the entry words name the popup document, so the Home
+    /// panes behind it cannot satisfy the assert.
     #[test]
     fn the_popup_peek_tab_paints_entries_after_a_retarget() {
         use crate::app::Event;
@@ -6918,31 +6921,37 @@ mod tests {
             number: 7,
             role: Some("worker".to_string()),
         };
+        // Twelve entries overflow the 80x24 box but fit 120x40, so
+        // the small screen proves the tab opens at the tail (the
+        // newest entry visible, the oldest cut) while the large one
+        // proves the full body still paints.
         let doc = || PeekDoc {
             state: "ready".to_string(),
-            lines: [
-                "popup oldest entry words",
-                "popup middle entry words",
-                "popup newest entry words",
-            ]
-            .iter()
-            .enumerate()
-            .map(|(n, text)| PeekLine {
-                at: format!("19:40:0{n}"),
-                kind: "says".to_string(),
-                text: text.to_string(),
-            })
-            .collect(),
+            lines: (0..12)
+                .map(|n| {
+                    let text = match n {
+                        0 => "popup oldest entry words".to_string(),
+                        11 => "popup newest entry words".to_string(),
+                        _ => format!("popup filler entry words {n}"),
+                    };
+                    PeekLine {
+                        at: format!("19:40:{n:02}"),
+                        kind: "says".to_string(),
+                        text,
+                    }
+                })
+                .collect(),
             truncated: false,
         };
         let key = |key: &str| Event::Key {
             key: key.to_string(),
         };
-        // The 80x24 box is too short for the whole document: it
-        // paints the head of the body under the title there, the
-        // full body at 120x40. Both prove the parked tail no longer
-        // draws an empty title-only pane.
-        for (width, height, newest) in [(120u16, 40u16, true), (80u16, 24u16, false)] {
+        // The 80x24 box is too short for the whole document: a
+        // following Peek tab opens at the tail there (the newest
+        // entry visible under `following`, the oldest cut), the full
+        // body at 120x40. Both prove the parked tail no longer draws
+        // an empty title-only pane.
+        for (width, height, oldest) in [(120u16, 40u16, true), (80u16, 24u16, false)] {
             let mut app = App::default();
             app.snapshot = Some(fixture_snapshot());
             app.footer = Some(Footer::Ok {
@@ -6982,24 +6991,24 @@ mod tests {
             let mut terminal = backend(width, height);
             draw_home(&mut terminal, &app, false).unwrap();
             let out: Vec<String> = rendered(&terminal).lines().map(str::to_string).collect();
-            let top = out
-                .iter()
-                .position(|line| line.contains("agent agent-b2"))
-                .expect("the popup title reads");
-            let bottom = out[top..]
-                .iter()
-                .position(|line| line.contains('┘'))
-                .map(|n| top + n)
-                .unwrap_or(out.len());
-            let boxed = &out[top..bottom];
-            let mut want = vec!["popup oldest entry words"];
-            if newest {
-                want.push("popup newest entry words");
-            }
-            for words in want {
+            // The tail paints at both sizes; the head only fits the
+            // full body at 120x40.
+            assert!(
+                out.iter()
+                    .any(|line| line.contains("popup newest entry words")),
+                "{width}x{height}: the popup paints the newest entry, got {out:?}"
+            );
+            if oldest {
                 assert!(
-                    boxed.iter().any(|line| line.contains(words)),
-                    "{width}x{height}: the popup box paints {words:?}, got {boxed:?}"
+                    out.iter()
+                        .any(|line| line.contains("popup oldest entry words")),
+                    "{width}x{height}: the full body paints the oldest entry, got {out:?}"
+                );
+            } else {
+                assert!(
+                    out.iter()
+                        .all(|line| !line.contains("popup oldest entry words")),
+                    "{width}x{height}: the tailed box cuts the oldest entry, got {out:?}"
                 );
             }
         }

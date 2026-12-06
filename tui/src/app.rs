@@ -1236,12 +1236,38 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         }
         "Tab" => {
             pop.tab = popup::next_tab(pop.tab);
-            pop.scroll = 0;
+            // A following Peek tab opens at the tail (newest entry
+            // visible under `following`); every other tab opens at
+            // the top. The parked offset resolves at draw time, so a
+            // fetch still in flight lands on the tail too.
+            if pop.tab == popup::PopupTab::Peek
+                && crate::peek::peek_tab_following(
+                    &app.peek,
+                    app.snapshot.as_ref(),
+                    pop.agent_id.as_deref(),
+                )
+            {
+                pop.scroll = popup::TAIL_SCROLL;
+            } else {
+                pop.scroll = 0;
+            }
             return Vec::new();
         }
         "Shift-Tab" => {
             pop.tab = popup::prev_tab(pop.tab);
-            pop.scroll = 0;
+            // Same tail park as `Tab`: the two keys share the tab
+            // cycle, so they share the opening offset too.
+            if pop.tab == popup::PopupTab::Peek
+                && crate::peek::peek_tab_following(
+                    &app.peek,
+                    app.snapshot.as_ref(),
+                    pop.agent_id.as_deref(),
+                )
+            {
+                pop.scroll = popup::TAIL_SCROLL;
+            } else {
+                pop.scroll = 0;
+            }
             return Vec::new();
         }
         "y" => {
@@ -1328,7 +1354,11 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 {
                     pop.option_idx = (pop.option_idx + count).min(total.saturating_sub(1));
                 } else {
-                    pop.scroll = pop.scroll.saturating_add(count).min(scroll_max);
+                    // A parked tail resolves first, so descending
+                    // from the tail stays on the tail.
+                    pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                        .saturating_add(count)
+                        .min(scroll_max);
                 }
             }
             Vec::new()
@@ -1342,20 +1372,29 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 {
                     pop.option_idx = pop.option_idx.saturating_sub(count);
                 } else {
-                    pop.scroll = pop.scroll.saturating_sub(count).min(scroll_max);
+                    // A parked tail resolves first, so climbing from
+                    // the tail moves up one line instead of sticking
+                    // on an unclamped huge offset.
+                    pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                        .saturating_sub(count)
+                        .min(scroll_max);
                 }
             }
             Vec::new()
         }
         "Ctrl-d" | "PgDn" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_add(10 * count).min(scroll_max);
+                pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                    .saturating_add(10 * count)
+                    .min(scroll_max);
             }
             Vec::new()
         }
         "Ctrl-u" | "PgUp" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_sub(10 * count).min(scroll_max);
+                pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                    .saturating_sub(10 * count)
+                    .min(scroll_max);
             }
             Vec::new()
         }
@@ -3023,6 +3062,66 @@ mod tests {
         assert_eq!(
             app.popup.as_ref().map(|pop| pop.tab),
             Some(popup::PopupTab::Log)
+        );
+    }
+
+    #[test]
+    fn tab_onto_a_following_peek_parks_the_tail() {
+        // Ticket 1790: a following Peek tab opens at the tail (the
+        // newest entry visible under `following`), never the oldest
+        // entry, and a late fetch lands on the tail too. A paused
+        // pane still opens at the top, and leaving Peek parks the
+        // top again.
+        let mut app = app_with_snapshot();
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Agent,
+            tab: popup::PopupTab::Log,
+            agent_id: Some("agent-a9".to_string()),
+            ..Default::default()
+        });
+        app.peek.following = true;
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Peek)
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(popup::TAIL_SCROLL),
+            "a following Peek tab parks the tail offset"
+        );
+        // Climbing from the park spends it: the reader moves up one
+        // line instead of sticking on the huge offset.
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_ne!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(popup::TAIL_SCROLL),
+            "a climb spends the parked tail"
+        );
+        // Leaving Peek parks the top again.
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Summary)
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(0),
+            "leaving Peek resets to the top"
+        );
+        // A paused pane opens at the top: its title reads held, so
+        // the tail would contradict it.
+        app.peek.following = false;
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Peek)
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(0),
+            "a paused Peek tab opens at the top"
         );
     }
 
