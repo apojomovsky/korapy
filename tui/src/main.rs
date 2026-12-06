@@ -3630,6 +3630,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn plain_choices_refuses_through_the_same_answer_guard() {
+        // Ticket 1596: `--plain choices` prints through the one
+        // guard the popup keys call (`app::refusal_for` over
+        // `popup::answer_guard`), so the two can never disagree. A
+        // live read prints the choices (exit 0); a saved copy, a
+        // dead server and a stale read print the refusal sentence
+        // with exit 1, never a silent no-op.
+        use korapy_tui::model::{DecisionOption, NeedsYou, NeedsYouItem, Section};
+        use korapy_tui::popup::ANSWER_STALE_AFTER_S;
+        let decided = || {
+            let mut app = App::default();
+            app.snapshot = Some(korapy_tui::model::Snapshot {
+                needs_you: Some(Section::Data(NeedsYou {
+                    items: vec![NeedsYouItem {
+                        kind: Some("decision".to_string()),
+                        ref_: Some("repo-a#38".to_string()),
+                        title: Some("Pick one".to_string()),
+                        project: Some("proj-a".to_string()),
+                        options: vec![DecisionOption {
+                            number: Some(1),
+                            text: Some("ship it".to_string()),
+                            recommended: Some(true),
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            app
+        };
+        let choices = || PlainView::Choices("repo-a#38".to_string());
+        // A live read prints the choices.
+        let mut live = decided();
+        live.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        assert!(app::refusal_for(&live).is_none());
+        let (text, code) = plain_result(&live, false, choices());
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("Decision repo-a#38"),
+            "a live read prints the choices, got {text:?}"
+        );
+        // A saved copy, a dead server and a stale read refuse with
+        // the guard's own sentence and exit 1.
+        for (saved, footer, why) in [
+            (
+                true,
+                Footer::Ok {
+                    age_s: 240,
+                    read_s: None,
+                },
+                "saved copy",
+            ),
+            (
+                false,
+                Footer::Down {
+                    age_s: 60,
+                    addr: None,
+                },
+                "server down",
+            ),
+            (
+                false,
+                Footer::Ok {
+                    age_s: ANSWER_STALE_AFTER_S + 1,
+                    read_s: None,
+                },
+                "refetch first",
+            ),
+        ] {
+            let mut app = decided();
+            app.is_saved = saved;
+            app.footer = Some(footer);
+            let sentence = app::refusal_for(&app)
+                .map(|(_, sentence)| sentence)
+                .expect("the guard refuses this screen");
+            assert!(
+                sentence.contains(why),
+                "the guard names {why:?}, got {sentence:?}"
+            );
+            assert_eq!(
+                plain_result(&app, false, choices()),
+                (sentence, 1),
+                "the plain path prints the guard's sentence with exit 1"
+            );
+        }
+    }
+
     fn app_with_stale_read() -> App {
         use korapy_tui::model::{FleetHeader, Snapshot};
         let mut app = App::default();
