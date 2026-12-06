@@ -316,6 +316,9 @@ class NextAgentSourceDiscipline(unittest.TestCase):
         self.assertIn("formatAgo(", bridge)
         self.assertIn('"not reported"', bridge)
         self.assertIn("Math.max(0,", bridge)
+        # Fresh stamped reads render "0 s ago" through the clamp, never
+        # the retired fmt.js "just now" wording.
+        self.assertNotIn("just now", app)
         self.assertIn("stampAgo", app)
         note = function_body(app, "providerReadNote")
         self.assertIn("stampAgo(readAt, nowMs)", note)

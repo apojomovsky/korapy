@@ -64,6 +64,7 @@ DRIVESTATE_NAMES = (
 #: Every per-project map name living in `repomaps`, re-exported by `drive`.
 REPOMAPS_NAMES = (
     "production_repo_maps",
+    "resolved_entries",
     "is_project_maps",
     "tracker_key",
     "project_tracker_key",
@@ -83,6 +84,44 @@ def module_imports_drive(name):
                 hits.extend(node.lineno for alias in node.names if alias.name == "drive")
         elif isinstance(node, ast.Import):
             hits.extend(node.lineno for alias in node.names if alias.name == "korapy.drive")
+    return hits
+
+
+def private_syncli_uses(path):
+    """Line numbers where file `path` reaches a private `syncli._` name.
+
+    Covers the `syncli._attr` attribute form, `from ...syncli import _name`
+    from-imports, and `getattr(syncli, "_name")` with a literal name.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    hits = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "syncli"
+            and node.attr.startswith("_")
+        ):
+            hits.append(node.lineno)
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module is not None
+            and node.module.split(".")[-1] == "syncli"
+            and any(alias.name.startswith("_") for alias in node.names)
+        ):
+            hits.append(node.lineno)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "syncli"
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value.startswith("_")
+        ):
+            hits.append(node.lineno)
     return hits
 
 
@@ -152,25 +191,29 @@ class DriveSplitTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIs(getattr(drive, name), getattr(repomaps, name))
 
+    def test_drive_uses_the_bare_resolved_entries_spelling(self):
+        tree = ast.parse((SRC / "drive.py").read_text(encoding="utf-8"))
+        hits = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "repomaps"
+            and node.func.attr == "resolved_entries"
+        ]
+        self.assertEqual(hits, [])
+
     def test_repomaps_takes_the_public_git_runner(self):
         from korapy import syncli
 
         self.assertTrue(callable(syncli.git))
         self.assertFalse(hasattr(syncli, "_git"))
-        for path in sorted(SRC.glob("*.py")):
+        for path in sorted(SRC.rglob("*.py")):
             if path.name == "syncli.py":
                 continue
-            with self.subTest(module=path.stem):
-                tree = ast.parse(path.read_text(encoding="utf-8"))
-                hits = [
-                    node.lineno
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.Attribute)
-                    and isinstance(node.value, ast.Name)
-                    and node.value.id == "syncli"
-                    and node.attr.startswith("_")
-                ]
-                self.assertEqual(hits, [])
+            with self.subTest(module=str(path.relative_to(SRC))):
+                self.assertEqual(private_syncli_uses(path), [])
 
     def test_pass_reads_the_canonical_day_string(self):
         from korapy import drive

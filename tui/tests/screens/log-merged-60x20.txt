@@ -1,0 +1,20 @@
+host-1  data as of 22:43:56, 3 s ago
+◆┏ ▲ Stuck repo-a#40  Summary [Log] Peek━━━━━━━━━━━━━━━━━━┓
+p┃Land the dashboard fix (repo-a#40)                      ┃
+┌┃project proj-a round 2 pull 88 filed ? ago              ┃┐
+│┃data as of 3 s ago                                      ┃│
+├┃Now done: Merged, pull 88 merged                        ┃┤
+│┃loading timeline…                                       ┃│
+│┃STEP WHEN FOR                                           ┃│
+└┃STATE DETAIL                                            ┃┘
+┌┃Filed  ?  ?                                             ┃┐
+│┃? unknown  filed time not recorded                      ┃│
+├┃Ready  ?  ?                                             ┃┤
+│┃✓ done  no wait                                         ┃│
+└┃Taken by a worker  ?  ?                                 ┃┘
+┌┃✓ done  ·                                               ┃┐
+│┃Worker running  ?  ?                                    ┃│
+├┃✓ done  worker finished                                 ┃┤
+│┃↓ 14 more lines                                         ┃│
+└┗ Enter choose  y yank  Esc back  q close  ? help━━━━━━━━┛┘
+q Tab a j/k Enter y za / : r ?
