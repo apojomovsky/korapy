@@ -532,7 +532,14 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             let failed = result.is_err();
             let current =
                 peek::resolve_target(app.snapshot.as_ref(), app.selected.as_deref(), &app.peek);
-            peek::on_fetched(&mut app.peek, &target, result, current.as_ref());
+            peek::on_fetched(
+                &mut app.peek,
+                &target,
+                result,
+                current.as_ref(),
+                app.home.view_width.max(1),
+                app.ascii,
+            );
             if failed {
                 app.toast = Some(popup::Toast {
                     message: "peek unavailable".to_string(),
