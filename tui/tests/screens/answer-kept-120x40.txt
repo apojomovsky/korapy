@@ -16,18 +16,18 @@ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ 
 ├─ Running n┃Label: needs-decision                                                                         ┃┬──────────┤
 │ STATUS    ┃                                                                                              ┃│ NOTE     │
 ├───────────┃An Options block asks for a decision: 3 options, one recommended.                             ┃┴──────────┤
-│ ✕ lost    ┃                                                                                              ┃  weekly   │
-│ ● running ┃a coordinator reads it                                                                        ┃  daily    │
-│ ● running ┃1) cache on disk                                                                              ┃ The tick… │
-│ ✕ failed  ┃2) cache in memory ★ recommended                                                              ┃           │
-│           ┃3) no cache                                                                                   ┃           │
-│           ┃d) Discuss it                                                                                 ┃.          │
-└─ ○ 1 ended┃o) My own answer                                                                              ┃───────────┘
-            ┃Send answer on repo-a#38 "x"? Enter send, Esc back                                            ┃
+│ ✕ lost    ┃1) cache on disk                                                                              ┃  weekly   │
+│ ● running ┃2) cache in memory ★ recommended                                                              ┃  daily    │
+│ ● running ┃3) no cache                                                                                   ┃ The tick… │
+│ ✕ failed  ┃d) Discuss it                                                                                 ┃           │
+│           ┃o) My own answer                                                                              ┃           │
+│           ┃a coordinator reads it                                                                        ┃.          │
+└─ ○ 1 ended┃Send answer on repo-a#38 "x"? Enter send, Esc back                                            ┃───────────┘
             ┃Ticket URL: https://example.com/repo-a/38                                                     ┃
             ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38                                                ┃
             ┃                                                                                              ┃
             ┗ Enter send  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+
 
 
 

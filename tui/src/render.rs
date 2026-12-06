@@ -1534,8 +1534,8 @@ fn agent_fact_lines(
 }
 
 /// The Summary tab: scrollable facts plus the pinned footer
-/// (options, confirm line and URL stay pinned with the more-lines
-/// marker above them).
+/// (options, who-acts, confirm line and URL stay pinned with the
+/// more-lines marker above them).
 fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<String>) {
     let pop = match app.popup.as_ref() {
         Some(pop) => pop,
@@ -1664,20 +1664,21 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                         body.push(clean(line));
                     }
                 }
-                // Whether anything will act on the answer: the loop
-                // resumes a live agent row, a coordinator reads a
-                // configured project, and nothing watches a repo
-                // with no configured project.
-                body.push(String::new());
-                body.push(
-                    popup::watcher_word(agent_row.as_ref().is_some(), item.project.as_deref())
-                        .to_string(),
-                );
                 pinned.extend(decision_answer_rows(
                     item,
                     ascii,
                     Some(answer_row_max(term_w)),
                 ));
+                // Whether anything will act on the answer: the loop
+                // resumes a live agent row, a coordinator reads a
+                // configured project, and nothing watches a repo
+                // with no configured project. Pinned under the rows,
+                // never scrolled out, so a short box keeps naming
+                // who the send reaches.
+                pinned.push(
+                    popup::watcher_word(agent_row.as_ref().is_some(), item.project.as_deref())
+                        .to_string(),
+                );
                 // The confirm line pins under the rows while one
                 // reads; `Enter` sends through `korapy answer`,
                 // `m` opens the note box, `Esc` steps back to the
@@ -5790,6 +5791,33 @@ mod tests {
     /// size. Markers prove the five rows, the recommended mark, the
     /// text box, the confirm line and screen, and the posted and
     /// failed toasts read on screen.
+    /// One answer-flow buffer at a size through the real draw path:
+    /// the popup opened and the keys driven, no markers, no bless.
+    fn answer_buffer(width: u16, height: u16, keys: &[&str]) -> String {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = width as usize;
+        app.home.view_height = height as usize;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        for pressed in keys {
+            crate::app::update(&mut app, key(pressed));
+        }
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, false).unwrap();
+        rendered(&terminal)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn answer_screen(
         width: u16,
@@ -6123,6 +6151,20 @@ mod tests {
                 Some(refused()),
                 &format!("answer-kept-{size}.txt"),
                 &["failed, draft kept (exit 3)"],
+            );
+        }
+    }
+
+    /// The who-acts line pins under the rows at every size: a
+    /// 44x16 box keeps naming who the send reaches instead of
+    /// scrolling the line out.
+    #[test]
+    fn tiny_confirm_keeps_the_watcher_visible() {
+        for keys in [&["1"][..], &["o", "h", "i", "Enter"][..]] {
+            let out = answer_buffer(44, 16, keys);
+            assert!(
+                out.contains("a coordinator reads it"),
+                "44x16 {keys:?} keeps the watcher, got:\n{out}"
             );
         }
     }
