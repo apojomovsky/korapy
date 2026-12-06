@@ -605,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_win_and_unreadable_picks_dark() {
+    fn flags_win_over_the_stored_answer() {
         assert_eq!(resolve_theme("dark", Theme::Dark), Theme::Dark);
         assert_eq!(resolve_theme("dark", Theme::Light), Theme::Dark);
         assert_eq!(resolve_theme("light", Theme::Dark), Theme::Light);

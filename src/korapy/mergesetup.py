@@ -198,7 +198,7 @@ def check_row(setup: MergeSetup) -> MergeRow:
     misordered = misordered_routes(setup.attributes_text)
     if setup.attributes_text is None:
         fix = (
-            "run `git checkout -- .gitattributes` to restore the routing,"
+            "run `git checkout -- :/.gitattributes` to restore the routing,"
             " then run `make setup-hooks`"
         )
     elif missing or misordered:

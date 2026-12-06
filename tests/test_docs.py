@@ -765,7 +765,7 @@ def status_paragraph(path):
 
 def numbered_design_docs():
     """Every numbered design doc the status vocabulary covers."""
-    return sorted(DOCS_DIR.glob("[0-9][0-9]-*.md"))
+    return sorted(path for path in DOCS_DIR.glob("[0-9][0-9]-*.md") if path.is_file())
 
 
 class DesignDocStatuses(unittest.TestCase):
@@ -854,7 +854,7 @@ class DocsIndex(unittest.TestCase):
     """
 
     def test_every_numbered_doc_has_an_index_row(self):
-        numbered = sorted(path.name for path in numbered_design_docs() if path.is_file())
+        numbered = sorted(path.name for path in numbered_design_docs())
         self.assertTrue(numbered, "no numbered docs in docs/")
         text = DOCS_INDEX.read_text(encoding="utf-8")
         missing = [name for name in numbered if f"]({name})" not in text]
