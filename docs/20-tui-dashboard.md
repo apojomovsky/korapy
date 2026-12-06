@@ -201,7 +201,8 @@ a decision here, its age, and the one command that answers it
 (`gh issue view <number> -R <repo>`, which pastes). The popup
 carries the `Summary`, `Log` and `Peek` tabs (`Tab` switches, `L`
 jumps straight to `Log`); `Enter` on a Needs you or Running now
-row, an Agents screen row or a search result opens it, `L` on any
+row, an Agents screen row or a search result opens it (drawn over
+the Agents table too), `L` on any
 of those opens it on `Log`; `Enter` inside an agent popup, or
 inside a Decision popup that merged an agent row, opens the
 full-screen agent view, which complements the popup. The box hugs
@@ -230,7 +231,9 @@ snapshot (the ticket row plus the agent rows): every gap reads
 `?` with `filed ? ago` in the header, because `since` names the
 current stage's entry, never the filed time. Past the queue no
 earlier step reads next or waiting (a missing worker row still
-reads done once the stage proves the run), the checks rollup is
+reads done once the stage proves the run, except on `working`,
+where no joined row reads `?` unknown with `worker not seen`),
+the checks rollup is
 never guessed from the activity text, and exactly one step is
 current: the wait reason stays on the `▲` step that stalls while
 later steps read plain `○` next. When `GET /v1/timeline`
@@ -242,9 +245,14 @@ waiting row reads plain `○` next; only the current row reads
 bold), with the `Recent events (repeats folded)` list below.
 The snapshot's agent rows fill the timeline's `unknown` worker
 and review steps (the server looks its agents up under another
-repo spelling, so without this a running worker reads `?`),
-and the header's pull falls back to the timeline's number when
-the snapshot row carries none. A failed fetch falls back to
+repo spelling, so without this a running worker reads `?`).
+A row joins its ticket by number plus the full repo spelling on
+both sides or the project both sides name (agent rows file
+under a short or aliased spelling on live data; the bare repo
+name alone never joins), and an agent popup resolves the
+ticket's full spelling for the fetch, so its header names the
+real project and round. The header's pull falls back to the
+timeline's number when the snapshot row carries none. A failed fetch falls back to
 step 1 with an `older data` note. The timeline
 fetch waits up to 15 s (past the 5 s snapshot budget) with a
 `loading timeline…` mark over the snapshot ladder meanwhile.

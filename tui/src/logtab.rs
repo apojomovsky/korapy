@@ -311,19 +311,60 @@ fn opt_f64(value: &serde_json::Value, name: &str) -> Option<f64> {
     })
 }
 
-/// Whether two repo spellings name the same ticket repo: the exact
-/// spelling or the short name after the last `/`, so a short agent
-/// row (`repo-b`) still joins its ticket (`owner/repo-b`) and vice
-/// versa. The ticket lookup stays exact; only the agent join is
-/// spelling-tolerant, like the server's spelling union.
-pub fn same_ticket_repo(left: &str, right: &str) -> bool {
-    if left == right {
+/// Whether an agent row belongs to a ticket: the ticket number
+/// (checked at the call site) plus the full repo spelling on both
+/// sides, or the project both sides name. Agent rows file under a
+/// short or aliased repo spelling on live data, so the bare repo
+/// name alone never joins (`a/x` and `b/x` share `x` but name
+/// different tickets); the project both sides carry is the alias
+/// map, like the server's spelling union. The ticket lookup stays
+/// exact; only the agent join reads the project.
+pub fn same_ticket_repo(
+    left_repo: &str,
+    left_project: &str,
+    right_repo: &str,
+    right_project: &str,
+) -> bool {
+    if !left_repo.is_empty() && left_repo == right_repo {
         return true;
     }
-    fn short(repo: &str) -> &str {
-        repo.rsplit('/').next().unwrap_or(repo)
-    }
-    short(left) == short(right)
+    !left_project.is_empty() && left_project == right_project
+}
+
+/// The snapshot ticket repo for an agent row: the row's own repo
+/// when the ticket files under it, else the ticket filing the same
+/// number under the row's project (agent rows carry a short or
+/// aliased repo spelling while the ticket files the full one, so
+/// the popup and its fetch read the full spelling). `None` when
+/// the snapshot names no such ticket.
+pub fn ticket_repo_for_agent(
+    snapshot: &Snapshot,
+    agent_repo: &str,
+    agent_project: &str,
+    number: u64,
+) -> Option<String> {
+    let tickets = match snapshot.tickets.as_ref()? {
+        crate::model::Section::Data(value) => value.as_array()?.clone(),
+        crate::model::Section::Error { .. } => return None,
+    };
+    let row = tickets.iter().find(|ticket| {
+        ticket.get("number").and_then(|value| value.as_u64()) == Some(number)
+            && same_ticket_repo(
+                agent_repo,
+                agent_project,
+                ticket
+                    .get("repo")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(""),
+                ticket
+                    .get("project")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or(""),
+            )
+    })?;
+    row.get("repo")
+        .and_then(|value| value.as_str())
+        .map(|repo| repo.to_string())
 }
 
 /// The ticket facts for the Log tab: the snapshot row when it names
@@ -385,15 +426,18 @@ pub fn facts_from_snapshot(snapshot: &Snapshot, repo: &str, number: u64) -> Opti
             }
         })
         .unwrap_or_default();
+    let ticket_project = str_field(row, "project");
     let agents = match snapshot.agents.as_ref() {
         Some(crate::model::Section::Data(rows)) => rows
             .iter()
             .filter(|row| {
                 row.number == Some(number)
-                    && row
-                        .repo
-                        .as_deref()
-                        .is_some_and(|row_repo| same_ticket_repo(row_repo, repo))
+                    && same_ticket_repo(
+                        row.repo.as_deref().unwrap_or(""),
+                        row.project.as_deref().unwrap_or(""),
+                        repo,
+                        &ticket_project,
+                    )
             })
             .map(|row| AgentFact {
                 role: row.role.clone().unwrap_or_default(),
@@ -546,10 +590,13 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             let starter = worker
                 .map(|agent| agent.started_by.clone())
                 .unwrap_or_default();
+            // The step name already says a worker took it; the
+            // detail names the starter or stays empty, never
+            // repeating the name.
             let detail = if starter.is_empty() {
-                "taken by a worker".to_string()
+                "·".to_string()
             } else {
-                format!("taken by a worker, started by {starter}")
+                format!("started by {starter}")
             };
             steps.push(Step {
                 id: "taken",
@@ -563,14 +610,15 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
         }
         // The stage proves the take past the queue even when the
         // worker row is gone; while queued the take is plain future
-        // (next), never the waiting step.
+        // (next), never the waiting step. The step name already
+        // says a worker took it, so the detail stays empty.
         None if past_queue => steps.push(Step {
             id: "taken",
             name: step_name("taken"),
             state: StepState::Done,
             when: "?".to_string(),
             for_dur: "?".to_string(),
-            detail: "taken by a worker".to_string(),
+            detail: "·".to_string(),
             sub: Vec::new(),
         }),
         None if queued => steps.push(Step {
@@ -662,6 +710,19 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
         }
         // The stage proves the work past the queue even when the
         // worker row is gone; while queued the run is plain future.
+        // A working ticket with no joined row is unknown, never
+        // done: no row joined, so nothing proves the run (agent
+        // rows file under another repo spelling or alias on live
+        // data, and a miss must read as a miss).
+        None if working => steps.push(Step {
+            id: "worker",
+            name: step_name("worker"),
+            state: StepState::Unknown,
+            when: "?".to_string(),
+            for_dur: "?".to_string(),
+            detail: "worker not seen".to_string(),
+            sub: Vec::new(),
+        }),
         None if past_queue => steps.push(Step {
             id: "worker",
             name: step_name("worker"),
@@ -1346,11 +1407,23 @@ pub fn render_events(
             Some(count) if count > 1 => format!(" x{count}"),
             _ => String::new(),
         };
-        lines.push(format!(
-            "{when} {} {}{count}",
-            crate::render::clean(&event.kind),
-            reword_claimed(&crate::render::clean(&event.text))
-        ));
+        let kind = crate::render::clean(&event.kind);
+        let mut text = reword_claimed(&crate::render::clean(&event.text));
+        // The server repeats the kind at the head of some texts
+        // (`wait: take x15` for kind `wait`); the line already names
+        // the kind, so a repeated head reads twice.
+        if !kind.is_empty() {
+            for prefix in [format!("{kind}: "), format!("{kind} ")] {
+                if let Some(rest) = text.strip_prefix(&prefix) {
+                    text = rest.to_string();
+                    break;
+                }
+            }
+        }
+        if text.is_empty() {
+            text = "·".to_string();
+        }
+        lines.push(format!("{when} {kind} {text}{count}"));
     }
     if doc.truncated {
         lines.push("truncated".to_string());
@@ -1905,11 +1978,14 @@ mod tests {
         assert_eq!(by_id("filed").state, StepState::Unknown);
         assert_eq!(by_id("filed").when_text(), "?");
         assert_eq!(by_id("filed").for_text(), "?");
-        // The stage still proves the take and the run even with no
-        // stamps: history reads done with `?`, never waiting.
+        // The stage still proves the take even with no stamps:
+        // history reads done with `?`, never waiting. The run
+        // itself stays unknown while the ticket works and no row
+        // joined: nothing proves the run.
         assert_eq!(by_id("taken").state, StepState::Done);
         assert_eq!(by_id("taken").when_text(), "?");
-        assert_eq!(by_id("worker").state, StepState::Done);
+        assert_eq!(by_id("worker").state, StepState::Unknown);
+        assert_eq!(by_id("worker").detail, "worker not seen");
         assert_single_current(&steps);
     }
 
@@ -2148,6 +2224,84 @@ mod tests {
             reword_claimed("gave up, claim released"),
             "gave up, worker released"
         );
+    }
+
+    /// The events list names the kind once: the server repeats
+    /// it at the head of some texts (`wait: take x15`), and the
+    /// line would otherwise read `wait wait: take x15`.
+    #[test]
+    fn repeated_event_kinds_read_once() {
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#42".to_string(),
+            title: "Review the dashboard patch".to_string(),
+            as_of: 1_794_091_436.0,
+            steps: vec![],
+            events: vec![
+                crate::model::TimelineEvent {
+                    at: Some(1_794_091_336.0),
+                    kind: "wait".to_string(),
+                    text: "wait: take x15".to_string(),
+                    count: None,
+                },
+                crate::model::TimelineEvent {
+                    at: Some(1_794_091_336.0),
+                    kind: "wait".to_string(),
+                    text: "day cap reached".to_string(),
+                    count: None,
+                },
+            ],
+            truncated: false,
+        };
+        let events = render_events(&doc, 94, false, Some(0));
+        assert!(
+            events.iter().any(|line| line.contains("wait take x15")),
+            "the kind reads once, got {events:?}"
+        );
+        assert!(
+            events.iter().all(|line| !line.contains("wait wait")),
+            "no line repeats the kind, got {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|line| line.contains("wait day cap reached")),
+            "an unrepeated text keeps its kind, got {events:?}"
+        );
+    }
+
+    /// The taken detail never repeats the step name: the name
+    /// already says a worker took it, so the detail names the
+    /// starter or stays empty.
+    #[test]
+    fn taken_detail_never_repeats_the_step_name() {
+        let mut facts = TicketFacts {
+            title: "Work the patch".to_string(),
+            project: "proj-a".to_string(),
+            repo: "repo-a".to_string(),
+            number: 41,
+            stage: "working".to_string(),
+            agents: vec![AgentFact {
+                role: "worker".to_string(),
+                started_at: Some(1_794_091_336.0),
+                status: "running".to_string(),
+                activity: "running the checks".to_string(),
+                started_by: "loop".to_string(),
+            }],
+            ..Default::default()
+        };
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let taken = steps.iter().find(|step| step.id == "taken").unwrap();
+        assert_eq!(taken.detail, "started by loop");
+        facts.agents[0].started_by.clear();
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let taken = steps.iter().find(|step| step.id == "taken").unwrap();
+        assert_eq!(taken.detail, "·");
+        facts.agents.clear();
+        facts.stage = "in review".to_string();
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let taken = steps.iter().find(|step| step.id == "taken").unwrap();
+        assert_eq!(taken.detail, "·");
     }
 
     #[test]
@@ -2757,40 +2911,136 @@ mod tests {
         assert_single_bold(&steps);
     }
 
-    /// Repo spellings join: a short agent row still joins its ticket
-    /// under the full owner/name spelling, and vice versa.
+    /// The agent join keys on the full repo spelling or the
+    /// project both sides name, never on the bare repo name: `a/x`
+    /// and `b/x` share `x` but name different tickets. Agent rows
+    /// file under a short or aliased spelling on live data, so the
+    /// project both sides carry is the alias map.
     #[test]
-    fn agent_rows_join_under_either_repo_spelling() {
-        assert!(same_ticket_repo("repo-b", "owner/repo-b"));
-        assert!(same_ticket_repo("owner/repo-b", "repo-b"));
-        assert!(!same_ticket_repo("repo-b", "owner/repo-c"));
-        for (ticket_repo, agent_repo) in [("owner/repo-b", "repo-b"), ("repo-b", "owner/repo-b")] {
-            let snapshot = Snapshot {
-                tickets: Some(crate::model::Section::Data(serde_json::json!([{
-                    "repo": ticket_repo,
-                    "number": 7,
-                    "title": "Join the spellings",
-                    "stage": "working",
-                }]))),
-                agents: Some(crate::model::Section::Data(vec![crate::model::AgentRow {
-                    repo: Some(agent_repo.to_string()),
-                    number: Some(7),
-                    role: Some("worker".to_string()),
-                    status: Some("running".to_string()),
-                    activity: Some("running the checks".to_string()),
-                    started_by: Some("loop".to_string()),
-                    started_at: Some(1_999_000.0),
-                    ..Default::default()
-                }])),
+    fn agent_rows_join_on_full_spelling_or_project() {
+        assert!(same_ticket_repo(
+            "owner/repo-b",
+            "proj-b",
+            "owner/repo-b",
+            "proj-b"
+        ));
+        assert!(!same_ticket_repo("a/x", "proj-a", "b/x", "proj-b"));
+        assert!(!same_ticket_repo("a/x", "", "b/x", ""));
+        assert!(!same_ticket_repo("", "proj-a", "", "proj-b"));
+        assert!(same_ticket_repo(
+            "repo-b",
+            "proj-b",
+            "owner/repo-b",
+            "proj-b"
+        ));
+        assert!(same_ticket_repo(
+            "alias-b",
+            "proj-b",
+            "owner/repo-b",
+            "proj-b"
+        ));
+        // The project carries the join when the repo files
+        // elsewhere: the alias may name no repo at all.
+        assert!(same_ticket_repo(
+            "repo-b",
+            "proj-b",
+            "owner/repo-c",
+            "proj-b"
+        ));
+        // An aliased agent row joins its ticket through the
+        // project, and the popup resolves the ticket's full repo
+        // spelling for the fetch.
+        let snapshot = Snapshot {
+            tickets: Some(crate::model::Section::Data(serde_json::json!([{
+                "repo": "owner/repo-b",
+                "project": "proj-b",
+                "number": 7,
+                "title": "Join the spellings",
+                "stage": "working",
+            }]))),
+            agents: Some(crate::model::Section::Data(vec![crate::model::AgentRow {
+                repo: Some("alias-b".to_string()),
+                project: Some("proj-b".to_string()),
+                number: Some(7),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                activity: Some("running the checks".to_string()),
+                started_by: Some("loop".to_string()),
+                started_at: Some(1_999_000.0),
                 ..Default::default()
-            };
-            let facts = facts_from_snapshot(&snapshot, ticket_repo, 7).expect("ticket reads");
-            assert_eq!(
-                facts.agents.len(),
-                1,
-                "agents join for {ticket_repo} / {agent_repo}"
-            );
-        }
+            }])),
+            ..Default::default()
+        };
+        let facts = facts_from_snapshot(&snapshot, "owner/repo-b", 7).expect("ticket reads");
+        assert_eq!(facts.agents.len(), 1, "agents join through the project");
+        assert_eq!(
+            ticket_repo_for_agent(&snapshot, "alias-b", "proj-b", 7).as_deref(),
+            Some("owner/repo-b"),
+            "the popup resolves the full spelling"
+        );
+        assert_eq!(
+            ticket_repo_for_agent(&snapshot, "owner/repo-b", "proj-b", 7).as_deref(),
+            Some("owner/repo-b"),
+            "the full spelling resolves to itself"
+        );
+        assert!(
+            ticket_repo_for_agent(&snapshot, "alias-b", "proj-other", 7).is_none(),
+            "a foreign project never resolves"
+        );
+        // A same-named repo under another owner never joins, even
+        // with the same ticket number.
+        let foreign = Snapshot {
+            tickets: Some(crate::model::Section::Data(serde_json::json!([{
+                "repo": "owner/repo-b",
+                "project": "proj-b",
+                "number": 7,
+                "title": "Join the spellings",
+                "stage": "working",
+            }]))),
+            agents: Some(crate::model::Section::Data(vec![crate::model::AgentRow {
+                repo: Some("other/repo-b".to_string()),
+                project: Some("proj-other".to_string()),
+                number: Some(7),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                activity: Some("running the checks".to_string()),
+                started_by: Some("loop".to_string()),
+                started_at: Some(1_999_000.0),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        };
+        let facts = facts_from_snapshot(&foreign, "owner/repo-b", 7).expect("ticket reads");
+        assert!(
+            facts.agents.is_empty(),
+            "a same-named foreign repo never joins"
+        );
+    }
+
+    /// A working ticket with no joined agent row reads unknown,
+    /// never done: no row joined, so nothing proves the run.
+    #[test]
+    fn working_without_a_joined_row_stays_unknown() {
+        let facts = TicketFacts {
+            title: "Work the patch".to_string(),
+            project: "proj-a".to_string(),
+            repo: "repo-a".to_string(),
+            number: 41,
+            stage: "working".to_string(),
+            ..Default::default()
+        };
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("worker").state, StepState::Unknown);
+        assert_eq!(by_id("worker").detail, "worker not seen");
+        assert_eq!(by_id("worker").for_dur, "?");
+        // Past the queue with no row the run is still history.
+        let mut past = facts.clone();
+        past.stage = "in review".to_string();
+        let steps = ladder_from_facts(&past, 1_794_091_436.0);
+        let worker = steps.iter().find(|step| step.id == "worker").unwrap();
+        assert_eq!(worker.state, StepState::Done);
+        assert_eq!(worker.detail, "worker finished");
     }
 
     /// The timeline-only fallback: a ticket outside the snapshot

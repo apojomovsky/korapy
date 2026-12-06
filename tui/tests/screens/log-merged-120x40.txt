@@ -18,7 +18,7 @@ pipeline: not reported
             ┃STATE     STEP              WHEN FOR DETAIL                                                   ┃
             ┃? unknown Filed             ?    ?   filed time not recorded                                  ┃
             ┃✓ done    Ready             ?    ?   no wait                                                  ┃
-            ┃✓ done    Taken by a worker ?    ?   taken by a worker                                        ┃
+            ┃✓ done    Taken by a worker ?    ?   ·                                                        ┃
             ┃✓ done    Worker running    ?    ?   worker finished                                          ┃
             ┃✓ done    Pull request      ?    ?   pull 88 merged                                           ┃
             ┃✓ done    Code review       ?    ?   reviewed                                                 ┃

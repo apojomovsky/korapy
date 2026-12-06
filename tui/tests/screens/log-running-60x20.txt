@@ -12,7 +12,7 @@ p┃Sync the board twice (repo-a#41)                        ┃
 ├┃Ready  ?  ?                                             ┃┤
 │┃✓ done  no wait                                         ┃│
 └┃Taken by a worker  ~22:42:16  1m                        ┃┘
-┌┃✓ done  taken by a worker, started by loop              ┃┐
+┌┃✓ done  started by loop                                 ┃┐
 │┃Worker running  ~22:42:16  1m                           ┃│
 ├┃● now  running the checks, started by loop              ┃┤
 │┃↓ 14 more lines                                         ┃│

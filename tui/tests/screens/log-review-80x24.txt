@@ -9,16 +9,16 @@ pi┏ ● running repo-a#42  Summary [Log] Peek━━━━━━━━━━━
 ├─┃STATE     STEP              WHEN      FOR  DETAIL                         ┃─┤
 │ ┃? unknown Filed             ?         ?    filed time not recorded        ┃ │
 ├─┃✓ done    Ready             ?         ?    no wait                        ┃─┤
-│ ┃✓ done    Taken by a worker ~21:20:36 1h23 taken by a worker, started by  ┃ │
-│ ┃                                           loop                           ┃ │
+│ ┃✓ done    Taken by a worker ~21:20:36 1h23 started by loop                ┃ │
 │ ┃✓ done    Worker running    ~21:20:36 ?    worker ended (waiting on       ┃ │
 │ ┃                                           checks), started by loop       ┃ │
-└─┃✓ done    Pull request      ?         ?    pull 91                        ┃─┘
-  ┃● now     Code review       ?         ?    waiting for review             ┃
+│ ┃✓ done    Pull request      ?         ?    pull 91                        ┃ │
+└─┃● now     Code review       ?         ?    waiting for review             ┃─┘
   ┃✓ done    Fix rounds        ?         ?    round 2                        ┃
   ┃○ next    Checks green      ?         ?    not read yet                   ┃
   ┃○ next    Approved          ?         ?    not approved yet               ┃
   ┃○ next    Merged            ?         ?    not merged yet                 ┃
   ┃? unknown Closed            ?         ?    close not recorded             ┃
   ┗ Enter open agent  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━┛
+
 q quit Tab panes a j/k move Enter open y yank / search : command ? help

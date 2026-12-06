@@ -1042,13 +1042,26 @@ fn log_target_for_need(
 }
 
 /// The Log tab ticket for an agent popup: the row's repo and
-/// number. `None` when the row names none, so the tab reads
-/// `no log yet`.
+/// number, resolved to the snapshot ticket's full repo spelling
+/// when one reads (agent rows carry a short or aliased spelling
+/// while the ticket files the full one, and the fetch needs the
+/// full spelling). `None` when the row names none, so the tab
+/// reads `no log yet`.
 fn log_target_for_agent(snapshot: Option<&Snapshot>, id: &str) -> Option<popup::LogState> {
     let row = peek::row_for_id(snapshot, id)?;
     let (repo, number) = row.repo.as_deref().zip(row.number)?;
+    let repo = snapshot
+        .and_then(|doc| {
+            crate::logtab::ticket_repo_for_agent(
+                doc,
+                repo,
+                row.project.as_deref().unwrap_or(""),
+                number,
+            )
+        })
+        .unwrap_or_else(|| repo.to_string());
     Some(popup::LogState {
-        repo: repo.to_string(),
+        repo,
         number,
         ..Default::default()
     })

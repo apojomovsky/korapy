@@ -4404,7 +4404,7 @@ mod tests {
                     cold: Some(("127.0.0.1:84\x1b[2J20", 5))
                 }
             ),
-            "Cannot reach the server at 127.0.0.1:84[2J20; retrying in 5 s.",
+            "Cannot reach the server at 127.0.0.1:8420; retrying in 5 s.",
             "the address rides through render::clean"
         );
         assert_eq!(
@@ -7018,12 +7018,12 @@ mod tests {
         }
         let text = lines.join("\n");
         assert!(
-            text.contains("Ticket URL: https://example.com/repo-a/[2J38"),
+            text.contains("Ticket URL: https://example.com/repo-a/38"),
             "the cleaned URL shows, got {text:?}"
         );
         let yanked = need_link_for(Some(&doc), &detail, addr)
             .expect("a hostile but well-schemed URL still yanks");
-        assert_eq!(yanked, "https://example.com/repo-a/[2J38");
+        assert_eq!(yanked, "https://example.com/repo-a/38");
         assert!(
             text.contains(&format!("Ticket URL: {yanked}")),
             "the yank copies exactly the line shown, got {text:?}"

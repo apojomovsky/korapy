@@ -33,12 +33,78 @@ use crate::words;
 /// home-path scrub below runs on the same pass, so every free-text
 /// field reaches the screen without an absolute home path.
 pub fn clean(text: &str) -> String {
-    scrub_home_paths(
+    scrub_home_paths(&strip_escape_remnants(
         &text
             .chars()
             .filter(|c| !c.is_control() && !is_bidi_control(*c))
             .collect::<String>(),
-    )
+    ))
+}
+
+/// Strip the printable shells of escape sequences the control
+/// filter already beheaded: a CSI remnant (`[31m`, `[2J`, `[?25l`)
+/// and an OSC remnant (`]0;title`, whose ESC and BEL are gone but
+/// whose digits, semicolon and title survive). A bare bracketed
+/// number (`[12]`) is ordinary text and stays: only a letter-final
+/// parameter run reads as a CSI shell, and only digits plus a
+/// semicolon read as an OSC shell.
+fn strip_escape_remnants(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '[' {
+            let mut seq = String::from("[");
+            let mut params = false;
+            let mut closed = false;
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() || next == ';' || next == '?' || next == ':' {
+                    seq.push(next);
+                    chars.next();
+                    params = true;
+                } else if next.is_ascii_alphabetic() {
+                    seq.push(next);
+                    chars.next();
+                    closed = true;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            // A bare `[Word]` is ordinary text: only a parameter
+            // run closed by a letter reads as a CSI shell.
+            if closed && params {
+                continue;
+            }
+            out.push_str(&seq);
+            continue;
+        }
+        if ch == ']' {
+            let mut digits = String::new();
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() {
+                    digits.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if !digits.is_empty() && chars.peek() == Some(&';') {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    if next.is_whitespace() {
+                        break;
+                    }
+                    chars.next();
+                }
+                continue;
+            }
+            out.push(']');
+            out.push_str(&digits);
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// A bidirectional control: the overrides and isolates around
@@ -3088,6 +3154,16 @@ pub fn draw_home<B: Backend>(
                 age_s,
                 outage,
             );
+            // The Enter popup overlays the Agents table like it
+            // overlays Home: without this the popup exists (and the
+            // next `q` closes it) but nothing draws it.
+            let buffer = frame.buffer_mut();
+            if app.popup.is_some() {
+                draw_popup_overlay(buffer, app, width, height, ascii);
+            } else if app.home.show_help {
+                draw_boxed_help(buffer, app, width, height, ascii);
+            }
+            draw_toast(buffer, app, width, height, ascii, reserved);
             return;
         }
         let peek = peek_rows(app, width as usize, ascii);
@@ -3688,6 +3764,35 @@ mod tests {
             "no control byte passes the shared sanitiser"
         );
         assert_eq!(clean("plain"), "plain");
+        // A beheaded escape leaves only its printable shell: the
+        // CSI remnant (`[31m`) and the OSC remnant (`]0;x`) read as
+        // text unless the sanitiser strips them too.
+        for hostile in [
+            "run \u{1b}[31mred\u{1b}[0m done",
+            "title \u{1b}]0;x\u{07} here",
+            "clear \u{1b}[2J now",
+            "hide \u{1b}[?25l cursor",
+        ] {
+            let out = clean(hostile);
+            assert!(
+                !out.contains('\u{1b}'),
+                "no escape survives, got {out:?} from {hostile:?}"
+            );
+            for remnant in ["[31m", "[0m", "[2J", "[?25l", "]0;"] {
+                assert!(
+                    !out.contains(remnant),
+                    "no escape shell survives ({remnant}), got {out:?} from {hostile:?}"
+                );
+            }
+        }
+        assert_eq!(
+            clean("run red done"),
+            clean("run \u{1b}[31mred\u{1b}[0m done")
+        );
+        // Ordinary brackets are text, never shells.
+        assert_eq!(clean("see [12] notes"), "see [12] notes");
+        assert_eq!(clean("a]b"), "a]b");
+        assert_eq!(clean("flag [Log] today"), "flag [Log] today");
         let mut app = app_with_read();
         app.snapshot
             .as_mut()
@@ -7068,6 +7173,94 @@ mod tests {
         }
     }
 
+    /// `L` on the Agents screen draws the Log popup over the
+    /// table: the popup exists in state, so without the overlay the
+    /// screen would read unchanged while the next `q` closed an
+    /// invisible popup.
+    #[test]
+    fn the_agents_screen_draws_the_log_popup() {
+        let now = 1_794_091_436.0;
+        let mut app = log_screen_app(
+            41,
+            "Sync the board twice",
+            "running",
+            "working",
+            0,
+            None,
+            now - 100.0,
+            "",
+            vec![],
+            log_agents_running(now),
+        );
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some("agent-a9".to_string());
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "L".to_string(),
+            },
+        );
+        let pop = app.popup.as_ref().expect("`L` opens the popup");
+        assert_eq!(pop.tab, popup::PopupTab::Log);
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        for marker in ["[Log]", "STATE", "Filed", "Taken by a worker", "Now"] {
+            assert!(
+                out.contains(marker),
+                "`L` on Agents draws the Log body, missing {marker:?}, got {out:?}"
+            );
+        }
+    }
+
+    /// Enter on the Agents screen opens the popup first and the
+    /// agent view inside it: on master Enter opened the agent view
+    /// straight from the table, and the popup must not swallow that.
+    #[test]
+    fn enter_on_the_agents_screen_still_opens_the_agent_view() {
+        let now = 1_794_091_436.0;
+        let mut app = log_screen_app(
+            41,
+            "Sync the board twice",
+            "running",
+            "working",
+            0,
+            None,
+            now - 100.0,
+            "",
+            vec![],
+            log_agents_running(now),
+        );
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some("agent-a9".to_string());
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert!(app.popup.is_some(), "Enter opens the popup first");
+        assert_eq!(app.screen, crate::app::Screen::Agents);
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("[Summary]"),
+            "Enter on Agents draws the popup, got {out:?}"
+        );
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "Enter".to_string(),
+            },
+        );
+        assert_eq!(
+            app.screen,
+            crate::app::Screen::Agent,
+            "Enter inside opens the agent view"
+        );
+    }
+
     /// One Agents screen through the real draw path at a depth: the
     /// buffer and its text, so the palette test asserts escapes per
     /// cell. The fixture's `agent-b2` row reads running-long, and
@@ -7919,7 +8112,7 @@ mod tests {
             addr: "127.0.0.1:84\x1b[2J20".to_string(),
         });
         let line = footer_line(&app);
-        assert_eq!(line, "no snapshot yet (trying 127.0.0.1:84[2J20)");
+        assert_eq!(line, "no snapshot yet (trying 127.0.0.1:8420)");
         assert!(
             line.chars().all(|c| !c.is_control()),
             "no control byte reaches the screen, got {line:?}"

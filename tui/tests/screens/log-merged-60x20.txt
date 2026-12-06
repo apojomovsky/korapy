@@ -12,7 +12,7 @@ p┃Land the dashboard fix (repo-a#40)                      ┃
 ├┃Ready  ?  ?                                             ┃┤
 │┃✓ done  no wait                                         ┃│
 └┃Taken by a worker  ?  ?                                 ┃┘
-┌┃✓ done  taken by a worker                               ┃┐
+┌┃✓ done  ·                                               ┃┐
 │┃Worker running  ?  ?                                    ┃│
 ├┃✓ done  worker finished                                 ┃┤
 │┃↓ 14 more lines                                         ┃│

@@ -12,7 +12,7 @@ p┃Review the dashboard patch (repo-a#42)                  ┃
 ├┃Ready  ?  ?                                             ┃┤
 │┃✓ done  no wait                                         ┃│
 └┃Taken by a worker  ~21:20:36  1h23                      ┃┘
-┌┃✓ done  taken by a worker, started by loop              ┃┐
+┌┃✓ done  started by loop                                 ┃┐
 │┃Worker running  ~21:20:36  ?                            ┃│
 ├┃✓ done  worker ended (waiting on checks), started by lo…┃┤
 │┃↓ 14 more lines                                         ┃│
