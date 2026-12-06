@@ -69,11 +69,12 @@ _MUSE_TEXT = {
 #: reply cannot flood its bounded window one fragment per line.
 FRAGMENT_TYPES = frozenset({"run.output.delta"})
 
-#: The peek row kinds: the agent's own words, a tool call (whose kind
-#: is the tool's own name), a tool result, a failing result, and a
+#: The peek row kinds: the agent's own words, a tool call or result
+#: (whose kind is the tool's own name), a failing result, and a
 #: diagnosed-unparseable record. The peek pane shows the kind word in
 #: its own column, so `unknown` never stands in for a real entry: it
-#: reads only here, with the reason as the text.
+#: reads only here, with the reason as the text. `result` stays for
+#: readers of older captures; new results head under the tool name.
 SAYS = "says"
 RESULT = "result"
 ERROR = "error"
@@ -175,37 +176,107 @@ def _result_kind(outcome):
     return RESULT
 
 
+#: Payload keys of the chunk wrapper a real bash result carries as
+#: its `text`: the run's one-line target (`command`, else the readable
+#: `description`) and its `output`, so the entry heads the target and
+#: folds the output behind it.
+_WRAPPER_KEYS = frozenset({"command", "description", "output"})
+
+
+def _wrapper_target(body):
+    """The one-line target of a wrapper-JSON result body, else None (pure).
+
+    The wrapper carries the `command` the agent ran, else the readable
+    `description`; either reads one-lined and capped, so a long command
+    still heads a single row.
+    """
+    for key in ("command", "description"):
+        target = _text(body.get(key))
+        if target is not None:
+            return _one_line(target)
+    return None
+
+
+def _body_lines(output):
+    """One-lined non-blank rows of a result output string (pure)."""
+    lines = []
+    if isinstance(output, str):
+        for raw in output.splitlines():
+            one = _one_line(raw)
+            if one:
+                lines.append(one)
+    return lines
+
+
+def _result_target(payload):
+    """The `(head, body)` of one `tool.result` payload, else `(None, [])` (pure).
+
+    A real bash result carries the chunk wrapper as `text`: the head
+    is the one-line `command` (else `description`), the body the
+    `output` lines, so the wrapper JSON itself never reaches the pane.
+    Any other result heads its first text line with the rest behind
+    it. With no usable text there is no target, so the caller falls
+    back to the `-> tool | outcome` summary.
+    """
+    text = payload.get("text")
+    if not isinstance(text, str):
+        return None, []
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = None
+    if isinstance(body, dict) and _WRAPPER_KEYS.intersection(body):
+        lines = _body_lines(body.get("output"))
+        head = _wrapper_target(body)
+        if head is None:
+            if not lines:
+                return None, []
+            head, lines = lines[0], lines[1:]
+        return head, lines
+    lines = _body_lines(text)
+    if not lines:
+        return None, []
+    return lines[0], lines[1:]
+
+
 def _result_kinds(payload):
     """`(kind, text)` rows for one `tool.result` payload (pure).
 
-    The head row is the one-line `-> <tool> | <outcome>` summary the
-    tail shows, so the two agree; each non-blank output line follows
-    as its own row, so the peek can fold them under the summary with
-    a `+N lines` marker and unfold them in full elsewhere. A record
-    without `correlation_facts` is not a result yet and shows nothing.
+    The head row carries the tool's own name as its kind and the
+    one-line target (`command`, `description`, else the first text
+    line) as its text; each output line follows as its own row, so the
+    peek can fold them under the target with a `+N lines` marker and
+    unfold them in full elsewhere. A failing outcome still reads
+    `error`, so failures keep their tone; a record without
+    `correlation_facts` is not a result yet and shows nothing, and a
+    result with no usable text keeps the `-> tool | outcome` summary
+    the tail shows.
     """
     facts = _dict(payload.get("correlation_facts"))
     if not facts:
         return []
-    tool = facts.get("tool_name") or "tool"
-    outcome = facts.get("outcome") or UNKNOWN
-    rows = [(_result_kind(facts.get("outcome")), _one_line(f"-> {tool} | {outcome}"))]
-    text = payload.get("text")
-    if isinstance(text, str):
-        for raw in text.splitlines():
-            one = _one_line(raw)
-            if one:
-                rows.append((rows[0][0], one))
+    tool = _text(facts.get("tool_name")) or "tool"
+    if _result_kind(facts.get("outcome")) == ERROR:
+        kind = ERROR
+    else:
+        kind = tool
+    head, body = _result_target(payload)
+    if head is None:
+        outcome = facts.get("outcome") or UNKNOWN
+        return [(kind, _one_line(f"-> {tool} | {outcome}"))]
+    rows = [(kind, head)]
+    rows.extend((kind, line) for line in body)
     return rows
 
 
 def _kinds_muse(entry):
     """`(kind, text)` rows for one muse `--json` record (pure).
 
-    Text records read `SAYS`, results read `RESULT` (or `ERROR` for a
-    failing outcome, with their output lines behind the summary), and
-    anything else shows nothing: roster noise, thinking, usage and
-    future record types never split a peek span and never misrender.
+    Text records read `SAYS`, results read the tool's own name (or
+    `ERROR` for a failing outcome, with their output lines behind the
+    one-line target), and anything else shows nothing: roster noise,
+    thinking, usage and future record types never split a peek span
+    and never misrender.
     """
     if entry["payload_type"] == "tool.result":
         return _result_kinds(_dict(entry.get("payload")))

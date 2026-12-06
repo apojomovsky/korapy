@@ -129,8 +129,8 @@ class PeekFile(unittest.TestCase):
         )
         got = peek.read_peek_file(target)
         self.assertFalse(got["truncated"])
-        summaries = [row["text"] for row in got["lines"] if row["text"].startswith("-> ")]
-        self.assertEqual(len(summaries), 10)
+        heads = [row for row in got["lines"] if row["kind"] == "bash"]
+        self.assertEqual(len(heads), 10)
 
     def test_window_never_passes_its_hard_byte_bound(self):
         target = self.path(
@@ -155,8 +155,8 @@ class PeekFile(unittest.TestCase):
         self.assertTrue(got["truncated"])
         self.assertLessEqual(len(got["lines"]), peek.MAX_LINES)
         self.assertTrue(
-            any(row["text"].startswith("-> ") for row in got["lines"]),
-            "the newest kept record keeps its summary",
+            any(row["kind"] == "bash" for row in got["lines"]),
+            "the newest kept record keeps its head",
         )
 
     def test_growth_during_read_marks_truncated(self):
@@ -260,9 +260,11 @@ class PeekFragments(unittest.TestCase):
 
     def test_consecutive_fragments_join_into_one_says_line(self):
         target = self.path(
-            muse_line("run.output.delta", {"text": "Working"}),
-            muse_line("run.output.delta", {"text": " on"}),
-            muse_line("run.output.delta", {"text": " it."}),
+            muse_line("run.output.delta", {"text": "Work"}),
+            muse_line("run.output.delta", {"text": "ing"}),
+            muse_line("run.output.delta", {"text": " o"}),
+            muse_line("run.output.delta", {"text": "n i"}),
+            muse_line("run.output.delta", {"text": "t."}),
         )
         got = peek.read_peek_file(target)
         self.assertEqual(got["state"], "ready")
@@ -273,14 +275,14 @@ class PeekFragments(unittest.TestCase):
 
     def test_a_rendered_line_between_fragments_starts_a_new_span(self):
         target = self.path(
-            muse_line("run.output.delta", {"text": "Working"}),
-            muse_line("run.output.delta", {"text": " on it."}),
+            muse_line("run.output.delta", {"text": "Work"}),
+            muse_line("run.output.delta", {"text": "ing on it."}),
             muse_line(
                 "tool.result",
                 {"correlation_facts": {"outcome": "success", "tool_name": "read"}},
             ),
-            muse_line("run.output.delta", {"text": "Done"}),
-            muse_line("run.output.delta", {"text": " here."}),
+            muse_line("run.output.delta", {"text": "Do"}),
+            muse_line("run.output.delta", {"text": "ne here."}),
         )
         got = peek.read_peek_file(target)
         self.assertEqual(
@@ -290,9 +292,9 @@ class PeekFragments(unittest.TestCase):
 
     def test_skipped_records_do_not_split_a_span(self):
         target = self.path(
-            muse_line("run.output.delta", {"text": "Working"}),
+            muse_line("run.output.delta", {"text": "Work"}),
             muse_line("task.lifecycle.status", {"event": {"message": "noise"}}),
-            muse_line("run.output.delta", {"text": " on it."}),
+            muse_line("run.output.delta", {"text": "ing on it."}),
         )
         got = peek.read_peek_file(target)
         self.assertEqual([row["text"] for row in got["lines"]], ["Working on it."])
@@ -308,17 +310,17 @@ class PeekFragments(unittest.TestCase):
 
     def test_a_fragment_still_being_written_waits_for_its_newline(self):
         target = self.path(
-            muse_line("run.output.delta", {"text": "Working"}),
-            tail_text=muse_line("run.output.delta", {"text": " on it."}),
+            muse_line("run.output.delta", {"text": "Work"}),
+            tail_text=muse_line("run.output.delta", {"text": "ing on it."}),
         )
         got = peek.read_peek_file(target)
-        self.assertEqual([row["text"] for row in got["lines"]], ["Working"])
+        self.assertEqual([row["text"] for row in got["lines"]], ["Work"])
 
     def test_a_trailing_span_flushes_at_the_end(self):
         target = self.path(
             muse_line("run.lifecycle.started", {"prompt": "Do the thing."}),
-            muse_line("run.output.delta", {"text": "Working"}),
-            muse_line("run.output.delta", {"text": " on it."}),
+            muse_line("run.output.delta", {"text": "Work"}),
+            muse_line("run.output.delta", {"text": "ing on it."}),
         )
         got = peek.read_peek_file(target)
         self.assertEqual(
@@ -422,10 +424,10 @@ class PeekKinds(unittest.TestCase):
                 got = peek.read_peek_file(target)
                 self.assertEqual(
                     [(row["kind"], row["text"]) for row in got["lines"]],
-                    [("error", "-> bash | " + outcome.strip()), ("error", "boom")],
+                    [("error", "boom")],
                 )
 
-    def test_a_result_carries_its_output_lines_behind_the_summary(self):
+    def test_a_result_carries_its_output_lines_behind_the_target(self):
         target = self.path(
             muse_line(
                 "tool.result",
@@ -438,16 +440,16 @@ class PeekKinds(unittest.TestCase):
         got = peek.read_peek_file(target)
         self.assertEqual(
             [(row["kind"], row["text"]) for row in got["lines"]],
-            [("result", "-> read | success"), ("result", "one"), ("result", "two")],
+            [("read", "one"), ("read", "two")],
         )
 
-    def test_consecutive_results_keep_one_summary_per_record(self):
-        """Two back-to-back results keep both summaries (ticket 1771).
+    def test_consecutive_results_keep_one_head_per_record(self):
+        """Two back-to-back results keep both heads (ticket 1771).
 
-        The serve side renders one `-> tool | outcome` summary line
-        per `tool.result` record with the output behind it; the pane
-        folds on that boundary, so the second summary must survive as
-        its own line instead of merging into the first record.
+        The serve side renders one head line per `tool.result`
+        record with the output behind it; the pane folds on that
+        boundary, so the second head must survive as its own line
+        instead of merging into the first record.
         """
         target = self.path(
             muse_line(
@@ -468,20 +470,14 @@ class PeekKinds(unittest.TestCase):
         got = peek.read_peek_file(target)
         self.assertEqual(
             [(row["kind"], row["text"]) for row in got["lines"]],
-            [
-                ("result", "-> bash | success"),
-                ("result", "line 0 ok"),
-                ("result", "-> edit | success"),
-                ("result", "applied"),
-            ],
+            [("bash", "line 0 ok"), ("edit", "applied")],
         )
 
     def test_a_captured_stream_coalesces_with_kinds(self):
         """Token-sized deltas, a tool call, a long result, a final message."""
-        words = "The cache layout is ready for review now".split()
-        deltas = [words[0]] + [" " + word for word in words[1:]]
+        pieces = ["The", " ca", "che", " lay", "out", " is", " rea", "dy", " for review now"]
         target = self.path(
-            *[muse_line("run.output.delta", {"text": piece}) for piece in deltas],
+            *[muse_line("run.output.delta", {"text": piece}) for piece in pieces],
             json.dumps(
                 {
                     "type": "message",
@@ -505,7 +501,7 @@ class PeekKinds(unittest.TestCase):
                     "text": "\n".join(f"line {n} ok" for n in range(25)),
                 },
             ),
-            *[muse_line("run.output.delta", {"text": piece}) for piece in ["Ship", " it."]],
+            *[muse_line("run.output.delta", {"text": piece}) for piece in ["Sh", "ip it."]],
         )
         got = peek.read_peek_file(target)
         self.assertEqual(got["state"], "ready")
@@ -515,12 +511,12 @@ class PeekKinds(unittest.TestCase):
         self.assertEqual(rows[1]["kind"], "bash")
         self.assertIn("make check", rows[1]["text"])
         self.assertLessEqual(len(rows[1]["text"]), peek.LINE_WIDTH)
-        self.assertEqual(rows[2]["kind"], "result")
-        self.assertEqual(rows[2]["text"], "-> bash | success")
+        self.assertEqual(rows[2]["kind"], "bash")
+        self.assertEqual(rows[2]["text"], "line 0 ok")
         self.assertEqual(
-            [row["kind"] for row in rows[3:28]], ["result"] * 25, "the long result stays lines"
+            [row["kind"] for row in rows[3:27]], ["bash"] * 24, "the long result stays lines"
         )
-        self.assertEqual(rows[3]["text"], "line 0 ok")
+        self.assertEqual(rows[3]["text"], "line 1 ok")
         self.assertEqual(rows[-1]["kind"], "says")
         self.assertEqual(rows[-1]["text"], "Ship it.")
 
@@ -579,7 +575,11 @@ class PeekRealEnvelope(unittest.TestCase):
     def test_recorded_at_microseconds_read_as_local_time(self):
         from datetime import datetime
 
-        target = self.path(real_line("run.output.delta", {"text": "Working on it."}))
+        target = self.path(
+            real_line("run.output.delta", {"text": "Work"}),
+            real_line("run.output.delta", {"text": "ing on"}),
+            real_line("run.output.delta", {"text": " it."}),
+        )
         got = peek.read_peek_file(target)
         self.assertEqual(len(got["lines"]), 1)
         at = got["lines"][0]["at"]
@@ -630,12 +630,13 @@ class PeekRealEnvelope(unittest.TestCase):
 
     def test_a_terminal_echo_of_the_joined_span_shows_once(self):
         target = self.path(
-            real_line("run.output.delta", {"text": "Working"}, recorded_at=1796508340691011),
-            real_line("run.output.delta", {"text": " on it."}, recorded_at=1796508340691022),
+            real_line("run.output.delta", {"text": "Work"}, recorded_at=1796508340691011),
+            real_line("run.output.delta", {"text": "ing"}, recorded_at=1796508340691022),
+            real_line("run.output.delta", {"text": " on it."}, recorded_at=1796508340691033),
             real_line(
                 "run.terminal.completed",
                 {"terminal": "completed", "reason": "done", "text": "Working on it."},
-                recorded_at=1796508340691033,
+                recorded_at=1796508340691044,
             ),
         )
         got = peek.read_peek_file(target)
@@ -645,7 +646,8 @@ class PeekRealEnvelope(unittest.TestCase):
 
     def test_a_terminal_with_new_text_still_shows(self):
         target = self.path(
-            real_line("run.output.delta", {"text": "Working"}),
+            real_line("run.output.delta", {"text": "Work"}),
+            real_line("run.output.delta", {"text": "ing"}),
             real_line(
                 "run.terminal.completed",
                 {"terminal": "completed", "reason": "done", "text": "All green."},
@@ -666,7 +668,8 @@ class PeekRealEnvelope(unittest.TestCase):
 
     def test_only_the_just_flushed_span_dedupes(self):
         target = self.path(
-            real_line("run.output.delta", {"text": "First"}),
+            real_line("run.output.delta", {"text": "Fi"}),
+            real_line("run.output.delta", {"text": "rst"}),
             muse_line(
                 "tool.result",
                 {
@@ -674,7 +677,8 @@ class PeekRealEnvelope(unittest.TestCase):
                     "text": "one\n",
                 },
             ),
-            real_line("run.output.delta", {"text": "Second"}),
+            real_line("run.output.delta", {"text": "Sec"}),
+            real_line("run.output.delta", {"text": "ond"}),
             real_line(
                 "run.terminal.completed",
                 {"terminal": "completed", "reason": "done", "text": "Second"},
@@ -683,12 +687,7 @@ class PeekRealEnvelope(unittest.TestCase):
         got = peek.read_peek_file(target)
         self.assertEqual(
             [(row["kind"], row["text"]) for row in got["lines"]],
-            [
-                ("says", "First"),
-                ("result", "-> read | success"),
-                ("result", "one"),
-                ("says", "Second"),
-            ],
+            [("says", "First"), ("read", "one"), ("says", "Second")],
         )
 
     def test_the_line_cap_keeps_head_count_and_bounded_body(self):
@@ -707,12 +706,12 @@ class PeekRealEnvelope(unittest.TestCase):
         self.assertTrue(got["truncated"])
         self.assertEqual(
             [row["text"] for row in got["lines"]],
-            ["-> bash | success", "+90 lines"]
+            ["output line 0", "+89 lines"]
             + [f"output line {n}" for n in range(90, 100)]
             + ["All done."],
         )
-        self.assertEqual(got["lines"][0]["kind"], "result")
-        self.assertEqual(got["lines"][1]["kind"], "result")
+        self.assertEqual(got["lines"][0]["kind"], "bash")
+        self.assertEqual(got["lines"][1]["kind"], "bash")
 
     def test_a_single_huge_record_keeps_head_count_and_newest_tail(self):
         big = "\n".join(f"output line {n}" for n in range(100))
@@ -729,14 +728,15 @@ class PeekRealEnvelope(unittest.TestCase):
         self.assertTrue(got["truncated"])
         self.assertEqual(
             [row["text"] for row in got["lines"]],
-            ["-> bash | success", "+92 lines"] + [f"output line {n}" for n in range(92, 100)],
+            ["output line 0", "+91 lines"] + [f"output line {n}" for n in range(92, 100)],
         )
 
     def test_a_300_line_result_still_shows_the_previous_messages(self):
         big = "\n".join(f"output line {n}" for n in range(300))
         target = self.path(
             real_line("run.lifecycle.started", {"prompt": "Fix the login bug."}),
-            real_line("run.output.delta", {"text": "Looking at auth."}),
+            real_line("run.output.delta", {"text": "Look"}),
+            real_line("run.output.delta", {"text": "ing at auth."}),
             real_line(
                 "tool.result",
                 {
@@ -750,11 +750,42 @@ class PeekRealEnvelope(unittest.TestCase):
         texts = [row["text"] for row in got["lines"]]
         self.assertIn("Fix the login bug.", texts)
         self.assertIn("Looking at auth.", texts)
-        self.assertIn("-> bash | success", texts)
-        head = texts.index("-> bash | success")
-        self.assertEqual(texts[head + 1], "+290 lines")
+        self.assertIn("output line 0", texts)
+        head = texts.index("output line 0")
+        self.assertEqual(texts[head + 1], "+289 lines")
         self.assertEqual(texts[head + 2 :], [f"output line {n}" for n in range(290, 300)])
         self.assertLessEqual(len(got["lines"]), peek.MAX_LINES)
+
+    def test_a_marker_less_head_never_ships_alone(self):
+        """One row left fits a single-row record, never a bare head.
+
+        With a single row remaining the newest multi-row record waits
+        instead of keeping its head with no count row: the entry
+        would read complete while hiding its cut.
+        """
+        big = "\n".join(f"output line {n}" for n in range(300))
+        target = self.path(
+            real_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "bash"},
+                    "text": big,
+                },
+            ),
+            *[
+                real_line(
+                    "run.terminal.completed",
+                    {"terminal": "completed", "reason": "done", "text": f"line {n}"},
+                )
+                for n in range(49)
+            ],
+        )
+        got = peek.read_peek_file(target, max_lines=50)
+        self.assertTrue(got["truncated"])
+        texts = [row["text"] for row in got["lines"]]
+        self.assertNotIn("output line 0", texts)
+        self.assertEqual(texts, [f"line {n}" for n in range(49)])
+        self.assertEqual(len(got["lines"]), 49)
 
     def test_a_blank_explicit_stamp_falls_back_to_recorded_at(self):
         from datetime import datetime
@@ -773,12 +804,14 @@ class PeekRealEnvelope(unittest.TestCase):
 
     def test_two_delta_runs_each_dedupe_their_own_echo(self):
         target = self.path(
-            real_line("run.output.delta", {"text": "First"}),
+            real_line("run.output.delta", {"text": "Fi"}),
+            real_line("run.output.delta", {"text": "rst"}),
             real_line(
                 "run.terminal.completed",
                 {"terminal": "completed", "reason": "done", "text": "First"},
             ),
-            real_line("run.output.delta", {"text": "Second"}),
+            real_line("run.output.delta", {"text": "Sec"}),
+            real_line("run.output.delta", {"text": "ond"}),
             real_line(
                 "run.terminal.completed",
                 {"terminal": "completed", "reason": "done", "text": "Second"},
@@ -800,6 +833,95 @@ class PeekRealEnvelope(unittest.TestCase):
         got = peek.read_peek_file(target, max_lines=3)
         self.assertEqual([row["text"] for row in got["lines"]], ["line 7", "line 8", "line 9"])
         self.assertTrue(got["truncated"])
+
+
+class PeekRealFixture(unittest.TestCase):
+    """The peek over a committed real-stream fixture (ticket 1790).
+
+    `tests/fixtures/real-muse-stream.jsonl` mirrors a captured
+    `muse exec --json` stream with the full envelope: token-sized
+    deltas, a terminal echo, a bash result in the chunk wrapper, a
+    plain-text read result, a duplicating task output chunk, and a
+    failing bash result, every record stamped in microseconds. The
+    stored TUI screens mirror this same stream.
+    """
+
+    FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "real-muse-stream.jsonl")
+
+    def rows(self):
+        got = peek.read_peek_file(self.FIXTURE)
+        self.assertEqual(got["state"], "ready")
+        self.assertFalse(got["truncated"])
+        return got["lines"]
+
+    def records(self):
+        with open(self.FIXTURE, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def test_the_fixture_contract(self):
+        records = self.records()
+        self.assertGreater(len(records), 10)
+        stamps = [entry["recorded_at"] for entry in records]
+        self.assertTrue(all(isinstance(stamp, int) for stamp in stamps))
+        self.assertTrue(all(stamp >= 10**15 for stamp in stamps))
+        sequences = [entry["sequence"] for entry in records]
+        self.assertEqual(sequences, sorted(sequences))
+        deltas = [
+            entry["payload"]["text"]
+            for entry in records
+            if entry["payload_type"] == "run.output.delta"
+        ]
+        self.assertTrue(deltas)
+        self.assertLessEqual(max(len(piece) for piece in deltas), 8)
+        wrappers = [
+            entry["payload"]["text"]
+            for entry in records
+            if entry["payload_type"] == "tool.result"
+            and isinstance(entry["payload"].get("text"), str)
+            and "chunk_id" in entry["payload"]["text"]
+        ]
+        self.assertTrue(wrappers, "the fixture carries a chunk_id wrapper result")
+
+    def test_tool_rows_head_the_command(self):
+        rows = self.rows()
+        heads = [(row["kind"], row["text"]) for row in rows if row["text"] == "make check"]
+        self.assertEqual(heads, [("bash", "make check")])
+        self.assertFalse(any("chunk_id" in row["text"] for row in rows))
+        body = [(row["kind"], row["text"]) for row in rows if row["text"] == "check line 7 ok"]
+        self.assertEqual(body, [("bash", "check line 7 ok")])
+
+    def test_the_terminal_echo_shows_once(self):
+        rows = self.rows()
+        joined = [row for row in rows if row["text"] == "The cache layout is ready for review now"]
+        self.assertEqual(len(joined), 1)
+        self.assertEqual(joined[0]["kind"], "says")
+
+    def test_the_duplicating_chunk_skips(self):
+        rows = self.rows()
+        self.assertEqual(sum(1 for row in rows if row["text"] == "make check"), 1)
+
+    def test_a_read_result_heads_its_first_line(self):
+        rows = self.rows()
+        kinds = [(row["kind"], row["text"]) for row in rows]
+        self.assertIn(("read", "Read text file `notes.md`."), kinds)
+        self.assertIn(("read", "1|# Notes"), kinds)
+
+    def test_a_failing_bash_reads_error(self):
+        rows = self.rows()
+        kinds = [(row["kind"], row["text"]) for row in rows]
+        self.assertIn(("error", "git merge origin/master"), kinds)
+        self.assertIn(("error", "Auto-merging notes.md"), kinds)
+
+    def test_times_come_from_the_envelope(self):
+        from datetime import datetime
+
+        rows = self.rows()
+        want_day = datetime.fromtimestamp(1796508340691011 / 1_000_000).astimezone()
+        self.assertTrue(rows[0]["at"].startswith(want_day.date().isoformat()), rows[0]["at"])
+
+    def test_the_newest_message_closes_the_stream(self):
+        rows = self.rows()
+        self.assertEqual((rows[-1]["kind"], rows[-1]["text"]), ("says", "Ship it."))
 
 
 class DoctorRecord(unittest.TestCase):

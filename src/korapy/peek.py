@@ -169,12 +169,13 @@ def _take_newest(groups, max_lines):
     """Newest record rows within `max_lines`, each entry headed (pure).
 
     Whole newest records survive in order; a record with more than
-    `MAX_ENTRY_BODY` output rows keeps its head row (the tool summary
+    `MAX_ENTRY_BODY` output rows keeps its head row (the tool target
     naming the call), a count row naming the cut, and its newest body
     rows, so a kept output row is never an orphan and a 300-line
-    result still leaves room for the previous messages. The bound
-    still holds: at most `max_lines` rows. `truncated` names whether
-    any row was cut.
+    result still leaves room for the previous messages. With fewer
+    than two rows left a multi-row record waits for a wider window
+    instead of keeping a marker-less head. The bound still holds: at
+    most `max_lines` rows. `truncated` names whether any row was cut.
     """
     total = sum(len(group) for group in groups)
     if total <= max_lines:
@@ -188,15 +189,20 @@ def _take_newest(groups, max_lines):
             kept.append(group)
             remaining -= 1
             continue
+        if remaining < 2:
+            # No room for a headed entry: keeping the head alone
+            # would hide its cut with no count row, so the entry
+            # waits for a wider window instead of reading marker-less.
+            break
         head, body = group[0], group[1:]
         if len(group) <= remaining and len(body) <= MAX_ENTRY_BODY:
             kept.append(group)
             remaining -= len(group)
             continue
-        keep_n = min(MAX_ENTRY_BODY, remaining - 2) if remaining >= 2 else 0
+        keep_n = min(MAX_ENTRY_BODY, remaining - 2)
         cut = len(body) - keep_n
         rows = [head]
-        if cut > 0 and remaining >= 2:
+        if cut > 0:
             rows.append({"at": head["at"], "kind": head["kind"], "text": _count_text(cut)})
         rows.extend(body[len(body) - keep_n :] if keep_n else [])
         kept.append(rows)
@@ -211,8 +217,8 @@ def _entry_groups(data):
     waits for its newline, the tail's own rule), each through the
     tail's kind renderer so tool calls and results shorten identically.
     Every row carries its kind: `says` for the agent's words, the
-    tool's own name for a tool call, `result` (or `error` for a failing
-    outcome) for a result with its output lines behind the summary, and
+    tool's own name for a tool call or result (or `error` for a failing
+    outcome) with the one-line target heading its output lines, and
     `unknown` only for a genuinely unparseable line, with the reason as
     its text. Consecutive streamed text fragments (muse
     `run.output.delta` records) join into one `says` row per maximal

@@ -3613,7 +3613,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn the_detail_line_masks_a_token_in_the_activity_phrase() {
         // Ticket 1790: the detail line reads the activity phrase
         // through the shared scrub, so a pasted credential masks to

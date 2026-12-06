@@ -376,7 +376,7 @@ class RenderKinds(unittest.TestCase):
                 line = mline(payload_type, {key: "hello"})
                 self.assertEqual(tail.render_kinds(line), [(tail.SAYS, "hello")])
 
-    def test_tool_result_head_summarizes_and_output_follows(self):
+    def test_tool_result_heads_the_tool_name_with_the_first_line(self):
         line = mline(
             "tool.result",
             {
@@ -386,18 +386,32 @@ class RenderKinds(unittest.TestCase):
         )
         self.assertEqual(
             tail.render_kinds(line),
-            [
-                (tail.RESULT, "-> read | success"),
-                (tail.RESULT, "one"),
-                (tail.RESULT, "two"),
-            ],
+            [("read", "one"), ("read", "two")],
         )
 
     def test_tool_result_without_output_is_the_summary_alone(self):
         line = mline(
             "tool.result", {"correlation_facts": {"outcome": "success", "tool_name": "read"}}
         )
-        self.assertEqual(tail.render_kinds(line), [(tail.RESULT, "-> read | success")])
+        self.assertEqual(tail.render_kinds(line), [("read", "-> read | success")])
+
+    def test_tool_result_without_text_is_the_summary_alone(self):
+        for payload in (
+            {"correlation_facts": {"outcome": "success", "tool_name": "read"}},
+            {
+                "correlation_facts": {"outcome": "success", "tool_name": "read"},
+                "text": "  \n ",
+            },
+            {
+                "correlation_facts": {"outcome": "success", "tool_name": "read"},
+                "text": None,
+            },
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(
+                    tail.render_kinds(mline("tool.result", payload)),
+                    [("read", "-> read | success")],
+                )
 
     def test_failing_outcomes_read_error(self):
         for outcome in ("error", "Failed", " FAILURE "):
@@ -415,7 +429,104 @@ class RenderKinds(unittest.TestCase):
                 )
                 kinds = tail.render_kinds(line)
                 self.assertTrue(kinds)
-                self.assertEqual(kinds[0][0], tail.RESULT)
+                self.assertEqual(kinds[0][0], "bash")
+
+    def test_a_failing_result_still_heads_its_target(self):
+        line = mline(
+            "tool.result",
+            {
+                "correlation_facts": {"outcome": "failure", "tool_name": "bash"},
+                "text": "boom\n",
+            },
+        )
+        self.assertEqual(tail.render_kinds(line), [(tail.ERROR, "boom")])
+
+
+def wrapper(command=None, description=None, output="", **extra):
+    """A real bash chunk wrapper: the `text` of a `tool.result` record.
+
+    The stream carries the run's `command`, the readable
+    `description` and the `output` inside one JSON object; the pane
+    must head the command and fold the output, never the wrapper.
+    """
+    body = {"chunk_id": "chunk-1", "exit_code": 0, "terminal_status": "completed"}
+    if command is not None:
+        body["command"] = command
+    if description is not None:
+        body["description"] = description
+    body["output"] = output
+    body.update(extra)
+    return json.dumps(body)
+
+
+class RenderWrapperResult(unittest.TestCase):
+    """Real bash results: the kind is the tool, the head its target.
+
+    A real `tool.result` carries no tool-call record: the tool name
+    comes from `correlation_facts`, the one-line target from the
+    wrapper's `command` (else `description`), and the wrapper's
+    `output` folds behind the head. The wrapper JSON itself never
+    reaches the pane.
+    """
+
+    def kinds(self, text, tool_name="bash", outcome="success"):
+        line = mline(
+            "tool.result",
+            {"correlation_facts": {"outcome": outcome, "tool_name": tool_name}, "text": text},
+        )
+        return tail.render_kinds(line)
+
+    def test_the_head_is_the_command_and_the_kind_is_the_tool(self):
+        rows = self.kinds(wrapper(command="make check", output="ok\n"))
+        self.assertEqual(rows, [("bash", "make check"), ("bash", "ok")])
+
+    def test_a_long_command_heads_one_capped_line(self):
+        rows = self.kinds(wrapper(command="make check " + "x" * 500, output="ok\n"))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][0], "bash")
+        self.assertLessEqual(len(rows[0][1]), tail.WIDTH)
+        self.assertTrue(rows[0][1].startswith("make check"))
+
+    def test_without_a_command_the_description_heads(self):
+        rows = self.kinds(wrapper(description="Run the checks", output="ok\n"))
+        self.assertEqual(rows, [("bash", "Run the checks"), ("bash", "ok")])
+
+    def test_without_a_target_the_output_heads(self):
+        rows = self.kinds(wrapper(output="first\nsecond\n"))
+        self.assertEqual(rows, [("bash", "first"), ("bash", "second")])
+
+    def test_without_target_or_output_the_summary_stays(self):
+        rows = self.kinds(wrapper())
+        self.assertEqual(rows, [("bash", "-> bash | success")])
+
+    def test_a_failing_wrapper_still_reads_error(self):
+        rows = self.kinds(
+            wrapper(command="git merge origin/master", output="CONFLICT\n"),
+            outcome="failure",
+        )
+        self.assertEqual(rows, [(tail.ERROR, "git merge origin/master"), (tail.ERROR, "CONFLICT")])
+
+    def test_a_nameless_tool_reads_tool(self):
+        rows = self.kinds(wrapper(command="make check", output="ok\n"), tool_name=None)
+        self.assertEqual(rows[0][0], "tool")
+
+    def test_a_non_wrapper_object_is_plain_text(self):
+        rows = self.kinds(json.dumps({"unrelated": 1}))
+        self.assertEqual(rows, [("bash", '{"unrelated": 1}')])
+
+    def test_a_real_task_output_chunk_still_shows_nothing(self):
+        line = mline(
+            "task.lifecycle.output",
+            {
+                "event": {
+                    "chunk": wrapper(command="make check", output="ok\n"),
+                    "final_result": True,
+                    "kind": "output",
+                }
+            },
+        )
+        self.assertEqual(tail.render(line), [])
+        self.assertEqual(tail.render_kinds(line), [])
 
     def test_result_without_facts_is_not_a_result_yet(self):
         line = mline("tool.result", {"text": "orphan output"})

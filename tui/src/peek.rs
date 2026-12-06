@@ -684,21 +684,26 @@ pub fn wall_time(at: &str) -> Option<String> {
 }
 
 /// One laid-out entry: consecutive document lines folded together.
-/// Result and error output lines sharing one stamp read as one entry
-/// (the stream folds them, the popup unfolds them); every other line
-/// stands alone.
+/// Folding lines sharing one stamp read as one entry (the stream
+/// folds them, the popup unfolds them); every other line stands
+/// alone.
+#[derive(Debug)]
 struct Entry {
     kind: String,
     at: String,
     texts: Vec<String>,
 }
 
-/// Fold one peek document into entries: consecutive `result`/`error`
-/// lines sharing one stamp join (one tool result with its output);
-/// every other line is its own entry. A missing kind reads as the
-/// agent's words, like an older server's kindless lines. The kind is
-/// external text, so it reads through the same scrub as every other
-/// external string before anything matches on it.
+/// Fold one peek document into entries: consecutive folding lines
+/// sharing one stamp join (one tool result with its output); every
+/// other line is its own entry. Anything but the agent's words folds
+/// (tool calls, tool results under their own names, older `result`
+/// and `error` summaries), because new result heads are one-line
+/// targets under the tool's name, not a separate summary shape. A
+/// missing kind reads as the agent's words, like an older server's
+/// kindless lines. The kind is external text, so it reads through
+/// the same scrub as every other external string before anything
+/// matches on it.
 fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     for line in &doc.lines {
@@ -707,13 +712,15 @@ fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
         } else {
             crate::render::clean(&line.kind)
         };
-        let folds = kind == KIND_RESULT || kind == KIND_ERROR;
-        // Each result record opens with its one-line summary (the
-        // `-> tool | outcome` shape the serve side renders per
-        // record): a summary always starts a new entry, so two
-        // consecutive records never fold into one and the second
-        // summary is never buried as another output line. Output
-        // lines join the entry their own summary opened.
+        let folds = kind != KIND_SAYS && kind != KIND_UNKNOWN;
+        // A summary always starts a new entry, so two consecutive
+        // records never fold into one and the second head is never
+        // buried as another output line: older servers open each
+        // record with the `-> tool | outcome` shape, and records on
+        // a real stream carry distinct microsecond stamps, so a
+        // same-kind, same-stamp continuation is an output line of the
+        // entry it follows. Output lines join the entry their own
+        // head opened.
         let summary = line.text.starts_with("-> ");
         let joins = folds
             && !summary
@@ -891,10 +898,37 @@ fn head_row(entry: &Entry, text: &str, ascii: bool, is_new: bool) -> Vec<crate::
     segs
 }
 
+/// The hidden count a `+N lines` (`+1 line`) count row names, else
+/// None: the serve side keeps one per capped entry, using the same
+/// words the folded marker below prints.
+fn count_value(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix('+')?;
+    let (digits, word) = rest.split_once(' ')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if word != "line" && word != "lines" {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The hidden output rows behind an entry's head: a count row the
+/// server kept names its whole cut, so it counts at face value
+/// instead of as one hidden line; every other body line counts once.
+fn hidden_lines(cleaned: &[String]) -> usize {
+    cleaned
+        .iter()
+        .skip(1)
+        .map(|text| count_value(text).unwrap_or(1))
+        .sum()
+}
+
 /// One entry's display rows: a message wraps into an indented block,
-/// a tool call cuts to one line, a result folds to its summary plus
-/// a `+N lines` marker (or unfolds every line for the popup). The
-/// `new` mark rides the head row only.
+/// any other entry folds to its head plus a `+N lines` marker (or
+/// unfolds every line for the popup). A single-row entry (a tool
+/// call, a bare result) reads its head alone. The `new` mark rides
+/// the head row only.
 fn entry_rows(
     entry: &Entry,
     width: usize,
@@ -911,9 +945,11 @@ fn entry_rows(
         .map(|text| crate::render::clean(text))
         .collect();
     let head_text = cleaned.first().cloned().unwrap_or_default();
-    if entry.kind == KIND_RESULT || entry.kind == KIND_ERROR {
+    if entry.kind != KIND_SAYS && entry.kind != KIND_UNKNOWN {
+        // Every folding entry cuts its head (never wrapped) on the
+        // shared boundary; the marker counts the hidden body.
         if fold {
-            let extra = cleaned.len().saturating_sub(1);
+            let extra = hidden_lines(&cleaned);
             if extra == 0 {
                 let cut = crate::render::truncate_line(&head_text, text_width as u16, ascii);
                 return vec![head_row(entry, &cut, ascii, is_new)];
@@ -937,12 +973,6 @@ fn entry_rows(
             }
         }
         return rows;
-    }
-    if entry.kind != KIND_SAYS && entry.kind != KIND_UNKNOWN {
-        // A tool call is one line: its one-line target, cut (never
-        // wrapped) on the shared boundary.
-        let cut = crate::render::truncate_line(&head_text, text_width as u16, ascii);
-        return vec![head_row(entry, &cut, ascii, is_new)];
     }
     let mut rows = Vec::new();
     let wrapped = wrap_text(&head_text, text_width);
@@ -971,14 +1001,17 @@ fn rule_row(width: usize, ascii: bool) -> Vec<crate::table::CellSeg> {
     vec![CellSeg::plain(glyph.repeat(width.max(1)), Tone::Dim)]
 }
 
-/// Whether two adjacent entries share a rule: consecutive calls of
-/// the same tool read as one group, everything else separates.
+/// Whether two adjacent entries share a rule: consecutive
+/// single-row entries of the same tool read as one group, everything
+/// else separates. A result carries its output (or its count row)
+/// behind its head, so two results of one tool still separate even
+/// when their bare calls would group.
 fn shares_rule(left: &Entry, right: &Entry) -> bool {
     left.kind == right.kind
         && left.kind != KIND_SAYS
-        && left.kind != KIND_RESULT
-        && left.kind != KIND_ERROR
         && left.kind != KIND_UNKNOWN
+        && left.texts.len() == 1
+        && right.texts.len() == 1
 }
 
 /// Cut one laid-out row to the pane width when it overflows (only
@@ -3209,9 +3242,13 @@ mod tests {
             ("t2", "bash", "{\"command\": \"make lint\"}"),
         ]);
         let entries = entries_for(&doc);
-        assert_eq!(entries.len(), 6, "only the same-stamp result run folds");
+        assert_eq!(entries.len(), 5, "only the same-stamp result run folds");
         assert_eq!(entries[1].texts.len(), 3);
-        assert_eq!(entries[5].texts.len(), 1, "same-kind tool calls never fold");
+        assert_eq!(
+            entries[4].texts.len(),
+            2,
+            "same-stamp tool calls join one entry"
+        );
         // A missing kind reads as the agent's words.
         let doc = case_doc(&[("t0", "", "hi")]);
         let entries = entries_for(&doc);
@@ -3250,9 +3287,10 @@ mod tests {
     #[test]
     fn entries_fold_a_count_row_under_its_summary() {
         // The serve side caps each entry at head, count, bounded body
-        // (ticket 1790): the count row is an ordinary output row, so
-        // it folds under the summary it follows instead of opening a
-        // new entry or splitting the record.
+        // (ticket 1790): the count row joins the entry it follows
+        // instead of opening a new entry or splitting the record,
+        // and it counts at face value, so the marker names the whole
+        // cut (290) plus the kept body behind the head (1).
         let doc = case_doc(&[
             ("t", "result", "-> bash | success"),
             ("t", "result", "+290 lines"),
@@ -3266,11 +3304,85 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                "         result   -> bash | success +2 lines".to_string(),
+                "         result   -> bash | success +291 lines".to_string(),
                 "\u{2500}".repeat(80),
                 "         says     All done.".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn tool_name_results_fold_head_and_body() {
+        // New-shape results head their one-line target under the
+        // tool's own name: the head and its output fold one entry,
+        // and consecutive results with distinct stamps stay split
+        // with a rule between them.
+        let doc = case_doc(&[
+            ("t1", "bash", "make check"),
+            ("t1", "bash", "check line 0 ok"),
+            ("t1", "bash", "check line 1 ok"),
+            ("t2", "bash", "git merge origin/master"),
+            ("t2", "bash", "CONFLICT"),
+            ("t3", "says", "Ship it."),
+        ]);
+        let entries = entries_for(&doc);
+        assert_eq!(entries.len(), 3, "one entry per head, got {entries:?}");
+        assert_eq!(entries[0].texts.len(), 3);
+        assert_eq!(entries[1].texts.len(), 2);
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        assert_eq!(
+            rows,
+            vec![
+                "         bash     make check +2 lines".to_string(),
+                "\u{2500}".repeat(80),
+                "         bash     git merge origin/master +1 line".to_string(),
+                "\u{2500}".repeat(80),
+                "         says     Ship it.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_row_tool_results_never_share_a_rule() {
+        // Two results of one tool stay separate entries even with no
+        // stamp or kind break between them: only bare single-row
+        // entries group under one rule.
+        let doc = case_doc(&[
+            ("t1", "bash", "make check"),
+            ("t1", "bash", "ok"),
+            ("t2", "bash", "make lint"),
+            ("t2", "bash", "ok"),
+        ]);
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        assert_eq!(
+            rows,
+            vec![
+                "         bash     make check +1 line".to_string(),
+                "\u{2500}".repeat(80),
+                "         bash     make lint +1 line".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn count_value_reads_count_rows_only() {
+        assert_eq!(count_value("+290 lines"), Some(290));
+        assert_eq!(count_value("+1 line"), Some(1));
+        assert_eq!(count_value("+0 lines"), Some(0));
+        for plain in [
+            "line 0 ok",
+            "-> bash | success",
+            "All done.",
+            "+ lines",
+            "+x lines",
+            "+1  lines",
+            "+1 songs",
+            " +1 line",
+            "+1 line ",
+            "",
+        ] {
+            assert_eq!(count_value(plain), None, "{plain:?} is no count row");
+        }
     }
 
     #[test]

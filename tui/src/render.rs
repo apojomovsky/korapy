@@ -3576,10 +3576,11 @@ mod tests {
     }
 
     /// The screen fixture's peek lines: the serve shape of the
-    /// captured-stream scenario in
-    /// `tests/test_peek.py::PeekKinds` (one says paragraph, a tool
-    /// call with long arguments, a long result, a final message), so
-    /// both suites read against the same stream.
+    /// captured real stream in
+    /// `tests/fixtures/real-muse-stream.jsonl` (one says paragraph, a
+    /// capped bash result heading its command with the serve count
+    /// row and kept body behind it, a failing bash result, a final
+    /// message), so both suites read against the same stream.
     fn peek_screen_lines() -> Vec<crate::model::PeekLine> {
         let mut lines = vec![
             peek_line(
@@ -3587,20 +3588,26 @@ mod tests {
                 "says",
                 "The cache layout is ready for review now",
             ),
+            peek_line("2026-11-07T19:40:01-03:00", "bash", "make check"),
+            peek_line("2026-11-07T19:40:01-03:00", "bash", "+15 lines"),
+        ];
+        lines.extend((90..100).map(|n| {
             peek_line(
                 "2026-11-07T19:40:01-03:00",
                 "bash",
-                &format!("{{\"command\": \"make check {}\"", "x".repeat(300)),
-            ),
-            peek_line("2026-11-07T19:40:02-03:00", "result", "-> bash | success"),
-        ];
-        lines.extend((0..25).map(|n| {
-            peek_line(
-                "2026-11-07T19:40:02-03:00",
-                "result",
-                &format!("line {n} ok"),
+                &format!("check line {n} ok"),
             )
         }));
+        lines.push(peek_line(
+            "2026-11-07T19:40:02-03:00",
+            "error",
+            "git merge origin/master",
+        ));
+        lines.push(peek_line(
+            "2026-11-07T19:40:02-03:00",
+            "error",
+            "CONFLICT (content): merge conflict in notes.md",
+        ));
         lines.push(peek_line("2026-11-07T19:40:03-03:00", "says", "Ship it."));
         lines
     }
