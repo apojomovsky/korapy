@@ -487,7 +487,7 @@ class NextSourceDiscipline(unittest.TestCase):
         titles_map = re.search(r"const titles = \{(.*?)\};", titles, re.S)
         self.assertIsNotNone(titles_map, "the placeholderView titles map")
         assert titles_map is not None
-        title_ids = re.findall(r'(\w+):\s*"[^"]*"', titles_map.group(1))
+        title_ids = re.findall(r'["\']?(\w+)["\']?\s*:\s*"[^"]*"', titles_map.group(1))
         self.assertEqual(
             sorted(title_ids),
             sorted([view_id for view_id, _, _ in entries] + ["ticket"]),
