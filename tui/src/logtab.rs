@@ -501,7 +501,16 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
         None => "?".to_string(),
     };
     let worker = worker_of(facts);
-    let past_queue = !matches!(facts.stage.as_str(), "queued" | "blocked" | "");
+    // A live worker row proves the ticket is past the queue even
+    // when the snapshot stage still reads queued or blocked (the
+    // stage lags the row on live data): earlier steps read done,
+    // never next. Past the queue the stage rules again, so an
+    // in-review ticket keeps review current.
+    let worker_live = matches!(
+        worker.map(|agent| agent.status.as_str()),
+        Some("running" | "quiet")
+    ) && matches!(facts.stage.as_str(), "queued" | "blocked");
+    let past_queue = !matches!(facts.stage.as_str(), "queued" | "blocked" | "") || worker_live;
     let queued = matches!(facts.stage.as_str(), "queued" | "blocked");
     let working = facts.stage == "working";
     let has_pull = facts.pull.is_some();
@@ -525,11 +534,17 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
         sub: Vec::new(),
     });
     // Ready: the wait, the hold or the blockers behind the stall.
+    // Server-sent wait words, cleaned and reworded: the wait or
+    // hold text can carry the claim word (`already claimed by ...,
+    // start refused`), which never reaches the screen.
     let mut ready_reason = String::new();
     if !facts.wait.is_empty() {
-        ready_reason = facts.wait.clone();
+        ready_reason = reword_claimed(&crate::render::clean(&facts.wait));
     } else if !facts.hold_reason.is_empty() {
-        ready_reason = format!("held: {}", facts.hold_reason);
+        ready_reason = format!(
+            "held: {}",
+            reword_claimed(&crate::render::clean(&facts.hold_reason))
+        );
     } else if !facts.blocked_by.is_empty() {
         let blockers: Vec<String> = facts
             .blocked_by
@@ -542,7 +557,7 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
     // ticket queues; past the queue the wait is history. Times read
     // `?`: `since` names the current stage's entry, never the ready
     // time.
-    if queued {
+    if queued && !worker_live {
         let detail = if ready_reason.is_empty() {
             "waiting".to_string()
         } else {
@@ -567,7 +582,7 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
             detail: if ready_reason.is_empty() {
                 "no wait".to_string()
             } else {
-                format!("first wait: {ready_reason}")
+                format!("wait: {ready_reason}")
             },
             sub: Vec::new(),
         });
@@ -642,9 +657,10 @@ pub fn ladder_from_facts(facts: &TicketFacts, now: f64) -> Vec<Step> {
     }
     // Worker running: the live row's state and activity while the
     // ticket works; past that the work is history even when the row
-    // reads failed or is gone.
+    // reads failed or is gone. In the queue the row is newer than
+    // the stage on live data, so a live row is current there too.
     match worker {
-        Some(agent) if working => {
+        Some(agent) if working || worker_live => {
             let by = if agent.started_by.is_empty() {
                 String::new()
             } else {
@@ -1919,6 +1935,26 @@ mod tests {
     }
 
     #[test]
+    fn queued_shape_with_a_live_worker_row_reads_worker_current() {
+        // The stage lags the row on live data: the snapshot still
+        // reads queued while the worker row already runs. The row
+        // is newer than the stage, so the worker step is current
+        // and every earlier step reads done, never next.
+        let mut facts = running_facts();
+        facts.stage = "queued".to_string();
+        facts.wait = "host load".to_string();
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("ready").state, StepState::Done);
+        assert_eq!(by_id("taken").state, StepState::Done);
+        assert_eq!(by_id("worker").state, StepState::Now);
+        let now = now_step(&steps).unwrap();
+        assert_eq!(now.id, "worker");
+        assert!(now_line(&steps).contains("Worker running"));
+        assert_single_current(&steps);
+    }
+
+    #[test]
     fn red_branch_shape_waits_with_the_reason() {
         let mut facts = running_facts();
         facts.stage = "blocked".to_string();
@@ -2032,6 +2068,13 @@ mod tests {
                 facts.wait = "default branch red".to_string();
                 facts
             },
+            {
+                let mut facts = running_facts();
+                facts.stage = "blocked".to_string();
+                facts.agents.clear();
+                facts.wait = "already claimed by worker 1, start refused".to_string();
+                facts
+            },
         ];
         for facts in &shapes {
             let steps = ladder_from_facts(facts, 1_794_091_436.0);
@@ -2047,6 +2090,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fallback_wait_text_loses_the_claim_word() {
+        // The snapshot wait words reach the Ready detail reworded:
+        // an `already claimed by` wait reads taken, never with the
+        // claim word, and the wait is never labelled first.
+        let mut facts = running_facts();
+        facts.stage = "blocked".to_string();
+        facts.agents.clear();
+        facts.wait = "already claimed by worker 1, start refused".to_string();
+        let steps = ladder_from_facts(&facts, 1_794_091_436.0);
+        let ready = steps.iter().find(|step| step.id == "ready").unwrap();
+        assert_eq!(
+            ready.detail,
+            "waiting: already taken by worker 1, start refused"
+        );
+        assert!(
+            !ready.detail.to_lowercase().contains("claim"),
+            "claim word in {:?}",
+            ready.detail
+        );
     }
 
     #[test]

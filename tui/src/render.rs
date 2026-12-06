@@ -3156,12 +3156,12 @@ pub fn draw_home<B: Backend>(
             );
             // The Enter popup overlays the Agents table like it
             // overlays Home: without this the popup exists (and the
-            // next `q` closes it) but nothing draws it.
+            // next `q` closes it) but nothing draws it. The Agents
+            // frame already draws its own full-screen help, so no
+            // boxed Home help rides on top of it.
             let buffer = frame.buffer_mut();
             if app.popup.is_some() {
                 draw_popup_overlay(buffer, app, width, height, ascii);
-            } else if app.home.show_help {
-                draw_boxed_help(buffer, app, width, height, ascii);
             }
             draw_toast(buffer, app, width, height, ascii, reserved);
             return;
@@ -7258,6 +7258,44 @@ mod tests {
             app.screen,
             crate::app::Screen::Agent,
             "Enter inside opens the agent view"
+        );
+    }
+
+    /// `?` on the Agents screen draws exactly one help: the Agents
+    /// frame's own full-screen help, never the boxed Home help on
+    /// top of it.
+    #[test]
+    fn question_mark_on_the_agents_screen_draws_exactly_one_help() {
+        let mut app = App::default();
+        app.snapshot = Some(fixture_snapshot());
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.screen = crate::app::Screen::Agents;
+        app.selected = Some("agent-b2".to_string());
+        crate::app::update(
+            &mut app,
+            crate::app::Event::Key {
+                key: "?".to_string(),
+            },
+        );
+        assert!(app.home.show_help, "`?` opens the help on Agents");
+        let mut terminal = backend(120, 40);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("Copy:"),
+            "`?` on Agents shows the help text, got {out:?}"
+        );
+        assert!(
+            !out.contains("? keys"),
+            "`?` on Agents draws no boxed Home help, got {out:?}"
+        );
+        assert_eq!(
+            out.matches("Copy:").count(),
+            1,
+            "`?` on Agents draws the help exactly once, got {out:?}"
         );
     }
 
