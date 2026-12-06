@@ -15,6 +15,9 @@ from pathlib import Path
 from korapy import cli, settings, snapshot, takeoff, verbs
 from tests.test_verbs import leaf_verbs
 
+TUI_CONSTANTS = Path(__file__).resolve().parent.parent / "tui" / "src" / "constants.rs"
+TUI_CLIENT = Path(__file__).resolve().parent.parent / "tui" / "src" / "client.rs"
+TUI_README = Path(__file__).resolve().parent.parent / "tui" / "README.md"
 COMMANDS = Path(__file__).resolve().parent.parent / "docs" / "commands.md"
 CONFIGURATION = Path(__file__).resolve().parent.parent / "docs" / "configuration.md"
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
@@ -860,14 +863,38 @@ class DocLinks(unittest.TestCase):
                         self.assertIn(anchor, other, f"{path.name}: no heading for {target}")
 
 
+def tui_readme_flags():
+    """Every `--flag` the TUI README's Flags block names.
+
+    The Rust `help_flag_lists_every_flag` test pins that block to
+    `--help`, so this set is the flag list both references agree on.
+    """
+    text = TUI_README.read_text(encoding="utf-8")
+    match = re.search(r"## Flags.*?```text\n(.*?)```", text, re.DOTALL)
+    assert match is not None, "no Flags block in tui/README.md"
+    flags = set(LONG_FLAG_RE.findall(match.group(1)))
+    assert flags, "no flags in the README Flags block"
+    return flags
+
+
+def tui_defaults():
+    """The TUI defaults from the Rust sources: addr, poll, timeouts."""
+    constants = TUI_CONSTANTS.read_text(encoding="utf-8")
+    client = TUI_CLIENT.read_text(encoding="utf-8")
+    addr = re.search(r'DEFAULT_ADDR\s*:\s*&str\s*=\s*"([^"]+)"', constants)
+    poll = re.search(r"POLL_S_DEFAULT\s*:\s*u\w+\s*=\s*(\d+)", constants)
+    connect = re.search(r"CONNECT_TIMEOUT_S\s*:\s*u\w+\s*=\s*(\d+)", client)
+    read = re.search(r"READ_TIMEOUT_S\s*:\s*u\w+\s*=\s*(\d+)", client)
+    assert addr and poll and connect and read, "a TUI default moved in Rust"
+    return addr.group(1), poll.group(1), connect.group(1), read.group(1)
+
+
 class TuiReference(unittest.TestCase):
     """The Terminal dashboard section names the TUI flags and exit codes.
 
     `korapy-tui` ships outside the `korapy` verb table, so an operator
     reading only the reference learns its flags and exit codes here.
     """
-
-    FLAGS = ("--addr", "--poll-s", "--plain", "--ascii", "--theme", "--version")
 
     def section(self):
         """The Terminal dashboard section of `docs/commands.md`, as text."""
@@ -878,9 +905,22 @@ class TuiReference(unittest.TestCase):
 
     def test_terminal_section_names_the_tui_flags(self):
         section = self.section()
-        for flag in self.FLAGS:
+        for flag in sorted(tui_readme_flags()):
             with self.subTest(flag=flag):
                 self.assertIn(flag, section)
+
+    def test_terminal_section_names_the_current_tui_defaults(self):
+        section = self.section()
+        addr, poll, connect, read = tui_defaults()
+        pairs = (
+            f"--addr HOST:PORT` (default `{addr}`",
+            f"--poll-s SECS` (default {poll})",
+            f"--connect-timeout-s SECS` (default {connect})",
+            f"--read-timeout-s SECS` (default {read})",
+        )
+        for pair in pairs:
+            with self.subTest(pair=pair):
+                self.assertIn(pair, section)
 
     def test_terminal_section_names_the_tui_exit_codes(self):
         section = self.section()

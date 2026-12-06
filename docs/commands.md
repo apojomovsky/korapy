@@ -138,13 +138,17 @@ The flags are `--addr HOST:PORT` (default `127.0.0.1:8420`),
 `--poll-s SECS` (default 5), `--connect-timeout-s SECS` (default 3),
 `--read-timeout-s SECS` (default 5), `--plain`, `--ascii`,
 `--theme dark|light|auto`, `--color auto|16|256|truecolor`,
+`--no-saved-copy`, `--verbose`,
 `--version` and `--help`; the same list
 with defaults lives in [`tui/README.md`](../tui/README.md)'s Flags
 section, which `--help` also prints. `--plain` (or a non-tty stdout)
 prints Home once and exits (the Agents table with `agents`, the
 selected agent's peek rows with `peek`): 0 with data or on the
 API-major refusal line, 3 when the server is unreachable or the token
-is wrong, 4 on a usage error.
+is wrong, 4 on a usage error. `--no-saved-copy` (or
+`KORAPY_TUI_NO_SAVED_COPY=1`) never reads or writes the saved copy
+(shared machines); `--verbose` prints one debug line per ignored
+saved copy.
 
 Startup flags: `korapy-tui --help` prints the full list. `--addr HOST:PORT`
 names the loopback server to poll (default `127.0.0.1:8420`; a non-loopback
