@@ -535,6 +535,21 @@ pub const ANSWER_SENDING: &str = "sending...";
 /// and the write is refused: nothing is silent, and `y` copies the
 /// URL so the maintainer can open the ticket.
 pub const CANNOT_ANSWER_HERE: &str = "cannot answer from here: open the ticket";
+/// The same refusal with the cause in words: the exit code and the
+/// command's first error line ride inside the sentence, so a refused
+/// post on a project-less decision never loses why it failed. The
+/// cause arrives cleaned and capped from the failure fold, like the
+/// other failure toast.
+pub fn cannot_answer_here_cause(cause: &str) -> String {
+    format!("cannot answer from here ({cause}): open the ticket")
+}
+/// Whether a toast is the cannot-answer refusal, bare or carrying
+/// its cause: `y` yanks the ticket URL while either still shows.
+pub fn is_cannot_answer_here(message: &str) -> bool {
+    message == CANNOT_ANSWER_HERE
+        || (message.starts_with("cannot answer from here (")
+            && message.ends_with("): open the ticket"))
+}
 /// The watcher line when the decision names a live agent row: the
 /// loop resumes the agent once the label leaves.
 pub const WATCH_LOOP: &str = "the loop resumes the agent";
@@ -1258,6 +1273,17 @@ mod tests {
             "Send question on repo-a#38? Enter send, Esc back"
         );
         assert_eq!(draft_kept_cause("exit 4"), "failed, draft kept (exit 4)");
+        assert_eq!(
+            cannot_answer_here_cause("exit 4"),
+            "cannot answer from here (exit 4): open the ticket"
+        );
+        assert_eq!(
+            cannot_answer_here_cause("exit 4: tracker unreachable"),
+            "cannot answer from here (exit 4: tracker unreachable): open the ticket"
+        );
+        assert!(is_cannot_answer_here(CANNOT_ANSWER_HERE));
+        assert!(is_cannot_answer_here(&cannot_answer_here_cause("exit 4")));
+        assert!(!is_cannot_answer_here("failed, draft kept (exit 4)"));
         assert_eq!(note_title(2), "Note on option 2");
         assert_eq!(ANSWER_SENDING, "sending...");
         assert_eq!(

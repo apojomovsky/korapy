@@ -162,8 +162,14 @@ pub struct App {
     /// The exact `korapy answer ...` command the last send showed
     /// when no `korapy` sat on PATH, so `y` yanks it while its
     /// toast still shows. The toast gates the yank: any newer
-    /// toast (or none) falls back to the ticket URL.
+    /// toast (or none) falls back to the ticket URL. The yanked
+    /// text keeps the send's `--root` scope; the shown toast never
+    /// does, so no absolute path reaches the screen.
     pub answer_yank: Option<String>,
+    /// The command text the missing-`korapy` toast shows (the send
+    /// without `--root`): while this text still shows as the toast,
+    /// `y` yanks `answer_yank` instead of the ticket URL.
+    pub answer_shown: Option<String>,
     /// Whether the last fold saw the server down (for the
     /// outage-change toast: an outage stays in the title row and a
     /// toast fires only on a change).
@@ -515,13 +521,17 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                 pending.discuss,
             )
             .unwrap_or_else(|| vec!["answer".to_string(), pending.reference.clone()]);
-            // The shown command scopes like the send did, through
-            // the one resolver, so it pastes runnable elsewhere.
-            let argv = crate::answer_run::with_ops_root(argv, app.snapshot.as_ref());
-            let command = crate::answer_run::display_command(&argv);
+            // The yank keeps the send's scope, through the one
+            // resolver, so it pastes runnable elsewhere; the shown
+            // toast drops `--root`, so no absolute path reaches the
+            // screen.
+            let scoped = crate::answer_run::with_ops_root(argv.clone(), app.snapshot.as_ref());
+            let command = crate::answer_run::display_command(&scoped);
+            let shown = crate::answer_run::display_command(&argv);
             app.answer_inflight = None;
-            app.answer_yank = Some(command.clone());
-            toast_error(app, command);
+            app.answer_yank = Some(command);
+            app.answer_shown = Some(shown.clone());
+            toast_error(app, shown);
             Vec::new()
         }
         AnswerRunResult::Failed(kind) => {
@@ -649,15 +659,16 @@ fn decision_project(app: &App, reference: &str) -> Option<Option<String>> {
 }
 
 /// The cannot-answer refusal for a failed post on a decision with
-/// no configured project: the required sentence, the draft kept,
-/// and the ticket URL on `y`, so the maintainer can open the
+/// no configured project: the required sentence carrying the cause
+/// (the exit code and the command's first error line), the draft
+/// kept, and the ticket URL on `y`, so the maintainer can open the
 /// ticket. Never a silent failure or a missing row. The sentence
 /// wins the toast: a kept draft restores itself on the next open
 /// with `draft restored`.
 fn cannot_answer_here(app: &mut App, pending: &AnswerInflight, cause: &str) -> Vec<Effect> {
     let effects = keep_failed_draft(app, pending, cause);
     app.toast = Some(popup::Toast {
-        message: words::CANNOT_ANSWER_HERE.to_string(),
+        message: words::cannot_answer_here_cause(cause),
         error: true,
         ticks_left: popup::TOAST_ERR_TICKS,
     });
@@ -2238,13 +2249,15 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             }
             // A send that found no `korapy` on PATH showed its exact
             // command to yank instead: while that toast still shows,
-            // `y` yanks the command, not the ticket URL. A refused
-            // post on a project-less decision shows the cannot-answer
-            // words instead, and `y` yanks the ticket URL it stashed
-            // beside that toast.
+            // `y` yanks the scoped command, not the ticket URL. A
+            // refused post on a project-less decision shows the
+            // cannot-answer words instead, and `y` yanks the ticket
+            // URL it stashed beside that toast.
             if let Some(yanked) = app.answer_yank.clone() {
                 if app.toast.as_ref().is_some_and(|toast| {
-                    toast.message == yanked || toast.message == words::CANNOT_ANSWER_HERE
+                    toast.message == yanked
+                        || Some(toast.message.as_str()) == app.answer_shown.as_deref()
+                        || words::is_cannot_answer_here(&toast.message)
                 }) {
                     return vec![Effect::Yank(yanked)];
                 }
@@ -4909,9 +4922,10 @@ mod tests {
 
     #[test]
     fn missing_korapy_shows_the_scoped_command() {
-        // With the server's ops root known, the shown command
-        // carries the same `--root` the send did, so it pastes
-        // runnable elsewhere.
+        // With the server's ops root known, `y` yanks the same
+        // `--root` the send carried, so it pastes runnable
+        // elsewhere; the toast drops `--root`, so no absolute path
+        // reaches the screen.
         let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
         set_ops_root(&mut app, "/srv/ops");
         assert_eq!(press(&mut app, "1"), Vec::new());
@@ -4930,7 +4944,7 @@ mod tests {
         );
         assert_eq!(
             app.toast.as_ref().map(|toast| toast.message.as_str()),
-            Some("korapy answer repo-a#38 1 --root=/srv/ops")
+            Some("korapy answer repo-a#38 1")
         );
         assert_eq!(
             press(&mut app, "y"),
@@ -4938,6 +4952,45 @@ mod tests {
                 "korapy answer repo-a#38 1 --root=/srv/ops".to_string()
             )],
             "`y` yanks the scoped command"
+        );
+    }
+
+    #[test]
+    fn missing_korapy_toast_carries_no_absolute_path() {
+        // The send scopes to the server's ops root, but the toast
+        // names the bare command: no `--root`, no absolute path,
+        // while the yank keeps the full scoped command.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        set_ops_root(&mut app, "/srv/old/ops");
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Failed(std::io::ErrorKind::NotFound),
+                }
+            ),
+            Vec::new()
+        );
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|toast| toast.message.clone())
+            .unwrap_or_default();
+        assert!(
+            !toast.contains("--root") && !toast.contains('/'),
+            "no scope or absolute path reaches the screen, got {toast:?}"
+        );
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "korapy answer repo-a#38 1 --root=/srv/old/ops".to_string()
+            )],
+            "`y` still yanks the full scoped command"
         );
     }
 
@@ -5430,9 +5483,10 @@ mod tests {
     #[test]
     fn refused_post_with_no_project_names_the_ticket_and_keeps_the_draft() {
         // A decision whose repo has no configured project: a
-        // refused post reads the cannot-answer sentence (never a
-        // bare code), keeps the draft with its cause, and `y`
-        // copies the ticket URL while that sentence shows.
+        // refused post reads the cannot-answer sentence carrying
+        // the exit code (never a bare code and never silent), keeps
+        // the draft with its cause, and `y` copies the ticket URL
+        // while that sentence shows.
         let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
         if let Some(crate::model::Section::Data(needs)) =
             app.snapshot.as_mut().and_then(|doc| doc.needs_you.as_mut())
@@ -5466,8 +5520,8 @@ mod tests {
         );
         assert_eq!(
             app.toast.as_ref().map(|toast| toast.message.as_str()),
-            Some(words::CANNOT_ANSWER_HERE),
-            "the refusal reads the sentence, never the code"
+            Some("cannot answer from here (exit 4): open the ticket"),
+            "the refusal reads the sentence with the code"
         );
         assert_eq!(
             press(&mut app, "y"),
@@ -5499,7 +5553,91 @@ mod tests {
         );
         assert_eq!(
             bare.toast.as_ref().map(|toast| toast.message.as_str()),
-            Some(words::CANNOT_ANSWER_HERE)
+            Some("cannot answer from here (exit 4): open the ticket")
+        );
+    }
+
+    #[test]
+    fn refused_post_with_no_project_names_a_hostile_cause() {
+        // A decision whose repo has no configured project, refused
+        // with hostile error text (escapes, an override, an absolute
+        // path, a long run): the toast stays one clean line naming
+        // the exit code and the reason's basename, the draft keeps
+        // the typed words, and `y` still copies the ticket URL.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        if let Some(crate::model::Section::Data(needs)) =
+            app.snapshot.as_mut().and_then(|doc| doc.needs_you.as_mut())
+        {
+            for item in &mut needs.items {
+                item.project = None;
+            }
+        }
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert!(press(&mut app, "x")
+            .iter()
+            .any(|effect| matches!(effect, Effect::DraftSave { .. })));
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        let hostile = format!(
+            "\u{1b}]0;evil gnp.exe\u{7} at /tmp/evil/ops/korapy.toml {}\u{202e}tail\n",
+            "x".repeat(300)
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Ran {
+                        code: 4,
+                        stdout: String::new(),
+                        stderr: hostile,
+                    },
+                }
+            ),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "x".to_string(),
+            }],
+            "the refused typed send keeps its draft"
+        );
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|toast| toast.message.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.starts_with("cannot answer from here (exit 4: "),
+            "the sentence carries the code and the reason, got {toast:?}"
+        );
+        assert!(
+            toast.ends_with("): open the ticket"),
+            "the sentence still names the ticket, got {toast:?}"
+        );
+        assert!(
+            toast.contains("korapy.toml") && !toast.contains("/tmp/evil"),
+            "the reason reads the basename, got {toast:?}"
+        );
+        for banned in ['\u{1b}', '\u{7}', '\u{202e}', '\n', '\r', '\t'] {
+            assert!(
+                !toast.contains(banned),
+                "no control byte reaches the screen, got {toast:?}"
+            );
+        }
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
+            )],
+            "`y` copies the ticket URL while the sentence shows"
         );
     }
 
