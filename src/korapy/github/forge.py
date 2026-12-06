@@ -126,12 +126,14 @@ def _checks_state(payload, number):
 def _pending_checks(payload, label):
     """How many check runs on the head SHA are still running.
 
-    A run counts while its `status` is anything but `completed`
-    (`queued` or `in_progress`): strictly newer or older provider
-    words still read as running, never as done. Anything but a list
-    of objects with a string `status` is an unusable answer
-    (``ForgeError``), never a zero guess: a missing count would
-    report a live wait as settled.
+    A run counts while its `status` is in ``_IN_FLIGHT_STATUSES``;
+    a `completed` run never counts, and any other status word is an
+    unusable answer (``ForgeError``), never a guess: the count shares
+    the one in-flight reading with ``_check_runs_green``, so a typo
+    or a new provider word fails closed instead of inflating the
+    merge wait advice. Anything but a list of objects with a known
+    `status` is an unusable answer (``ForgeError``), never a zero
+    guess: a missing count would report a live wait as settled.
     """
     if not isinstance(payload, dict):
         raise _shape(f"check runs on {label} are not an object")
@@ -143,8 +145,11 @@ def _pending_checks(payload, label):
         status = run.get("status") if isinstance(run, dict) else None
         if not isinstance(status, str):
             raise _shape(f"check run on {label} has no status")
-        if status != "completed":
-            pending += 1
+        if status == "completed":
+            continue
+        if status not in _IN_FLIGHT_STATUSES:
+            raise _shape(f"check run on {label} has an unusable status {status!r}")
+        pending += 1
     return pending
 
 
@@ -215,9 +220,12 @@ def _check_runs_green(payload, label):
     the caller (``_branch_runs_green``) maps zero runs across all
     pages to None, leaving the verdict to the combined status, so
     only a head with no status signal either reads as unknown and
-    never pauses the gate. Anything but a list of objects with a
-    known ``status`` (and, when completed, a string ``conclusion``)
-    is an unusable answer (``ForgeError``), never a guess.
+    never pauses the gate. Every entry is validated before any red
+    verdict, so the reading never depends on entry order: a page
+    mixing a red run with garbage reads as unusable either way.
+    Anything but a list of objects with a known ``status`` (and,
+    when completed, a string ``conclusion``) is an unusable answer
+    (``ForgeError``), never a guess.
     """
     if not isinstance(payload, dict):
         raise _shape(f"check runs on {label} are not an object")
@@ -225,22 +233,25 @@ def _check_runs_green(payload, label):
     if not isinstance(runs, list):
         raise _shape(f"check runs on {label} are not a list")
     running = False
+    red = False
     for run in runs:
         if not isinstance(run, dict):
             raise _shape(f"check run on {label} is not an object")
         status = run.get("status")
         if not isinstance(status, str):
             raise _shape(f"check run on {label} has no status")
-        if status != "completed":
-            if status not in _IN_FLIGHT_STATUSES:
-                raise _shape(f"check run on {label} has an unusable status {status!r}")
+        if status == "completed":
+            conclusion = run.get("conclusion")
+            if not isinstance(conclusion, str):
+                raise _shape(f"check run on {label} has no conclusion")
+            if conclusion not in _GREEN_CONCLUSIONS:
+                red = True
+        elif status in _IN_FLIGHT_STATUSES:
             running = True
-            continue
-        conclusion = run.get("conclusion")
-        if not isinstance(conclusion, str):
-            raise _shape(f"check run on {label} has no conclusion")
-        if conclusion not in _GREEN_CONCLUSIONS:
-            return False
+        else:
+            raise _shape(f"check run on {label} has an unusable status {status!r}")
+    if red:
+        return False
     return None if running else True
 
 
@@ -626,7 +637,9 @@ class GithubForge:
 
         A separate, optional read: the merge verb calls it only to
         decorate a pending checks row, never to change the verdict. A
-        run counts while its ``status`` is anything but ``completed``.
+        run counts while its ``status`` is in ``_IN_FLIGHT_STATUSES``;
+        any other non-``completed`` word is an unusable answer, which
+        the merge verb degrades to the count-less pending message.
         The read takes one page of up to 100 runs; a head with more
         runs reports a lower bound, never a guess beyond the page.
         """
