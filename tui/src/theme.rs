@@ -457,18 +457,22 @@ pub fn color_summary(choice: &ColorChoice) -> String {
 }
 
 /// The OSC 11 background query budget: 100 ms by default, held open
-/// longer when `KORAPY_TUI_QUERY_TIMEOUT_MS` names milliseconds. The
-/// startup keypress smoke test holds the window open so its keypress
-/// lands mid-query on every run, however loaded the host is; the
-/// stashed byte ends the read at once, so startup never waits out
-/// the budget. Missing, unparsable and zero values fall back to the
-/// default, so a typo never hangs startup.
+/// longer when `KORAPY_TUI_QUERY_TIMEOUT_MS` names milliseconds,
+/// clamped to 60 s so an exported huge value plus a silent terminal
+/// cannot hang startup for longer. The startup keypress smoke test
+/// holds the window open so its keypress lands mid-query on every
+/// run, however loaded the host is; the stashed byte ends the read
+/// at once, so startup never waits out the budget. Missing,
+/// unparsable and zero values fall back to the default, so a typo
+/// never hangs startup.
 pub fn query_timeout() -> Duration {
     const DEFAULT_MS: u64 = 100;
+    const MAX_MS: u64 = 60_000;
     let ms = std::env::var("KORAPY_TUI_QUERY_TIMEOUT_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|ms| *ms > 0)
+        .map(|ms| ms.min(MAX_MS))
         .unwrap_or(DEFAULT_MS);
     Duration::from_millis(ms)
 }
@@ -1014,6 +1018,8 @@ mod tests {
         assert_eq!(query_timeout(), Duration::from_millis(100));
         LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", Some(" 30000 "));
         assert_eq!(query_timeout(), Duration::from_millis(30_000));
+        LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", Some("999999999"));
+        assert_eq!(query_timeout(), Duration::from_millis(60_000));
     }
 
     #[test]

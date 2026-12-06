@@ -1576,9 +1576,10 @@ class TuiSmoke(unittest.TestCase):
             "COLORTERM": "truecolor",
             "COLORFGBG": None,
             "KORAPY_CACHE": cache,
-            # Hold the query window open on a signal, not a clock:
-            # the read waits for this byte (or the budget) instead of
-            # racing a 100 ms timeout the test must beat, so under
+            # Hold the query window open with a longer budget (the
+            # knob the binary reads in `query_timeout`), then gate
+            # the keypress on the observed query write below instead
+            # of racing a 100 ms timeout the test must beat, so under
             # load the run still proves the stash path instead of
             # silently taking the ordinary key path. The stashed byte
             # ends the read at once (no reply is ever sent), so
@@ -1615,8 +1616,11 @@ class TuiSmoke(unittest.TestCase):
             # first frame paints the verdict and the moved bar
             # together, and later ticks repaint only the countdown
             # digit, so once the row-9 bar has arrived no later byte
-            # can move it.
-            seen += read_until(master, b"\x1b[9;1H\x1b[7m", timeout_s=30)
+            # can move it. The bar is emitted exactly once, so like
+            # the verdict above, only wait for it when the earlier
+            # reads have not already carried it in.
+            if b"\x1b[9;1H\x1b[7m" not in seen:
+                seen += read_until(master, b"\x1b[9;1H\x1b[7m", timeout_s=30)
             self.assertNotIn(
                 b"\x1b[8;1H\x1b[7m",
                 seen,

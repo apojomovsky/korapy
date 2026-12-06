@@ -911,7 +911,8 @@ palette only when asked for by the flag); at truecolor and 256 the
 theme comes from `--theme`, then `COLORFGBG` (a light background
 picks the light tokens), then an OSC 11 background query (100 ms
 timeout, `KORAPY_TUI_QUERY_TIMEOUT_MS` to hold the window open
-longer in tests, sent before the event loop starts and only for
+longer in tests (clamped to 60 s), sent before the event loop
+starts and only for
 truecolor or 256, never eating a waiting keypress; a key typed exactly
 mid-reply that continues the reply bytes still reads as reply
 text), falling back to dark. At 16
