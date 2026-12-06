@@ -2603,22 +2603,14 @@ fn draw_popup_overlay(
         // underlined where no colour reaches, the shared selection
         // convention); the recommended mark reads the `you` tone
         // inside it. Everything else reads plain.
-        let mut selected_style = body_style.add_modifier(Modifier::REVERSED);
-        if palette.depth == theme::ColorDepth::None {
-            selected_style = selected_style.add_modifier(Modifier::UNDERLINED);
-        }
+        let selected_style = palette.selected(Tone::Text);
         // The mark keeps the bar's own modifiers, so the cell
         // never drops out of the selection (underlined where no
         // colour reaches, like the bar itself).
-        let depth_none = palette.depth == theme::ColorDepth::None;
         let pick_selected = |span: &crate::table::ToneSpan| {
-            let mut style = palette.style(span.tone);
+            let mut style = palette.selected(span.tone);
             if span.bold {
                 style = style.add_modifier(Modifier::BOLD);
-            }
-            style = style.add_modifier(Modifier::REVERSED);
-            if depth_none {
-                style = style.add_modifier(Modifier::UNDERLINED);
             }
             style
         };
@@ -3285,12 +3277,13 @@ fn draw_agents(
         {
             style = palette.style(Tone::Accent);
         }
-        // The selection bar reverses a neutral row, as on Home:
-        // every other cell reads the text tier, so only the spans
-        // (the glyph, the long mark) keep their hue on the bar.
+        // The selection bar reverses a neutral row, as on Home
+        // (underlined under NO_COLOR): every other cell reads the
+        // text tier, so only the spans (the glyph, the long mark)
+        // keep their hue on the bar.
         let is_selected = Some(index) == fr.selected;
         if is_selected {
-            style = palette.style(Tone::Text).add_modifier(Modifier::REVERSED);
+            style = palette.selected(Tone::Text);
         }
         // Every hit is a badge (warn + reverse, underlined under
         // `NO_COLOR`); the selected row holds the current hit, so
@@ -3318,12 +3311,13 @@ fn draw_agents(
             style,
             spans,
             &|span| {
-                let mut span_style = palette.style(span.tone);
+                let mut span_style = if is_selected {
+                    palette.selected(span.tone)
+                } else {
+                    palette.style(span.tone)
+                };
                 if span.bold {
                     span_style = span_style.add_modifier(Modifier::BOLD);
-                }
-                if is_selected {
-                    span_style = span_style.add_modifier(Modifier::REVERSED);
                 }
                 span_style
             },
@@ -3543,8 +3537,9 @@ pub fn draw_home<B: Backend>(
         // words, bold and reverse carry the meaning alone. Headers
         // read text bold; the focused chrome reads accent bold; the
         // selection is a reverse bar over a neutral row with the
-        // glyph cell keeping its hue; the search hit reads warn
-        // reversed (reversed and underlined under NO_COLOR).
+        // glyph cell keeping its hue (underlined under NO_COLOR);
+        // the search hit reads warn reversed (reversed and
+        // underlined under NO_COLOR).
         let text = palette.style(Tone::Text);
         let half_base = |half: &crate::home::BodyHalf| -> Style {
             let mut base = match half.role {
@@ -3558,9 +3553,7 @@ pub fn draw_home<B: Backend>(
                 crate::home::LineRole::Header => {
                     palette.style(Tone::Text).add_modifier(Modifier::BOLD)
                 }
-                crate::home::LineRole::Row if half.selected => {
-                    palette.style(Tone::Text).add_modifier(Modifier::REVERSED)
-                }
+                crate::home::LineRole::Row if half.selected => palette.selected(Tone::Text),
                 _ => palette.style(half.tone),
             };
             if half.dim {
@@ -3572,12 +3565,13 @@ pub fn draw_home<B: Backend>(
         // when the span reads bold in it, reversed on the selection
         // bar, dim on dimmed rows.
         let span_pick = |half: &crate::home::BodyHalf, span: &crate::table::ToneSpan| -> Style {
-            let mut style = palette.style(span.tone);
+            let mut style = if half.selected {
+                palette.selected(span.tone)
+            } else {
+                palette.style(span.tone)
+            };
             if span.bold {
                 style = style.add_modifier(Modifier::BOLD);
-            }
-            if half.selected {
-                style = style.add_modifier(Modifier::REVERSED);
             }
             if half.dim {
                 style = style.add_modifier(Modifier::DIM);
@@ -6071,10 +6065,7 @@ mod tests {
                 &["1", "m", "h", "i", "Enter"],
                 None,
                 &format!("answer-noted-{size}.txt"),
-                &[
-                    "+ note \"hi\"? Enter send",
-                    "Enter send  m note  Esc back",
-                ],
+                &["+ note \"hi\"? Enter send", "Enter send  m note  Esc back"],
             );
             // The typed confirm echoes the first line being sent.
             answer_screen(
@@ -8271,6 +8262,10 @@ mod tests {
                     buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                     "{tag}: every selected cell reverses, got {row:?}"
                 );
+                assert!(
+                    !buffer[(x, y)].modifier.contains(Modifier::UNDERLINED),
+                    "{tag}: no underline reaches a coloured bar, got {row:?}"
+                );
                 if x != mx {
                     assert_eq!(
                         buffer[(x, y)].fg,
@@ -8375,6 +8370,10 @@ mod tests {
                     buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                     "{tag}: the selection keeps reverse without colour"
                 );
+                assert!(
+                    buffer[(x, y)].modifier.contains(Modifier::UNDERLINED),
+                    "{tag}: the selection underlines without colour"
+                );
             }
             // A dead row's bar keeps the glyph hue under colour: the
             // prefix still reads err while reversed.
@@ -8395,6 +8394,47 @@ mod tests {
                 buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                 "{tag}: the lost glyph reverses on the bar"
             );
+        }
+    }
+
+    /// The Home selection bar underlines only without colour: the
+    /// cursor row reverses at every depth, and NO_COLOR adds the
+    /// underline so the bar reads with no hue to carry it.
+    #[test]
+    fn home_selection_bar_underlines_only_without_colour() {
+        use crate::theme::{ColorDepth, Palette, Theme};
+        use ratatui::style::Modifier;
+        for (depth, underlined) in [(ColorDepth::Ansi16, false), (ColorDepth::None, true)] {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
+            app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+            app.palette = Palette::resolve(Theme::Dark, depth);
+            app.home.focus = crate::layout::Pane::NeedsYou;
+            app.home.need_cursor = 0;
+            let mut terminal = backend(120, 40);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out = rendered(&terminal);
+            let y = out
+                .lines()
+                .position(|row| row.contains("Choose a cache layout"))
+                .unwrap_or_else(|| panic!("{depth:?}: the cursor row draws"))
+                as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            let mut reversed = false;
+            for x in 0..row.chars().count() as u16 {
+                let cell = &terminal.backend().buffer()[(x, y)];
+                assert_eq!(
+                    cell.modifier.contains(Modifier::UNDERLINED),
+                    underlined,
+                    "{depth:?}: the cursor row underline reads {underlined}"
+                );
+                reversed |= cell.modifier.contains(Modifier::REVERSED);
+            }
+            assert!(reversed, "{depth:?}: the cursor row reverses");
         }
     }
 
