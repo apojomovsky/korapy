@@ -608,11 +608,21 @@ function needsFor(doc, ref) {
   );
 }
 
+// The agent-role wire spellings. Snapshot agent rows carry the
+// server's roles verbatim (`prompts.ROLES`, with the reviewer
+// spelling pinned to `reviewrecord.REVIEWER_ROLE` by
+// `test_reviewrecord`): the ticket views read the wire strings
+// through these names, never their own copy, so a rename fails in
+// the suite (`test_web_tickets_view`) instead of silently resolving
+// a reviewer-only ticket to a reviewer row.
+const WORKER_ROLE = "worker";
+const REVIEWER_ROLE = "reviewer";
+
 function agentFor(doc, repo, number) {
   const rows = agentsOf(doc).filter((row) => row.repo === repo && row.number === number);
   return (
-    rows.find((row) => row.role === "worker") ||
-    rows.find((row) => row.role !== "reviewer") ||
+    rows.find((row) => row.role === WORKER_ROLE) ||
+    rows.find((row) => row.role !== REVIEWER_ROLE) ||
     rows[0] ||
     null
   );
@@ -621,7 +631,7 @@ function agentFor(doc, repo, number) {
 // The agent noun follows the row's role: a reviewer-only ticket must
 // never read as held by a worker, so only a worker row earns "Worker".
 function agentNoun(agent, capital) {
-  if (agent && agent.role === "worker") {
+  if (agent && agent.role === WORKER_ROLE) {
     return capital ? "Worker" : "worker";
   }
   return capital ? "Agent" : "agent";

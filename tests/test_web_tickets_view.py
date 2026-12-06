@@ -22,6 +22,7 @@ proof the view renders it.
 
 import http.client
 import json
+import re
 import threading
 import unittest
 from importlib import resources
@@ -454,9 +455,31 @@ class TicketsSource(unittest.TestCase):
 
     def test_agent_sentence_names_the_role(self):
         app = next_text("app.js")
-        self.assertIn('agent.role === "worker"', app)
+        self.assertIn("agent.role === WORKER_ROLE", app)
         self.assertIn('agentNoun(agent, true) + " " + agent.id + " is on this ticket. "', app)
         self.assertIn('agentNoun(agent, false) + " " + agent.id', app)
+
+    def test_agent_role_words_match_the_server_roles(self):
+        # The ticket views read the snapshot's role wire strings
+        # through named constants, never their own literals: a rename
+        # of reviewrecord.REVIEWER_ROLE fails here instead of silently
+        # resolving a reviewer-only ticket to a reviewer row. String
+        # presence, not the rendered fallback; the harness is #1480.
+        from korapy import prompts, reviewrecord
+
+        app = next_text("app.js")
+        worker = re.search(r'const WORKER_ROLE = "([^"]+)";', app)
+        reviewer = re.search(r'const REVIEWER_ROLE = "([^"]+)";', app)
+        self.assertIsNotNone(worker, "WORKER_ROLE names the worker wire spelling")
+        self.assertIsNotNone(reviewer, "REVIEWER_ROLE names the reviewer wire spelling")
+        assert worker is not None and reviewer is not None
+        self.assertEqual(worker.group(1), "worker")
+        self.assertIn(worker.group(1), prompts.ROLES)
+        self.assertEqual(reviewer.group(1), reviewrecord.REVIEWER_ROLE)
+        self.assertIn(reviewer.group(1), prompts.ROLES)
+        self.assertIn("row.role === WORKER_ROLE", app)
+        self.assertIn("row.role !== REVIEWER_ROLE", app)
+        self.assertIn("agent.role === WORKER_ROLE", app)
 
     def test_phone_folds_survive_a_poll(self):
         app = next_text("app.js")
