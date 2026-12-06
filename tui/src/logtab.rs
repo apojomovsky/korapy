@@ -311,6 +311,50 @@ fn opt_f64(value: &serde_json::Value, name: &str) -> Option<f64> {
     })
 }
 
+/// Whether two repo spellings name the same ticket repo: the exact
+/// spelling or the short name after the last `/`, so a short agent
+/// row (`repo-b`) still joins its ticket (`owner/repo-b`) and vice
+/// versa. The ticket lookup stays exact; only the agent join is
+/// spelling-tolerant, like the server's spelling union.
+pub fn same_ticket_repo(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    fn short(repo: &str) -> &str {
+        repo.rsplit('/').next().unwrap_or(repo)
+    }
+    short(left) == short(right)
+}
+
+/// The ticket facts for the Log tab: the snapshot row when it names
+/// the ticket, else the timeline-only facts when the timeline
+/// answered (project, round and pull read `?`). `None` when neither
+/// source names the ticket, so the tab reads `no log yet`. The one
+/// place the timeline-only fallback lives: the popup and `--plain
+/// log` both read through here and can never disagree.
+pub fn facts_for_log(
+    snapshot: &Snapshot,
+    repo: &str,
+    number: u64,
+    timeline: Option<&crate::model::TimelineDoc>,
+) -> Option<TicketFacts> {
+    if let Some(facts) = facts_from_snapshot(snapshot, repo, number) {
+        return Some(facts);
+    }
+    let doc = timeline?;
+    Some(TicketFacts {
+        title: doc.title.clone(),
+        project: "?".to_string(),
+        repo: repo.to_string(),
+        number,
+        tz_offset_s: snapshot
+            .fleet_header
+            .as_ref()
+            .and_then(|header| header.tz_offset_s),
+        ..Default::default()
+    })
+}
+
 /// The ticket facts for one `repo#number` from the snapshot: the
 /// ticket row, its hold row and its agent rows. `None` when the
 /// snapshot names no such ticket.
@@ -344,7 +388,13 @@ pub fn facts_from_snapshot(snapshot: &Snapshot, repo: &str, number: u64) -> Opti
     let agents = match snapshot.agents.as_ref() {
         Some(crate::model::Section::Data(rows)) => rows
             .iter()
-            .filter(|row| row.repo.as_deref() == Some(repo) && row.number == Some(number))
+            .filter(|row| {
+                row.number == Some(number)
+                    && row
+                        .repo
+                        .as_deref()
+                        .is_some_and(|row_repo| same_ticket_repo(row_repo, repo))
+            })
             .map(|row| AgentFact {
                 role: row.role.clone().unwrap_or_default(),
                 started_at: row.started_at,
@@ -1105,12 +1155,24 @@ fn fill_unknown_from_agents(
     as_of: f64,
     tz_offset_s: Option<i64>,
 ) {
+    let done_at = steps.iter().rposition(|step| {
+        (step.id == "merged" || step.id == "closed") && step.state == StepState::Done
+    });
     for (id, role) in [("worker", "worker"), ("review", "reviewer")] {
         let filled = steps
             .iter()
             .any(|step| step.id == id && step.state != StepState::Unknown);
         if filled {
             continue;
+        }
+        let index = steps.iter().position(|step| step.id == id);
+        // A done merge or close proves the work is over: never fill
+        // a live row behind it, or the ladder would read running on
+        // a merged ticket.
+        if let (Some(index), Some(done_at)) = (index, done_at) {
+            if index < done_at {
+                continue;
+            }
         }
         let Some(agent) = latest_agent_role(agents, role) else {
             continue;
@@ -1127,10 +1189,11 @@ fn fill_unknown_from_agents(
 }
 
 /// Normalise the server's rows so the ladder tells one story:
-/// once Merged or Closed is done, an earlier now, waiting or next
-/// row is history the server never rewrote and reads `?`; past
-/// the current step a live or waiting row is plain future (`○`
-/// next), never a second accent. Exactly one row stays current.
+/// once Merged or Closed is done, an earlier now, waiting, next or
+/// failed row is history the server never rewrote and reads `?`
+/// with no duration; past the current step a live or waiting row is
+/// plain future (`○` next), never a second accent. Exactly one row
+/// stays current.
 fn normalise_timeline(steps: &mut [Step]) {
     if let Some(done_at) = steps.iter().rposition(|step| {
         (step.id == "merged" || step.id == "closed") && step.state == StepState::Done
@@ -1138,9 +1201,10 @@ fn normalise_timeline(steps: &mut [Step]) {
         for step in &mut steps[..done_at] {
             if matches!(
                 step.state,
-                StepState::Now | StepState::Waiting | StepState::Next
+                StepState::Now | StepState::Waiting | StepState::Next | StepState::Failed
             ) {
                 step.state = StepState::Unknown;
+                step.for_dur = "?".to_string();
             }
         }
     }
@@ -1148,6 +1212,7 @@ fn normalise_timeline(steps: &mut [Step]) {
         for step in &mut steps[current + 1..] {
             if matches!(step.state, StepState::Now | StepState::Waiting) {
                 step.state = StepState::Next;
+                step.for_dur = "?".to_string();
             }
         }
     }
@@ -2604,6 +2669,157 @@ mod tests {
         assert_eq!(current.id, "review");
         assert_eq!(timeline_pull(&doc), Some(12));
         assert_single_bold(&steps);
+    }
+
+    /// A demoted row keeps no duration: once Merged or Closed is
+    /// done, an earlier now, waiting or failed row reads `?`, never
+    /// a duration counting up to the request time.
+    #[test]
+    fn demoted_rows_keep_no_duration() {
+        let as_of = 1_794_103_420.0;
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#774".to_string(),
+            title: "Merge the serial fix".to_string(),
+            as_of,
+            steps: vec![
+                timeline_step("filed", "done", "open", Some(1_794_073_534.0), None),
+                timeline_step(
+                    "worker",
+                    "failed",
+                    "worker lost (timeout)",
+                    Some(1_794_088_336.0),
+                    None,
+                ),
+                timeline_step(
+                    "review",
+                    "waiting",
+                    "waiting for review",
+                    Some(1_794_090_000.0),
+                    None,
+                ),
+                timeline_step("checks", "now", "0 pending", Some(as_of), None),
+                timeline_step(
+                    "approved",
+                    "waiting",
+                    "not approved yet",
+                    Some(1_794_091_000.0),
+                    None,
+                ),
+                timeline_step("merged", "done", "merged", Some(1_794_102_547.0), None),
+                timeline_step("closed", "done", "closed", Some(1_794_102_548.0), None),
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let steps = ladder_from_timeline(&doc, Some(0), &[]);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        for id in ["worker", "review", "checks", "approved"] {
+            assert_eq!(by_id(id).state, StepState::Unknown, "{id} demotes");
+            assert_eq!(by_id(id).for_dur, "?", "{id} keeps no duration");
+        }
+        assert_eq!(now_step(&steps).unwrap().id, "closed");
+        assert_single_bold(&steps);
+    }
+
+    /// A lost worker filled from the snapshot behind a done merge
+    /// stays unknown with the server detail: the merge proves the
+    /// work is over, so the ladder never reads `Now failed`.
+    #[test]
+    fn lost_worker_behind_a_done_merge_stays_unknown() {
+        let as_of = 1_794_103_420.0;
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#774".to_string(),
+            title: "Merge the serial fix".to_string(),
+            as_of,
+            steps: vec![
+                timeline_step("worker", "unknown", "no worker recorded", None, None),
+                timeline_step("merged", "done", "merged", Some(1_794_102_547.0), None),
+                timeline_step("closed", "done", "closed", Some(1_794_102_548.0), None),
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let agents = vec![AgentFact {
+            role: "worker".to_string(),
+            started_at: Some(1_794_088_336.0),
+            status: "lost".to_string(),
+            activity: "running the checks".to_string(),
+            started_by: "loop".to_string(),
+        }];
+        let steps = ladder_from_timeline(&doc, Some(0), &agents);
+        let by_id = |id: &str| steps.iter().find(|step| step.id == id).unwrap();
+        assert_eq!(by_id("worker").state, StepState::Unknown);
+        assert_eq!(by_id("worker").for_dur, "?");
+        assert_eq!(by_id("worker").detail, "no worker recorded");
+        assert_eq!(now_step(&steps).unwrap().id, "closed");
+        assert_single_bold(&steps);
+    }
+
+    /// Repo spellings join: a short agent row still joins its ticket
+    /// under the full owner/name spelling, and vice versa.
+    #[test]
+    fn agent_rows_join_under_either_repo_spelling() {
+        assert!(same_ticket_repo("repo-b", "owner/repo-b"));
+        assert!(same_ticket_repo("owner/repo-b", "repo-b"));
+        assert!(!same_ticket_repo("repo-b", "owner/repo-c"));
+        for (ticket_repo, agent_repo) in [("owner/repo-b", "repo-b"), ("repo-b", "owner/repo-b")] {
+            let snapshot = Snapshot {
+                tickets: Some(crate::model::Section::Data(serde_json::json!([{
+                    "repo": ticket_repo,
+                    "number": 7,
+                    "title": "Join the spellings",
+                    "stage": "working",
+                }]))),
+                agents: Some(crate::model::Section::Data(vec![crate::model::AgentRow {
+                    repo: Some(agent_repo.to_string()),
+                    number: Some(7),
+                    role: Some("worker".to_string()),
+                    status: Some("running".to_string()),
+                    activity: Some("running the checks".to_string()),
+                    started_by: Some("loop".to_string()),
+                    started_at: Some(1_999_000.0),
+                    ..Default::default()
+                }])),
+                ..Default::default()
+            };
+            let facts = facts_from_snapshot(&snapshot, ticket_repo, 7).expect("ticket reads");
+            assert_eq!(
+                facts.agents.len(),
+                1,
+                "agents join for {ticket_repo} / {agent_repo}"
+            );
+        }
+    }
+
+    /// The timeline-only fallback: a ticket outside the snapshot
+    /// still reads when the timeline answered.
+    #[test]
+    fn facts_for_log_falls_back_to_the_timeline() {
+        let snapshot = Snapshot {
+            tickets: Some(crate::model::Section::Data(serde_json::json!([]))),
+            ..Default::default()
+        };
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "other#7".to_string(),
+            title: "A ticket outside".to_string(),
+            as_of: 1_794_091_436.0,
+            steps: vec![timeline_step(
+                "filed",
+                "done",
+                "open",
+                Some(1_794_086_336.0),
+                None,
+            )],
+            events: vec![],
+            truncated: false,
+        };
+        let facts = facts_for_log(&snapshot, "other", 7, Some(&doc)).expect("timeline falls back");
+        assert_eq!(facts.title, "A ticket outside");
+        assert_eq!(facts.project, "?");
+        assert!(facts_for_log(&snapshot, "other", 7, None).is_none());
     }
 
     fn fixture_text() -> String {

@@ -30,6 +30,7 @@
       "text": "block by reviewer r2, 1 finding"
     }
   ],
+  "partial": false,
   "ref": "app#7",
   "schema": 1,
   "steps": [

@@ -1065,15 +1065,25 @@ fn log_rows(
     }
     if let Some(current) = crate::logtab::now_step(&steps) {
         let line = crate::logtab::now_line(&steps);
-        let start = "Now ".len();
-        // The now line always names the current step, so its
-        // state word reads bold whatever the state: a dim `next`
-        // would hide which row is current.
+        // The now line always names the current step, so the step
+        // name reads bold whatever the state: a dim `next` would
+        // hide which row is current, and the live line carries no
+        // state word to span.
+        let (start, end) = if current.state == crate::logtab::StepState::Now {
+            let start = "Now: ".len();
+            (start, start + crate::table::display_width(current.name))
+        } else {
+            let start = "Now ".len();
+            (
+                start,
+                start + crate::table::display_width(current.state.word()),
+            )
+        };
         push_wrapped(
             line,
             vec![ToneSpan {
                 start,
-                end: start + current.state.word().len(),
+                end,
                 tone: current.state.tone(),
                 bold: true,
             }],
@@ -1137,10 +1147,11 @@ fn popup_log(app: &App, ascii: bool, term_w: usize) -> (Vec<HelpLine>, Vec<HelpL
         Some(doc) => doc,
         None => return none(),
     };
-    let facts = match crate::logtab::facts_from_snapshot(snapshot, &log.repo, log.number) {
-        Some(facts) => facts,
-        None => return none(),
-    };
+    let facts =
+        match crate::logtab::facts_for_log(snapshot, &log.repo, log.number, log.doc.as_ref()) {
+            Some(facts) => facts,
+            None => return none(),
+        };
     let inner = popup::popup_width(term_w).saturating_sub(2).max(1);
     let loading = log.inflight && log.doc.is_none();
     let rows = log_rows(
@@ -2629,35 +2640,12 @@ pub fn plain_log_lines(
     let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
     let snapshot = app.snapshot.as_ref()?;
     let (repo, number) = crate::logtab::parse_ref(ref_)?;
-    let facts = crate::logtab::facts_from_snapshot(snapshot, &repo, number);
-    // A ticket outside the snapshot still prints while the
-    // timeline answers: the timeline names the steps with `?`
-    // for project, round and pull, and the fetch answered, so
-    // the print exits 0. With neither source there is no log.
-    let owned;
-    let facts: &crate::logtab::TicketFacts = match &facts {
-        Some(facts) => facts,
-        None => {
-            let doc = timeline?;
-            owned = crate::logtab::TicketFacts {
-                title: doc.title.clone(),
-                project: "?".to_string(),
-                repo,
-                number,
-                tz_offset_s: snapshot
-                    .fleet_header
-                    .as_ref()
-                    .and_then(|header| header.tz_offset_s),
-                ..Default::default()
-            };
-            &owned
-        }
-    };
+    let facts = crate::logtab::facts_for_log(snapshot, &repo, number, timeline)?;
     let failed = timeline.is_none();
     // The bold current step reads only where the caller allows it: a
     // pipe (or NO_COLOR) carries no escapes, like plain Home and
     // plain Agents.
-    let rows = log_rows(app, facts, timeline, failed, false, ascii, usize::MAX);
+    let rows = log_rows(app, &facts, timeline, failed, false, ascii, usize::MAX);
     Some(
         rows.into_iter()
             .map(|(text, spans)| {
@@ -4468,6 +4456,196 @@ mod tests {
         assert!(
             plain_log_lines(&app, false, "other#7", None, false).is_none(),
             "no timeline and no snapshot row is still no log"
+        );
+    }
+
+    /// The now line spans the step name when live and the state word
+    /// otherwise: the live line carries no state word, so a state
+    /// span would bold only ` Wo` of `Worker`.
+    #[test]
+    fn now_line_span_covers_the_step_name_when_live() {
+        use crate::model::{FleetHeader, Section, Snapshot, TimelineDoc, TimelineStep};
+        let now = 1_794_091_436.0;
+        let snapshot = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(now),
+                ..Default::default()
+            }),
+            tickets: Some(Section::Data(serde_json::json!([{
+                "repo": "repo-a",
+                "number": 41,
+                "title": "Sync the board twice",
+                "project": "proj-a",
+                "stage": "working",
+                "round": 1,
+                "blocked_by": [],
+                "pull": null,
+                "since": now - 100.0,
+                "wait": null,
+            }]))),
+            agents: Some(Section::Data(vec![crate::model::AgentRow {
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                activity: Some("running the checks".to_string()),
+                started_by: Some("loop".to_string()),
+                started_at: Some(now - 60.0),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        };
+        let app = App {
+            snapshot: Some(snapshot),
+            footer: Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            }),
+            ..Default::default()
+        };
+        let facts =
+            crate::logtab::facts_from_snapshot(app.snapshot.as_ref().unwrap(), "repo-a", 41)
+                .expect("ticket reads");
+        let steps = crate::logtab::ladder_from_facts(&facts, now);
+        assert_eq!(
+            crate::logtab::now_step(&steps).unwrap().state,
+            crate::logtab::StepState::Now,
+            "the fixture names a live worker"
+        );
+        let rows = log_rows(&app, &facts, None, false, false, false, 200);
+        let now_text = crate::logtab::now_line(&steps);
+        let row = rows
+            .iter()
+            .find(|(text, _)| text == &now_text)
+            .expect("the now line reads");
+        let span = row.1.iter().find(|span| span.bold).expect("one bold span");
+        let covered: String = row
+            .0
+            .chars()
+            .skip(span.start)
+            .take(span.end - span.start)
+            .collect();
+        let current = crate::logtab::now_step(&steps).unwrap();
+        assert_eq!(covered, current.name, "the live span covers the step name");
+        let doc = TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#41".to_string(),
+            title: "Sync the board twice".to_string(),
+            as_of: now,
+            steps: vec![
+                TimelineStep {
+                    step: "filed".to_string(),
+                    state: "done".to_string(),
+                    detail: "open".to_string(),
+                    at: Some(now - 5_000.0),
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+                TimelineStep {
+                    step: "closed".to_string(),
+                    state: "waiting".to_string(),
+                    detail: "open".to_string(),
+                    at: None,
+                    until: None,
+                    approx: false,
+                    count: None,
+                },
+            ],
+            events: vec![],
+            truncated: false,
+        };
+        let steps = crate::logtab::ladder_from_timeline(&doc, None, &[]);
+        let rows = log_rows(&app, &facts, Some(&doc), false, false, false, 200);
+        let now_text = crate::logtab::now_line(&steps);
+        let row = rows
+            .iter()
+            .find(|(text, _)| text == &now_text)
+            .expect("the waiting now line reads");
+        let span = row.1.iter().find(|span| span.bold).expect("one bold span");
+        let covered: String = row
+            .0
+            .chars()
+            .skip(span.start)
+            .take(span.end - span.start)
+            .collect();
+        assert_eq!(covered, "waiting", "the waiting span covers the state word");
+    }
+
+    /// The popup Log tab falls back to the timeline when the
+    /// snapshot names no such ticket: `L` on an ended agent row or
+    /// a ticket outside the list still reads the ladder.
+    #[test]
+    fn popup_log_falls_back_to_the_timeline() {
+        use crate::model::{FleetHeader, Section, Snapshot, TimelineDoc, TimelineStep};
+        let now = 1_794_091_436.0;
+        let snapshot = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(now),
+                ..Default::default()
+            }),
+            tickets: Some(Section::Data(serde_json::json!([]))),
+            ..Default::default()
+        };
+        let doc = TimelineDoc {
+            schema: 1,
+            ref_: "other#7".to_string(),
+            title: "Fix the other thing".to_string(),
+            as_of: now,
+            steps: vec![TimelineStep {
+                step: "filed".to_string(),
+                state: "done".to_string(),
+                detail: "open".to_string(),
+                at: Some(now - 5_000.0),
+                until: None,
+                approx: false,
+                count: None,
+            }],
+            events: vec![],
+            truncated: false,
+        };
+        let mut app = App {
+            snapshot: Some(snapshot),
+            footer: Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            }),
+            ..Default::default()
+        };
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Task,
+            tab: popup::PopupTab::Log,
+            need_cursor: None,
+            need_id: None,
+            agent_id: None,
+            scroll: 0,
+            option_idx: 0,
+            help_in_popup: false,
+            gone_announced: false,
+            log: Some(popup::LogState {
+                repo: "other".to_string(),
+                number: 7,
+                doc: Some(doc),
+                failed: false,
+                inflight: false,
+                ..Default::default()
+            }),
+        });
+        let (body, _) = popup_log(&app, false, 120);
+        let joined = body
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("Fix the other thing"),
+            "the popup names the timeline title, got {joined:?}"
+        );
+        assert!(
+            !joined.contains(crate::popup::NO_LOG_YET),
+            "no missing line beside answered steps, got {joined:?}"
         );
     }
 
