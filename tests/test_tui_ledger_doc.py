@@ -346,11 +346,13 @@ class LedgerDocContent(unittest.TestCase):
         Selection shares the `pipeline_strip_lines` pin (Low 1451).
         Low 1692: the `starts today` selector token is pinned to its
         owner, the `starts_line` formatter in `tui/src/words.rs`, the
-        way `in review` is pinned to `words.js` above. A reworded
-        drive count plus a reflowed strip carrying only that count
-        would otherwise let a rename escape the pin fail-open.
+        way `in review` is pinned to `words.js` above. The pin matches
+        the formatter's `of {max}` literal, which only `starts_line`
+        carries, so a bare doc-comment mention cannot satisfy it. A
+        reworded drive count plus a reflowed strip carrying only that
+        count would otherwise let a rename escape the pin fail-open.
         """
-        self.assertIn("starts today", WORDS_RS.read_text(encoding="utf-8"))
+        self.assertIn("of {max} starts today", WORDS_RS.read_text(encoding="utf-8"))
         blocks = ledger_blocks(DOC.read_text(encoding="utf-8"))
         wide = [lines for _info, lines in blocks if max(map(display_width, lines)) == 120]
         self.assertTrue(wide)
