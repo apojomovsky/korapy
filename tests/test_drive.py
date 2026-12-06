@@ -1455,7 +1455,7 @@ class BackfillWiringTest(unittest.TestCase):
                 "production_plan_inputs",
                 return_value=(self.plan_inputs(registered, driven), None, None),
             ),
-            mock.patch.object(drive, "production_load_inputs", return_value=(1.0, 1.2)),
+            mock.patch.object(drive, "production_load_inputs", return_value=(1.0, 1.2, 3)),
             mock.patch.object(drivehub, "in_pass_forge", return_value=mock.MagicMock()),
             mock.patch.object(drive, "ordered_projects", return_value=["p"]),
             mock.patch.object(
@@ -1469,6 +1469,11 @@ class BackfillWiringTest(unittest.TestCase):
         self.assertEqual(code, 7)
         for_pass.assert_called_once_with(registered, driven, host)
         self.assertIs(run_pass.call_args.kwargs["backfill_config"], config)
+        self.assertEqual(run_pass.call_args.kwargs["max_unknown_passes"], 3)
+        self.assertEqual(
+            run_pass.call_args.kwargs["unknown_streak_path"],
+            os.path.join(self.tmp.name, "drive-load-unknown.json"),
+        )
 
     def test_plan_refuses_a_backfill_problem_with_exit_four(self):
         registered = [self.project()]
@@ -1514,6 +1519,75 @@ class BackfillWiringTest(unittest.TestCase):
         self.assertEqual(code, 4)
         for_pass.assert_called_once_with(registered, {"p": ["owner/app"]}, host)
         self.assertIn("test disagreement", self.err.getvalue())
+
+
+class BlindStreakWiringTest(unittest.TestCase):
+    """The pass records its load reading and gates on the blind run.
+
+    The claiming pass extends the streak file once per pass and the
+    gate refuses past the limit; a plan reads the file and never
+    writes, so `drive --plan` names the same blind-sensor refusal the
+    next claiming pass would report. A readable load clears the run.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-blind-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+        self.streak = os.path.join(self.tmp.name, "streak.json")
+
+    def run_pass(self, store, plan, **fields):
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=plan,
+            found=[("blue", [("app", 7, "start")])],
+            policy_dir=self.policies,
+            unknown_streak_path=self.streak,
+            max_unknown_passes=3,
+            tracker_factory=lambda repo: FakeTracker(),
+            stale_after=10**12,
+            launcher=None,
+            **fields,
+        )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_plan_names_the_blind_refusal_without_writing(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        drive.save_unknown_streak(self.streak, 2)
+        _code, out, _err = self.run_pass(store, plan=True, load_per_cpu=None)
+        self.assertIn("blue app#7: skip", out)
+        self.assertIn("unreadable for 3 consecutive passes", out)
+        self.assertEqual(drive.load_unknown_streak(self.streak), 2)
+
+    def test_claiming_records_a_blind_reading(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        self.run_pass(store, plan=False, load_per_cpu=None)
+        self.assertEqual(drive.load_unknown_streak(self.streak), 1)
+
+    def test_claiming_a_readable_load_clears_the_run(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        drive.save_unknown_streak(self.streak, 2)
+        self.run_pass(store, plan=False, load_per_cpu=0.4)
+        self.assertEqual(drive.load_unknown_streak(self.streak), 0)
+
+    def test_a_blind_claiming_pass_past_the_limit_skips_fresh_starts(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        drive.save_unknown_streak(self.streak, 2)
+        _code, out, _err = self.run_pass(store, plan=False, load_per_cpu=None)
+        self.assertIn("blue app#7: skip", out)
+        self.assertIn("unreadable for 3 consecutive passes", out)
+        self.assertEqual(drive.load_unknown_streak(self.streak), 3)
 
 
 class UnreadableListingTest(unittest.TestCase):

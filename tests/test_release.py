@@ -1138,6 +1138,34 @@ class RealRun(unittest.TestCase):
         self.assertNotIn("to restore the half-applied tree", err)
         self.assertNotIn("release: push with:", out)
 
+    def test_an_empty_restore_detail_falls_back_to_exit_code(self):
+        seams, git, stored, runner = seams_for(
+            git={
+                ("rev-parse", "--abbrev-ref", "HEAD"): (0, "master\n"),
+                ("status", "--porcelain"): (0, ""),
+                ("rev-parse", "HEAD"): (0, "abc123\n"),
+                ("rev-parse", "HEAD^{tree}"): (0, TREE + "\n"),
+                ("rev-list", "--count", "HEAD..origin/master"): (0, "0\n"),
+                ("rev-list", "--count", "origin/master..HEAD"): (0, "0\n"),
+                ("tag", "--list", "v*"): (0, "v0.1.0\n"),
+                ("reset", "HEAD", "--", "pyproject.toml", "uv.lock"): (1, ""),
+                ("checkout", "--", "pyproject.toml", "uv.lock"): (2, ""),
+            },
+            files={
+                "/repo/CHANGELOG.md": CHANGELOG,
+                "/repo/pyproject.toml": '[project]\nversion = "0.1.0"\n',
+            },
+            stamp=fresh_stamp(),
+            run={("uv", "lock"): (1, "error: the lockfile is out of date\n")},
+        )
+        code, out, err = run_main(["0.2.0"], seams)
+        self.assertEqual(code, 1)
+        self.assertIn("release: uv lock failed", err)
+        self.assertIn("may still be dirty", err)
+        self.assertIn("restore failed: exit 1; exit 2", err)
+        self.assertNotIn("to restore the half-applied tree", err)
+        self.assertNotIn("release: push with:", out)
+
     def test_a_failed_tag_prints_the_reset_unwind(self):
         seams, git, stored, runner = seams_for(
             git={
