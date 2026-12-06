@@ -58,6 +58,27 @@ HOST_CONFIG_NAME = "config.toml"
 PROJECT_FILE = "korapy.toml"
 
 
+def host_config_path(env=None):
+    """The host config file path: `<config_dir>/config.toml`.
+
+    The one resolver for that path: file readers and error names go
+    through it, so a later change to config path resolution updates
+    every namer at once instead of leaving a stale copy behind.
+    """
+    env = os.environ if env is None else env
+    return os.path.join(paths.config_dir(env), HOST_CONFIG_NAME)
+
+
+def project_path(root):
+    """The ops root's ``korapy.toml`` path.
+
+    The one resolver for that path: file readers and error names go
+    through it, so a later change to project path resolution updates
+    every namer at once instead of leaving a stale copy behind.
+    """
+    return os.path.join(root, PROJECT_FILE)
+
+
 class SettingsError(ValueError):
     """A settings file or value is unusable (exit 4, configuration error)."""
 
@@ -599,7 +620,7 @@ def read_project(root):
     _load_providers()
     if not root:
         return {}
-    return _load(os.path.join(root, PROJECT_FILE))
+    return _load(project_path(root))
 
 
 def read_host(env=None):
@@ -607,8 +628,7 @@ def read_host(env=None):
 
     ``{}`` when there is no file. A broken file raises SettingsError.
     """
-    env = os.environ if env is None else env
-    return _load(os.path.join(paths.config_dir(env), HOST_CONFIG_NAME))
+    return _load(host_config_path(env))
 
 
 def entry_names(table, project_name):
@@ -628,8 +648,7 @@ def repo_names(root):
     _load_providers()
     if not root:
         return []
-    project_path = os.path.join(root, PROJECT_FILE)
-    return entry_names(read_project(root), project_path)
+    return entry_names(read_project(root), project_path(root))
 
 
 def abs_clone(root, clone):
@@ -686,8 +705,7 @@ def covering_repo(root, clone):
     _load_providers()
     if not root:
         return None
-    project_path = os.path.join(root, PROJECT_FILE)
-    return match_covering(read_project(root), root, clone, project_path)
+    return match_covering(read_project(root), root, clone, project_path(root))
 
 
 def private(root):
@@ -700,8 +718,7 @@ def private(root):
     only ``[private]`` resolution."""
     if not root:
         return Private(terms=[], patterns=[])
-    project_path = os.path.join(root, PROJECT_FILE)
-    return private_from_table(read_project(root), project_path)
+    return private_from_table(read_project(root), project_path(root))
 
 
 def private_from_table(table, project_name):
@@ -851,8 +868,8 @@ def resolve(
 def load(root=None, repo=None, env=None, flags=None):
     """Resolve from the files on disk: the host config and the ops root's korapy.toml."""
     env = os.environ if env is None else env
-    host_path = os.path.join(paths.config_dir(env), HOST_CONFIG_NAME)
-    project_path = os.path.join(root, PROJECT_FILE) if root else None
+    host_path = host_config_path(env)
+    project_file = project_path(root) if root else None
     return resolve(
         host=read_host(env),
         project=read_project(root),
@@ -860,7 +877,7 @@ def load(root=None, repo=None, env=None, flags=None):
         env=env,
         flags=flags,
         host_name=host_path,
-        project_name=project_path or PROJECT_FILE,
+        project_name=project_file or PROJECT_FILE,
     )
 
 
