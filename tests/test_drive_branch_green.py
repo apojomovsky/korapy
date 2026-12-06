@@ -859,9 +859,10 @@ class DefaultBranchGreenAdapterTest(unittest.TestCase):
         with self.assertRaises(forgeiface.ForgeError):
             self.run_branch(state="success", posted=1, runs=[("bogus", None)])
 
-    def test_mixed_bogus_and_red_page_pauses_either_way(self):
+    def test_mixed_bogus_and_red_page_raises_either_way(self):
         red_first = check_runs_payload(("completed", "failure"), ("bogus", None))
-        self.assertFalse(ghforge._check_runs_green(red_first, "acme/app"))
+        with self.assertRaises(forgeiface.ForgeError):
+            ghforge._check_runs_green(red_first, "acme/app")
         bogus_first = check_runs_payload(("bogus", None), ("completed", "failure"))
         with self.assertRaises(forgeiface.ForgeError):
             ghforge._check_runs_green(bogus_first, "acme/app")
