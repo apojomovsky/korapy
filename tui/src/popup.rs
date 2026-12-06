@@ -38,7 +38,7 @@ pub enum PopupKind {
 }
 
 /// The modal Enter popup.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Popup {
     /// What the popup shows.
     pub kind: PopupKind,
@@ -59,6 +59,36 @@ pub struct Popup {
     /// Whether the gone toast already fired for this popup (so polls
     /// do not re-fire it every 5 s while the item stays gone).
     pub gone_announced: bool,
+    /// The Log tab ticket (ticket 1568): the repo and number the
+    /// ladder reads, with the timeline answer folded in while it
+    /// answers. `None` when the popup names no ticket.
+    pub log: Option<LogState>,
+}
+
+/// The Log tab state for one popup ticket: the timeline document
+/// while it answers, the snapshot generation it was fetched under,
+/// and the older-data mark when the fetch failed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LogState {
+    /// The ticket repo the ladder reads.
+    pub repo: String,
+    /// The ticket number the ladder reads.
+    pub number: u64,
+    /// The timeline answer, while it answers. `None` reads the
+    /// step-1 snapshot ladder instead, never a blank tab.
+    pub doc: Option<crate::model::TimelineDoc>,
+    /// The snapshot generation the document was fetched under (the
+    /// `ETag` the fetch saw): a newer generation refetches.
+    pub etag: Option<String>,
+    /// The ticker second of the last fetch (success or failure): the
+    /// tab refetches at most every 10 s while open.
+    pub fetched_at_s: Option<u64>,
+    /// The last timeline fetch failed (or answered 404): the tab
+    /// falls back to step 1 with the older-data note.
+    pub failed: bool,
+    /// A fetch is on the worker: the beat paces from the fold, so an
+    /// open plus the next tick never sends the same ticket twice.
+    pub inflight: bool,
 }
 
 /// A toast: a thin 3-row box bottom-right, never taking keys.

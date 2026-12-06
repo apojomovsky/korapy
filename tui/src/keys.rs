@@ -54,6 +54,9 @@ pub enum Action {
     FocusPrev,
     /// Open: jump to the agent row, or open the agent view.
     Open,
+    /// Open the Enter popup straight on its Log tab (ticket 1568):
+    /// the same target `Open` would open, with the Log tab active.
+    OpenLog,
     /// Yank the selected ticket's URL through OSC 52, flashing it on
     /// the prompt row so it stays visible where the terminal refuses
     /// the sequence.
@@ -216,6 +219,12 @@ pub const KEY_TABLE: &[KeyBinding] = &[
     },
     KeyBinding {
         mode: Mode::Home,
+        key: "L",
+        help: "open the Log tab",
+        action: Action::OpenLog,
+    },
+    KeyBinding {
+        mode: Mode::Home,
         key: "y",
         help: "yank the ticket URL (tmux load-buffer, else OSC 52)",
         action: Action::Yank,
@@ -312,6 +321,18 @@ pub const KEY_TABLE: &[KeyBinding] = &[
     },
     KeyBinding {
         mode: Mode::Popup,
+        key: "Y",
+        help: "yank the ticket reference (repo#number)",
+        action: Action::YankRef,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
+        key: "L",
+        help: "log tab",
+        action: Action::OpenLog,
+    },
+    KeyBinding {
+        mode: Mode::Popup,
         key: "Esc",
         help: "step back (help in place, closed)",
         action: Action::Close,
@@ -405,6 +426,12 @@ pub const KEY_TABLE: &[KeyBinding] = &[
         key: "S",
         help: "reverse sort",
         action: Action::ReverseSort,
+    },
+    KeyBinding {
+        mode: Mode::Agents,
+        key: "L",
+        help: "open the Log tab",
+        action: Action::OpenLog,
     },
 ];
 
@@ -934,6 +961,8 @@ mod tests {
             "l",
             "Enter",
             "y",
+            "Y",
+            "L",
             "Esc",
             "p",
             "za",
