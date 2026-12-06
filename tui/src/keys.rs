@@ -15,8 +15,6 @@ pub enum Mode {
     Agents,
     /// The full-screen agent view.
     Agent,
-    /// The one-screen needs-you detail view.
-    Detail,
     /// The modal Enter popup (ticket 1553).
     Popup,
     /// The help overlay.
@@ -94,7 +92,11 @@ pub enum Action {
     Refetch,
     /// The help overlay.
     Help,
-    /// Pick a Decision option (`1`–`9` in the popup).
+    /// Pick a Decision option (`1`–`9` in the popup). Digits
+    /// resolve inline in the popup handler (counts stay off
+    /// there), so no dispatch arm names this action: the row
+    /// exists so the help overlay and the popup-keys test cover
+    /// the digit keys like every other popup key.
     PickOption,
     /// Open the discuss box on a Decision (`d` in the popup).
     Discuss,
@@ -908,50 +910,6 @@ pub fn hint_text_agent_spans(width: u16) -> (String, Vec<crate::table::ToneSpan>
     }
 }
 
-/// The detail-view hint pairs: back out, close, yank the shown URL,
-/// refetch and help, all from the key table like the Home bars.
-pub fn hint_pairs_detail() -> Vec<HintPair> {
-    vec![
-        HintPair::pair(first_key_for(Action::BackOrQuit), "back"),
-        HintPair::pair(first_key_for(Action::Close), "close"),
-        HintPair::pair(first_key_for(Action::Yank), crate::words::YANK_WORD),
-        HintPair::pair(first_key_for(Action::Refetch), help_for("r")),
-        HintPair::pair(first_key_for(Action::Help), help_for("?")),
-    ]
-}
-
-/// The detail-view key-only pairs for narrow terminals.
-pub fn hint_keys_detail() -> Vec<HintPair> {
-    vec![
-        HintPair::key_only(first_key_for(Action::BackOrQuit)),
-        HintPair::key_only(first_key_for(Action::Close)),
-        HintPair::key_only(first_key_for(Action::Yank)),
-        HintPair::key_only(first_key_for(Action::Refetch)),
-        HintPair::key_only(first_key_for(Action::Help)),
-    ]
-}
-
-/// The hint bar for the needs-you detail view.
-pub fn hint_bar_detail() -> String {
-    render_pairs(&hint_pairs_detail(), "  ").0
-}
-
-/// The detail-view hint bar text for a size: the full pairs where
-/// they fit, the keys alone below that.
-pub fn hint_text_detail(width: u16) -> String {
-    hint_text_detail_spans(width).0
-}
-
-/// The detail-view hint bar with the tone spans the draw path
-/// paints: keys accent bold, labels text-2.
-pub fn hint_text_detail_spans(width: u16) -> (String, Vec<crate::table::ToneSpan>) {
-    if (width as usize) < 80 {
-        render_pairs(&hint_keys_detail(), " ")
-    } else {
-        render_pairs(&hint_pairs_detail(), "  ")
-    }
-}
-
 /// The help text, generated from the same key table. The copy
 /// lines come first, so the 80x24 overlay never cuts them.
 pub fn help_text() -> String {
@@ -1359,7 +1317,7 @@ mod tests {
         // `Y` rides the one key table too, on Home with every other
         // mode falling back to the Home row like `y` already does.
         assert_eq!(lookup(Mode::Home, "Y"), Some(Action::YankRef));
-        for mode in [Mode::Agents, Mode::Agent, Mode::Detail] {
+        for mode in [Mode::Agents, Mode::Agent] {
             assert_eq!(
                 lookup(mode, "Y").or_else(|| lookup(Mode::Home, "Y")),
                 Some(Action::YankRef),
@@ -1370,31 +1328,6 @@ mod tests {
         assert!(
             help.contains("yank the ticket reference"),
             "the help overlay documents the reference key, got {help:?}"
-        );
-    }
-
-    #[test]
-    fn the_detail_bar_names_back_close_yank_refetch_and_help() {
-        // The detail view backs out on `q`, closes on Esc, yanks on
-        // `y` and refetches on `r`: all from the key table like the
-        // Home bars.
-        let bar = hint_bar_detail();
-        for pair in ["q back", "Esc close", "y yank", "r refetch", "? help"] {
-            assert!(
-                bar.contains(pair),
-                "the detail bar names {pair}, got {bar:?}"
-            );
-        }
-        assert!(
-            bar.len() <= 80,
-            "the detail bar fits 80 columns, got {bar:?}"
-        );
-        assert_eq!(hint_text_detail(80), bar);
-        assert_eq!(hint_text_detail(79), "q Esc y r ?");
-        assert!(
-            !hint_text_detail(79).contains("yank"),
-            "the compact detail bar drops words, got {:?}",
-            hint_text_detail(79)
         );
     }
 
