@@ -844,7 +844,7 @@ removed: every rebuild restamps `now` and per-reading
 `read_at`, so raw response bytes nearly always differ and
 byte comparison would re-render on every idle poll. The UI
 strips exactly the server's own volatile set
-(`serve.VOLATILE_KEYS`, today `now` and `read_at`) at every
+(`serve.VOLATILE_KEYS`, today `now`, `now_iso`, and `read_at`) at every
 depth, mirroring `serve._stable`, and a source-discipline test
 asserts the JS copy names the same set so the two cannot drift
 silently. Equal canonical forms skip render entirely, which
