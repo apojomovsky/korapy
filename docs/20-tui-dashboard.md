@@ -79,10 +79,11 @@ and an underline, each formatting only what the snapshot sent:
   The TUI never rewords it.
 - **Chip line.** The loop chip from `holds.loop` and `plan`
   (`Loop paused` when the loop or drive record reads paused or
-  frozen, else `Loop running, next pass in N min` from
-  `plan.next_pass_in_s`, the web's `loopChip` rule), plus the
-  `limits.verdict[]` chips. Chips carry no counts the server did
-  not send.
+  frozen, else `Loop running, next pass in <pane words>` from
+  `plan.next_pass_in_s` (`1 h 5 m`), `Loop running, next pass
+  due now` when the wait is at or past zero, the web's
+  `loopChip` rule), plus the `limits.verdict[]` chips. Chips
+  carry no counts the server did not send.
 - **Pipeline strip.** One ruled line of the server-sent counts in
   stage order (`queued`, `blocked`, `working`, `in review`,
   `fixing`, `shipping`, `merged`: the seven `tickets.STAGES`
@@ -773,8 +774,9 @@ from the web, unchanged:
   `Limit blocked`, `Doctor`. No new word.
 - `Nothing needs you.` for the empty list, plus the rest of the
   verdict sentence.
-- `Loop running, next pass in N min` and `Loop paused` for the
-  chip line.
+- `Loop running, next pass in <pane words>` (`1 h 5 m`), `Loop
+  running, next pass due now` for a wait at or past zero, and
+  `Loop paused` for the chip line.
 - `data as of HH:MM:SS, N s ago` for freshness, and `old data`
   beside a card whose reading the server marked old.
 - `Cannot reach the server; showing data from N ago.` for the

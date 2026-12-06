@@ -1244,6 +1244,18 @@ class LimitsViewSource(unittest.TestCase):
         self.assertNotIn("waits.length === 0", body)
         self.assertIn("shown.length === 0", body)
 
+    def test_waiting_card_empty_state_shares_the_pane_span(self):
+        from tests.test_web_next import function_body
+
+        body = function_body(next_text("app.js"), "renderWaitingCard")
+        # The empty-state wait is the same fact the Home chip names
+        # (plan.next_pass_in_s): one resolver, the pane's formatSpan,
+        # never the epoch-target countdown fed a bare duration. A wait
+        # at or past zero reads due, matching the chip's word.
+        self.assertIn("formatSpan(nextIn)", body)
+        self.assertNotIn("formatCountdown(nextIn", body)
+        self.assertIn("Next pass due now", body)
+
     def test_budget_big_number_tolerates_a_missing_limit(self):
         from tests.test_web_next import function_body
 

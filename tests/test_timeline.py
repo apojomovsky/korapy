@@ -711,6 +711,20 @@ class RepeatFolding(unittest.TestCase):
         self.assertEqual([event["count"] for event in doc["events"]], [1, 1])
         self.assertEqual([event["text"] for event in doc["events"]], ["wait: cap", "wait: hold"])
 
+    def test_distinct_hostile_wait_codes_fold_into_one_row(self):
+        journal = [
+            journal_event("waiting", T + n, code=f"hostile-{n}", reason="kept") for n in range(5)
+        ]
+        doc = timeline.build_timeline(bundle(journal=journal), NOW)
+        check_shape(self, doc)
+        self.assertEqual(len(doc["events"]), 1)
+        event = doc["events"][0]
+        self.assertEqual(event["kind"], "wait")
+        self.assertEqual(event["text"], "wait")
+        self.assertEqual(event["count"], 5)
+        self.assertEqual(event["first_at"], T)
+        self.assertEqual(event["at"], T + 4)
+
     def test_release_and_restart_rows_keep_their_own_shape(self):
         journal = [
             journal_event("release", T1, agent="worker-1"),
@@ -780,21 +794,25 @@ class MissingJournal(unittest.TestCase):
 
 
 class SizeBound(unittest.TestCase):
-    def rows(self, count, distinct):
-        journal = []
-        for n in range(count):
-            code = "cap" if distinct == 1 else f"code-{n % distinct}"
-            journal.append(journal_event("skip", T + n, code=code, reason=f"wait {n % distinct}"))
-        return journal
+    def rows(self, count):
+        return [
+            journal_event("skip", T + n, code="cap", reason="acme/app#7: cap, skipped")
+            for n in range(count)
+        ]
 
     def test_five_thousand_repeats_stay_small(self):
-        doc = timeline.build_timeline(bundle(journal=self.rows(5000, 1)), NOW)
+        doc = timeline.build_timeline(bundle(journal=self.rows(5000)), NOW)
         self.assertEqual(len(doc["events"]), 1)
         self.assertFalse(doc["truncated"])
         self.assertLessEqual(len(json.dumps(doc).encode("utf-8")), 6144)
 
     def test_many_distinct_events_cap_at_forty(self):
-        doc = timeline.build_timeline(bundle(journal=self.rows(5000, 100)), NOW)
+        # Unknown wait codes fold to one "wait" row, so distinctness
+        # comes from unlisted event names, which never fold together.
+        journal = [
+            {"event": f"pass-{n % 100}", "at": T + n, "ticket": "acme/app#7"} for n in range(5000)
+        ]
+        doc = timeline.build_timeline(bundle(journal=journal), NOW)
         self.assertEqual(len(doc["events"]), timeline.MAX_EVENTS)
         self.assertTrue(doc["truncated"])
         self.assertLessEqual(len(json.dumps(doc).encode("utf-8")), 10240)
@@ -949,16 +967,18 @@ class PrivacyScan(unittest.TestCase):
             with self.subTest(secret=secret):
                 self.assertNotIn(secret, payload)
         texts = [(event["kind"], event["text"]) for event in doc["events"]]
+        # Both hostile codes read as the same bare "wait", so the skip
+        # and waiting rows fold into one row with a count of two.
         self.assertEqual(
             texts,
             [
-                ("wait", "wait"),
                 ("wait", "wait"),
                 ("start", "started"),
                 ("release", "claim released"),
                 ("resume", "worker resumed"),
             ],
         )
+        self.assertEqual(doc["events"][0]["count"], 2)
         self.assertEqual(main_steps(doc)["ready"]["detail"], "waiting")
 
 
@@ -968,6 +988,21 @@ class JournalTokenAllowlists(unittest.TestCase):
 
         self.assertEqual(timeline.RESUME_OUTCOMES, drive.WORKER_FAILURE_OUTCOMES)
         self.assertEqual(timeline.START_KINDS, timeline.admission.FRESH_KINDS + drive.SUMMARY_KINDS)
+
+    def test_release_causes_render_their_cause(self):
+        # RELEASE_CAUSES has no owner constant to pin against (unlike
+        # RESUME_OUTCOMES/START_KINDS), so the expected vocabulary is
+        # spelled out here: one cause per drive release site. A typo in
+        # the literal reads fail-closed as the bare shape, so each
+        # cause must render its "(cause)" text or this fails.
+        expected = ("research", "orphan", "reviewed", "stuck", "takeover", "worker-failed")
+        self.assertEqual(set(timeline.RELEASE_CAUSES), set(expected))
+        for cause in expected:
+            with self.subTest(cause=cause):
+                journal = [journal_event("release", T1, agent="worker-1", cause=cause)]
+                doc = timeline.build_timeline(bundle(journal=journal), NOW)
+                check_shape(self, doc)
+                self.assertEqual(doc["events"][0]["text"], f"claim released ({cause})")
 
 
 class BadBundles(unittest.TestCase):

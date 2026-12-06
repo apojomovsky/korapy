@@ -143,12 +143,34 @@ def read_tui_startup_defaults(text):
 
 def terminal_section(text):
     """The Terminal dashboard section of `docs/commands.md`, as text."""
+    assert "## Terminal dashboard" in text, "## Terminal dashboard missing in docs/commands.md"
+    assert "## Release" in text, "## Release missing in docs/commands.md"
     return text[text.index("## Terminal dashboard") : text.index("## Release")]
 
 
 def states_startup_defaults(section, addr, poll):
-    """Whether the section states both defaults as parentheticals."""
-    return f"(default `{addr}`" in section and f"(default `{poll}`)" in section
+    """Whether each startup flag clause states its live default.
+
+    Each default must sit in the clause of the flag it belongs to
+    (up to the next `` `-- `` flag), so a stray parenthetical
+    elsewhere in the section cannot stand in for a staled default.
+    """
+    for flag, value in (("`--addr HOST:PORT`", addr), ("`--poll-s SECS`", poll)):
+        needle = f"(default `{value}`"
+        found = False
+        start = 0
+        while True:
+            at = section.find(flag, start)
+            if at < 0:
+                break
+            end = section.find("`--", at + len(flag))
+            if needle in section[at : end if end >= 0 else len(section)]:
+                found = True
+                break
+            start = at + len(flag)
+        if not found:
+            return False
+    return True
 
 
 class TuiCommandsDefaults(unittest.TestCase):
@@ -173,6 +195,26 @@ class TuiCommandsDefaults(unittest.TestCase):
         stale = section.replace(f"(default `{addr}`", "(default `127.0.0.1:9999`")
         stale = stale.replace(f"(default `{poll}`)", "(default `60`)")
         self.assertFalse(states_startup_defaults(stale, addr, poll))
+
+    def test_a_stray_backticked_default_does_not_satisfy_the_pin(self):
+        """An unrelated backticked default cannot stand in for a flag clause."""
+        addr, poll = read_tui_startup_defaults(CONSTANTS.read_text(encoding="utf-8"))
+        section = terminal_section(COMMANDS.read_text(encoding="utf-8"))
+        staled = section.replace(f"(default `{addr}`", "(default `127.0.0.1:9999`")
+        staled = staled.replace(f"(default `{poll}`)", "(default `60`)")
+        stray = (
+            staled + f"\n`--stray` doodad (default `{addr}`; `--other` gizmo (default `{poll}`)\n"
+        )
+        self.assertFalse(states_startup_defaults(stray, addr, poll))
+
+    def test_a_renamed_heading_fails_with_a_named_contract(self):
+        """A renamed section heading names the contract, not ValueError."""
+        text = COMMANDS.read_text(encoding="utf-8")
+        for heading in ("## Terminal dashboard", "## Release"):
+            with self.subTest(heading=heading):
+                renamed = text.replace(heading, "## Renamed", 1)
+                with self.assertRaises(AssertionError):
+                    terminal_section(renamed)
 
 
 def stated_schema_versions(text):
