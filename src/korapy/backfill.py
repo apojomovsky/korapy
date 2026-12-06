@@ -37,7 +37,7 @@ from korapy import tracker as iface
 #: change needs its owner, and `needs-decision` waits on an answer.
 BLOCKED_LABELS = ("design", "security", "public-interface", iface.NEEDS_DECISION)
 
-#: The prefix every release comment starts with: `release` dedups
+#: The prefix every release comment starts with: `release()` dedups
 #: re-runs on this rather than the exact room number, so a ticket
 #: the next pass picks at a different position posts no second
 #: comment. Spelled once, read by the comment and the dedup.
@@ -487,13 +487,28 @@ def _taken_slots(value) -> int:
     return int(value)
 
 
+def _earlier_text(released_here) -> str:
+    """The `minus N earlier release(s)` term every net-room surface names. Pure.
+
+    Spelled once: the room fragment and the pass's no-room skip
+    reason read through it, so the parenthetical audits the same
+    arithmetic the pass releases against. Empty at zero.
+    """
+    already = _taken_slots(released_here)
+    if already <= 0:
+        return ""
+    if already == 1:
+        return " minus 1 earlier release"
+    return f" minus {already} earlier releases"
+
+
 def release_room(have, taken) -> int:
     """One project's release room: free slots minus proceeding rows. Pure.
 
-    The one room resolver: `pick`, `why_line`, the summary line and
-    event all read through it, so the room the pass releases against
-    is the room every surface names. `release_room_net` subtracts
-    this pass's earlier releases for the per-ticket surfaces.
+    The gross room resolver: `why_line`, the summary line and event
+    read the decision-time room through it. `pick` releases against
+    the net room via `release_room_net`, which subtracts this pass's
+    earlier releases for the per-ticket surfaces.
     """
     if isinstance(have, bool) or not isinstance(have, (int, float)):
         have = 0
@@ -503,10 +518,11 @@ def release_room(have, taken) -> int:
 def release_room_net(have, taken, released_here=0) -> int:
     """One project's release room net of this pass's earlier releases. Pure.
 
-    The one net-room resolver: `pick`, the release comment and the
-    drive's per-ticket lines all read through it, so the room the
-    pass releases against is the room every surface names. Clamped
-    at zero: a bad reading names no room and releases nothing extra.
+    The one net-room resolver: `pick`, the release comment, the
+    drive's per-ticket lines and the pass's no-room skip reason all
+    read through it, so the room the pass releases against is the
+    room every surface names. Clamped at zero: a bad reading names
+    no room and releases nothing extra.
     """
     return max(0, release_room(have, taken) - _taken_slots(released_here))
 
@@ -525,12 +541,7 @@ def release_room_text(have, taken, released_here=0) -> str:
         count = int(have)
     rows = _taken_slots(taken)
     already = _taken_slots(released_here)
-    if already <= 0:
-        earlier = ""
-    elif already == 1:
-        earlier = " minus 1 earlier release"
-    else:
-        earlier = f" minus {already} earlier releases"
+    earlier = _earlier_text(already)
     return (
         f"with {release_room_net(have, taken, already)} release room "
         f"({max(0, count)} free slots minus {rows} proceeding rows{earlier})"
@@ -554,8 +565,9 @@ def pick(
     `free_slots` maps project names to free slots under their
     ceiling and the host cap; `proceeding` maps project names to
     the pass's own proceeding rows, each taking one slot; the
-    release room is the remainder (`free - proceeding`), and a
-    project releases only while its room reaches
+    release room is the remainder (`free - proceeding`), net of
+    this pass's earlier releases for the same project, and a
+    project releases only while its net room reaches
     `config.min_free_slots`. `claimed_areas` maps project names to
     their claimed or running areas; `branch_ok` maps repos to the
     default-branch reading; `used_today` counts this UTC day's
@@ -600,12 +612,14 @@ def pick(
             )
             continue
         taken = _taken_slots(underway.get(project, 0))
-        room = release_room_net(have, taken, released_here.get(project, 0))
+        already = released_here.get(project, 0)
+        room = release_room_net(have, taken, already)
         if room < config.min_free_slots:
             skip(
                 ticket,
                 f"project {project} has no room for a release: "
-                f"{int(have)} free slots with {taken} proceeding rows, "
+                f"{int(have)} free slots with {taken} proceeding rows"
+                f"{_earlier_text(already)}, "
                 f"backfill needs {config.min_free_slots}",
             )
             continue
