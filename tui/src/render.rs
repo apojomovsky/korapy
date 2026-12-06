@@ -7349,7 +7349,7 @@ mod tests {
             // A following retarget parks the tail offset: the fetch
             // for the popup agent lands after the target changed.
             app.peek.following = true;
-            crate::peek::on_fetched(&mut app.peek, &target, Ok(doc()), Some(&target));
+            crate::peek::on_fetched(&mut app.peek, &target, Ok(doc()), Some(&target), 80, false);
             assert_eq!(
                 app.peek.scroll,
                 usize::MAX,
