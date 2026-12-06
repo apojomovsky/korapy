@@ -259,8 +259,8 @@ def resolve_config(resolved=None, root=None) -> BackfillConfig:
     if root is not None:
         host_table = settings.read_host()
         project_table = settings.read_project(root)
-        project_name = os.path.join(root, settings.PROJECT_FILE)
-        host_name = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)
+        project_name = settings.project_path(root)
+        host_name = settings.host_config_path()
         for name in settings.entry_names(project_table, project_name):
             _reject_repo_layer(
                 settings.resolve(

@@ -146,10 +146,12 @@ def description_flag_text(description):
 def sentence_parts(description):
     """One prose sentence per entry, never splitting inside a span.
 
-    Sentences end at a `.` outside backticks: a dotted key like
-    `` `merge.method` `` carries no sentence boundary, so the `merge`
-    row's `, 2 ... , 3` claim stays in one sentence. The exit-code pin
-    links each stated code to the verbs its own sentence names.
+    Sentences end at a `.`, `?` or `!` outside backticks: a dotted key
+    like `` `merge.method` `` carries no sentence boundary, so the
+    `merge` row's `, 2 ... , 3` claim stays in one sentence, while a
+    code smuggled behind `?` or `!` starts a new sentence. The
+    exit-code pin links each stated code to the verbs its own sentence
+    names.
     """
     parts = []
     current = []
@@ -158,7 +160,7 @@ def sentence_parts(description):
         if char == "`":
             in_span = not in_span
             current.append(char)
-        elif char == "." and not in_span:
+        elif char in (".", "?", "!") and not in_span:
             parts.append("".join(current))
             current = []
         else:
@@ -191,15 +193,17 @@ def exit_codes_mentioned(text):
     The reference states several codes in one breath (`exit 0 listed,
     4 on a usage error`; `exit 75 when full, 2 when live, 4 on usage`),
     so a comma- or semicolon-joined number after an explicit `exit`
-    claim in the same sentence counts too. Backtick spans go first: a
-    dotted key like `merge.method` must not end the sentence mid-claim
-    (the `merge` row's `, 2 ... , 3` lives past one). Numbers before
-    any claim (the profile row's `layer 6, 4, 5`) stay out, as do
-    counts and versions elsewhere in the prose.
+    claim in the same sentence counts too. Spans go first per
+    fragment: a dotted key like `merge.method` must not end the
+    sentence mid-claim (the `merge` row's `, 2 ... , 3` lives past
+    one). Sentences come from `sentence_parts`, the one splitter, so
+    a comma number past `?` or `!` needs its own `exit` claim.
+    Numbers before any claim (the profile row's `layer 6, 4, 5`) stay
+    out, as do counts and versions elsewhere in the prose.
     """
-    text = SPAN_RE.sub("", text)
     found = []
-    for fragment in text.split("."):
+    for fragment in sentence_parts(text):
+        fragment = SPAN_RE.sub("", fragment)
         seen_exit = False
         for match in EXIT_OR_CONT_RE.finditer(fragment):
             if match.group(1) is not None:
@@ -432,9 +436,39 @@ class CommandsTable(unittest.TestCase):
         prose = "hold dispatch (the `korapy drive` pass still syncs and exits 1)"
         self.assertEqual(exit_code_violations(prose, codes["pause"], codes), [])
 
+    def test_exit_code_behind_a_question_mark_is_a_violation(self):
+        """A code smuggled behind `?` shares no sentence with its verb."""
+        codes = {"pause": {0, 4}, "drive": {0, 1, 2, 3, 4}}
+        prose = "names `korapy drive`? exit 2 when frozen"
+        self.assertEqual(exit_code_violations(prose, codes["pause"], codes), [2])
+
+    def test_exit_code_behind_an_exclamation_mark_is_a_violation(self):
+        """A code smuggled behind `!` shares no sentence with its verb."""
+        codes = {"pause": {0, 4}, "drive": {0, 1, 2, 3, 4}}
+        prose = "names `korapy drive`! exit 2 when frozen"
+        self.assertEqual(exit_code_violations(prose, codes["pause"], codes), [2])
+
     def test_sentences_survive_dotted_spans(self):
         """A dotted key spans no sentence boundary."""
         self.assertEqual(len(sentence_parts("exit 1 (see `merge.method`), 2 when Y")), 1)
+
+    def test_sentences_split_on_question_and_exclamation_marks(self):
+        """`?` and `!` outside spans end a sentence like `.` does."""
+        self.assertEqual(len(sentence_parts("names `korapy drive`? exit 2 when frozen")), 2)
+        self.assertEqual(len(sentence_parts("names `korapy drive`! exit 2 when frozen")), 2)
+        self.assertEqual(len(sentence_parts("exit 1 (see `a?b`), 2 when Y")), 1)
+        self.assertEqual(len(sentence_parts("exit 1 (see `a!b`), 2 when Y")), 1)
+
+    def test_exit_parsing_respects_question_and_exclamation_boundaries(self):
+        """A comma number past `?`/`!` needs its own `exit` claim."""
+        self.assertEqual(
+            exit_codes_mentioned("exit 75 when full, 2 when live? layer 6, 4, 5"),
+            [75, 2],
+        )
+        self.assertEqual(
+            exit_codes_mentioned("exit 75 when full, 2 when live! layer 6, 4, 5"),
+            [75, 2],
+        )
 
     def test_a_wrong_backticked_flag_is_seen(self):
         """A `` `--bogus` `` mention must reach the manifest check."""
