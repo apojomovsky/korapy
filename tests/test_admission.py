@@ -260,6 +260,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(settings.REGISTRY["admission.total_cap"].default, 4)
         self.assertEqual(settings.REGISTRY["admission.repo_cap"].default, 0)
         self.assertEqual(settings.REGISTRY["admission.max_load_factor"].default, 1.2)
+        self.assertEqual(settings.REGISTRY["admission.max_unknown_passes"].default, 3)
         self.assertIn("korapy.admission", settings.PROVIDERS)
 
     def test_the_factor_default_matches_the_admission_default(self):
@@ -269,6 +270,15 @@ class Settings(unittest.TestCase):
         self.assertEqual(
             settings.REGISTRY["admission.max_load_factor"].default,
             A.DEFAULT_MAX_LOAD_FACTOR,
+        )
+
+    def test_the_blind_limit_default_matches_the_admission_default(self):
+        # The same one-number rule for the blind-pass limit: a gate
+        # without settings must fail closed on the same pass as one
+        # with them.
+        self.assertEqual(
+            settings.REGISTRY["admission.max_unknown_passes"].default,
+            A.DEFAULT_MAX_UNKNOWN_PASSES,
         )
 
     def test_a_host_file_may_set_admission_keys(self):
@@ -281,9 +291,12 @@ class LoadGate(unittest.TestCase):
     """No fresh agent starts while the host load sits above the factor.
 
     Pure over plain readings: the one-minute load per cpu, the factor,
-    and a described request. Unknown load never blocks, even from a
-    sensor that stays blind: a dead reader must not stop the fleet.
-    An unusable factor is a configuration error, never a silent pass.
+    the consecutive-blind count, and a described request. Unknown load
+    never blocks below the blind-pass limit, so a transient hiccup
+    degrades to no backoff; past the limit fresh starts refuse until
+    the sensor recovers, so a dead reader cannot wedge the fleet open
+    forever. An unusable factor or limit is a configuration error,
+    never a silent pass.
     """
 
     def test_a_quiet_host_starts(self):
@@ -301,6 +314,36 @@ class LoadGate(unittest.TestCase):
     def test_unknown_load_never_blocks(self):
         self.assertIsNone(A.load_refusal(None, 1.2, described="start a r#1"))
 
+    def test_a_short_blind_run_never_blocks(self):
+        self.assertIsNone(A.load_refusal(None, 1.2, described="start a r#1", unknown_passes=2))
+
+    def test_a_blind_run_past_the_limit_refuses(self):
+        reason = A.load_refusal(
+            None, 1.2, described="start a r#1", unknown_passes=3, max_unknown_passes=3
+        )
+        self.assertIn("start a r#1", reason)
+        self.assertIn("unreadable for 3 consecutive passes", reason)
+
+    def test_a_readable_load_clears_the_blind_run(self):
+        self.assertIsNone(
+            A.load_refusal(
+                0.4, 1.2, described="start a r#1", unknown_passes=30, max_unknown_passes=3
+            )
+        )
+
+    def test_an_unusable_streak_reads_as_no_run(self):
+        for bad in (True, "3", -1, None):
+            with self.subTest(streak=bad):
+                self.assertIsNone(
+                    A.load_refusal(
+                        None,
+                        1.2,
+                        described="start a r#1",
+                        unknown_passes=bad,
+                        max_unknown_passes=3,
+                    )
+                )
+
     def test_a_zero_or_negative_factor_is_a_configuration_error(self):
         for bad in (0, 0.0, -1.5, float("nan"), float("inf")):
             with self.subTest(factor=bad):
@@ -308,6 +351,19 @@ class LoadGate(unittest.TestCase):
                     A.load_refusal(0.1, bad, described="start a r#1")
                 self.assertIn("admission.max_load_factor", str(caught.exception))
         self.assertEqual(A.LimitsError.exit_code, 4)
+
+    def test_an_unset_limit_reads_the_default(self):
+        self.assertIsNone(A.load_refusal(None, 1.2, described="start a r#1", unknown_passes=2))
+        reason = A.load_refusal(None, 1.2, described="start a r#1", unknown_passes=3)
+        self.assertIn("past max 3", reason)
+
+    def test_an_unusable_limit_is_a_configuration_error(self):
+        for bad in (0, -2, True, 2.5, "3"):
+            with self.subTest(limit=bad):
+                with self.assertRaises(A.LimitsError) as caught:
+                    A.load_refusal(None, 1.2, described="start a r#1", max_unknown_passes=bad)
+                self.assertIn("admission.max_unknown_passes", str(caught.exception))
+        self.assertEqual(A.check_unknown_passes(3), 3)
 
 
 class FreshKindsSingleSource(unittest.TestCase):

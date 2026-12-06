@@ -658,6 +658,8 @@ def gate(
     now,
     load_per_cpu=None,
     max_load_factor=None,
+    unknown_passes=0,
+    max_unknown_passes=None,
     finished=None,
     agent_roles=None,
     agent_states=None,
@@ -693,7 +695,8 @@ def gate(
     role, outcome)} for the newest finished entry per ticket), then the
     review threshold and the linked-pull check, then the hold and
     decision labels, then the host load (fresh starts only, unknown load
-    never blocks), then admission, then the quota gate. A review
+    never blocks below the blind-pass limit, then refuses like any
+    other load gate), then admission, then the quota gate. A review
     proceeds only for PR-ready rows: unclaimed with a finished worker
     behind them, whose id the reviewer passes as its author, or claimed
     by that finished worker itself, which the reviewer takes over. Rows
@@ -1015,6 +1018,8 @@ def gate(
             load_per_cpu,
             admission.DEFAULT_MAX_LOAD_FACTOR if max_load_factor is None else max_load_factor,
             described=described,
+            unknown_passes=unknown_passes,
+            max_unknown_passes=max_unknown_passes,
         )
         if refusal is not None:
             return _skip(candidate, kind, admission.LOAD, refusal)
@@ -1374,17 +1379,20 @@ def _default_live(registered, *, mapping=None, git=None):
 
 
 def production_load_inputs(resolved):
-    """`(load_per_cpu, max_load_factor)` for this pass's gates.
+    """`(load_per_cpu, max_load_factor, max_unknown_passes)` for this pass's gates.
 
     `resolved` is the host settings the pass already loaded: the factor
-    is checked (an unusable one raises admission.LimitsError naming it,
-    so the pass refuses instead of gating on a made-up number) and the
-    load reads live through `pressure` (unknown reads as None, which
-    never blocks). Only production calls this; tests inject plain data.
+    and the blind-pass limit are checked (an unusable one raises
+    admission.LimitsError naming it, so the pass refuses instead of
+    gating on a made-up number) and the load reads live through
+    `pressure` (unknown reads as None, which never blocks below the
+    blind-pass limit). Only production calls this; tests inject plain
+    data.
     """
     return (
         pressure.production_read().load_per_cpu,
         admission.check_load_factor(resolved["admission.max_load_factor"]),
+        admission.check_unknown_passes(resolved["admission.max_unknown_passes"]),
     )
 
 
@@ -3079,6 +3087,8 @@ def _gate_all(
     fix_threshold=None,
     load_per_cpu=None,
     max_load_factor=None,
+    unknown_passes=0,
+    max_unknown_passes=None,
     index_for=None,
     pulls_max_calls=None,
     claims_by_key=None,
@@ -3482,6 +3492,8 @@ def _gate_all(
             now=now,
             load_per_cpu=load_per_cpu,
             max_load_factor=max_load_factor,
+            unknown_passes=unknown_passes,
+            max_unknown_passes=max_unknown_passes,
             finished=finished,
             agent_roles=agent_roles,
             agent_states=agent_states,
@@ -3553,6 +3565,8 @@ def plan_rows(
     held_worktrees=None,
     load_per_cpu=None,
     max_load_factor=None,
+    unknown_passes=0,
+    max_unknown_passes=None,
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
@@ -3664,6 +3678,8 @@ def plan_rows(
         held_worktrees=held_worktrees,
         load_per_cpu=load_per_cpu,
         max_load_factor=max_load_factor,
+        unknown_passes=unknown_passes,
+        max_unknown_passes=max_unknown_passes,
         worker_resumes=worker_resumes,
         worker_resume_max=worker_resume_max,
         worker_resume_backoff_s=worker_resume_backoff_s,
@@ -3713,6 +3729,8 @@ def _pass(
     held_worktrees=None,
     load_per_cpu=None,
     max_load_factor=None,
+    unknown_passes=0,
+    max_unknown_passes=None,
     project_order=None,
     read_starvation_path=None,
     backfill_config=None,
@@ -3797,6 +3815,8 @@ def _pass(
         held_worktrees=held_worktrees,
         load_per_cpu=load_per_cpu,
         max_load_factor=max_load_factor,
+        unknown_passes=unknown_passes,
+        max_unknown_passes=max_unknown_passes,
         worker_resumes=worker_resumes,
         worker_resume_max=worker_resume_max,
         worker_resume_backoff_s=worker_resume_backoff_s,
@@ -4918,6 +4938,64 @@ def save_worker_resumes(path, saved):
     if parent:
         paths.ensure_dir(parent)
     paths.atomic_write_text(path, json.dumps(raw, sort_keys=True))
+
+
+#: Consecutive passes with unreadable host load, the blind-sensor
+#: count the load gate fails closed on. One JSON doc, beside the other
+#: drive state, read and written once per pass by the production loop.
+UNKNOWN_STREAK_NAME = "drive-load-unknown.json"
+
+
+def unknown_streak_path():
+    """The blind-load streak file: inside the state dir.
+
+    The only path join for it (AGENTS.md, "One fact, one place").
+    """
+    return os.path.join(paths.state_dir(), UNKNOWN_STREAK_NAME)
+
+
+def next_unknown_streak(prev, load_per_cpu) -> int:
+    """The blind-load streak after this pass's reading. Pure.
+
+    A readable load clears the run; an unreadable one extends it. A
+    missing or unusable prior count reads as no run, so the first
+    reading after state loss starts at one blind pass, never at a
+    wedging backlog.
+    """
+    if load_per_cpu is not None:
+        return 0
+    if isinstance(prev, bool) or not isinstance(prev, int) or prev < 0:
+        return 1
+    return prev + 1
+
+
+def load_unknown_streak(path) -> int:
+    """The recorded blind-load streak, tolerant of a missing file.
+
+    A missing, unreadable, corrupt or unusable file reads as no run:
+    the count self-heals on the next recorded pass, and a broken
+    counter degrades to fail-open for one pass rather than failing the
+    pass outright.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+    streak = raw.get("unknown_passes")
+    if isinstance(streak, bool) or not isinstance(streak, int) or streak < 0:
+        return 0
+    return streak
+
+
+def save_unknown_streak(path, streak) -> None:
+    """Persist the blind-load streak, atomically. Raises OSError."""
+    parent = os.path.dirname(path)
+    if parent:
+        paths.ensure_dir(parent)
+    paths.atomic_write_text(path, json.dumps({"unknown_passes": streak}, sort_keys=True))
 
 
 def worker_resume_plan(
@@ -9762,6 +9840,8 @@ def _launching_pass(
     reclaim_git_run=None,
     load_per_cpu=None,
     max_load_factor=None,
+    unknown_passes=0,
+    max_unknown_passes=None,
     starve_log=None,
     starve_state=None,
     starve_send=None,
@@ -9877,6 +9957,8 @@ def _launching_pass(
             reclaim_git_run=reclaim_git_run,
             load_per_cpu=load_per_cpu,
             max_load_factor=max_load_factor,
+            unknown_passes=unknown_passes,
+            max_unknown_passes=max_unknown_passes,
             starve_log=starve_log,
             starve_state=starve_state,
             starve_send=starve_send,
@@ -9997,6 +10079,8 @@ def _launching_pass_body(
     reclaim_git_run=None,
     load_per_cpu=None,
     max_load_factor=None,
+    unknown_passes=0,
+    max_unknown_passes=None,
     starve_log=None,
     starve_state=None,
     starve_send=None,
@@ -10675,6 +10759,8 @@ def _launching_pass_body(
             held_worktrees=held_worktrees,
             load_per_cpu=load_per_cpu,
             max_load_factor=max_load_factor,
+            unknown_passes=unknown_passes,
+            max_unknown_passes=max_unknown_passes,
             worker_resumes=worker_resumes,
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
@@ -11068,6 +11154,8 @@ def run_pass(
     reclaim_git_run=None,
     load_per_cpu=None,
     max_load_factor=None,
+    max_unknown_passes=None,
+    unknown_streak_path=None,
     starve_log=None,
     starve_state=None,
     starve_send=None,
@@ -11254,10 +11342,26 @@ def run_pass(
     reads, judged over `starve_passes` consecutive passes;
     `pacer_starvation_path` (None records nothing) persists the
     machine-wide pacer-starvation record the doctor's
-    `pacer-starvation` row reads. Returns
+    `pacer-starvation` row reads. `unknown_streak_path` (None keeps
+    no count, so a blind sensor stays fail-open exactly as before)
+    persists the consecutive-blind-load count the load gate fails
+    closed on: the claiming pass records this pass's reading and a
+    plan pass never writes; `max_unknown_passes` (None reads the
+    `admission.max_unknown_passes` default) bounds the blind run the
+    gate still starts through. Returns
     the exit code.
     """
     moment = time.time() if now is None else now
+    if unknown_streak_path is not None:
+        recorded = load_unknown_streak(unknown_streak_path)
+    else:
+        recorded = 0
+    unknown_passes = next_unknown_streak(recorded, load_per_cpu)
+    if unknown_streak_path is not None and not plan:
+        try:
+            save_unknown_streak(unknown_streak_path, unknown_passes)
+        except OSError as problem:
+            print(f"korapy drive: cannot record the load streak: {problem}", file=err)
     if hard_pause_path is not None:
         try:
             held = pause.hard_holds(hard_pause_path)
@@ -11333,6 +11437,8 @@ def run_pass(
             held_worktrees=held_worktrees,
             load_per_cpu=load_per_cpu,
             max_load_factor=max_load_factor,
+            unknown_passes=unknown_passes,
+            max_unknown_passes=max_unknown_passes,
             project_order=project_order,
             read_starvation_path=read_starvation_path,
             worker_resumes=worker_resumes,
@@ -11410,6 +11516,8 @@ def run_pass(
                 reclaim_git_run=reclaim_git_run,
                 load_per_cpu=load_per_cpu,
                 max_load_factor=max_load_factor,
+                unknown_passes=unknown_passes,
+                max_unknown_passes=max_unknown_passes,
                 starve_log=starve_log,
                 starve_state=starve_state,
                 starve_send=starve_send,
