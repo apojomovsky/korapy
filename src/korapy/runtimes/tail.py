@@ -175,28 +175,135 @@ def _result_kind(outcome):
     return RESULT
 
 
+#: Result-body keys naming the short human status of a JSON result
+#: body, in lookup order: a subagent verdict blob carries its status
+#: under one of these, so the peek reads the status (`accepted`)
+#: instead of raw JSON.
+_STATUS_KEYS = ("status", "verdict", "outcome", "state", "result", "conclusion", "decision")
+
+#: Keys of the chunk wrapper a real bash result carries as its `text`.
+#: A wrapper-shaped body keeps today's rendering (the real-session
+#: peek work owns that shape); only a non-wrapper JSON body reads the
+#: status summary below, so the common bash result never changes
+#: shape here.
+_WRAPPER_KEYS = frozenset({"command", "description", "output"})
+
+
+def _status_of(value):
+    """The short human status of a JSON object body, else None (pure).
+
+    The first non-blank string under a status key wins; a list of
+    plain values under one joins the same way, so a `verdict` list
+    still reads instead of raw JSON. Anything else is no status.
+    """
+    for key in _STATUS_KEYS:
+        text = value.get(key)
+        if isinstance(text, str):
+            text = " ".join(text.split())
+            if text:
+                return text
+        elif (
+            isinstance(text, list)
+            and text
+            and all(
+                isinstance(item, (str, int, float)) and not isinstance(item, bool) for item in text
+            )
+        ):
+            return _one_line(", ".join(str(item) for item in text)) or None
+    return None
+
+
+def _json_summary(value):
+    """A readable one-line summary of a JSON result body, else None (pure).
+
+    A JSON object reads its status with its counts (every integer
+    beside it) behind it: `accepted, count 2`. A JSON array of plain
+    values joins them, any other array reads its length. A body with
+    neither a status nor a count has no readable target and reads
+    None, so the caller falls back to the `-> tool | outcome` summary
+    alone instead of raw JSON.
+    """
+    if isinstance(value, dict):
+        status = _status_of(value)
+        counts = [
+            f"{key} {number}"
+            for key, number in value.items()
+            if isinstance(number, int) and not isinstance(number, bool)
+        ]
+        summary = ", ".join(([status] if status else []) + counts)
+        return _one_line(summary) if summary else None
+    if isinstance(value, list):
+        if not value:
+            return None
+        if all(
+            isinstance(item, (str, int, float)) and not isinstance(item, bool) for item in value
+        ):
+            return _one_line(", ".join(str(item) for item in value)) or None
+        return _one_line(f"{len(value)} items")
+    return None
+
+
+def _result_body(payload):
+    """Readable output rows for one `tool.result` payload (pure).
+
+    Plain text bodies read line by line, as before. A body that parses
+    as a JSON object or array never reads raw: a wrapper-shaped object
+    keeps today's lines, while any other JSON body reads its short
+    status summary (`accepted, count 2`), or nothing when it names
+    neither a status nor a count, so the `-> tool | outcome` head
+    stands alone instead of raw JSON.
+    """
+    text = payload.get("text")
+    if not isinstance(text, str):
+        return []
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = None
+    if isinstance(body, (dict, list)) and not (
+        isinstance(body, dict) and _WRAPPER_KEYS.intersection(body)
+    ):
+        summary = _json_summary(body)
+        return [summary] if summary else []
+    rows = []
+    for raw in text.splitlines():
+        one = _one_line(raw)
+        if not one:
+            continue
+        try:
+            item = json.loads(one)
+        except ValueError:
+            item = None
+        if isinstance(item, (dict, list)) and not (
+            isinstance(item, dict) and _WRAPPER_KEYS.intersection(item)
+        ):
+            summary = _json_summary(item)
+            if summary:
+                rows.append(summary)
+            continue
+        rows.append(one)
+    return rows
+
+
 def _result_kinds(payload):
     """`(kind, text)` rows for one `tool.result` payload (pure).
 
     The head row is the one-line `-> <tool> | <outcome>` summary the
     tail shows, so the two agree; each non-blank output line follows
     as its own row, so the peek can fold them under the summary with
-    a `+N lines` marker and unfold them in full elsewhere. A record
-    without `correlation_facts` is not a result yet and shows nothing.
+    a `+N lines` marker and unfold them in full elsewhere. A JSON
+    object or array body never reads raw: it reads its short status
+    summary (`_result_body`), or nothing when it names neither a
+    status nor a count. A record without `correlation_facts` is not a
+    result yet and shows nothing.
     """
     facts = _dict(payload.get("correlation_facts"))
     if not facts:
         return []
     tool = facts.get("tool_name") or "tool"
     outcome = facts.get("outcome") or UNKNOWN
-    rows = [(_result_kind(facts.get("outcome")), _one_line(f"-> {tool} | {outcome}"))]
-    text = payload.get("text")
-    if isinstance(text, str):
-        for raw in text.splitlines():
-            one = _one_line(raw)
-            if one:
-                rows.append((rows[0][0], one))
-    return rows
+    head = (_result_kind(facts.get("outcome")), _one_line(f"-> {tool} | {outcome}"))
+    return [head] + [(head[0], line) for line in _result_body(payload)]
 
 
 def _kinds_muse(entry):

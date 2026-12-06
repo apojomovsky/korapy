@@ -659,6 +659,161 @@ class PeekTicket(unittest.TestCase):
             self.assertEqual(got["state"], "not-available", (repo, number))
 
 
+class PeekLiveSession(unittest.TestCase):
+    """The peek follows the resumed agent's live session (ticket 1884).
+
+    A resumed run can write to a different directory than the newest
+    role leaf (the ticket top level), so generation order alone points
+    at a stopped run. The peek reads the most recently written
+    activity file instead, whichever directory holds it.
+    """
+
+    OLD = 1_700_000_000.0
+    NEW = 1_800_000_000.0
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(self._clean)
+
+    def _clean(self):
+        import shutil
+
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def ticket(self, repo="app", number=7):
+        return os.path.join(self.root, f"{repo}-{number}")
+
+    def leaf(self, name, repo="app", number=7, runtime="muse"):
+        session = os.path.join(self.ticket(repo, number), name)
+        os.makedirs(session, exist_ok=True)
+        with open(os.path.join(session, "prompt.md"), "w", encoding="utf-8") as handle:
+            handle.write("prompt")
+        with open(os.path.join(session, "runtime"), "w", encoding="utf-8") as handle:
+            handle.write(runtime + "\n")
+        return session
+
+    def top(self, repo="app", number=7, runtime="muse", role=None):
+        session = self.ticket(repo, number)
+        os.makedirs(session, exist_ok=True)
+        with open(os.path.join(session, "runtime"), "w", encoding="utf-8") as handle:
+            handle.write(runtime + "\n")
+        if role is not None:
+            with open(os.path.join(session, "role"), "w", encoding="utf-8") as handle:
+                handle.write(role + "\n")
+        return session
+
+    def write_log(self, session, text, mtime):
+        target = os.path.join(session, "out.log")
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.utime(target, (mtime, mtime))
+        return target
+
+    def test_a_resumed_top_level_log_wins_over_a_stale_leaf(self):
+        old = self.leaf("worker-0")
+        self.write_log(old, muse_line("run.output.delta", {"text": "old run"}) + "\n", self.OLD)
+        top = self.top()
+        self.write_log(top, muse_line("run.output.delta", {"text": "new run"}) + "\n", self.NEW)
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["new run"])
+
+    def test_a_newer_leaf_still_wins_over_a_stale_top_level(self):
+        top = self.top()
+        self.write_log(top, muse_line("run.output.delta", {"text": "top run"}) + "\n", self.OLD)
+        new = self.leaf("worker-0")
+        self.write_log(new, muse_line("run.output.delta", {"text": "leaf run"}) + "\n", self.NEW)
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["leaf run"])
+
+    def test_an_appended_resume_in_one_file_reads_both_runs(self):
+        session = self.leaf("worker-0")
+        self.write_log(
+            session,
+            "".join(
+                line + "\n"
+                for line in (
+                    muse_line("run.lifecycle.started", {"prompt": "Do it."}),
+                    muse_line("run.output.delta", {"text": "Working"}),
+                    muse_line("run.terminal.completed", {"text": "Done."}),
+                    muse_line("run.lifecycle.started", {"prompt": "Continue."}),
+                    muse_line("run.output.delta", {"text": "Still going."}),
+                )
+            ),
+            self.NEW,
+        )
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(
+            [row["text"] for row in got["lines"]],
+            ["Do it.", "Working", "Done.", "Continue.", "Still going."],
+        )
+
+    def test_roles_stay_separate_when_following_live_activity(self):
+        worker = self.leaf("worker-0")
+        self.write_log(
+            worker, muse_line("run.output.delta", {"text": "worker run"}) + "\n", self.NEW
+        )
+        reviewer = self.leaf("reviewer-0")
+        self.write_log(
+            reviewer, muse_line("run.output.delta", {"text": "reviewer run"}) + "\n", self.NEW
+        )
+        self.assertEqual(
+            peek.peek_for_ticket("app", 7, root=self.root)["lines"][0]["text"], "worker run"
+        )
+        self.assertEqual(
+            peek.peek_for_ticket("app", 7, "reviewer", root=self.root)["lines"][0]["text"],
+            "reviewer run",
+        )
+
+    def test_a_mtime_tie_breaks_toward_the_highest_generation(self):
+        old = self.leaf("worker-0")
+        self.write_log(old, muse_line("run.output.delta", {"text": "old run"}) + "\n", self.NEW)
+        new = self.leaf("worker-1")
+        self.write_log(new, muse_line("run.output.delta", {"text": "new run"}) + "\n", self.NEW)
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual([row["text"] for row in got["lines"]], ["new run"])
+
+    def test_a_legacy_role_record_still_filters(self):
+        old = self.leaf("worker-0")
+        self.write_log(old, muse_line("run.output.delta", {"text": "old run"}) + "\n", self.OLD)
+        top = self.top(role="reviewer")
+        self.write_log(top, muse_line("run.output.delta", {"text": "top run"}) + "\n", self.NEW)
+        self.assertEqual(
+            peek.peek_for_ticket("app", 7, root=self.root)["lines"][0]["text"], "old run"
+        )
+        self.assertEqual(
+            peek.peek_for_ticket("app", 7, "reviewer", root=self.root)["lines"][0]["text"],
+            "top run",
+        )
+
+    def test_the_fixture_reads_a_status_never_raw_json(self):
+        import shutil
+
+        ticket = self.ticket()
+        os.makedirs(ticket, exist_ok=True)
+        fixture = os.path.join(os.path.dirname(__file__), "fixtures", "subagent-result.jsonl")
+        shutil.copy(fixture, os.path.join(ticket, "out.log"))
+        with open(os.path.join(ticket, "runtime"), "w", encoding="utf-8") as handle:
+            handle.write("muse\n")
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual(
+            [(row["kind"], row["text"]) for row in got["lines"]],
+            [
+                ("says", "Route the subagent verdict."),
+                ("result", "-> subagent_spawn | success"),
+                ("result", "accepted, count 2"),
+                ("result", "-> subagent_spawn | success"),
+                ("result", "done"),
+                ("says", "Routed both verdicts."),
+            ],
+        )
+        for row in got["lines"]:
+            self.assertNotIn("{", row["text"])
+            self.assertNotIn("}", row["text"])
+
+
 class FakePeek:
     """An injected peek reader: a canned document, recorded calls."""
 

@@ -470,6 +470,116 @@ class RenderKinds(unittest.TestCase):
                 self.assertEqual(tail.render_kinds(line), [])
 
 
+class SubagentResults(unittest.TestCase):
+    """One-line subagent verdict blobs read a status, never raw JSON (ticket 1884).
+
+    A subagent `tool.result` carries its verdict as one line of JSON.
+    The peek shows the tool name (in the `-> tool | outcome` summary)
+    with a short readable status (`accepted`, a count) behind it, so
+    no JSON brace ever reaches the pane.
+    """
+
+    def result(self, text, tool_name="subagent_spawn", outcome="success"):
+        return mline(
+            "tool.result",
+            {
+                "correlation_facts": {"outcome": outcome, "tool_name": tool_name},
+                "text": text,
+            },
+        )
+
+    def assertNoBraces(self, kinds):
+        for _kind, text in kinds:
+            self.assertNotIn("{", text)
+            self.assertNotIn("}", text)
+
+    def test_one_line_blob_reads_its_status_and_count(self):
+        kinds = tail.render_kinds(self.result(json.dumps({"status": "accepted", "count": 2})))
+        self.assertEqual(
+            kinds,
+            [
+                (tail.RESULT, "-> subagent_spawn | success"),
+                (tail.RESULT, "accepted, count 2"),
+            ],
+        )
+        self.assertNoBraces(kinds)
+
+    def test_a_status_alone_and_a_count_alone_both_read(self):
+        kinds = tail.render_kinds(self.result(json.dumps({"status": "accepted"})))
+        self.assertEqual(kinds[1], (tail.RESULT, "accepted"))
+        kinds = tail.render_kinds(self.result(json.dumps({"count": 3})))
+        self.assertEqual(kinds[1], (tail.RESULT, "count 3"))
+        self.assertNoBraces(kinds)
+
+    def test_a_blob_without_a_status_or_count_keeps_only_the_summary(self):
+        kinds = tail.render_kinds(self.result(json.dumps({"note": "all good"})))
+        self.assertEqual(kinds, [(tail.RESULT, "-> subagent_spawn | success")])
+        self.assertNoBraces(kinds)
+
+    def test_a_verdict_list_reads_joined(self):
+        kinds = tail.render_kinds(self.result(json.dumps({"verdict": ["big", "small"]})))
+        self.assertEqual(
+            kinds,
+            [
+                (tail.RESULT, "-> subagent_spawn | success"),
+                (tail.RESULT, "big, small"),
+            ],
+        )
+        self.assertNoBraces(kinds)
+
+    def test_a_multi_line_blob_without_a_status_keeps_only_the_summary(self):
+        text = json.dumps({"task_id": "task-1", "detail": {"at": "elsewhere"}}, indent=2)
+        self.assertGreater(len(text.splitlines()), 1)
+        kinds = tail.render_kinds(self.result(text))
+        self.assertEqual(kinds, [(tail.RESULT, "-> subagent_spawn | success")])
+        self.assertNoBraces(kinds)
+
+    def test_json_lines_inside_plain_output_summarize_per_line(self):
+        kinds = tail.render_kinds(self.result("done\n" + json.dumps({"status": "accepted"})))
+        self.assertEqual(
+            kinds,
+            [
+                (tail.RESULT, "-> subagent_spawn | success"),
+                (tail.RESULT, "done"),
+                (tail.RESULT, "accepted"),
+            ],
+        )
+        self.assertNoBraces(kinds)
+
+    def test_a_failing_blob_still_reads_error(self):
+        kinds = tail.render_kinds(
+            self.result(json.dumps({"status": "accepted", "count": 2}), outcome="failed")
+        )
+        self.assertEqual(
+            kinds,
+            [
+                (tail.ERROR, "-> subagent_spawn | failed"),
+                (tail.ERROR, "accepted, count 2"),
+            ],
+        )
+        self.assertNoBraces(kinds)
+
+    def test_the_fixture_reads_a_status_never_raw_json(self):
+        import os
+
+        path = os.path.join(os.path.dirname(__file__), "fixtures", "subagent-result.jsonl")
+        with open(path, encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+        kinds = [row for line in lines for row in tail.render_kinds(line)]
+        self.assertEqual(
+            kinds,
+            [
+                (tail.SAYS, "Route the subagent verdict."),
+                (tail.RESULT, "-> subagent_spawn | success"),
+                (tail.RESULT, "accepted, count 2"),
+                (tail.RESULT, "-> subagent_spawn | success"),
+                (tail.RESULT, "done"),
+                (tail.SAYS, "Routed both verdicts."),
+            ],
+        )
+        self.assertNoBraces(kinds)
+
+
 class NonStringText(unittest.TestCase):
     """A text field that is not a string is no text: it renders as nothing, never a crash."""
 

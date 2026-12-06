@@ -209,7 +209,8 @@ the snapshot only summarizes:
   timeline routes share.
 - `GET /v1/peek?repo=&number=&role=&last=`: the selected agent's
   peek document via the one bounded reader in `peek`: at most 50
-  lines and 32 KiB read from the end of the newest session file,
+  lines and 32 KiB read from the end of the live session file (the
+  most recently written activity of the ticket and role),
   each line with its entry's timestamp carrying the local offset
   and its tool call or text shortened to one capped line. `?repo=`
   takes the short entry name or the snapshot's tracker spelling,

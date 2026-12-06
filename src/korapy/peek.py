@@ -1,19 +1,21 @@
 """The agent peek: a bounded, read-only tail of one agent's session.
 
-One reader over the session files: the newest session of the ticket
-and role, through the runtime adapter's one activity-file resolver,
-read from the end under a hard cap on bytes and on lines. Every line
-carries its entry's timestamp in local time (the machine offset the
-snapshot header already stamps), tool calls and results shortened to
-one capped line by the tail renderer, and a session that is missing
-or unreadable reads `not-available`, never an empty pane and never
-an error. No writes, no quota ledger, no network here.
+One reader over the session files: the live session of the ticket
+and role (the most recently written activity file, whichever
+directory holds it), through the runtime adapter's one
+activity-file resolver, read from the end under a hard cap on bytes
+and on lines. Every line carries its entry's timestamp in local time
+(the machine offset the snapshot header already stamps), tool calls
+and results shortened to one capped line by the tail renderer, and a
+session that is missing or unreadable reads `not-available`, never
+an empty pane and never an error. No writes, no quota ledger, no
+network here.
 """
 
 import json
 import os
 
-from korapy import dashboard, prompts, runtimes
+from korapy import dashboard, paths, prompts, runtimes
 from korapy.runtimes import tail as runtime_tail
 
 #: Lines one peek returns at most. The one owner of the bound; the
@@ -192,20 +194,78 @@ def read_peek_file(path, max_lines=MAX_LINES, max_bytes=MAX_BYTES):
     return {"state": "ready", "lines": lines, "truncated": truncated or cut}
 
 
-def peek_for_ticket(repo, number, role=None, last=None, root=None, env=None):
-    """The peek document for one ticket's newest session of `role`.
+def _activity_mtime(path):
+    """`path`'s modification time, or None when it cannot be read (a pure miss)."""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
 
-    The session resolves through `prompts.newest_session`, the one
-    session-layout resolver, and its activity file through the
+
+def _live_session(repo, number, role=None, env=None, root=None):
+    """The session dir holding the newest activity of one ticket and role, or None.
+
+    Every same-role session (role generation dirs, plus the legacy
+    ticket root when its recorded role matches, checked strictly like
+    `prompts.newest_session`, the one role-record resolver) resolves
+    its activity file through its recorded runtime's adapter, the one
+    activity resolver; the newest file by modification time wins, so
+    the peek follows the session the live unit is writing, whichever
+    directory holds it. Generation order is only the tie-break (then
+    the path), so the pick stays deterministic. Sessions with an
+    unknown adapter, no activity file, or an unreadable file are
+    skipped; None when no session has activity or the ticket name is
+    bad. Read-only: no writes, no quota ledger, no network.
+    """
+    want = str(role or "") or prompts.DEFAULT_ROLE
+    try:
+        ticket = paths.ticket_session_dir(repo, number, env=env, root=root)
+    except Exception:  # noqa: BLE001 - a bad name is a miss, never a crash
+        return None
+    try:
+        sessions = prompts.ticket_sessions(repo, number, env=env, root=root)
+    except Exception:  # noqa: BLE001 - a bad name is a miss, never a crash
+        return None
+    best = None
+    for session in sessions:
+        if session.path == ticket:
+            try:
+                if prompts._legacy_role(ticket, on_error="strict") != want:
+                    continue
+            except Exception:  # noqa: BLE001 - a damaged role record skips, never crashes
+                continue
+            generation = (0, 0)
+        elif session.role != want:
+            continue
+        else:
+            generation = (1, session.gen)
+        try:
+            adapter = runtimes.get(runtimes.recorded(session.path))
+            target = adapter.activity_file(session.path)
+        except Exception:  # noqa: BLE001 - an unknown runtime is a miss, never a crash
+            continue
+        if target is None:
+            continue
+        mtime = _activity_mtime(target)
+        if mtime is None:
+            continue
+        key = (mtime, generation, session.path)
+        if best is None or key > best[0]:
+            best = (key, session.path)
+    return best[1] if best is not None else None
+
+
+def peek_for_ticket(repo, number, role=None, last=None, root=None, env=None):
+    """The peek document for one ticket's live session of `role`.
+
+    The session is the one holding the newest activity file (see
+    `_live_session`), and its activity file resolves through the
     recorded runtime's adapter, the one activity resolver. Any miss
     along that chain (a bad ticket name, no session, no activity yet,
     an unreadable file) reads `not-available`, never an exception:
     the pane states the miss instead of guessing.
     """
-    try:
-        session = prompts.newest_session(repo, number, role, env=env, root=root)
-    except Exception:  # noqa: BLE001 - a bad name or role record is a miss, not a crash
-        return _not_available()
+    session = _live_session(repo, number, role, env=env, root=root)
     if session is None:
         return _not_available()
     try:
