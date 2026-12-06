@@ -423,9 +423,12 @@ def _fold_journal(journal, table):
     """Journal entries as folded ``(at, first_at, kind, text, count)`` rows. Pure.
 
     Entries without a usable time drop out: an event the timeline
-    cannot place is not shown. Repeats of one (kind, code, text) fold
-    into one row with the last time as ``at``, the first as
-    ``first_at``, and the repeat ``count``.
+    cannot place is not shown. Repeats of one (kind, allowlisted
+    code, text) fold into one row with the last time as ``at``, the
+    first as ``first_at``, and the repeat ``count``. The code folds
+    allowlisted, never raw: distinct hostile codes read the same
+    ``"wait"`` text, so they fold instead of pushing real rows past
+    ``MAX_EVENTS``.
     """
     folded = {}
     order = []
@@ -437,8 +440,7 @@ def _fold_journal(journal, table):
             continue
         event = entry.get("event")
         kind = EVENT_KINDS.get(event, event if isinstance(event, str) and event else "event")
-        code = entry.get("code")
-        key = (kind, code if isinstance(code, str) else "", _event_text(entry, table))
+        key = (_known(entry.get("code"), WAIT_CODES), kind, _event_text(entry, table))
         if key in folded:
             row = folded[key]
             row["count"] = int(row["count"]) + 1
