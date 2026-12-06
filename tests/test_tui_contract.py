@@ -17,6 +17,7 @@ from korapy import serve, snapshot, tracker
 
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "20-tui-dashboard.md"
+COMMANDS = ROOT / "docs" / "commands.md"
 CONSTANTS = ROOT / "tui" / "src" / "constants.rs"
 WORDS = ROOT / "tui" / "src" / "words.rs"
 DOCKERFILE = ROOT / "tui" / "Dockerfile"
@@ -129,6 +130,49 @@ SCHEMA_CLAIMS = (
     (r"\(schema version (\d+) in the tree\)", 1),
     (r"\(API 1, schema (\d+)", 1),
 )
+
+
+def read_tui_startup_defaults(text):
+    """The loopback default and poll interval from the constants file."""
+    addr = re.search(r'DEFAULT_ADDR\s*:\s*&\s*str\s*=\s*"([^"]+)"', text)
+    poll = re.search(r"POLL_S_DEFAULT\s*:\s*u\w+\s*=\s*(\d+)", text)
+    assert addr is not None, "DEFAULT_ADDR missing in constants.rs"
+    assert poll is not None, "POLL_S_DEFAULT missing in constants.rs"
+    return addr.group(1), poll.group(1)
+
+
+def terminal_section(text):
+    """The Terminal dashboard section of `docs/commands.md`, as text."""
+    return text[text.index("## Terminal dashboard") : text.index("## Release")]
+
+
+def states_startup_defaults(section, addr, poll):
+    """Whether the section states both defaults as parentheticals."""
+    return f"(default `{addr}`" in section and f"(default `{poll}`)" in section
+
+
+class TuiCommandsDefaults(unittest.TestCase):
+    """`docs/commands.md` states the live TUI startup defaults.
+
+    The Terminal dashboard section hand-copies the loopback default
+    and the poll interval owned by `tui/src/constants.rs` (the
+    constants test only self-pins `POLL_S_DEFAULT == 5`). Each
+    default below is read from the constants file, so the next
+    default change fails here until the reference is re-synced.
+    """
+
+    def test_the_reference_states_the_live_addr_and_poll_defaults(self):
+        addr, poll = read_tui_startup_defaults(CONSTANTS.read_text(encoding="utf-8"))
+        section = terminal_section(COMMANDS.read_text(encoding="utf-8"))
+        self.assertTrue(states_startup_defaults(section, addr, poll))
+
+    def test_a_staled_default_disagrees_with_the_reference(self):
+        """The ticket's failing scenario: a default change stales the doc."""
+        addr, poll = read_tui_startup_defaults(CONSTANTS.read_text(encoding="utf-8"))
+        section = terminal_section(COMMANDS.read_text(encoding="utf-8"))
+        stale = section.replace(f"(default `{addr}`", "(default `127.0.0.1:9999`")
+        stale = stale.replace(f"(default `{poll}`)", "(default `60`)")
+        self.assertFalse(states_startup_defaults(stale, addr, poll))
 
 
 def stated_schema_versions(text):

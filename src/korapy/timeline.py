@@ -13,8 +13,11 @@ truncated, partial}``. Every field says where it comes from:
   unknown when the tracker never surfaced one);
 * ``ready`` from the first wait recorded in the drive journal (skip
   codes ``blocked``, ``hold``, ``branch-green``, ``load``, ``cap``,
-  ``area``) and the claim time;
-* ``taken`` from the claim time, even after the claim is released
+  ``area``) to the first take that led to work (a held claim, a
+  journal start with a later worker or pull, a worker start, or the
+  pull's open time when nothing earlier is known);
+* ``taken`` from the take that produced the running worker or pull
+  (the latest productive take), even after the claim is released
   (the journal's start and release events survive the release);
 * ``worker`` from the agent registry (started, ended, outcome) with
   the resume count from the journal's ``worker-resume`` events, the
@@ -37,7 +40,11 @@ What korapy cannot know is ``unknown``, never invented: a missing
 created time, a missing pull read, checks never read, records never
 written. Twelve steps in the fixed ``STEPS`` order; at most
 ``MAX_EVENTS`` folded events (waits fold by code, reviews never
-fold); every string through the shared external-text cleaner,
+fold); when a timeline's UTC days turn over, the first dated row
+and every row whose day differs from the previous dated row's carry
+``date`` (the ISO day) beside ``at``, so a day-crossing timeline
+still reads with its dates; every string through the shared
+external-text cleaner,
 capped, with agent ids rendered as ``worker N`` and ``reviewer rN``
 and no unit name, session path, claim host, absolute path or user
 name ever emitted. ``partial`` is true while a cold cache is still
@@ -46,6 +53,8 @@ in the background, so a first view answers instantly with those
 steps unknown instead of blocking.
 """
 
+import datetime
+import math
 import os
 import re
 
@@ -498,6 +507,67 @@ def _until(start, end):
     return end
 
 
+def _started_work(start, take_events, releases, work_times):
+    """Whether journal start ``start`` led to work. Pure.
+
+    A start released with no worker start and no pull open in between
+    never started work: the ticket was still waiting through it, so a
+    later re-take after the released claim keeps the wait's first
+    productive end. A start that was never released, or had work
+    before its release, ended the wait. A release lands on the claim
+    it closed: one stamped exactly at the next take closes the old
+    claim, never the take stamped with it, since the drive releases
+    before it re-takes.
+    """
+    later = [moment for moment in take_events if moment > start]
+    horizon = min(later) if later else float("inf")
+    earlier = [moment for moment in take_events if moment < start]
+    bare = [
+        moment
+        for moment in releases
+        if start <= moment <= horizon and not (moment == start and earlier)
+    ]
+    if not bare:
+        return True
+    end = min(bare)
+    return any(start <= moment <= end for moment in work_times)
+
+
+def _utc_day(epoch):
+    """The UTC ISO day (``YYYY-MM-DD``) of epoch seconds. Pure."""
+    return datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).date().isoformat()
+
+
+def _stamp_dates(rows):
+    """Carry ``date`` on day-crossing rows, in place. Pure.
+
+    When every dated row shares one UTC day, times alone are
+    unambiguous and no row carries a date. When the days turn over,
+    the first dated row and every row whose UTC day differs from the
+    previous dated row's carry their UTC ISO day beside ``at``, so a
+    view rendering times alone can still show the date where the days
+    turn over. Timeless rows keep no date and never break the chain.
+    """
+    days = set()
+    for row in rows:
+        at = row.get("at")
+        if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+            continue
+        days.add(_utc_day(at))
+    if len(days) < 2:
+        return rows
+    previous = None
+    for row in rows:
+        at = row.get("at")
+        if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+            continue
+        day = _utc_day(at)
+        if previous is None or day != previous:
+            row["date"] = day
+        previous = day
+    return rows
+
+
 def _rounds_text(total, wanted):
     """``"2 review rounds, 1 wanted fixes"``. Pure."""
     rounds = f"{total} review round" if total == 1 else f"{total} review rounds"
@@ -557,16 +627,8 @@ def build_timeline(bundle, now):
     releases = _times(journal, "release")
     claim_at = _epoch(bundle.get("claim_at"))
     taken_at = None
-    for candidate in ([claim_at] if claim_at is not None else []) + starts + releases:
-        if taken_at is None or candidate < taken_at:
-            taken_at = candidate
+    ready_until = None
     ready_at = None
-    if waits and taken_at is not None:
-        ready_at = min(waits[0][0], taken_at)
-    elif waits:
-        ready_at = waits[0][0]
-    elif taken_at is not None:
-        ready_at = taken_at
 
     ordered = sorted(
         [entry for entry in agents if isinstance(entry, dict)],
@@ -581,7 +643,7 @@ def build_timeline(bundle, now):
         at = _epoch(entry.get("started_at"))
         if at is not None:
             worker_starts.append(at)
-    worker_start = min(worker_starts) if worker_starts else None
+    worker_start = max(worker_starts) if worker_starts else None
     latest = workers[-1] if workers else None
     running = latest is not None and _epoch(latest.get("ended_at")) is None
     latest_end = _epoch(latest.get("ended_at")) if latest is not None else None
@@ -654,6 +716,24 @@ def build_timeline(bundle, now):
     first_wait_code = waits[0][1] if waits else ""
     last_wait_code = waits[-1][1] if waits else ""
 
+    take_events = sorted(starts + ([claim_at] if claim_at is not None else []))
+    work_times = sorted(worker_starts + ([pull_opened] if pull_opened is not None else []))
+    productive = [claim_at] if claim_at is not None else []
+    productive += list(worker_starts)
+    productive += [
+        start for start in starts if _started_work(start, take_events, releases, work_times)
+    ]
+    taken_at = max(productive) if productive else None
+    ready_until = min(productive) if productive else None
+    if pull_opened is not None and (ready_until is None or pull_opened < ready_until):
+        ready_until = pull_opened
+    if waits and ready_until is not None:
+        ready_at = min(waits[0][0], ready_until)
+    elif waits:
+        ready_at = waits[0][0]
+    elif ready_until is not None:
+        ready_at = ready_until
+
     steps = []
     state_word = "closed" if closed else "open"
     if created_at is not None:
@@ -674,7 +754,7 @@ def build_timeline(bundle, now):
             detail = f"first wait: {first_wait_code}" if first_wait_code else "waited"
         else:
             detail = "no wait"
-        steps.append(_step("ready", "done", detail, at=ready_at, approx=True, until=taken_at))
+        steps.append(_step("ready", "done", detail, at=ready_at, approx=True, until=ready_until))
     elif waits:
         detail = f"waiting: {last_wait_code}" if last_wait_code else "waiting"
         steps.append(_step("ready", "waiting", detail, at=ready_at, approx=True))
@@ -897,6 +977,8 @@ def build_timeline(bundle, now):
                 break
 
     events, truncated = _events(journal, rounds, table)
+    _stamp_dates(steps)
+    _stamp_dates(events)
     return {
         "schema": TIMELINE_SCHEMA,
         "ref": f"{repo}#{number}",
