@@ -201,6 +201,10 @@ pub const HEAD_NOTE: &str = "NOTE";
 /// The empty-age cell: a middle dot (`-` in ASCII, section 4), so an
 /// item with no stamp reads as no age, never a guessed one.
 pub const EMPTY_AGE: &str = "·";
+/// The server's missing-activity word: a row with no activity yet (a
+/// just-started agent) carries this instead of a phrase. Screens
+/// render it exactly like a missing phrase, never as text.
+pub const UNKNOWN_WORD: &str = "unknown";
 /// The ledger detail-line labels (design 1.1): `why` and `do` mark
 /// the fixed foot-of-table line. The one-screen detail view keeps
 /// its colon labels; the ledger line reads without them, as the

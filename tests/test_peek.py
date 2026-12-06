@@ -384,6 +384,7 @@ class PeekKinds(unittest.TestCase):
 
         return {
             "says": tail.SAYS,
+            "prompt": tail.PROMPT,
             "result": tail.RESULT,
             "error": tail.ERROR,
             "unknown": tail.UNKNOWN,
@@ -392,7 +393,13 @@ class PeekKinds(unittest.TestCase):
     def test_kind_words_are_pinned(self):
         self.assertEqual(
             self.kinds(),
-            {"says": "says", "result": "result", "error": "error", "unknown": "unknown"},
+            {
+                "says": "says",
+                "prompt": "prompt",
+                "result": "result",
+                "error": "error",
+                "unknown": "unknown",
+            },
         )
         self.assertEqual(peek.MISSING_STAMP, "--:--:--")
         self.assertEqual(peek.UNKNOWN_KIND, "unknown")
@@ -679,6 +686,57 @@ class PeekRealEnvelope(unittest.TestCase):
         got = peek.read_peek_file(target)
         want_day = datetime.fromtimestamp(1796508340691011 / 1_000_000).astimezone()
         self.assertTrue(got["lines"][0]["at"].startswith(want_day.date().isoformat()))
+
+    def test_hostile_records_keep_their_entry_shape(self):
+        """Hostile text in real record shapes (an escape in a delta, a
+        home path and a token-shaped word in a wrapper command, control
+        bytes in its output) keeps the entry shape: one line per row,
+        the tool head with its folded output. The pieces join only
+        here, never as one literal. Scrubbing is the TUI `clean` pass,
+        not a second Python scrubber."""
+        home = "/".join(["", "home", ""])
+        user = "/".join([home, "peer", "proj"])
+        token = "".join(["gh", "p_", "abcDEF1234567890"])
+        target = self.path(
+            real_line(
+                "run.lifecycle.started",
+                {"prompt": "Ship it \x1b[2J now."},
+            ),
+            real_line(
+                "run.output.delta",
+                {"text": "see " + user + "/plan.md "},
+            ),
+            real_line(
+                "run.output.delta",
+                {"text": "and rotate " + token},
+            ),
+            real_line(
+                "tool.result",
+                {
+                    "correlation_facts": {"outcome": "success", "tool_name": "bash"},
+                    "text": json.dumps(
+                        {
+                            "command": "run \x1b[2J " + user + "/run.sh " + token,
+                            "output": "ok\x00\nline 2\x07\n",
+                        }
+                    ),
+                },
+            ),
+        )
+        got = peek.read_peek_file(target)
+        kinds = [(row["kind"], row["text"]) for row in got["lines"]]
+        self.assertEqual(kinds[0][0], "prompt")
+        self.assertEqual(kinds[1], ("says", "see " + user + "/plan.md and rotate " + token))
+        # The newest entry keeps its bounded body behind the head, so
+        # no count row names a cut that never happened.
+        self.assertEqual(len(kinds), 2 + 1 + 2)
+        self.assertEqual(kinds[2][0], "bash")
+        self.assertIn(user + "/run.sh", kinds[2][1])
+        self.assertIn(token, kinds[2][1])
+        self.assertTrue(all(kind == "bash" for kind, _ in kinds[2:]))
+        self.assertFalse(got["truncated"])
+        for row in got["lines"]:
+            self.assertNotIn("\n", row["text"])
 
     def test_a_terminal_echo_of_the_joined_span_shows_once(self):
         target = self.path(
@@ -1031,14 +1089,25 @@ class PeekRealFixture(unittest.TestCase):
     def test_tool_rows_head_the_command(self):
         rows = self.rows()
         heads = [(row["kind"], row["text"]) for row in rows if row["text"] == "make check"]
-        self.assertEqual(heads, [("bash", "make check")])
+        self.assertEqual(heads, [("result", "make check"), ("bash", "make check")])
         self.assertFalse(any("chunk_id" in row["text"] for row in rows))
         self.assertIn(("bash", "+8 lines"), [(row["kind"], row["text"]) for row in rows])
 
-    def test_a_result_without_facts_and_its_chunk_both_skip(self):
-        """The real stream carries a result with no correlation facts
-        (and the output chunk duplicating its text): neither is a
-        result yet, so neither renders."""
+    def test_run_headers_read_prompt_never_says(self):
+        rows = self.rows()
+        prompts = [
+            (row["kind"], row["text"])
+            for row in rows
+            if row["text"] in ("Fix the login bug.", "Continue.")
+        ]
+        self.assertEqual(prompts, [("prompt", "Fix the login bug."), ("prompt", "Continue.")])
+
+    def test_a_result_without_facts_shows_while_its_chunk_skips(self):
+        """The real stream carries a background result with no
+        correlation facts (and the task output chunk duplicating its
+        text): the result reads under the `result` kind with its
+        command head and folded output, while the duplicating chunk
+        still skips, so no wrapper JSON ever renders."""
         records = self.records()
         orphan = [
             entry
@@ -1048,6 +1117,9 @@ class PeekRealFixture(unittest.TestCase):
         ]
         self.assertTrue(orphan, "the fixture carries a fact-less result")
         rows = self.rows()
+        kinds = [(row["kind"], row["text"]) for row in rows]
+        self.assertIn(("result", "make check"), kinds)
+        self.assertIn(("result", "+8 lines"), kinds)
         self.assertFalse(any("chunk-2" in row["text"] for row in rows))
 
     def test_the_terminal_echo_shows_once(self):
@@ -1092,7 +1164,9 @@ class PeekRealFixture(unittest.TestCase):
 
     def test_the_duplicating_chunk_skips(self):
         rows = self.rows()
-        self.assertEqual(sum(1 for row in rows if row["text"] == "make check"), 1)
+        self.assertFalse(any("chunk-1" in row["text"] for row in rows))
+        self.assertFalse(any("chunk-2" in row["text"] for row in rows))
+        self.assertEqual(sum(1 for row in rows if row["text"] == "make check"), 2)
 
     def test_a_read_result_heads_its_first_line(self):
         rows = self.rows()

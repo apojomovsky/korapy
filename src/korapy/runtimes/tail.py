@@ -103,13 +103,16 @@ _MUSE_TEXT = {
 #: reply cannot flood its bounded window one fragment per line.
 FRAGMENT_TYPES = frozenset({"run.output.delta"})
 
-#: The peek row kinds: the agent's own words, a tool call or result
-#: (whose kind is the tool's own name), a failing result, and a
-#: diagnosed-unparseable record. The peek pane shows the kind word in
-#: its own column, so `unknown` never stands in for a real entry: it
-#: reads only here, with the reason as the text. `result` stays for
-#: readers of older captures; new results head under the tool name.
+#: The peek row kinds: the agent's own words, the run prompt that
+#: started the run, a tool call or result (whose kind is the tool's
+#: own name), a failing result, and a diagnosed-unparseable record.
+#: The peek pane shows the kind word in its own column, so `unknown`
+#: never stands in for a real entry: it reads only here, with the
+#: reason as the text. `result` stays for readers of older captures
+#: and for results that name no tool; new results head under the
+#: tool name.
 SAYS = "says"
+PROMPT = "prompt"
 RESULT = "result"
 ERROR = "error"
 UNKNOWN = "unknown"
@@ -254,7 +257,11 @@ def _result_target(payload):
     is the one-line `command` (else `description`), the body the
     `output` lines, so the wrapper JSON itself never reaches the pane.
     Any other result heads its first text line with the rest behind
-    it. With no usable text there is no target, so the caller falls
+    it, including a single-line JSON summary (a small todos verdict).
+    A multi-line JSON object or array that is not the wrapper is no
+    one-line target either (a subagent verdict blob), so the caller
+    falls back to the summary naming the tool instead of printing raw
+    JSON. With no usable text there is no target, so the caller falls
     back to the `-> tool | outcome` summary.
     """
     text = payload.get("text")
@@ -275,6 +282,8 @@ def _result_target(payload):
     lines = _body_lines(text)
     if not lines:
         return None, []
+    if isinstance(body, (dict, list)) and len(lines) > 1:
+        return None, []
     return lines[0], lines[1:]
 
 
@@ -286,36 +295,40 @@ def _result_kinds(payload):
     line) as its text; each output line follows as its own row, so the
     peek can fold them under the target with a `+N lines` marker and
     unfold them in full elsewhere. A failing outcome still reads
-    `error`, so failures keep their tone; a record without
-    `correlation_facts` is not a result yet and shows nothing, and a
+    `error`, so failures keep their tone. A record without
+    `correlation_facts` is a result all the same (a background check
+    names no outcome): its kind is `result` and it heads its target
+    with its output behind it, so it shows instead of vanishing; only
+    a fact-less record with no usable text at all shows nothing. A
     result with no usable text keeps the `-> tool | outcome` summary
     the tail shows.
     """
     facts = _dict(payload.get("correlation_facts"))
-    if not facts:
-        return []
     tool = _text(facts.get("tool_name")) or "tool"
-    if _result_kind(facts.get("outcome")) == ERROR:
+    if not facts:
+        kind = RESULT
+    elif _result_kind(facts.get("outcome")) == ERROR:
         kind = ERROR
     else:
         kind = tool
     head, body = _result_target(payload)
     if head is None:
+        if not facts:
+            return []
         outcome = facts.get("outcome") or NO_OUTPUT
         return [(kind, _one_line(f"-> {tool} | {outcome}"))]
-    rows = [(kind, head)]
-    rows.extend((kind, line) for line in body)
-    return rows
+    return [(kind, head)] + [(kind, line) for line in body]
 
 
 def _kinds_muse(entry):
     """`(kind, text)` rows for one muse `--json` record (pure).
 
-    Text records read `SAYS`, results read the tool's own name (or
-    `ERROR` for a failing outcome, with their output lines behind the
-    one-line target), and anything else shows nothing: roster noise,
-    thinking, usage and future record types never split a peek span
-    and never misrender.
+    The run header reads `PROMPT` (the prompt that started the run,
+    never the agent's words), text records read `SAYS`, results read
+    the tool's own name (or `ERROR` for a failing outcome, with their
+    output lines behind the one-line target), and anything else shows
+    nothing: roster noise, thinking, usage and future record types
+    never split a peek span and never misrender.
     """
     if entry["payload_type"] == "tool.result":
         return _result_kinds(_dict(entry.get("payload")))
@@ -325,6 +338,8 @@ def _kinds_muse(entry):
     text = _text(_dict(entry.get("payload")).get(key))
     if text is None:
         return []
+    if entry["payload_type"] == "run.lifecycle.started":
+        return [(PROMPT, says_line(text))]
     return [(SAYS, says_line(text))]
 
 
@@ -354,12 +369,12 @@ def render_kinds(line):
     """`(kind, text)` rows for one session line; [] to skip it (pure).
 
     The peek's structured read: text lines carry their kind (`says`,
-    a tool name, `result`, `error`) and a genuinely unparseable line
-    carries `unknown` with the reason as its text, so the pane can
-    reserve the `unknown` word for real corruption. Blank lines are
-    no record and skip; valid but uninteresting records (roster noise,
-    non-assistant messages, future types) skip too, so they never
-    split a fragment span.
+    `prompt` for the run header, a tool name, `result`, `error`) and
+    a genuinely unparseable line carries `unknown` with the reason as
+    its text, so the pane can reserve the `unknown` word for real
+    corruption. Blank lines are no record and skip; valid but
+    uninteresting records (roster noise, non-assistant messages,
+    future types) skip too, so they never split a fragment span.
     """
     try:
         entry = json.loads(line)

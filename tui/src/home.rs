@@ -1303,6 +1303,28 @@ fn peek_window(
     (eff, end, below, skip_rule)
 }
 
+/// Window off a leading entry-separator row: the pane draws its own
+/// underline above the body, so a window opening on a separator
+/// would double it. The skipped rule counts above, and a one-row
+/// window reaches one row further while rows still hide below, so
+/// above plus drawn plus below still equals the whole document.
+fn skip_leading_rule(
+    eff: usize,
+    end: usize,
+    below: usize,
+    len: usize,
+    first_is_rule: bool,
+) -> (usize, usize, usize) {
+    if !first_is_rule || eff >= end {
+        return (eff, end, below);
+    }
+    let eff = eff + 1;
+    if eff == end && end < len {
+        return (eff, end + 1, below.saturating_sub(1));
+    }
+    (eff, end, below)
+}
+
 /// The bottom-border scroll label: both hidden counts when rows
 /// hide on both sides, else the one side that hides. Empty when the
 /// window shows every row, so a fitting table keeps a plain border.
@@ -3412,6 +3434,22 @@ fn assemble_pair_tables(
         // still equals the whole document.
         let (eff_scroll, end, below_k, skip_rule) =
             peek_window(peek_scroll, peek_rows.len(), visible_k, peek_head);
+        // A window opening on an entry separator would double the
+        // pane's own underline: the separator gives way to the next
+        // row, counted above, so the box keeps its one rule. A
+        // starved pane keeps its newest entry in the underline's
+        // place instead.
+        let (eff_scroll, end, below_k) = if skip_rule {
+            (eff_scroll, end, below_k)
+        } else {
+            skip_leading_rule(
+                eff_scroll,
+                end,
+                below_k,
+                peek_rows.len(),
+                eff_scroll < end && is_rule_row(&peek_rows[eff_scroll]),
+            )
+        };
         let rows: Vec<Vec<CellSeg>> = peek_rows[eff_scroll..end].to_vec();
         // `following` shows at the fresh top and with the tail
         // visible: the rewrite applies only once the offset leaves
@@ -6587,6 +6625,43 @@ mod tests {
                     } else {
                         assert!(
                             end - eff <= visible,
+                            "len={len} visible={visible} scroll={scroll}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_opening_on_a_separator_yields_to_the_next_row() {
+        // Ticket 1790: the pane draws its own underline above the
+        // body, so a window opening on an entry separator would show
+        // two rules in a row. The separator counts above instead;
+        // above plus drawn plus below still equals the total.
+        assert_eq!(skip_leading_rule(3, 6, 4, 10, true), (4, 6, 4));
+        assert_eq!(
+            skip_leading_rule(3, 4, 6, 10, true),
+            (4, 5, 5),
+            "a one-row window reaches one row further"
+        );
+        assert_eq!(
+            skip_leading_rule(9, 10, 0, 10, true),
+            (10, 10, 0),
+            "a trailing separator at the tail yields an empty window"
+        );
+        assert_eq!(skip_leading_rule(3, 6, 4, 10, false), (3, 6, 4));
+        assert_eq!(skip_leading_rule(5, 5, 5, 10, true), (5, 5, 5));
+        for len in 0..=20usize {
+            for visible in 0..=8usize {
+                for scroll in 0..=len.saturating_add(2) {
+                    let (eff, end, below, _) = peek_window(scroll, len, visible, None);
+                    for first_is_rule in [false, true] {
+                        let (eff, end, below) =
+                            skip_leading_rule(eff, end, below, len, first_is_rule);
+                        assert_eq!(
+                            eff + (end - eff) + below,
+                            len,
                             "len={len} visible={visible} scroll={scroll}"
                         );
                     }

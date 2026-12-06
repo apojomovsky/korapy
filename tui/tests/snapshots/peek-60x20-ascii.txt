@@ -1,5 +1,7 @@
 Peek: running the board sync (following)
-09:24:03 says     Fix the login bug.
+09:24:03 prompt   Fix the login bug.
+------------------------------------------------------------
+09:29:11 result   make check +8 lines
 ------------------------------------------------------------
 09:29:17 says     Suite rerun in progress for a concise
                   failure list; will act on its verdict when
@@ -14,7 +16,5 @@ Peek: running the board sync (following)
 09:30:10 says     Waiting on the suite result before
                   diagnosing the post-merge failure.
 ------------------------------------------------------------
-09:31:43 says     Continue.
+09:31:43 prompt   Continue.
 ------------------------------------------------------------
-09:36:54 says     Gate rerun underway; will continue to
-                  `pre-pr-check` and the PR once it reports

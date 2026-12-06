@@ -767,19 +767,19 @@ fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
 }
 
 /// Greedy word wrap without cut markers: words fill rows to the
-/// width, and a word longer than the row splits at a character
-/// boundary with no marker, so the continuation never passes for a
-/// cut. Blank words never open empty rows.
+/// width, and a word longer than the row splits on an extended
+/// grapheme cluster boundary with no marker, so the continuation
+/// never passes for a cut and a flag pair, a joiner sequence or a
+/// base with its marks never splits mid-cluster. Blank words never
+/// open empty rows.
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    use unicode_width::UnicodeWidthChar;
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
     let width = width.max(1);
     let mut rows = vec![String::new()];
     let mut taken = 0usize;
     for word in text.split(' ').filter(|word| !word.is_empty()) {
-        let cells: usize = word
-            .chars()
-            .map(|c| UnicodeWidthChar::width(c).unwrap_or(0).max(1))
-            .sum();
+        let cells: usize = word.graphemes(true).map(UnicodeWidthStr::width).sum();
         if taken > 0 && taken + 1 + cells <= width {
             rows.last_mut().expect("wrap row").push(' ');
             rows.last_mut().expect("wrap row").push_str(word);
@@ -800,13 +800,13 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
             let mut cut = String::new();
             let mut used = 0usize;
             let mut split = 0usize;
-            for (index, ch) in rest.char_indices() {
-                let cell = UnicodeWidthChar::width(ch).unwrap_or(0).max(1);
+            for cluster in rest.graphemes(true) {
+                let cell = UnicodeWidthStr::width(cluster);
                 if used + cell > width {
                     break;
                 }
                 used += cell;
-                split = index + ch.len_utf8();
+                split += cluster.len();
             }
             if split == 0 {
                 split = rest.len();
@@ -957,6 +957,9 @@ fn hidden_lines(cleaned: &[String]) -> usize {
 /// unfolds every line for the popup). A single-row entry (a tool
 /// call, a bare result) reads its head alone. The `new` mark rides
 /// the head row only.
+// Display columns the `new` mark rides beside a fresh head row.
+const NEW_MARK_W: usize = 4; // " new"
+
 fn entry_rows(
     entry: &Entry,
     width: usize,
@@ -969,6 +972,14 @@ fn entry_rows(
     use crate::theme::Tone;
     let indent = prefix_width(kind_w);
     let text_width = width.saturating_sub(indent).max(1);
+    // A fresh head row carries the ` new` mark beside its text: the
+    // head cuts or wraps this many columns narrower, so the mark and
+    // the `+N lines` count both survive instead of pushing the row
+    // over the pane width. Continuation lines keep the full width;
+    // only the marked head row pays.
+    let head_width = text_width
+        .saturating_sub(if is_new { NEW_MARK_W } else { 0 })
+        .max(1);
     let cleaned: Vec<String> = entry
         .texts
         .iter()
@@ -977,29 +988,32 @@ fn entry_rows(
     let head_text = cleaned.first().cloned().unwrap_or_default();
     if entry.kind != KIND_SAYS && entry.kind != KIND_UNKNOWN {
         // Every folding entry cuts its head (never wrapped) on the
-        // shared boundary; the marker counts the hidden body.
+        // shared boundary; the marker counts the hidden body. The
+        // head cuts at the marked width, so the `new` mark the head
+        // row carries still fits beside the count.
         if fold {
             let extra = hidden_lines(&cleaned);
             if extra == 0 {
-                let cut = crate::render::truncate_line(&head_text, text_width as u16, ascii);
+                let cut = crate::render::truncate_line(&head_text, head_width as u16, ascii);
                 return vec![head_row(entry, &cut, ascii, is_new, kind_w)];
             }
             let marker = format!(" +{extra} {}", if extra == 1 { "line" } else { "lines" });
             let marker_w = crate::table::display_width(&marker);
             // The marker never cuts: when the head leaves it no room
             // the marker reads alone instead of losing its tail.
-            if text_width <= marker_w {
-                let lone = crate::render::truncate_line(&marker, text_width as u16, ascii);
+            if head_width <= marker_w {
+                let lone = crate::render::truncate_line(&marker, head_width as u16, ascii);
                 return vec![head_row(entry, &lone, ascii, is_new, kind_w)];
             }
-            let room = text_width - marker_w;
+            let room = head_width - marker_w;
             let mut summary = crate::render::truncate_line(&head_text, room as u16, ascii);
             summary.push_str(&marker);
             return vec![head_row(entry, &summary, ascii, is_new, kind_w)];
         }
         let mut rows = Vec::new();
         for (index, text) in cleaned.iter().enumerate() {
-            let cut = crate::render::truncate_line(text, text_width as u16, ascii);
+            let cut_at = if index == 0 { head_width } else { text_width };
+            let cut = crate::render::truncate_line(text, cut_at as u16, ascii);
             if index == 0 {
                 rows.push(head_row(entry, &cut, ascii, is_new, kind_w));
             } else {
@@ -1012,7 +1026,7 @@ fn entry_rows(
         return rows;
     }
     let mut rows = Vec::new();
-    let wrapped = wrap_text(&head_text, text_width);
+    let wrapped = wrap_text(&head_text, head_width);
     for (index, row) in wrapped.iter().enumerate() {
         if index == 0 {
             rows.push(head_row(entry, row, ascii, is_new, kind_w));
@@ -2962,6 +2976,39 @@ mod tests {
     }
 
     #[test]
+    fn an_over_long_word_splits_on_grapheme_boundaries() {
+        // Ticket 1790: an over-long word splits between extended
+        // grapheme clusters, never mid-cluster: a flag pair, a joiner
+        // family or a base with its combining mark keeps whole, so
+        // no continuation opens with half a flag or a bare mark. The
+        // pieces rejoin to the word and to its cluster list, and no
+        // piece overfills the width.
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+        let word = format!(
+            "{}{}{}{}",
+            "\u{1F1EB}\u{1F1EE}".repeat(3),
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "ae\u{301}b",
+            "\u{1F44B}\u{1F3FD}"
+        );
+        let rows = wrap_text(&word, 6);
+        assert!(rows.len() > 1, "the word must split, got {rows:?}");
+        let joined = rows.join("");
+        assert_eq!(joined, word, "no cluster is lost or split");
+        let clusters: Vec<&str> = word.graphemes(true).collect();
+        let rejoined: Vec<&str> = joined.graphemes(true).collect();
+        assert_eq!(rejoined, clusters, "every split lands on a boundary");
+        for row in &rows {
+            assert!(
+                UnicodeWidthStr::width(row.as_str()) <= 6,
+                "a piece never overfills, got {row:?}"
+            );
+            assert!(!row.is_empty(), "no empty piece, got {rows:?}");
+        }
+    }
+
+    #[test]
     fn wide_text_wraps_by_columns_not_characters() {
         // Two CJK columns count two: the message wraps so the text
         // column holds whole columns, and the continuation indents
@@ -3035,6 +3082,61 @@ mod tests {
         assert!(
             !text.iter().any(|line| line.contains("alice")),
             "no user name survives, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn hostile_records_scrub_before_they_reach_the_pane() {
+        // Ticket 1790: the other half of the hostile-records contract
+        // (`tests/test_peek.py` pins the serve shape). An escape in
+        // the prompt, a home path and a token-shaped word in a delta
+        // and in a tool head, and control bytes in the tool body all
+        // scrub through the one `render::clean` pass: no control byte
+        // reaches the screen, no home user or token body survives,
+        // and the entry still reads head plus its folded count. The
+        // pieces join only here, never as one literal.
+        let home = ["/", "home", "/"].join("");
+        let user = [&home, "peer", "/proj"].join("");
+        let token = [["gh", "p_"].join(""), "abcDEF1234567890".to_string()].join("");
+        let says = format!("see {user}/plan.md and rotate {token}");
+        let head = format!("run \u{1b}[2J {user}/run.sh {token}");
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(case_doc(&[
+            ("t", "prompt", "Ship it \u{1b}[2J now."),
+            ("t", "says", says.as_str()),
+            ("t", "bash", head.as_str()),
+            ("t", "bash", "ok"),
+        ]));
+        let text = render(&state, None, 120, false);
+        assert!(
+            text.iter()
+                .all(|line| line.chars().all(|c| !c.is_control())),
+            "no control byte survives, got {text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains(&home)),
+            "no home path survives, got {text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains("peer")),
+            "no user name survives, got {text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains("abcDEF1234567890")),
+            "no token body survives, got {text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.contains("[redacted]")),
+            "the mask names the redaction, got {text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.contains("prompt")),
+            "the run header keeps its label, got {text:?}"
+        );
+        assert!(
+            text.iter().any(|line| line.contains("+1 line")),
+            "the tool entry keeps its fold, got {text:?}"
         );
     }
 
@@ -3900,6 +4002,24 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_title_dots_a_missing_activity_word() {
+        // Ticket 1790: a just-started agent carries the server's bare
+        // missing-activity word. The agent view title reads the empty
+        // dot for it, never the word, following or held.
+        let mut row = agent_row("agent-a9", "repo-a", 41, "worker");
+        row.activity = Some(crate::words::UNKNOWN_WORD.to_string());
+        let snapshot = snapshot_with(vec![row]);
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["working"]));
+        let text = render_windowed(&state, Some(&snapshot), 80, false, 10);
+        assert_eq!(text[0], "Peek: · (following)");
+        state.following = false;
+        let text = render_windowed(&state, Some(&snapshot), 80, false, 10);
+        assert_eq!(text[0], "Peek: · (paused, G to follow)");
+    }
+
+    #[test]
     fn the_agent_title_leads_with_the_activity_phrase() {
         // The agent view title never repeats the ref, role, status or
         // model the header above already names: the activity phrase
@@ -3965,6 +4085,43 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_refresh_still_marks_the_arrivals() {
+        // Ticket 1790: a paused pane holds its target and still
+        // refreshes it. Entries arriving while held mark new, the
+        // held scroll never moves, and the title keeps the paused
+        // word until the reader re-pins.
+        let shown = target();
+        let mut state = PeekState::default();
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(ready_doc(&["first", "second"])),
+            Some(&shown),
+        );
+        state.following = false;
+        state.scroll = 0;
+        on_fetched(
+            &mut state,
+            &shown,
+            Ok(ready_doc(&["first", "second", "third"])),
+            Some(&shown),
+        );
+        assert!(!state.following, "the pane stays held");
+        assert_eq!(state.fresh, 1, "one entry arrived while paused");
+        assert_eq!(state.scroll, 0, "the held scroll never moves");
+        let text = render(&state, None, 80, false);
+        assert!(
+            text[0].contains("paused"),
+            "the title keeps the held word, got {:?}",
+            text[0]
+        );
+        assert!(
+            text.iter().any(|line| line.ends_with(" new")),
+            "the arrival marks, got {text:?}"
+        );
+    }
+
+    #[test]
     fn a_refresh_marks_only_the_arrivals() {
         // A same-target refresh grows `fresh` by the entries that
         // arrived, so the layout marks exactly the new tail.
@@ -3983,6 +4140,56 @@ mod tests {
             Some(&shown),
         );
         assert_eq!(state.fresh, 1);
+    }
+
+    #[test]
+    fn a_long_new_tool_row_keeps_its_count_and_its_mark() {
+        // Ticket 1790: the head of a fresh entry cuts four columns
+        // narrower, so the ` new` mark lands beside the `+N lines`
+        // count instead of pushing the row over the pane width. At
+        // 120 columns a long new tool row keeps its whole count and
+        // its mark, and every laid-out row fits the pane.
+        let head = "make check 2>&1 | tail -25 && make format 2>&1 | tail -3 && git diff --stat && git status --short";
+        assert!(head.len() > 89, "the head must overfill the marked room");
+        let doc = case_doc(&[
+            ("t", "bash", head),
+            ("t", "bash", "line one"),
+            ("t", "bash", "line two"),
+            ("t", "bash", "line three"),
+            ("t", "bash", "line four"),
+        ]);
+        let rows = layout_rows(&doc, 120, false, 1, None, true).0;
+        let texts = row_texts(rows);
+        assert_eq!(
+            texts.len(),
+            1,
+            "one folded entry reads one row, got {texts:?}"
+        );
+        assert!(
+            texts[0].ends_with(" new"),
+            "the mark survives beside the count, got {:?}",
+            texts[0]
+        );
+        assert!(
+            texts[0].contains("+4 lines"),
+            "no cut count survives, got {:?}",
+            texts[0]
+        );
+        for text in &texts {
+            assert!(
+                crate::table::display_width(text) <= 120,
+                "a marked row never overflows its pane, got {text:?}"
+            );
+        }
+        // The same head without the mark keeps four more columns.
+        let rows = layout_rows(&doc, 120, false, 0, None, true).0;
+        let texts = row_texts(rows);
+        assert!(!texts[0].ends_with(" new"), "no mark, got {:?}", texts[0]);
+        assert!(
+            texts[0].contains("+4 lines"),
+            "the count reads unmarked too, got {:?}",
+            texts[0]
+        );
     }
 
     #[test]

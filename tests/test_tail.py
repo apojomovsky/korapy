@@ -403,13 +403,15 @@ class RenderKinds(unittest.TestCase):
     """Structured peek rows: every line carries its kind (ticket 1771)."""
 
     def test_muse_text_reads_says(self):
-        for payload_type, key in (
-            ("run.lifecycle.started", "prompt"),
-            ("run.terminal.completed", "text"),
-        ):
-            with self.subTest(payload_type=payload_type):
-                line = mline(payload_type, {key: "hello"})
-                self.assertEqual(tail.render_kinds(line), [(tail.SAYS, "hello")])
+        line = mline("run.terminal.completed", {"text": "hello"})
+        self.assertEqual(tail.render_kinds(line), [(tail.SAYS, "hello")])
+
+    def test_a_started_run_reads_prompt_never_says(self):
+        line = mline("run.lifecycle.started", {"prompt": "Do the thing."})
+        self.assertEqual(tail.render_kinds(line), [(tail.PROMPT, "Do the thing.")])
+        for payload in ({}, {"prompt": "  "}, {"prompt": None}, {"prompt": 5}):
+            with self.subTest(payload=payload):
+                self.assertEqual(tail.render_kinds(mline("run.lifecycle.started", payload)), [])
 
     def test_tool_result_heads_the_tool_name_with_the_first_line(self):
         line = mline(
@@ -567,9 +569,31 @@ class RenderWrapperResult(unittest.TestCase):
         self.assertEqual(tail.render(line), [])
         self.assertEqual(tail.render_kinds(line), [])
 
-    def test_result_without_facts_is_not_a_result_yet(self):
+    def test_a_result_without_facts_shows_as_a_result_row(self):
         line = mline("tool.result", {"text": "orphan output"})
-        self.assertEqual(tail.render_kinds(line), [])
+        self.assertEqual(tail.render_kinds(line), [(tail.RESULT, "orphan output")])
+
+    def test_a_fact_less_wrapper_heads_its_command_as_a_result(self):
+        line = mline("tool.result", {"text": wrapper(command="make check", output="ok\n")})
+        rows = tail.render_kinds(line)
+        self.assertEqual(rows, [(tail.RESULT, "make check"), (tail.RESULT, "ok")])
+
+    def test_a_fact_less_record_without_a_target_shows_nothing(self):
+        for payload in ({}, {"text": "  \n "}, {"text": None}):
+            with self.subTest(payload=payload):
+                self.assertEqual(tail.render_kinds(mline("tool.result", payload)), [])
+
+    def test_a_multi_line_json_blob_is_no_target(self):
+        text = json.dumps({"task_id": "task-1", "verdict": ["big"]}, indent=2)
+        self.assertGreater(len(text.splitlines()), 1)
+        rows = self.kinds(text)
+        self.assertEqual(rows, [("bash", "-> bash | success")])
+
+    def test_a_single_line_json_summary_still_heads(self):
+        text = json.dumps({"items": 7, "ok": True, "revision": 2})
+        self.assertEqual(text.splitlines(), [text])
+        rows = self.kinds(text)
+        self.assertEqual(rows, [("bash", text)])
 
     def test_omp_call_reads_the_tool_name_with_args_as_target(self):
         row = {

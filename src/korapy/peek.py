@@ -182,14 +182,14 @@ def _stamp_of(entry):
 def cap_text(kind, text):
     """One peek row's text capped for its kind (pure).
 
-    The agent's own words wrap in the pane instead of cutting, so
-    they keep the tail's wider message width, cut on a word boundary
-    with the shared marker; every other row keeps the line width, so
-    a tool target still heads a single row. Either cap bounds bytes
-    too (a few kilobytes at most), so a pathological paste cannot
-    blow the pane.
+    The agent's own words and the run prompt wrap in the pane instead
+    of cutting, so they keep the tail's wider message width, cut on a
+    word boundary with the shared marker; every other row keeps the
+    line width, so a tool target still heads a single row. Either cap
+    bounds bytes too (a few kilobytes at most), so a pathological
+    paste cannot blow the pane.
     """
-    if kind == runtime_tail.SAYS:
+    if kind in (runtime_tail.SAYS, runtime_tail.PROMPT):
         return runtime_tail.says_line(text)
     return text[:LINE_WIDTH]
 
@@ -311,11 +311,11 @@ def _entry_groups(data):
     Only complete lines render (a line the agent is still writing
     waits for its newline, the tail's own rule), each through the
     tail's kind renderer so tool calls and results shorten identically.
-    Every row carries its kind: `says` for the agent's words, the
-    tool's own name for a tool call or result (or `error` for a failing
-    outcome) with the one-line target heading its output lines, and
-    `unknown` only for a genuinely unparseable line, with the reason as
-    its text. Consecutive streamed text fragments (muse
+    Every row carries its kind: `says` for the agent's words, `prompt`
+    for the run header, the tool's own name for a tool call or result
+    (or `error` for a failing outcome) with the one-line target heading
+    its output lines, and `unknown` only for a genuinely unparseable
+    line, with the reason as its text. Consecutive streamed text fragments (muse
     `run.output.delta` records) join into one `says` row per maximal
     run: showing each fragment alone would flood the bounded peek with
     one row per fragment. A run ends at the next rendered row; skipped

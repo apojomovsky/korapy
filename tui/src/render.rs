@@ -105,9 +105,14 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
+/// The snapshot activity phrase for the screen: the missing word
+/// reads as the empty dot, never as text. The server sends the bare
+/// `unknown` word when a row carries no activity yet (a just-started
+/// agent); rendering it would invent a phrase the agent never wrote,
+/// so it reads exactly like a missing one.
 pub fn activity_text(activity: Option<&str>, ascii: bool) -> String {
     let text = clean(activity.unwrap_or(""));
-    if text.trim().is_empty() {
+    if text.trim().is_empty() || text.trim() == crate::words::UNKNOWN_WORD {
         if ascii {
             crate::table::to_ascii(crate::words::EMPTY_AGE)
         } else {
@@ -562,9 +567,13 @@ pub fn truncation_mark(ascii: bool) -> char {
 
 /// Truncate a line to a column width, marking the cut with the shared
 /// marker. Widths count display columns, not characters: wide text is
-/// cut by what the terminal shows, so two CJK columns count two.
+/// cut by what the terminal shows, so two CJK columns count two. The
+/// cut lands on an extended grapheme cluster boundary (a flag pair, a
+/// joiner sequence or a base with its marks keeps or drops whole),
+/// like the table cut, so a tight cut never orphans half a cluster.
 pub fn truncate_line(line: &str, width: u16, ascii: bool) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
     if width == 0 {
         return String::new();
     }
@@ -574,13 +583,13 @@ pub fn truncate_line(line: &str, width: u16, ascii: bool) -> String {
     let mark = truncation_mark(ascii);
     let mut out = String::new();
     let mut taken = 0usize;
-    for ch in line.chars() {
-        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if taken + char_width > width as usize - 1 {
+    for cluster in line.graphemes(true) {
+        let cluster_width = UnicodeWidthStr::width(cluster);
+        if taken + cluster_width > width as usize - 1 {
             break;
         }
-        out.push(ch);
-        taken += char_width;
+        out.push_str(cluster);
+        taken += cluster_width;
     }
     out.push(mark);
     out
@@ -3112,6 +3121,56 @@ mod tests {
         assert_eq!(truncate_line("abcdef", 0, false), "");
     }
 
+    #[test]
+    fn a_cut_lands_on_grapheme_cluster_boundaries() {
+        // Ticket 1790: a tight cut keeps or drops whole extended
+        // grapheme clusters (a flag pair, a joiner family, a base
+        // with its mark), so the marker never follows half a flag or
+        // a bare base, and the kept content packs the width tight: the
+        // next cluster would overfill it.
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+        let samples = [
+            "ab\u{1F1FA}\u{1F1F8}cd",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} family",
+            "\u{1F44B}\u{1F3FD} hi",
+            "a\u{26A0}\u{FE0F}b",
+            "ae\u{301}b",
+        ];
+        for sample in samples {
+            let clusters: Vec<&str> = sample.graphemes(true).collect();
+            assert!(
+                clusters.len() < sample.chars().count(),
+                "{sample:?} needs a multi-character cluster to cut through"
+            );
+            let width = UnicodeWidthStr::width(sample);
+            for max in 1..=width {
+                let kept = truncate_line(sample, max as u16, false);
+                if width <= max {
+                    assert_eq!(kept.as_str(), sample, "a fit is untouched");
+                    continue;
+                }
+                assert!(kept.ends_with('\u{2026}'), "{sample:?} max {max}");
+                let content = kept.strip_suffix('\u{2026}').unwrap();
+                let mut prefix = String::new();
+                for cluster in &clusters {
+                    if prefix.as_str() == content {
+                        break;
+                    }
+                    prefix.push_str(cluster);
+                }
+                assert_eq!(prefix.as_str(), content, "whole clusters only");
+                let next = clusters.get(prefix.graphemes(true).count()).copied();
+                if let Some(next) = next {
+                    assert!(
+                        UnicodeWidthStr::width(content) + UnicodeWidthStr::width(next) > max - 1,
+                        "the cut packs tight at max {max} for {sample:?}"
+                    );
+                }
+            }
+        }
+    }
+
     fn backend(width: u16, height: u16) -> Terminal<TestBackend> {
         Terminal::new(TestBackend::new(width, height)).unwrap()
     }
@@ -3404,6 +3463,27 @@ mod tests {
         assert_eq!(activity_text(Some("   "), false), crate::words::EMPTY_AGE);
     }
 
+    #[test]
+    fn the_missing_activity_word_reads_empty_never_as_text() {
+        // Ticket 1790: the server sends the bare `unknown` word when
+        // a row carries no activity yet (a just-started agent). The
+        // peek title and the doing line read the empty dot for it,
+        // never the word, in both glyph sets.
+        assert_eq!(
+            activity_text(Some(crate::words::UNKNOWN_WORD), false),
+            crate::words::EMPTY_AGE
+        );
+        assert_eq!(
+            activity_text(Some(crate::words::UNKNOWN_WORD), true),
+            crate::table::to_ascii(crate::words::EMPTY_AGE)
+        );
+        // A phrase merely containing the word still reads whole.
+        assert_eq!(
+            activity_text(Some("unknown territory ahead"), false),
+            "unknown territory ahead"
+        );
+    }
+
     /// A synthetic home directory path, built never literal: the
     /// staged-line scan refuses a home-dir line with a user name in
     /// it, even a generic one. Each piece alone is scan-clean; only
@@ -3570,18 +3650,21 @@ mod tests {
 
     /// The screen fixture's peek lines: the entry-bounded document
     /// the serve reader answers for the captured real stream in
-    /// `tests/fixtures/real-muse-stream.jsonl` (two says paragraphs
-    /// around a collapsed bash result, a collapsed read result, a
-    /// failing bash result kept whole as the newest multi-row entry,
-    /// and the closing messages), transcribed with their stamps so
-    /// the pane folds them exactly like the serve document.
+    /// `tests/fixtures/real-muse-stream.jsonl` (two prompts around
+    /// says paragraphs, a fact-less background result, a collapsed
+    /// bash result, a collapsed read result, a failing bash result
+    /// kept whole as the newest multi-row entry, and the closing
+    /// message), transcribed with their stamps so the pane folds
+    /// them exactly like the serve document.
     fn peek_screen_lines() -> Vec<crate::model::PeekLine> {
         vec![
             peek_line(
                 "2026-12-02T09:24:03.096335-03:00",
-                "says",
+                "prompt",
                 "Fix the login bug.",
             ),
+            peek_line("2026-12-02T09:29:11.791545-03:00", "result", "make check"),
+            peek_line("2026-12-02T09:29:11.791545-03:00", "result", "+8 lines"),
             peek_line(
                 "2026-12-02T09:29:17.879797-03:00",
                 "says",
@@ -3615,11 +3698,11 @@ mod tests {
                 "says",
                 "Waiting on the suite result before diagnosing the post-merge failure.",
             ),
-            peek_line("2026-12-02T09:31:43.284606-03:00", "says", "Continue."),
+            peek_line("2026-12-02T09:31:43.284606-03:00", "prompt", "Continue."),
             peek_line(
-                "2026-12-02T09:36:54.005597-03:00",
+                "2026-12-02T09:36:54.006916-03:00",
                 "says",
-                "Gate rerun underway; will continue to `pre-pr-check` and the PR once it reports green.",
+                "Gate rerun underway on the merged tree; its result will wake this session. Then the takeoff ritual, the review round, and the PR once every gate stays green on both interpreters, with the full log kept for the record.",
             ),
         ]
     }

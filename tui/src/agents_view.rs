@@ -211,7 +211,8 @@ pub struct AgentLine {
     /// The last activity note (may be empty): the server's
     /// `activity` phrase only, never the raw `doing` word (a path
     /// or credential could ride there). Empty until the server
-    /// sends the phrase.
+    /// sends the phrase; the server's missing word reads empty
+    /// too, never as text.
     pub doing: String,
     /// The ticket title (may be empty).
     pub title: String,
@@ -262,7 +263,7 @@ pub fn build_lines(snapshot: &Snapshot) -> Vec<AgentLine> {
                 doing: crate::render::clean(
                     row.activity
                         .as_deref()
-                        .filter(|text| !text.is_empty())
+                        .filter(|text| !text.is_empty() && *text != words::UNKNOWN_WORD)
                         .unwrap_or(""),
                 ),
                 title: crate::render::clean(row.title.as_deref().unwrap_or("")),
@@ -2024,6 +2025,28 @@ mod tests {
             "no activity anywhere hides the DOING column, got {:?}",
             shown_columns(140, &rows)
         );
+    }
+
+    #[test]
+    fn the_missing_activity_word_reads_empty_on_the_table() {
+        // Ticket 1790: a just-started agent carries the server's bare
+        // missing-activity word. The table reads it as no phrase (the
+        // cell marker, the foot detail line, never the word).
+        let mut row = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        row.doing = Some("/tmp/work/repo-a".to_string());
+        row.activity = Some(crate::words::UNKNOWN_WORD.to_string());
+        let doc = doc_with(vec![row], 1000.0);
+        let (rows, _) = visible_lines(&doc, SortKey::Running, false, true);
+        assert_eq!(rows[0].doing, "", "the missing word never reaches the row");
+        assert_eq!(ColumnId::Doing.cell(&rows[0], false), "·");
+        let detail = detail_line(Some(&rows[0]), Some(1000.0), false).expect("a live row details");
+        assert!(
+            detail.starts_with("doing · "),
+            "the detail line dots the miss, got {detail:?}"
+        );
+        assert!(!detail.contains("unknown"), "no miss word, got {detail:?}");
     }
 
     #[test]

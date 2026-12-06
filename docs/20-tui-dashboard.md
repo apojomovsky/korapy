@@ -430,9 +430,10 @@ The peek document is `{peek: {state, lines, truncated}}`
 the newest 40 entries from the end of the newest session file of
 the ticket and role, each line `{at, kind, text}` with the entry's
 local-offset stamp (`--:--:--` when the entry carries no time), its
-kind (`says`, a tool name for a tool call or result, `error` for a
-failing result, or `unknown` for a diagnosed-unparseable record;
-older servers send `result` for a result) and the one-line text.
+kind (`says`, `prompt` for the run header, a tool name for a tool
+call or result, `error` for a failing result, or `unknown` for a
+diagnosed-unparseable record; older servers send `result` for a
+result) and the one-line text.
 The read starts at 32 KiB and quadruples toward 40 rendered
 entries, never past 1 MiB. Streamed text fragments join into one
 `says` line per message, and a run's terminal echo drops whenever
