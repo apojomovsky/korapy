@@ -1,16 +1,18 @@
-"""The TUI spawns at most one subprocess binary (docs/20, section 6 rule 10).
+"""The TUI spawns at most two subprocess binaries (docs/20, section 6 rule 10).
 
 `y` inside tmux pipes the shown URL into ``tmux load-buffer -w -``
 (a ``load-buffer`` success then reads ``tmux show-options -gv
-set-clipboard``); ``tmux`` is the one subprocess binary the TUI
-runs. This test scans ``tui/src`` for process spawns and pins the
-allowlist: exactly ``tmux`` with exactly those two argv forms,
-argv only (never a shell string), with the child's stdin closed
-and its exit read on a bounded wait. It also pins the doc
-freshness the ticket requires: the design names the exception,
-and the TUI README names how copying works with the two tmux
-settings that matter. Reading the tree touches nothing outside
-it.
+set-clipboard``); the answer flow runs ``korapy answer`` with its
+argv (and the ``resume`` nudge with its argv) through its own seam.
+This test scans ``tui/src`` for process spawns and pins the
+allowlist: exactly ``tmux`` with exactly those two argv forms
+behind the clipboard seam, and exactly ``korapy`` behind the
+answer seam, each argv only (never a shell string), with the
+child's stdin closed and its exit read on a bounded wait. It also
+pins the doc freshness the ticket requires: the design names both
+exceptions, and the TUI README names how copying works with the
+two tmux settings that matter. Reading the tree touches nothing
+outside it.
 """
 
 import re
@@ -28,7 +30,7 @@ def rust_sources():
 
 
 class TuiSpawnAllowlist(unittest.TestCase):
-    """`tmux load-buffer` is the one subprocess, and nothing else."""
+    """`tmux load-buffer` and `korapy answer` are the two subprocesses, and nothing else."""
 
     def test_only_tmux_load_buffer_spawns(self):
         # The seam takes its program as a parameter (so the
@@ -37,16 +39,16 @@ class TuiSpawnAllowlist(unittest.TestCase):
         # site and prove both call sites pass the tmux literal.
         for path in rust_sources():
             text = path.read_text(encoding="utf-8")
-            if path.name == "clipboard.rs":
+            if path.name in ("clipboard.rs", "answer_run.rs"):
                 self.assertEqual(
                     text.count("Command::new("),
                     1,
-                    "the clipboard seam spawns behind exactly one site",
+                    f"the {path.name} seam spawns behind exactly one site",
                 )
                 self.assertIn(
                     "Command::new(program)",
                     text,
-                    "the one site runs its program parameter, argv only",
+                    f"the one {path.name} site runs its program parameter, argv only",
                 )
             else:
                 self.assertNotIn(
@@ -59,6 +61,12 @@ class TuiSpawnAllowlist(unittest.TestCase):
             clip.count('run_tmux("tmux",'),
             2,
             "both seam call sites (load-buffer, show-options) pass the tmux literal",
+        )
+        answer = (SRC / "answer_run.rs").read_text(encoding="utf-8")
+        self.assertEqual(
+            answer.count('run_korapy("korapy",'),
+            2,
+            "both answer seam call sites (answer, nudge) pass the korapy literal",
         )
 
     def test_load_buffer_argv_is_exact_and_shell_free(self):
@@ -93,28 +101,32 @@ class TuiSpawnAllowlist(unittest.TestCase):
         # The seam runs `Command::new(program)`, so a second
         # `Command::new(` with a smuggled binary would pass a
         # literal scan while spawning anything. The pin above
-        # already counts exactly one site; this test proves the
-        # seam itself is private and only ever fed the tmux
+        # already counts exactly one site per seam; this test proves
+        # each seam itself is private and only ever fed its own
         # literal, so the parameter cannot carry another binary.
-        text = (SRC / "clipboard.rs").read_text(encoding="utf-8")
-        stripped = text.replace("Command::new(program)", "ALLOWLISTED_SPAWN", 1)
-        self.assertNotIn(
-            "Command::new(",
-            stripped,
-            "clipboard.rs builds no other command: a dynamic binary would evade the parameter pin",
-        )
-        self.assertNotIn(
-            "pub fn run_tmux(",
-            text,
-            "the seam runner stays private: only the two tmux-fed wrappers reach it",
-        )
+        for name, runner, fed in (
+            ("clipboard.rs", "pub fn run_tmux(", "tmux"),
+            ("answer_run.rs", "pub fn run_korapy(", "korapy"),
+        ):
+            text = (SRC / name).read_text(encoding="utf-8")
+            stripped = text.replace("Command::new(program)", "ALLOWLISTED_SPAWN", 1)
+            self.assertNotIn(
+                "Command::new(",
+                stripped,
+                f"{name} builds no other command: a dynamic binary would evade the parameter pin",
+            )
+            self.assertNotIn(
+                runner,
+                text,
+                f"the {name} seam runner stays private: only the two {fed}-fed wrappers reach it",
+            )
 
     def test_no_other_spawn_api_reaches_a_process(self):
         for path in rust_sources():
             text = path.read_text(encoding="utf-8")
-            if path.name == "clipboard.rs":
-                # The one allowed spawn, already pinned to its
-                # program parameter and argv above, leaves the
+            if path.name in ("clipboard.rs", "answer_run.rs"):
+                # The allowed spawns, already pinned to their
+                # program parameters and argv above, leave the
                 # scan: anything else built on process::Command
                 # still fails here.
                 text = text.replace("Command::new(program)", "ALLOWLISTED_SPAWN", 1)
@@ -158,6 +170,41 @@ class TuiSpawnAllowlist(unittest.TestCase):
             "tui/src/clipboard.rs",
             "set-clipboard",
             "The one exception to read-only",
+        ):
+            self.assertIn(phrase, text, f"docs/20 names {phrase!r}")
+
+    def test_the_answer_seam_is_argv_only_with_a_bounded_wait(self):
+        text = (SRC / "answer_run.rs").read_text(encoding="utf-8")
+        for snippet in ("Stdio::null()", "try_wait()", ".kill()", ".wait()"):
+            self.assertIn(
+                snippet,
+                text,
+                f"the answer seam closes stdin and reads the exit on a bounded wait ({snippet})",
+            )
+        for shell in ('"sh"', '"bash"', '"-c"', "shell("):
+            self.assertNotIn(
+                shell,
+                text,
+                f"the answer seam never builds a shell string ({shell})",
+            )
+        self.assertIn(
+            ".args(",
+            text,
+            "the wrappers run their argv, never a joined command",
+        )
+
+    def test_the_design_names_the_answer_exception_with_its_seam(self):
+        text = DOC.read_text(encoding="utf-8")
+        for phrase in (
+            "korapy answer",
+            "korapy resume",
+            "tui/src/answer_run.rs",
+            "AnswerDone",
+            "NudgeDone",
+            "250 ms",
+            "tui-drafts",
+            "0600",
+            "The second exception to read-only",
         ):
             self.assertIn(phrase, text, f"docs/20 names {phrase!r}")
 

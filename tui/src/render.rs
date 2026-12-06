@@ -843,13 +843,33 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
         title = format!("{title} ({})", words::SAVED_MARK);
     }
     let tabs = popup_tabs(pop.tab, ascii);
-    // The Enter verb names what Enter does: the agent view where it
-    // opens it (an agent popup, or a merged decision naming its row),
-    // the option choice everywhere else.
-    let opens_agent = pop.kind == popup::PopupKind::Agent
-        || (pop.kind == popup::PopupKind::Decision && pop.agent_id.is_some());
-    let keys = if opens_agent {
+    // The Enter verb names what Enter does here: the agent view on
+    // an agent popup; on a Decision the rows choose, the confirm
+    // line sends, the box confirms and the risky screen never
+    // sends. The generic popup keeps its shipped line.
+    let keys = if pop.kind == popup::PopupKind::Agent {
         "Enter open agent  y yank  Esc back  q close  ? help".to_string()
+    } else if pop.kind == popup::PopupKind::Decision {
+        match &pop.answer_mode {
+            popup::AnswerMode::Confirm { .. } => {
+                "Enter send  m note  Esc back  y yank  q close  ? help".to_string()
+            }
+            popup::AnswerMode::ConfirmTyped { .. } => {
+                "Enter send  Esc back  y yank  q close  ? help".to_string()
+            }
+            popup::AnswerMode::ConfirmRisky { .. } => {
+                "y yank command  Esc back  q close  ? help".to_string()
+            }
+            popup::AnswerMode::Edit { target } => match target {
+                popup::EditTarget::Note { .. } => {
+                    "Enter keep  Esc back  q close  ? help".to_string()
+                }
+                _ => "Enter confirm  Esc keep draft  q close  ? help".to_string(),
+            },
+            popup::AnswerMode::Pick => {
+                "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help".to_string()
+            }
+        }
     } else {
         "Enter choose  y yank  Esc back  q close  ? help".to_string()
     };
@@ -1274,7 +1294,7 @@ fn popup_body(
             }
         }
         popup::PopupTab::Summary => {
-            let (body, pinned) = popup_summary(app, ascii);
+            let (body, pinned) = popup_summary(app, ascii, term_w);
             (plain(body), plain(pinned))
         }
     }
@@ -1390,7 +1410,7 @@ fn agent_fact_lines(
 /// The Summary tab: scrollable facts plus the pinned footer
 /// (options, confirm line and URL stay pinned with the more-lines
 /// marker above them).
-fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
+fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<String>) {
     let pop = match app.popup.as_ref() {
         Some(pop) => pop,
         None => return (Vec::new(), Vec::new()),
@@ -1414,52 +1434,167 @@ fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
     let mut pinned = Vec::new();
     if pop.kind == popup::PopupKind::Decision {
         if let Some(item) = item.as_ref() {
-            let title = clean(item.title.as_deref().unwrap_or(""));
-            if !title.is_empty() {
-                body.push(format!("Title: {title}"));
-            }
-            let project = clean(item.project.as_deref().unwrap_or(""));
-            if !project.is_empty() {
-                body.push(format!("Project: {project}"));
-            }
-            body.push(format!(
-                "Waiting: {}",
-                crate::home::format_age(item.since, now)
-            ));
-            body.push(format!("Label: {}", words::NEEDS_DECISION_LABEL));
-            // Split before cleaning: `clean` strips control bytes
-            // including newlines, so cleaning first would glue the
-            // question into one wrapped blob.
-            let why_raw = item.why.as_deref().unwrap_or("");
-            if !why_raw.is_empty() {
+            let reference = clean(item.ref_.as_deref().unwrap_or(""));
+            // The risky confirm screen replaces the question: it
+            // prints why (the verb's `--confirm` reason) and the
+            // exact command to run elsewhere. The dashboard never
+            // sends `--confirm` on its own.
+            if let popup::AnswerMode::ConfirmRisky {
+                labels,
+                option,
+                message,
+                discuss,
+            } = &pop.answer_mode
+            {
+                body.push(words::risky_confirm_title(&labels.join(", ")));
                 body.push(String::new());
-                for line in why_raw.lines() {
-                    body.push(clean(line));
+                body.push(words::RISKY_CONFIRM_BODY.to_string());
+                let pending = match (option, message.as_deref(), discuss) {
+                    (Some(number), _, _) => format!("option {number}"),
+                    (None, Some(_), true) => "a question".to_string(),
+                    (None, Some(_), false) => "a typed answer".to_string(),
+                    (None, None, _) => "an answer".to_string(),
+                };
+                body.push(format!("Pending: {pending} on {reference}"));
+                let argv = crate::answer_run::answer_argv(
+                    item.ref_.as_deref().unwrap_or(""),
+                    *option,
+                    message.as_deref(),
+                    *discuss,
+                )
+                .map(|mut argv| {
+                    argv.push("--confirm".to_string());
+                    argv
+                })
+                .unwrap_or_else(|| {
+                    vec![
+                        "answer".to_string(),
+                        reference.clone(),
+                        "--confirm".to_string(),
+                    ]
+                });
+                body.push(crate::answer_run::display_command(&argv));
+                body.push(String::new());
+                body.push("Esc back y yank the command".to_string());
+                pinned.append(&mut popup_url_lines(item, &app.server_addr));
+            } else if let popup::AnswerMode::Edit { target } = &pop.answer_mode {
+                // The text box: the title, the kept-draft line when
+                // the last open restored one, the typed lines and
+                // the confirm hint. Lines split before cleaning so a
+                // multi-line draft keeps its rows. The note box
+                // names its option and keeps no draft.
+                let (title, hint) = match target {
+                    popup::EditTarget::Discuss => {
+                        (words::DISCUSS_TITLE.to_string(), words::ANSWER_BOX_HINT)
+                    }
+                    popup::EditTarget::Own => {
+                        (words::OWN_TITLE.to_string(), words::ANSWER_BOX_HINT)
+                    }
+                    popup::EditTarget::Note { number } => {
+                        (words::note_title(*number), words::NOTE_BOX_HINT)
+                    }
+                };
+                body.push(title);
+                if pop.draft_restored {
+                    body.push(words::DRAFT_RESTORED.to_string());
                 }
-            }
-            let mut url_lines = popup_url_lines(item, &app.server_addr);
-            for (i, opt) in item.options.iter().enumerate() {
-                let text = clean(opt.text.as_deref().unwrap_or(""));
-                pinned.push(popup::option_line(
-                    i + 1,
-                    &text,
-                    opt.recommended == Some(true),
-                    ascii,
-                ));
-            }
-            if !item.options.is_empty() {
-                pinned.push(popup::OTHER_LINE.to_string());
-            }
-            pinned.append(&mut url_lines);
-            // A Decision with a live agent row merges both: the
-            // agent facts read under the question, and `Enter`
-            // opens the full agent view like an Agent popup. The
-            // decision title above already names the ticket, so the
-            // block reads without it.
-            if let Some(row) = agent_row.as_ref() {
                 body.push(String::new());
-                body.extend(agent_fact_lines(app, row, now, None));
-                pinned.push("Enter opens the full agent view".to_string());
+                if pop.answer_text.is_empty() {
+                    body.push(String::new());
+                } else {
+                    for line in pop.answer_text.split('\n') {
+                        body.push(clean(line));
+                    }
+                }
+                body.push(String::new());
+                body.push(hint.to_string());
+                pinned.extend(decision_answer_rows(
+                    item,
+                    ascii,
+                    Some(answer_row_max(term_w)),
+                ));
+                pinned.append(&mut popup_url_lines(item, &app.server_addr));
+            } else {
+                let title = clean(item.title.as_deref().unwrap_or(""));
+                if !title.is_empty() {
+                    body.push(format!("Title: {title}"));
+                }
+                let project = clean(item.project.as_deref().unwrap_or(""));
+                if !project.is_empty() {
+                    body.push(format!("Project: {project}"));
+                }
+                body.push(format!(
+                    "Waiting: {}",
+                    crate::home::format_age(item.since, now)
+                ));
+                body.push(format!("Label: {}", words::NEEDS_DECISION_LABEL));
+                // Split before cleaning: `clean` strips control bytes
+                // including newlines, so cleaning first would glue the
+                // question into one wrapped blob.
+                let why_raw = item.why.as_deref().unwrap_or("");
+                if !why_raw.is_empty() {
+                    body.push(String::new());
+                    for line in why_raw.lines() {
+                        body.push(clean(line));
+                    }
+                }
+                // Whether anything will act on the answer: the loop
+                // resumes a live agent row, a coordinator reads a
+                // configured project, and nothing watches a repo
+                // with no configured project.
+                body.push(String::new());
+                body.push(
+                    popup::watcher_word(agent_row.as_ref().is_some(), item.project.as_deref())
+                        .to_string(),
+                );
+                pinned.extend(decision_answer_rows(
+                    item,
+                    ascii,
+                    Some(answer_row_max(term_w)),
+                ));
+                // The confirm line pins under the rows while one
+                // reads; `Enter` sends through `korapy answer`,
+                // `m` opens the note box, `Esc` steps back to the
+                // rows. The typed confirm echoes the first line of
+                // the text being sent.
+                match &pop.answer_mode {
+                    popup::AnswerMode::Confirm { number, note } => {
+                        pinned.push(words::answer_confirm_line(
+                            &reference,
+                            *number,
+                            note.as_deref(),
+                        ));
+                    }
+                    popup::AnswerMode::ConfirmTyped { discuss } => {
+                        let first = pop.answer_text.lines().next().unwrap_or("");
+                        if *discuss {
+                            pinned.push(words::question_send_confirm_line(&reference, first));
+                        } else {
+                            pinned.push(words::answer_send_confirm_line(&reference, first));
+                        }
+                    }
+                    _ => {}
+                }
+                // While a post is in flight the screen says so
+                // instead of sitting on the stale confirm line: the
+                // send runs on a worker thread and the fold reports
+                // it.
+                if app.answer_inflight.as_ref().is_some_and(|pending| {
+                    item.ref_
+                        .as_deref()
+                        .is_some_and(|shown| shown == pending.reference)
+                }) {
+                    pinned.push(words::ANSWER_SENDING.to_string());
+                }
+                pinned.append(&mut popup_url_lines(item, &app.server_addr));
+                // A Decision with a live agent row merges both: the
+                // agent facts read under the question. The decision
+                // title above already names the ticket, so the block
+                // reads without it.
+                if let Some(row) = agent_row.as_ref() {
+                    body.push(String::new());
+                    body.extend(agent_fact_lines(app, row, now, None));
+                }
             }
         }
     } else if pop.kind == popup::PopupKind::Agent {
@@ -1566,6 +1701,48 @@ fn popup_summary(app: &App, ascii: bool) -> (Vec<String>, Vec<String>) {
         pinned.append(&mut popup_url_lines(item, &app.server_addr));
     }
     (body, pinned)
+}
+
+/// The box inner width for the answer rows: the popup module
+/// alone sizes the box, so the rows fit what the draw path paints
+/// instead of recomputing it.
+fn answer_row_max(term_w: usize) -> usize {
+    popup::popup_width(term_w).saturating_sub(2).max(1)
+}
+
+/// The pinned answer rows for a Decision: every sent option number
+/// first (the recommended one marked), then the discuss and
+/// own-answer rows. Written numbers past `9` list with no key word:
+/// arrows and `Enter` still reach them. A boxed `max` shortens the
+/// option text first, never the recommended mark; the plain print
+/// keeps the full lines.
+fn decision_answer_rows(
+    item: &crate::model::NeedsYouItem,
+    ascii: bool,
+    max: Option<usize>,
+) -> Vec<String> {
+    let numbers = popup::decision_option_numbers(item);
+    let mut rows = Vec::new();
+    for row in popup::answer_rows(&numbers) {
+        let (text, recommended) = match row {
+            popup::AnswerRow::Option { number } => {
+                let found = item
+                    .options
+                    .iter()
+                    .find(|opt| opt.number == Some(number as i64));
+                (
+                    found.and_then(|opt| opt.text.clone()).unwrap_or_default(),
+                    found.is_some_and(|opt| opt.recommended == Some(true)),
+                )
+            }
+            _ => (String::new(), false),
+        };
+        rows.push(match max {
+            Some(width) => popup::fit_answer_row_line(&row, &text, recommended, ascii, width),
+            None => popup::answer_row_line(&row, &text, recommended, ascii),
+        });
+    }
+    rows
 }
 
 /// The pinned URL lines for a popup: the server-sent ticket URL
@@ -2322,16 +2499,12 @@ fn draw_popup_overlay(
             }
             style
         };
-        let is_option_row =
+        let is_answer_row =
             pop.kind == popup::PopupKind::Decision && pop.tab == popup::PopupTab::Summary && !help;
-        let option_total = if is_option_row {
+        let option_total = if is_answer_row {
             pinned
                 .iter()
-                .take_while(|line| {
-                    line.text.starts_with(|ch: char| ch.is_ascii_digit())
-                        || line.text == popup::OTHER_LINE
-                })
-                .filter(|line| line.text.starts_with(|ch: char| ch.is_ascii_digit()))
+                .take_while(|line| line.text.starts_with(|ch: char| ch.is_ascii_digit()))
                 .count()
         } else {
             0
@@ -2340,14 +2513,22 @@ fn draw_popup_overlay(
             if py >= iy + ih {
                 break;
             }
-            let selected = is_option_row && index == pop.option_idx;
+            // The selection bar marks the picked row while it is
+            // picked (rows or the confirm line): the box and the
+            // risky screen carry their own focus instead.
+            let selected = is_answer_row
+                && index == pop.option_idx
+                && matches!(
+                    pop.answer_mode,
+                    popup::AnswerMode::Pick | popup::AnswerMode::Confirm { .. }
+                );
             let style = if selected { selected_style } else { body_style };
             // The recommended mark spans the option rows only (never
-            // the `Other` line or the URLs); help rows paint their
-            // own spans instead.
+            // the discuss/own-answer rows or the URLs); help rows
+            // paint their own spans instead.
             let spans = if help {
                 boxed_help_spans(&line.text, ascii, line.key_row)
-            } else if is_option_row && index < option_total {
+            } else if is_answer_row && index < option_total {
                 recommended_span(&line.text, ascii)
             } else {
                 Vec::new()
@@ -2574,6 +2755,38 @@ pub fn plain_peek_lines(app: &App, ascii: bool) -> Vec<String> {
         .collect()
 }
 
+/// The `--plain choices <ref>` print: one decision's title, its
+/// numbered options with the recommended mark, the discuss and
+/// own-answer rows, and who would act on an answer. `None` when no
+/// listed decision carries the ref.
+pub fn plain_choices_lines(app: &App, ascii: bool, ref_: &str) -> Option<Vec<String>> {
+    let ascii = theme::resolve_ascii(ascii, app.ascii, app.auto_ascii);
+    let snapshot = app.snapshot.as_ref()?;
+    let item = crate::home::needs_items(snapshot)
+        .into_iter()
+        .find(|item| item.kind.as_deref() == Some("decision") && item.ref_.as_deref() == Some(ref_))
+        .cloned()?;
+    let mut lines = vec![format!("Decision {}", clean(ref_))];
+    let title = clean(item.title.as_deref().unwrap_or(""));
+    if !title.is_empty() {
+        lines.push(format!("Title: {title}"));
+    }
+    lines.extend(decision_answer_rows(&item, ascii, None));
+    let has_agent = app
+        .snapshot
+        .as_ref()
+        .and_then(|doc| match doc.agents.as_ref() {
+            Some(crate::model::Section::Data(rows)) => Some(rows.iter().any(|row| {
+                crate::home::ticket_ref(row) == *ref_
+                    && !matches!(row.status.as_deref(), Some("lost" | "failed" | "ended"))
+            })),
+            _ => None,
+        })
+        .unwrap_or(false);
+    lines.push(popup::watcher_word(has_agent, item.project.as_deref()).to_string());
+    Some(lines)
+}
+
 /// The `--plain agents` print: the Agents screen once as plain
 /// lines (the title words, the counts, the lowercase heads and one
 /// uncut row per agent; the footer sentence when the read is not
@@ -2772,11 +2985,43 @@ fn put_spans(
     paint_resolved(buffer, x, y, &cut, base, &resolved);
 }
 
+/// The search prompt spans: the kept position (`/q (3/9)`) reads in
+/// the text-2 tier, `no match` reads in err. A bare editing prompt
+/// (`/q`, `:buffer`) carries no span and reads plain.
+pub(crate) fn prompt_spans(line: &str) -> Vec<crate::table::ToneSpan> {
+    use crate::table::ToneSpan;
+    if let Some(pos) = line.find("(no matches)") {
+        let start = crate::table::display_width(&line[..pos]);
+        let end = start + crate::table::display_width("(no matches)");
+        return ToneSpan::of(start, end, crate::theme::Tone::Err)
+            .map(|span| vec![span])
+            .unwrap_or_default();
+    }
+    if line.ends_with(')') {
+        if let Some(pos) = line.rfind(" (") {
+            let start = crate::table::display_width(&line[..pos + 1]);
+            let end = crate::table::display_width(line);
+            if start < end {
+                return ToneSpan::of(start, end, crate::theme::Tone::Dim)
+                    .map(|span| vec![span])
+                    .unwrap_or_default();
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// One pane-row writer: the spanned writer plus the search highlight
-/// from the threaded query, styling every matched span in the warn
-/// tone reversed beside the cell styles (reversed and underlined
-/// under `NO_COLOR`, never colour alone). Rows are never hidden or
-/// re-sorted: a match only changes how the row draws.
+/// from the threaded query, styling every matched span as a badge in
+/// the warn tone reversed beside the cell styles (reversed and
+/// underlined under `NO_COLOR`, never colour alone). The caller
+/// passes the current-hit style (also underlined) for the row the
+/// cursor sits on, the plain badge style elsewhere. Rows are never
+/// hidden or re-sorted: a match only changes how the row draws.
+///
+/// The search prompt one row above the hint bar shows the kept
+/// position (`/q (3 of 9)`) in the text-2 tier or `no match` in err
+/// (see [`prompt_spans`]); the row writers here cover the body hits.
 #[allow(clippy::too_many_arguments)]
 fn put_row(
     buffer: &mut ratatui::buffer::Buffer,
@@ -2820,8 +3065,9 @@ fn put_row(
 /// bar pinned to the bottom row. Selection is a full-width reverse
 /// bar, never a `>` marker; the table title and the heavy underline
 /// carry the one focus rule, so focus is never colour alone. The `/`
-/// query highlights every matched span bold and reversed, so matches
-/// read without colour too.
+/// query highlights every matched span as a warn badge (reversed,
+/// the current hit also underlined), so matches read without
+/// colour too.
 #[allow(clippy::too_many_arguments)]
 fn draw_agents(
     frame: &mut ratatui::Frame<'_>,
@@ -2923,10 +3169,21 @@ fn draw_agents(
         if is_selected {
             style = palette.style(Tone::Text).add_modifier(Modifier::REVERSED);
         }
-        // A match reads bold and reversed in the row's own style,
-        // exactly as the ruled-ledger rework's shared writer
-        // expects; a search hit on a span paints over it.
-        let highlight = style.add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        // Every hit is a badge (warn + reverse, underlined under
+        // `NO_COLOR`); the selected row holds the current hit, so
+        // its badge is also underlined at every depth.
+        let highlight = {
+            let mut marked = palette.style(Tone::Warn).add_modifier(Modifier::REVERSED);
+            if palette.depth == theme::ColorDepth::None {
+                marked = marked.add_modifier(Modifier::UNDERLINED);
+            }
+            marked
+        };
+        let highlight = if is_selected {
+            highlight.add_modifier(Modifier::UNDERLINED)
+        } else {
+            highlight
+        };
         let spans: &[crate::table::ToneSpan] =
             fr.spans.get(index).map(Vec::as_slice).unwrap_or(&[]);
         put_row(
@@ -2960,7 +3217,21 @@ fn draw_agents(
         }
         if let Some(line) = prompt {
             if height > 1 {
-                put(buffer, 0, height - 2, line, width, text, ascii, height);
+                // The kept search position reads text-2, `no match`
+                // reads err; editing prompts read plain.
+                let spans = prompt_spans(line);
+                put_spans(
+                    buffer,
+                    0,
+                    height - 2,
+                    line,
+                    width,
+                    text,
+                    &spans,
+                    &|span| palette.style(span.tone),
+                    ascii,
+                    height,
+                );
             }
         }
         if let Some(line) = fr.lines.last() {
@@ -3011,8 +3282,9 @@ fn thin_frame_line(text: &str, ascii: bool) -> String {
 /// agent view (which reads `app.screen` here); the peek pane draws
 /// under the lists while open. A search or command prompt takes the
 /// row above the hint bar while open. The `/` query threads into the
-/// frame assembly and every matched span draws bold and reversed, so
-/// matches read without colour too. A runtime `:ascii` joins the flag
+/// frame assembly and every matched span draws as a warn badge
+/// (reversed, the current hit also underlined), so matches read
+/// without colour too. A runtime `:ascii` joins the flag
 /// and the automatic fallback here, so the redraw honors it at once.
 pub fn draw_home<B: Backend>(
     terminal: &mut Terminal<B>,
@@ -3204,12 +3476,30 @@ pub fn draw_home<B: Backend>(
                 })
                 .collect()
         };
+        // Every hit is a badge (warn + reverse, underlined under
+        // `NO_COLOR`); the row under the cursor is the current hit
+        // and its badge is also underlined at every depth.
         let highlight = {
             let mut marked = palette.style(Tone::Warn).add_modifier(Modifier::REVERSED);
             if palette.depth == theme::ColorDepth::None {
                 marked = marked.add_modifier(Modifier::UNDERLINED);
             }
             marked
+        };
+        let highlight_current = palette
+            .style(Tone::Warn)
+            .add_modifier(Modifier::REVERSED | Modifier::UNDERLINED);
+        // The row under the cursor holds the current hit while a
+        // query is kept: `n`/`N` move the cursor onto the hit, so the
+        // selected row is the current one and only its badge reads
+        // underlined.
+        let query_active = !fr.highlight.is_empty();
+        let hit_style = |selected: bool| {
+            if query_active && selected {
+                highlight_current
+            } else {
+                highlight
+            }
         };
         let mut y = 0u16;
         // Reserve the bottom rows for the candidates, the prompt and
@@ -3253,6 +3543,7 @@ pub fn draw_home<B: Backend>(
                     } else {
                         half.spans.clone()
                     };
+                    let current = half.selected && half.role == crate::home::LineRole::Row;
                     put_row(
                         buffer,
                         0,
@@ -3262,7 +3553,7 @@ pub fn draw_home<B: Backend>(
                         half_base(half),
                         &spans,
                         &|span| span_pick(half, span),
-                        highlight,
+                        hit_style(current),
                         &fr.highlight,
                         ascii,
                         height,
@@ -3275,6 +3566,7 @@ pub fn draw_home<B: Backend>(
                     } else {
                         left.spans.clone()
                     };
+                    let left_current = left.selected && left.role == crate::home::LineRole::Row;
                     put_row(
                         buffer,
                         0,
@@ -3284,7 +3576,7 @@ pub fn draw_home<B: Backend>(
                         half_base(left),
                         &left_spans,
                         &|span| span_pick(left, span),
-                        highlight,
+                        hit_style(left_current),
                         &fr.highlight,
                         ascii,
                         height,
@@ -3317,6 +3609,7 @@ pub fn draw_home<B: Backend>(
                             })
                         })
                         .collect();
+                    let right_current = right.selected && right.role == crate::home::LineRole::Row;
                     put_row(
                         buffer,
                         left_width,
@@ -3326,7 +3619,7 @@ pub fn draw_home<B: Backend>(
                         half_base(right),
                         &right_spans,
                         &|span| span_pick(right, span),
-                        highlight,
+                        hit_style(right_current),
                         &fr.highlight,
                         ascii,
                         height,
@@ -3345,7 +3638,21 @@ pub fn draw_home<B: Backend>(
             }
             if let Some(line) = &prompt {
                 if height > 1 {
-                    put(buffer, 0, height - 2, line, width, text, ascii, height);
+                    // The kept search position reads text-2, `no
+                    // match` reads err; editing prompts read plain.
+                    let spans = prompt_spans(line);
+                    put_spans(
+                        buffer,
+                        0,
+                        height - 2,
+                        line,
+                        width,
+                        text,
+                        &spans,
+                        &|span| palette.style(span.tone),
+                        ascii,
+                        height,
+                    );
                 }
             }
             // The hint bar: keys accent bold, labels text-2.
@@ -4665,6 +4972,9 @@ mod tests {
             agent_id: None,
             scroll: 0,
             option_idx: 0,
+            answer_mode: popup::AnswerMode::Pick,
+            answer_text: String::new(),
+            draft_restored: false,
             help_in_popup: false,
             gone_announced: false,
             log: Some(popup::LogState {
@@ -5240,6 +5550,214 @@ mod tests {
         check_screen(name, &out);
     }
 
+    /// One answer-flow state through the real draw path: drive the
+    /// popup with keys, fold answer events, and pin the buffer at a
+    /// size. Markers prove the five rows, the recommended mark, the
+    /// text box, the confirm line and screen, and the posted and
+    /// failed toasts read on screen.
+    #[allow(clippy::too_many_arguments)]
+    fn answer_screen(
+        width: u16,
+        height: u16,
+        risky: bool,
+        keys: &[&str],
+        answer: Option<crate::app::AnswerRunResult>,
+        name: &str,
+        markers: &[&str],
+    ) {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        let mut snapshot = fixture_snapshot();
+        if risky {
+            if let Some(crate::model::Section::Data(needs)) = snapshot.needs_you.as_mut() {
+                for item in &mut needs.items {
+                    if item.kind.as_deref() == Some("decision") {
+                        item.labels = vec!["needs-decision".to_string(), "security".to_string()];
+                    }
+                }
+            }
+        }
+        app.snapshot = Some(snapshot);
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = width as usize;
+        app.home.view_height = height as usize;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        assert!(
+            app.popup.is_some(),
+            "{name}: Enter opens the popup, got {:?}",
+            app.screen
+        );
+        for pressed in keys {
+            crate::app::update(&mut app, key(pressed));
+        }
+        if let Some(result) = answer {
+            let seq = app.answer_inflight.as_ref().map(|pending| pending.seq);
+            if let Some(seq) = seq {
+                crate::app::update(&mut app, crate::app::Event::AnswerDone { seq, result });
+            }
+        }
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        let first = out.lines().next().unwrap_or("");
+        assert!(
+            first.contains("host-1"),
+            "{name}: the popup never covers row 0, got {first:?}"
+        );
+        for marker in markers {
+            assert!(
+                out.contains(marker),
+                "{name}: the buffer keeps {marker:?}, got {out:?}"
+            );
+        }
+        check_screen(name, &out);
+    }
+
+    /// The answer-flow screens: the confirm line, the text box, the
+    /// risky confirm screen and the posted and failed toasts at
+    /// 120x40, 80x24 and 60x20, pinned under `tests/screens/`.
+    #[test]
+    fn answer_flow_screens_pin_the_states() {
+        use crate::app::AnswerRunResult;
+        let ok = || AnswerRunResult::Ran {
+            code: 0,
+            stdout: "answered repo-a#38".to_string(),
+            stderr: String::new(),
+        };
+        let refused = || AnswerRunResult::Ran {
+            code: 3,
+            stdout: String::new(),
+            stderr: "tracker unreachable".to_string(),
+        };
+        for (width, height) in [(120u16, 40u16), (80, 24), (60, 20)] {
+            let size = format!("{width}x{height}");
+            // The picked option pins its confirm line under the rows.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["1"],
+                None,
+                &format!("answer-confirm-{size}.txt"),
+                &[
+                    "1) cache on disk",
+                    "2) cache in memory",
+                    "recommended",
+                    "d) Discuss it",
+                    "o) My own answer",
+                    "Answer repo-a#38 with option 1? Enter send, m note",
+                    "Enter send  m note  Esc back",
+                ],
+            );
+            // The own-answer box shows the typed lines and the hint.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["o", "h", "i"],
+                None,
+                &format!("answer-box-{size}.txt"),
+                &["My own answer", "hi", "Enter confirm Esc keep draft"],
+            );
+            // The note box names its option and keeps its words on
+            // the confirm line.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["1", "m", "h", "i"],
+                None,
+                &format!("answer-note-{size}.txt"),
+                &["Note on option 1", "hi", "Enter keep Esc back"],
+            );
+            // The typed confirm echoes the first line being sent.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["o", "h", "i", "Enter"],
+                None,
+                &format!("answer-typed-{size}.txt"),
+                &["Send answer on repo-a#38 \"hi\"? Enter send, Esc back"],
+            );
+            // The discuss confirm sends a question, not an answer.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["d", "w", "h", "y", "Enter"],
+                None,
+                &format!("answer-question-{size}.txt"),
+                &["Send question on repo-a#38 \"why\"? Enter send, Esc back"],
+            );
+            // A send in flight reads as sending, not as the stale
+            // confirm line.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["1", "Enter"],
+                None,
+                &format!("answer-sending-{size}.txt"),
+                &["sending..."],
+            );
+            // The risky ticket prints why and the exact command.
+            answer_screen(
+                width,
+                height,
+                true,
+                &["2"],
+                None,
+                &format!("answer-risky-{size}.txt"),
+                &[
+                    "needs --confirm: carries security",
+                    "korapy answer repo-a#38 2 --confirm",
+                    "yank the command",
+                ],
+            );
+            // The posted answer toasts its result.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["1", "Enter"],
+                Some(ok()),
+                &format!("answer-posted-{size}.txt"),
+                &["answered repo-a#38 with option 1"],
+            );
+            // A refused send toasts its exit code.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["1", "Enter"],
+                Some(refused()),
+                &format!("answer-failed-{size}.txt"),
+                &["answer failed: exit 3"],
+            );
+            // A refused typed send names its cause and keeps the
+            // draft.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["o", "x", "Enter", "Enter"],
+                Some(refused()),
+                &format!("answer-kept-{size}.txt"),
+                &["failed, draft kept (exit 3)"],
+            );
+        }
+    }
+
     /// The Enter popup matrix: a Decision, a merged agent item and
     /// a Stuck item at 120x40 and 80x24, pinned under
     /// `tests/screens/` beside the Home matrix.
@@ -5259,7 +5777,9 @@ mod tests {
                 "Peek",
                 "2) cache in memory",
                 "recommended",
-                "Other",
+                "d) Discuss it",
+                "o) My own answer",
+                "a coordinator reads it",
                 "Ticket URL: https://example.com/repo-a/38",
                 "Dashboard: http://127.0.0.1:8420/#/t/repo-a/38",
             ],
@@ -5443,12 +5963,13 @@ mod tests {
             "[Summary]",
             "cache in memory",
             "recommended",
-            "Other",
+            "d) Discuss it",
+            "o) My own answer",
+            "the loop resumes the agent",
             "Agent: agent-x",
             "Role: worker",
             "Model: m1",
             "Doing: waiting on checks",
-            "Enter opens the full agent view",
             "Dashboard: http://127.0.0.1:8420/#/t/repo-a/38",
         ] {
             assert!(
@@ -5456,12 +5977,25 @@ mod tests {
                 "the merged popup keeps {marker:?}, got {out:?}"
             );
         }
-        // `Enter` reaches the agent view instead of toasting the
-        // answer command.
+        // `Enter` on the pre-selected option row walks the answer
+        // flow (the confirm line shows) instead of opening the
+        // agent view.
         crate::app::update(&mut app, key("Enter"));
-        assert_eq!(app.screen, crate::app::Screen::Agent);
-        assert!(app.popup.is_none(), "the agent view closes the popup");
-        assert!(app.toast.is_none(), "no answer command toasts on the way");
+        assert_eq!(app.screen, crate::app::Screen::Home);
+        assert!(
+            app.popup.is_some(),
+            "the popup stays open on the confirm line"
+        );
+        assert!(
+            app.popup.as_ref().is_some_and(|pop| matches!(
+                pop.answer_mode,
+                popup::AnswerMode::Confirm {
+                    number: 2,
+                    note: None
+                }
+            )),
+            "Enter chooses the pre-selected recommended option"
+        );
     }
 
     /// A snapshot shaped like the real server's: the agent row
@@ -5520,6 +6054,9 @@ mod tests {
             agent_id: Some("agent-b9".to_string()),
             scroll: 0,
             option_idx: 0,
+            answer_mode: popup::AnswerMode::Pick,
+            answer_text: String::new(),
+            draft_restored: false,
             help_in_popup: false,
             gone_announced: false,
             log: None,
@@ -5627,6 +6164,9 @@ mod tests {
             agent_id: Some("agent-b9".to_string()),
             scroll: 0,
             option_idx: 0,
+            answer_mode: popup::AnswerMode::Pick,
+            answer_text: String::new(),
+            draft_restored: false,
             help_in_popup: false,
             gone_announced: false,
             log: None,
@@ -8620,8 +9160,9 @@ mod tests {
     #[test]
     fn search_matches_highlight_both_rows_and_hide_nothing() {
         // Two agent rows match `/worker`: both draw their matched
-        // spans bold and reversed (never colour alone), while the
-        // non-match row keeps the plain style and no row is hidden.
+        // spans as warn badges (reversed, never colour alone), while
+        // the non-match row keeps the plain style and no row is
+        // hidden.
         use crate::layout::Pane;
         use crate::model::{AgentRow, Section};
         let rows: Vec<AgentRow> = ["worker", "worker", "reviewer"]
@@ -8711,11 +9252,12 @@ mod tests {
             );
         }
         let buffer = terminal.backend().buffer().clone();
-        // The kept prompt (`/worker (1/2)`) carries the query too but
-        // draws plain: only agent rows highlight, so scope the style
-        // check to the rows naming their tickets.
+        // The kept prompt (`/worker (1/2)`) carries its count in
+        // text-2 (see `prompt_spans`): only agent rows highlight
+        // here, so scope the badge check to the rows naming their
+        // tickets.
         let mut highlighted_rows = 0;
-        for reference in ["repo-a#1", "repo-a#2"] {
+        for (reference, current) in [("repo-a#1", true), ("repo-a#2", false)] {
             let (y, row) = out_text
                 .lines()
                 .enumerate()
@@ -8728,7 +9270,9 @@ mod tests {
             let y = y as u16;
             // A search hit reads warn reversed beside the cell
             // styles (never colour alone); under `NO_COLOR` the
-            // reverse plus underline carries it.
+            // reverse plus underline carries it. The current hit
+            // (the row under the cursor) is also underlined at
+            // every depth; the other hit is not.
             let marked = (at..at + "worker".len()).all(|dx| {
                 let cell = &buffer[(dx as u16, y)];
                 cell.modifier.contains(Modifier::REVERSED)
@@ -8736,6 +9280,14 @@ mod tests {
             assert!(
                 marked,
                 "the {reference} row draws its span marked, got {row:?}"
+            );
+            let underlined = (at..at + "worker".len()).all(|dx| {
+                let cell = &buffer[(dx as u16, y)];
+                cell.modifier.contains(Modifier::UNDERLINED)
+            });
+            assert_eq!(
+                underlined, current,
+                "current-hit underline on {reference}, got {row:?}"
             );
             highlighted_rows += 1;
         }
@@ -8753,6 +9305,102 @@ mod tests {
                 !buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                 "no reversed cell reaches a non-match row, got {plain_row:?}"
             );
+        }
+    }
+
+    #[test]
+    fn prompt_spans_tone_the_count_and_the_no_match() {
+        use crate::theme::Tone;
+        // The kept position (`/worker (1/2)`) reads text-2.
+        let spans = prompt_spans("/worker (1/2)");
+        assert_eq!(spans.len(), 1, "one span covers the count");
+        assert_eq!(spans[0].tone, Tone::Dim);
+        assert_eq!(&"/worker (1/2)"[spans[0].start..spans[0].end], "(1/2)");
+        // `no match` reads err.
+        let spans = prompt_spans("/zzz (no matches)");
+        assert_eq!(spans.len(), 1, "one span covers the no-match");
+        assert_eq!(spans[0].tone, Tone::Err);
+        assert_eq!(
+            &"/zzz (no matches)"[spans[0].start..spans[0].end],
+            "(no matches)"
+        );
+        // A bare editing prompt carries no span.
+        assert!(prompt_spans("/worker").is_empty());
+        assert!(prompt_spans(":42").is_empty());
+    }
+
+    #[test]
+    fn prompt_count_and_no_match_read_their_tones_on_screen() {
+        // The prompt row draws the kept count in text-2 and the
+        // no-match in err, so the position reads without guessing.
+        use crate::layout::Pane;
+        use crate::model::{AgentRow, Section};
+        let rows: Vec<AgentRow> = ["worker", "reviewer"]
+            .iter()
+            .enumerate()
+            .map(|(n, role)| AgentRow {
+                id: Some(format!("agent-{n}")),
+                repo: Some("repo-a".to_string()),
+                number: Some(n as u64 + 1),
+                role: Some(role.to_string()),
+                status: Some("running".to_string()),
+                ..Default::default()
+            })
+            .collect();
+        // The kept count reads text-2 (the DIM tier, no foreground
+        // at 16 colours); the no-match reads err (the red token).
+        let cases: &[(&str, &str, bool)] =
+            &[("worker", "(1/1)", false), ("zzz", "(no matches)", true)];
+        for (query, word, is_err) in cases {
+            let mut app = App::default();
+            app.snapshot = Some(Snapshot {
+                agents: Some(Section::Data(rows.clone())),
+                ..Default::default()
+            });
+            app.footer = Some(Footer::Ok {
+                age_s: 0,
+                read_s: None,
+            });
+            app.selected = Some("agent-0".to_string());
+            app.home.focus = Pane::Agents;
+            app.home.fold_ended = false;
+            crate::app::update(&mut app, crate::app::Event::Key { key: "/".into() });
+            for ch in query.chars() {
+                crate::app::update(&mut app, crate::app::Event::Key { key: ch.into() });
+            }
+            crate::app::update(
+                &mut app,
+                crate::app::Event::Key {
+                    key: "Enter".into(),
+                },
+            );
+            let mut terminal = backend(80, 24);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let row: String = (0..80)
+                .map(|x| buffer[(x, 22)].symbol().to_string())
+                .collect();
+            let byte = row
+                .find(word)
+                .unwrap_or_else(|| panic!("prompt shows {word}, got {row:?}"));
+            let at = row[..byte].chars().count();
+            for dx in at..at + word.chars().count() {
+                let cell = &buffer[(dx as u16, 22)];
+                if *is_err {
+                    assert_eq!(
+                        cell.fg,
+                        ratatui::style::Color::Red,
+                        "prompt {word} reads err red, got {:?}",
+                        cell.fg,
+                    );
+                } else {
+                    assert!(
+                        cell.modifier.contains(ratatui::style::Modifier::DIM),
+                        "prompt {word} reads text-2 dim, got {:?}",
+                        cell.modifier,
+                    );
+                }
+            }
         }
     }
 

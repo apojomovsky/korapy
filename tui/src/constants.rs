@@ -8,7 +8,7 @@
 /// The dashboard API major this binary was built for.
 pub const BUILT_API_VERSION: u32 = 1;
 /// The snapshot schema this binary was built for.
-pub const BUILT_SCHEMA_VERSION: u32 = 13;
+pub const BUILT_SCHEMA_VERSION: u32 = 14;
 
 /// Default poll interval in seconds (the web `POLL_MS`, 5 s).
 pub const POLL_S_DEFAULT: u64 = 5;
@@ -77,6 +77,6 @@ mod tests {
         // with it (the Python `tests/test_tui_contract.py` pins
         // them against the server as well).
         let line = version_string();
-        assert_eq!(line, "korapy-tui 0.1.0 (api 1 schema 13)");
+        assert_eq!(line, "korapy-tui 0.1.0 (api 1 schema 14)");
     }
 }
