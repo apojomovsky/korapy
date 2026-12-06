@@ -1163,7 +1163,9 @@ fn read_osc11_reply(timeout: Duration) -> OscRead {
 /// falls back to dark instead of risking a cooked read. Returns the
 /// decision, the stored `:theme auto` answer beside it, and any
 /// keypress bytes the query stashed (the interactive loop replays
-/// them first, so a key typed mid-query is never eaten; `--plain`
+/// them first, so a stashed key typed mid-query is never eaten; a
+/// byte that continued the reply prefix still read as reply text
+/// (see [`theme::osc11_continues`]); `--plain`
 /// drops them with the loop it never runs).
 fn startup_color(color_flag: &str, theme_flag: &str) -> (theme::ColorChoice, Theme, Vec<u8>) {
     let env = theme::ColorEnv::from_std();
@@ -1456,7 +1458,7 @@ fn main() {
     let timeline_refresh: Arc<Mutex<Option<korapy_tui::logtab::TimelineTarget>>> =
         Arc::new(Mutex::new(None));
     let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
-    // A keypress typed during the OSC 11 background query never waits
+    // A keypress the OSC 11 reader refused as reply text never waits
     // in the tty: the reader stashed its bytes instead of eating them,
     // so they enter the event loop ahead of every live keypress.
     for key in stashed_keys(&stash) {
@@ -1808,6 +1810,29 @@ mod tests {
         let read = scripted_read(vec![Ok(None), Ok(None), Err(io_error())]);
         assert_eq!(read.reply, None);
         assert!(read.stashed.is_empty());
+    }
+
+    #[test]
+    fn a_continuing_mid_query_byte_reads_as_reply_text() {
+        // Ticket 1707 (a review low from #1552): a keypress byte that
+        // continues a genuine in-flight prefix (a hex digit here, like
+        // the `f` in `rgb:ff`) reads as reply text and is eaten, while
+        // a letter outside the colour lead still stashes. The `q` case
+        // above pins the stash; this pins the consciously kept
+        // residual, so the absolute wording stays narrowed.
+        let mut steps: Vec<std::io::Result<Option<u8>>> = b"\x1b]11;rgb:ff"
+            .iter()
+            .map(|byte| Ok(Some(*byte)))
+            .collect();
+        steps.push(Ok(Some(b'f')));
+        steps.push(Err(io_error()));
+        let read = scripted_read(steps);
+        assert_eq!(
+            read.reply,
+            Some("\x1b]11;rgb:fff".to_string()),
+            "a continuing byte joins the fragment instead of stashing"
+        );
+        assert!(read.stashed.is_empty(), "the eaten byte stashes nothing");
     }
 
     /// The dead handle behind an exhausted script: the test analogue
