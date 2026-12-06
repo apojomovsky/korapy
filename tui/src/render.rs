@@ -3186,13 +3186,7 @@ fn draw_agents(
         // Every hit is a badge (warn + reverse, underlined under
         // `NO_COLOR`); the selected row holds the current hit, so
         // its badge is also underlined at every depth.
-        let highlight = {
-            let mut marked = palette.style(Tone::Warn).add_modifier(Modifier::REVERSED);
-            if palette.depth == theme::ColorDepth::None {
-                marked = marked.add_modifier(Modifier::UNDERLINED);
-            }
-            marked
-        };
+        let highlight = palette.marked();
         let highlight = if is_selected {
             highlight.add_modifier(Modifier::UNDERLINED)
         } else {
@@ -3494,13 +3488,7 @@ pub fn draw_home<B: Backend>(
         // Every hit is a badge (warn + reverse, underlined under
         // `NO_COLOR`); the row under the cursor is the current hit
         // and its badge is also underlined at every depth.
-        let highlight = {
-            let mut marked = palette.style(Tone::Warn).add_modifier(Modifier::REVERSED);
-            if palette.depth == theme::ColorDepth::None {
-                marked = marked.add_modifier(Modifier::UNDERLINED);
-            }
-            marked
-        };
+        let highlight = palette.marked();
         let highlight_current = palette
             .style(Tone::Warn)
             .add_modifier(Modifier::REVERSED | Modifier::UNDERLINED);
