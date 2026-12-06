@@ -273,6 +273,34 @@ def read_until_pattern(master, pattern, timeout_s=20.0):
     return seen
 
 
+def read_until_closed(master, needle, timeout_s=20.0):
+    """Collect teardown bytes until ``needle`` arrives or the pty closes.
+
+    Like ``read_until``, but the child exiting first is an ending,
+    not a failure: the smoke tests call this after ``proc.wait`` to
+    gather the teardown bytes (leaving the alternate screen) that may
+    already be fully written when the child is gone. A missing needle
+    still fails the caller's ``assertIn``, so nothing passes silent.
+    """
+    seen = b""
+    deadline = time.monotonic() + timeout_s
+    while needle not in seen:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select([master], [], [], remaining)
+        if not ready:
+            break
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        seen += chunk
+    return seen
+
+
 @unittest.skipUnless(
     BINARY.is_file(), f"{BINARY} missing: run `make tui` first, smoke test skipped"
 )
@@ -1508,7 +1536,10 @@ class TuiSmoke(unittest.TestCase):
         paints at row 9, never at row 8 (an eaten keypress leaves
         the first row selected) or row 10 (a doubled one moves two
         rows down). The waiting frames paint no bar at any of these
-        rows, so the whole capture decides.
+        rows, so the whole capture decides. Every wait below is
+        event-driven (bytes arriving on the pty): the query window is
+        held open by the budget override, not by a sleep, so the
+        stash path is taken on every run however loaded the host is.
         """
         import shutil
         import tempfile
@@ -1529,7 +1560,12 @@ class TuiSmoke(unittest.TestCase):
                 {
                     "api": api,
                     "schema_version": schema,
-                    "built_at": int(time.time()),
+                    # A few seconds back, not now: the loader rejects
+                    # a future-dated copy, and a clock step between
+                    # this write and the binary's read must not read
+                    # as the future. The age shown is seconds either
+                    # way; no assertion below names it.
+                    "built_at": int(time.time()) - 5,
                     "body": body,
                 },
                 handle,
@@ -1540,30 +1576,51 @@ class TuiSmoke(unittest.TestCase):
             "COLORTERM": "truecolor",
             "COLORFGBG": None,
             "KORAPY_CACHE": cache,
+            # Hold the query window open with a longer budget (the
+            # knob the binary reads in `query_timeout`), then gate
+            # the keypress on the observed query write below instead
+            # of racing a 100 ms timeout the test must beat, so under
+            # load the run still proves the stash path instead of
+            # silently taking the ordinary key path. The stashed byte
+            # ends the read at once (no reply is ever sent), so
+            # startup never waits out the budget.
+            "KORAPY_TUI_QUERY_TIMEOUT_MS": "30000",
         }
         proc, master = self._spawn_tui(port, extra_env=query_env)
         try:
             seen = read_until(master, OSC11_QUERY, timeout_s=10)
-            # No reply follows: the window times out and the byte
-            # rides into the event loop ahead of every live key.
+            # The query write proves the input check already passed
+            # with nothing pending, so this byte can only land
+            # mid-query: it stashes for the event loop ahead of every
+            # live key.
             os.write(master, b"j")
             seen += read_until(master, ENTER_ALTERNATE, timeout_s=10)
             # The readiness marker is the verdict sentence, not the
             # as-of line: the diff painter only repaints changed
             # cells, so the as-of line can arrive split (no contiguous
             # `data as of`), while the verdict replaces the waiting
-            # sentence wholesale.
-            seen += read_until_pattern(
-                master,
-                gap_pattern(b"7 things need you"),
-                timeout_s=30,
-            )
-            seen = self._drain(master, seen)
-            self.assertIn(
-                b"\x1b[9;1H\x1b[7m",
-                seen,
-                "the stashed j moved once, onto the lost agent",
-            )
+            # sentence wholesale. The saved copy paints in the same
+            # burst as the alternate screen, so under load the whole
+            # first frame (verdict included) can land in the read
+            # above; the diff painter never re-emits the unchanged
+            # verdict (ticks repaint only the countdown digit), so
+            # only wait for it when it has not arrived yet.
+            verdict = gap_pattern(b"7 things need you")
+            if verdict.search(seen) is None:
+                seen += read_until_pattern(
+                    master,
+                    verdict,
+                    timeout_s=30,
+                )
+            # Settle on the bar itself, not on an idle timer: the
+            # first frame paints the verdict and the moved bar
+            # together, and later ticks repaint only the countdown
+            # digit, so once the row-9 bar has arrived no later byte
+            # can move it. The bar is emitted exactly once, so like
+            # the verdict above, only wait for it when the earlier
+            # reads have not already carried it in.
+            if b"\x1b[9;1H\x1b[7m" not in seen:
+                seen += read_until(master, b"\x1b[9;1H\x1b[7m", timeout_s=30)
             self.assertNotIn(
                 b"\x1b[8;1H\x1b[7m",
                 seen,
@@ -1576,7 +1633,7 @@ class TuiSmoke(unittest.TestCase):
             )
             os.write(master, b"q")
             code = proc.wait(timeout=10)
-            seen = self._drain(master, seen)
+            seen += read_until_closed(master, LEAVE_ALTERNATE, timeout_s=10)
         finally:
             try:
                 proc.kill()
