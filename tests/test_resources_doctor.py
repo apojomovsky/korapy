@@ -941,6 +941,60 @@ class ChargedProjects(unittest.TestCase):
         )
         self.assertIsNone(charged)
 
+    def test_no_registered_projects_charges_nothing(self):
+        """No registered projects means nothing to charge, without listing."""
+
+        def list_fn(prefix):
+            raise AssertionError("must not list with no registered projects")
+
+        self.assertEqual(resourcedoctor.charged_by_project([], [], list_fn, {}), {})
+
+    def test_malformed_roles_read_as_unknown(self):
+        """A roles map the charger rejects reads as unknown, never zero."""
+
+        def list_fn(prefix):
+            return []
+
+        charged = resourcedoctor.charged_by_project(
+            [self.project("web", "korapy-agent-")], [], list_fn, ["worker"]
+        )
+        self.assertIsNone(charged)
+
+    def test_a_missing_prefix_falls_back_to_the_first_registered(self):
+        """No configured prefix lists under the first registered project.
+
+        Two projects registered: the empty prefix reads as the first
+        one, and both prefixes still list.
+        """
+        from korapy import registry
+
+        seen = []
+
+        def list_fn(prefix):
+            seen.append(prefix)
+            if prefix == "korapy-agent-":
+                return [("korapy-agent-web-3", "active", "")]
+            return []
+
+        view = [
+            (
+                {
+                    "id": "korapy-agent-web-3",
+                    "role": "worker",
+                    "ticket": {"project": "web"},
+                },
+                registry.LIVE,
+            )
+        ]
+        charged = resourcedoctor.charged_by_project(
+            [self.project("web", "korapy-agent-"), self.project("api", "other-")],
+            view,
+            list_fn,
+            {},
+        )
+        self.assertEqual(charged, {"web": R.Usage(cpu_m=1000, memory_mb=2048, pids=100)})
+        self.assertEqual(seen, ["korapy-agent-", "other-"])
+
 
 class ParseShow(unittest.TestCase):
     def test_parses_key_value_lines(self):
