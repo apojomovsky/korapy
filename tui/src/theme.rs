@@ -240,9 +240,7 @@ impl Palette {
     /// the selection bar does.
     pub fn marked(&self) -> ratatui::style::Style {
         use ratatui::style::Modifier;
-        let mut marked = self
-            .style(Tone::Warn)
-            .add_modifier(Modifier::REVERSED);
+        let mut marked = self.style(Tone::Warn).add_modifier(Modifier::REVERSED);
         if self.depth == ColorDepth::None {
             marked = marked.add_modifier(Modifier::UNDERLINED);
         }

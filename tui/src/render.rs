@@ -5948,10 +5948,7 @@ mod tests {
                 &["1", "m", "h", "i", "Enter"],
                 None,
                 &format!("answer-noted-{size}.txt"),
-                &[
-                    "+ note \"hi\"? Enter send",
-                    "Enter send  m note  Esc back",
-                ],
+                &["+ note \"hi\"? Enter send", "Enter send  m note  Esc back"],
             );
             // The typed confirm echoes the first line being sent.
             answer_screen(
