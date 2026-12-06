@@ -108,8 +108,8 @@ class PeekFile(unittest.TestCase):
         got = peek.read_peek_file(target)
         self.assertTrue(got["truncated"])
         self.assertEqual(len(got["lines"]), peek.MAX_ENTRIES)
-        self.assertTrue(got["lines"][-1]["text"].startswith("line 999 "))
-        self.assertLessEqual(len(got["lines"][-1]["text"]), peek.LINE_WIDTH)
+        self.assertEqual(got["lines"][-1]["text"], "line 999 " + "y" * 1200)
+        self.assertLessEqual(len(got["lines"][-1]["text"]), peek.SAYS_WIDTH + 1)
 
     def test_byte_window_with_an_explicit_last_still_reads_lines(self):
         target = self.path(*[omp_line(f"line {n} " + "y" * 1200) for n in range(1000)])
@@ -338,13 +338,19 @@ class PeekFragments(unittest.TestCase):
     def test_a_joined_span_counts_as_one_line_and_is_capped(self):
         target = self.path(
             *[muse_line("run.output.delta", {"text": f"word{n} "}) for n in range(10)],
-            muse_line("run.output.delta", {"text": "y" * 500}),
+            muse_line("run.output.delta", {"text": "mid " * 500}),
         )
         got = peek.read_peek_file(target, max_lines=3)
         self.assertEqual(len(got["lines"]), 1)
         self.assertFalse(got["truncated"])
-        self.assertLessEqual(len(got["lines"][0]["text"]), peek.LINE_WIDTH)
-        self.assertTrue(got["lines"][0]["text"].startswith("word0 word1"))
+        text = got["lines"][0]["text"]
+        self.assertTrue(text.startswith("word0 word1"))
+        self.assertLessEqual(len(text), peek.SAYS_WIDTH + 1)
+        self.assertTrue(text.endswith("…"), text[-10:])
+        full = " ".join((" ".join(f"word{n}" for n in range(10)) + " " + "mid " * 500).split())
+        prefix = text[:-1]
+        self.assertTrue(full.startswith(prefix))
+        self.assertEqual(full[len(prefix)], " ")
 
 
 class PeekKinds(unittest.TestCase):
@@ -970,10 +976,12 @@ class PeekRealFixture(unittest.TestCase):
     token-sized deltas, a result without correlation facts, a
     duplicating task output chunk, status noise, a bash result in the
     chunk wrapper, a plain-text read result, a failing bash result, a
-    terminal record joining every message of its run, and usage
-    records. Every text field reads a generic stand-in; the run
-    structure, the timing and the joined terminal texts are the real
-    capture. The stored TUI screens mirror this same stream.
+    terminal record joining every message of its run, usage records,
+    and a second-run message past 200 characters proving a long
+    message survives whole, never cut mid-word. Every text field
+    reads a generic stand-in; the run structure, the timing and the
+    joined terminal texts are the real capture. The stored TUI
+    screens mirror this same stream.
     """
 
     FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "real-muse-stream.jsonl")
@@ -1061,7 +1069,26 @@ class PeekRealFixture(unittest.TestCase):
         rows = self.rows()
         texts = [row["text"] for row in rows]
         self.assertFalse(any("lands.Waiting" in text for text in texts))
-        self.assertFalse(any("reports green." in text and len(text) > 86 for text in texts))
+        self.assertFalse(any("the full log kept" in text and len(text) > 217 for text in texts))
+
+    def test_a_message_over_200_chars_shows_whole_never_mid_word(self):
+        """The second run speaks one message past 200 characters: the
+        joined span survives whole, on word boundaries, with no cut
+        marker anywhere in a says row."""
+        records = self.records()
+        terminals = [
+            entry["payload"]["text"]
+            for entry in records
+            if entry["payload_type"] == "run.terminal.completed"
+        ]
+        long = terminals[-1]
+        self.assertGreater(len(long), 200)
+        rows = self.rows()
+        matching = [row for row in rows if row["text"] == long]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0]["kind"], "says")
+        says = [row["text"] for row in rows if row["kind"] == "says"]
+        self.assertFalse(any("…" in text for text in says))
 
     def test_the_duplicating_chunk_skips(self):
         rows = self.rows()
@@ -1090,15 +1117,14 @@ class PeekRealFixture(unittest.TestCase):
             self.assertNotEqual(row["at"], peek.MISSING_STAMP)
 
     def test_the_newest_message_closes_the_stream(self):
+        records = self.records()
+        long = [
+            entry["payload"]["text"]
+            for entry in records
+            if entry["payload_type"] == "run.terminal.completed"
+        ][-1]
         rows = self.rows()
-        self.assertEqual(
-            (rows[-1]["kind"], rows[-1]["text"]),
-            (
-                "says",
-                "Gate rerun underway; will continue to `pre-pr-check` "
-                "and the PR once it reports green.",
-            ),
-        )
+        self.assertEqual((rows[-1]["kind"], rows[-1]["text"]), ("says", long))
 
 
 class DoctorRecord(unittest.TestCase):
@@ -1363,8 +1389,33 @@ class PeekView(ServeCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(doc["peek"]["lines"]), 2)
         self.assertTrue(doc["peek"]["truncated"])
-        self.assertLessEqual(len(doc["peek"]["lines"][0]["text"]), peek.LINE_WIDTH)
+        self.assertEqual(doc["peek"]["lines"][0]["text"], "y" * 500)
+        self.assertLessEqual(len(doc["peek"]["lines"][0]["text"]), peek.SAYS_WIDTH + 1)
         self.assertLessEqual(len(doc["peek"]["lines"][0]["at"]), peek.STAMP_WIDTH)
+
+    def test_peek_handler_caps_tool_rows_but_not_mid_word_messages(self):
+        full = "word " * 600
+        fake = FakePeek(
+            doc={
+                "state": "ready",
+                "lines": [
+                    {"at": "t", "kind": "bash", "text": "z" * 500},
+                    {"at": "t", "kind": "says", "text": full},
+                ],
+                "truncated": False,
+            }
+        )
+        server, _ = self.start(fake)
+        status, doc = self.get_json(server, "/v1/peek?repo=app&number=7")
+        self.assertEqual(status, 200)
+        rows = doc["peek"]["lines"]
+        self.assertLessEqual(len(rows[0]["text"]), peek.LINE_WIDTH)
+        text = rows[1]["text"]
+        self.assertLessEqual(len(text), peek.SAYS_WIDTH + 1)
+        self.assertTrue(text.endswith("…"), text[-10:])
+        prefix = text[:-1]
+        self.assertTrue(full.startswith(prefix))
+        self.assertEqual(full[len(prefix)], " ")
 
     def test_peek_passes_kinds_through_capped(self):
         fake = FakePeek(

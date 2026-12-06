@@ -13,9 +13,43 @@ import sys
 
 WIDTH = 200
 
+#: Characters one agent message (`says`) row keeps at most: messages
+#: wrap in the pane instead of cutting, so the cap only guards a
+#: pathological paste, far past the tool-row width. The bound is in
+#: characters, so any message fits in about 8 KiB of UTF-8.
+SAYS_WIDTH = 2000
+
+#: The cut marker for a capped message: the shared ellipsis, so a cut
+#: message never passes as whole.
+SAYS_MARK = "\u2026"
+
 
 def _one_line(text):
     return " ".join(text.split())[:WIDTH]
+
+
+def _cut_words(one, width):
+    """`one` capped at `width` characters on a word boundary (pure).
+
+    A short line passes through whole; a long one keeps the longest
+    word-boundary prefix with the cut marker, so a capped message is
+    never cut mid-word. A single word past the width still cuts hard,
+    marked all the same.
+    """
+    if len(one) <= width:
+        return one
+    return one[:width].rsplit(" ", 1)[0] + SAYS_MARK
+
+
+def says_line(text):
+    """One agent message as a single capped row (pure).
+
+    Whitespace collapses like `_one_line`, then the message keeps the
+    wider `SAYS_WIDTH`, cut on a word boundary with the shared marker:
+    the pane wraps messages instead of cutting them, so only a
+    pathological paste ever reaches the cap.
+    """
+    return _cut_words(" ".join(text.split()), SAYS_WIDTH)
 
 
 def _dict(value):
@@ -49,7 +83,7 @@ def render(line):
             label = item.get("intent") or item.get("name") or "tool"
             out.append(_one_line(f"-> {label} | {args}"))
         elif kind == "text" and _text(item.get("text")):
-            out.append("   " + _one_line(item["text"]))
+            out.append("   " + says_line(item["text"]))
     return out
 
 
@@ -128,7 +162,7 @@ def render_fragments(fragments):
     """
     if not fragments:
         return []
-    text = _one_line("".join(fragments))
+    text = says_line("".join(fragments))
     return ["   " + text] if text else []
 
 
@@ -166,7 +200,7 @@ def _render_muse(entry):
     text = _text(payload.get(key))
     if text is None:
         return []
-    return ["   " + _one_line(text)]
+    return ["   " + says_line(text)]
 
 
 def _result_kind(outcome):
@@ -291,7 +325,7 @@ def _kinds_muse(entry):
     text = _text(_dict(entry.get("payload")).get(key))
     if text is None:
         return []
-    return [(SAYS, _one_line(text))]
+    return [(SAYS, says_line(text))]
 
 
 def _kinds_omp(entry):
@@ -312,7 +346,7 @@ def _kinds_omp(entry):
             args = json.dumps(_dict(item).get("arguments") or {})
             out.append((_text(item.get("name")) or "tool", _one_line(args)))
         elif kind == "text" and _text(item.get("text")):
-            out.append((SAYS, _one_line(item["text"])))
+            out.append((SAYS, says_line(item["text"])))
     return out
 
 

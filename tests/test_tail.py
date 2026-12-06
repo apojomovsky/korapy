@@ -61,9 +61,18 @@ class RenderOmp(unittest.TestCase):
         ):
             self.assertEqual(tail.render(line), [], line)
 
-    def test_long_text_is_cut(self):
+    def test_a_500_char_message_survives_whole(self):
         long = {"type": "text", "text": "y" * 500}
-        self.assertLessEqual(len(tail.render(entry("assistant", long))[0]), 3 + tail.WIDTH)
+        self.assertEqual(tail.render(entry("assistant", long)), ["   " + "y" * 500])
+
+    def test_a_message_past_the_says_width_cuts_on_a_word_boundary(self):
+        full = "word " * 500
+        (row,) = tail.render(entry("assistant", {"type": "text", "text": full}))
+        text = row[3:]
+        self.assertTrue(text.endswith(tail.SAYS_MARK), text[-10:])
+        self.assertLessEqual(len(text), tail.SAYS_WIDTH + 1)
+        self.assertTrue(full.startswith(text[: -len(tail.SAYS_MARK)]))
+        self.assertEqual(full[len(text) - len(tail.SAYS_MARK)], " ")
 
 
 class Show(unittest.TestCase):
@@ -279,9 +288,19 @@ class RenderMuse(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(tail.render(line), [])
 
-    def test_long_muse_text_is_cut(self):
+    def test_a_500_char_muse_message_survives_whole(self):
         line = mline("run.output.delta", {"text": "y" * 500})
-        self.assertLessEqual(len(tail.render(line)[0]), 3 + tail.WIDTH)
+        self.assertEqual(tail.render(line), ["   " + "y" * 500])
+
+    def test_a_long_muse_message_cuts_on_a_word_boundary(self):
+        full = "word " * 500
+        line = mline("run.output.delta", {"text": full})
+        (row,) = tail.render(line)
+        text = row[3:]
+        self.assertTrue(text.endswith(tail.SAYS_MARK), text[-10:])
+        self.assertLessEqual(len(text), tail.SAYS_WIDTH + 1)
+        self.assertTrue(full.startswith(text[: -len(tail.SAYS_MARK)]))
+        self.assertEqual(full[len(text) - len(tail.SAYS_MARK)], " ")
 
 
 class ShowMuse(unittest.TestCase):
@@ -357,7 +376,23 @@ class StreamFragments(unittest.TestCase):
 
     def test_render_fragments_collapses_whitespace_and_caps(self):
         self.assertEqual(tail.render_fragments(["a\n", " ", " b"]), ["   a b"])
-        self.assertLessEqual(len(tail.render_fragments(["y" * 500])[0]), 3 + tail.WIDTH)
+        self.assertEqual(tail.render_fragments(["y" * 500]), ["   " + "y" * 500])
+
+    def test_render_fragments_cuts_a_long_span_on_a_word_boundary(self):
+        full = "word " * 500
+        (row,) = tail.render_fragments([full[:1200], full[1200:]])
+        text = row[3:]
+        self.assertTrue(text.endswith(tail.SAYS_MARK), text[-10:])
+        self.assertLessEqual(len(text), tail.SAYS_WIDTH + 1)
+        collapsed = " ".join(full.split())
+        self.assertTrue(collapsed.startswith(text[: -len(tail.SAYS_MARK)]))
+        self.assertEqual(collapsed[len(text) - len(tail.SAYS_MARK)], " ")
+
+    def test_says_line_is_idempotent_and_byte_bounded(self):
+        full = "word " * 2000
+        once = tail.says_line(full)
+        self.assertEqual(tail.says_line(once), once)
+        self.assertLessEqual(len(once.encode("utf-8")), 4 * (tail.SAYS_WIDTH + 1))
 
     def test_render_fragments_without_text_renders_nothing(self):
         self.assertEqual(tail.render_fragments([]), [])

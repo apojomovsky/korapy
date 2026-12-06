@@ -19,7 +19,6 @@ use crate::app::{App, Footer};
 use crate::layout::{breakpoint, Breakpoint};
 use crate::model::Snapshot;
 use crate::popup;
-use crate::table::CellSeg;
 use crate::theme::{self, Theme, Tone};
 use crate::words;
 
@@ -544,16 +543,6 @@ pub fn render_agents(app: &App) -> String {
 /// and model.
 pub fn render_peek(app: &App, width: usize, ascii: bool) -> String {
     crate::peek::render(&app.peek, app.snapshot.as_ref(), width, ascii).join("\n")
-}
-
-/// The peek rows for one frame with their tone spans: the title plus
-/// the full unscrolled body, or nothing while the pane is closed.
-/// The Home frame paints these spans.
-pub(crate) fn peek_rows(app: &App, width: usize, ascii: bool) -> Vec<Vec<CellSeg>> {
-    if !app.peek.open {
-        return Vec::new();
-    }
-    crate::peek::render_full_rows(&app.peek, app.snapshot.as_ref(), width, ascii)
 }
 
 /// Stub: the footer (T4 owns the chips and sentences).
@@ -2539,12 +2528,9 @@ fn draw_agents(
     let enter = selected.is_some_and(|id| crate::peek::row_for_id(snapshot, id).is_some());
     let hint = crate::keys::hint_text_agents(width, enter);
     // The peek draws below the table on wide, tall screens only
-    // (120x40 and up): under that the table owns every row.
-    let peek: Vec<Vec<CellSeg>> = if (width as usize) >= 120 && (height as usize) >= 40 {
-        peek_rows(app, width as usize, ascii)
-    } else {
-        Vec::new()
-    };
+    // (120x40 and up): under that the table owns every row. The
+    // frame windows the pane's tail itself, where the rows left are
+    // known, so the pane reads the newest entries.
     let mut fr = crate::agents_view::agents_frame(
         app.agents.sort,
         app.agents.reverse,
@@ -2560,7 +2546,7 @@ fn draw_agents(
         app.home.show_help,
         hint,
         &app.search.query,
-        &peek,
+        &app.peek,
         app.is_saved,
     );
     // A saved copy marks the Agents frame after assembly, like Home
@@ -2776,9 +2762,15 @@ pub fn draw_home<B: Backend>(
             );
             return;
         }
-        let peek = peek_rows(app, width as usize, ascii);
-        // The peek rows arrive unscrolled, so the pane's offset
-        // rides alongside while the frame windows the rows it shows.
+        // The peek rows arrive unscrolled (laid out at the box
+        // inner width, so a wrapped row fits the pane instead of
+        // losing its tail to the box cut marker), with the newest
+        // entry's head alongside, so the pane's offset and its
+        // one-row pin ride together while the frame windows the rows
+        // it shows.
+        let peek_width = (width as usize).saturating_sub(crate::home::PEEK_BOX_CHROME);
+        let (peek, peek_head) =
+            crate::peek::full_rows_and_head(&app.peek, app.snapshot.as_ref(), peek_width, ascii);
         let coloured = app.coloured();
         // The boxed `?` help draws its own heavy box over Home: the
         // frame assembles with the flag off so the panes stay behind
@@ -2797,6 +2789,7 @@ pub fn draw_home<B: Backend>(
             height,
             ascii,
             &peek,
+            peek_head,
             app.peek.scroll,
             &app.search.query,
             coloured,
@@ -7033,6 +7026,13 @@ mod tests {
                     kind: String::new(),
                     text: "waiting on the checks".to_string(),
                 },
+                PeekLine {
+                    at: "19:40:03".to_string(),
+                    kind: String::new(),
+                    text: "packing the fourth line with enough words to wrap onto more rows \
+                        inside the box "
+                        .repeat(3),
+                },
             ],
             truncated: true,
         });
@@ -7059,6 +7059,7 @@ mod tests {
             for marker in [
                 "Peek: running the board sync (following)",
                 "19:40:00 says     curve summary written",
+                "19:40:03 says",
                 "Older lines are in the session file.",
             ] {
                 let head = truncate_line(marker, width, ascii);

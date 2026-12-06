@@ -1079,7 +1079,10 @@ fn fit_row(
 /// session-ended line for a finished agent, and the truncation marker
 /// when the server cut the tail. One core feeds every surface (the
 /// stream panes fold, the popup unfolds, plain prints the same rows),
-/// so the surfaces can never disagree.
+/// so the surfaces can never disagree. The second return names, for
+/// every entry, the body-row index its head row lands on, so a pane
+/// with room for one row can pin the newest head instead of a bare
+/// continuation line.
 #[allow(clippy::too_many_arguments)]
 fn layout_rows(
     doc: &PeekDoc,
@@ -1088,11 +1091,12 @@ fn layout_rows(
     fresh: usize,
     ended: Option<&str>,
     fold: bool,
-) -> Vec<Vec<crate::table::CellSeg>> {
+) -> (Vec<Vec<crate::table::CellSeg>>, Vec<usize>) {
     use crate::table::CellSeg;
     use crate::theme::Tone;
     let entries = entries_for(doc);
     let mut rows: Vec<Vec<crate::table::CellSeg>> = Vec::new();
+    let mut heads: Vec<usize> = Vec::new();
     // The cut is at the old end, so the truncation marker reads
     // first: a tail window below it never passes the newest line off
     // as the whole run.
@@ -1108,6 +1112,7 @@ fn layout_rows(
         if index > 0 && !shares_rule(&entries[index - 1], entry) {
             rows.push(rule_row(width, ascii));
         }
+        heads.push(rows.len());
         rows.extend(entry_rows(
             entry,
             width,
@@ -1123,9 +1128,24 @@ fn layout_rows(
             Tone::Text,
         )]);
     }
-    rows.into_iter()
-        .map(|row| fit_row(row, width, ascii))
-        .collect()
+    (
+        rows.into_iter()
+            .map(|row| fit_row(row, width, ascii))
+            .collect(),
+        heads,
+    )
+}
+
+/// The finished-agent word when the shown row has left the live
+/// set: ended, failed and lost agents read the session-ended line,
+/// every other state reads no line.
+fn ended_status<'a>(state: &PeekState, snapshot: Option<&'a Snapshot>) -> Option<&'a str> {
+    state
+        .shown
+        .as_ref()
+        .and_then(|target| row_for_target(snapshot, target))
+        .and_then(|row| row.status.as_deref())
+        .filter(|status| matches!(*status, "ended" | "failed" | "lost"))
 }
 
 /// The pane body's display rows for the state. Pure layout: every
@@ -1139,15 +1159,45 @@ pub fn body_rows(
 ) -> Vec<Vec<crate::table::CellSeg>> {
     match state.doc.as_ref() {
         Some(doc) if !doc.lines.is_empty() => {
-            let ended = state
-                .shown
-                .as_ref()
-                .and_then(|target| row_for_target(snapshot, target))
-                .and_then(|row| row.status.as_deref())
-                .filter(|status| matches!(*status, "ended" | "failed" | "lost"));
-            layout_rows(doc, width, ascii, state.fresh, ended, fold)
+            layout_rows(
+                doc,
+                width,
+                ascii,
+                state.fresh,
+                ended_status(state, snapshot),
+                fold,
+            )
+            .0
         }
         _ => Vec::new(),
+    }
+}
+
+/// The body-row index of the newest entry's head row, when the shown
+/// document has entries: the pin target when one body row is left,
+/// so a starved pane shows the head with its time and kind instead
+/// of a trailing continuation line. Parallel to the folded
+/// `body_rows` at the same width, so the index always names the same
+/// row; `None` with no document or no entries.
+pub fn newest_head(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+) -> Option<usize> {
+    match state.doc.as_ref() {
+        Some(doc) if !doc.lines.is_empty() => layout_rows(
+            doc,
+            width,
+            ascii,
+            state.fresh,
+            ended_status(state, snapshot),
+            true,
+        )
+        .1
+        .into_iter()
+        .last(),
+        _ => None,
     }
 }
 
@@ -1175,6 +1225,25 @@ pub fn measure_row(segs: &[crate::table::CellSeg]) -> Vec<crate::table::ToneSpan
         at += wide;
     }
     spans
+}
+
+/// The full pane rows plus the newest entry's head index at one
+/// width, or empty rows and no head while the pane is closed: the one
+/// head-aware read for boxed panes, so the rows and the head can
+/// never disagree on the layout. The head indexes the body rows (the
+/// title row excluded), matching the split every frame makes.
+pub fn full_rows_and_head(
+    state: &PeekState,
+    snapshot: Option<&Snapshot>,
+    width: usize,
+    ascii: bool,
+) -> (Vec<Vec<crate::table::CellSeg>>, Option<usize>) {
+    if !state.open {
+        return (Vec::new(), None);
+    }
+    let rows = render_full_rows(state, snapshot, width, ascii);
+    let head = newest_head(state, snapshot, width, ascii);
+    (rows, head)
 }
 
 /// The full pane rows with spans: the title plus the unscrolled
@@ -3355,7 +3424,7 @@ mod tests {
         assert_eq!(entries.len(), 2, "one entry per record summary");
         assert_eq!(entries[0].texts.len(), 2);
         assert_eq!(entries[1].texts.len(), 2);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec![
@@ -3382,7 +3451,7 @@ mod tests {
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 2, "the count row joins its summary");
         assert_eq!(entries[0].texts.len(), 3);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec![
@@ -3411,7 +3480,7 @@ mod tests {
         assert_eq!(entries.len(), 3, "one entry per head, got {entries:?}");
         assert_eq!(entries[0].texts.len(), 3);
         assert_eq!(entries[1].texts.len(), 2);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec![
@@ -3430,7 +3499,7 @@ mod tests {
         // marker (the old `write_t…`), capped at twelve columns; a
         // document naming only short kinds keeps the narrow column.
         let doc = case_doc(&[("t", "write_todos", "done"), ("t", "says", "ok")]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec![
@@ -3440,7 +3509,7 @@ mod tests {
             ]
         );
         let wide = case_doc(&[("t", "a_tool_name_far_too_long", "done")]);
-        let rows = row_texts(layout_rows(&wide, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&wide, 80, false, 0, None, true).0);
         assert_eq!(rows.len(), 1);
         assert!(
             rows[0].contains("a_tool_name\u{2026}"),
@@ -3453,7 +3522,7 @@ mod tests {
             rows[0]
         );
         let narrow = case_doc(&[("t", "says", "ok")]);
-        let rows = row_texts(layout_rows(&narrow, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&narrow, 80, false, 0, None, true).0);
         assert_eq!(rows, vec!["         says     ok".to_string()]);
     }
 
@@ -3468,7 +3537,7 @@ mod tests {
             ("t", "bash", "line 1 ok"),
             ("t", "bash", "line 2 ok"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 28, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 28, false, 0, None, true).0);
         assert_eq!(rows.len(), 1);
         assert!(
             rows[0].ends_with("+3 lines"),
@@ -3493,7 +3562,7 @@ mod tests {
             ("t2", "bash", "make lint"),
             ("t2", "bash", "ok"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec![
@@ -3532,7 +3601,7 @@ mod tests {
             "says",
             "The cache layout is ready for review now",
         )]);
-        let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec![
@@ -3545,13 +3614,72 @@ mod tests {
     }
 
     #[test]
+    fn newest_head_names_the_newest_entry_head_row() {
+        // Heads land on entry head rows: the newest head names the
+        // newest entry's first row, so a one-row pane can pin it. A
+        // wrapped newest message keeps its head first with its time
+        // and kind; a single-row newest entry is the last row.
+        let doc = case_doc(&[
+            ("2026-11-07T19:40:00-03:00", "says", "first"),
+            (
+                "2026-11-07T19:40:01-03:00",
+                "says",
+                "a second message long enough to wrap onto more rows",
+            ),
+            ("2026-11-07T19:40:02-03:00", "bash", "make check"),
+        ]);
+        let state = PeekState {
+            open: true,
+            doc: Some(doc),
+            ..Default::default()
+        };
+        let rows = row_texts(body_rows(&state, None, 30, false, true));
+        let head = newest_head(&state, None, 30, false).expect("a head");
+        assert!(
+            rows[head].starts_with("19:40:02 bash"),
+            "the newest head carries its time and kind, got {:?}",
+            rows
+        );
+        assert_eq!(head, rows.len() - 1, "a single-row entry ends the body");
+        // Newest entry wrapping: the head is its first row with
+        // continuations behind it.
+        let doc = case_doc(&[
+            ("2026-11-07T19:40:00-03:00", "says", "first"),
+            (
+                "2026-11-07T19:40:01-03:00",
+                "says",
+                "a second message long enough to wrap onto more rows",
+            ),
+        ]);
+        let state = PeekState {
+            open: true,
+            doc: Some(doc),
+            ..Default::default()
+        };
+        let rows = row_texts(body_rows(&state, None, 30, false, true));
+        let head = newest_head(&state, None, 30, false).expect("a head");
+        assert!(
+            rows[head].starts_with("19:40:01 says"),
+            "the newest head carries its time and kind, got {:?}",
+            rows
+        );
+        assert!(
+            rows.len() > head + 1,
+            "the wrapped entry keeps continuations behind its head, got {:?}",
+            rows
+        );
+        // No document, no head.
+        assert_eq!(newest_head(&PeekState::default(), None, 30, false), None);
+    }
+
+    #[test]
     fn a_tool_call_is_one_line_cut_on_the_shared_boundary() {
         let doc = case_doc(&[(
             "2026-11-07T19:40:01-03:00",
             "bash",
             &format!("{{\"command\": \"make check {}\"", "x".repeat(100)),
         )]);
-        let rows = row_texts(layout_rows(&doc, 40, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 40, false, 0, None, true).0);
         assert_eq!(rows.len(), 1, "a tool call never wraps");
         assert_eq!(rows[0].chars().count(), 40);
         assert!(
@@ -3564,7 +3692,7 @@ mod tests {
         // `docs/` prefixes: the image contract test reads those as
         // repo files the image must carry.
         let doc = case_doc(&[("t", "edit", "lib/peek.py")]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(rows, vec!["         edit     lib/peek.py".to_string()]);
     }
 
@@ -3575,7 +3703,7 @@ mod tests {
             ("t", "result", "line 0 ok"),
             ("t", "result", "line 1 ok"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec!["         result   -> bash | success +2 lines".to_string()]
@@ -3585,13 +3713,13 @@ mod tests {
             ("t", "result", "-> bash | success"),
             ("t", "result", "only"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec!["         result   -> bash | success +1 line".to_string()]
         );
         let doc = case_doc(&[("t", "result", "-> bash | success")]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec!["         result   -> bash | success".to_string()]
@@ -3605,7 +3733,7 @@ mod tests {
             ("t", "result", "line 0 ok"),
             ("t", "result", "line 1 ok"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, false));
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, false).0);
         assert_eq!(
             rows,
             vec![
@@ -3625,7 +3753,7 @@ mod tests {
             ("t2", "result", "-> bash | success"),
             ("t3", "says", "done"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true).0);
         assert_eq!(rows.len(), 7, "four entries read seven rows, got {rows:?}");
         assert!(rows[1].chars().all(|c| c == '\u{2500}'));
         assert!(rows[3].chars().all(|c| c == '\u{2500}'));
@@ -3637,7 +3765,7 @@ mod tests {
             ("t1", "bash", "make lint"),
             ("t2", "edit", "lib/peek.py"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 40, true, 0, None, true));
+        let rows = row_texts(layout_rows(&doc, 40, true, 0, None, true).0);
         assert_eq!(
             rows.len(),
             4,
@@ -3661,7 +3789,7 @@ mod tests {
             ("2026-11-07T19:40:03-03:00", "error", "-> bash | failed"),
             ("unknown", "unknown", "not JSON"),
         ]);
-        let rows = layout_rows(&doc, 80, false, 0, None, true);
+        let rows = layout_rows(&doc, 80, false, 0, None, true).0;
         let tones: Vec<Vec<Tone>> = rows
             .iter()
             .map(|row| {
@@ -3702,7 +3830,7 @@ mod tests {
             ("t1", "says", "b"),
             ("t2", "says", "c"),
         ]);
-        let rows = row_texts(layout_rows(&doc, 80, false, 2, None, true));
+        let rows = row_texts(layout_rows(&doc, 80, false, 2, None, true).0);
         assert!(
             !rows[0].ends_with(" new"),
             "older entries never mark, got {:?}",

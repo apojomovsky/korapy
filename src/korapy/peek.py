@@ -47,8 +47,15 @@ MIN_ENTRIES = 40
 WINDOW_MAX_BYTES = 1 << 20
 
 #: Characters one peek line keeps at most: the tail renderer's own
-#: width, so a peek line and a tail line shorten the same way.
+#: width, so a peek line and a tail line shorten the same way. The
+#: agent's own words keep the wider message width instead (below),
+#: cut on a word boundary with the shared marker.
 LINE_WIDTH = runtime_tail.WIDTH
+
+#: Characters one peek `says` row keeps at most: the tail's own
+#: message width, so a peek message and a tail message shorten the
+#: same way, on a word boundary and never mid-word.
+SAYS_WIDTH = runtime_tail.SAYS_WIDTH
 
 #: Output rows one record keeps behind its head row: the entry reads
 #: head, count, bounded body, so a 300-line result still leaves room
@@ -170,6 +177,21 @@ def _stamp_of(entry):
             return value.strip()[:STAMP_WIDTH]
         return MISSING_STAMP
     return MISSING_STAMP
+
+
+def cap_text(kind, text):
+    """One peek row's text capped for its kind (pure).
+
+    The agent's own words wrap in the pane instead of cutting, so
+    they keep the tail's wider message width, cut on a word boundary
+    with the shared marker; every other row keeps the line width, so
+    a tool target still heads a single row. Either cap bounds bytes
+    too (a few kilobytes at most), so a pathological paste cannot
+    blow the pane.
+    """
+    if kind == runtime_tail.SAYS:
+        return runtime_tail.says_line(text)
+    return text[:LINE_WIDTH]
 
 
 def _count_text(cut):
@@ -322,7 +344,7 @@ def _entry_groups(data):
             row = {
                 "at": pending_stamp,
                 "kind": runtime_tail.SAYS,
-                "text": text.strip()[:LINE_WIDTH],
+                "text": cap_text(runtime_tail.SAYS, text.strip()),
             }
         pending.clear()
         return row
@@ -349,7 +371,7 @@ def _entry_groups(data):
             groups.append([span])
         stamp = _stamp_of(entry)
         rows = [
-            {"at": stamp, "kind": kind, "text": text.strip()[:LINE_WIDTH]}
+            {"at": stamp, "kind": kind, "text": cap_text(kind, text.strip())}
             for kind, text in rendered
         ]
         if (

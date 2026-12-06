@@ -1126,9 +1126,9 @@ pub(crate) fn next_starts_lines(snapshot: &Snapshot) -> Vec<String> {
 /// Lay out the Agents screen. `reserved` counts the rows the frame
 /// does not own (the prompt, the go-to candidates and the hint bar),
 /// so the body windows against the rows it really has; `--plain`
-/// passes no reservation and an unbounded height. `peek` carries the
-/// peek pane rows with their tone spans (empty while the pane is
-/// closed): they draw below the table on wide, tall screens only.
+/// passes no reservation and an unbounded height. `peek_state`
+/// carries the peek pane (closed while the pane is closed): its tail
+/// window draws below the table on wide, tall screens only.
 /// `is_saved` marks the table
 /// title with the saved mark, like every Home pane title carries on
 /// a saved copy, so the table never passes for live state; the mark
@@ -1150,7 +1150,7 @@ pub fn agents_frame(
     show_help: bool,
     hint: String,
     highlight: &str,
-    peek: &[Vec<CellSeg>],
+    peek_state: &crate::peek::PeekState,
     is_saved: bool,
 ) -> AgentsFrame {
     let width_usize = width as usize;
@@ -1444,15 +1444,20 @@ pub fn agents_frame(
         tones.push(Tone::Text);
         spans.push(Vec::new());
     }
-    if width_usize >= 120 && (height as usize) >= 40 && !peek.is_empty() {
+    // The peek windowed into the rows left under the table: the
+    // tail, never the oldest entries, through the same window the
+    // agent view reads, so the two surfaces never disagree.
+    if width_usize >= 120 && (height as usize) >= 40 && peek_state.open {
         let used: usize = shown.iter().map(|block| block.lines.len()).sum::<usize>()
             + usize::from(detail.is_some())
             + 1;
         let leftover = cap.saturating_sub(used);
-        for peek_row in peek.iter().take(leftover) {
-            lines.push(crate::peek::row_text(peek_row));
+        for peek_row in
+            crate::peek::render_windowed_rows(peek_state, snapshot, width_usize, ascii, leftover)
+        {
+            lines.push(crate::peek::row_text(&peek_row));
             tones.push(Tone::Text);
-            spans.push(crate::peek::measure_row(peek_row));
+            spans.push(crate::peek::measure_row(&peek_row));
         }
     }
     lines.push(hint);
@@ -2146,7 +2151,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 false,
             );
             let first = frame
@@ -2159,6 +2164,75 @@ mod tests {
                 "the narrow first line keeps the long mark {mark:?}, got {first:?}"
             );
         }
+    }
+
+    #[test]
+    fn agents_peek_windows_the_tail_at_120x40() {
+        // The Agents peek reads the newest entries: with sixty
+        // entries and room for a fraction, the newest entry draws
+        // under its follow title while the oldest never does, never
+        // the head of the document.
+        let row = full_row(
+            "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
+        );
+        let doc = doc_with(vec![row], 1000.0);
+        let lines: Vec<crate::model::PeekLine> = (0..60)
+            .map(|n| crate::model::PeekLine {
+                at: format!("19:40:{n:02}"),
+                kind: String::new(),
+                text: format!("entry {n}"),
+            })
+            .collect();
+        let peek_state = crate::peek::PeekState {
+            open: true,
+            following: true,
+            scroll: usize::MAX,
+            shown: Some(crate::peek::PeekTarget {
+                id: "agent-1".to_string(),
+                repo: "repo-a".to_string(),
+                number: 1,
+                role: Some("worker".to_string()),
+            }),
+            doc: Some(crate::model::PeekDoc {
+                state: "ready".to_string(),
+                lines,
+                truncated: true,
+            }),
+            ..crate::peek::PeekState::default()
+        };
+        let frame = agents_frame(
+            SortKey::Running,
+            false,
+            true,
+            Some(&doc),
+            Some("agent-1"),
+            0,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            1,
+            false,
+            false,
+            "hint".to_string(),
+            "",
+            &peek_state,
+            false,
+        );
+        assert!(
+            frame.lines.iter().any(|line| line.contains("(following)")),
+            "the tail window keeps the follow title, got {:?}",
+            frame.lines
+        );
+        assert!(
+            frame.lines.iter().any(|line| line.contains("entry 59")),
+            "the newest entry draws, got {:?}",
+            frame.lines
+        );
+        assert!(
+            !frame.lines.iter().any(|line| line.contains("entry 0")),
+            "the oldest entry never draws, got {:?}",
+            frame.lines
+        );
     }
 
     /// The display-column start of a needle in a frame line: the
@@ -2351,7 +2425,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 false,
             )
         };
@@ -2877,7 +2951,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         for line in &frame.lines {
@@ -2914,7 +2988,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         assert!(
@@ -2953,7 +3027,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 false,
             );
             for line in &frame.lines {
@@ -3003,7 +3077,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 true,
             );
             let title = frame
@@ -3036,7 +3110,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 false,
             );
             assert!(
@@ -3075,7 +3149,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         let at = frame.selected.expect("the selection shows");
@@ -3125,7 +3199,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         assert!(
@@ -3473,7 +3547,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         let text = frame.lines.join("\n");
@@ -3543,7 +3617,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         let text = frame.lines.join("\n");
@@ -3599,7 +3673,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         assert!(
@@ -3739,7 +3813,7 @@ mod tests {
             false,
             "hint".to_string(),
             "",
-            &[],
+            &crate::peek::PeekState::default(),
             false,
         );
         assert_eq!(frame.lines[1], "0 of 10 slots");
@@ -3772,7 +3846,7 @@ mod tests {
                 false,
                 "hint".to_string(),
                 "",
-                &[],
+                &crate::peek::PeekState::default(),
                 false,
             );
             assert!(

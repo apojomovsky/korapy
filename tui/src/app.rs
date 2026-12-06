@@ -1228,7 +1228,11 @@ fn peek_visible_body(app: &App) -> usize {
     }
     let width = app.home.view_width.min(u16::MAX as usize) as u16;
     let height = app.home.view_height.min(u16::MAX as usize) as u16;
-    let peek = crate::render::peek_rows(app, width as usize, app.ascii);
+    // The scroll math windows the same inner-width rows the draw
+    // path paints, so the offset clamps into the rows it shows.
+    let peek_width = (width as usize).saturating_sub(crate::home::PEEK_BOX_CHROME);
+    let (peek, peek_head) =
+        peek::full_rows_and_head(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
     let coloured = app.coloured();
     crate::home::home_frame_with_scroll(
         &app.home,
@@ -1240,6 +1244,7 @@ fn peek_visible_body(app: &App) -> usize {
         height,
         app.ascii,
         &peek,
+        peek_head,
         app.peek.scroll,
         &app.search.query,
         coloured,
@@ -4916,10 +4921,18 @@ mod tests {
                 "Esc",
             ] {
                 press(&mut app, key);
-                let peek = if app.peek.open {
-                    peek::render_full_rows(&app.peek, app.snapshot.as_ref(), width as usize, false)
+                let (peek, peek_head) = if app.peek.open {
+                    let rows = peek::render_full_rows(
+                        &app.peek,
+                        app.snapshot.as_ref(),
+                        width as usize,
+                        false,
+                    );
+                    let head =
+                        peek::newest_head(&app.peek, app.snapshot.as_ref(), width as usize, false);
+                    (rows, head)
                 } else {
-                    Vec::new()
+                    (Vec::new(), None)
                 };
                 // The offset rides with the unscrolled rows, the same
                 // pair the draw path assembles.
@@ -4933,6 +4946,7 @@ mod tests {
                     height,
                     false,
                     &peek,
+                    peek_head,
                     app.peek.scroll,
                     "",
                     app.coloured(),

@@ -1473,9 +1473,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": "peek unavailable"})
             return
         # The bound holds at the seam, whichever reader answered: an
-        # explicit `last` keeps the newest lines, each stamp and text
-        # capped; the entry-bounded default passes through whole (the
-        # reader's entry cap is the bound).
+        # explicit `last` keeps the newest lines, each stamp, kind and
+        # text capped; the entry-bounded default passes through whole
+        # (the reader's entry cap is the bound). Says rows keep the
+        # wider message width through the one peek cap, so a message
+        # is never cut mid-word here after surviving the reader whole.
         raw_lines = doc.get("lines") or []
         kept = raw_lines if limit is None else raw_lines[-limit:]
         lines = []
@@ -1484,19 +1486,19 @@ class _Handler(BaseHTTPRequestHandler):
                 at = row.get("at")
                 kind = row.get("kind")
                 text = row.get("text")
+                kind_word = (
+                    kind.strip()
+                    if isinstance(kind, str) and kind.strip()
+                    else peek_module.DEFAULT_KIND
+                )[: peek_module.KIND_WIDTH]
+                text_word = text if isinstance(text, str) and text else peek_module.UNKNOWN_KIND
                 lines.append(
                     {
                         "at": (at if isinstance(at, str) and at else peek_module.MISSING_STAMP)[
                             : peek_module.STAMP_WIDTH
                         ],
-                        "kind": (
-                            kind.strip()
-                            if isinstance(kind, str) and kind.strip()
-                            else peek_module.DEFAULT_KIND
-                        )[: peek_module.KIND_WIDTH],
-                        "text": (
-                            text if isinstance(text, str) and text else peek_module.UNKNOWN_KIND
-                        )[: peek_module.LINE_WIDTH],
+                        "kind": kind_word,
+                        "text": peek_module.cap_text(kind_word, text_word),
                     }
                 )
             else:
