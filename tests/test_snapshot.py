@@ -969,6 +969,27 @@ class SectionErrors(unittest.TestCase):
         self.assertEqual(doc["fleet_header"]["stale_s"], registry.default_config()["stale_s"])
         self.assertEqual(doc["agents"][0]["status"], "quiet")
 
+    def test_non_finite_quiet_bound_stamps_and_reads_the_registry_default(self):
+        default = registry.default_config()["stale_s"]
+        for bound in (float("inf"), float("nan")):
+            with self.subTest(bound=bound):
+                rows = view((entry("q1", age=700), "live"))
+                doc = doc_of(registry_view=rows, stale_s=bound)
+                self.assertEqual(doc["fleet_header"]["stale_s"], default)
+                self.assertEqual(doc["agents"][0]["status"], "quiet")
+
+    def test_non_finite_bound_judges_the_command_on_the_registry_default(self):
+        default = registry.default_config()["stale_s"]
+        procs = [{"pid": 1, "age_s": 2000, "cpu_s": 300.0, "argv": ["make", "check"]}]
+        for bound in (float("inf"), float("nan")):
+            with self.subTest(bound=bound):
+                self.assertEqual(snapshot._quiet_after_s(bound), default)
+                self.assertIsNone(
+                    registry.busy_command(
+                        procs, 900, prev=(100.0, T0 - 2 * default), now=T0, stale_s=bound
+                    )
+                )
+
 
 class AgentStatusRow(unittest.TestCase):
     """Every agent row carries the one server-decided status word."""

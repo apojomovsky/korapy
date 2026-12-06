@@ -201,17 +201,14 @@ def _quiet_after_s(stale_s):
     The one fallback for the quiet bound: `registry.default_config`
     owns the default, and every row resolves through it, so tuning
     `registry.stale_s` moves the server word together with the stamped
-    header. An unusable bound (missing, non-numeric, non-positive)
-    reads as the default, never as no bound.
+    header. An unusable bound (missing, non-numeric, non-positive,
+    non-finite) reads as the default, never as no bound, judged by
+    `registry.usable_bound` (the one owner, shared with the watermark
+    judge).
     """
     from korapy import registry
 
-    if (
-        isinstance(stale_s, bool)
-        or not isinstance(stale_s, (int, float))
-        or not math.isfinite(stale_s)
-        or stale_s <= 0
-    ):
+    if not registry.usable_bound(stale_s):
         return registry.default_config()["stale_s"]
     return stale_s
 
