@@ -5,14 +5,14 @@ p┃Project: proj-a                                         ┃…
 ┌┃Waiting: not reported                                   ┃┐
 │┃Label: needs-decision                                   ┃│
 ├┃                                                        ┃┤
-│┃↓ 2 more lines                                          ┃│
-│┃1) cache on disk                                        ┃│
-└┃2) cache in memory ★ recommended                        ┃┘
-┌┃3) no cache                                             ┃┐
-│┃d) Discuss it                                           ┃│
-├┃o) My own answer                                        ┃┤
-│┃a coordinator reads it                                  ┃│
-└┃Answer repo-a#38 with option 1? Enter send, m note, Esc…┃┘
+│┃An Options block asks for a decision: 3 options, one    ┃│
+│┃↓ 1 more lines                                          ┃│
+└┃1) cache on disk                                        ┃┘
+┌┃2) cache in memory ★ recommended                        ┃┐
+│┃3) no cache                                             ┃│
+├┃d) Discuss it                                           ┃┤
+│┃o) My own answer                                        ┃│
+└┃a coordinator reads it                                  ┃┘
 ┌┃sending...                                              ┃┐
 │┃Ticket URL: https://example.com/repo-a/38               ┃│
 ├┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38          ┃┤

@@ -14,11 +14,11 @@ pi┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━�
 │ ┃d) Discuss it                                                             ┃ │
 │ ┃o) My own answer                                                          ┃ │
 ├─┃a coordinator reads it                                                    ┃─┤
-│ ┃Answer repo-a#38 with option 1? Enter send, m note, Esc back              ┃ │
-├─┃sending...                                                                ┃─┤
-│ ┃Ticket URL: https://example.com/repo-a/38                                 ┃ │
+│ ┃sending...                                                                ┃ │
+├─┃Ticket URL: https://example.com/repo-a/38                                 ┃─┤
 │ ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38                            ┃ │
 │ ┃                                                                          ┃ │
 │ ┗ Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛ │
+│ ✕ failed    repo-a#40   worker        1h │   github       Pacing is normal.  │
 └─ ○ 1 ended, za to unfold  +1 more ───────┴─ 3 more below ────────────────────┘
 q quit Tab panes a j/k move Enter details y yank / search : command ? help

@@ -2297,6 +2297,9 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
     // Answer rows while a Decision shows its Summary: digits pick an
     // option row (`1`–`9`), `d` opens discuss, `o` the own-answer
     // box. Picking shows the confirm line; `Enter` sends from there.
+    // While a post is in flight every key that opens an input or
+    // arms a send stays quiet: the screen already says `sending...`
+    // and a second answer would be swallowed as a duplicate.
     if on_decision_summary(app)
         && app.popup.as_ref().is_some_and(|pop| {
             matches!(
@@ -2305,6 +2308,14 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             )
         })
     {
+        if answer_sending_for_popup(app)
+            && (key == "d"
+                || key == "o"
+                || key == "m"
+                || (key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return Vec::new();
+        }
         if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
             if let Some(digit) = key.chars().next() {
                 let rows = popup_answer_rows(app);
@@ -2437,6 +2448,12 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 let mode = app.popup.as_ref().map(|pop| pop.answer_mode.clone());
                 match mode {
                     Some(popup::AnswerMode::Pick) => {
+                        // While a post is in flight choosing a row
+                        // would arm a second answer the send swallows
+                        // as a duplicate, so `Enter` stays quiet too.
+                        if answer_sending_for_popup(app) {
+                            return Vec::new();
+                        }
                         let rows = popup_answer_rows(app);
                         let index = app.popup.as_ref().map(|pop| pop.option_idx).unwrap_or(0);
                         match rows.get(index).copied() {
@@ -5130,6 +5147,59 @@ mod tests {
             Vec::new(),
             "Enter mid-flight is the same send, not a second"
         );
+    }
+
+    #[test]
+    fn second_answer_stays_quiet_while_a_send_is_in_flight() {
+        // `Esc` mid-flight steps back to the rows, but the post is
+        // still out: `o`, `d`, a digit, `m` and `Enter` must open
+        // and arm nothing, or the second answer is swallowed as a
+        // duplicate of the first with no draft kept.
+        let mut app = decision_popup(
+            vec![(1, "ship it", false), (2, "hold it", true)],
+            vec![],
+            false,
+        );
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let sent = press(&mut app, "Enter");
+        assert!(
+            sent.iter()
+                .any(|effect| matches!(effect, Effect::RunAnswer { .. })),
+            "Enter sends the picked option, got {sent:?}"
+        );
+        assert!(
+            app.answer_inflight.is_some(),
+            "the post is in flight while the worker runs"
+        );
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Pick)
+            ),
+            "Esc steps back to the rows"
+        );
+        for key in ["o", "d", "2", "m", "Enter"] {
+            assert_eq!(
+                press(&mut app, key),
+                Vec::new(),
+                "{key:?} starts no second answer mid-flight"
+            );
+        }
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Pick)
+            ),
+            "the rows never armed a confirm mid-flight"
+        );
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|pop| pop.answer_text.is_empty()),
+            "no box collected words mid-flight"
+        );
+        assert!(app.popup.is_some(), "no key closed the popup");
     }
 
     #[test]

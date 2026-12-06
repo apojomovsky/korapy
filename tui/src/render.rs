@@ -880,7 +880,14 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
                 _ => "Enter confirm  Esc keep draft  Alt-Enter newline".to_string(),
             },
             popup::AnswerMode::Pick => {
-                "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help".to_string()
+                // While a post is in flight the rows arm nothing:
+                // only the step back still acts.
+                if sending {
+                    "Esc back".to_string()
+                } else {
+                    "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help"
+                        .to_string()
+                }
             }
         }
     } else {
@@ -1572,31 +1579,31 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                 // reads; `Enter` sends through `korapy answer`,
                 // `m` opens the note box, `Esc` steps back to the
                 // rows. The typed confirm echoes the first line of
-                // the text being sent.
-                match &pop.answer_mode {
-                    popup::AnswerMode::Confirm { number, note } => {
-                        pinned.push(words::answer_confirm_line(
-                            &reference,
-                            *number,
-                            note.as_deref(),
-                        ));
-                    }
-                    popup::AnswerMode::ConfirmTyped { discuss } => {
-                        let first = pop.answer_text.lines().next().unwrap_or("");
-                        if *discuss {
-                            pinned.push(words::question_send_confirm_line(&reference, first));
-                        } else {
-                            pinned.push(words::answer_send_confirm_line(&reference, first));
-                        }
-                    }
-                    _ => {}
-                }
-                // While a post is in flight the screen says so
-                // instead of sitting on the stale confirm line: the
-                // send runs on a worker thread and the fold reports
-                // it.
+                // the text being sent. While a post is in flight the
+                // screen says so instead of sitting on the stale
+                // confirm line (and its dead key hints): the send
+                // runs on a worker thread and the fold reports it.
                 if crate::app::answer_sending_for_popup(app) {
                     pinned.push(words::ANSWER_SENDING.to_string());
+                } else {
+                    match &pop.answer_mode {
+                        popup::AnswerMode::Confirm { number, note } => {
+                            pinned.push(words::answer_confirm_line(
+                                &reference,
+                                *number,
+                                note.as_deref(),
+                            ));
+                        }
+                        popup::AnswerMode::ConfirmTyped { discuss } => {
+                            let first = pop.answer_text.lines().next().unwrap_or("");
+                            if *discuss {
+                                pinned.push(words::question_send_confirm_line(&reference, first));
+                            } else {
+                                pinned.push(words::answer_send_confirm_line(&reference, first));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
                 // A Decision with a live agent row merges both: the
@@ -5867,8 +5874,28 @@ mod tests {
         assert_eq!(sending, "Esc back");
         let sending_typed = chrome_keys_for(&["o", "h", "i", "Enter", "Enter"]);
         assert_eq!(sending_typed, "Esc back");
+        // Stepping back to the rows mid-flight arms nothing, so the
+        // row keys read quiet there too.
+        let sending_pick = chrome_keys_for(&["1", "Enter", "Esc"]);
+        assert_eq!(sending_pick, "Esc back");
         let risky = chrome_keys_for_risky(&["1"], true);
         assert_eq!(risky, "Esc back");
+    }
+
+    /// While a post is in flight the pinned line reads as sending,
+    /// not as the stale confirm line: no dead `Enter send` hint
+    /// survives under the rows.
+    #[test]
+    fn sending_pins_no_key_hints() {
+        let out = answer_buffer(80, 24, &["1", "Enter"], false);
+        assert!(
+            out.contains("sending..."),
+            "the flight reads as sending, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Enter send"),
+            "no dead send hint survives mid-flight, got:\n{out}"
+        );
     }
 
     /// The answer-flow screens: the confirm line, the text box, the
