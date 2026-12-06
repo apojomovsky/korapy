@@ -232,9 +232,15 @@ the snapshot only summarizes:
   carrying `key` (the step identifier: `key`, never `step`), `state`
   (`done`, `now`, `waiting`, `failed`, `skipped`, `na`, `unknown`,
   `next`), `at` (absent when unknown), `approx`, `until`, a capped
-  `detail`, and `count` where it counts rounds; the `fixes` step is
+  `detail`, and `count` where it counts rounds; the `ready` step ends
+  at the first take that led to work while `taken` reports the take
+  backing the running worker or pull, and the `fixes` step is
   followed by one sub-row per review round with its own time and
-  finding count. `events` folds the ticket's drive-journal entries
+  finding count. When a step or event list spans more than one UTC
+  day, the first dated row and every row whose day differs from the
+  previous dated row's carry `date` (the ISO day) beside `at`, so a
+  day-crossing timeline still reads with its dates. `events` folds
+  the ticket's drive-journal entries
   (at most 40 after repeats fold, newest kept, `truncated` when rows
   drop) plus one row per review record; waits fold by code
   (`wait: hold`), starts read as `started`, and no event repeats a

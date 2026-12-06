@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "20-tui-dashboard.md"
 WORDS = ROOT / "src" / "korapy" / "web" / "next" / "words.js"
+WORDS_RS = ROOT / "tui" / "src" / "words.rs"
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 
 #: Boxed-ledger lines start with one of these; title, verdict, chip,
@@ -75,17 +76,21 @@ def ledger_blocks(text):
 
 
 def pipeline_strip_lines(lines):
-    """Unboxed ledger lines carrying pipeline counts.
+    """Unboxed ledger-block lines carrying pipeline counts.
 
     Low 1451: key on any `tickets.STAGES` word (plus the drive
-    `starts today` count that shares the ruled strip) instead of
-    on `review` plus a rule character. A reflowed strip can wrap
-    so the first ruled line reads `queued 2 ... working 2` with
-    no `review` token, and a renamed count can read
-    `working 1 review 2` with no rule character; both escaped
-    the old `review` + pipe pin. Scoping to ledger mockups keeps
-    the prose stage list out, and the unboxed check keeps boxed
-    table rows (which may mention review) out.
+    `starts today` count that shares the ruled strip, plus a bare
+    `review \\d` count so a reflow stranding a renamed count alone
+    still selects it) instead of on `review` plus a rule character.
+    A reflowed strip can wrap so the first ruled line reads
+    `queued 2 ... working 2` with no `review` token, and a renamed
+    count can read `working 1 review 2` with no rule character;
+    both escaped the old `review` + pipe pin. Callers must pass
+    only ledger-mockup lines (`ledger_blocks` output): the helper
+    does not itself exclude a prose stage list, and the unboxed
+    check only keeps boxed table rows (which may mention review)
+    out. Low 1692 pins the `starts today` token to `starts_line`
+    in `tui/src/words.rs` (see the 120-strip test).
     """
     from korapy import tickets
 
@@ -93,7 +98,8 @@ def pipeline_strip_lines(lines):
     return [
         line
         for line in lines
-        if not line.startswith(BORDER_OPENERS) and any(token in line for token in tokens)
+        if not line.startswith(BORDER_OPENERS)
+        and (any(token in line for token in tokens) or re.search(r"review \d", line) is not None)
     ]
 
 
@@ -212,51 +218,63 @@ class LedgerDocContent(unittest.TestCase):
         prose may wrap the stage list across lines, boxed table rows
         may mention review, so the pin scopes to the Pipeline strip
         block (ledger mockups) and keys on any `tickets.STAGES` word
-        instead of on `review` in a ruled line (Low 1451).
+        instead of on `review` in a ruled line (Low 1451). A reflowed
+        strip may wrap so one line carries no `in review` (Low 1696),
+        so the asserts run over the joined strip, not per line.
         """
         self.assertIn('"in review"', WORDS.read_text(encoding="utf-8"))
         blocks = ledger_blocks(self.text)
         strip = pipeline_strip_lines(line for _info, lines in blocks for line in lines)
         self.assertTrue(strip)
-        for line in strip:
-            with self.subTest(line=line[:24]):
-                self.assertIn("in review", line)
-                self.assertIsNone(re.search(r"(?<!in )review \d", line))
+        joined = "\n".join(strip)
+        self.assertIn("in review", joined)
+        self.assertIsNone(re.search(r"(?<!in )review \d", joined))
 
     def test_the_strip_selector_catches_a_renamed_review_without_queued(self):
-        """Low 1448/1451: the pin keys on any STAGES word, never `queued`.
+        """Low 1448/1451/1691/1696: the pin keys on any STAGES word, never `queued`.
 
         A strip line reading `working 1 │ review 2 │ fixing 0`
         renames the `in review` stage with no `queued` token; a
         reflowed strip can also wrap so the first ruled line reads
         `queued 2 │ blocked 1 │ working 2` with no `review` token,
-        and a rename can read `working 1 review 2` with no rule
-        character. The selector must still select each, and the
-        stage-word rule must still reject the renamed one; a
-        `queued`-keyed selector let the first escape, and the old
-        `review` + pipe pin let the other two escape. Boxed table
-        rows mentioning review never count.
+        a rename can read `working 1 review 2` with no rule
+        character, and a reflow can strand a renamed count alone as
+        `review 2` with no sibling STAGES word. The selector must
+        still select each, and the stage-word rule must still reject
+        the renamed ones; a `queued`-keyed selector let the first
+        escape, and the old `review` + pipe pin let the others
+        escape. Boxed table rows mentioning review never count, and
+        a ruled line with neither a STAGES word nor a bare review
+        count never counts either (Low 1691 pins both branches on
+        synthetic lines, never on live doc content). Prose stage lists stay out through the
+        `ledger_blocks` scoping the callers apply.
         """
         for evil in (
             "working 1 │ review 2 │ fixing 0",
             "queued 2 │ blocked 1 │ working 2",
             "working 1 review 2",
+            "review 2",
         ):
             with self.subTest(evil=evil):
                 self.assertEqual(pipeline_strip_lines([evil]), [evil])
         renamed = "working 1 │ review 2 │ fixing 0"
         self.assertNotIn("in review", renamed)
         self.assertIsNotNone(re.search(r"(?<!in )review \d", renamed))
-        boxed = next(
-            (
-                line
-                for line in self.text.splitlines()
-                if line.startswith(BORDER_OPENERS) and "review" in line
-            ),
-            None,
+        self.assertEqual(pipeline_strip_lines(["foo 1 │ bar 2"]), [])
+        self.assertEqual(pipeline_strip_lines(["│ in review 1 │"]), [])
+        prose_text = (
+            "the stages print in pipeline order: queued, blocked, working\n"
+            "```\n"
+            " queued 2 │ in review 1\n"
+            "┌────────┐\n"
+            "```\n"
         )
-        self.assertIsNotNone(boxed)
-        self.assertEqual(pipeline_strip_lines([boxed]), [])
+        prose_blocks = ledger_blocks(prose_text)
+        self.assertEqual(len(prose_blocks), 1)
+        self.assertEqual(
+            pipeline_strip_lines(line for _info, lines in prose_blocks for line in lines),
+            [" queued 2 │ in review 1"],
+        )
 
     def test_the_status_word_names_its_key(self):
         """Low 1431/1: the never-derive rule names the `status` key.
@@ -341,17 +359,26 @@ class LedgerDocContent(unittest.TestCase):
         mockup must draw a ruled strip line carrying both, or the T4
         implementer ships the 80 six-stage strip at every width.
         Selection shares the `pipeline_strip_lines` pin (Low 1451).
+        A reflowed strip may wrap so one line carries no `merged`
+        (Low 1696), so the asserts run over the joined strip.
+        Low 1692: the `starts today` selector token is pinned to its
+        owner, the `starts_line` formatter in `tui/src/words.rs`, the
+        way `in review` is pinned to `words.js` above. The pin matches
+        the formatter's `of {max}` literal, which only `starts_line`
+        carries, so a bare doc-comment mention cannot satisfy it. A
+        reworded drive count plus a reflowed strip carrying only that
+        count would otherwise let a rename escape the pin fail-open.
         """
+        self.assertIn("of {max} starts today", WORDS_RS.read_text(encoding="utf-8"))
         blocks = ledger_blocks(DOC.read_text(encoding="utf-8"))
         wide = [lines for _info, lines in blocks if max(map(display_width, lines)) == 120]
         self.assertTrue(wide)
         strip = pipeline_strip_lines(line for lines in wide for line in lines)
         self.assertTrue(strip)
-        for line in strip:
-            with self.subTest(line=line[:24]):
-                self.assertIn("merged", line)
-                self.assertIn("starts today", line)
-                self.assertIn("in review", line)
+        joined = "\n".join(strip)
+        self.assertIn("merged", joined)
+        self.assertIn("starts today", joined)
+        self.assertIn("in review", joined)
 
 
 if __name__ == "__main__":

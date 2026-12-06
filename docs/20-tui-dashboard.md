@@ -870,7 +870,9 @@ palette only when asked for by the flag); at truecolor and 256 the
 theme comes from `--theme`, then `COLORFGBG` (a light background
 picks the light tokens), then an OSC 11 background query (100 ms
 timeout, sent before the event loop starts and only for truecolor
-or 256, never able to eat a keypress), falling back to dark. At 16
+or 256, never eating a waiting keypress; a key typed exactly
+mid-reply that continues the reply bytes still reads as reply
+text), falling back to dark. At 16
 colours and under `NO_COLOR` the theme changes no rendering, so no
 query ever runs there. Nothing is persisted: every launch
 re-reads the flags and the environment. The `?` help overlay ends
