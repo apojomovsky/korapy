@@ -4279,10 +4279,12 @@ mod tests {
             .collect()
     }
 
-    /// Whether a table text names windowed-out rows: either scroll
-    /// count, alone or beside the other (`1 above, 3 below`).
+    /// Whether a table text names windowed-out rows: a directional
+    /// scroll count (`1 more below`, `1 above, 3 below`) or the
+    /// `+N more` hidden-rows marker, which ends the line with no
+    /// trailing space on a narrow title.
     fn names_hidden(text: &str) -> bool {
-        text.contains("more ") || text.contains("above") || text.contains("below")
+        text.contains("more") || text.contains("above") || text.contains("below")
     }
 
     /// The non-blank body-row texts of one table: the pair pads
@@ -6613,8 +6615,8 @@ mod tests {
     #[test]
     fn limits_takes_focus_only_where_it_can_show_title_rule_and_row() {
         // The one Tab/Enter predicate: the fixture draws Limits at
-        // 80x24, hides it at 40x12, and draws nothing with no
-        // snapshot at all.
+        // 80x24, draws its chrome with no rows at 40x12, and draws
+        // nothing with no snapshot at all.
         let doc = fixture_doc();
         let mut state = HomeState::default();
         state.view_width = 80;
@@ -6633,7 +6635,33 @@ mod tests {
         state.view_height = 12;
         assert!(
             !limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
-            "40x12 hides Limits entirely"
+            "40x12 leaves Limits its chrome with no rows"
+        );
+        // Pin the chrome the probe sees directly: focused at 40x12
+        // Limits keeps its title and rule with zero meter rows, so
+        // the message above cannot drift back to "title only" or
+        // "hidden entirely".
+        let mut probed = state.clone();
+        probed.focus = Pane::Limits;
+        let frame = home_frame(
+            &probed,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            40,
+            12,
+            false,
+            &[],
+            "",
+            true,
+        );
+        assert!(
+            !frame.limits_title.is_empty()
+                && !table_rule(&frame, TableTag::Limits).is_empty()
+                && table_rows(&frame, TableTag::Limits).is_empty(),
+            "40x12 leaves Limits its chrome with no rows, got {:?}",
+            frame.limits_block()
         );
         assert!(
             !limits_takes_focus(&state, None, None, &[], true),
@@ -8618,6 +8646,19 @@ mod tests {
     }
 
     #[test]
+    fn names_hidden_spots_every_hidden_marker() {
+        // Both hidden-rows wordings count: the directional scroll
+        // counts and the `+N more` marker, which ends the line with
+        // no trailing space on a narrow title.
+        assert!(names_hidden("Needs you +12 more"));
+        assert!(names_hidden("1 more below"));
+        assert!(names_hidden("2 more above"));
+        assert!(names_hidden("1 above, 3 below"));
+        assert!(!names_hidden("Needs you"));
+        assert!(!names_hidden(""));
+    }
+
+    #[test]
     fn narrow_tables_name_their_hidden_rows() {
         // Below 60 columns the Needs-you and Running-now panes are
         // unboxed: a windowed list names its hidden rows in its title,
@@ -8643,10 +8684,121 @@ mod tests {
             "the focused narrow list stays drawn"
         );
         assert!(
-            frame.needs_title.contains('+'),
+            names_hidden(&frame.needs_title),
             "the windowed narrow Needs-you names its hidden rows, got {:?}",
             frame.needs_title
         );
+    }
+
+    #[test]
+    fn narrow_running_title_counts_the_fold_line_once() {
+        // Ticket 1698: narrow, folded, selection near the top with a
+        // starved cap that cuts the trailing fold line. The title
+        // marker must read the true hidden-row total, not one
+        // higher: the window counts whole line-pairs, so the single
+        // fold line never inflates above/below, and hidden_ended
+        // counts the ended rows beside them.
+        let doc = fixture_doc();
+        assert_eq!(ended_count(&doc), 1, "fixture carries one ended row");
+        let mut state = state_on_agents();
+        state.fold_ended = true;
+        let (rows, _) = agents_body(
+            &state,
+            &doc,
+            Some("agent-a9"),
+            fixture_now(&doc),
+            false,
+            true,
+        );
+        let (title, rows, _) = split_title(rows, None);
+        assert!(
+            title.starts_with(words::AGENTS_TITLE),
+            "split strips the title only, got {title:?}"
+        );
+        let ended = ended_count(&doc);
+        let fold_line = words::ended_line(ended);
+        assert_eq!(
+            rows.last().map(|(line, _)| line.as_str()),
+            Some(fold_line.as_str()),
+            "the fold line rides the windowed rows"
+        );
+        let visible = agent_rows(&doc, true).len();
+        // Every cap from starved to ample, cursor parked or on any
+        // agent row: the marker always reads the true total.
+        let cursors: Vec<Option<usize>> = std::iter::once(None)
+            .chain((0..visible).map(|k| Some(2 * k)))
+            .collect();
+        for cap in 0..=rows.len() + 2 {
+            for cursor in cursors.iter().copied() {
+                let (shown, above, below) = window_capped(&rows, cursor, cap, 2);
+                let fold_shown = usize::from(shown.iter().any(|(line, _)| line == &fold_line));
+                assert_eq!(
+                    (shown.len() - fold_shown) % 2,
+                    0,
+                    "pairs never split (cap {cap}, cursor {cursor:?})"
+                );
+                let shown_pairs = (shown.len() - fold_shown) / 2;
+                assert_eq!(
+                    above + below + ended,
+                    visible - shown_pairs + ended,
+                    "marker exact (cap {cap}, cursor {cursor:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_running_frame_names_the_true_hidden_total() {
+        // Ticket 1698 end to end: narrow folded frames name every
+        // hidden row in the Running-now title, and the count always
+        // matches the rows the frame actually drew.
+        let doc = fixture_doc();
+        let ended = ended_count(&doc);
+        assert_eq!(ended, 1, "fixture carries one ended row");
+        let visible = agent_rows(&doc, true).len();
+        let fold_line = words::ended_line(ended);
+        for height in [12u16, 13, 14, 15, 16, 18, 20] {
+            let mut state = state_on_agents();
+            state.fold_ended = true;
+            let frame = home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-a9"),
+                0,
+                crate::render::Outage::Live { read_s: None },
+                50,
+                height,
+                false,
+                &[],
+                "",
+                true,
+            );
+            if frame.agents_title.is_empty() {
+                continue;
+            }
+            let drawn = table_content_rows(&frame, TableTag::Agents);
+            let fold_drawn = drawn.iter().filter(|line| *line == &fold_line).count();
+            assert_eq!(
+                (drawn.len() - fold_drawn) % 2,
+                0,
+                "height {height}: pairs never split, drew {drawn:?}"
+            );
+            let hidden = visible - (drawn.len() - fold_drawn) / 2 + ended;
+            if hidden == 0 {
+                assert!(
+                    !frame.agents_title.contains('+'),
+                    "height {height}: a fitting list keeps a plain title, got {:?}",
+                    frame.agents_title
+                );
+            } else {
+                let marker = words::more_hidden(hidden);
+                assert!(
+                    frame.agents_title.contains(&marker),
+                    "height {height}: title {:?} names {marker:?}, drew {drawn:?}",
+                    frame.agents_title
+                );
+            }
+        }
     }
 
     #[test]

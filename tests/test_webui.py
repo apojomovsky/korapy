@@ -16,6 +16,7 @@ import hashlib
 import http.client
 import io
 import json
+import pathlib
 import re
 import threading
 import unittest
@@ -428,6 +429,19 @@ class SourceDiscipline(unittest.TestCase):
         names = set(re.findall(r'"([^"]+)"', found.group(1)))
         self.assertEqual(names, set(serve.VOLATILE_KEYS))
 
+    def test_dashboard_doc_names_every_volatile_key(self):
+        # Ticket 1745: the fetching-discipline paragraph once named only
+        # `now` and `read_at`, hiding `now_iso` from readers auditing the
+        # strip set. Every member must appear in that paragraph.
+        root = pathlib.Path(__file__).resolve().parents[1]
+        text = (root / "docs" / "12-web-dashboard.md").read_text(encoding="utf-8")
+        found = re.search(r"serve\.VOLATILE_KEYS.*?(?:\n\n|\Z)", text, re.DOTALL)
+        self.assertIsNotNone(found)
+        assert found is not None
+        for key in sorted(serve.VOLATILE_KEYS):
+            with self.subTest(key=key):
+                self.assertIn(f"`{key}`", found.group(0))
+
     def test_poll_cadence_is_pinned(self):
         api = web_bytes("api.js").decode("utf-8")
         self.assertIn("export const POLL_MS = 5000;", api)
@@ -477,18 +491,38 @@ class SourceDiscipline(unittest.TestCase):
         # "korapy.*" literal, but a call through a computed key (or
         # another constant) has no such literal, and the next-shell
         # pin in test_web_next never reads this directory. Pin every
-        # localStorage call site here instead of with assertIn, so a
-        # third call (or a read, or one in fmt.js) fails closed.
+        # storage call site here instead of with assertIn, so a third
+        # call (or a read, or one in fmt.js) fails closed. The pattern
+        # covers both storage areas and any method name, with an empty
+        # first argument so a keyless wipe is a recorded call rather
+        # than an invisible one. The pin alone fails open on bracketed
+        # access, so the guards below deny the shapes it cannot see,
+        # mirroring test_only_theme_and_token_touch_storage.
         direct = {}
         for name in SHARED_FILES:
             text = web_bytes(name).decode("utf-8")
-            for method, arg in re.findall(
-                r"localStorage\.(getItem|setItem|removeItem)\(([^),]+)", text
+            for storage, method, arg in re.findall(
+                r"((?:local|session)Storage)\.(\w+)\s*\(([^),]*)", text
             ):
-                direct.setdefault(name, []).append((method, arg.strip()))
+                direct.setdefault(name, []).append((storage, method, arg.strip()))
+            self.assertNotIn("sessionStorage", text, name)
+            self.assertIsNone(re.search(r"\.clear\s*\(", text), name)
+            self.assertIsNone(re.search(r"localStorage\s*\[", text), name)
+            code = re.sub(r"//[^\n]*", "", text)
+            code = re.sub(
+                r"localStorage\.(?:setItem|removeItem)\s*\(\s*TOKEN_KEY",
+                "",
+                code,
+            )
+            self.assertNotIn("localStorage", code, name)
         self.assertEqual(
             direct,
-            {"api.js": [("setItem", "TOKEN_KEY"), ("removeItem", "TOKEN_KEY")]},
+            {
+                "api.js": [
+                    ("localStorage", "setItem", "TOKEN_KEY"),
+                    ("localStorage", "removeItem", "TOKEN_KEY"),
+                ]
+            },
         )
 
 

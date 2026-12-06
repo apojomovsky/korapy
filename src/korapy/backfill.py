@@ -37,15 +37,11 @@ from korapy import tracker as iface
 #: change needs its owner, and `needs-decision` waits on an answer.
 BLOCKED_LABELS = ("design", "security", "public-interface", iface.NEEDS_DECISION)
 
-#: What the release posts before removing the hold label: the room in
-#: one line, with the free slots and proceeding rows it was computed
-#: from. The room is named because the backfill now releases
-#: alongside proceeding work; "no startable work" would be false on
-#: the normal path.
-RELEASE_COMMENT = (
-    "released by backfill with {room} release room "
-    "({free} free slots minus {proceeding} proceeding rows)"
-)
+#: The prefix every release comment starts with: `release` dedups
+#: re-runs on this rather than the exact room number, so a ticket
+#: the next pass picks at a different position posts no second
+#: comment. Spelled once, read by the comment and the dedup.
+RELEASE_PREFIX = "released by backfill"
 
 #: Shape of the day's release count file, resolved through
 #: `drivestate.backfill_day_path` (the one owner of drive state
@@ -263,8 +259,8 @@ def resolve_config(resolved=None, root=None) -> BackfillConfig:
     if root is not None:
         host_table = settings.read_host()
         project_table = settings.read_project(root)
-        project_name = os.path.join(root, settings.PROJECT_FILE)
-        host_name = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)
+        project_name = settings.project_path(root)
+        host_name = settings.host_config_path()
         for name in settings.entry_names(project_table, project_name):
             _reject_repo_layer(
                 settings.resolve(
@@ -495,13 +491,50 @@ def release_room(have, taken) -> int:
     """One project's release room: free slots minus proceeding rows. Pure.
 
     The one room resolver: `pick`, `why_line`, the summary line and
-    event, the release comment and the drive's per-ticket lines all
-    read through it, so the room the pass releases against is the
-    room every surface names.
+    event all read through it, so the room the pass releases against
+    is the room every surface names. `release_room_net` subtracts
+    this pass's earlier releases for the per-ticket surfaces.
     """
     if isinstance(have, bool) or not isinstance(have, (int, float)):
         have = 0
     return int(have) - _taken_slots(taken)
+
+
+def release_room_net(have, taken, released_here=0) -> int:
+    """One project's release room net of this pass's earlier releases. Pure.
+
+    The one net-room resolver: `pick`, the release comment and the
+    drive's per-ticket lines all read through it, so the room the
+    pass releases against is the room every surface names. Clamped
+    at zero: a bad reading names no room and releases nothing extra.
+    """
+    return max(0, release_room(have, taken) - _taken_slots(released_here))
+
+
+def release_room_text(have, taken, released_here=0) -> str:
+    """The `with N release room (...)` fragment every surface names. Pure.
+
+    The parenthetical names every subtracted term, so the arithmetic
+    always audits; the earlier-release term appears only when
+    nonzero. The one wording for the release comment and the drive's
+    per-ticket lines.
+    """
+    if isinstance(have, bool) or not isinstance(have, (int, float)):
+        count = 0
+    else:
+        count = int(have)
+    rows = _taken_slots(taken)
+    already = _taken_slots(released_here)
+    if already <= 0:
+        earlier = ""
+    elif already == 1:
+        earlier = " minus 1 earlier release"
+    else:
+        earlier = f" minus {already} earlier releases"
+    return (
+        f"with {release_room_net(have, taken, already)} release room "
+        f"({max(0, count)} free slots minus {rows} proceeding rows{earlier})"
+    )
 
 
 def pick(
@@ -567,7 +600,7 @@ def pick(
             )
             continue
         taken = _taken_slots(underway.get(project, 0))
-        room = release_room(have, taken) - released_here.get(project, 0)
+        room = release_room_net(have, taken, released_here.get(project, 0))
         if room < config.min_free_slots:
             skip(
                 ticket,
@@ -815,24 +848,17 @@ def release_comment_text(free, proceeding, released_here=0) -> str:
 
     `released_here` counts this pass's earlier releases for the same
     project, each taking one slot, so the second release in a pass
-    names the room left after the first. A bad reading releases
-    nothing extra: it counts none.
+    names the room left after the first, with the earlier releases
+    spelled out in the parenthetical. A bad reading releases nothing
+    extra: it counts none.
     """
-    try:
-        count = int(free)
-    except (TypeError, ValueError):
-        count = 0
-    taken = _taken_slots(proceeding)
-    already = _taken_slots(released_here)
-    return RELEASE_COMMENT.format(
-        room=max(0, count - taken - already), free=max(0, count), proceeding=taken
-    )
+    return f"{RELEASE_PREFIX} {release_room_text(free, proceeding, released_here)}"
 
 
 def release(tracker, repo, number, *, hold_label, free_slots, proceeding, released_here=0) -> str:
     """Release one held ticket through the tracker: comment, then unhold. Impure.
 
-    Posts the rule comment (once: a re-run that finds its own
+    Posts the rule comment (once: a re-run that finds any release
     comment skips the post) and removes the hold label through the
     tracker interface. The comment names the release room net of
     `released_here`, this pass's earlier releases for the same
@@ -849,7 +875,8 @@ def release(tracker, repo, number, *, hold_label, free_slots, proceeding, releas
         return "already-released"
     marker = release_comment_text(free_slots, proceeding, released_here=released_here)
     bodies = tracker.comments(repo, number)
-    if marker not in (tuple(bodies) if bodies is not None else ()):
+    existing = tuple(bodies) if bodies is not None else ()
+    if not any(isinstance(body, str) and body.startswith(RELEASE_PREFIX) for body in existing):
         tracker.comment(repo, number, marker)
     tracker.remove_label(repo, number, label, hold_label=label)
     return "released"

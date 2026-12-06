@@ -9,7 +9,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import cli, registry as reg, runtimes, settings
+from korapy import cli, prompts, registry as reg, runtimes, settings
 
 T0 = 1_800_000_000.0
 HOST = "host-1"
@@ -248,6 +248,21 @@ class ConfigTest(unittest.TestCase):
         for bad in ({"stale_s": 0}, {"gone_s": -1}, {"stale_s": 100, "gone_s": 50}):
             with self.subTest(bad=bad), self.assertRaises(settings.SettingsError):
                 reg.config(self.resolved(**bad))
+
+    def test_non_finite_bounds_are_refused(self):
+        good = {
+            "registry.stale_s": 600,
+            "registry.gone_s": 3600,
+            "registry.count_toward_cap": True,
+        }
+        for bad in (
+            {"registry.stale_s": float("inf")},
+            {"registry.stale_s": float("nan")},
+            {"registry.gone_s": float("inf")},
+            {"registry.gone_s": float("nan")},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(settings.SettingsError):
+                reg.config({**good, **bad})
 
     def test_a_project_file_may_set_registry_keys(self):
         resolved = settings.resolve(project={"registry": {"stale_s": 30}}, env={})
@@ -514,8 +529,10 @@ class CliTest(unittest.TestCase):
             self.assertIsNone(json.load(handle)["role"])
 
     def test_register_with_a_bad_role_is_a_usage_error(self):
-        code, _, _ = self.run_cli("register", "w1", "--runtime", "omp", "--role", "auditor")
+        code, _, err = self.run_cli("register", "w1", "--runtime", "omp", "--role", "auditor")
         self.assertEqual(code, 4)
+        for role in prompts.ROLES:
+            self.assertIn(role, err)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "w1.json")))
 
     def test_reregister_without_a_role_keeps_it_from_the_cli(self):
@@ -526,6 +543,11 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         with open(os.path.join(self.dir, "w1.json"), encoding="utf-8") as handle:
             self.assertEqual(json.load(handle)["role"], "worker")
+        self.assertEqual(
+            self.run_cli("register", "w1", "--runtime", "omp", "--role", "reviewer")[0], 0
+        )
+        with open(os.path.join(self.dir, "w1.json"), encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["role"], "reviewer")
 
     def test_cli_roles_reach_the_snapshot_summary(self):
         import time
@@ -560,6 +582,17 @@ class CliTest(unittest.TestCase):
             {row["id"]: row["role"] for row in doc["agents"]},
             {"w1": "worker", "r1": "reviewer"},
         )
+
+
+class UsableBoundTest(unittest.TestCase):
+    """Ticket 1699: one usable-bound owner for the watermark judges."""
+
+    def test_usable_bound_owns_the_predicate(self):
+        self.assertTrue(reg.usable_bound(600))
+        self.assertTrue(reg.usable_bound(0.5))
+        for bad in (True, False, 0, -1, "soon", float("inf"), float("nan")):
+            with self.subTest(bad=bad):
+                self.assertFalse(reg.usable_bound(bad))
 
 
 class BusyCommandTest(unittest.TestCase):
@@ -609,6 +642,21 @@ class BusyCommandTest(unittest.TestCase):
     def test_cpu_advance_at_exactly_the_stale_window_reads_idle(self):
         procs = [self.proc(2000, cpu_s=300.0)]
         self.assertIsNone(reg.busy_command(procs, 900, prev=(100.0, T0 - 600), now=T0, stale_s=600))
+
+    def test_non_finite_bound_reads_the_registry_default(self):
+        default = reg.default_config()["stale_s"]
+        procs = [self.proc(2000, cpu_s=300.0)]
+        for bound in (float("inf"), float("nan")):
+            with self.subTest(bound=bound):
+                self.assertIsNone(
+                    reg.busy_command(
+                        procs, 900, prev=(100.0, T0 - 2 * default), now=T0, stale_s=bound
+                    )
+                )
+                got = reg.busy_command(
+                    procs, 900, prev=(100.0, T0 - default / 2), now=T0, stale_s=bound
+                )
+                self.assertEqual(got, {"name": "make check", "age_s": 2000, "pid": 101})
 
     def test_cpu_advance_without_a_bound_keeps_any_age_sample(self):
         procs = [self.proc(2000, cpu_s=300.0)]

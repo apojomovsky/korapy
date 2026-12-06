@@ -98,6 +98,17 @@ class NextCase(unittest.TestCase):
 
 
 class NextAssetTable(unittest.TestCase):
+    def test_next_files_match_the_served_table(self):
+        # NEXT_FILES hand-duplicates the production allowlist: a file
+        # added to webui but missing here would leave every loop over
+        # NEXT_FILES green while shipping unpinned (un-404'd,
+        # un-typed, un-clock-checked, un-storage-guarded). Exact
+        # equality fails closed in both directions instead.
+        assets = webui.load_assets()
+        next_keys = {k for k in assets if k in ("/", "/next") or k.startswith("/ui/next/")}
+        want = {"/", "/next"} | {f"/ui/next/{name}" for name in NEXT_FILES if name != "index.html"}
+        self.assertEqual(next_keys, want)
+
     def test_every_expected_file_loads_non_empty_utf8(self):
         assets = webui.load_assets()
         want = ["/next"] + [f"/ui/next/{name}" for name in NEXT_FILES if name != "index.html"]
@@ -351,8 +362,10 @@ class NextSourceDiscipline(unittest.TestCase):
         # alone fails open on keyless or aliased access, so also deny
         # the shapes it cannot see: another storage area, a keyless
         # wipe, a bracketed method, and any other localStorage use.
-        # Line comments are stripped before the last check because
+        # Full-line comments are stripped before the last check because
         # theme.js documents its key in prose ("localStorage key ...").
+        # Only full-line comments: a "//" inside a string literal
+        # ("http://...") must not hide a same-line localStorage use.
         found = set()
         direct = {}
         # Every shipped file: a key or call site in a file this loop
@@ -367,7 +380,7 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertNotIn("sessionStorage", text, name)
             self.assertIsNone(re.search(r"\.clear\s*\(", text), name)
             self.assertIsNone(re.search(r"localStorage\s*\[", text), name)
-            code = re.sub(r"//[^\n]*", "", text)
+            code = re.sub(r"(?m)^[ \t]*//[^\n]*", "", text)
             code = re.sub(r"localStorage\.(?:getItem|setItem|removeItem)\(", "", code)
             self.assertNotIn("localStorage", code, name)
         self.assertEqual(found, {"korapy.theme"})
@@ -416,7 +429,7 @@ class NextSourceDiscipline(unittest.TestCase):
             re.search(r"<style", text, re.IGNORECASE), "no inline style element in the shell"
         )
         self.assertIsNone(
-            re.search(r"style=", text, re.IGNORECASE), "no inline style attribute in the shell"
+            re.search(r"\bstyle\s*=", text, re.IGNORECASE), "no inline style attribute in the shell"
         )
         self.assertIsNone(
             re.search(r"\son\w+\s*=", text, re.IGNORECASE), "no inline handler in the shell"
@@ -487,7 +500,7 @@ class NextSourceDiscipline(unittest.TestCase):
         titles_map = re.search(r"const titles = \{(.*?)\};", titles, re.S)
         self.assertIsNotNone(titles_map, "the placeholderView titles map")
         assert titles_map is not None
-        title_ids = re.findall(r'(\w+):\s*"[^"]*"', titles_map.group(1))
+        title_ids = re.findall(r'["\']?(\w+)["\']?\s*:\s*"[^"]*"', titles_map.group(1))
         self.assertEqual(
             sorted(title_ids),
             sorted([view_id for view_id, _, _ in entries] + ["ticket"]),

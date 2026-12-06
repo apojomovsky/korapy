@@ -480,9 +480,10 @@ pub fn query_background_color(
 /// background reply: the exact `ESC ] 1 1 ;` header, then the colour
 /// (`rgb:`-style lead letters, hex runs, `:` and `/`), closed by BEL
 /// or `ESC \`. The reply reader stops at the first byte that cannot,
-/// so a keypress typed mid-query is stashed for the event loop
-/// instead of corrupting the reply read and being eaten by it. A
-/// `q` (or any letter outside the colour lead) after the header is
+/// so a keypress typed mid-query that cannot continue the reply is
+/// stashed for the event loop instead of corrupting the reply read
+/// and being eaten by it. A `q` (or any letter outside the colour
+/// lead) after the header is
 /// such a byte; an `ESC` in content position only continues toward
 /// the `ESC \` close, decided by the byte after it. Residual in-band
 /// ambiguity, consciously kept: a keypress byte that does continue a
@@ -604,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn flags_win_and_unreadable_picks_dark() {
+    fn flags_win_over_the_stored_answer() {
         assert_eq!(resolve_theme("dark", Theme::Dark), Theme::Dark);
         assert_eq!(resolve_theme("dark", Theme::Light), Theme::Dark);
         assert_eq!(resolve_theme("light", Theme::Dark), Theme::Light);

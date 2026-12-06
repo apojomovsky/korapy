@@ -35,6 +35,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import socket
@@ -110,8 +111,8 @@ class RegistryError(ValueError):
 def config(resolved=None):
     """``{"stale_s", "gone_s", "count_toward_cap"}`` from the settings.
 
-    Raises SettingsError when a value is out of range, or gone_s is
-    below stale_s.
+    Raises SettingsError when a value is out of range, non-finite, or
+    gone_s is below stale_s.
     """
     resolved = resolved if resolved is not None else settings.load()
     cfg = {
@@ -122,6 +123,8 @@ def config(resolved=None):
     for key in ("stale_s", "gone_s"):
         if cfg[key] <= 0:
             raise settings.SettingsError(f"registry.{key} must be a positive number of seconds")
+        if not math.isfinite(cfg[key]):
+            raise settings.SettingsError(f"registry.{key} must be a finite number of seconds")
     if cfg["gone_s"] < cfg["stale_s"]:
         raise settings.SettingsError("registry.gone_s must not be below registry.stale_s")
     return cfg
@@ -133,6 +136,20 @@ def default_config():
         for key in settings.REGISTRY
         if key.startswith("registry.")
     }
+
+
+def usable_bound(value):
+    """Whether `value` is a usable seconds bound (pure).
+
+    The one owner of the usable-bound rule: a non-bool numeric finite
+    positive number of seconds. Both the watermark judge
+    (`_cpu_advanced`) and the snapshot resolver
+    (`snapshot._quiet_after_s`) read through this, so a bound one
+    accepts can never be one the other refuses.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and value > 0
 
 
 def agents_dir(path=None):
@@ -282,11 +299,14 @@ def _cpu_advanced(total, prev, now, stale_s=None):
     ``prev`` is a ``(cpu_s, sampled_at)`` pair as `prev_cpu_sample`
     returns; ``now`` is epoch seconds. The samples must be ordered
     (``now`` past the previous stamp): same-stamp or future-stamp reads
-    read as no advance, never busy. When ``stale_s`` is a positive
-    number of seconds, the previous stamp must also be recent (``now``
-    minus the stamp strictly within the window, so a stamp exactly one
-    window old reads as stale, never busy): a manager gap that leaves
-    the watermark unstamped never counts old burn as fresh advance.
+    read as no advance, never busy. When ``stale_s`` is given, the
+    previous stamp must also be recent (``now`` minus the stamp strictly
+    within the window, so a stamp exactly one window old reads as stale,
+    never busy): a manager gap that leaves the watermark unstamped never
+    counts old burn as fresh advance. None reads as no bound; a
+    non-``None`` unusable bound reads as the registry default through
+    `usable_bound` (the one owner, shared with the snapshot resolver),
+    never as no bound.
     """
     if total is None or prev is None:
         return False
@@ -302,13 +322,13 @@ def _cpu_advanced(total, prev, now, stale_s=None):
         return False
     if now <= prev_at:
         return False
-    if (
-        stale_s is not None
-        and not isinstance(stale_s, bool)
-        and isinstance(stale_s, (int, float))
-        and stale_s > 0
-        and now - prev_at >= stale_s
-    ):
+    if stale_s is None:
+        bound = None
+    elif usable_bound(stale_s):
+        bound = stale_s
+    else:
+        bound = default_config()["stale_s"]
+    if bound is not None and now - prev_at >= bound:
         return False
     return total - prev_cpu >= CPU_ADVANCE_S
 
@@ -321,11 +341,13 @@ def busy_command(procs, idle_s, prev=None, now=None, stale_s=None):
     age plus ``SPAWN_GRACE_S`` for the heartbeat-then-spawn race), or
     the whole tree counts when its CPU time advanced ``CPU_ADVANCE_S``
     since ``prev`` (the previous sample as `prev_cpu_sample` returns,
-    taken ``now``). When ``stale_s`` is a positive number of seconds,
-    the CPU sample must be recent (strictly within the window, so a
-    stamp exactly one window old reads as stale), so one snapshot
-    after a manager gap never mistakes old burn for fresh work. The
-    youngest busy descendant wins; its name is the full command line.
+    taken ``now``). When ``stale_s`` is given, the CPU sample must be
+    recent (strictly within the window, so a stamp exactly one window
+    old reads as stale); a non-``None`` unusable bound reads as the
+    registry default through `usable_bound`, never as no bound, so one
+    snapshot after a manager gap never mistakes old burn for fresh
+    work. The youngest busy descendant wins; its name is the full
+    command line.
     Anything unreadable reads idle (None), never busy: busyness needs
     proof. A high lifetime CPU with no advance reads idle.
     """

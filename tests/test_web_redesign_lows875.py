@@ -17,7 +17,7 @@ from tests.test_web_redesign_lows857 import section
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "docs" / "27-web-ui-redesign.md"
 
-ROW_RE = re.compile(r"^\| T(\d+) \(#\d+\) \|", re.M)
+ROW_RE = re.compile(r"^\| T(\d+) \((#\d+)\) \|", re.M)
 RANGE_RE = re.compile(r"T(\d+) to T(\d+)")
 
 
@@ -29,6 +29,11 @@ def row_order(text):
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         rows.append((int(match.group(1)), cells[2]))
     return rows
+
+
+def issue_map(text):
+    """The `{t_number: issue_ref}` entries of the section 9 table."""
+    return {int(match.group(1)): match.group(2) for match in ROW_RE.finditer(text)}
 
 
 def referenced_t_numbers(deps):

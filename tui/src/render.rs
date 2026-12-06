@@ -136,27 +136,29 @@ pub fn activity_text(activity: Option<&str>, ascii: bool) -> String {
 /// home-dir line with a user name in it, and a literal prefix
 /// would read as one (its closing quote counts as the name).
 /// Both separators match so a backslash-separated home prefix
-/// scrubs like a POSIX one.
+/// scrubs like a POSIX one. The `home`/`Users` bytes match
+/// case-insensitively, like the server-side home-dir check, so a
+/// non-canonical spelling still scrubs.
 #[allow(clippy::byte_char_slices)]
 fn home_prefix_len(head: &[u8]) -> Option<usize> {
     let sep = |b: u8| b == b'/' || b == b'\\';
     if head.len() >= 6
         && sep(head[0])
-        && head[1] == b'h'
-        && head[2] == b'o'
-        && head[3] == b'm'
-        && head[4] == b'e'
+        && head[1].eq_ignore_ascii_case(&b'h')
+        && head[2].eq_ignore_ascii_case(&b'o')
+        && head[3].eq_ignore_ascii_case(&b'm')
+        && head[4].eq_ignore_ascii_case(&b'e')
         && sep(head[5])
     {
         return Some(6);
     }
     if head.len() >= 7
         && sep(head[0])
-        && head[1] == b'U'
-        && head[2] == b's'
-        && head[3] == b'e'
-        && head[4] == b'r'
-        && head[5] == b's'
+        && head[1].eq_ignore_ascii_case(&b'u')
+        && head[2].eq_ignore_ascii_case(&b's')
+        && head[3].eq_ignore_ascii_case(&b'e')
+        && head[4].eq_ignore_ascii_case(&b'r')
+        && head[5].eq_ignore_ascii_case(&b's')
         && sep(head[6])
     {
         return Some(7);
@@ -4240,6 +4242,26 @@ mod tests {
                     && !shown.contains("Appleseed")
                     && !shown.contains("bob")
                     && !shown.contains("jos"),
+                "no user name survives, got {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn home_prefixes_scrub_case_insensitively() {
+        // The server-side home-dir check matches `home`/`Users`
+        // case-insensitively, so the screen scrub must too: a
+        // non-canonical spelling must still read in tilde form.
+        // Paths stay built, never literal (see `home_path`).
+        let upper_home = home_path("HOME", "alice", "/notes");
+        assert_eq!(clean(&upper_home), "~/notes");
+        let lower_users = home_path("users", "bob", "/x");
+        assert_eq!(clean(&lower_users), "~/x");
+        let upper_win = ["C:", "\\", "USERS", "\\", "bob", "\\docs"].join("");
+        assert_eq!(clean(&upper_win), "C:~\\docs");
+        for shown in [clean(&upper_home), clean(&lower_users), clean(&upper_win)] {
+            assert!(
+                !shown.contains("alice") && !shown.contains("bob"),
                 "no user name survives, got {shown:?}"
             );
         }

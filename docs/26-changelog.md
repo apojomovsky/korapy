@@ -71,7 +71,10 @@ no host or owner names.
 ## Noise folding
 
 One ticket appears once. Merge commits, `Revert "..."` wrappers,
-Unreleased-regen commits (`regenerate Unreleased ...`) and
+Unreleased-regen commits (`docs(26)` subjects starting with
+`regenerate Unreleased ...`, so a reader-facing fix about
+regeneration, another scope, or a non-conventional subject still
+lists; a breaking-marked regen still folds) and
 review-findings follow-ups fold into their ticket's entry and never
 list on their own; the ticket's most descriptive breaking commit
 represents it when the ticket has one, else its most descriptive
