@@ -1490,6 +1490,155 @@ class SyncAllTest(StoreCase):
         self.assertIsNotNone(self.store.get_cursor(self.OTHER, sync.CURSOR_NAME))
         self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
 
+    def test_spent_budget_records_skipped_repos_separately(self):
+        from korapy import trackers
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        budget = trackers.RestBudget(1)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app"])
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)]),
+        }
+        budget_skipped: set = set()
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(
+            self.store,
+            table.__getitem__,
+            operators=["alice"],
+            now=T0,
+            rest_budget=budget,
+            budget_skipped=budget_skipped,
+        )
+        self.assertEqual((seen, errors), (0, []))
+        self.assertEqual(failed, (self.OTHER, REPO))
+        self.assertEqual(budget_skipped, {REPO, self.OTHER})
+
+    def test_genuinely_failed_repo_is_not_budget_skipped(self):
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeTracker([reading(number=1, updated_at=T0)])
+        fake.changes_error = "connection refused"
+        budget_skipped: set = set()
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(
+            self.store,
+            lambda repo: fake,
+            operators=["alice"],
+            now=T0,
+            budget_skipped=budget_skipped,
+        )
+        self.assertEqual(seen, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(failed, (REPO,))
+        self.assertEqual(budget_skipped, set())
+
+    def test_partially_spent_budget_records_only_the_unrun_repo(self):
+        from korapy import trackers
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        budget = trackers.RestBudget(2)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app/issues"])
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)]),
+        }
+
+        def factory(repo):
+            if repo == self.OTHER:
+                budget.wrap(lambda args: "{}")(["api", "repos/acme/api/issues"])
+            return table[repo]
+
+        budget_skipped: set = set()
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(
+            self.store,
+            factory,
+            operators=["alice"],
+            now=T0,
+            rest_budget=budget,
+            budget_skipped=budget_skipped,
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(seen, 1)
+        self.assertEqual(failed, (REPO,))
+        self.assertEqual(budget_skipped, {REPO})
+
+    def test_genuine_failure_and_budget_skip_coexist(self):
+        from korapy import trackers
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        budget = trackers.RestBudget(1)
+        down = FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)])
+        down.changes_error = "connection refused"
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: down,
+        }
+
+        def factory(repo):
+            if repo == self.OTHER:
+                budget.wrap(lambda args: "{}")(["api", "repos/acme/api/issues"])
+            return table[repo]
+
+        budget_skipped: set = set()
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(
+            self.store,
+            factory,
+            operators=["alice"],
+            now=T0,
+            rest_budget=budget,
+            budget_skipped=budget_skipped,
+        )
+        self.assertEqual(seen, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(self.OTHER, errors[0])
+        self.assertEqual(failed, (self.OTHER, REPO))
+        self.assertEqual(budget_skipped, {REPO})
+
 
 class StoreErrorKindTest(StoreCase):
     def test_sync_repo_routes_a_corrupt_row_to_store_errors(self):
