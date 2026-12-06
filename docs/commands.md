@@ -157,9 +157,10 @@ saved copy.
 Startup flags: `korapy-tui --help` prints the full list. `--addr HOST:PORT`
 names the loopback server to poll (default `127.0.0.1:8420`; a non-loopback
 address is refused), `--poll-s SECS` sets the snapshot poll interval in
-seconds (default `5`), `--plain` prints Home once as plain lines and exits
-(the Agents table with `agents`, the selected agent's peek rows with
-`peek`), `--ascii` uses the ASCII glyph set, `--theme dark|light|auto` picks the theme
+seconds (default `5`), `--plain` prints once as plain lines and exits
+(Home, the Agents table with `agents`, one ticket's Log ladder with
+`log <ref>`, the selected agent's peek rows with `peek`), `--ascii`
+uses the ASCII glyph set, `--theme dark|light|auto` picks the theme
 (default `auto`), `--color auto|16|256|truecolor` picks the colour depth
 (default `auto`), and `--version` prints the crate version and the built-for
 pair. Startup exits 0 on success (including `--help`, `--version`, and a
