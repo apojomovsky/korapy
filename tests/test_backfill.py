@@ -253,6 +253,31 @@ class ResolveConfigTest(unittest.TestCase):
         with self.assertRaises(backfill.BackfillError):
             backfill.resolve_config({})
 
+    def test_root_names_match_settings_load_names(self):
+        """The resolver names the same files load reads: one path fact."""
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-names-") as tmp:
+            ops = os.path.join(tmp, "ops")
+            config_dir = os.path.join(tmp, "config")
+            os.makedirs(ops)
+            os.makedirs(config_dir)
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write("[drive.backfill]\nenabled = true\n")
+            with self.isolated(config_dir):
+                seen = []
+                real_resolve = settings.resolve
+
+                def recording(*args, **kwargs):
+                    seen.append((kwargs["host_name"], kwargs["project_name"]))
+                    return real_resolve(*args, **kwargs)
+
+                with mock.patch.object(settings, "resolve", recording):
+                    backfill.resolve_config(root=ops)
+                    backfill.settings.load(root=ops)
+                expected = (settings.host_config_path(), settings.project_path(ops))
+        self.assertTrue(seen)
+        for names in seen:
+            self.assertEqual(names, expected)
+
     def test_repo_entry_key_in_a_project_file_is_an_error(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-repo-") as tmp:
             ops = os.path.join(tmp, "ops")

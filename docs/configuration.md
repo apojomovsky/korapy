@@ -149,8 +149,11 @@ pre-pr-check` run their test phases through the lane, and one green
 proof per tree (the pinned interpreter locally, the matrix with
 `MATRIX=1` in CI) is written once and reused by the takeoff, the gate
 and the ship. The drive pass refuses fresh starts while the one-minute
-load per cpu sits above `admission.max_load_factor` (default 1.2);
-the `load` skip reads like any other refusal in `drive --plan` and
+load per cpu sits above `admission.max_load_factor` (default `1.2`),
+and past `admission.max_unknown_passes` (default `3`) consecutive
+passes with unreadable load, so a dead sensor fails closed instead
+of wedging the fleet open; a shorter blind run stays fail-open. The
+`load` skip reads like any other refusal in `drive --plan` and
 the pass summary. The launch re-check enforces caps without
 re-reading load. Each distinct `--name` leaves its own lock files
 under `<state>/lanes/`: only the journal trims old rows, so ad-hoc
@@ -381,6 +384,7 @@ what it means. Do not edit this table by hand.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `admission.max_load_factor` | `1.2` | one-minute load per cpu above this refuses fresh starts |
+| `admission.max_unknown_passes` | `3` | consecutive passes with unreadable host load before fresh starts refuse |
 | `admission.repo_cap` | `0` | live plus pending agents per repo (0 means none) |
 | `admission.total_cap` | `4` | live plus pending agents the host admits in total |
 | `agents.cap` | `1` | this project's ceiling of live agents on the host |

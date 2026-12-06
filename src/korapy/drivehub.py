@@ -556,10 +556,13 @@ def cmd_drive(args: argparse.Namespace) -> int:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
         try:
-            load_per_cpu, max_load_factor = drive.production_load_inputs(host_settings)
+            load_per_cpu, max_load_factor, max_unknown_passes = drive.production_load_inputs(
+                host_settings
+            )
         except drive.admission.LimitsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
+        streak_path = drive.unknown_streak_path()
         hub = None
         if not args.plan and str(hub_url or "").strip():
             try:
@@ -606,6 +609,8 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 held_worktrees=inputs["held_worktrees"],
                 load_per_cpu=load_per_cpu,
                 max_load_factor=max_load_factor,
+                max_unknown_passes=max_unknown_passes,
+                unknown_streak_path=streak_path,
                 worker_resumes=inputs.get("worker_resumes"),
                 worker_resume_max=host_settings["drive.worker_resume_max"],
                 worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
@@ -848,6 +853,8 @@ def cmd_drive(args: argparse.Namespace) -> int:
             reclaim_git_run=gc.git,
             load_per_cpu=load_per_cpu,
             max_load_factor=max_load_factor,
+            max_unknown_passes=max_unknown_passes,
+            unknown_streak_path=streak_path,
             starve_log=drive.starve_path(),
             starve_state=drive.starve_state_path(),
             starve_passes=host_settings["starvation.passes"],
