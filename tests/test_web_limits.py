@@ -407,9 +407,9 @@ def js_number_or_null(value):
     """The `numberOrNull` twin in `next/app.js`, transliterated.
 
     Bools are never numbers and only finite numbers pass, exactly like
-    the shipped body. `test_reserved_share_body_is_pinned` fails on any
-    edit to the shipped bodies, which is the signal to update this
-    mirror and re-check the matrix below.
+    the shipped body. The shared matrix below is the signal: an edit
+    to the shipped body that changes a sanitized value fails the twin
+    agreement test, which is the cue to update this mirror.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -417,13 +417,13 @@ def js_number_or_null(value):
 
 
 def js_reserved_share(charged, total):
-    """The `reservedShare` twin in `next/app.js`, transliterated.
+    """The retired `reservedShare` share math, mirrored.
 
-    Mirrors the literal pinned in `test_reserved_share_body_is_pinned`
-    line for line: finite non-negative part over a positive whole, else
-    no share. The CPU call site's `ncpu * 1000` scaling passes back
-    through this same null check in the shipped code, so the mirror
-    takes the already-scaled whole exactly like the shipped call does.
+    Mirrors the historical JS semantics now owned by
+    `limits._reserved_share`: a finite non-negative part over a
+    positive whole, else no share. The CPU millicore scaling
+    (`ncpu * 1000`) now lives in `limits._slot_ticks`, so the mirror
+    takes the already-scaled whole exactly like that helper passes it.
     """
     part = js_number_or_null(charged)
     whole = js_number_or_null(total)
@@ -433,12 +433,12 @@ def js_reserved_share(charged, total):
 
 
 def js_tick_drawable(cpu_m, ncpu, memory_mb, mem_total_mb):
-    """Whether either bar draws a tick per the shipped slots card.
+    """Whether either bar draws a tick per the payload slots ticks.
 
-    Transliterates the two `reservedShare` call sites in
-    `renderSlotsCard`: the CPU whole is the sanitized `ncpu` scaled to
-    millicores (null when `ncpu` is not a number), the memory whole is
-    the sanitized total.
+    Mirrors the historical JS semantics now owned by
+    `limits._slot_ticks` (built on `limits._reserved_share`): the CPU
+    whole is the sanitized `ncpu` scaled to millicores (null when
+    `ncpu` is not a number), the memory whole is the sanitized total.
     """
     ncpu_sane = js_number_or_null(ncpu)
     cpu_tick = js_reserved_share(cpu_m, None if ncpu_sane is None else ncpu_sane * 1000)
@@ -447,15 +447,15 @@ def js_tick_drawable(cpu_m, ncpu, memory_mb, mem_total_mb):
 
 
 class ReservedTickAgreement(unittest.TestCase):
-    """The reserved-share tick predicate lives twice, so the twins must agree.
+    """The reserved-share tick math lives in the payload, so the twins must agree.
 
     `_tick_drawable` in `korapy.limits` drives the slots sentence's tick
-    suffix while `reservedShare` in `next/app.js` drives whether each bar
-    draws its tick. The sentence promises a tick exactly when a bar draws
-    one: finite non-negative shares over a positive total on either bar.
-    Both predicates run every row of one shared matrix, so a later edit
-    that re-guards, caps or rescales one twin only fails here even when
-    the pinned substrings survive.
+    suffix while `_slot_ticks` (built on `_reserved_share`) serves the
+    per-bar payload ticks the slots card draws. The sentence promises a
+    tick exactly when a bar draws one: finite non-negative shares over
+    a positive total on either bar. Both sides run every row of one
+    shared matrix, so a later edit that re-guards, caps or rescales one
+    side only fails here even when the pinned substrings survive.
     """
 
     #: One shared matrix for both twins: each row is
@@ -514,6 +514,18 @@ class ReservedTickAgreement(unittest.TestCase):
             twin = js_tick_drawable(cpu, ncpu, mem, total)
             self.assertEqual(twin, expected, row)
             self.assertEqual(self.drawable(cpu, ncpu, mem, total), twin, row)
+
+    def test_twins_document_payload_ownership(self):
+        for doc in (
+            js_reserved_share.__doc__ or "",
+            js_tick_drawable.__doc__ or "",
+            ReservedTickAgreement.__doc__ or "",
+        ):
+            self.assertNotIn("renderSlotsCard", doc)
+            self.assertNotIn("call site", doc)
+            self.assertIn("_slot_ticks", doc)
+            self.assertIn("_reserved_share", doc)
+        self.assertNotIn("test_reserved_share_body_is_pinned", js_number_or_null.__doc__ or "")
 
     def test_unshaped_resources_draw_no_tick(self):
         for resources in (
