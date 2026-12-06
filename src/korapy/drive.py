@@ -9471,18 +9471,12 @@ def plan_backfill_preview(
     for ticket in found.picked:
         already = released_here.get(ticket.project, 0)
         released_here[ticket.project] = already + 1
-        room = (
-            backfill.release_room(
-                free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0)
-            )
-            - already
-        )
+        have = free_slots.get(ticket.project, 0)
+        rows = proceeding.get(ticket.project, 0)
         lines.append(
             f"backfill: preview: would release {ticket.repo}#{ticket.number} "
             f"class {ticket.priority} "
-            f"with {room} "
-            f"release room ({free_slots.get(ticket.project, 0)} free slots "
-            f"minus {proceeding.get(ticket.project, 0)} proceeding rows)"
+            f"{backfill.release_room_text(have, rows, already)}"
         )
     lines.append(
         backfill.summary_line(
@@ -9628,17 +9622,12 @@ def run_backfill(
             continue
         released += 1
         released_here[ticket.project] = already + 1
-        room = (
-            backfill.release_room(
-                free_slots.get(ticket.project, 0), proceeding.get(ticket.project, 0)
-            )
-            - already
-        )
+        have = free_slots.get(ticket.project, 0)
+        rows = proceeding.get(ticket.project, 0)
+        room = backfill.release_room_net(have, rows, already)
         print(
             f"backfill: released {ticket.repo}#{ticket.number} "
-            f"with {room} "
-            f"release room ({free_slots.get(ticket.project, 0)} free slots "
-            f"minus {proceeding.get(ticket.project, 0)} proceeding rows)",
+            f"{backfill.release_room_text(have, rows, already)}",
             file=out,
         )
         note(
