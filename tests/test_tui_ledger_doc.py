@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "20-tui-dashboard.md"
 WORDS = ROOT / "src" / "korapy" / "web" / "next" / "words.js"
+WORDS_RS = ROOT / "tui" / "src" / "words.rs"
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 
 #: Boxed-ledger lines start with one of these; title, verdict, chip,
@@ -85,7 +86,9 @@ def pipeline_strip_lines(lines):
     `working 1 review 2` with no rule character; both escaped
     the old `review` + pipe pin. Scoping to ledger mockups keeps
     the prose stage list out, and the unboxed check keeps boxed
-    table rows (which may mention review) out.
+    table rows (which may mention review) out. Low 1692 pins the
+    `starts today` token to `starts_line` in `tui/src/words.rs`
+    (see the 120-strip test).
     """
     from korapy import tickets
 
@@ -224,7 +227,7 @@ class LedgerDocContent(unittest.TestCase):
                 self.assertIsNone(re.search(r"(?<!in )review \d", line))
 
     def test_the_strip_selector_catches_a_renamed_review_without_queued(self):
-        """Low 1448/1451: the pin keys on any STAGES word, never `queued`.
+        """Low 1448/1451/1691: the pin keys on any STAGES word, never `queued`.
 
         A strip line reading `working 1 │ review 2 │ fixing 0`
         renames the `in review` stage with no `queued` token; a
@@ -235,7 +238,10 @@ class LedgerDocContent(unittest.TestCase):
         stage-word rule must still reject the renamed one; a
         `queued`-keyed selector let the first escape, and the old
         `review` + pipe pin let the other two escape. Boxed table
-        rows mentioning review never count.
+        rows mentioning review never count, and a ruled line with
+        no STAGES word at all never counts either (Low 1691 pins
+        both branches on synthetic lines, never on live doc
+        content).
         """
         for evil in (
             "working 1 │ review 2 │ fixing 0",
@@ -247,16 +253,8 @@ class LedgerDocContent(unittest.TestCase):
         renamed = "working 1 │ review 2 │ fixing 0"
         self.assertNotIn("in review", renamed)
         self.assertIsNotNone(re.search(r"(?<!in )review \d", renamed))
-        boxed = next(
-            (
-                line
-                for line in self.text.splitlines()
-                if line.startswith(BORDER_OPENERS) and "review" in line
-            ),
-            None,
-        )
-        self.assertIsNotNone(boxed)
-        self.assertEqual(pipeline_strip_lines([boxed]), [])
+        self.assertEqual(pipeline_strip_lines(["foo 1 │ bar 2"]), [])
+        self.assertEqual(pipeline_strip_lines(["│ in review 1 │"]), [])
 
     def test_the_status_word_names_its_key(self):
         """Low 1431/1: the never-derive rule names the `status` key.
@@ -341,7 +339,15 @@ class LedgerDocContent(unittest.TestCase):
         mockup must draw a ruled strip line carrying both, or the T4
         implementer ships the 80 six-stage strip at every width.
         Selection shares the `pipeline_strip_lines` pin (Low 1451).
+        Low 1692: the `starts today` selector token is pinned to its
+        owner, the `starts_line` formatter in `tui/src/words.rs`, the
+        way `in review` is pinned to `words.js` above. The pin matches
+        the formatter's `of {max}` literal, which only `starts_line`
+        carries, so a bare doc-comment mention cannot satisfy it. A
+        reworded drive count plus a reflowed strip carrying only that
+        count would otherwise let a rename escape the pin fail-open.
         """
+        self.assertIn("of {max} starts today", WORDS_RS.read_text(encoding="utf-8"))
         blocks = ledger_blocks(DOC.read_text(encoding="utf-8"))
         wide = [lines for _info, lines in blocks if max(map(display_width, lines)) == 120]
         self.assertTrue(wide)
