@@ -16,14 +16,19 @@ from unittest import mock
 
 from korapy import (
     cli,
+    dashboard,
+    doctor,
     drive,
     launch,
     mergeup,
     paths,
     prompts,
+    resources,
     reviewcli,
     reviewrecord,
     settings,
+    tickets,
+    timeline,
     units,
 )
 from tests.test_forge import FakeForge, make_pr
@@ -317,6 +322,77 @@ class ProvingLeafTest(unittest.TestCase):
             lines,
             [],
             "launch must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "no inline copy keeps its literal",
+        )
+
+    def test_tickets_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(tickets).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        self.assertEqual(
+            lines,
+            [],
+            "tickets must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "no inline copy keeps its literal",
+        )
+
+    def test_dashboard_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(dashboard).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        self.assertEqual(
+            lines,
+            [],
+            "dashboard must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "no inline copy keeps its literal",
+        )
+
+    def test_doctor_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(doctor).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        self.assertEqual(
+            lines,
+            [],
+            "doctor must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "no inline copy keeps its literal",
+        )
+
+    def test_timeline_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(timeline).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        compact = [line.replace(" ", "") for line in lines]
+        others = [
+            line
+            for line, nospace in zip(lines, compact)
+            if '.get("reviewer")' not in nospace and ".get('reviewer')" not in nospace
+        ]
+        self.assertEqual(
+            others,
+            [],
+            "timeline must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            'only the record field key .get("reviewer") keeps its literal',
+        )
+
+    def test_resources_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(resources).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        self.assertEqual(
+            lines,
+            [],
+            "resources must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
             "no inline copy keeps its literal",
         )
 
