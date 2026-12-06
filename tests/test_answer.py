@@ -22,15 +22,15 @@ NUMBER = 7
 BODY = "Pick one.\n\nOptions:\n1. cache on disk\n2. cache in memory (recommended)\n3. no cache\n"
 
 
-def fake_tracker(body=BODY, labels=("ready", "needs-decision"), number=NUMBER):
+def fake_tracker(body=BODY, labels=("ready", "needs-decision"), number=NUMBER, repo=TRACKER_REPO):
     item = reading(
-        repo=TRACKER_REPO,
+        repo=repo,
         number=number,
         body=body,
         labels=labels,
         updated_at=1000.0,
     )
-    return FakeTracker([item], labels=[(TRACKER_REPO, labels)])
+    return FakeTracker([item], labels=[(repo, labels)])
 
 
 class SharedParserTest(unittest.TestCase):
@@ -248,6 +248,158 @@ class AnswerFlowTest(unittest.TestCase):
         self.assertIn("tape", posted)
 
 
+class DiscussTest(unittest.TestCase):
+    def test_question_marker_names_the_ticket(self):
+        self.assertEqual(
+            answer.question_marker_line(TRACKER_REPO, NUMBER),
+            f"Maintainer question on {TRACKER_REPO}#{NUMBER}",
+        )
+
+    def test_discuss_posts_question_and_keeps_the_label(self):
+        fake = fake_tracker()
+        result = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            message="what about Friday?",
+            discuss=True,
+            tracker=fake,
+        )
+        self.assertFalse(result.already)
+        self.assertEqual(result.marker, f"Maintainer question on {TRACKER_REPO}#{NUMBER}")
+        posted = fake.posted_comments[(TRACKER_REPO, NUMBER)][0]
+        self.assertEqual(posted.splitlines()[0], result.marker)
+        self.assertIn("what about Friday?", posted)
+        kinds = [call[0] for call in fake.calls]
+        self.assertEqual(kinds, ["item", "comments", "comment"])
+        self.assertIn("needs-decision", fake.item(TRACKER_REPO, NUMBER).labels)
+
+    def test_discuss_without_text_posts_the_marker_only(self):
+        fake = fake_tracker()
+        result = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            discuss=True,
+            tracker=fake,
+        )
+        self.assertFalse(result.already)
+        posted = fake.posted_comments[(TRACKER_REPO, NUMBER)][0]
+        self.assertEqual(posted.splitlines()[0], f"Maintainer question on {TRACKER_REPO}#{NUMBER}")
+
+    def test_discuss_retry_posts_once_and_keeps_the_label(self):
+        fake = fake_tracker()
+        first = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            message="still open?",
+            discuss=True,
+            tracker=fake,
+        )
+        second = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            message="still open?",
+            discuss=True,
+            tracker=fake,
+        )
+        self.assertFalse(first.already)
+        self.assertTrue(second.already)
+        self.assertEqual(first.marker, second.marker)
+        self.assertEqual(len(fake.posted_comments[(TRACKER_REPO, NUMBER)]), 1)
+        self.assertIn("needs-decision", fake.item(TRACKER_REPO, NUMBER).labels)
+
+    def test_second_question_posts_after_the_first_is_answered(self):
+        fake = fake_tracker()
+        asked = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            message="first question",
+            discuss=True,
+            tracker=fake,
+        )
+        self.assertFalse(asked.already)
+        answered = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            option=1,
+            tracker=fake,
+        )
+        self.assertFalse(answered.already)
+        # The ticket waits again on a new decision round.
+        current = fake.by_key[(TRACKER_REPO, NUMBER)]
+        fake.by_key[(TRACKER_REPO, NUMBER)] = current._replace(
+            labels=tuple(current.labels) + ("needs-decision",)
+        )
+        again = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            message="second question",
+            discuss=True,
+            tracker=fake,
+        )
+        self.assertFalse(again.already)
+        self.assertEqual(
+            len(fake.posted_comments[(TRACKER_REPO, NUMBER)]),
+            3,
+            "question, answer, then the new question all post",
+        )
+        retry = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            message="second question",
+            discuss=True,
+            tracker=fake,
+        )
+        self.assertTrue(retry.already)
+        self.assertEqual(
+            len(fake.posted_comments[(TRACKER_REPO, NUMBER)]),
+            3,
+            "repeating the open question posts nothing more",
+        )
+
+    def test_open_question_says_plainly_that_it_is_open(self):
+        fake = fake_tracker()
+        for _ in range(2):
+            result = answer.answer(
+                repo=ENTRY,
+                tracker_repo=TRACKER_REPO,
+                number=NUMBER,
+                message="still open?",
+                discuss=True,
+                tracker=fake,
+            )
+        self.assertTrue(result.already)
+        self.assertEqual(len(fake.posted_comments[(TRACKER_REPO, NUMBER)]), 1)
+
+    def test_answer_and_question_markers_do_not_cover_each_other(self):
+        fake = fake_tracker()
+        asked = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            message="a question",
+            discuss=True,
+            tracker=fake,
+        )
+        self.assertFalse(asked.already)
+        answered = answer.answer(
+            repo=ENTRY,
+            tracker_repo=TRACKER_REPO,
+            number=NUMBER,
+            option=1,
+            tracker=fake,
+        )
+        self.assertFalse(answered.already)
+        self.assertEqual(len(fake.posted_comments[(TRACKER_REPO, NUMBER)]), 2)
+
+
 class RiskyLabelTest(unittest.TestCase):
     def test_risky_label_needs_confirm(self):
         fake = fake_tracker(labels=("ready", "needs-decision", "security"))
@@ -302,11 +454,17 @@ class CliTest(unittest.TestCase):
         self.addCleanup(os.chdir, here)
 
     def args(self, **over):
-        base = {"ref": f"{ENTRY}#{NUMBER}", "option": None, "message": None, "confirm": False}
+        base = {
+            "ref": f"{ENTRY}#{NUMBER}",
+            "option": None,
+            "message": None,
+            "confirm": False,
+            "discuss": False,
+        }
         base.update(over)
         return argparse.Namespace(**base)
 
-    def run_answer(self, args):
+    def run_answer(self, args, direct=None):
         from korapy import trackers
 
         entry = trackers.RepoTracker(
@@ -321,6 +479,7 @@ class CliTest(unittest.TestCase):
             code = answercli.cmd_answer(
                 args,
                 tracker_factory=lambda root, names, git, priority=None: ({ENTRY: entry}, None),
+                direct_tracker=(lambda: direct) if direct is not None else None,
             )
         return code, out.getvalue(), err.getvalue()
 
@@ -378,6 +537,53 @@ class CliTest(unittest.TestCase):
     def test_bad_ref_is_usage(self):
         code, _, _ = self.run_answer(self.args(ref="demo"))
         self.assertEqual(code, 4)
+
+    def test_discuss_posts_without_removing_the_label(self):
+        code, out, _ = self.run_answer(self.args(message="a question", discuss=True))
+        self.assertEqual(code, 0)
+        self.assertIn("asked", out)
+        self.assertIn("needs-decision", self.fake.item(TRACKER_REPO, NUMBER).labels)
+        code, out, _ = self.run_answer(self.args(message="a question", discuss=True))
+        self.assertEqual(code, 0)
+        self.assertIn("already asked", out)
+        self.assertIn("still open", out)
+
+    def test_discuss_without_text_is_allowed(self):
+        code, out, _ = self.run_answer(self.args(discuss=True))
+        self.assertEqual(code, 0)
+        self.assertIn("asked", out)
+
+    def test_unconfigured_tracker_spelling_answers_direct(self):
+        other = fake_tracker(repo="other/repo")
+        code, out, _ = self.run_answer(
+            self.args(ref=f"other/repo#{NUMBER}", option="2"), direct=other
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(f"answered other/repo#{NUMBER}", out)
+        posted = other.posted_comments[("other/repo", NUMBER)][0]
+        self.assertEqual(posted.splitlines()[0], f"Maintainer answer on other/repo#{NUMBER}")
+        self.assertNotIn("needs-decision", other.item("other/repo", NUMBER).labels)
+        # Answering twice posts once and says so.
+        code, out, _ = self.run_answer(
+            self.args(ref=f"other/repo#{NUMBER}", option="2"), direct=other
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("already answered", out)
+        self.assertEqual(len(other.posted_comments[("other/repo", NUMBER)]), 1)
+
+    def test_unconfigured_short_name_stays_unresolvable(self):
+        code, _, err = self.run_answer(self.args(ref=f"planning#{NUMBER}", option="2"))
+        self.assertEqual(code, 4)
+        self.assertIn("unknown repo", err)
+
+    def test_unconfigured_write_refused_is_unreachable(self):
+        other = fake_tracker(repo="other/repo")
+        other.comment_errors[("other/repo", NUMBER)] = iface.TrackerError("down")
+        code, _, err = self.run_answer(
+            self.args(ref=f"other/repo#{NUMBER}", message="hold on"), direct=other
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("unreachable", err)
 
     def test_risky_label_needs_confirm_flag(self):
         self.fake = fake_tracker(labels=("ready", "needs-decision", "money"))

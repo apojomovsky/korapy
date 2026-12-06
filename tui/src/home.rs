@@ -761,8 +761,12 @@ pub fn need_detail_lines(
         words::DETAIL_AGE_LABEL,
         format_age(item.since, now)
     ));
-    if let Some(command) = words::answer_command(&reference) {
-        lines.push(format!("{}{command}", words::DETAIL_ANSWER_LABEL));
+    if let Some(argv) = crate::answer_run::answer_argv(&reference, None, None, false) {
+        lines.push(format!(
+            "{}{}",
+            words::DETAIL_ANSWER_LABEL,
+            crate::answer_run::display_command(&argv)
+        ));
     }
     lines
 }
@@ -6858,7 +6862,7 @@ mod tests {
             "a decision with no stamp has no age to show, got {text:?}"
         );
         assert!(
-            text.contains("Answer: gh issue view 38 -R repo-a"),
+            text.contains("Answer: korapy answer repo-a#38"),
             "the answer command pastes, got {text:?}"
         );
         for line in &lines {
