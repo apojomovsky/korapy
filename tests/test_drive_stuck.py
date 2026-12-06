@@ -291,6 +291,31 @@ class ReleaseReviewedTest(unittest.TestCase):
         assert found is not None
         self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
 
+    def test_a_budget_skipped_repo_names_the_spent_budget(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        out = io.StringIO()
+        released = drive.release_reviewed(
+            store,
+            claims={("app", 7): AGENT},
+            live_units=frozenset(),
+            now=NOW,
+            out=out,
+            sync_failed_repos=frozenset({"app"}),
+            budget_skipped_repos=frozenset({"app"}),
+        )
+        self.assertEqual(released, {})
+        self.assertIn(
+            "app#7: rest budget spent, reviewer release skipped, claim kept",
+            out.getvalue(),
+        )
+        self.assertNotIn("sync failed", out.getvalue())
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
+
     def test_the_release_event_carries_the_reviewed_cause(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
@@ -623,6 +648,55 @@ class RestartPassTest(unittest.TestCase):
         self.assertIsNotNone(held)
         assert held is not None
         self.assertEqual(held.agent, AGENT)
+
+    def test_a_spent_budget_names_the_budget_in_every_refusal_line(self):
+        from korapy import trackers
+
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 9)
+        budget = trackers.RestBudget(1)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app"])
+        fake = FakeTracker(
+            [
+                reading(repo="app", number=7, updated_at=NOW),
+                reading(repo="other", number=9, updated_at=NOW),
+            ]
+        )
+        stop, launcher = FakeStop(), FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = stuck_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            **wants(self.policies, ("app", 7), ("other", 9)),
+            stop_unit=stop,
+            restarter=launcher,
+            restarts_path=self.budget,
+            fake_tracker=fake,
+            rest_budget=budget,
+        )
+        # The budget ran out before any sync, so nothing synced and the
+        # pass reads as stalled, with every claim kept: no release, no
+        # restart, no launch, only refusal lines naming the spent budget.
+        self.assertEqual(code, 1)
+        self.assertEqual(stop.calls, [])
+        self.assertEqual(launcher.calls, [])
+        logged = out.getvalue()
+        self.assertIn("orphan recovery refused app: rest budget spent, claims kept", logged)
+        self.assertIn("orphan recovery refused other: rest budget spent, claims kept", logged)
+        self.assertIn("app: rest budget spent, stuck handling refused, claim kept", logged)
+        self.assertIn("other: rest budget spent, stuck handling refused, claim kept", logged)
+        self.assertIn("rest budget spent, row unverified", logged)
+        refused = err.getvalue()
+        self.assertIn("finished holder capture refused app: rest budget spent", refused)
+        self.assertIn("finished holder capture refused other: rest budget spent", refused)
+        self.assertNotIn("sync failed", logged)
+        self.assertNotIn("sync failed", refused)
+        self.assertIsNotNone(store.claim_of("app", 7))
+        self.assertIsNotNone(store.claim_of("other", 9))
 
     def test_a_stuck_research_worker_restarts_with_the_research_kind(self):
         store = board.open_store(self.db)
