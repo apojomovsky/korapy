@@ -265,7 +265,9 @@ tree: it rides the resume path to the owning agent, which first
 proves a clean tree (`git status --porcelain` empty) or stashes, then
 resets, then pops the stash to restore the in-progress edits; if the
 pop conflicts the unwind stops and the conflict is a precise task
-under section 2. No uncommitted work is lost, per the
+under section 2, and the journal and the snapshot row record it as
+`pop-conflict`, the same record as the merge-up conflicting pop in
+section 2. No uncommitted work is lost, per the
 proof-before-removal rule. Committed post-stack own work is replayed,
 not dropped: the agent lists its own non-merge first-parent commits
 strictly after the stack merge (`--no-merges`, so the stack merge
@@ -458,12 +460,14 @@ every ticket below: the radar and the integrator are all local git).
    (cleared when the edge clears), agent-side unwind to the recorded
    head on rejection with a clean-tree proof or stash first and a
    stash pop after the reset (a conflicting pop stops the unwind as a
-   precise task under section 2),
+   precise task under section 2 with the journal plus snapshot row
+   asserting `pop-conflict`),
    re-merge on rework, squash composition through the default branch.
    The git runner (merge, reset, stash pop) is an injectable seam
    shaped like `mergeup._git`, a required argument with no default
    (fails closed). Tests in temp repos for each case: clean reset,
    stash-then-pop restore, conflicting pop stops as a precise task
+   with the journal plus snapshot row asserting `pop-conflict` and
    with the retry guard (never `reset --hard` over a dirty tree;
    re-derivation stashes first), stack merge refused unless HEAD still
    equals the recorded head (fail closed or re-record), unwind replays
