@@ -193,7 +193,7 @@ def live_worker_tickets(entries, maps) -> set:
             continue
         if not isinstance(entry, dict):
             continue
-        if entry.get("role") == "reviewer":
+        if entry.get("role") == reviewrecord.REVIEWER_ROLE:
             continue
         ticket = entry.get("ticket")
         if not isinstance(ticket, dict):
