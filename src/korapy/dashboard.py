@@ -409,7 +409,9 @@ def agents_summary(rows):
     """`{"by_role", "by_status", "long"}` counts over the present agents (pure).
 
     Counts every row whose state is not `finished`: the live and stale
-    agents both dashboards list, so neither client counts rows itself.
+    agents both dashboards list, so neither client counts rows itself,
+    except the TUI's old-schema running-long backstop, which counts
+    live rows with the verdict when the snapshot carries no tally.
     A missing role or status counts as `unknown`, never dropped: the
     two tallies always sum to the listed rows. `long` counts only the
     running or quiet rows the server marked long, so the header's
