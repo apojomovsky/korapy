@@ -16,5 +16,5 @@ p┃Project: proj-a                                         ┃…
 ┌┃sending...                                              ┃┐
 │┃Ticket URL: https://example.com/repo-a/38               ┃│
 ├┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38          ┃┤
-└┗ m note  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘
+└┗ Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘
 q Tab a j/k Enter y za / : r ?

@@ -1612,6 +1612,22 @@ fn on_decision_summary(app: &App) -> bool {
     })
 }
 
+/// Whether a post is in flight for the ticket the popup shows: the
+/// chrome and the key guard read this one helper, so the two can
+/// never disagree about what still acts mid-send.
+pub(crate) fn answer_sending_for_popup(app: &App) -> bool {
+    let pop = match app.popup.as_ref() {
+        Some(pop) => pop,
+        None => return false,
+    };
+    let shown = popup::popup_item(app.snapshot.as_ref(), pop).and_then(|item| item.ref_);
+    app.answer_inflight.as_ref().is_some_and(|pending| {
+        shown
+            .as_deref()
+            .is_some_and(|reference| reference == pending.reference)
+    })
+}
+
 /// The send refusal for this screen, with its sentence: saved
 /// copies, dead servers and stale reads refuse, everything else
 /// answers. One function, so the key handler and the plain path
@@ -2078,7 +2094,10 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
     // arm): without bracketed paste a terminal leaks pasted text as
     // keystrokes, and no stray `y`, `q` or `k` may copy, close or
     // move from an armed confirm. Every `Enter` is debounced at the
-    // send, so nothing here can double-send.
+    // send, so nothing here can double-send. Once the post is out
+    // the note key stays quiet too: the send already ran without
+    // `--message`, so a late note would read as kept on screen
+    // while the worker never sees it.
     let confirm_armed = on_decision_summary(app)
         && matches!(
             app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
@@ -2086,8 +2105,12 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 | Some(popup::AnswerMode::ConfirmTyped { .. })
                 | Some(popup::AnswerMode::ConfirmRisky { .. })
         );
-    if confirm_armed && !matches!(key, "Enter" | "Esc" | "m" | "Ctrl-C") {
-        return Vec::new();
+    if confirm_armed {
+        let sending = answer_sending_for_popup(app);
+        let note_key = key == "m" && !sending;
+        if !matches!(key, "Enter" | "Esc" | "Ctrl-C") && !note_key {
+            return Vec::new();
+        }
     }
     let pop = match app.popup.as_mut() {
         Some(pop) => pop,
@@ -2318,7 +2341,8 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         }
         // A note rides with the pick: `m` on the confirm line opens
         // the note box, sent as the pick plus `--message`. On the
-        // rows `m` does nothing.
+        // rows `m` does nothing, and once the post is out the guard
+        // above already swallowed it.
         if key == "m" {
             if let Some(popup::AnswerMode::Confirm { number, .. }) =
                 app.popup.as_ref().map(|pop| pop.answer_mode.clone())
@@ -5047,6 +5071,64 @@ mod tests {
                 "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
             )],
             "a replaced toast falls back to the ticket URL"
+        );
+    }
+
+    #[test]
+    fn note_key_stays_quiet_while_a_send_is_in_flight() {
+        // `Enter` on the confirm starts the post without `--message`;
+        // `m` while it is out opens nothing, types nothing and sends
+        // nothing: a late note would read as kept on screen while
+        // the worker never sees it. `Enter` stays debounced to the
+        // same send.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let sent = press(&mut app, "Enter");
+        let argv = sent
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::RunAnswer { argv, .. } => Some(argv.clone()),
+                _ => None,
+            })
+            .expect("Enter sends the picked option");
+        assert!(
+            !argv.iter().any(|arg| arg == "--message"),
+            "no note rides the send, got {argv:?}"
+        );
+        assert!(
+            app.answer_inflight.is_some(),
+            "the post is in flight while the worker runs"
+        );
+        assert_eq!(
+            press(&mut app, "m"),
+            Vec::new(),
+            "`m` opens no note box mid-flight"
+        );
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Confirm { .. })
+            ),
+            "the confirm stays armed, no box opened"
+        );
+        for stray in ["h", "i", "y", "q"] {
+            assert_eq!(
+                press(&mut app, stray),
+                Vec::new(),
+                "{stray:?} stays quiet mid-flight"
+            );
+        }
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Confirm { .. })
+            ),
+            "no stray key left the armed confirm"
+        );
+        assert_eq!(
+            press(&mut app, "Enter"),
+            Vec::new(),
+            "Enter mid-flight is the same send, not a second"
         );
     }
 

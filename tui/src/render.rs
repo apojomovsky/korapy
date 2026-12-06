@@ -816,18 +816,6 @@ fn popup_tabs(active: popup::PopupTab, ascii: bool) -> String {
     )
 }
 
-/// Whether a post is in flight for the ticket the popup shows: the
-/// chrome and the pinned lines say sending instead of sitting on the
-/// stale confirm words. One helper, so the two never disagree.
-fn answer_sending_for(app: &App, pop: &popup::Popup) -> bool {
-    let shown = popup::popup_item(app.snapshot.as_ref(), pop).and_then(|item| item.ref_);
-    app.answer_inflight.as_ref().is_some_and(|pending| {
-        shown
-            .as_deref()
-            .is_some_and(|reference| reference == pending.reference)
-    })
-}
-
 /// The popup title, tabs and bottom keys for one popup.
 fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
     let pop = match app.popup.as_ref() {
@@ -863,15 +851,16 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
     // Two modes read their own keys: with a text box open `q` and
     // `?` type into it, so the line names the box verbs instead of
     // close and help; while a post is in flight `Enter` is debounced
-    // to the same send, so the line drops the send pair.
-    let sending = answer_sending_for(app, pop);
+    // to the same send and the note key stays quiet (the send
+    // already ran without `--message`), so the line drops both.
+    let sending = crate::app::answer_sending_for_popup(app);
     let keys = if pop.kind == popup::PopupKind::Agent {
         "Enter open agent  y yank  Esc back  q close  ? help".to_string()
     } else if pop.kind == popup::PopupKind::Decision {
         match &pop.answer_mode {
             popup::AnswerMode::Confirm { .. } => {
                 if sending {
-                    "m note  Esc back".to_string()
+                    "Esc back".to_string()
                 } else {
                     "Enter send  m note  Esc back".to_string()
                 }
@@ -1606,7 +1595,7 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                 // instead of sitting on the stale confirm line: the
                 // send runs on a worker thread and the fold reports
                 // it.
-                if answer_sending_for(app, pop) {
+                if crate::app::answer_sending_for_popup(app) {
                     pinned.push(words::ANSWER_SENDING.to_string());
                 }
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
@@ -5812,7 +5801,8 @@ mod tests {
     /// The popup chrome names what each mode's keys do: with a text
     /// box open `q` and `?` type into it, so the line carries no
     /// close or help pair; while a post is in flight `Enter` is
-    /// debounced to the same send, so the line carries no send pair.
+    /// debounced to the same send and the note key stays quiet, so
+    /// the line carries neither pair.
     #[test]
     fn popup_chrome_names_each_modes_keys() {
         let confirm = chrome_keys_for(&["1"]);
@@ -5874,7 +5864,7 @@ mod tests {
         let typed = chrome_keys_for(&["o", "h", "i", "Enter"]);
         assert_eq!(typed, "Enter send  Esc back");
         let sending = chrome_keys_for(&["1", "Enter"]);
-        assert_eq!(sending, "m note  Esc back");
+        assert_eq!(sending, "Esc back");
         let sending_typed = chrome_keys_for(&["o", "h", "i", "Enter", "Enter"]);
         assert_eq!(sending_typed, "Esc back");
         let risky = chrome_keys_for_risky(&["1"], true);
@@ -5987,7 +5977,7 @@ mod tests {
                 &["1", "Enter"],
                 None,
                 &format!("answer-sending-{size}.txt"),
-                &["sending...", "m note  Esc back"],
+                &["sending...", "Esc back"],
             );
             // The risky ticket prints why and the exact command.
             answer_screen(
