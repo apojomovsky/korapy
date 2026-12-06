@@ -2819,6 +2819,12 @@ mod tests {
             wrap_text("ae\u{301}bcd", 4),
             vec!["ae\u{301}bc".to_string(), "d".to_string()]
         );
+        // Stacked marks on one base hold no columns together.
+        assert_eq!(crate::table::display_width("a\u{301}\u{327}b"), 2);
+        assert_eq!(
+            wrap_text("a\u{301}\u{327}b", 2),
+            vec!["a\u{301}\u{327}b".to_string()]
+        );
     }
 
     #[test]

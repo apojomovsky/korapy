@@ -4002,6 +4002,13 @@ mod tests {
             wrap_detail_line("ae\u{301}bcd", 4, false),
             vec!["ae\u{301}b…".to_string(), "cd".to_string()]
         );
+        // Stacked marks ride the same base with no columns of
+        // their own either.
+        assert_eq!(crate::table::display_width("a\u{301}\u{327}bcd"), 4);
+        assert_eq!(
+            wrap_detail_line("a\u{301}\u{327}bcd", 3, false),
+            vec!["a\u{301}\u{327}b…".to_string(), "cd".to_string()]
+        );
     }
 
     #[test]
@@ -4037,6 +4044,26 @@ mod tests {
             buffer[(3, 0)].fg,
             Color::Red,
             "the span paints nothing past the measured width"
+        );
+        // Stacked marks: two zero-width marks on one base still
+        // hold no columns, so the span covers the trailing cell.
+        let stacked = "a\u{301}\u{327}b";
+        assert_eq!(crate::table::display_width(stacked), 2);
+        terminal
+            .draw(|frame| {
+                paint_resolved(frame.buffer_mut(), 0, 0, stacked, base, &[(0, 2, tone)]);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        assert_eq!(
+            buffer[(1, 0)].fg,
+            Color::Red,
+            "the span paints the cell after stacked marks"
+        );
+        assert_ne!(
+            buffer[(2, 0)].fg,
+            Color::Red,
+            "the span paints nothing past stacked marks either"
         );
     }
 
