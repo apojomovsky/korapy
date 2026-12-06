@@ -373,7 +373,12 @@ function summaryCounts(doc) {
 
 function statusText(status, row, nowMs) {
   if (status === "quiet") {
-    const idle = typeof row.idle_s === "number" ? row.idle_s : null;
+    // Only a finite idle reaches the span: a non-finite idle stays
+    // bare "quiet", agreeing with the sub-line that explains it.
+    const idle =
+      typeof row.idle_s === "number" && Number.isFinite(row.idle_s)
+        ? row.idle_s
+        : null;
     if (idle !== null) {
       return "quiet " + formatSpan(idle);
     }
@@ -1006,6 +1011,11 @@ function loopChip(doc) {
     typeof plan.next_pass_in_s === "number" &&
     Number.isFinite(plan.next_pass_in_s)
   ) {
+    // A wait at or past zero is due, never "0 s": the word matches
+    // the countdown sibling's past-target wording.
+    if (plan.next_pass_in_s <= 0) {
+      return { text: "Loop running, next pass due now", status: "ok" };
+    }
     return {
       text: "Loop running, next pass in " + formatSpan(plan.next_pass_in_s),
       status: "ok",
