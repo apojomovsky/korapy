@@ -1,19 +1,19 @@
 Peek: running the board sync (following)
-19:40:00 says     The cache layout is ready for review now
+09:24:03 says     Fix the login bug.
 ------------------------------------------------------------------------------------------------------------------------
-19:40:01 bash     make check +25 lines
+09:29:17 says     Suite rerun in progress for a concise failure list; will act on its verdict when it lands.
 ------------------------------------------------------------------------------------------------------------------------
-19:40:02 error    git merge origin/master +1 line
+09:30:06 bash     make check +8 lines
 ------------------------------------------------------------------------------------------------------------------------
-19:40:03 says     Ship it.
-
-
-
-
-
-
-
-
+09:30:06 read     Read text file `notes.md`. +3 lines
+------------------------------------------------------------------------------------------------------------------------
+09:30:06 error    git merge origin/master +2 lines
+------------------------------------------------------------------------------------------------------------------------
+09:30:10 says     Waiting on the suite result before diagnosing the post-merge failure.
+------------------------------------------------------------------------------------------------------------------------
+09:31:43 says     Continue.
+------------------------------------------------------------------------------------------------------------------------
+09:36:54 says     Gate rerun underway; will continue to `pre-pr-check` and the PR once it reports green.
 
 
 

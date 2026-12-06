@@ -85,6 +85,11 @@ UNKNOWN = "unknown"
 #: reads as a plain result.
 ERROR_OUTCOMES = frozenset({"error", "failed", "failure"})
 
+#: The outcome word for a result with no text and no outcome: the
+#: summary names the miss instead of reading `unknown`, which stays
+#: reserved for diagnosed corruption.
+NO_OUTPUT = "no output"
+
 #: Why one record reads `unknown`: never JSON, JSON but not an object,
 #: or an object of neither known shape. Fixed strings, never echoed
 #: record bytes, so a corrupt line cannot leak a path or a token.
@@ -262,7 +267,7 @@ def _result_kinds(payload):
         kind = tool
     head, body = _result_target(payload)
     if head is None:
-        outcome = facts.get("outcome") or UNKNOWN
+        outcome = facts.get("outcome") or NO_OUTPUT
         return [(kind, _one_line(f"-> {tool} | {outcome}"))]
     rows = [(kind, head)]
     rows.extend((kind, line) for line in body)

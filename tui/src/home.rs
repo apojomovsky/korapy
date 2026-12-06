@@ -8340,10 +8340,11 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_retarget_frames_following_with_a_cut_tail() {
-        // A retarget fetch landing at zero opens at the top: the
-        // frame keeps `following` with a cut tail until the person
-        // scrolls, never `scrolled` with zero above.
+    fn a_following_retarget_frames_the_tail() {
+        // A following retarget opens at the tail: the frame windows
+        // the parked tail offset onto the newest rows and keeps
+        // `following` with nothing below, never the oldest entry
+        // with a cut tail.
         let doc = fixture_doc();
         let mut peek = vec![prow("Peek: repo-a#900 worker (following)")];
         peek.extend((0..20).map(|n| prow(&format!("19:40:{n:02} tail line {n}"))));
@@ -8361,7 +8362,7 @@ mod tests {
             40,
             false,
             &peek,
-            0,
+            usize::MAX,
             "",
             true,
         );
@@ -8378,12 +8379,17 @@ mod tests {
             .text
             .clone();
         let (above, below) = parse_counts(&border);
-        assert!(below > 0, "setup: the fresh top cuts the tail");
-        assert_eq!(above, 0, "nothing hides above the fresh top");
+        assert_eq!(below, 0, "nothing hides below the tail, got {above} above");
         assert!(
             frame.peek_title.contains("(following)"),
-            "the fresh top reads following, got {:?}",
+            "the tail reads following, got {:?}",
             frame.peek_title
+        );
+        let rows = table_rows(&frame, TableTag::Peek);
+        let last = rows.last().expect("the tail draws rows");
+        assert!(
+            last.contains("tail line 19"),
+            "the tail window shows the newest entry, got {last:?}"
         );
     }
 

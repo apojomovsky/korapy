@@ -499,6 +499,10 @@ class RenderWrapperResult(unittest.TestCase):
         rows = self.kinds(wrapper())
         self.assertEqual(rows, [("bash", "-> bash | success")])
 
+    def test_without_text_or_outcome_the_summary_names_no_output(self):
+        line = mline("tool.result", {"correlation_facts": {"tool_name": "bash"}})
+        self.assertEqual(tail.render_kinds(line), [("bash", "-> bash | no output")])
+
     def test_a_failing_wrapper_still_reads_error(self):
         rows = self.kinds(
             wrapper(command="git merge origin/master", output="CONFLICT\n"),

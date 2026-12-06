@@ -2,12 +2,13 @@
 
 One reader over the session files: the newest session of the ticket
 and role, through the runtime adapter's one activity-file resolver,
-read from the end under a hard cap on bytes and on lines. Every line
-carries its entry's timestamp in local time (the machine offset the
-snapshot header already stamps), tool calls and results shortened to
-one capped line by the tail renderer, and a session that is missing
-or unreadable reads `not-available`, never an empty pane and never
-an error. No writes, no quota ledger, no network here.
+read from the end under a hard cap on bytes and on entries (on lines
+for an explicit line request). Every line carries its entry's
+timestamp in local time (the machine offset the snapshot header
+already stamps), tool calls and results shortened to one capped line
+by the tail renderer, and a session that is missing or unreadable
+reads `not-available`, never an empty pane and never an error. No
+writes, no quota ledger, no network here.
 """
 
 import json
@@ -16,9 +17,20 @@ import os
 from korapy import dashboard, prompts, runtimes
 from korapy.runtimes import tail as runtime_tail
 
-#: Lines one peek returns at most. The one owner of the bound; the
-#: serve layer clamps any larger request to it.
+#: Lines one peek returns at most for an explicit line request. The
+#: one owner of the bound; the serve layer clamps any larger request
+#: to it. The default document is entry-bounded instead (`MAX_ENTRIES`
+#: below), so its line count is a consequence, never the cap.
 MAX_LINES = 50
+
+#: Entries one peek document keeps at most by default: the tail of the
+#: session in entries, not lines, so a few long tool results cannot
+#: crowd out the earlier messages. Every kept entry keeps its head row
+#: (the tool target naming the call) and its count row naming the cut;
+#: the newest multi-row entry alone keeps its bounded body too, so the
+#: tail keeps its text. An explicit `last` still asks for lines
+#: (clamped to `MAX_LINES` above).
+MAX_ENTRIES = 40
 
 #: Bytes one peek reads at first, from the end of the session file.
 #: A session file can grow without bound while its agent works, so one
@@ -165,6 +177,26 @@ def _count_text(cut):
     return f"+{cut} lines" if cut != 1 else "+1 line"
 
 
+def _run_id_of(entry):
+    """One record's run id, else None (pure).
+
+    The id rides in the payload's `run_stream`, the run the record
+    belongs to; deltas, tool results and the terminal record of one
+    turn share it. Anything else (older readers, roster noise) names
+    no run, so the caller falls back to the text match.
+    """
+    if not isinstance(entry, dict):
+        return None
+    payload = entry.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    run = payload.get("run_stream")
+    if not isinstance(run, dict):
+        return None
+    rid = run.get("id")
+    return rid if isinstance(rid, str) and rid else None
+
+
 def _take_newest(groups, max_lines):
     """Newest record rows within `max_lines`, each entry headed (pure).
 
@@ -210,6 +242,47 @@ def _take_newest(groups, max_lines):
     return [row for group in reversed(kept) for row in group], True
 
 
+def _take_entries(groups, max_entries=MAX_ENTRIES):
+    """Newest entries within `max_entries`, each headed (pure).
+
+    Every kept entry keeps its head row (the tool target naming the
+    call); a kept multi-row entry keeps its count row naming the cut,
+    so an older entry reads head plus count, never a bare head and
+    never a body. The newest multi-row entry alone keeps its bounded
+    body too (head, count, newest `MAX_ENTRY_BODY` rows), so the tail
+    keeps its text while older entries collapse. Whole newest entries
+    survive in order; `truncated` names whether any entry was cut.
+    """
+    total = len(groups)
+    if total <= max_entries:
+        selected = list(groups)
+        dropped = False
+    else:
+        selected = groups[total - max_entries :]
+        dropped = True
+    kept = []
+    full_kept = False
+    for group in reversed(selected):
+        if len(group) == 1:
+            kept.append(group)
+            continue
+        head, body = group[0], group[1:]
+        if not full_kept:
+            keep_n = min(MAX_ENTRY_BODY, len(body))
+            cut = len(body) - keep_n
+            rows = [head]
+            if cut > 0:
+                rows.append({"at": head["at"], "kind": head["kind"], "text": _count_text(cut)})
+            rows.extend(body[len(body) - keep_n :] if keep_n else [])
+            kept.append(rows)
+            full_kept = True
+            continue
+        kept.append(
+            [head, {"at": head["at"], "kind": head["kind"], "text": _count_text(len(body))}]
+        )
+    return [row for group in reversed(kept) for row in group], dropped
+
+
 def _entry_groups(data):
     """Record row-groups from complete session bytes (pure).
 
@@ -227,14 +300,18 @@ def _entry_groups(data):
     records (roster noise, blank text) never split a run. The joined
     row carries its newest fragment's stamp, the run's freshest time.
     The run's terminal record echoing the just-joined span shows once:
-    the span already carries the turn. Each group is one record's rows
-    (or one joined span), oldest first; capping to lines happens in
-    `_take_newest`.
+    the span already carries the turn. A terminal record whose run
+    streamed any delta (tracked by its `run_stream` id) never renders
+    even when tool results came between the fragments and the echo, so
+    a finished turn shows its message once. Each group is one record's
+    rows (or one joined span), oldest first; capping to entries or to
+    lines happens in `_take_entries` and `_take_newest`.
     """
     end = data.rfind(b"\n") + 1
     groups = []
     pending = []
     pending_stamp = MISSING_STAMP
+    streamed = set()
 
     def flush():
         """The joined span row for the pending fragments, else None."""
@@ -258,6 +335,9 @@ def _entry_groups(data):
             entry = None
         fragment = runtime_tail.fragment_text(entry)
         if fragment is not None:
+            run_id = _run_id_of(entry)
+            if run_id is not None:
+                streamed.add(run_id)
             pending_stamp = _stamp_of(entry)
             pending.append(fragment)
             continue
@@ -272,6 +352,12 @@ def _entry_groups(data):
             {"at": stamp, "kind": kind, "text": text.strip()[:LINE_WIDTH]}
             for kind, text in rendered
         ]
+        if (
+            isinstance(entry, dict)
+            and entry.get("payload_type") == "run.terminal.completed"
+            and _run_id_of(entry) in streamed
+        ):
+            continue
         if (
             span is not None
             and isinstance(entry, dict)
@@ -288,32 +374,41 @@ def _entry_groups(data):
     return groups
 
 
-def _entries(data, max_lines):
+def _entries(data, max_lines=None, max_entries=MAX_ENTRIES):
     """Peek lines from complete session bytes (pure).
 
-    Row-groups from `_entry_groups`, then the newest `max_lines`
-    survive through `_take_newest`: newest records first, each kept
-    entry headed (summary, count, bounded body), never orphaned.
+    Row-groups from `_entry_groups`, then the newest entries survive:
+    the newest `max_entries` through `_take_entries` by default (each
+    kept entry headed, the newest multi-row entry with its bounded
+    body, older entries head plus count), or the newest `max_lines`
+    through `_take_newest` for an explicit line request.
     """
-    return _take_newest(_entry_groups(data), max_lines)
+    groups = _entry_groups(data)
+    if max_lines is None:
+        return _take_entries(groups, max_entries)
+    return _take_newest(groups, max_lines)
 
 
-def read_peek_file(path, max_lines=MAX_LINES, max_bytes=MAX_BYTES):
+def read_peek_file(path, max_lines=None, max_bytes=MAX_BYTES, max_entries=MAX_ENTRIES):
     """The peek document for one session file (read-only, bounded).
 
-    The window starts at `max_bytes` from the end of the file and
-    quadruples toward `MIN_ENTRIES` rendered entries, never past
-    `WINDOW_MAX_BYTES`: a 32 KiB window holds mostly roster noise on a
-    real stream, so the peek reaches for entries, not just bytes. Past
-    any window the first partial line drops out, so a shown line is
-    always a whole entry. A missing or unreadable file reads
-    `not-available`. `truncated` names whether a cap cut the view, so
-    the page can say the peek is a tail, not the whole run. The window
-    resolves from one open handle: offsets come from the handle's own
-    end, and the handle is measured again after the last read, so the
-    window and the flag always agree even when the session grows
-    mid-read (a stale pre-stat would show the oldest lines as current
-    with no tail marker).
+    The document keeps the newest `max_entries` entries by default
+    (every entry headed, the newest multi-row entry with its bounded
+    body, older entries head plus count); an explicit `max_lines`
+    keeps the newest lines instead. The window starts at `max_bytes`
+    from the end of the file and quadruples toward `MIN_ENTRIES`
+    rendered entries, never past `WINDOW_MAX_BYTES`: a 32 KiB window
+    holds mostly roster noise on a real stream, so the peek reaches
+    for entries, not just bytes. Past any window the first partial
+    line drops out, so a shown line is always a whole entry. A missing
+    or unreadable file reads `not-available`. `truncated` names
+    whether a cap cut the view, so the page can say the peek is a
+    tail, not the whole run. The window resolves from one open
+    handle: offsets come from the handle's own end, and the handle is
+    measured again after the last read, so the window and the flag
+    always agree even when the session grows mid-read (a stale
+    pre-stat would show the oldest lines as current with no tail
+    marker).
     """
     try:
         with open(path, "rb") as handle:
@@ -343,7 +438,10 @@ def read_peek_file(path, max_lines=MAX_LINES, max_bytes=MAX_BYTES):
     except OSError:
         return _not_available()
     truncated = start > 0 or grown
-    lines, cut = _take_newest(groups, max_lines)
+    if max_lines is None:
+        lines, cut = _take_entries(groups, max_entries)
+    else:
+        lines, cut = _take_newest(groups, max_lines)
     return {"state": "ready", "lines": lines, "truncated": truncated or cut}
 
 
@@ -355,7 +453,9 @@ def peek_for_ticket(repo, number, role=None, last=None, root=None, env=None):
     recorded runtime's adapter, the one activity resolver. Any miss
     along that chain (a bad ticket name, no session, no activity yet,
     an unreadable file) reads `not-available`, never an exception:
-    the pane states the miss instead of guessing.
+    the pane states the miss instead of guessing. With no `last` the
+    document keeps the newest entries (`MAX_ENTRIES`); an explicit
+    `last` keeps the newest lines instead, clamped to `MAX_LINES`.
     """
     try:
         session = prompts.newest_session(repo, number, role, env=env, root=root)
@@ -370,5 +470,6 @@ def peek_for_ticket(repo, number, role=None, last=None, root=None, env=None):
         return _not_available()
     if target is None:
         return _not_available()
-    limit = MAX_LINES if last is None else max(0, min(int(last), MAX_LINES))
-    return read_peek_file(target, max_lines=limit)
+    if last is None:
+        return read_peek_file(target)
+    return read_peek_file(target, max_lines=max(0, min(int(last), MAX_LINES)))

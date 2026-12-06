@@ -454,11 +454,13 @@ pub fn on_fetched(
     match result {
         Ok(doc) if doc.state == "ready" => {
             if state.shown.as_ref() != Some(target) {
-                // A retarget opens at the top with no `new` marks,
-                // unless a `G` parked a tail request while the fetch
-                // was in flight: the first `G` after a retarget
-                // reaches the new tail.
-                if state.want_tail {
+                // A retarget opens at the tail while following (the
+                // title reads following with the tail visible, never
+                // the oldest entry), unless a `G` parked a tail
+                // request while the fetch was in flight: the first
+                // `G` after a retarget reaches the new tail. A held
+                // (paused) pane still opens at the top.
+                if state.want_tail || state.following {
                     state.scroll = usize::MAX;
                 } else {
                     state.scroll = 0;
@@ -628,11 +630,31 @@ pub const KIND_UNKNOWN: &str = "unknown";
 
 /// Display columns of the time field (`HH:MM:SS` or blank).
 pub const TIME_COL: usize = 8;
-/// Display columns of the kind field, padded; longer tool names cut
-/// to it with the shared marker.
+/// The narrow kind column: documents naming only short kinds (`says`,
+/// `bash`, `error`) keep this width, so their rows never shift.
 pub const KIND_COL: usize = 8;
-/// Columns before the entry text: time, one space, kind, one space.
-pub const PREFIX_COL: usize = TIME_COL + 1 + KIND_COL + 1;
+/// The widest the kind column grows: the longest kind name seen in
+/// the document, so a long tool name reads whole instead of cut.
+pub const KIND_COL_MAX: usize = 12;
+
+/// The kind column width for one laid-out document: the longest kind
+/// name seen, never below the narrow column and never past the max,
+/// so short documents keep their columns and long tool names read
+/// whole instead of cut with the shared marker.
+fn kind_width(entries: &[Entry]) -> usize {
+    let longest = entries
+        .iter()
+        .map(|entry| crate::table::display_width(&entry.kind))
+        .max()
+        .unwrap_or(0);
+    longest.clamp(KIND_COL, KIND_COL_MAX)
+}
+
+/// Columns before the entry text at one kind width: time, one space,
+/// kind, one space.
+fn prefix_width(kind_w: usize) -> usize {
+    TIME_COL + 1 + kind_w + 1
+}
 
 /// One peek stamp as wall-clock `HH:MM:SS`, like the web's
 /// `wallTime`: an ISO `YYYY-MM-DD[T ]HH:MM(:SS)?` stamp slices its
@@ -867,28 +889,34 @@ fn text_tone(kind: &str) -> crate::theme::Tone {
 }
 
 /// Pad one kind word to the kind column in display columns, cutting
-/// longer tool names with the shared marker.
-fn fit_kind(kind: &str, ascii: bool) -> String {
-    let cut = crate::render::truncate_line(kind, KIND_COL as u16, ascii);
+/// tool names past the document's width with the shared marker.
+fn fit_kind(kind: &str, ascii: bool, kind_w: usize) -> String {
+    let cut = crate::render::truncate_line(kind, kind_w as u16, ascii);
     let wide = crate::table::display_width(&cut);
-    if wide >= KIND_COL {
+    if wide >= kind_w {
         return cut;
     }
-    format!("{cut}{}", " ".repeat(KIND_COL - wide))
+    format!("{cut}{}", " ".repeat(kind_w - wide))
 }
 
 /// One entry head row: the dim wall-clock time (blank when the entry
 /// carries none), the accent kind word, and the entry text. A `new`
 /// mark rides the head row for entries that arrived since the last
 /// scroll.
-fn head_row(entry: &Entry, text: &str, ascii: bool, is_new: bool) -> Vec<crate::table::CellSeg> {
+fn head_row(
+    entry: &Entry,
+    text: &str,
+    ascii: bool,
+    is_new: bool,
+    kind_w: usize,
+) -> Vec<crate::table::CellSeg> {
     use crate::table::CellSeg;
     use crate::theme::Tone;
     let time = wall_time(&entry.at).unwrap_or_else(|| " ".repeat(TIME_COL));
     let mut segs = vec![
         CellSeg::plain(time, Tone::Dim),
         CellSeg::plain(" ".to_string(), Tone::Text),
-        CellSeg::plain(fit_kind(&entry.kind, ascii), Tone::Accent),
+        CellSeg::plain(fit_kind(&entry.kind, ascii, kind_w), Tone::Accent),
         CellSeg::plain(" ".to_string(), Tone::Text),
         CellSeg::plain(text.to_string(), text_tone(&entry.kind)),
     ];
@@ -935,10 +963,12 @@ fn entry_rows(
     ascii: bool,
     is_new: bool,
     fold: bool,
+    kind_w: usize,
 ) -> Vec<Vec<crate::table::CellSeg>> {
     use crate::table::CellSeg;
     use crate::theme::Tone;
-    let text_width = width.saturating_sub(PREFIX_COL).max(1);
+    let indent = prefix_width(kind_w);
+    let text_width = width.saturating_sub(indent).max(1);
     let cleaned: Vec<String> = entry
         .texts
         .iter()
@@ -952,22 +982,29 @@ fn entry_rows(
             let extra = hidden_lines(&cleaned);
             if extra == 0 {
                 let cut = crate::render::truncate_line(&head_text, text_width as u16, ascii);
-                return vec![head_row(entry, &cut, ascii, is_new)];
+                return vec![head_row(entry, &cut, ascii, is_new, kind_w)];
             }
             let marker = format!(" +{extra} {}", if extra == 1 { "line" } else { "lines" });
-            let room = text_width.saturating_sub(crate::table::display_width(&marker));
-            let mut summary = crate::render::truncate_line(&head_text, room.max(1) as u16, ascii);
+            let marker_w = crate::table::display_width(&marker);
+            // The marker never cuts: when the head leaves it no room
+            // the marker reads alone instead of losing its tail.
+            if text_width <= marker_w {
+                let lone = crate::render::truncate_line(&marker, text_width as u16, ascii);
+                return vec![head_row(entry, &lone, ascii, is_new, kind_w)];
+            }
+            let room = text_width - marker_w;
+            let mut summary = crate::render::truncate_line(&head_text, room as u16, ascii);
             summary.push_str(&marker);
-            return vec![head_row(entry, &summary, ascii, is_new)];
+            return vec![head_row(entry, &summary, ascii, is_new, kind_w)];
         }
         let mut rows = Vec::new();
         for (index, text) in cleaned.iter().enumerate() {
             let cut = crate::render::truncate_line(text, text_width as u16, ascii);
             if index == 0 {
-                rows.push(head_row(entry, &cut, ascii, is_new));
+                rows.push(head_row(entry, &cut, ascii, is_new, kind_w));
             } else {
                 rows.push(vec![
-                    CellSeg::plain(" ".repeat(PREFIX_COL), Tone::Text),
+                    CellSeg::plain(" ".repeat(indent), Tone::Text),
                     CellSeg::plain(cut, text_tone(&entry.kind)),
                 ]);
             }
@@ -978,16 +1015,16 @@ fn entry_rows(
     let wrapped = wrap_text(&head_text, text_width);
     for (index, row) in wrapped.iter().enumerate() {
         if index == 0 {
-            rows.push(head_row(entry, row, ascii, is_new));
+            rows.push(head_row(entry, row, ascii, is_new, kind_w));
         } else {
             rows.push(vec![
-                CellSeg::plain(" ".repeat(PREFIX_COL), Tone::Text),
+                CellSeg::plain(" ".repeat(indent), Tone::Text),
                 CellSeg::plain(row.clone(), text_tone(&entry.kind)),
             ]);
         }
     }
     if rows.is_empty() {
-        rows.push(head_row(entry, "", ascii, is_new));
+        rows.push(head_row(entry, "", ascii, is_new, kind_w));
     }
     rows
 }
@@ -1056,6 +1093,16 @@ fn layout_rows(
     use crate::theme::Tone;
     let entries = entries_for(doc);
     let mut rows: Vec<Vec<crate::table::CellSeg>> = Vec::new();
+    // The cut is at the old end, so the truncation marker reads
+    // first: a tail window below it never passes the newest line off
+    // as the whole run.
+    if doc.truncated {
+        rows.push(vec![CellSeg::plain(
+            crate::render::clean(crate::words::PEEK_TRUNCATED),
+            Tone::Text,
+        )]);
+    }
+    let kind_w = kind_width(&entries);
     let new_from = entries.len().saturating_sub(fresh);
     for (index, entry) in entries.iter().enumerate() {
         if index > 0 && !shares_rule(&entries[index - 1], entry) {
@@ -1067,17 +1114,12 @@ fn layout_rows(
             ascii,
             index >= new_from && fresh > 0,
             fold,
+            kind_w,
         ));
     }
     if let Some(status) = ended {
         rows.push(vec![CellSeg::plain(
             crate::render::clean(&format!("(session ended: {status})")),
-            Tone::Text,
-        )]);
-    }
-    if doc.truncated {
-        rows.push(vec![CellSeg::plain(
-            crate::render::clean(crate::words::PEEK_TRUNCATED),
             Tone::Text,
         )]);
     }
@@ -1406,14 +1448,14 @@ pub fn on_action(
         Action::PeekFollow => {
             // Pin follow to the selection: opening the pane pins it,
             // and `G` re-pins it wherever focus sits. Idempotent.
-            // A retarget opens at the top (the title reads `following`
-            // until the person scrolls); a held target keeps the
-            // reader's place.
+            // A retarget opens at the tail (the title reads
+            // `following` with the tail visible); a held target keeps
+            // the reader's place.
             state.following = true;
             // Retargeting (or holding) is the worker's job: it sees
             // the resolved target change on its next tick.
             if current != state.shown.as_ref() {
-                state.scroll = 0;
+                state.scroll = usize::MAX;
                 state.want_tail = false;
             }
             Vec::new()
@@ -1662,7 +1704,11 @@ mod tests {
         };
         on_action(&mut state, Action::PeekFollow, Some(&other), 0);
         assert!(state.following);
-        assert_eq!(state.scroll, 0, "a changed target leaves no scroll behind");
+        assert_eq!(
+            state.scroll,
+            usize::MAX,
+            "a changed target opens at the tail while following"
+        );
     }
 
     #[test]
@@ -2410,7 +2456,30 @@ mod tests {
             role: None,
         };
         on_fetched(&mut state, &other, Ok(ready_doc(&["x"])), Some(&other));
-        assert_eq!(state.scroll, 0);
+        assert_eq!(
+            state.scroll,
+            usize::MAX,
+            "a retarget opens at the tail while following"
+        );
+        assert_eq!(state.shown, Some(other));
+    }
+
+    #[test]
+    fn a_paused_retarget_still_opens_at_the_top() {
+        // A held (paused) pane keeps its top-open retarget: only a
+        // following pane lands on the tail.
+        let mut state = PeekState::default();
+        state.following = false;
+        state.doc = Some(ready_doc(&["a", "b"]));
+        state.scroll = 1;
+        let other = PeekTarget {
+            id: String::new(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: None,
+        };
+        on_fetched(&mut state, &other, Ok(ready_doc(&["x"])), Some(&other));
+        assert_eq!(state.scroll, 0, "a paused retarget opens at the top");
         assert_eq!(state.shown, Some(other));
     }
 
@@ -2453,11 +2522,11 @@ mod tests {
     }
 
     #[test]
-    fn a_retarget_without_g_opens_at_the_top() {
-        // Opening and switching rows start at the top with
-        // `following` in the title until the person scrolls: no parked
-        // tail means a retarget fetch resets to zero even from an old
-        // tail.
+    fn a_retarget_without_g_opens_at_the_tail() {
+        // Opening and switching rows land on the tail while following:
+        // the title reads `following` with the tail visible, never
+        // the oldest entry. A parked `G` is no longer special: the
+        // tail is where every following retarget opens.
         let mut state = PeekState::default();
         state.following = true;
         state.shown = Some(target());
@@ -2475,30 +2544,42 @@ mod tests {
             Ok(ready_doc(&["x", "y", "z"])),
             Some(&other),
         );
-        assert_eq!(state.scroll, 0, "a plain retarget opens at the top");
+        assert_eq!(
+            state.scroll,
+            usize::MAX,
+            "a plain retarget opens at the tail while following"
+        );
         assert!(state.following, "a retarget stays following until a scroll");
         // No listed row here, so the agent title leads with the empty
-        // dot; the retarget fetch still reads following at the top.
+        // dot; the retarget fetch still reads following on the tail.
         let windowed = render_windowed(&state, Some(&snapshot_for(&other)), 80, false, 4);
         assert!(
             windowed[0].contains("(following)"),
-            "the title reads following at the top, got {:?}",
+            "the title reads following on the tail, got {:?}",
             windowed[0]
         );
-        // The windowed pane agrees with a cut tail: the fresh top
+        assert!(
+            windowed.iter().any(|line| line.contains("z")),
+            "the tail window shows the newest line, got {windowed:?}"
+        );
+        // The windowed pane agrees with a cut head: the fresh tail
         // reads following though nobody scrolled, never scrolled
-        // with zero above.
+        // with a cut below.
         let mut long = PeekState::default();
         long.shown = Some(other.clone());
         long.doc = Some(ready_doc(&[
             "one", "two", "three", "four", "five", "six", "seven", "eight",
         ]));
-        long.scroll = 0;
+        long.scroll = usize::MAX;
         let windowed = render_windowed(&long, None, 120, false, 4);
         assert!(
             windowed[0].contains("(following)"),
-            "the cut fresh top reads following, got {:?}",
+            "the tail reads following, got {:?}",
             windowed[0]
+        );
+        assert!(
+            windowed.iter().any(|line| line.contains("eight")),
+            "the tail window shows the newest line, got {windowed:?}"
         );
     }
 
@@ -2621,8 +2702,9 @@ mod tests {
 
     #[test]
     fn a_truncated_answer_marks_the_cut() {
-        // The server cut the tail: the marker line says so instead of
-        // passing the newest line off as the whole run.
+        // The server cut the old end: the marker line reads first so
+        // the tail below it never passes the newest line off as the
+        // whole run.
         let mut state = PeekState::default();
         on_fetched(
             &mut state,
@@ -2642,8 +2724,8 @@ mod tests {
         assert_eq!(
             body,
             vec![
-                "19:40:02 says     newest".to_string(),
                 "Older lines are in the session file.".to_string(),
+                "19:40:02 says     newest".to_string(),
             ]
         );
     }
@@ -3339,6 +3421,64 @@ mod tests {
                 "\u{2500}".repeat(80),
                 "         says     Ship it.".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn the_kind_column_widens_to_the_longest_name_seen() {
+        // A long tool name reads whole instead of cut with the shared
+        // marker (the old `write_t…`), capped at twelve columns; a
+        // document naming only short kinds keeps the narrow column.
+        let doc = case_doc(&[("t", "write_todos", "done"), ("t", "says", "ok")]);
+        let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true));
+        assert_eq!(
+            rows,
+            vec![
+                "         write_todos done".to_string(),
+                "\u{2500}".repeat(80),
+                "         says        ok".to_string(),
+            ]
+        );
+        let wide = case_doc(&[("t", "a_tool_name_far_too_long", "done")]);
+        let rows = row_texts(layout_rows(&wide, 80, false, 0, None, true));
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].contains("a_tool_name\u{2026}"),
+            "past twelve columns the name cuts, got {:?}",
+            rows[0]
+        );
+        assert!(
+            !rows[0].contains("a_tool_name_far_too_long"),
+            "the full name never reads, got {:?}",
+            rows[0]
+        );
+        let narrow = case_doc(&[("t", "says", "ok")]);
+        let rows = row_texts(layout_rows(&narrow, 80, false, 0, None, true));
+        assert_eq!(rows, vec!["         says     ok".to_string()]);
+    }
+
+    #[test]
+    fn a_folded_marker_never_loses_its_tail() {
+        // A boxed pane narrower than head plus marker reads the whole
+        // marker (the old cut `+3 l…`): the head yields, never the
+        // count.
+        let doc = case_doc(&[
+            ("t", "bash", "make check"),
+            ("t", "bash", "line 0 ok"),
+            ("t", "bash", "line 1 ok"),
+            ("t", "bash", "line 2 ok"),
+        ]);
+        let rows = row_texts(layout_rows(&doc, 28, false, 0, None, true));
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].ends_with("+3 lines"),
+            "the marker reads whole, got {:?}",
+            rows[0]
+        );
+        assert!(
+            !rows[0].contains("l\u{2026}"),
+            "no cut tail, got {:?}",
+            rows[0]
         );
     }
 

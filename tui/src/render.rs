@@ -3575,41 +3575,60 @@ mod tests {
         app
     }
 
-    /// The screen fixture's peek lines: the serve shape of the
-    /// captured real stream in
-    /// `tests/fixtures/real-muse-stream.jsonl` (one says paragraph, a
-    /// capped bash result heading its command with the serve count
-    /// row and kept body behind it, a failing bash result, a final
-    /// message), so both suites read against the same stream.
+    /// The screen fixture's peek lines: the entry-bounded document
+    /// the serve reader answers for the captured real stream in
+    /// `tests/fixtures/real-muse-stream.jsonl` (two says paragraphs
+    /// around a collapsed bash result, a collapsed read result, a
+    /// failing bash result kept whole as the newest multi-row entry,
+    /// and the closing messages), transcribed with their stamps so
+    /// the pane folds them exactly like the serve document.
     fn peek_screen_lines() -> Vec<crate::model::PeekLine> {
-        let mut lines = vec![
+        vec![
             peek_line(
-                "2026-11-07T19:40:00-03:00",
+                "2026-12-02T09:24:03.096335-03:00",
                 "says",
-                "The cache layout is ready for review now",
+                "Fix the login bug.",
             ),
-            peek_line("2026-11-07T19:40:01-03:00", "bash", "make check"),
-            peek_line("2026-11-07T19:40:01-03:00", "bash", "+15 lines"),
-        ];
-        lines.extend((90..100).map(|n| {
             peek_line(
-                "2026-11-07T19:40:01-03:00",
-                "bash",
-                &format!("check line {n} ok"),
-            )
-        }));
-        lines.push(peek_line(
-            "2026-11-07T19:40:02-03:00",
-            "error",
-            "git merge origin/master",
-        ));
-        lines.push(peek_line(
-            "2026-11-07T19:40:02-03:00",
-            "error",
-            "CONFLICT (content): merge conflict in notes.md",
-        ));
-        lines.push(peek_line("2026-11-07T19:40:03-03:00", "says", "Ship it."));
-        lines
+                "2026-12-02T09:29:17.879797-03:00",
+                "says",
+                "Suite rerun in progress for a concise failure list; will act on its verdict when it lands.",
+            ),
+            peek_line("2026-12-02T09:30:06.392574-03:00", "bash", "make check"),
+            peek_line("2026-12-02T09:30:06.392574-03:00", "bash", "+8 lines"),
+            peek_line(
+                "2026-12-02T09:30:06.438529-03:00",
+                "read",
+                "Read text file `notes.md`.",
+            ),
+            peek_line("2026-12-02T09:30:06.438529-03:00", "read", "+3 lines"),
+            peek_line(
+                "2026-12-02T09:30:06.438640-03:00",
+                "error",
+                "git merge origin/master",
+            ),
+            peek_line(
+                "2026-12-02T09:30:06.438640-03:00",
+                "error",
+                "Auto-merging notes.md",
+            ),
+            peek_line(
+                "2026-12-02T09:30:06.438640-03:00",
+                "error",
+                "CONFLICT (content): merge conflict in notes.md",
+            ),
+            peek_line(
+                "2026-12-02T09:30:10.680737-03:00",
+                "says",
+                "Waiting on the suite result before diagnosing the post-merge failure.",
+            ),
+            peek_line("2026-12-02T09:31:43.284606-03:00", "says", "Continue."),
+            peek_line(
+                "2026-12-02T09:36:54.005597-03:00",
+                "says",
+                "Gate rerun underway; will continue to `pre-pr-check` and the PR once it reports green.",
+            ),
+        ]
     }
 
     fn peek_line(at: &str, kind: &str, text: &str) -> crate::model::PeekLine {
@@ -6992,6 +7011,10 @@ mod tests {
             number: 7,
             role: Some("worker".to_string()),
         });
+        // A following pane opens at the tail: the harness parks the
+        // same tail offset a retarget fetch lands, so the screens pin
+        // the production look, never the oldest entry.
+        app.peek.scroll = usize::MAX;
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
             lines: vec![
@@ -7091,6 +7114,11 @@ mod tests {
             number: 7,
             role: Some("worker".to_string()),
         });
+        // A following pane opens at the tail: the harness parks the
+        // same tail offset a retarget fetch lands, so the long screen
+        // pins the newest rows with its above-count, never the oldest
+        // entry with a cut tail.
+        app.peek.scroll = usize::MAX;
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
             lines: (0..40)
