@@ -613,8 +613,8 @@ class SubagentResults(unittest.TestCase):
                 (tail.SAYS, "Route the subagent verdict."),
                 (tail.RESULT, "-> subagent_spawn | success"),
                 (tail.RESULT, "accepted, count 2"),
-                (tail.RESULT, "-> subagent_spawn | success"),
-                (tail.RESULT, "done"),
+                (tail.RESULT, "-> subagent_wait | success"),
+                (tail.RESULT, "ready, count 2"),
                 (tail.SAYS, "Routed both verdicts."),
             ],
         )

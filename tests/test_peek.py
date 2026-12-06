@@ -816,6 +816,72 @@ class PeekLiveSession(unittest.TestCase):
         self.assertEqual(got["state"], "ready")
         self.assertEqual([row["text"] for row in got["lines"]], ["healthy run"])
 
+    def test_a_resumed_root_without_a_runtime_record_reads_the_live_log(self):
+        import shutil
+
+        old = self.leaf("worker-0")
+        self.write_log(old, muse_line("run.output.delta", {"text": "old run"}) + "\n", self.OLD)
+        ticket = self.ticket()
+        os.makedirs(ticket, exist_ok=True)
+        fixture = os.path.join(os.path.dirname(__file__), "fixtures", "resumed-root-out.log")
+        shutil.copy(fixture, os.path.join(ticket, "out.log"))
+        os.utime(os.path.join(ticket, "out.log"), (self.NEW, self.NEW))
+        self.assertFalse(os.path.exists(os.path.join(ticket, "runtime")))
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual(
+            [(row["kind"], row["text"]) for row in got["lines"]],
+            [
+                ("says", "Continue the migration."),
+                ("says", "Picking up where the previous run stopped."),
+                ("result", "-> subagent_spawn | success"),
+                ("result", "accepted, count 1"),
+                ("result", "-> subagent_wait | success"),
+                ("result", "ready, count 1"),
+                ("says", "Resumed run finished."),
+            ],
+        )
+        for row in got["lines"]:
+            self.assertNotIn("{", row["text"])
+            self.assertNotIn("}", row["text"])
+
+    def test_a_newer_leaf_still_wins_when_the_root_has_no_runtime_record(self):
+        top = self.ticket()
+        os.makedirs(top, exist_ok=True)
+        self.write_log(top, muse_line("run.output.delta", {"text": "top run"}) + "\n", self.OLD)
+        new = self.leaf("worker-0")
+        self.write_log(new, muse_line("run.output.delta", {"text": "leaf run"}) + "\n", self.NEW)
+        self.assertFalse(os.path.exists(os.path.join(top, "runtime")))
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["leaf run"])
+
+    def test_a_fresh_leaf_without_a_record_falls_back_to_the_recorded_leaf(self):
+        old = self.leaf("worker-0")
+        self.write_log(old, muse_line("run.output.delta", {"text": "old run"}) + "\n", self.OLD)
+        fresh = self.leaf("worker-1")
+        os.remove(os.path.join(fresh, "runtime"))
+        ticket = self.ticket()
+        self.write_log(ticket, muse_line("run.output.delta", {"text": "top run"}) + "\n", self.NEW)
+        self.assertFalse(os.path.exists(os.path.join(ticket, "runtime")))
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["top run"])
+
+    def test_a_bare_root_without_a_record_still_reads_the_healthy_leaf(self):
+        healthy = self.leaf("worker-0")
+        self.write_log(
+            healthy, muse_line("run.output.delta", {"text": "healthy run"}) + "\n", self.NEW
+        )
+        ticket = self.ticket()
+        with open(os.path.join(ticket, "prompt.md"), "w", encoding="utf-8") as handle:
+            handle.write("prompt")
+        self.assertFalse(os.path.exists(os.path.join(ticket, "runtime")))
+        self.assertFalse(os.path.exists(os.path.join(ticket, "out.log")))
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["healthy run"])
+
     def test_the_fixture_reads_a_status_never_raw_json(self):
         import shutil
 
@@ -833,8 +899,8 @@ class PeekLiveSession(unittest.TestCase):
                 ("says", "Route the subagent verdict."),
                 ("result", "-> subagent_spawn | success"),
                 ("result", "accepted, count 2"),
-                ("result", "-> subagent_spawn | success"),
-                ("result", "done"),
+                ("result", "-> subagent_wait | success"),
+                ("result", "ready, count 2"),
                 ("says", "Routed both verdicts."),
             ],
         )

@@ -202,23 +202,67 @@ def _activity_mtime(path):
         return None
 
 
+def _inherited_runtime(ticket, sessions, want):
+    """The newest same-role leaf's recorded runtime name, else None.
+
+    A legacy ticket root from before runtime recording carries no
+    `runtime` file, so its own `recorded` read would default to the
+    wrong adapter and hide the resumed run's log. The newest
+    same-role leaf with a record names the runtime the ticket runs
+    on, so the root's log resolves through the adapter that wrote
+    it. A missing or blank record is no record: the pick falls back
+    to the session's own default. Read-only.
+    """
+    leaves = sorted(
+        (session for session in sessions if session.path != ticket and session.role == want),
+        key=lambda session: session.gen,
+        reverse=True,
+    )
+    for leaf in leaves:
+        try:
+            with open(os.path.join(leaf.path, runtimes.RUNTIME_FILE), encoding="utf-8") as handle:
+                name = handle.read().strip()
+        except OSError:
+            continue
+        if name:
+            return name
+    return None
+
+
+def _session_runtime(ticket, session_path, sessions, want):
+    """The runtime name resolving one session dir.
+
+    Every dir keeps its recorded runtime, except a legacy ticket root
+    with no `runtime` file of its own: it inherits the newest
+    same-role leaf's record (see `_inherited_runtime`), so a resumed
+    run writing to the root still resolves through the adapter that
+    wrote it. With no leaf record either, the session's own default
+    stands and the usual skip applies.
+    """
+    if session_path == ticket and not os.path.isfile(os.path.join(ticket, runtimes.RUNTIME_FILE)):
+        return _inherited_runtime(ticket, sessions, want) or runtimes.recorded(session_path)
+    return runtimes.recorded(session_path)
+
+
 def _live_session(repo, number, role=None, env=None, root=None):
     """The session dir holding the newest activity of one ticket and role, or None.
 
     Every same-role session (role generation dirs, plus the legacy
     ticket root when its recorded role matches, checked through
     `prompts.legacy_role_strict`, the one role-record resolver)
-    resolves its activity file through its recorded runtime's
-    adapter, the one activity resolver; the newest file by
-    modification time wins, so the peek follows the session the live
-    unit is writing, whichever directory holds it. Generation order
-    is only the tie-break (then the path), so the pick stays
-    deterministic. This differs from `prompts.newest_session` (which
-    `korapy tail` uses): generation order there, activity time here.
-    Sessions with an unknown adapter, no activity file, or an
-    unreadable file are skipped; None when no session has activity
-    or the ticket name is bad. Read-only: no writes, no quota
-    ledger, no network.
+    resolves its activity file through its runtime's adapter
+    (`_session_runtime`, the one runtime resolver: a legacy root with
+    no record of its own inherits the newest same-role leaf's, so a
+    resumed run writing outside any leaf still resolves through the
+    adapter that wrote it); the newest file by modification time
+    wins, so the peek follows the session the live unit is writing,
+    whichever directory holds it. Generation order is only the
+    tie-break (then the path), so the pick stays deterministic. This
+    differs from `prompts.newest_session` (which `korapy tail` uses):
+    generation order there, activity time here. Sessions with an
+    unknown adapter, no activity file, or an unreadable file are
+    skipped; None when no session has activity or the ticket name is
+    bad. Read-only: no writes, no quota ledger, no network.
     """
     want = str(role or "") or prompts.DEFAULT_ROLE
     try:
@@ -243,7 +287,7 @@ def _live_session(repo, number, role=None, env=None, root=None):
         else:
             generation = (1, session.gen)
         try:
-            adapter = runtimes.get(runtimes.recorded(session.path))
+            adapter = runtimes.get(_session_runtime(ticket, session.path, sessions, want))
             target = adapter.activity_file(session.path)
         except Exception:  # noqa: BLE001 - an unknown runtime is a miss, never a crash
             continue
@@ -262,8 +306,9 @@ def peek_for_ticket(repo, number, role=None, last=None, root=None, env=None):
     """The peek document for one ticket's live session of `role`.
 
     The session is the one holding the newest activity file (see
-    `_live_session`), and its activity file resolves through the
-    recorded runtime's adapter, the one activity resolver. Any miss
+    `_live_session`), and its activity file resolves through its
+    runtime's adapter (`_session_runtime`, the one runtime
+    resolver). Any miss
     along that chain (a bad ticket name, no session, no activity yet,
     an unreadable file) reads `not-available`, never an exception:
     the pane states the miss instead of guessing.
@@ -271,8 +316,14 @@ def peek_for_ticket(repo, number, role=None, last=None, root=None, env=None):
     session = _live_session(repo, number, role, env=env, root=root)
     if session is None:
         return _not_available()
+    want = str(role or "") or prompts.DEFAULT_ROLE
     try:
-        adapter = runtimes.get(runtimes.recorded(session))
+        ticket = paths.ticket_session_dir(repo, number, env=env, root=root)
+        sessions = prompts.ticket_sessions(repo, number, env=env, root=root)
+    except Exception:  # noqa: BLE001 - a bad name is a miss, never a crash
+        return _not_available()
+    try:
+        adapter = runtimes.get(_session_runtime(ticket, session, sessions, want))
         target = adapter.activity_file(session)
     except Exception:  # noqa: BLE001 - an unknown runtime is a miss, not a crash
         return _not_available()
