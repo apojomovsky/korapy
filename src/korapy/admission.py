@@ -18,6 +18,8 @@ DEFAULT_TOTAL_CAP = 4
 DEFAULT_REPO_CAP = 0
 #: Load per cpu above this factor times the core count refuses fresh starts.
 DEFAULT_MAX_LOAD_FACTOR = 1.2
+#: Consecutive passes with unreadable host load before fresh starts refuse.
+DEFAULT_MAX_UNKNOWN_PASSES = 3
 
 settings.register(
     "admission.total_cap",
@@ -33,6 +35,12 @@ settings.register(
     float,
     DEFAULT_MAX_LOAD_FACTOR,
     "one-minute load per cpu above this refuses fresh starts",
+)
+settings.register(
+    "admission.max_unknown_passes",
+    int,
+    DEFAULT_MAX_UNKNOWN_PASSES,
+    "consecutive passes with unreadable host load before fresh starts refuse",
 )
 
 #: Verdict codes. Stable strings: callers branch on them.
@@ -138,23 +146,59 @@ def check_load_factor(value):
     return float(value)
 
 
-def load_refusal(load_per_cpu, max_load_factor, *, described):
+def check_unknown_passes(value):
+    """`value` as a usable blind-pass limit, else a LimitsError naming it.
+
+    The one check for `admission.max_unknown_passes`: a positive
+    integer, so a zero, negative, non-integer or boolean limit refuses
+    the pass (exit 4) instead of wedging the fleet shut on the first
+    blind reading or never failing closed at all.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise LimitsError(f"admission.max_unknown_passes {value!r} must be a positive integer")
+    return value
+
+
+def load_refusal(
+    load_per_cpu, max_load_factor, *, described, unknown_passes=0, max_unknown_passes=None
+):
     """The refusal reason when `load_per_cpu` trips the factor, else None.
 
     Pure: the caller passes the measured load per cpu (None reading as
-    unknown, which never blocks) and the checked factor in, so no
-    reading here can go stale. A hot host refuses with the numbers, so
-    `drive --plan` and the pass summary report it like any other gate.
-    An unreadable sensor stays fail-open even when it stays blind: a
-    dead reader must not stop the fleet, so a transient `/proc`
-    hiccup degrades to no backoff rather than a broken launch. This
-    matches the host-wide precedent (`pressure` readings and
-    saturation, the lane hot check, the quota gate's default): failing
-    closed past a threshold of consecutive unknown readings would need
-    cross-pass state the one-pass gate does not keep.
+    unknown), the checked factor, and the consecutive-blind count in,
+    so no reading here can go stale. A hot host refuses with the
+    numbers, so `drive --plan` and the pass summary report it like any
+    other gate. An unreadable sensor stays fail-open while the blind
+    run stays under the limit: a transient `/proc` hiccup degrades to
+    no backoff rather than a broken launch. Past
+    `max_unknown_passes` (None reads the default) consecutive blind
+    passes, fresh starts refuse until the sensor recovers, so a dead
+    reader cannot wedge the fleet open forever; the caller keeps the
+    cross-pass count the one-pass gate does not keep. This matches the
+    host-wide precedent (`pressure` readings and saturation, the lane
+    hot check, the quota gate's default): every other unreadable
+    reading decides on the half it can see.
     """
     factor = check_load_factor(max_load_factor)
     if load_per_cpu is None:
+        if max_unknown_passes is None:
+            limit = DEFAULT_MAX_UNKNOWN_PASSES
+        else:
+            limit = check_unknown_passes(max_unknown_passes)
+        if (
+            isinstance(unknown_passes, bool)
+            or not isinstance(unknown_passes, int)
+            or unknown_passes < 0
+        ):
+            streak = 0
+        else:
+            streak = unknown_passes
+        if streak >= limit:
+            return (
+                f"{described} refused: host load unreadable for {streak} "
+                f"consecutive passes (past max {limit}), new starts wait "
+                "for the sensor to recover"
+            )
         return None
     if load_per_cpu > factor:
         return (

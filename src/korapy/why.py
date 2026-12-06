@@ -62,6 +62,9 @@ class Setup:
     pass with no forge). `load_per_cpu`/`max_load_factor` are the
     production load readings the plan row gates through, like
     `drive --plan`, so a hot host reports the same load refusal here.
+    `unknown_passes` is the consecutive-blind count entering this
+    read (0 reads fail-open below the limit); `max_unknown_passes`
+    is the blind-pass limit (None reads the default).
     """
 
     store: object
@@ -73,6 +76,8 @@ class Setup:
     forge: object = None
     load_per_cpu: object = None
     max_load_factor: object = None
+    unknown_passes: object = 0
+    max_unknown_passes: object = None
     close: Callable[[], None] = lambda: None
 
 
@@ -524,10 +529,13 @@ def _production_setup():
         store.close()
         raise SetupError(str(problem)) from None
     try:
-        load_per_cpu, max_load_factor = drive.production_load_inputs(resolved)
+        load_per_cpu, max_load_factor, max_unknown_passes = drive.production_load_inputs(resolved)
     except (settings.SettingsError, drive.admission.LimitsError) as problem:
         store.close()
         raise SetupError(str(problem)) from None
+    unknown_passes = drive.next_unknown_streak(
+        drive.load_unknown_streak(drive.unknown_streak_path()), load_per_cpu
+    )
     registered = inputs["registered"]
     pairs = [
         (short, tracker)
@@ -551,6 +559,8 @@ def _production_setup():
         forge=forge,
         load_per_cpu=load_per_cpu,
         max_load_factor=max_load_factor,
+        unknown_passes=unknown_passes,
+        max_unknown_passes=max_unknown_passes,
         close=store.close,
     )
 
@@ -584,6 +594,8 @@ def _production_plan_row(setup, trackers, number):
         held_worktrees=inputs["held_worktrees"],
         load_per_cpu=getattr(setup, "load_per_cpu", None),
         max_load_factor=getattr(setup, "max_load_factor", None),
+        unknown_passes=getattr(setup, "unknown_passes", 0),
+        max_unknown_passes=getattr(setup, "max_unknown_passes", None),
         worker_resumes=inputs.get("worker_resumes"),
     )
     if fatal is not None or table is None:
