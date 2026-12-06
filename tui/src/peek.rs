@@ -556,13 +556,22 @@ pub fn on_fetched(
                 // replaces), so it wins over the raw offset wherever
                 // both read; the rebuilt anchor rides along for the
                 // next refresh.
-                let drawn = if state.following {
-                    None
-                } else {
-                    state.drawn.as_ref()
-                };
-                if let Some(old_doc) = state.doc.as_ref() {
-                    let held = reanchored_scroll(old_doc, &doc, state.scroll, drawn, width, ascii);
+                if state.following {
+                    // A following pane tracks the tail, never an entry:
+                    // park the tail offset and drop the drawn anchor so
+                    // the frame windows onto the newest entry. Only a
+                    // paused pane re-anchors the held entry.
+                    state.scroll = TAIL_SCROLL;
+                    state.drawn = None;
+                } else if let Some(old_doc) = state.doc.as_ref() {
+                    let held = reanchored_scroll(
+                        old_doc,
+                        &doc,
+                        state.scroll,
+                        state.drawn.as_ref(),
+                        width,
+                        ascii,
+                    );
                     state.scroll = held.0;
                     state.drawn = held.1;
                 }
@@ -3366,6 +3375,7 @@ mod tests {
     #[test]
     fn a_same_target_refresh_keeps_the_scroll() {
         let mut state = PeekState::default();
+        state.following = false;
         state.shown = Some(target());
         state.doc = Some(ready_doc(&["a", "b", "c"]));
         state.scroll = 2;
@@ -3378,6 +3388,33 @@ mod tests {
         assert_eq!(
             state.scroll, 2,
             "a refresh must not lose the reader's place"
+        );
+        assert!(!state.miss);
+    }
+
+    #[test]
+    fn a_same_target_refresh_while_following_parks_the_tail() {
+        // A following pane tracks the tail, never a mid-document
+        // offset: the refresh parks the tail offset and drops the
+        // anchor so the frame windows onto the newest entry.
+        let mut state = PeekState::default();
+        state.shown = Some(target());
+        state.doc = Some(ready_doc(&["a", "b", "c"]));
+        state.scroll = 2;
+        on_fetched(
+            &mut state,
+            &target(),
+            Ok(ready_doc(&["a", "b", "c", "d"])),
+            Some(&target()),
+        );
+        assert_eq!(
+            state.scroll,
+            crate::popup::TAIL_SCROLL,
+            "a following refresh parks the tail offset"
+        );
+        assert!(
+            state.drawn.is_none(),
+            "a following refresh drops the anchor"
         );
         assert!(!state.miss);
     }

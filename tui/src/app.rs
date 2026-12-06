@@ -7682,14 +7682,6 @@ mod tests {
         })
     }
 
-    /// Whether one drawn peek row carries the arrival mark: the box
-    /// edges ride along in the row text, so the match reads past
-    /// them.
-    fn is_marked(text: &str) -> bool {
-        text.trim_end_matches(['\u{2502}', '|', ' '])
-            .ends_with(" new")
-    }
-
     #[test]
     fn g_then_one_k_then_arrival_holds_the_first_visible_head() {
         // `G`, then ONE `k`, then one multi-row arrival that
@@ -7732,22 +7724,64 @@ mod tests {
         );
     }
 
-    #[test]
-    fn two_arrivals_from_the_tail_hold_the_first_visible_head() {
-        // The same window from the tail with two arrivals in one
-        // refresh, while following: the held entry stays under the
-        // cursor and both arrivals mark.
-        let (old, new) = collapse_pair(2);
+    fn following_arrivals_track_the_tail(arrivals: usize) {
+        // `G`, then arrivals in one refresh while following: the pane
+        // tracks the tail, so the newest entry is visible, nothing
+        // hides below, and the title still reads following.
+        let (old, new) = collapse_pair(arrivals);
         let mut app = paused_peek_app(old);
         assert_eq!(press(&mut app, "G"), Vec::new());
         assert!(app.peek.following, "`G` follows the tail");
-        let head0 = first_peek_head(&app).expect("a head on screen");
         let target = peek_target();
         crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
         assert!(app.peek.following, "the refresh keeps following the tail");
-        assert_eq!(app.peek.fresh, 2, "both arrivals mark new");
-        let head1 = first_peek_head(&app).expect("a head on screen");
-        assert_eq!(head0, head1, "the held entry stays under the cursor");
+        assert_eq!(
+            app.peek.scroll,
+            crate::popup::TAIL_SCROLL,
+            "a following refresh parks the tail offset"
+        );
+        assert!(
+            app.peek.drawn.is_none(),
+            "a following refresh drops the anchor"
+        );
+        assert_eq!(app.peek.fresh, arrivals, "the arrivals mark new");
+        let newest = format!("entry {}", 60 + arrivals - 1);
+        let texts = home_peek_texts(&app);
+        assert!(
+            texts.iter().any(|text| text.contains(&newest)),
+            "the newest entry shows, got {texts:?}"
+        );
+        assert!(
+            texts.last().is_some_and(|last| last.contains(&newest)),
+            "nothing hides below the newest entry, got {texts:?}"
+        );
+        let peek_width = 120usize.saturating_sub(crate::home::PEEK_BOX_CHROME);
+        let rows =
+            crate::peek::render_full_rows(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+        let title = crate::peek::row_text(&rows[0]);
+        assert!(
+            title.contains("following"),
+            "the title reads following, got {title:?}"
+        );
+        assert!(
+            !title.contains("scrolled"),
+            "a following pane never reads scrolled, got {title:?}"
+        );
+    }
+
+    #[test]
+    fn one_arrival_while_following_tracks_the_tail() {
+        following_arrivals_track_the_tail(1);
+    }
+
+    #[test]
+    fn two_arrivals_while_following_track_the_tail() {
+        following_arrivals_track_the_tail(2);
+    }
+
+    #[test]
+    fn three_arrivals_while_following_track_the_tail() {
+        following_arrivals_track_the_tail(3);
     }
 
     #[test]
