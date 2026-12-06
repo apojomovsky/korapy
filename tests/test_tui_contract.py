@@ -88,10 +88,10 @@ class TuiReleaseExport(unittest.TestCase):
         built_api, built_schema = read_built_pair(CONSTANTS.read_text(encoding="utf-8"))
         crate_version = read_crate_version(CARGO_TOML.read_text(encoding="utf-8"))
         current = f"korapy-tui {crate_version} (api {built_api} schema {built_schema})"
-        stale = TUI_README.read_text(encoding="utf-8").replace(
-            str(built_schema), str(built_schema - 1)
-        )
-        self.assertNotIn(current, stale)
+        stale_pair = f"korapy-tui {crate_version} (api {built_api} schema {built_schema - 1})"
+        text = TUI_README.read_text(encoding="utf-8")
+        self.assertIn(current, text)
+        self.assertNotIn(stale_pair, text)
 
 
 class TuiLane(unittest.TestCase):
