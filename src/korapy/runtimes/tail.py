@@ -182,10 +182,11 @@ def _result_kind(outcome):
 _STATUS_KEYS = ("status", "verdict", "outcome", "state", "result", "conclusion", "decision")
 
 #: Keys of the chunk wrapper a real bash result carries as its `text`.
-#: A wrapper-shaped body keeps today's rendering (the real-session
-#: peek work owns that shape); only a non-wrapper JSON body reads the
-#: status summary below, so the common bash result never changes
-#: shape here.
+#: A body carrying the full wrapper key set keeps today's rendering
+#: (the real-session peek work owns that shape); only a JSON body
+#: without the full set reads the status summary below, so a verdict
+#: blob that merely shares one key still reads instead of raw JSON,
+#: while the common bash result never changes shape here.
 _WRAPPER_KEYS = frozenset({"command", "description", "output"})
 
 
@@ -247,11 +248,11 @@ def _result_body(payload):
     """Readable output rows for one `tool.result` payload (pure).
 
     Plain text bodies read line by line, as before. A body that parses
-    as a JSON object or array never reads raw: a wrapper-shaped object
-    keeps today's lines, while any other JSON body reads its short
-    status summary (`accepted, count 2`), or nothing when it names
-    neither a status nor a count, so the `-> tool | outcome` head
-    stands alone instead of raw JSON.
+    as a JSON object or array never reads raw: an object carrying the
+    full wrapper key set keeps today's lines, while any other JSON
+    body reads its short status summary (`accepted, count 2`), or
+    nothing when it names neither a status nor a count, so the
+    `-> tool | outcome` head stands alone instead of raw JSON.
     """
     text = payload.get("text")
     if not isinstance(text, str):
@@ -261,7 +262,7 @@ def _result_body(payload):
     except ValueError:
         body = None
     if isinstance(body, (dict, list)) and not (
-        isinstance(body, dict) and _WRAPPER_KEYS.intersection(body)
+        isinstance(body, dict) and _WRAPPER_KEYS <= body.keys()
     ):
         summary = _json_summary(body)
         return [summary] if summary else []
@@ -275,7 +276,7 @@ def _result_body(payload):
         except ValueError:
             item = None
         if isinstance(item, (dict, list)) and not (
-            isinstance(item, dict) and _WRAPPER_KEYS.intersection(item)
+            isinstance(item, dict) and _WRAPPER_KEYS <= item.keys()
         ):
             summary = _json_summary(item)
             if summary:

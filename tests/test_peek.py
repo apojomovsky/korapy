@@ -774,6 +774,14 @@ class PeekLiveSession(unittest.TestCase):
         got = peek.peek_for_ticket("app", 7, root=self.root)
         self.assertEqual([row["text"] for row in got["lines"]], ["new run"])
 
+    def test_a_mtime_tie_between_legacy_and_leaf_prefers_the_leaf(self):
+        top = self.top()
+        self.write_log(top, muse_line("run.output.delta", {"text": "top run"}) + "\n", self.NEW)
+        leaf = self.leaf("worker-0")
+        self.write_log(leaf, muse_line("run.output.delta", {"text": "leaf run"}) + "\n", self.NEW)
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual([row["text"] for row in got["lines"]], ["leaf run"])
+
     def test_a_legacy_role_record_still_filters(self):
         old = self.leaf("worker-0")
         self.write_log(old, muse_line("run.output.delta", {"text": "old run"}) + "\n", self.OLD)

@@ -473,7 +473,10 @@ def newest_session(repo, number, role=None, env=None, root=None):
     recorded role, checked strictly, but only when the legacy dir is
     the selected leaf: an unreadable or unknown role record next to a
     healthy role leaf does not block that leaf. On the legacy dir the
-    record is a usage error.
+    record is a usage error. The peek intentionally does not use this:
+    it follows the most recently written activity file instead (see
+    `peek._live_session`), so a resumed run writing outside the newest
+    generation still reads live.
     """
     want = str(role or "") or DEFAULT_ROLE
     ticket = paths.ticket_session_dir(repo, number, env=env, root=root)

@@ -546,6 +546,27 @@ class SubagentResults(unittest.TestCase):
         )
         self.assertNoBraces(kinds)
 
+    def test_a_blob_sharing_one_wrapper_key_still_summarizes(self):
+        kinds = tail.render_kinds(self.result(json.dumps({"status": "accepted", "output": "done"})))
+        self.assertEqual(
+            kinds,
+            [
+                (tail.RESULT, "-> subagent_spawn | success"),
+                (tail.RESULT, "accepted"),
+            ],
+        )
+        self.assertNoBraces(kinds)
+
+    def test_a_full_wrapper_keeps_todays_lines(self):
+        text = json.dumps(
+            {"command": "make check", "description": "Run the checks", "output": "ok"}
+        )
+        kinds = tail.render_kinds(self.result(text))
+        self.assertEqual(
+            kinds,
+            [(tail.RESULT, "-> subagent_spawn | success"), (tail.RESULT, text)],
+        )
+
     def test_a_failing_blob_still_reads_error(self):
         kinds = tail.render_kinds(
             self.result(json.dumps({"status": "accepted", "count": 2}), outcome="failed")
