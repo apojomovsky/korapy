@@ -257,7 +257,9 @@ def _take_newest(groups, max_lines):
         cut = len(body) - keep_n
         rows = [head]
         if cut > 0:
-            rows.append({"at": head["at"], "kind": head["kind"], "text": _count_text(cut)})
+            rows.append(
+                {"at": head["at"], "kind": head["kind"], "text": _count_text(cut), "head": False}
+            )
         rows.extend(body[len(body) - keep_n :] if keep_n else [])
         kept.append(rows)
         remaining -= len(rows)
@@ -294,13 +296,28 @@ def _take_entries(groups, max_entries=MAX_ENTRIES):
             cut = len(body) - keep_n
             rows = [head]
             if cut > 0:
-                rows.append({"at": head["at"], "kind": head["kind"], "text": _count_text(cut)})
+                rows.append(
+                    {
+                        "at": head["at"],
+                        "kind": head["kind"],
+                        "text": _count_text(cut),
+                        "head": False,
+                    }
+                )
             rows.extend(body[len(body) - keep_n :] if keep_n else [])
             kept.append(rows)
             full_kept = True
             continue
         kept.append(
-            [head, {"at": head["at"], "kind": head["kind"], "text": _count_text(len(body))}]
+            [
+                head,
+                {
+                    "at": head["at"],
+                    "kind": head["kind"],
+                    "text": _count_text(len(body)),
+                    "head": False,
+                },
+            ]
         )
     return [row for group in reversed(kept) for row in group], dropped
 
@@ -315,14 +332,19 @@ def _entry_groups(data):
     for the run header, the tool's own name for a tool call or result
     (or `error` for a failing outcome) with the one-line target heading
     its output lines, and `unknown` only for a genuinely unparseable
-    line, with the reason as its text. Consecutive streamed text fragments (muse
-    `run.output.delta` records) join into one `says` row per maximal
-    run: showing each fragment alone would flood the bounded peek with
-    one row per fragment. A run ends at the next rendered row; skipped
-    records (roster noise, blank text) never split a run. The joined
-    row carries its newest fragment's stamp, the run's freshest time.
-    The run's terminal record echoing the just-joined span shows once:
-    the span already carries the turn. A terminal record whose run
+    line, with the reason as its text. Every row also carries whether
+    it opens its session record (`head`): the first row each record
+    renders reads `True` (a result's target, a lone `says` line) and
+    the output behind it reads `False`, so the pane folds on the
+    contract instead of re-inferring the boundary from the text shape.
+    Consecutive streamed text fragments (muse `run.output.delta`
+    records) join into one `says` row per maximal run: showing each
+    fragment alone would flood the bounded peek with one row per
+    fragment. A run ends at the next rendered row; skipped records
+    (roster noise, blank text) never split a run. The joined row
+    carries its newest fragment's stamp, the run's freshest time. The
+    run's terminal record echoing the just-joined span shows once: the
+    span already carries the turn. A terminal record whose run
     streamed any delta (tracked by its `run_stream` id) never renders
     even when tool results came between the fragments and the echo, so
     a finished turn shows its message once. Each group is one record's
@@ -345,6 +367,7 @@ def _entry_groups(data):
                 "at": pending_stamp,
                 "kind": runtime_tail.SAYS,
                 "text": cap_text(runtime_tail.SAYS, text.strip()),
+                "head": True,
             }
         pending.clear()
         return row
@@ -371,8 +394,13 @@ def _entry_groups(data):
             groups.append([span])
         stamp = _stamp_of(entry)
         rows = [
-            {"at": stamp, "kind": kind, "text": cap_text(kind, text.strip())}
-            for kind, text in rendered
+            {
+                "at": stamp,
+                "kind": kind,
+                "text": cap_text(kind, text.strip()),
+                "head": index == 0,
+            }
+            for index, (kind, text) in enumerate(rendered)
         ]
         if (
             isinstance(entry, dict)
@@ -394,6 +422,40 @@ def _entry_groups(data):
     if span is not None:
         groups.append([span])
     return groups
+
+
+def normalize_line(row):
+    """One served peek row from any reader's row (pure).
+
+    The one row normalizer the live handler and the fixture reader
+    share, so the two agree on every bound and default: stamps and
+    texts capped, a blank kind reading `DEFAULT_KIND`, a missing
+    `head` mark opening its own entry, and a bare `unknown` saying
+    why in the text (`NOT_A_RECORD` for a row that is no record at
+    all, `EMPTY_TEXT` for one with no usable text, the way
+    `render_kinds` names corruption).
+    """
+    if not isinstance(row, dict):
+        return {
+            "at": MISSING_STAMP,
+            "kind": UNKNOWN_KIND,
+            "text": runtime_tail.NOT_A_RECORD,
+            "head": True,
+        }
+    at = row.get("at")
+    kind = row.get("kind")
+    text = row.get("text")
+    head = row.get("head")
+    kind_word = (kind.strip() if isinstance(kind, str) and kind.strip() else DEFAULT_KIND)[
+        :KIND_WIDTH
+    ]
+    text_word = text.strip() if isinstance(text, str) and text.strip() else runtime_tail.EMPTY_TEXT
+    return {
+        "at": (at if isinstance(at, str) and at else MISSING_STAMP)[:STAMP_WIDTH],
+        "kind": kind_word,
+        "text": cap_text(kind_word, text_word),
+        "head": True if head is None else bool(head),
+    }
 
 
 def _entries(data, max_lines=None, max_entries=MAX_ENTRIES):

@@ -850,108 +850,6 @@ fn wrap_detail_line(line: &str, width: u16, ascii: bool) -> Vec<String> {
     rows
 }
 
-/// Draw the needs-you detail view: the item's lines wrapped to the
-/// width on word boundaries (never truncated), the down sentence
-/// once below them like the agent view, the prompt row while a flash
-/// or query reads, and the detail hint bar pinned to the bottom row.
-/// When the wrapped lines overflow the rows left, the last row reads
-/// as the cut marker instead, so a cut is visible rather than
-/// silent.
-fn draw_detail(frame: &mut ratatui::Frame<'_>, app: &App, ascii: bool, width: u16, height: u16) {
-    let buffer = frame.buffer_mut();
-    let bold = Style::default().add_modifier(Modifier::BOLD);
-    let plain = Style::default();
-    let now = app
-        .snapshot
-        .as_ref()
-        .and_then(|doc| doc.fleet_header.as_ref())
-        .and_then(|header| header.now);
-    let mut lines = match app.need_detail.as_ref() {
-        Some(detail) => {
-            crate::home::need_detail_lines(app.snapshot.as_ref(), detail, now, &app.server_addr)
-        }
-        None => vec![crate::words::NEED_GONE.to_string()],
-    };
-    // Enter on a Decision shows the detail with the saved age in its
-    // first line, so the ticket never passes for a live reading.
-    if app.is_saved {
-        lines.insert(0, words::saved_copy_line(app.footer_age().unwrap_or(0)));
-    }
-    if let Some(down) = down_sentence(app) {
-        lines.push(down);
-    }
-    let prompt = app.prompt_line();
-    let reserved: usize = 1 + usize::from(prompt.is_some());
-    let rows: Vec<String> = lines
-        .iter()
-        .flat_map(|line| wrap_detail_line(line, width, ascii))
-        .collect();
-    let body_h = (height as usize).saturating_sub(reserved);
-    let shown: Vec<String> = if rows.len() > body_h && body_h > 0 {
-        let mut shown: Vec<String> = rows.iter().take(body_h - 1).cloned().collect();
-        shown.push(truncation_mark(ascii).to_string());
-        shown
-    } else {
-        rows.iter().take(body_h).cloned().collect()
-    };
-    for (index, line) in shown.iter().enumerate() {
-        put(
-            buffer,
-            0,
-            index as u16,
-            line,
-            width,
-            if index == 0 { bold } else { plain },
-            ascii,
-            height,
-        );
-    }
-    if height > 0 {
-        if height > 1 {
-            if let Some(line) = &prompt {
-                // The kept search position reads text-2, `no match`
-                // reads err; editing prompts read plain.
-                let spans = prompt_spans(line);
-                let palette = app.palette;
-                put_spans(
-                    buffer,
-                    0,
-                    height - 2,
-                    line,
-                    width,
-                    plain,
-                    &spans,
-                    &|span| palette.style(span.tone),
-                    ascii,
-                    height,
-                );
-            }
-        }
-        // The detail hint bar: keys accent bold, labels text-2,
-        // like the Home bar.
-        let (hint, spans) = crate::keys::hint_text_detail_spans(width);
-        let palette = app.palette;
-        put_spans(
-            buffer,
-            0,
-            height - 1,
-            &hint,
-            width,
-            plain,
-            &spans,
-            &|span| {
-                let mut style = palette.style(span.tone);
-                if span.bold {
-                    style = style.add_modifier(Modifier::BOLD);
-                }
-                style
-            },
-            ascii,
-            height,
-        );
-    }
-}
-
 /// The tab strip in the popup title border: `Tab` and `Shift-Tab`
 /// switch, so the strip names all three with the active one marked.
 fn popup_tabs(active: popup::PopupTab, ascii: bool) -> String {
@@ -987,7 +885,7 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
         return (
             title,
             popup_tabs(pop.tab, ascii),
-            "Esc closed q close".to_string(),
+            "Esc back  q close".to_string(),
         );
     }
     let (kind_word, reference) = need_popup_words(app);
@@ -3463,10 +3361,6 @@ pub fn draw_home<B: Backend>(
             draw_agent(frame, app, ascii, width, height);
             return;
         }
-        if app.screen == crate::app::Screen::Detail {
-            draw_detail(frame, app, ascii, width, height);
-            return;
-        }
         let prompt = app.prompt_line();
         // The go-to candidates list above the prompt while the `:`
         // line edits a query, capped to the free rows above the
@@ -4488,57 +4382,66 @@ mod tests {
             peek_line(
                 "2026-12-02T09:24:03.096335-03:00",
                 "prompt",
+                true,
                 "Fix the login bug.",
             ),
-            peek_line("2026-12-02T09:29:11.791545-03:00", "result", "make check"),
-            peek_line("2026-12-02T09:29:11.791545-03:00", "result", "+8 lines"),
+            peek_line("2026-12-02T09:29:11.791545-03:00", "result", true, "make check"),
+            peek_line("2026-12-02T09:29:11.791545-03:00", "result", false, "+8 lines"),
             peek_line(
                 "2026-12-02T09:29:17.879797-03:00",
                 "says",
+                true,
                 "Suite rerun in progress for a concise failure list; will act on its verdict when it lands.",
             ),
-            peek_line("2026-12-02T09:30:06.392574-03:00", "bash", "make check"),
-            peek_line("2026-12-02T09:30:06.392574-03:00", "bash", "+8 lines"),
+            peek_line("2026-12-02T09:30:06.392574-03:00", "bash", true, "make check"),
+            peek_line("2026-12-02T09:30:06.392574-03:00", "bash", false, "+8 lines"),
             peek_line(
                 "2026-12-02T09:30:06.438529-03:00",
                 "read",
+                true,
                 "Read text file `notes.md`.",
             ),
-            peek_line("2026-12-02T09:30:06.438529-03:00", "read", "+3 lines"),
+            peek_line("2026-12-02T09:30:06.438529-03:00", "read", false, "+3 lines"),
             peek_line(
                 "2026-12-02T09:30:06.438640-03:00",
                 "error",
+                true,
                 "git merge origin/master",
             ),
             peek_line(
                 "2026-12-02T09:30:06.438640-03:00",
                 "error",
+                false,
                 "Auto-merging notes.md",
             ),
             peek_line(
                 "2026-12-02T09:30:06.438640-03:00",
                 "error",
+                false,
                 "CONFLICT (content): merge conflict in notes.md",
             ),
             peek_line(
                 "2026-12-02T09:30:10.680737-03:00",
                 "says",
+                true,
                 "Waiting on the suite result before diagnosing the post-merge failure.",
             ),
-            peek_line("2026-12-02T09:31:43.284606-03:00", "prompt", "Continue."),
+            peek_line("2026-12-02T09:31:43.284606-03:00", "prompt", true, "Continue."),
             peek_line(
                 "2026-12-02T09:36:54.006916-03:00",
                 "says",
+                true,
                 "Gate rerun underway on the merged tree; its result will wake this session. Then the takeoff ritual, the review round, and the PR once every gate stays green on both interpreters, with the full log kept for the record.",
             ),
         ]
     }
 
-    fn peek_line(at: &str, kind: &str, text: &str) -> crate::model::PeekLine {
+    fn peek_line(at: &str, kind: &str, head: bool, text: &str) -> crate::model::PeekLine {
         crate::model::PeekLine {
             at: at.to_string(),
             kind: kind.to_string(),
             text: text.to_string(),
+            head,
         }
     }
 
@@ -4663,6 +4566,7 @@ mod tests {
                 at: "19:40:02".to_string(),
                 kind: String::new(),
                 text: "curve summary written".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -5784,115 +5688,6 @@ mod tests {
         );
     }
 
-    /// One Decision detail screen through the real draw path: the
-    /// fixture app (a live read, 3 s ago) with the decision open, at
-    /// a size. The buffer is the same `draw_home` the main loop
-    /// calls, so the pinned screens show what the terminal shows. The
-    /// detail carries no glyphs, so the unicode render is already
-    /// ASCII by construction.
-    fn detail_screen(width: u16, height: u16, name: &str) {
-        use crate::home::NeedDetail;
-        let mut app = App::default();
-        app.snapshot = Some(fixture_snapshot());
-        app.footer = Some(Footer::Ok {
-            age_s: 3,
-            read_s: None,
-        });
-        app.screen = crate::app::Screen::Detail;
-        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.need_detail = Some(NeedDetail {
-            kind: "decision".to_string(),
-            ref_: "repo-a#38".to_string(),
-            link: "#/t/repo-a/38".to_string(),
-        });
-        let mut terminal = backend(width, height);
-        draw_home(&mut terminal, &app, false).unwrap();
-        let out = rendered(&terminal);
-        // The ticket facts reach the buffer: the header, the full
-        // title, the ref, the server-sent ticket URL above the
-        // dashboard URL, and the answer command that pastes, plus
-        // the yank key on the pinned bar.
-        for marker in [
-            "Decision repo-a#38",
-            "Choose a cache layout",
-            "Ticket: repo-a#38",
-            "Ticket URL: https://example.com/repo-a/38",
-            "Dashboard: http://127.0.0.1:8420/#/t/repo-a/38",
-            "Answer: korapy answer repo-a#38",
-            "y yank",
-        ] {
-            assert!(
-                out.contains(marker),
-                "{name}: the buffer keeps {marker:?}, got {out:?}"
-            );
-        }
-        assert!(
-            !out.contains('\u{2026}') && !out.contains('~'),
-            "{name}: nothing truncates in this view, got {out:?}"
-        );
-        assert!(
-            out.is_ascii(),
-            "{name}: the detail screen stays ASCII, got {out:?}"
-        );
-        check_screen(name, &out);
-    }
-
-    /// A small detail screen says the cut out loud: a decision with
-    /// a long title at 40x12 overflows the rows left, so the last
-    /// body row reads as the cut marker instead of a silent cut.
-    #[test]
-    fn a_small_detail_screen_marks_the_cut() {
-        use crate::home::NeedDetail;
-        use crate::model::Section;
-        let mut doc = fixture_snapshot();
-        if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
-            if let Some(item) = needs.items.first_mut() {
-                item.title = Some(
-                    "a very long title that keeps going past the width \
-                     of the narrowest screen, word after word"
-                        .to_string(),
-                );
-            }
-        }
-        let mut app = App::default();
-        app.snapshot = Some(doc);
-        app.footer = Some(Footer::Ok {
-            age_s: 3,
-            read_s: None,
-        });
-        app.screen = crate::app::Screen::Detail;
-        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.need_detail = Some(NeedDetail {
-            kind: "decision".to_string(),
-            ref_: "repo-a#38".to_string(),
-            link: "#/t/repo-a/38".to_string(),
-        });
-        for (ascii, mark) in [(false, "…"), (true, "~")] {
-            let mut terminal = backend(40, 12);
-            draw_home(&mut terminal, &app, ascii).unwrap();
-            let out = rendered(&terminal);
-            let body: Vec<&str> = out.lines().take(11).collect();
-            assert_eq!(body.len(), 11, "the frame fills its rows, got {out:?}");
-            assert_eq!(
-                body[10].trim(),
-                mark,
-                "the last body row marks the cut, got {out:?}"
-            );
-            assert!(
-                out.contains("Decision repo-a#38"),
-                "the header still reads, got {out:?}"
-            );
-        }
-    }
-
-    /// The Decision detail matrix: 80x24 and 120x40, pinned under
-    /// `tests/screens/` beside the Home matrix.
-    #[test]
-    fn decision_detail_screens_pin_the_matrix() {
-        detail_screen(80, 24, "detail-80x24.txt");
-        detail_screen(120, 40, "detail-120x40.txt");
-    }
-
     /// One Enter popup through the real draw path: the fixture app
     /// (a live read, 3 s ago) with `Enter` pressed on the cursor
     /// item, at a size. The buffer is the same `draw_home` the main
@@ -6597,6 +6392,7 @@ mod tests {
                 at: "19:40:00".to_string(),
                 kind: String::new(),
                 text: "last line before exit".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -6905,6 +6701,14 @@ mod tests {
                 "the gone popup keeps {marker:?}, got {out:?}"
             );
         }
+        assert!(
+            out.contains("Esc back  q close"),
+            "the gone popup steps back like the live one, got {out:?}"
+        );
+        assert!(
+            !out.contains("Esc closed q close"),
+            "no mangled gone label, got {out:?}"
+        );
     }
 
     /// A tall popup scrolls the body under a pinned footer: the
@@ -7266,6 +7070,7 @@ mod tests {
                     at: String::new(),
                     kind: String::new(),
                     text: text.to_string(),
+                    head: false,
                 }],
                 truncated: false,
             });
@@ -7515,6 +7320,7 @@ mod tests {
                         at: format!("19:40:{n:02}"),
                         kind: "says".to_string(),
                         text,
+                        head: true,
                     }
                 })
                 .collect(),
@@ -7639,6 +7445,7 @@ mod tests {
                     at: format!("19:40:{n:02}"),
                     kind: String::new(),
                     text: format!("trace line {n}"),
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -9169,16 +8976,19 @@ mod tests {
                     at: "19:40:00".to_string(),
                     kind: String::new(),
                     text: "curve summary written".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
                     kind: String::new(),
                     text: "review pass started".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:02".to_string(),
                     kind: String::new(),
                     text: "waiting on the checks".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:03".to_string(),
@@ -9186,6 +8996,7 @@ mod tests {
                     text: "packing the fourth line with enough words to wrap onto more rows \
                         inside the box "
                         .repeat(3),
+                    head: false,
                 },
             ],
             truncated: true,
@@ -9281,6 +9092,7 @@ mod tests {
                     at: format!("19:40:{n:02}"),
                     kind: String::new(),
                     text: format!("tail line {n}"),
+                    head: false,
                 })
                 .collect(),
             truncated: true,
@@ -9380,6 +9192,7 @@ mod tests {
                 at: "19:40:00".to_string(),
                 kind: String::new(),
                 text: "curve summary written".to_string(),
+                head: false,
             }],
             truncated: true,
         });
@@ -9456,11 +9269,13 @@ mod tests {
                     at: "19:40:00".to_string(),
                     kind: String::new(),
                     text: "curve summary written".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
                     kind: String::new(),
                     text: "review pass started".to_string(),
+                    head: false,
                 },
             ],
             truncated: false,
@@ -9523,6 +9338,7 @@ mod tests {
                 at: "19:40:00".to_string(),
                 kind: String::new(),
                 text: "last line before exit".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -10575,6 +10391,7 @@ mod tests {
                         at: "19:40:00".to_string(),
                         kind: String::new(),
                         text: "curve summary written".to_string(),
+                        head: false,
                     }],
                     truncated: false,
                 }),

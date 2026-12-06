@@ -983,8 +983,11 @@ class _State:
         created-time, pull-discovery and check-rollup caches, so a
         cold first view answers instantly with the forge-fed steps
         unknown (`partial` true) instead of blocking on the tracker
-        and forge seams. A partial answer triggers one background
-        refresh that fills the caches for the next poll.
+        and forge seams. The exception is a ticket no local source
+        knows, which costs one synchronous tracker read (never the
+        forge) to tell apart from an unknown ticket. A partial answer
+        triggers one background refresh that fills the caches for the
+        next poll.
         """
         if self.timeline_fn is not None:
             return self.timeline_fn(repo, number)
@@ -1543,43 +1546,18 @@ class _Handler(BaseHTTPRequestHandler):
             print("korapy serve: peek reader returned a non-dict document", file=sys.stderr)
             self._send_json(500, {"error": "peek unavailable"})
             return
-        # The bound holds at the seam, whichever reader answered: an
-        # explicit `last` keeps the newest lines, each stamp, kind and
-        # text capped; the entry-bounded default passes through whole
-        # (the reader's entry cap is the bound). Says rows keep the
-        # wider message width through the one peek cap, so a message
-        # is never cut mid-word here after surviving the reader whole.
+        # The bound holds at the seam, whichever reader answered, through
+        # `peek.normalize_line`, the one row normalizer the fixture
+        # reader shares: an explicit `last` keeps the newest lines, the
+        # entry-bounded default passes through whole (the reader's entry
+        # cap is the bound), every row carries its record head, each
+        # stamp, kind and text is capped, and a bare `unknown` says why
+        # in the text. Says rows keep the wider message width through
+        # the one peek cap, so a message is never cut mid-word here
+        # after surviving the reader whole.
         raw_lines = doc.get("lines") or []
         kept = raw_lines if limit is None else raw_lines[-limit:]
-        lines = []
-        for row in kept:
-            if isinstance(row, dict):
-                at = row.get("at")
-                kind = row.get("kind")
-                text = row.get("text")
-                kind_word = (
-                    kind.strip()
-                    if isinstance(kind, str) and kind.strip()
-                    else peek_module.DEFAULT_KIND
-                )[: peek_module.KIND_WIDTH]
-                text_word = text if isinstance(text, str) and text else peek_module.UNKNOWN_KIND
-                lines.append(
-                    {
-                        "at": (at if isinstance(at, str) and at else peek_module.MISSING_STAMP)[
-                            : peek_module.STAMP_WIDTH
-                        ],
-                        "kind": kind_word,
-                        "text": peek_module.cap_text(kind_word, text_word),
-                    }
-                )
-            else:
-                lines.append(
-                    {
-                        "at": peek_module.MISSING_STAMP,
-                        "kind": peek_module.UNKNOWN_KIND,
-                        "text": peek_module.UNKNOWN_KIND,
-                    }
-                )
+        lines = [peek_module.normalize_line(row) for row in kept]
         state = (
             doc.get("state") if doc.get("state") in ("ready", "not-available") else "not-available"
         )
@@ -2358,8 +2336,11 @@ def fixture_peek(path: str) -> Callable[[str, int, "int | None", "str | None"], 
     Keys are `"<repo>#<number>"`; an unlisted ticket reads
     `not-available`, like a live ticket with no session, so the page
     shows the same miss offline. A fixture without a `peek` object
-    answers every ticket that way. The file loads once here (the
-    same fail-closed read as `fixture_build`), never per request.
+    answers every ticket that way. Rows normalize through
+    `peek.normalize_line`, the one row normalizer the live handler
+    shares, so fixture records fold, cap and diagnose exactly like
+    live ones. The file loads once here (the same fail-closed read
+    as `fixture_build`), never per request.
     """
     from korapy import peek as peek_module
 
@@ -2372,16 +2353,7 @@ def fixture_peek(path: str) -> Callable[[str, int, "int | None", "str | None"], 
         found = table.get(f"{repo}#{number}")
         if not isinstance(found, dict) or not isinstance(found.get("lines"), list):
             return peek_module._not_available()
-        lines = [
-            {"at": row.get("at"), "kind": row.get("kind"), "text": row.get("text")}
-            if isinstance(row, dict)
-            else {
-                "at": peek_module.MISSING_STAMP,
-                "kind": peek_module.UNKNOWN_KIND,
-                "text": peek_module.UNKNOWN_KIND,
-            }
-            for row in found["lines"]
-        ]
+        lines = [peek_module.normalize_line(row) for row in found["lines"]]
         if last is None:
             kept = lines
         elif last:

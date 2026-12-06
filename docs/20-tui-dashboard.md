@@ -531,12 +531,13 @@ own ticket.
 The peek document is `{peek: {state, lines, truncated}}`
 (`peek_for_ticket` through the one bounded reader in `peek.py`):
 the newest 40 entries from the end of the newest session file of
-the ticket and role, each line `{at, kind, text}` with the entry's
-local-offset stamp (`--:--:--` when the entry carries no time), its
-kind (`says`, `prompt` for the run header, a tool name for a tool
-call or result, `error` for a failing result, or `unknown` for a
-diagnosed-unparseable record; older servers send `result` for a
-result) and the one-line text.
+the ticket and role, each line `{at, kind, text, head}` with the
+entry's local-offset stamp (`--:--:--` when the entry carries no
+time), its kind (`says`, `prompt` for the run header, a tool name
+for a tool call or result, `error` for a failing result, or
+`unknown` for a diagnosed-unparseable record; older servers send
+`result` for a result), the one-line text, and whether the row
+opens its session record.
 The read starts at 32 KiB and quadruples toward 40 rendered
 entries, never past 1 MiB. Streamed text fragments join into one
 `says` line per message, and a run's terminal echo drops whenever
@@ -544,8 +545,10 @@ its run streamed any delta, so a finished turn shows its message
 once even with tool results in between; a tool result keeps its
 head row (the one-line command, description, or first output line)
 and a count of the cut output, and the newest multi-row entry keeps
-a bounded body behind the head so the pane can fold them. An
-explicit `last` asks for the newest lines instead, clamped to 50. A
+a bounded body behind the head so the pane can fold them on the
+contract instead of re-inferring the boundary from the text shape.
+An explicit `last` asks for the newest lines instead, clamped to
+50. A
 missing or unreadable session answers 200 with
 `state: not-available` (the pane states the miss, never an empty
 pane); a peek never answers 404 for a missing session, and the
@@ -866,7 +869,7 @@ from the one key table in section 6, rule 3):
 | `Esc` in the popup | step back (confirm line, then the text box with the draft kept, then help in place, then the closed popup), else close overlays and the agent view; never quits |
 | `L` | open the same popup straight on its Log tab (on a Needs you or Running now row, an Agents screen row or a search result; inside the popup, jump to the Log tab) |
 | `y` | yank the shown ticket's URL, never sending (the ticket URL the server sends, else the dashboard URL under the polled address; on an agent row, the row's ticket route under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; a toast bottom-right names the outcome (`copied ticket URL, 42 chars`, `copy sent, terminal did not answer`, `copy failed: <reason>`), success 2 s and error 4 s, a new toast replacing the old; a ticketless row flashes instead of copying |
-| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's (or the detail view's) ref, else the selected agent row's; in the popup, the shown ref; a missing ref flashes like a missing URL |
+| `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's ref, else the selected agent row's; in the popup, the shown ref; a missing ref flashes like a missing URL |
 | `q` | close the popup, back out one level elsewhere, quit on Home |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`); on the Agents screen, open the peek below the table (120x40 and up) and pin follow |
 | `za` | fold or unfold the ended rows |

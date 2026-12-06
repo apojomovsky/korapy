@@ -131,7 +131,17 @@ def record(reviewer, verdict, at, findings=(), author="worker-1"):
     }
 
 
-def journal_event(event, at, code=None, reason=None, agent=None, kind=None, ticket="acme/app#7"):
+def journal_event(
+    event,
+    at,
+    code=None,
+    reason=None,
+    agent=None,
+    kind=None,
+    cause=None,
+    outcome=None,
+    ticket="acme/app#7",
+):
     entry = {"event": event, "at": at, "ticket": ticket}
     if code is not None:
         entry["code"] = code
@@ -141,6 +151,10 @@ def journal_event(event, at, code=None, reason=None, agent=None, kind=None, tick
         entry["agent"] = agent
     if kind is not None:
         entry["kind"] = kind
+    if cause is not None:
+        entry["cause"] = cause
+    if outcome is not None:
+        entry["outcome"] = outcome
     return entry
 
 
@@ -902,6 +916,58 @@ class PrivacyScan(unittest.TestCase):
         steps = main_steps(doc)
         self.assertEqual(steps["taken"]["detail"], "claimed by worker 1")
         self.assertIn("reviewer r1", steps["review"]["detail"])
+
+    def test_hostile_structured_fields_read_as_bare_shapes(self):
+        # Built at runtime, never as literals: the staged scan
+        # refuses home-path literals even in fixtures.
+        hostile_home = os.sep + "home" + os.sep + "carol"
+        hostile_path = hostile_home + os.sep + "work" + os.sep + "unit.log"
+        hostile_skip = "waiting at " + hostile_path
+        hostile_wait = "stuck at " + hostile_path
+        hostile_kind = "starting " + hostile_path
+        hostile_cause = "worktree " + hostile_path + " dirty"
+        hostile_outcome = "failed at " + hostile_path
+        journal = [
+            journal_event("skip", T1, code=hostile_skip, reason="kept"),
+            journal_event("waiting", T1 + 1.0, code=hostile_wait, reason="kept"),
+            journal_event("start", T1 + 2.0, kind=hostile_kind, reason="kept"),
+            journal_event("release", T2, agent="worker-1", cause=hostile_cause),
+            journal_event("worker-resume", T3, agent="worker-1", outcome=hostile_outcome),
+        ]
+        doc = timeline.build_timeline(bundle(journal=journal), NOW)
+        check_shape(self, doc)
+        payload = json.dumps(doc)
+        for secret in (
+            hostile_skip,
+            hostile_wait,
+            hostile_kind,
+            hostile_cause,
+            hostile_outcome,
+            hostile_path,
+            hostile_home,
+        ):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, payload)
+        texts = [(event["kind"], event["text"]) for event in doc["events"]]
+        self.assertEqual(
+            texts,
+            [
+                ("wait", "wait"),
+                ("wait", "wait"),
+                ("start", "started"),
+                ("release", "claim released"),
+                ("resume", "worker resumed"),
+            ],
+        )
+        self.assertEqual(main_steps(doc)["ready"]["detail"], "waiting")
+
+
+class JournalTokenAllowlists(unittest.TestCase):
+    def test_allowlist_tokens_match_their_owners(self):
+        from korapy import drive
+
+        self.assertEqual(timeline.RESUME_OUTCOMES, drive.WORKER_FAILURE_OUTCOMES)
+        self.assertEqual(timeline.START_KINDS, timeline.admission.FRESH_KINDS + drive.SUMMARY_KINDS)
 
 
 class BadBundles(unittest.TestCase):
@@ -2323,6 +2389,39 @@ class AssembleColdCache(unittest.TestCase):
         self.assertEqual(warm_steps["checks"]["state"], "done")
         self.assertEqual(warm_steps["merged"]["state"], "done")
 
+    def test_warm_closed_never_pulled_reads_skipped(self):
+        closed_store = {
+            "issue": {"title": "Fix the thing", "state": "closed", "updated_at": T7},
+            "pulls": [],
+            "claim": None,
+        }
+        found = timeline.assemble_bundle(
+            "app",
+            7,
+            now=NOW,
+            **cold_params(
+                store=lambda tracker_repo, number: closed_store,
+                tracker=lambda tracker_repo, number: {
+                    "title": "Fix the thing",
+                    "state": "closed",
+                    "created_at": T,
+                },
+                pulls=lambda tracker_repo, number, stored: {},
+                forge=lambda tracker_repo, number: (_ for _ in ()).throw(
+                    AssertionError("no pull, no forge read")
+                ),
+                wait_for_forge=True,
+            ),
+        )
+        self.assertFalse(found["partial"])
+        self.assertEqual(found["pull"], {})
+        doc = timeline.build_timeline(found, NOW)
+        check_shape(self, doc)
+        steps = main_steps(doc)
+        for key in ("pull", "review", "fixes", "approved"):
+            with self.subTest(step=key):
+                self.assertEqual(steps[key]["state"], "skipped", key)
+
     def test_tracker_only_known_answers_partial(self):
         seen = []
         params = cold_params(
@@ -2599,6 +2698,60 @@ class TimelineSlowForgeBudget(ServeCase):
         doc = json.loads(body)
         self.assertFalse(doc["partial"])
         self.assertEqual(calls, [("acme/app", 12)])
+
+    def test_cold_tracker_only_request_waits_out_the_one_tracker_read(self):
+        tracker_calls = []
+        forge_calls = []
+        release = threading.Event()
+        timer = threading.Timer(2.0, release.set)
+        timer.daemon = True
+        timer.start()
+        self.addCleanup(timer.cancel)
+
+        def slow_item(repo, number):
+            self.assertTrue(release.wait(timeout=10))
+            tracker_calls.append((repo, number))
+            return FakeTrackerItem()
+
+        tracker = mock.Mock()
+        tracker.item.side_effect = slow_item
+        tracker.pulls_index.return_value = SimpleNamespace(by_issue={}, complete=True)
+        forge = mock.Mock()
+        forge.pull_request.side_effect = lambda repo, number: (
+            forge_calls.append((repo, number))
+            or (_ for _ in ()).throw(AssertionError("forge ran on a cold cache"))
+        )
+        board_store = {"issue": None, "pulls": [], "claim": None}
+
+        with tempfile.TemporaryDirectory(prefix="korapy-timeline-ops-") as ops:
+            clone = os.path.join(ops, "clone")
+            os.makedirs(os.path.join(clone, ".git"))
+            with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[[repo]]\nname = "app"\nclone = { path = "clone" }\n')
+            owned = [projects.Project(name="demo", unit_prefix="demo", root=ops)]
+            with (
+                mock.patch.object(timeline.projects, "load_all", return_value=owned),
+                mock.patch.object(
+                    timeline.repomaps,
+                    "production_repo_maps",
+                    return_value={"demo": {"app": "acme/app"}},
+                ),
+                mock.patch.object(timeline, "production_store", return_value=board_store),
+                mock.patch.object(timeline.trackers, "production_tracker", return_value=tracker),
+                mock.patch.object(timeline.trackers, "production_forge", return_value=forge),
+            ):
+                server, _ = self.start_server(FakeBuilder(healthy_doc()))
+                status, headers, body = self.fetch(server, "GET", "/v1/timeline?repo=app&number=7")
+                self.assertEqual(status, 200)
+                doc = json.loads(body)
+                self.assertTrue(doc["partial"])
+                server.state.join_timeline_threads(timeout=10)
+        # The one synchronous tracker read is the documented exception
+        # to cold-never-blocks: without it a tracker-only ticket would
+        # 404 instead of answering partial. The forge stays untouched.
+        self.assertEqual(tracker_calls, [("acme/app", 7)])
+        self.assertEqual(forge_calls, [])
+        self.assertEqual(doc["ref"], "app#7")
 
 
 class TimelineRefreshSingleFlight(ServeCase):

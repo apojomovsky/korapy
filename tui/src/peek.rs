@@ -774,11 +774,14 @@ impl Entry {
 /// other line is its own entry. Anything but the agent's words folds
 /// (tool calls, tool results under their own names, older `result`
 /// and `error` summaries), because new result heads are one-line
-/// targets under the tool's name, not a separate summary shape. A
-/// missing kind reads as the agent's words, like an older server's
-/// kindless lines. The kind is external text, so it reads through
-/// the same scrub as every other external string before anything
-/// matches on it.
+/// targets under the tool's name, not a separate summary shape. The
+/// record boundary rides the serve contract (`head` marks the first
+/// row of every record), never the text shape, so an output line
+/// starting with `-> ` joins its own record instead of opening a
+/// phantom entry. A missing kind reads as the agent's words, like an
+/// older server's kindless lines. The kind is external text, so it
+/// reads through the same scrub as every other external string before
+/// anything matches on it.
 fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     for line in &doc.lines {
@@ -788,17 +791,15 @@ fn entries_for(doc: &PeekDoc) -> Vec<Entry> {
             crate::render::clean(&line.kind)
         };
         let folds = kind != KIND_SAYS && kind != KIND_UNKNOWN;
-        // A summary always starts a new entry, so two consecutive
+        // A head row always starts a new entry, so two consecutive
         // records never fold into one and the second head is never
-        // buried as another output line: older servers open each
-        // record with the `-> tool | outcome` shape, and records on
-        // a real stream carry distinct microsecond stamps, so a
-        // same-kind, same-stamp continuation is an output line of the
-        // entry it follows. Output lines join the entry their own
-        // head opened.
-        let summary = line.text.starts_with("-> ");
+        // buried as another output line: records on a real stream
+        // carry distinct microsecond stamps, so a same-kind,
+        // same-stamp continuation is an output line of the entry it
+        // follows. Continuation rows join the entry their own head
+        // opened.
         let joins = folds
-            && !summary
+            && !line.head
             && entries
                 .last()
                 .is_some_and(|prev: &Entry| prev.kind == kind && prev.at == line.at);
@@ -1726,6 +1727,10 @@ mod tests {
                     at: format!("19:40:{i:02}"),
                     kind: kind.to_string(),
                     text: text.to_string(),
+                    // The fold only reads `head` on `result`/`error`
+                    // rows; these kindless `says` fixtures never fold,
+                    // so the mark stays off.
+                    head: false,
                 })
                 .collect(),
             truncated: false,
@@ -2922,6 +2927,7 @@ mod tests {
                     at: "19:40:02".to_string(),
                     kind: String::new(),
                     text: "newest".to_string(),
+                    head: false,
                 }],
                 truncated: true,
             }),
@@ -3065,11 +3071,13 @@ mod tests {
                     at: MISSING_STAMP.to_string(),
                     kind: String::new(),
                     text: "Working on it.".to_string(),
+                    head: false,
                 },
                 PeekLine {
                     at: "19:40:01".to_string(),
                     kind: String::new(),
                     text: "second".to_string(),
+                    head: false,
                 },
             ],
             truncated: false,
@@ -3185,6 +3193,7 @@ mod tests {
                 at: "t\u{7}".to_string(),
                 kind: "ba\u{1b}sh".to_string(),
                 text: "a\u{1b}b\u{0}c".to_string(),
+                head: false,
             }],
             truncated: false,
         });
@@ -3213,6 +3222,7 @@ mod tests {
                 at: MISSING_STAMP.to_string(),
                 kind: String::new(),
                 text: format!("see {user}/plan.md and rotate the word"),
+                head: false,
             }],
             truncated: false,
         });
@@ -3246,10 +3256,10 @@ mod tests {
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(case_doc(&[
-            ("t", "prompt", "Ship it \u{1b}[2J now."),
-            ("t", "says", says.as_str()),
-            ("t", "bash", head.as_str()),
-            ("t", "bash", "ok"),
+            ("t", "prompt", true, "Ship it \u{1b}[2J now."),
+            ("t", "says", true, says.as_str()),
+            ("t", "bash", true, head.as_str()),
+            ("t", "bash", false, "ok"),
         ]));
         let text = render(&state, None, 120, false);
         assert!(
@@ -3580,15 +3590,16 @@ mod tests {
 
     /// A case doc: every line stamped, kinds explicit, mirroring the
     /// serve shape (`at`, `kind`, `text`).
-    fn case_doc(lines: &[(&str, &str, &str)]) -> PeekDoc {
+    fn case_doc(lines: &[(&str, &str, bool, &str)]) -> PeekDoc {
         PeekDoc {
             state: "ready".to_string(),
             lines: lines
                 .iter()
-                .map(|(at, kind, text)| PeekLine {
+                .map(|(at, kind, head, text)| PeekLine {
                     at: at.to_string(),
                     kind: kind.to_string(),
                     text: text.to_string(),
+                    head: *head,
                 })
                 .collect(),
             truncated: false,
@@ -3628,25 +3639,21 @@ mod tests {
     #[test]
     fn entries_fold_same_stamp_results_and_nothing_else() {
         let doc = case_doc(&[
-            ("t0", "says", "first"),
-            ("t1", "result", "-> bash | success"),
-            ("t1", "result", "line 0 ok"),
-            ("t1", "result", "line 1 ok"),
-            ("t1", "error", "-> bash | failed"),
-            ("t2", "result", "-> read | success"),
-            ("t2", "bash", "{\"command\": \"make check\"}"),
-            ("t2", "bash", "{\"command\": \"make lint\"}"),
+            ("t0", "says", true, "first"),
+            ("t1", "result", true, "-> bash | success"),
+            ("t1", "result", false, "line 0 ok"),
+            ("t1", "result", false, "line 1 ok"),
+            ("t1", "error", true, "-> bash | failed"),
+            ("t2", "result", true, "-> read | success"),
+            ("t2", "bash", true, "{\"command\": \"make check\"}"),
+            ("t2", "bash", true, "{\"command\": \"make lint\"}"),
         ]);
         let entries = entries_for(&doc);
-        assert_eq!(entries.len(), 5, "only the same-stamp result run folds");
+        assert_eq!(entries.len(), 6, "only the same-stamp result run folds");
         assert_eq!(entries[1].texts.len(), 3);
-        assert_eq!(
-            entries[4].texts.len(),
-            2,
-            "same-stamp tool calls join one entry"
-        );
+        assert_eq!(entries[5].texts.len(), 1, "same-kind tool calls never fold");
         // A missing kind reads as the agent's words.
-        let doc = case_doc(&[("t0", "", "hi")]);
+        let doc = case_doc(&[("t0", "", true, "hi")]);
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].kind, KIND_SAYS);
@@ -3654,16 +3661,16 @@ mod tests {
 
     #[test]
     fn two_results_sharing_a_stamp_fold_as_two_entries() {
-        // Adjacent same-stamp, same-kind result lines split on the
-        // record boundary: each record opens with its `-> tool |
-        // outcome` summary, so the second summary starts a new entry
-        // instead of folding into the first. Output lines still join
-        // the entry their own summary opened.
+        // Adjacent same-stamp, same-kind result rows split on the
+        // record boundary the serve contract marks (`head`): each
+        // record's summary starts a new entry instead of folding
+        // into the first. Output rows still join the entry their own
+        // head opened.
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "line 0 ok"),
-            ("t", "result", "-> edit | success"),
-            ("t", "result", "applied"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "line 0 ok"),
+            ("t", "result", true, "-> edit | success"),
+            ("t", "result", false, "applied"),
         ]);
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 2, "one entry per record summary");
@@ -3688,10 +3695,10 @@ mod tests {
         // and it counts at face value, so the marker names the whole
         // cut (290) plus the kept body behind the head (1).
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "+290 lines"),
-            ("t", "result", "line 299 ok"),
-            ("t", "says", "All done."),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "+290 lines"),
+            ("t", "result", false, "line 299 ok"),
+            ("t", "says", true, "All done."),
         ]);
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 2, "the count row joins its summary");
@@ -3714,12 +3721,12 @@ mod tests {
         // and consecutive results with distinct stamps stay split
         // with a rule between them.
         let doc = case_doc(&[
-            ("t1", "bash", "make check"),
-            ("t1", "bash", "check line 0 ok"),
-            ("t1", "bash", "check line 1 ok"),
-            ("t2", "bash", "git merge origin/master"),
-            ("t2", "bash", "CONFLICT"),
-            ("t3", "says", "Ship it."),
+            ("t1", "bash", true, "make check"),
+            ("t1", "bash", false, "check line 0 ok"),
+            ("t1", "bash", false, "check line 1 ok"),
+            ("t2", "bash", true, "git merge origin/master"),
+            ("t2", "bash", false, "CONFLICT"),
+            ("t3", "says", true, "Ship it."),
         ]);
         let entries = entries_for(&doc);
         assert_eq!(entries.len(), 3, "one entry per head, got {entries:?}");
@@ -3743,7 +3750,10 @@ mod tests {
         // A long tool name reads whole instead of cut with the shared
         // marker (the old `write_t…`), capped at twelve columns; a
         // document naming only short kinds keeps the narrow column.
-        let doc = case_doc(&[("t", "write_todos", "done"), ("t", "says", "ok")]);
+        let doc = case_doc(&[
+            ("t", "write_todos", true, "done"),
+            ("t", "says", true, "ok"),
+        ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
@@ -3753,7 +3763,7 @@ mod tests {
                 "         says        ok".to_string(),
             ]
         );
-        let wide = case_doc(&[("t", "a_tool_name_far_too_long", "done")]);
+        let wide = case_doc(&[("t", "a_tool_name_far_too_long", true, "done")]);
         let rows = row_texts(layout_rows(&wide, 80, false, 0, None, true).0);
         assert_eq!(rows.len(), 1);
         assert!(
@@ -3766,7 +3776,7 @@ mod tests {
             "the full name never reads, got {:?}",
             rows[0]
         );
-        let narrow = case_doc(&[("t", "says", "ok")]);
+        let narrow = case_doc(&[("t", "says", true, "ok")]);
         let rows = row_texts(layout_rows(&narrow, 80, false, 0, None, true).0);
         assert_eq!(rows, vec!["         says     ok".to_string()]);
     }
@@ -3777,10 +3787,10 @@ mod tests {
         // marker (the old cut `+3 l…`): the head yields, never the
         // count.
         let doc = case_doc(&[
-            ("t", "bash", "make check"),
-            ("t", "bash", "line 0 ok"),
-            ("t", "bash", "line 1 ok"),
-            ("t", "bash", "line 2 ok"),
+            ("t", "bash", true, "make check"),
+            ("t", "bash", false, "line 0 ok"),
+            ("t", "bash", false, "line 1 ok"),
+            ("t", "bash", false, "line 2 ok"),
         ]);
         let rows = row_texts(layout_rows(&doc, 28, false, 0, None, true).0);
         assert_eq!(rows.len(), 1);
@@ -3802,10 +3812,10 @@ mod tests {
         // stamp or kind break between them, and a rule separates
         // every pair of entries, bare single rows included.
         let doc = case_doc(&[
-            ("t1", "bash", "make check"),
-            ("t1", "bash", "ok"),
-            ("t2", "bash", "make lint"),
-            ("t2", "bash", "ok"),
+            ("t1", "bash", true, "make check"),
+            ("t1", "bash", false, "ok"),
+            ("t2", "bash", true, "make lint"),
+            ("t2", "bash", false, "ok"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
@@ -3844,6 +3854,7 @@ mod tests {
         let doc = case_doc(&[(
             "2026-11-07T19:40:00-03:00",
             "says",
+            true,
             "The cache layout is ready for review now",
         )]);
         let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true).0);
@@ -3865,13 +3876,14 @@ mod tests {
         // wrapped newest message keeps its head first with its time
         // and kind; a single-row newest entry is the last row.
         let doc = case_doc(&[
-            ("2026-11-07T19:40:00-03:00", "says", "first"),
+            ("2026-11-07T19:40:00-03:00", "says", true, "first"),
             (
                 "2026-11-07T19:40:01-03:00",
                 "says",
+                true,
                 "a second message long enough to wrap onto more rows",
             ),
-            ("2026-11-07T19:40:02-03:00", "bash", "make check"),
+            ("2026-11-07T19:40:02-03:00", "bash", true, "make check"),
         ]);
         let state = PeekState {
             open: true,
@@ -3889,10 +3901,11 @@ mod tests {
         // Newest entry wrapping: the head is its first row with
         // continuations behind it.
         let doc = case_doc(&[
-            ("2026-11-07T19:40:00-03:00", "says", "first"),
+            ("2026-11-07T19:40:00-03:00", "says", true, "first"),
             (
                 "2026-11-07T19:40:01-03:00",
                 "says",
+                true,
                 "a second message long enough to wrap onto more rows",
             ),
         ]);
@@ -3922,6 +3935,7 @@ mod tests {
         let doc = case_doc(&[(
             "2026-11-07T19:40:01-03:00",
             "bash",
+            true,
             &format!("{{\"command\": \"make check {}\"", "x".repeat(100)),
         )]);
         let rows = row_texts(layout_rows(&doc, 40, false, 0, None, true).0);
@@ -3936,7 +3950,7 @@ mod tests {
         // A short tool row fits whole. The target avoids `src/` and
         // `docs/` prefixes: the image contract test reads those as
         // repo files the image must carry.
-        let doc = case_doc(&[("t", "edit", "lib/peek.py")]);
+        let doc = case_doc(&[("t", "edit", true, "lib/peek.py")]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(rows, vec!["         edit     lib/peek.py".to_string()]);
     }
@@ -3944,9 +3958,9 @@ mod tests {
     #[test]
     fn results_fold_to_the_summary_plus_a_line_count() {
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "line 0 ok"),
-            ("t", "result", "line 1 ok"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "line 0 ok"),
+            ("t", "result", false, "line 1 ok"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
@@ -3955,15 +3969,15 @@ mod tests {
         );
         // One output line reads singular; none reads no marker.
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "only"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "only"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
             vec!["         result   -> bash | success +1 line".to_string()]
         );
-        let doc = case_doc(&[("t", "result", "-> bash | success")]);
+        let doc = case_doc(&[("t", "result", true, "-> bash | success")]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, true).0);
         assert_eq!(
             rows,
@@ -3974,9 +3988,9 @@ mod tests {
     #[test]
     fn unfolded_results_show_every_line_for_the_popup() {
         let doc = case_doc(&[
-            ("t", "result", "-> bash | success"),
-            ("t", "result", "line 0 ok"),
-            ("t", "result", "line 1 ok"),
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "line 0 ok"),
+            ("t", "result", false, "line 1 ok"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 0, None, false).0);
         assert_eq!(
@@ -3993,10 +4007,10 @@ mod tests {
     fn rules_separate_every_pair_of_entries() {
         // says, tool, result, says: a rule between every pair.
         let doc = case_doc(&[
-            ("t0", "says", "working"),
-            ("t1", "bash", "make test"),
-            ("t2", "result", "-> bash | success"),
-            ("t3", "says", "done"),
+            ("t0", "says", true, "working"),
+            ("t1", "bash", true, "make test"),
+            ("t2", "result", true, "-> bash | success"),
+            ("t3", "says", true, "done"),
         ]);
         let rows = row_texts(layout_rows(&doc, 30, false, 0, None, true).0);
         assert_eq!(rows.len(), 7, "four entries read seven rows, got {rows:?}");
@@ -4007,9 +4021,9 @@ mod tests {
         // Consecutive calls of the same tool still separate: one rule
         // between every pair of entries, never a shared group.
         let doc = case_doc(&[
-            ("t0", "bash", "make test"),
-            ("t1", "bash", "make lint"),
-            ("t2", "edit", "lib/peek.py"),
+            ("t0", "bash", true, "make test"),
+            ("t1", "bash", true, "make lint"),
+            ("t2", "edit", true, "lib/peek.py"),
         ]);
         let rows = row_texts(layout_rows(&doc, 40, true, 0, None, true).0);
         assert_eq!(rows.len(), 5, "one rule between every pair, got {rows:?}");
@@ -4030,11 +4044,21 @@ mod tests {
         use crate::table::ToneSpan;
         use crate::theme::Tone;
         let doc = case_doc(&[
-            ("2026-11-07T19:40:00-03:00", "says", "hi"),
-            ("2026-11-07T19:40:01-03:00", "bash", "make test"),
-            ("2026-11-07T19:40:02-03:00", "result", "-> bash | success"),
-            ("2026-11-07T19:40:03-03:00", "error", "-> bash | failed"),
-            ("unknown", "unknown", "not JSON"),
+            ("2026-11-07T19:40:00-03:00", "says", true, "hi"),
+            ("2026-11-07T19:40:01-03:00", "bash", true, "make test"),
+            (
+                "2026-11-07T19:40:02-03:00",
+                "result",
+                true,
+                "-> bash | success",
+            ),
+            (
+                "2026-11-07T19:40:03-03:00",
+                "error",
+                true,
+                "-> bash | failed",
+            ),
+            ("unknown", "unknown", true, "not JSON"),
         ]);
         let rows = layout_rows(&doc, 80, false, 0, None, true).0;
         let tones: Vec<Vec<Tone>> = rows
@@ -4086,9 +4110,9 @@ mod tests {
     #[test]
     fn new_marks_ride_the_last_fresh_entries_until_a_scroll() {
         let doc = case_doc(&[
-            ("t0", "says", "a"),
-            ("t1", "says", "b"),
-            ("t2", "says", "c"),
+            ("t0", "says", true, "a"),
+            ("t1", "says", true, "b"),
+            ("t2", "says", true, "c"),
         ]);
         let rows = row_texts(layout_rows(&doc, 80, false, 2, None, true).0);
         assert!(
@@ -4199,24 +4223,25 @@ mod tests {
     fn consecutive_results_start_a_new_entry_at_each_summary() {
         // Two unstamped `tool.result` records share one stamp, so the
         // old fold read them as one entry and buried the second
-        // summary as another output line. Each record opens with its
-        // `-> tool | outcome` summary: summaries never join, so the
+        // summary as another output line. Each record's head row
+        // (marked by the serve contract) starts a new entry, so the
         // pane folds each record under its own head with its own
         // `+N lines` marker.
-        let line = |text: &str| PeekLine {
+        let line = |head: bool, text: &str| PeekLine {
             at: MISSING_STAMP.to_string(),
             kind: KIND_RESULT.to_string(),
             text: text.to_string(),
+            head,
         };
         let mut state = PeekState::default();
         state.shown = Some(target());
         state.doc = Some(PeekDoc {
             state: "ready".to_string(),
             lines: vec![
-                line("-> bash | success"),
-                line("line 0 ok"),
-                line("-> edit | success"),
-                line("applied"),
+                line(true, "-> bash | success"),
+                line(false, "line 0 ok"),
+                line(true, "-> edit | success"),
+                line(false, "applied"),
             ],
             truncated: false,
         });
@@ -4224,6 +4249,30 @@ mod tests {
         assert_eq!(text[1], "         result   -> bash | success +1 line");
         assert_eq!(text[2], "\u{2500}".repeat(80));
         assert_eq!(text[3], "         result   -> edit | success +1 line");
+    }
+
+    #[test]
+    fn an_arrow_prefixed_output_line_joins_its_record() {
+        // A tool-result *output* line starting with `-> ` (shell
+        // progress like `-> next`) is no new record: the boundary
+        // rides the serve contract (`head`), never the text prefix,
+        // so one record renders as one entry instead of splitting a
+        // phantom entry that wears a summary it never had.
+        let doc = case_doc(&[
+            ("t", "result", true, "-> bash | success"),
+            ("t", "result", false, "-> next"),
+            ("t", "result", false, "done"),
+            ("t", "result", true, "-> edit | success"),
+            ("t", "result", false, "applied"),
+        ]);
+        let entries = entries_for(&doc);
+        assert_eq!(
+            entries.len(),
+            2,
+            "an arrow-prefixed output joins its own record"
+        );
+        assert_eq!(entries[0].texts.len(), 3);
+        assert_eq!(entries[1].texts.len(), 2);
     }
 
     #[test]
@@ -4311,6 +4360,7 @@ mod tests {
             at: format!("19:40:{n:02}"),
             kind: String::new(),
             text: format!("entry {n}"),
+            head: true,
         };
         let shown = target();
         let mut state = PeekState::default();
@@ -4376,11 +4426,13 @@ mod tests {
                 at: "19:40:58".to_string(),
                 kind: String::new(),
                 text: "working late".to_string(),
+                head: true,
             },
             PeekLine {
                 at: "19:41:00".to_string(),
                 kind: "bash".to_string(),
                 text: check_head.to_string(),
+                head: true,
             },
         ];
         for n in 0..8 {
@@ -4388,6 +4440,7 @@ mod tests {
                 at: "19:41:00".to_string(),
                 kind: "bash".to_string(),
                 text: format!("check output line {n}"),
+                head: false,
             });
         }
         on_fetched(
@@ -4406,21 +4459,25 @@ mod tests {
                 at: "19:40:58".to_string(),
                 kind: String::new(),
                 text: "working late".to_string(),
+                head: true,
             },
             PeekLine {
                 at: "19:41:00".to_string(),
                 kind: "bash".to_string(),
                 text: check_head.to_string(),
+                head: true,
             },
             PeekLine {
                 at: "19:41:00".to_string(),
                 kind: "bash".to_string(),
                 text: "+8 lines".to_string(),
+                head: false,
             },
             PeekLine {
                 at: "19:41:05".to_string(),
                 kind: "bash".to_string(),
                 text: lint_head.to_string(),
+                head: true,
             },
         ];
         for n in 0..2 {
@@ -4428,6 +4485,7 @@ mod tests {
                 at: "19:41:05".to_string(),
                 kind: "bash".to_string(),
                 text: format!("lint output line {n}"),
+                head: false,
             });
         }
         on_fetched(
@@ -4469,6 +4527,7 @@ mod tests {
             at: format!("19:40:{n:02}"),
             kind: String::new(),
             text: format!("entry {n}"),
+            head: true,
         };
         let shown = target();
         let mut state = PeekState::default();
@@ -4505,11 +4564,11 @@ mod tests {
         let head = "make check 2>&1 | tail -25 && make format 2>&1 | tail -3 && git diff --stat && git status --short";
         assert!(head.len() > 89, "the head must overfill the marked room");
         let doc = case_doc(&[
-            ("t", "bash", head),
-            ("t", "bash", "line one"),
-            ("t", "bash", "line two"),
-            ("t", "bash", "line three"),
-            ("t", "bash", "line four"),
+            ("t", "bash", true, head),
+            ("t", "bash", false, "line one"),
+            ("t", "bash", false, "line two"),
+            ("t", "bash", false, "line three"),
+            ("t", "bash", false, "line four"),
         ]);
         let rows = layout_rows(&doc, 120, false, 1, None, true).0;
         let texts = row_texts(rows);

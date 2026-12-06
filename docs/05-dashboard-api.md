@@ -257,7 +257,10 @@ the snapshot only summarizes:
   pull discovery, checks) are still filling in the background: a
   cold first view answers instantly from local sources with those
   steps `unknown` instead of blocking, and the next poll answers
-  warm. While pull discovery is still unknown, the review, fixes
+  warm. The exception is a ticket no local source knows: that first
+  view waits out one synchronous tracker read (never the forge) to
+  tell a tracker-only ticket from an unknown one, and still answers
+  `partial`. While pull discovery is still unknown, the review, fixes
   and approved steps that depend on it also read `unknown` rather
   than a confident `skipped`. Agent ids render as `worker N` and
   `reviewer rN`; no unit

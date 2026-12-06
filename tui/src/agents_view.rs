@@ -2209,6 +2209,7 @@ mod tests {
                 at: format!("19:40:{n:02}"),
                 kind: String::new(),
                 text: format!("entry {n}"),
+                head: true,
             })
             .collect();
         let peek_state = crate::peek::PeekState {

@@ -2850,10 +2850,11 @@ mod tests {
             }])),
             ..Default::default()
         };
-        let line = |at: &str, kind: &str, text: &str| PeekLine {
+        let line = |at: &str, kind: &str, head: bool, text: &str| PeekLine {
             at: at.to_string(),
             kind: kind.to_string(),
             text: text.to_string(),
+            head,
         };
         let app = App {
             snapshot: Some(snapshot),
@@ -2873,15 +2874,21 @@ mod tests {
                 doc: Some(PeekDoc {
                     state: "ready".to_string(),
                     lines: vec![
-                        line("2026-11-07T19:40:00-03:00", "says", "Working on it."),
+                        line("2026-11-07T19:40:00-03:00", "says", true, "Working on it."),
                         line(
                             "2026-11-07T19:40:01-03:00",
                             "bash",
+                            true,
                             "{\"command\": \"make test\"}",
                         ),
-                        line("2026-11-07T19:40:02-03:00", "result", "-> bash | success"),
-                        line("2026-11-07T19:40:02-03:00", "result", "line 0 ok"),
-                        line("2026-11-07T19:40:02-03:00", "result", "line 1 ok"),
+                        line(
+                            "2026-11-07T19:40:02-03:00",
+                            "result",
+                            true,
+                            "-> bash | success",
+                        ),
+                        line("2026-11-07T19:40:02-03:00", "result", false, "line 0 ok"),
+                        line("2026-11-07T19:40:02-03:00", "result", false, "line 1 ok"),
                     ],
                     truncated: true,
                 }),

@@ -130,9 +130,12 @@ NO_OUTPUT = "no output"
 #: Why one record reads `unknown`: never JSON, JSON but not an object,
 #: or an object of neither known shape. Fixed strings, never echoed
 #: record bytes, so a corrupt line cannot leak a path or a token.
+#: The serve peek reuses these words for reader rows that are no
+#: record at all, plus `EMPTY_TEXT` for a row with no usable text.
 NOT_JSON = "not JSON"
 NOT_A_RECORD = "not a record"
 UNKNOWN_SHAPE = "unknown record shape"
+EMPTY_TEXT = "empty text"
 
 
 def fragment_text(entry):

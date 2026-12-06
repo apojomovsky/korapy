@@ -4380,11 +4380,13 @@ mod tests {
                 at: "19:40:00".to_string(),
                 kind: String::new(),
                 text: "first".to_string(),
+                head: true,
             },
             PeekLine {
                 at: "19:40:01".to_string(),
                 kind: String::new(),
                 text: "a second message long enough to wrap onto more rows ".repeat(4),
+                head: true,
             },
         ];
         let state = crate::peek::PeekState {
@@ -9843,6 +9845,7 @@ mod tests {
                         at: format!("19:40:0{n}"),
                         kind: String::new(),
                         text: format!("tail line {n}"),
+                        head: false,
                     })
                     .collect(),
                 truncated: false,
