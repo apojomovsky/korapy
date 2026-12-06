@@ -1261,9 +1261,9 @@ class ProductionHubGathering(unittest.TestCase):
             server = hub.make_server("127.0.0.1", 0, db)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(thread.join, 10)
             self.addCleanup(server.server_close)
+            self.addCleanup(thread.join, 10)
+            self.addCleanup(server.shutdown)
             url = f"http://127.0.0.1:{server.server_address[1]}"
             probe = doctor.load_hub_probe(url, None)
             self.assertIsNotNone(probe)
@@ -1374,9 +1374,9 @@ class ProductionHubGathering(unittest.TestCase):
             server = hub.make_server("127.0.0.1", 0, db)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            self.addCleanup(server.shutdown)
-            self.addCleanup(thread.join, 10)
             self.addCleanup(server.server_close)
+            self.addCleanup(thread.join, 10)
+            self.addCleanup(server.shutdown)
             url = f"http://127.0.0.1:{server.server_address[1]}"
             import logging
 
