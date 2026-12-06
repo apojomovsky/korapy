@@ -418,7 +418,7 @@ class NextSourceDiscipline(unittest.TestCase):
             re.search(r"<style", text, re.IGNORECASE), "no inline style element in the shell"
         )
         self.assertIsNone(
-            re.search(r"style=", text, re.IGNORECASE), "no inline style attribute in the shell"
+            re.search(r"\bstyle\s*=", text, re.IGNORECASE), "no inline style attribute in the shell"
         )
         self.assertIsNone(
             re.search(r"\son\w+\s*=", text, re.IGNORECASE), "no inline handler in the shell"

@@ -16,6 +16,7 @@ import hashlib
 import http.client
 import io
 import json
+import pathlib
 import re
 import threading
 import unittest
@@ -427,6 +428,19 @@ class SourceDiscipline(unittest.TestCase):
         assert found is not None
         names = set(re.findall(r'"([^"]+)"', found.group(1)))
         self.assertEqual(names, set(serve.VOLATILE_KEYS))
+
+    def test_dashboard_doc_names_every_volatile_key(self):
+        # Ticket 1745: the fetching-discipline paragraph once named only
+        # `now` and `read_at`, hiding `now_iso` from readers auditing the
+        # strip set. Every member must appear in that paragraph.
+        root = pathlib.Path(__file__).resolve().parents[1]
+        text = (root / "docs" / "12-web-dashboard.md").read_text(encoding="utf-8")
+        found = re.search(r"serve\.VOLATILE_KEYS.*?(?:\n\n|\Z)", text, re.DOTALL)
+        self.assertIsNotNone(found)
+        assert found is not None
+        for key in sorted(serve.VOLATILE_KEYS):
+            with self.subTest(key=key):
+                self.assertIn(f"`{key}`", found.group(0))
 
     def test_poll_cadence_is_pinned(self):
         api = web_bytes("api.js").decode("utf-8")
