@@ -41,6 +41,62 @@ def _forbidden_remove(roots):
 diskcli.production_remove = _forbidden_remove  # ty: ignore[invalid-assignment]
 
 
+def _target_reaches_marker(target, marker):
+    try:
+        source = inspect.getsource(target)
+    except (OSError, TypeError):
+        return False
+    return marker in source
+
+
+def _class_seam_users(cls, cls_name, marker):
+    users = set()
+    for member_name in dir(cls):
+        if member_name == "test_no_test_reaches_a_real_removal":
+            continue
+        try:
+            raw = inspect.getattr_static(cls, member_name)
+        except AttributeError:
+            continue
+        if isinstance(raw, (staticmethod, classmethod)):
+            targets = (raw.__func__,)
+        elif isinstance(raw, property):
+            targets = tuple(f for f in (raw.fget, raw.fset, raw.fdel) if f is not None)
+        else:
+            targets = (raw,)
+        for target in targets:
+            if inspect.isclass(target):
+                continue
+            if not callable(target):
+                continue
+            if _target_reaches_marker(target, marker):
+                users.add(f"{cls_name}.{member_name}")
+                break
+    return frozenset(users)
+
+
+def _module_seam_users(namespace, marker):
+    users = set()
+    for func_name, func in namespace.items():
+        if func_name in (
+            "_direct_real_seam_users",
+            "_target_reaches_marker",
+            "_class_seam_users",
+            "_module_seam_users",
+            "test_no_test_reaches_a_real_removal",
+        ):
+            continue
+        if inspect.isclass(func):
+            continue
+        if not callable(func):
+            continue
+        if getattr(func, "__module__", None) != __name__:
+            continue
+        if _target_reaches_marker(func, marker):
+            users.add(func_name)
+    return frozenset(users)
+
+
 def _direct_real_seam_users():
     """Qualified names of test members whose source reaches the real seam.
 
@@ -49,32 +105,18 @@ def _direct_real_seam_users():
     reach it only through the contained `HygieneDiskCliTest.run_disk`
     helper. A new direct caller or a second installer shows up here and
     fails the guard instead of letting the docstring go stale.
+
+    Class members resolve through `inspect.getattr_static`, so plain
+    methods, `@staticmethod` and `@classmethod` members are all pinned.
+    Attribute aliases with no retrievable source (such as a
+    `functools.partial` alias) are not pinned by this guard.
     """
-    users = set()
-    for func_name, func in globals().items():
-        if func_name in ("_direct_real_seam_users", "test_no_test_reaches_a_real_removal"):
-            continue
-        if not inspect.isfunction(func) or func.__module__ != __name__:
-            continue
-        try:
-            source = inspect.getsource(func)
-        except OSError:
-            continue
-        if "_REAL_PRODUCTION_REMOVE" in source:
-            users.add(func_name)
+    marker = "_REAL_PRODUCTION_REMOVE"
+    users = set(_module_seam_users(globals(), marker))
     for cls_name, cls in globals().items():
         if not inspect.isclass(cls) or cls.__module__ != __name__:
             continue
-        for member_name, member in inspect.getmembers(cls, predicate=inspect.isfunction):
-            qualified = f"{cls_name}.{member_name}"
-            if member_name == "test_no_test_reaches_a_real_removal":
-                continue
-            try:
-                source = inspect.getsource(member)
-            except OSError:
-                continue
-            if "_REAL_PRODUCTION_REMOVE" in source:
-                users.add(qualified)
+        users.update(_class_seam_users(cls, cls_name, marker))
     return frozenset(users)
 
 
@@ -1210,6 +1252,67 @@ class HygieneDiskCliTest(DiskCase):
                 for row in doc["apply"]["kept"]
             )
         )
+
+
+class SeamGuardResolutionTest(unittest.TestCase):
+    """The seam guard must see plain, static and class methods alike."""
+
+    SENTINEL = "PIN_SENTINEL_XYZ"
+
+    def test_plain_method_reaches_marker(self):
+        class Dummy:
+            def plain(self):
+                return "PIN_SENTINEL_XYZ"
+
+        self.assertEqual(
+            _class_seam_users(Dummy, "Dummy", self.SENTINEL),
+            frozenset({"Dummy.plain"}),
+        )
+
+    def test_classmethod_reaches_marker(self):
+        class Dummy:
+            @classmethod
+            def cm(cls):
+                return "PIN_SENTINEL_XYZ"
+
+            def plain(self):
+                return "ok"
+
+        self.assertEqual(
+            _class_seam_users(Dummy, "Dummy", self.SENTINEL),
+            frozenset({"Dummy.cm"}),
+        )
+
+    def test_staticmethod_reaches_marker(self):
+        class Dummy:
+            @staticmethod
+            def sm():
+                return "PIN_SENTINEL_XYZ"
+
+            def plain(self):
+                return "ok"
+
+        self.assertEqual(
+            _class_seam_users(Dummy, "Dummy", self.SENTINEL),
+            frozenset({"Dummy.sm"}),
+        )
+
+    def test_members_without_marker_are_ignored(self):
+        class Dummy:
+            value = 3
+
+            def plain(self):
+                return "ok"
+
+            @classmethod
+            def cm(cls):
+                return "ok"
+
+            @staticmethod
+            def sm():
+                return "ok"
+
+        self.assertEqual(_class_seam_users(Dummy, "Dummy", self.SENTINEL), frozenset())
 
 
 if __name__ == "__main__":
