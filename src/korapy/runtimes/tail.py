@@ -178,18 +178,18 @@ def _result_kind(outcome):
     return RESULT
 
 
-#: Names of the result tools whose `text` carries a subagent
-#: verdict blob: only those bodies read the short status summary
-#: below, so every other tool keeps today's rendering and no real
-#: output is ever hidden behind a summary. An exact set, never a
-#: prefix: a future `subagent_*` tool keeps its own rendering until
-#: it is listed here.
-_SUBAGENT_VERDICT_TOOLS = frozenset({"subagent_spawn", "subagent_wait"})
+#: Prefix of the result tools whose `text` carries a subagent
+#: verdict blob: every `subagent_*` tool reports its verdict as one
+#: line of JSON, so every one reads the short status summary below
+#: and no JSON brace ever reaches the pane. A prefix, never an exact
+#: set: a new `subagent_*` tool summarizes from the day it appears
+#: instead of regressing to raw JSON.
+_SUBAGENT_TOOL_PREFIX = "subagent_"
 
 
 def _is_subagent_tool(tool):
     """Whether `tool` names a subagent verdict tool (pure)."""
-    return tool in _SUBAGENT_VERDICT_TOOLS
+    return isinstance(tool, str) and tool.startswith(_SUBAGENT_TOOL_PREFIX)
 
 
 #: Result-body keys naming the short human status of a JSON result
@@ -267,7 +267,7 @@ def _result_body(payload, tool):
     """Readable output rows for one `tool.result` payload (pure).
 
     Plain text bodies read line by line, as before, and so does any
-    body from a tool outside the verdict set: only a subagent
+    body from a tool outside the subagent prefix: only a subagent
     verdict blob reads the short status summary, so other tools keep
     today's rendering and none of their output is hidden. A verdict
     blob that parses as a JSON object or array never reads raw: it

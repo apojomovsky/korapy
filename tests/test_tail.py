@@ -595,13 +595,30 @@ class SubagentResults(unittest.TestCase):
             [(tail.RESULT, "-> bash | success"), (tail.RESULT, text)],
         )
 
-    def test_a_future_subagent_tool_name_keeps_its_own_rendering(self):
+    def test_every_real_subagent_tool_summarizes_its_verdict(self):
+        bodies = {
+            "subagent_spawn": json.dumps({"status": "accepted", "count": 2}),
+            "subagent_wait": json.dumps({"status": "ready", "count": 2}),
+            "subagent_read_result": json.dumps({"status": "ready", "count": 1}),
+            "subagent_status": json.dumps({"status": "rejected", "reason": "invalid_input"}),
+            "subagent_send_message": json.dumps({"status": "sent", "count": 1}),
+            "subagent_cancel": json.dumps({"status": "cancelled"}),
+        }
+        for tool_name, text in bodies.items():
+            with self.subTest(tool=tool_name):
+                kinds = tail.render_kinds(self.result(text, tool_name=tool_name))
+                self.assertEqual(kinds[0], (tail.RESULT, f"-> {tool_name} | success"))
+                self.assertGreater(len(kinds), 1)
+                self.assertNoBraces(kinds)
+
+    def test_a_new_subagent_tool_name_summarizes_never_raw_json(self):
         text = json.dumps({"status": "accepted", "count": 2})
         kinds = tail.render_kinds(self.result(text, tool_name="subagent_watch"))
         self.assertEqual(
             kinds,
-            [(tail.RESULT, "-> subagent_watch | success"), (tail.RESULT, text)],
+            [(tail.RESULT, "-> subagent_watch | success"), (tail.RESULT, "accepted, count 2")],
         )
+        self.assertNoBraces(kinds)
 
     def test_a_failing_blob_still_reads_error(self):
         kinds = tail.render_kinds(

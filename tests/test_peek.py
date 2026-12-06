@@ -1069,6 +1069,42 @@ class PeekLiveSession(unittest.TestCase):
             self.assertNotIn("{", row["text"])
             self.assertNotIn("}", row["text"])
 
+    def test_every_real_subagent_tool_reads_a_status_never_raw_json(self):
+        bodies = [
+            ("subagent_spawn", {"status": "accepted", "count": 2}),
+            ("subagent_wait", {"status": "ready", "count": 2}),
+            ("subagent_read_result", {"status": "ready", "count": 1}),
+            ("subagent_status", {"status": "rejected", "reason": "invalid_input"}),
+            ("subagent_send_message", {"status": "sent", "count": 1}),
+        ]
+        ticket = self.ticket()
+        os.makedirs(ticket, exist_ok=True)
+        with open(os.path.join(ticket, "out.log"), "w", encoding="utf-8") as handle:
+            for tool_name, body in bodies:
+                handle.write(
+                    muse_line(
+                        "tool.result",
+                        {
+                            "correlation_facts": {
+                                "outcome": "success",
+                                "tool_name": tool_name,
+                            },
+                            "text": json.dumps(body),
+                        },
+                    )
+                    + "\n"
+                )
+        with open(os.path.join(ticket, "runtime"), "w", encoding="utf-8") as handle:
+            handle.write("muse\n")
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        kinds = [(row["kind"], row["text"]) for row in got["lines"]]
+        for tool_name, _body in bodies:
+            self.assertIn(("result", f"-> {tool_name} | success"), kinds)
+        for row in got["lines"]:
+            self.assertNotIn("{", row["text"])
+            self.assertNotIn("}", row["text"])
+
 
 class FakePeek:
     """An injected peek reader: a canned document, recorded calls."""
