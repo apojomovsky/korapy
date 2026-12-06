@@ -221,7 +221,11 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertIn("isErrorSection", text)
         self.assertIn("stampAgo", text)
         self.assertNotIn("formatAge", text)
-        self.assertIn("formatDuration", text)
+        # Durations read through the pane words, never the fmt.js
+        # duration: one duration resolver in the home view.
+        self.assertNotIn("formatDuration", text)
+        agent = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', text)
+        self.assertTrue(any("formatSpan" in chunk for chunk in agent))
         self.assertIn("export function renderHome(", text)
 
     def test_home_ages_share_the_pane_wording(self):
@@ -229,8 +233,30 @@ class HomeSourceDiscipline(unittest.TestCase):
         fmt = resources.files("korapy").joinpath("web/fmt.js").read_bytes().decode("utf-8")
         self.assertNotIn("formatAge", fmt)
         self.assertNotIn("formatAge", text)
+        # No second duration resolver lives in the home view: the
+        # quiet spans and the running-for column read through the
+        # pane's formatSpan instead of keeping a local copy.
+        self.assertIsNone(re.search(r"function formatSpan\(", text))
         agent = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', text)
         self.assertTrue(any("stampAgo" in chunk for chunk in agent))
+        self.assertTrue(any("formatSpan" in chunk for chunk in agent))
+        self.assertIn("formatSpan(idle)", js_body(text, "function statusText("))
+        doing = js_body(text, "function doingSub(")
+        self.assertIn("formatSpan(row.idle_s)", doing)
+        self.assertIn("stampAgo(seenMs, nowMs)", doing)
+
+    def test_home_running_for_column_shares_the_pane_wording(self):
+        text = self.text()
+        # The running-for column is a duration, never an age: it
+        # reads through the pane's formatSpan, with the miss wording
+        # when either stamp is missing.
+        body = js_body(text, "function runningFor(")
+        self.assertIn("formatSpan(", body)
+        self.assertIn('"not reported"', body)
+        self.assertNotIn('" ago"', body)
+        section = js_body(text, "function runningSection(")
+        self.assertIn("runningFor(parseEpoch(row.started_at), nowMs)", section)
+        self.assertNotIn("formatDuration(", section)
 
     def test_in_page_anchors_stay_on_home(self):
         shell = resources.files("korapy").joinpath("web/next/app.js").read_bytes().decode("utf-8")
