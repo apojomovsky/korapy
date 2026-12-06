@@ -1,7 +1,7 @@
 """The runtime-neutral agent registry: who is running on this host.
 
 Agents start from many places: korapy's own units, a coordinator's
-subagents, another runtime, a human. Any of them can ``register``,
+subagents, another runtime, the maintainer. Any of them can ``register``,
 ``heartbeat`` and ``done``, so every one of them is visible, not only
 the units korapy launched.
 

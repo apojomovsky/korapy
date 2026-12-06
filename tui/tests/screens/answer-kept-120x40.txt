@@ -1,0 +1,40 @@
+host-1  data as of 19:42:16, 3 s ago                                                  ● Loop running, next pass in 3 min
+◆ 7 things need you (2 running, 1 waiting, 1 held).
+▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
+pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1 │ merged 1 │ 4 of 50 starts today
+┌─ Needs you (7) ─┬────────────┬───────────────────────────────────────────────┬───────┬───────────────────────────────┐
+│ KIND            │ REF        │ TITLE                                         │   AGE │ NEXT STEP                     │
+├─────────────────┴────────────┴───────────────────────────────────────────────┴───────┴───────────────────────────────┤
+│ ◆ Decision        repo-a#38    Choose a cache layout                               ·   Answer on the ticket.         │
+│ ✕ Agent lost      repo-a#41    Sync the board twice                              16m   Resume it, or release the cl… │
+│ ✕ Agent failed    repo-a#40    Land the dashboard fix                             5m   Fix the cause and resume, or… │
+│ ▲ Stuck           repo-a#44    Board says review, no pull open                   30h   Open the ticket's timeline f… │
+│ ✕ CI faile┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓cks, then… │
+│ ‖ Limit bl┃Title: Choose a cache layout                                                                  ┃ait for t… │
+│ ▲ Doctor  ┃Project: proj-a                                                                               ┃l, then r… │
+│ why An Opt┃Waiting: not reported                                                                         ┃1) cache … │
+├─ Running n┃Label: needs-decision                                                                         ┃┬──────────┤
+│ STATUS    ┃                                                                                              ┃│ NOTE     │
+├───────────┃An Options block asks for a decision: 3 options, one recommended.                             ┃┴──────────┤
+│ ✕ lost    ┃                                                                                              ┃  weekly   │
+│ ● running ┃a coordinator reads it                                                                        ┃  daily    │
+│ ● running ┃1) cache on disk                                                                              ┃ The tick… │
+│ ✕ failed  ┃2) cache in memory ★ recommended                                                              ┃           │
+│           ┃3) no cache                                                                                   ┃           │
+│           ┃d) Discuss it                                                                                 ┃.          │
+└─ ○ 1 ended┃o) My own answer                                                                              ┃───────────┘
+            ┃Send answer on repo-a#38 "x"? Enter send, Esc back                                            ┃
+            ┃Ticket URL: https://example.com/repo-a/38                                                     ┃
+            ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38                                                ┃
+            ┃                                                                                              ┃
+            ┗ Enter send  Esc back  y yank  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+
+
+
+
+
+                                                                                         ┌─────────────────────────────┐
+                                                                                         │failed, draft kept (exit 3)  │
+                                                                                         └─────────────────────────────┘
+
+q quit Tab panes a agents j/k move Enter details y yank / search : command ? help
