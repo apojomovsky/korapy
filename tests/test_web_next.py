@@ -98,6 +98,17 @@ class NextCase(unittest.TestCase):
 
 
 class NextAssetTable(unittest.TestCase):
+    def test_next_files_match_the_served_table(self):
+        # NEXT_FILES hand-duplicates the production allowlist: a file
+        # added to webui but missing here would leave every loop over
+        # NEXT_FILES green while shipping unpinned (un-404'd,
+        # un-typed, un-clock-checked, un-storage-guarded). Exact
+        # equality fails closed in both directions instead.
+        assets = webui.load_assets()
+        next_keys = {k for k in assets if k in ("/", "/next") or k.startswith("/ui/next/")}
+        want = {"/", "/next"} | {f"/ui/next/{name}" for name in NEXT_FILES if name != "index.html"}
+        self.assertEqual(next_keys, want)
+
     def test_every_expected_file_loads_non_empty_utf8(self):
         assets = webui.load_assets()
         want = ["/next"] + [f"/ui/next/{name}" for name in NEXT_FILES if name != "index.html"]
