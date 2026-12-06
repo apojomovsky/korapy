@@ -175,6 +175,18 @@ def _result_kind(outcome):
     return RESULT
 
 
+#: Tool-name prefix of the result tools whose `text` carries a
+#: subagent verdict blob: only those bodies read the short status
+#: summary below, so every other tool keeps today's rendering and
+#: no real output is ever hidden behind a summary.
+_SUBAGENT_TOOL_PREFIX = "subagent"
+
+
+def _is_subagent_tool(tool):
+    """Whether `tool` names a subagent result tool (pure)."""
+    return isinstance(tool, str) and tool.startswith(_SUBAGENT_TOOL_PREFIX)
+
+
 #: Result-body keys naming the short human status of a JSON result
 #: body, in lookup order: a subagent verdict blob carries its status
 #: under one of these, so the peek reads the status (`accepted`)
@@ -244,19 +256,35 @@ def _json_summary(value):
     return None
 
 
-def _result_body(payload):
+def _plain_rows(text):
+    """One capped row per non-blank line of `text` (pure)."""
+    rows = []
+    for raw in text.splitlines():
+        one = _one_line(raw)
+        if one:
+            rows.append(one)
+    return rows
+
+
+def _result_body(payload, tool):
     """Readable output rows for one `tool.result` payload (pure).
 
-    Plain text bodies read line by line, as before. A body that parses
-    as a JSON object or array never reads raw: an object carrying the
-    full wrapper key set keeps today's lines, while any other JSON
-    body reads its short status summary (`accepted, count 2`), or
-    nothing when it names neither a status nor a count, so the
-    `-> tool | outcome` head stands alone instead of raw JSON.
+    Plain text bodies read line by line, as before, and so does any
+    body from a tool outside the subagent family: only a subagent
+    verdict blob reads the short status summary, so other tools keep
+    today's rendering and none of their output is hidden. A subagent
+    body that parses as a JSON object or array never reads raw: an
+    object carrying the full wrapper key set keeps today's lines,
+    while any other JSON body reads its short status summary
+    (`accepted, count 2`), or nothing when it names neither a status
+    nor a count, so the `-> tool | outcome` head stands alone
+    instead of raw JSON.
     """
     text = payload.get("text")
     if not isinstance(text, str):
         return []
+    if not _is_subagent_tool(tool):
+        return _plain_rows(text)
     try:
         body = json.loads(text)
     except ValueError:
@@ -293,10 +321,11 @@ def _result_kinds(payload):
     tail shows, so the two agree; each non-blank output line follows
     as its own row, so the peek can fold them under the summary with
     a `+N lines` marker and unfold them in full elsewhere. A JSON
-    object or array body never reads raw: it reads its short status
-    summary (`_result_body`), or nothing when it names neither a
-    status nor a count. A record without `correlation_facts` is not a
-    result yet and shows nothing.
+    object or array body from a subagent result tool never reads
+    raw: it reads its short status summary (`_result_body`), or
+    nothing when it names neither a status nor a count; any other
+    tool keeps today's line-by-line rendering. A record without
+    `correlation_facts` is not a result yet and shows nothing.
     """
     facts = _dict(payload.get("correlation_facts"))
     if not facts:
@@ -304,7 +333,7 @@ def _result_kinds(payload):
     tool = facts.get("tool_name") or "tool"
     outcome = facts.get("outcome") or UNKNOWN
     head = (_result_kind(facts.get("outcome")), _one_line(f"-> {tool} | {outcome}"))
-    return [head] + [(head[0], line) for line in _result_body(payload)]
+    return [head] + [(head[0], line) for line in _result_body(payload, tool)]
 
 
 def _kinds_muse(entry):

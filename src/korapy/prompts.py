@@ -428,6 +428,17 @@ def _legacy_role(ticket, *, on_error="strict"):
     return role
 
 
+def legacy_role_strict(ticket):
+    """The role a legacy ticket root was launched with, or raise.
+
+    The strict read of the one role record: a missing record reads as
+    worker, while a damaged record raises a usage error. The peek's
+    live-session pick uses this, so it agrees with `newest_session`
+    on which legacy dir belongs to which role.
+    """
+    return _legacy_role(ticket, on_error="strict")
+
+
 def _role_leaves(ticket):
     """`[Session]` for each generation dir holding a session, oldest first."""
     try:
@@ -492,6 +503,6 @@ def newest_session(repo, number, role=None, env=None, root=None):
         return best.path
     if not legacy:
         return None
-    if _legacy_role(ticket, on_error="strict") != want:
+    if legacy_role_strict(ticket) != want:
         return None
     return ticket

@@ -206,16 +206,19 @@ def _live_session(repo, number, role=None, env=None, root=None):
     """The session dir holding the newest activity of one ticket and role, or None.
 
     Every same-role session (role generation dirs, plus the legacy
-    ticket root when its recorded role matches, checked strictly like
-    `prompts.newest_session`, the one role-record resolver) resolves
-    its activity file through its recorded runtime's adapter, the one
-    activity resolver; the newest file by modification time wins, so
-    the peek follows the session the live unit is writing, whichever
-    directory holds it. Generation order is only the tie-break (then
-    the path), so the pick stays deterministic. Sessions with an
-    unknown adapter, no activity file, or an unreadable file are
-    skipped; None when no session has activity or the ticket name is
-    bad. Read-only: no writes, no quota ledger, no network.
+    ticket root when its recorded role matches, checked through
+    `prompts.legacy_role_strict`, the one role-record resolver)
+    resolves its activity file through its recorded runtime's
+    adapter, the one activity resolver; the newest file by
+    modification time wins, so the peek follows the session the live
+    unit is writing, whichever directory holds it. Generation order
+    is only the tie-break (then the path), so the pick stays
+    deterministic. This differs from `prompts.newest_session` (which
+    `korapy tail` uses): generation order there, activity time here.
+    Sessions with an unknown adapter, no activity file, or an
+    unreadable file are skipped; None when no session has activity
+    or the ticket name is bad. Read-only: no writes, no quota
+    ledger, no network.
     """
     want = str(role or "") or prompts.DEFAULT_ROLE
     try:
@@ -230,7 +233,7 @@ def _live_session(repo, number, role=None, env=None, root=None):
     for session in sessions:
         if session.path == ticket:
             try:
-                if prompts._legacy_role(ticket, on_error="strict") != want:
+                if prompts.legacy_role_strict(ticket) != want:
                     continue
             except Exception:  # noqa: BLE001 - a damaged role record skips, never crashes
                 continue

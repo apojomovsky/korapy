@@ -516,6 +516,26 @@ class SubagentResults(unittest.TestCase):
         self.assertEqual(kinds, [(tail.RESULT, "-> subagent_spawn | success")])
         self.assertNoBraces(kinds)
 
+    def test_other_tools_keep_their_json_bodies_today(self):
+        text = json.dumps({"note": "all good"})
+        kinds = tail.render_kinds(self.result(text, tool_name="read"))
+        self.assertEqual(
+            kinds,
+            [(tail.RESULT, "-> read | success"), (tail.RESULT, text)],
+        )
+
+    def test_other_tools_keep_json_lines_inside_plain_output(self):
+        blob = json.dumps({"status": "accepted"})
+        kinds = tail.render_kinds(self.result("done\n" + blob, tool_name="read"))
+        self.assertEqual(
+            kinds,
+            [
+                (tail.RESULT, "-> read | success"),
+                (tail.RESULT, "done"),
+                (tail.RESULT, blob),
+            ],
+        )
+
     def test_a_verdict_list_reads_joined(self):
         kinds = tail.render_kinds(self.result(json.dumps({"verdict": ["big", "small"]})))
         self.assertEqual(

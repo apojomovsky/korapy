@@ -795,6 +795,27 @@ class PeekLiveSession(unittest.TestCase):
             "top run",
         )
 
+    def test_a_session_with_an_unknown_runtime_still_reads_the_healthy_one(self):
+        healthy = self.leaf("worker-0")
+        self.write_log(
+            healthy, muse_line("run.output.delta", {"text": "healthy run"}) + "\n", self.OLD
+        )
+        bogus = self.leaf("worker-1", runtime="bogus")
+        self.write_log(bogus, muse_line("run.output.delta", {"text": "bogus run"}) + "\n", self.NEW)
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["healthy run"])
+
+    def test_a_session_without_an_activity_file_still_reads_the_healthy_one(self):
+        healthy = self.leaf("worker-0")
+        self.write_log(
+            healthy, muse_line("run.output.delta", {"text": "healthy run"}) + "\n", self.OLD
+        )
+        self.leaf("worker-1")
+        got = peek.peek_for_ticket("app", 7, root=self.root)
+        self.assertEqual(got["state"], "ready")
+        self.assertEqual([row["text"] for row in got["lines"]], ["healthy run"])
+
     def test_the_fixture_reads_a_status_never_raw_json(self):
         import shutil
 
