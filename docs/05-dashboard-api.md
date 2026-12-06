@@ -245,7 +245,10 @@ the snapshot only summarizes:
   pull discovery, checks) are still filling in the background: a
   cold first view answers instantly from local sources with those
   steps `unknown` instead of blocking, and the next poll answers
-  warm. Agent ids render as `worker N` and `reviewer rN`; no unit
+  warm. While pull discovery is still unknown, the review, fixes
+  and approved steps that depend on it also read `unknown` rather
+  than a confident `skipped`. Agent ids render as `worker N` and
+  `reviewer rN`; no unit
   name, session path, claim host, absolute path or user name ever
   reaches the wire. Every string goes through the shared
   external-text cleaner, capped at a word boundary with an ellipsis,

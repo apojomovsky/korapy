@@ -14,6 +14,7 @@ loopback, no real state dirs.
 import copy
 import http.client
 import json
+import math
 import re
 import sys
 import unittest
@@ -402,6 +403,49 @@ class SlotsSentence(unittest.TestCase):
             self.assertIsNone(doc["slots"]["so_what"], params)
 
 
+def js_number_or_null(value):
+    """The `numberOrNull` twin in `next/app.js`, transliterated.
+
+    Bools are never numbers and only finite numbers pass, exactly like
+    the shipped body. `test_reserved_share_body_is_pinned` fails on any
+    edit to the shipped bodies, which is the signal to update this
+    mirror and re-check the matrix below.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def js_reserved_share(charged, total):
+    """The `reservedShare` twin in `next/app.js`, transliterated.
+
+    Mirrors the literal pinned in `test_reserved_share_body_is_pinned`
+    line for line: finite non-negative part over a positive whole, else
+    no share. The CPU call site's `ncpu * 1000` scaling passes back
+    through this same null check in the shipped code, so the mirror
+    takes the already-scaled whole exactly like the shipped call does.
+    """
+    part = js_number_or_null(charged)
+    whole = js_number_or_null(total)
+    if part is None or whole is None or whole <= 0 or part < 0:
+        return None
+    return (part / whole) * 100
+
+
+def js_tick_drawable(cpu_m, ncpu, memory_mb, mem_total_mb):
+    """Whether either bar draws a tick per the shipped slots card.
+
+    Transliterates the two `reservedShare` call sites in
+    `renderSlotsCard`: the CPU whole is the sanitized `ncpu` scaled to
+    millicores (null when `ncpu` is not a number), the memory whole is
+    the sanitized total.
+    """
+    ncpu_sane = js_number_or_null(ncpu)
+    cpu_tick = js_reserved_share(cpu_m, None if ncpu_sane is None else ncpu_sane * 1000)
+    mem_tick = js_reserved_share(memory_mb, js_number_or_null(mem_total_mb))
+    return cpu_tick is not None or mem_tick is not None
+
+
 class ReservedTickAgreement(unittest.TestCase):
     """The reserved-share tick predicate lives twice, so the twins must agree.
 
@@ -409,7 +453,42 @@ class ReservedTickAgreement(unittest.TestCase):
     suffix while `reservedShare` in `next/app.js` drives whether each bar
     draws its tick. The sentence promises a tick exactly when a bar draws
     one: finite non-negative shares over a positive total on either bar.
+    Both predicates run every row of one shared matrix, so a later edit
+    that re-guards, caps or rescales one twin only fails here even when
+    the pinned substrings survive.
     """
+
+    #: One shared matrix for both twins: each row is
+    #: `(cpu_m, ncpu, memory_mb, mem_total_mb, drawable)`. The
+    #: over-committed row is the ticket's own divergence example: the
+    #: share runs past 100% and both sides still draw today, so a
+    #: one-sided cap (`part > whole` on either side only) fails here.
+    MATRIX = (
+        (1600, 4, 1000, 7812.5, True),
+        (1600, 4, None, 7812.5, True),
+        (None, 4, 1000, 7812.5, True),
+        (-5, 4, 1000, 7812.5, True),
+        (1600, 0, 1000, 7812.5, True),
+        (float("inf"), 4, 1000, 7812.5, True),
+        (True, 4, 1000, 7812.5, True),
+        (0, 4, 0, 7812.5, True),
+        (5000, 4, None, 7812.5, True),
+        (None, 4, 1000, 0, False),
+        (1600, 0, 1000, 0, False),
+        (1600, 0, None, 7812.5, False),
+        (1600, None, None, 7812.5, False),
+        (None, 4, None, 7812.5, False),
+        (-5, 4, None, 7812.5, False),
+        (None, 4, -5, 7812.5, False),
+        (-5, 4, -5, 7812.5, False),
+        (float("nan"), 4, float("nan"), 7812.5, False),
+        ("5", 4, None, None, False),
+        (None, 4, 1000, None, False),
+        (1600, True, None, 7812.5, False),
+        (1600, -4, None, 7812.5, False),
+        (1600, "4", None, 7812.5, False),
+        (float("nan"), 4, 1000, 7812.5, True),
+    )
 
     def drawable(self, cpu=None, ncpu=4, mem=None, total=7812.5):
         return limits._tick_drawable(
@@ -420,30 +499,21 @@ class ReservedTickAgreement(unittest.TestCase):
         )
 
     def test_tick_draws_when_either_bar_has_a_share(self):
-        self.assertTrue(self.drawable(cpu=1600, mem=1000))
-        self.assertTrue(self.drawable(cpu=1600, mem=None))
-        self.assertTrue(self.drawable(cpu=None, mem=1000))
-        self.assertTrue(self.drawable(cpu=-5, mem=1000))
-        self.assertTrue(self.drawable(cpu=1600, ncpu=0, mem=1000))
-        self.assertTrue(self.drawable(cpu=float("inf"), mem=1000))
-        self.assertTrue(self.drawable(cpu=True, mem=1000))
+        for cpu, ncpu, mem, total, expected in self.MATRIX:
+            if expected:
+                self.assertTrue(self.drawable(cpu, ncpu, mem, total), (cpu, ncpu, mem, total))
 
     def test_tick_drops_without_a_share_on_both_bars(self):
-        self.assertFalse(self.drawable(cpu=None, mem=1000, total=0))
-        self.assertFalse(self.drawable(cpu=1600, ncpu=0, mem=1000, total=0))
-        self.assertFalse(self.drawable(cpu=1600, ncpu=0, mem=None))
-        self.assertFalse(self.drawable(cpu=1600, ncpu=None, mem=None))
-        self.assertFalse(self.drawable(cpu=None, mem=None))
-        self.assertFalse(self.drawable(cpu=-5, mem=None))
-        self.assertFalse(self.drawable(cpu=None, mem=-5))
-        self.assertFalse(self.drawable(cpu=-5, mem=-5))
-        self.assertFalse(self.drawable(cpu=float("nan"), mem=float("nan")))
-        self.assertFalse(self.drawable(cpu="5", mem=None, total=None))
-        self.assertFalse(self.drawable(cpu=None, mem=1000, total=None))
-        self.assertFalse(self.drawable(cpu=1600, ncpu=True, mem=None))
+        for cpu, ncpu, mem, total, expected in self.MATRIX:
+            if not expected:
+                self.assertFalse(self.drawable(cpu, ncpu, mem, total), (cpu, ncpu, mem, total))
 
-    def test_zero_shares_still_draw(self):
-        self.assertTrue(self.drawable(cpu=0, mem=0))
+    def test_js_twin_agrees_over_the_shared_matrix(self):
+        for cpu, ncpu, mem, total, expected in self.MATRIX:
+            row = (cpu, ncpu, mem, total)
+            twin = js_tick_drawable(cpu, ncpu, mem, total)
+            self.assertEqual(twin, expected, row)
+            self.assertEqual(self.drawable(cpu, ncpu, mem, total), twin, row)
 
     def test_unshaped_resources_draw_no_tick(self):
         for resources in (
@@ -1134,8 +1204,8 @@ class LimitsViewSource(unittest.TestCase):
         names = " ".join(imports)
         for helper in ("formatBytes", "formatCountdown", "formatClock"):
             self.assertIn(helper, names, helper)
-        # Stamped ages read through the pane's age words, never a
-        # second wording: one age resolver in the shell.
+        # The stamped lines read through the pane's age words (stampAgo),
+        # never the retired formatAge import.
         self.assertNotIn("formatAge", names)
         agent = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\./agent\.js"', app)
         self.assertTrue(agent, "app.js imports from ./agent.js")
