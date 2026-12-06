@@ -14,7 +14,6 @@ loopback, no real state dirs.
 import copy
 import http.client
 import json
-import math
 import re
 import sys
 import unittest
@@ -403,66 +402,27 @@ class SlotsSentence(unittest.TestCase):
             self.assertIsNone(doc["slots"]["so_what"], params)
 
 
-def js_number_or_null(value):
-    """The `numberOrNull` twin in `next/app.js`, transliterated.
-
-    Bools are never numbers and only finite numbers pass, exactly like
-    the shipped body. The shared matrix below is the signal: an edit
-    to the shipped body that changes a sanitized value fails the twin
-    agreement test, which is the cue to update this mirror.
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return value if math.isfinite(value) else None
-
-
-def js_reserved_share(charged, total):
-    """The retired `reservedShare` share math, mirrored.
-
-    Mirrors the historical JS semantics now owned by
-    `limits._reserved_share`: a finite non-negative part over a
-    positive whole, else no share. The CPU millicore scaling
-    (`ncpu * 1000`) now lives in `limits._slot_ticks`, so the mirror
-    takes the already-scaled whole exactly like that helper passes it.
-    """
-    part = js_number_or_null(charged)
-    whole = js_number_or_null(total)
-    if part is None or whole is None or whole <= 0 or part < 0:
-        return None
-    return (part / whole) * 100
-
-
-def js_tick_drawable(cpu_m, ncpu, memory_mb, mem_total_mb):
-    """Whether either bar draws a tick per the payload slots ticks.
-
-    Mirrors the historical JS semantics now owned by
-    `limits._slot_ticks` (built on `limits._reserved_share`): the CPU
-    whole is the sanitized `ncpu` scaled to millicores (null when
-    `ncpu` is not a number), the memory whole is the sanitized total.
-    """
-    ncpu_sane = js_number_or_null(ncpu)
-    cpu_tick = js_reserved_share(cpu_m, None if ncpu_sane is None else ncpu_sane * 1000)
-    mem_tick = js_reserved_share(memory_mb, js_number_or_null(mem_total_mb))
-    return cpu_tick is not None or mem_tick is not None
-
-
 class ReservedTickAgreement(unittest.TestCase):
-    """The reserved-share tick math lives in the payload, so the twins must agree.
+    """The one tick resolver feeds the sentence, the payload and the bars.
 
-    `_tick_drawable` in `korapy.limits` drives the slots sentence's tick
-    suffix while `_slot_ticks` (built on `_reserved_share`) serves the
-    per-bar payload ticks the slots card draws. The sentence promises a
-    tick exactly when a bar draws one: finite non-negative shares over
-    a positive total on either bar. Both sides run every row of one
-    shared matrix, so a later edit that re-guards, caps or rescales one
-    side only fails here even when the pinned substrings survive.
+    `_slot_ticks` in `korapy.limits` is the single resolver: the slots
+    sentence's tick suffix, the `cpu_tick`/`mem_tick` payload fields and
+    (through the payload) each bar's tick all read it. The sentence
+    promises a tick exactly when a bar draws one: finite non-negative
+    shares over a positive total on either bar. Every row of one shared
+    matrix runs through the drawable predicate and the payload ticks,
+    so a later edit that re-guards, caps or rescales one reader only
+    fails here.
     """
 
-    #: One shared matrix for both twins: each row is
+    #: One shared matrix for the resolver and its readers: each row is
     #: `(cpu_m, ncpu, memory_mb, mem_total_mb, drawable)`. The
     #: over-committed row is the ticket's own divergence example: the
-    #: share runs past 100% and both sides still draw today, so a
-    #: one-sided cap (`part > whole` on either side only) fails here.
+    #: share runs past 100% and the resolver still draws, so a
+    #: one-sided cap (`part > whole` on one reader only) fails here.
+    #: The overflow row pins scale-then-validate: `ncpu * 1000`
+    #: overflows to infinity, which reads as no whole and draws no
+    #: tick even though the raw `ncpu` is positive.
     MATRIX = (
         (1600, 4, 1000, 7812.5, True),
         (1600, 4, None, 7812.5, True),
@@ -488,6 +448,7 @@ class ReservedTickAgreement(unittest.TestCase):
         (1600, -4, None, 7812.5, False),
         (1600, "4", None, 7812.5, False),
         (float("nan"), 4, 1000, 7812.5, True),
+        (1600, 1e308, None, 7812.5, False),
     )
 
     def drawable(self, cpu=None, ncpu=4, mem=None, total=7812.5):
@@ -508,24 +469,18 @@ class ReservedTickAgreement(unittest.TestCase):
             if not expected:
                 self.assertFalse(self.drawable(cpu, ncpu, mem, total), (cpu, ncpu, mem, total))
 
-    def test_js_twin_agrees_over_the_shared_matrix(self):
+    def test_payload_ticks_agree_over_the_shared_matrix(self):
         for cpu, ncpu, mem, total, expected in self.MATRIX:
             row = (cpu, ncpu, mem, total)
-            twin = js_tick_drawable(cpu, ncpu, mem, total)
-            self.assertEqual(twin, expected, row)
-            self.assertEqual(self.drawable(cpu, ncpu, mem, total), twin, row)
-
-    def test_twins_document_payload_ownership(self):
-        for doc in (
-            js_reserved_share.__doc__ or "",
-            js_tick_drawable.__doc__ or "",
-            ReservedTickAgreement.__doc__ or "",
-        ):
-            self.assertNotIn("renderSlotsCard", doc)
-            self.assertNotIn("call site", doc)
-            self.assertIn("_slot_ticks", doc)
-            self.assertIn("_reserved_share", doc)
-        self.assertNotIn("test_reserved_share_body_is_pinned", js_number_or_null.__doc__ or "")
+            ticks = limits._slot_ticks(
+                {
+                    "pressure": {"ncpu": ncpu, "mem_total_mb": total},
+                    "charged": {"cpu_m": cpu, "memory_mb": mem},
+                }
+            )
+            drawable = ticks["cpu"] is not None or ticks["memory"] is not None
+            self.assertEqual(drawable, expected, row)
+            self.assertEqual(self.drawable(cpu, ncpu, mem, total), drawable, row)
 
     def test_unshaped_resources_draw_no_tick(self):
         for resources in (

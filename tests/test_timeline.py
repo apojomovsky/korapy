@@ -2389,6 +2389,39 @@ class AssembleColdCache(unittest.TestCase):
         self.assertEqual(warm_steps["checks"]["state"], "done")
         self.assertEqual(warm_steps["merged"]["state"], "done")
 
+    def test_warm_closed_never_pulled_reads_skipped(self):
+        closed_store = {
+            "issue": {"title": "Fix the thing", "state": "closed", "updated_at": T7},
+            "pulls": [],
+            "claim": None,
+        }
+        found = timeline.assemble_bundle(
+            "app",
+            7,
+            now=NOW,
+            **cold_params(
+                store=lambda tracker_repo, number: closed_store,
+                tracker=lambda tracker_repo, number: {
+                    "title": "Fix the thing",
+                    "state": "closed",
+                    "created_at": T,
+                },
+                pulls=lambda tracker_repo, number, stored: {},
+                forge=lambda tracker_repo, number: (_ for _ in ()).throw(
+                    AssertionError("no pull, no forge read")
+                ),
+                wait_for_forge=True,
+            ),
+        )
+        self.assertFalse(found["partial"])
+        self.assertEqual(found["pull"], {})
+        doc = timeline.build_timeline(found, NOW)
+        check_shape(self, doc)
+        steps = main_steps(doc)
+        for key in ("pull", "review", "fixes", "approved"):
+            with self.subTest(step=key):
+                self.assertEqual(steps[key]["state"], "skipped", key)
+
     def test_tracker_only_known_answers_partial(self):
         seen = []
         params = cold_params(
