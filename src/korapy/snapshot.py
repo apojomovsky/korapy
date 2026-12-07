@@ -1437,7 +1437,7 @@ def collect_holds_view(resolved, repo_maps):
     prefixes = {}
     if registered:
         try:
-            configs = repomaps.area_configs_for(registered)
+            configs, _area_errors = repomaps.area_configs_for(registered)
         except Exception:  # noqa: BLE001 - without prefixes no row holds an area
             configs = {}
         for name, triple in (configs or {}).items():

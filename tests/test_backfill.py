@@ -519,7 +519,15 @@ class OneResolverAgreementTest(unittest.TestCase):
                         mock.patch.object(
                             why.drive,
                             "backfill_ticket_context",
-                            lambda **_: ("p", {"p": 3}, 0, {"owner/app": True}, {"p": set()}, ""),
+                            lambda **_: (
+                                "p",
+                                {"p": 3},
+                                0,
+                                {"owner/app": True},
+                                {"p": set()},
+                                "",
+                                (1, {}),
+                            ),
                         ),
                         mock.patch("korapy.doctor.load_journal_tail", lambda *a, **k: []),
                     ):
@@ -560,6 +568,43 @@ class EligibilityTest(unittest.TestCase):
         )
         self.assertIn("ci", reason or "")
 
+    def test_a_limit_of_two_with_one_holder_releases(self):
+        ticket = held(7, areas=(("ci",),))
+        reason = backfill.ineligible_reason(
+            ticket,
+            config(),
+            branch_ok={"acme/app": True},
+            claimed_areas=[("ci",)],
+            area_limits={"acme": (2, {}, "area:")},
+        )
+        self.assertIsNone(reason)
+
+    def test_a_limit_of_two_with_two_holders_refuses(self):
+        ticket = held(7, areas=(("ci",),))
+        reason = backfill.ineligible_reason(
+            ticket,
+            config(),
+            branch_ok={"acme/app": True},
+            claimed_areas=[("ci",), ("ci",)],
+            area_limits={"acme": (2, {}, "area:")},
+        )
+        self.assertEqual(
+            reason,
+            "area ci at limit 2 with 2 overlapping claimed or running areas, "
+            "backfill releases nothing",
+        )
+
+    def test_an_override_of_one_holds_under_a_default_of_two(self):
+        ticket = held(7, areas=(("ci",),))
+        reason = backfill.ineligible_reason(
+            ticket,
+            config(),
+            branch_ok={"acme/app": True},
+            claimed_areas=[("ci",)],
+            area_limits={"acme": (2, {"area:ci": 1}, "area:")},
+        )
+        self.assertEqual(reason, "area ci overlaps a claimed or running ticket's areas")
+
     def test_red_branch_is_refused(self):
         ctx = base(branch_ok={"acme/app": False})
         reason = backfill.ineligible_reason(held(7), config(), branch_ok=ctx["branch_ok"])
@@ -598,6 +643,57 @@ class PickTest(unittest.TestCase):
         )
         self.assertEqual([t.number for t in found.picked], [7, 9])
         self.assertTrue(any("area" in reason for _, reason in found.skipped))
+
+    def test_a_limit_of_two_releases_two_then_refuses_the_third(self):
+        tickets = [
+            held(7, areas=(("ci",),), updated_at=1007.0),
+            held(8, areas=(("ci",),), updated_at=1008.0),
+            held(9, areas=(("ci",),), updated_at=1009.0),
+        ]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(),
+            **base(claimed_areas={"acme": []}, area_limits={"acme": (2, {}, "area:")}),
+        )
+        self.assertEqual([t.number for t in found.picked], [7, 8])
+        self.assertEqual(len(found.skipped), 1)
+        self.assertEqual(
+            found.skipped[0][1],
+            "area ci at limit 2 with 2 overlapping claimed or released areas, "
+            "backfill releases nothing",
+        )
+
+    def test_a_limit_of_two_counts_a_live_holder_against_releases(self):
+        tickets = [
+            held(7, areas=(("ci",),), updated_at=1007.0),
+            held(8, areas=(("ci",),), updated_at=1008.0),
+        ]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(),
+            **base(claimed_areas={"acme": [("ci",)]}, area_limits={"acme": (2, {}, "area:")}),
+        )
+        self.assertEqual([t.number for t in found.picked], [7])
+        self.assertEqual(len(found.skipped), 1)
+        self.assertIn("at limit 2", found.skipped[0][1])
+
+    def test_an_errored_project_stays_held(self):
+        tickets = [held(7, areas=(("ci",),))]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(),
+            **base(
+                claimed_areas={"acme": []},
+                area_limits={"acme": (2, {}, "area:")},
+                area_errors={"acme": "drive.area_caps key 'other:ci' names no area"},
+            ),
+        )
+        self.assertEqual(found.picked, ())
+        self.assertEqual(len(found.skipped), 1)
+        self.assertIn("area limits misconfigured", found.skipped[0][1])
 
     def test_max_per_pass_bounds_releases(self):
         tickets = [held(n) for n in (7, 8, 9, 10)]
@@ -1588,7 +1684,7 @@ class RunBackfillTest(unittest.TestCase):
                 tmp,
                 items=items,
                 tracker_factory=lambda repo: FakeTracker(items=[btracker(7)]),
-                area_configs={"acme": ("area:", True, False)},
+                area_configs={"acme": ("area:", True, False, 1, {})},
             )
         self.assertEqual(released, 0)
         self.assertIn("backfill: summary: held=1 released=0", out)
@@ -1744,6 +1840,30 @@ class DecideBackfillTest(unittest.TestCase):
         self.assertEqual(proceeding, {})
         self.assertEqual([t.number for t in found.picked], [7])
 
+    def test_a_limit_of_two_releases_a_held_ticket_with_one_holder(self):
+        found, _, _ = decide(
+            items=[
+                bitem(7, labels=["hold", "priority:low", "area:ci"]),
+                bitem(8, labels=["area:ci"], priority="low", agent="drive-abc-8"),
+            ],
+            area_configs={"acme": ("area:", True, False, 2, {})},
+        )
+        self.assertEqual([t.number for t in found.picked], [7])
+
+    def test_a_limit_of_two_holds_a_held_ticket_with_two_holders(self):
+        found, _, _ = decide(
+            items=[
+                bitem(7, labels=["hold", "priority:low", "area:ci"]),
+                bitem(8, labels=["area:ci"], priority="low", agent="drive-abc-8"),
+                bitem(9, labels=["area:ci"], priority="low", agent="drive-def-9"),
+            ],
+            area_configs={"acme": ("area:", True, False, 2, {})},
+        )
+        self.assertEqual(found.picked, ())
+        reasons = [reason for _, reason in found.skipped]
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("at limit 2", reasons[0])
+
     def test_two_projects_split_free_slots_and_proceeding_rows(self):
         other_item = bitem(8, repo="acme/other", title="Finding 8", body="body 8")
         found, free, proceeding = decide(
@@ -1861,7 +1981,7 @@ class TicketContextTest(unittest.TestCase):
             mock.patch.object(
                 drive,
                 "area_configs_for",
-                lambda _r: area_configs if area_configs is not None else {},
+                lambda _r: (area_configs, {}) if area_configs is not None else ({}, {}),
             ),
         ):
             return drive.backfill_ticket_context(
@@ -1877,23 +1997,46 @@ class TicketContextTest(unittest.TestCase):
 
     def test_context_resolves_free_slots_branch_used_and_areas(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-ctx-") as tmp:
-            project, free, used, branch_ok, claimed, prefix = self.context(
+            project, free, used, branch_ok, claimed, prefix, limits = self.context(
                 tmp,
                 live={("acme", "acme/app", 9)},
                 used=2,
-                area_configs={"acme": ("area:", True, False)},
+                area_configs={"acme": ("area:", True, False, 1, {})},
             )
         self.assertEqual(project, "acme")
         self.assertEqual(free, {"acme": 3})
         self.assertEqual(used, 2)
         self.assertEqual(branch_ok, {"acme/app": True})
-        self.assertEqual(claimed, {"acme": {("ci",)}})
+        self.assertEqual(claimed, {"acme": [("ci",)]})
         self.assertEqual(prefix, "area:")
+        self.assertEqual(limits, (1, {}))
 
     def test_context_without_a_forge_reads_no_branch(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-ctx-") as tmp:
-            _, _, _, branch_ok, _, _ = self.context(tmp, forge=None)
+            _, _, _, branch_ok, _, _, _ = self.context(tmp, forge=None)
         self.assertEqual(branch_ok, {})
+
+    def test_context_raises_on_an_unresolvable_project(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-ctx-") as tmp:
+            path = os.path.join(tmp, "backfill-day.json")
+            with mock.patch.object(
+                drive,
+                "area_configs_for",
+                lambda _registered: ({}, {"acme": "drive.area_caps key 'other:ci' names no area"}),
+            ):
+                with self.assertRaises(ValueError):
+                    drive.backfill_ticket_context(
+                        registered=[],
+                        repo_map={"acme": {"app": "acme/app"}},
+                        driven={"acme": ["acme/app"]},
+                        repo="acme/app",
+                        rows=[bitem(7)],
+                        forge=None,
+                        day_path=path,
+                        today="2026-12-03",
+                    )
 
     def test_context_raises_without_a_driving_project(self):
         with tempfile.TemporaryDirectory(prefix="korapy-backfill-ctx-") as tmp:

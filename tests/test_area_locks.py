@@ -1061,7 +1061,7 @@ class AreaDoctorTest(unittest.TestCase):
             mock.patch.object(
                 repomaps,
                 "area_configs_for",
-                return_value={"blue": ("area:", True, False, 1, {})},
+                return_value=({"blue": ("area:", True, False, 1, {})}, {}),
             )
         )
         self.enterContext(mock.patch.object(doctor.settings, "repo_names", return_value=[]))

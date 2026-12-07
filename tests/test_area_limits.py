@@ -56,8 +56,9 @@ class AreaCapSettingsTest(unittest.TestCase):
     def test_a_project_setting_neither_reads_the_defaults(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-defaults-"))
         project = area_project(tmp)
-        configs = drive.area_configs_for([project])
+        configs, errors = drive.area_configs_for([project])
         self.assertEqual(configs, {"blue": ("area:", True, False, 1, {})})
+        self.assertEqual(errors, {})
 
 
 class AreaCapsLayerTest(unittest.TestCase):
@@ -390,6 +391,43 @@ class DrainBlockTest(unittest.TestCase):
         )
         self.assertEqual(hit, ("ci", "app#12", "high"))
 
+    def test_an_untagged_candidate_drains_behind_a_low_waiter(self):
+        candidate = row(number=13, labels=["area:ci"], priority="")
+        hit = eligibility.drain_block(
+            eligibility.area_paths(["area:ci"], prefix="area:"),
+            candidate.priority,
+            [self.waiter(12, "low")],
+        )
+        self.assertEqual(hit, ("ci", "app#12", "low"))
+
+    def test_a_backlog_waiter_drains_an_untagged_candidate(self):
+        candidate = row(number=13, labels=["area:ci"], priority="")
+        hit = eligibility.drain_block(
+            eligibility.area_paths(["area:ci"], prefix="area:"),
+            candidate.priority,
+            [self.waiter(12, "backlog")],
+        )
+        self.assertEqual(hit, ("ci", "app#12", "backlog"))
+
+    def test_a_backlog_candidate_drains_behind_a_low_waiter(self):
+        candidate = row(number=13, labels=["area:ci"], priority="backlog")
+        hit = eligibility.drain_block(
+            eligibility.area_paths(["area:ci"], prefix="area:"),
+            candidate.priority,
+            [self.waiter(12, "low")],
+        )
+        self.assertEqual(hit, ("ci", "app#12", "low"))
+
+    def test_an_untagged_waiter_drains_nothing(self):
+        candidate = row(number=13, labels=["area:ci"], priority="low")
+        self.assertIsNone(
+            eligibility.drain_block(
+                eligibility.area_paths(["area:ci"], prefix="area:"),
+                candidate.priority,
+                [self.waiter(12, "")],
+            )
+        )
+
 
 def gate_all(items, project, wants, area_configs, driven_repos=("app",)):
     out = io.StringIO()
@@ -526,6 +564,41 @@ class DrainPassTest(unittest.TestCase):
         self.assertEqual(by_number[12].verdict, "start")
         self.assertEqual(by_number[13].verdict, "start")
 
+    def test_a_drained_ticket_does_not_drain_a_roomy_second_area(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-contended-"))
+        project = area_project(tmp)
+        items = [
+            board_item("app", 10, labels=["area:ci"], agent="drive-aaa", priority="normal"),
+            board_item("app", 12, labels=["area:ci:suite"], priority="high"),
+            board_item("app", 13, labels=["area:ci", "area:docs"], priority="low"),
+            board_item("app", 14, labels=["area:docs"], priority=""),
+        ]
+        gated = gate_all(
+            items,
+            project,
+            [("app", 12, "start"), ("app", 13, "start"), ("app", 14, "start")],
+            {"blue": ("area:", True, False, 1, {})},
+        )
+        by_number = {entry.number: entry for entry in gated}
+        self.assertEqual(
+            (by_number[12].verdict, by_number[12].code),
+            ("skip", "area"),
+        )
+        self.assertEqual(
+            by_number[12].reason,
+            "app#12: area `ci:suite` held by app#10 (agent `drive-aaa`), start refused",
+        )
+        self.assertEqual(
+            (by_number[13].verdict, by_number[13].code),
+            ("skip", "area"),
+        )
+        self.assertEqual(
+            by_number[13].reason,
+            "app#13: area `ci` drains to app#12 (priority `high` waiting), start refused",
+        )
+        self.assertEqual(by_number[14].verdict, "start")
+        self.assertEqual(by_number[14].reason, "app#14: unclaimed, fresh start")
+
 
 class InPassLimitTest(unittest.TestCase):
     def setUp(self):
@@ -608,6 +681,61 @@ class InPassLimitTest(unittest.TestCase):
         )
         self.assertEqual(launcher.calls, [])
 
+    def test_a_limit_refusal_carries_the_milestone_suffix(self):
+        store = stored(self.db, [("app", 12, "open"), ("app", 34, "open"), ("app", 56, "open")])
+        self.addCleanup(store.close)
+        labels = ("area:ci",)
+        area_rows = {
+            ("blue", "app", 12): row(number=12, labels=labels),
+            ("blue", "app", 34): row(number=34, labels=labels),
+            ("blue", "app", 56): row(number=56, labels=labels),
+        }
+        rows, started, _ = self.claim_loop(
+            store,
+            [gated_start(number=12), gated_start(number=34), gated_start(number=56)],
+            area_rows,
+            launcher=FakeLauncher(),
+            milestone_projects={"blue"},
+        )
+        self.assertEqual(started, 2)
+        self.assertEqual(
+            rows[2].reason,
+            "app#56: area `ci` at limit 2 (held by app#12, app#34), start refused; milestone none",
+        )
+
+    def test_a_drain_refusal_carries_the_milestone_suffix(self):
+        store = stored(self.db, [("app", 12, "open"), ("app", 13, "open")])
+        self.addCleanup(store.close)
+        hold_rows = {
+            ("blue", "app", 10): row(number=10, labels=("area:ci",), agent="drive-aaa"),
+            ("blue", "app", 11): row(number=11, labels=("area:ci",), agent="drive-bbb"),
+            ("blue", "app", 12): row(number=12, labels=("area:ci",), priority="high"),
+            ("blue", "app", 13): row(number=13, labels=("area:ci",), priority="low"),
+        }
+        refused_high = drive.Gated(
+            project="blue",
+            repo="app",
+            number=12,
+            kind="start",
+            verdict="skip",
+            reason=("app#12: area `ci` at limit 2 (held by app#10, app#11), start refused"),
+            code="area",
+        )
+        rows, started, _ = self.claim_loop(
+            store,
+            [refused_high, gated_start(number=13)],
+            hold_rows,
+            launcher=FakeLauncher(),
+            milestone_projects={"blue"},
+        )
+        by_number = {entry.number: entry for entry in rows}
+        self.assertEqual(started, 0)
+        self.assertEqual(
+            by_number[13].reason,
+            "app#13: area `ci` drains to app#12 (priority `high` waiting), start refused"
+            "; milestone none",
+        )
+
 
 class AreaConfigsValidationTest(unittest.TestCase):
     def project_with(self, tmp, body):
@@ -617,35 +745,45 @@ class AreaConfigsValidationTest(unittest.TestCase):
         os.makedirs(root, exist_ok=True)
         with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
             handle.write(body)
+        policy_path = os.path.join(tmp, "blue.py")
+        with open(policy_path, "w", encoding="utf-8") as handle:
+            handle.write(policy_source([("app", 12, "start")]))
         return projects_mod.Project(
             name="blue",
             unit_prefix="blue-agent-",
             root=root,
-            eligibility=None,
+            eligibility=policy_path + ":eligible",
         )
 
-    def test_a_malformed_area_key_is_a_configuration_error(self):
+    def test_a_malformed_area_key_is_a_per_project_error(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-badkey-"))
         project = self.project_with(
             tmp, '[drive]\narea_prefix = "area:"\n[drive.area_caps]\n"area::x" = 1\n'
         )
-        with self.assertRaises(settings.SettingsError):
-            drive.area_configs_for([project])
+        configs, errors = drive.area_configs_for([project])
+        self.assertEqual(configs, {})
+        self.assertEqual(list(errors), ["blue"])
+        self.assertIn("area::x", errors["blue"])
 
-    def test_a_key_outside_the_prefix_is_a_configuration_error(self):
+    def test_a_key_outside_the_prefix_is_a_per_project_error(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-badkey-"))
         project = self.project_with(
             tmp, '[drive]\narea_prefix = "area:"\n[drive.area_caps]\n"other:ci" = 1\n'
         )
-        with self.assertRaises(settings.SettingsError):
-            drive.area_configs_for([project])
+        configs, errors = drive.area_configs_for([project])
+        self.assertEqual(configs, {})
+        self.assertEqual(list(errors), ["blue"])
+        self.assertIn("other:ci", errors["blue"])
 
-    def test_caps_without_a_prefix_read_as_no_limits(self):
+    def test_caps_without_a_prefix_are_a_per_project_error(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-noprefix-"))
         project = self.project_with(tmp, '[drive.area_caps]\n"area:ci" = 1\n')
-        self.assertEqual(drive.area_configs_for([project]), {"blue": ("", True, False, 1, {})})
+        configs, errors = drive.area_configs_for([project])
+        self.assertEqual(configs, {})
+        self.assertEqual(list(errors), ["blue"])
+        self.assertIn("drive.area_caps", errors["blue"])
 
-    def test_a_bad_key_reports_a_problem_instead_of_raising_in_the_pass(self):
+    def test_a_bad_key_fails_its_project_closed_in_the_pass(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-badkey-"))
         project = self.project_with(
             tmp, '[drive]\narea_prefix = "area:"\n[drive.area_caps]\n"other:ci" = 1\n'
@@ -668,10 +806,191 @@ class AreaConfigsValidationTest(unittest.TestCase):
             driven={"blue": frozenset({"app"})},
             area_configs=None,
         )
-        self.assertEqual(gated, [])
         self.assertEqual(len(problems), 1)
         self.assertIn("drive.area_caps", problems[0])
         self.assertIn("other:ci", problems[0])
+        self.assertEqual(
+            [
+                (
+                    entry.project,
+                    entry.repo,
+                    entry.number,
+                    entry.kind,
+                    entry.verdict,
+                    entry.code,
+                    entry.reason,
+                )
+                for entry in gated
+            ],
+            [
+                (
+                    "blue",
+                    "app",
+                    12,
+                    "start",
+                    "skip",
+                    "area",
+                    "app#12: area configuration invalid, start refused",
+                ),
+            ],
+        )
+
+    def test_a_bad_key_leaves_the_healthy_project_gated(self):
+        from korapy import projects as projects_mod
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-area-badkey-"))
+        bad_root = os.path.join(tmp, "ops", "blue")
+        os.makedirs(bad_root, exist_ok=True)
+        with open(os.path.join(bad_root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write('[drive]\narea_prefix = "area:"\n[drive.area_caps]\n"other:ci" = 1\n')
+        bad_policy = os.path.join(tmp, "bad.py")
+        with open(bad_policy, "w", encoding="utf-8") as handle:
+            handle.write(policy_source([("app", 12, "start")]))
+        bad = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=bad_root,
+            eligibility=bad_policy + ":eligible",
+        )
+        good = area_project(tmp, name="green")
+        good_policy = os.path.join(tmp, "green.py")
+        with open(good_policy, "w", encoding="utf-8") as handle:
+            handle.write(policy_source([("api", 13, "start")]))
+        good = projects_mod.Project(
+            name="green",
+            unit_prefix="green-agent-",
+            root=good.root,
+            eligibility=good_policy + ":eligible",
+        )
+        items = [
+            board_item("app", 12, labels=["area:ci"]),
+            board_item("api", 13, labels=["area:ci"]),
+        ]
+        out = io.StringIO()
+        gated, problems, _, _, _, _, _ = drive._gate_all(
+            items,
+            [bad, good],
+            out,
+            now=2000.0,
+            live_set=frozenset(),
+            limits=admission.Limits(total=4),
+            quota_for={},
+            pool=None,
+            ledger_data={},
+            read_labels=lambda kind, repo, number: [],
+            hold_label="hold",
+            pulls_max_calls=20,
+            claims_by_key={},
+            driven={"blue": frozenset({"app"}), "green": frozenset({"api"})},
+            area_configs=None,
+        )
+        self.assertEqual(len(problems), 1)
+        self.assertIn("other:ci", problems[0])
+        by_key = {(entry.project, entry.number): entry for entry in gated}
+        self.assertEqual(
+            (by_key[("blue", 12)].verdict, by_key[("blue", 12)].code),
+            ("skip", "area"),
+        )
+        self.assertEqual(
+            by_key[("blue", 12)].reason,
+            "app#12: area configuration invalid, start refused",
+        )
+        self.assertEqual(by_key[("green", 13)].verdict, "start")
+
+
+class WhyDrainTest(unittest.TestCase):
+    """`korapy why` names the drain as the reason when it applies.
+
+    A hermetic pass over a board store and an ops root: two live
+    holders fill the area, a high ticket waits on it, and the low
+    ticket's `why` line must name the waiting ticket, exactly as
+    `--plan` words it.
+    """
+
+    def setUp(self):
+        from unittest import mock
+
+        from korapy import board as board_mod
+        from korapy import projects as projects_mod
+        from korapy import why as why_mod
+        from tests.test_drive_branch_green import FakeBranchForge
+
+        self.why_mod = why_mod
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-area-why-drain-")
+        self.addCleanup(self.tmp.cleanup)
+        state = os.path.join(self.tmp.name, "state")
+        config = os.path.join(self.tmp.name, "config")
+        ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(os.path.join(config, "projects.d"))
+        os.makedirs(ops)
+        items = [
+            board_item("acme/app", 10, labels=["area:ci"], priority="normal"),
+            board_item("acme/app", 11, labels=["area:ci"], priority="normal"),
+            board_item("acme/app", 12, labels=["area:ci"], priority="high"),
+            board_item("acme/app", 13, labels=["area:ci"], priority="low"),
+        ]
+        self.store = board_mod.open_store(os.path.join(state, "board.sqlite"))
+        self.addCleanup(self.store.close)
+        for item in items:
+            self.store.upsert_item(item, operators=["operator"], now=item.tracker_updated_at)
+        self.store.claim("acme/app", 10, "drive-aaa", "host-1", now=2000.0)
+        self.store.claim("acme/app", 11, "drive-bbb", "host-1", now=2000.0)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n'
+                '\n[drive]\narea_prefix = "area:"\narea_cap = 2\n'
+            )
+        policy = os.path.join(ops, "policy.py")
+        with open(policy, "w", encoding="utf-8") as handle:
+            handle.write(policy_source([("acme/app", 12, "start"), ("acme/app", 13, "start")]))
+        self.project = projects_mod.Project(
+            name="blue",
+            unit_prefix="blue-agent-",
+            root=ops,
+            eligibility=policy + ":eligible",
+        )
+        env_patch = mock.patch.dict(os.environ, {"KORAPY_STATE": state, "KORAPY_CONFIG": config})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        units_patch = mock.patch("korapy.units.list_units", return_value=[])
+        units_patch.start()
+        self.addCleanup(units_patch.stop)
+        self.forge = FakeBranchForge(green={"acme/app"})
+
+    def setup_with(self):
+        return self.why_mod.Setup(
+            store=self.store,
+            registered=[self.project],
+            pairs=[("app", "acme/app")],
+            inputs={
+                "agent_states": {},
+                "finished_for": {},
+                "agent_roles": {},
+                "agent_tickets": {},
+                "live_units": frozenset(),
+                "held_worktrees": {},
+                "repo_map": {"blue": {"app": "acme/app"}},
+                "review_reader": None,
+                "driven": {"blue": ["acme/app"]},
+            },
+            forge=self.forge,
+        )
+
+    def test_why_names_the_waiting_ticket_for_a_drained_low(self):
+        found = self.why_mod._production_plan_row(self.setup_with(), ["acme/app"], 13)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["verdict"], "skip")
+        self.assertIn("drains to acme/app#12", found["reason"])
+        self.assertIn("priority `high` waiting", found["reason"])
+
+    def test_why_keeps_the_limit_reason_for_the_waiter(self):
+        found = self.why_mod._production_plan_row(self.setup_with(), ["acme/app"], 12)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found["verdict"], "skip")
+        self.assertIn("at limit 2", found["reason"])
+        self.assertNotIn("drains to", found["reason"])
 
 
 class DefaultPlanUnchangedTest(unittest.TestCase):

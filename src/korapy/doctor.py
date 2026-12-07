@@ -3992,7 +3992,7 @@ def load_area_report() -> list[AreaSite] | None:
     try:
         from korapy import repomaps
 
-        area_configs = repomaps.area_configs_for(registered)
+        area_configs, _area_errors = repomaps.area_configs_for(registered)
     except Exception:  # noqa: BLE001 - without prefixes no row holds an area
         area_configs = {}
     sites = []

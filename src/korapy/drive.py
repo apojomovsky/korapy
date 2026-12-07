@@ -607,6 +607,46 @@ def drain_refusal(candidate_row, waiters, *, prefix) -> str | None:
     return f"{ref}: area `{area}` drains to {waiter_ref} (priority `{waiter_priority}` waiting), start refused"
 
 
+def contended_areas(
+    candidate_row,
+    holders,
+    *,
+    prefix,
+    hold_until_merged=True,
+    fail_open=False,
+    area_cap=1,
+    area_caps=None,
+):
+    """The candidate's areas already at their worker limit. Pure.
+
+    Each of the candidate's areas is probed alone through
+    `area_refusal`, so a waiter claims exactly the areas the gate
+    refuses it on: a limit-refused ticket in a roomy second area
+    never drains that area. Returns the paths at their limit, in the
+    candidate's label order.
+    """
+    areas = eligibility.area_paths(candidate_row.labels, prefix=prefix)
+    if not prefix or not areas:
+        return []
+    found = []
+    for area in areas:
+        probe = replace(candidate_row, labels=(prefix + ":".join(area),))
+        if (
+            area_refusal(
+                probe,
+                holders,
+                prefix=prefix,
+                hold_until_merged=hold_until_merged,
+                fail_open=fail_open,
+                area_cap=area_cap,
+                area_caps=area_caps,
+            )
+            is not None
+        ):
+            found.append(area)
+    return found
+
+
 def area_waiters(
     project,
     gated,
@@ -622,7 +662,8 @@ def area_waiters(
     """The priority-drain waiters for one project: `[(areas, priority, ref)]`. Pure.
 
     Waiters are the project's starts refused on their area limit this
-    pass: each names the ticket's areas, its priority rank and its ref.
+    pass: each names its contended areas (only the areas at their
+    limit, never a roomy second area), its priority rank and its ref.
     Every entry re-fails the limit check against the pass holders, so
     only genuine limit refusals wait, never a ticket the drain already
     renamed or one refused for another cause under the same code.
@@ -637,20 +678,15 @@ def area_waiters(
         row = (rows_by_key or {}).get((entry.repo, entry.number))
         if row is None:
             continue
-        if (
-            area_refusal(
-                row,
-                holders,
-                prefix=prefix,
-                hold_until_merged=hold_until_merged,
-                fail_open=fail_open,
-                area_cap=area_cap,
-                area_caps=area_caps,
-            )
-            is None
-        ):
-            continue
-        areas = eligibility.area_paths(row.labels, prefix=prefix)
+        areas = contended_areas(
+            row,
+            holders,
+            prefix=prefix,
+            hold_until_merged=hold_until_merged,
+            fail_open=fail_open,
+            area_cap=area_cap,
+            area_caps=area_caps,
+        )
         if not areas:
             continue
         priority = getattr(row, "priority", "")
@@ -3296,6 +3332,7 @@ def _gate_all(
     review_by_key=None,
     driven,
     area_configs=None,
+    area_errors=None,
     ready_labels=None,
     ready_errors=None,
     branch_green=None,
@@ -3376,13 +3413,17 @@ def _gate_all(
     With a non-empty `drive.area_prefix` a project's area options
     (prefix, merge hold, fail-open, limit and overrides) resolve
     through `area_configs_for` (threaded in as `area_configs`
-    by a launching pass, which resolves once per pass; resolved here
-    only when no map is threaded), same-project rows whose
-    in-hand labels carry the prefix join the pulls fetch set (reusing
-    the one listing per repository), the gate refuses starts past
-    the area limit with code `area`, and higher-priority limit
-    waiters drain lower-priority starts in overlapping areas, also
-    with code `area`. With `eligibility.milestone_first` on for
+    with its `area_errors` by a launching pass, which resolves once
+    per pass; resolved here only when no map is threaded),
+    same-project rows whose in-hand labels carry the prefix join the
+    pulls fetch set (reusing the one listing per repository), the
+    gate refuses starts past the area limit with code `area`, and
+    higher-priority limit waiters drain lower-priority starts in
+    overlapping areas, also with code `area`. A project with an
+    `area_errors` entry refuses every start with code `area` naming
+    the invalid configuration instead of gating past it, failing
+    closed, and the message joins `problems`. With
+    `eligibility.milestone_first` on for
     a project, that project's own candidates post-sort by milestone
     (earliest due date, then version title, unmilestoned and
     closed-milestone last) ahead of the priority rank, while rows for
@@ -3452,11 +3493,13 @@ def _gate_all(
         except eligibility.EligibilityError as problem:
             policy_errors[project.name] = problem
     if area_configs is None:
-        try:
-            area_configs = area_configs_for(registered)
-        except settings.SettingsError as problem:
-            problems.append(f"korapy drive: {problem}")
-            area_configs = {}
+        area_configs, area_errors = area_configs_for(registered)
+    if area_errors is None:
+        area_errors = {}
+    for project in registered:
+        message = area_errors.get(project.name)
+        if message is not None:
+            problems.append(f"korapy drive: {message}")
     if ready_labels is None:
         ready_labels, ready_errors = ready_labels_for(registered)
     if ready_errors is None:
@@ -3693,6 +3736,24 @@ def _gate_all(
                     )
                 )
                 continue
+        if (area_errors or {}).get(candidate.project) is not None:
+            holder_now = candidate.row.agent if candidate.row is not None else ""
+            routed = (
+                route_kind(candidate.request.kind, holder_now)
+                if candidate.request is not None
+                else ""
+            )
+            if routed == "start" and candidate.request is not None:
+                ref = f"{candidate.request.repo}#{candidate.request.number}"
+                gated_rows.append(
+                    _skip(
+                        candidate,
+                        "start",
+                        "area",
+                        f"{ref}: area configuration invalid, start refused{suffix}",
+                    )
+                )
+                continue
         area_prefix, area_hold_until_merged, area_fail_open, area_cap, area_caps = area_configs.get(
             candidate.project, ("", True, False, 1, {})
         )
@@ -3787,44 +3848,45 @@ def _apply_priority_drain(
 ) -> None:
     """Drain lower-priority starts behind higher-priority area waiters. Pure edits.
 
-    Waiters are the starts this pass refused on their area limit; every
-    other start they outrank in an overlapping area drains behind them
-    instead of starting, and a refused start a higher waiter outranks
-    is renamed to the drain reason. The waiter's own limit reason
-    stands: nothing stops, and holders already running finish.
-    `by_key` maps `(repo, number)` to the pass rows; `gated_rows` is
-    edited in place in section 3 order.
+    Waiters are the starts this pass refused on their area limit,
+    collected once per project through `area_waiters` (contended
+    areas only, so a waiter in a roomy second area never drains it);
+    every other start they outrank in an overlapping area drains
+    behind them instead of starting, and a refused start a higher
+    waiter outranks is renamed to the drain reason. The waiter's own
+    limit reason stands: nothing stops, and holders already running
+    finish. `by_key` maps `(repo, number)` to the pass rows;
+    `gated_rows` is edited in place in section 3 order.
     """
     waiters: dict = {}
-    for entry in gated_rows:
-        if entry.verdict != "skip" or entry.kind != "start" or entry.code != "area":
-            continue
-        config = (area_configs or {}).get(entry.project, ("", True, False, 1, {}))
+    projects = []
+    for entry in gated_rows or ():
+        if (
+            entry.verdict == "skip"
+            and entry.kind == "start"
+            and entry.code == "area"
+            and entry.project not in projects
+        ):
+            projects.append(entry.project)
+    for project in projects:
+        config = (area_configs or {}).get(project, ("", True, False, 1, {}))
         prefix, hold_until_merged, fail_open, cap, caps = config
         if not prefix:
             continue
-        row = (by_key or {}).get((entry.repo, entry.number))
-        if row is None:
-            continue
-        holders = (area_rows_by_project or {}).get(entry.project, ())
-        if (
-            area_refusal(
-                row,
-                holders,
-                prefix=prefix,
-                hold_until_merged=hold_until_merged,
-                fail_open=fail_open,
-                area_cap=cap,
-                area_caps=caps,
-            )
-            is None
-        ):
-            continue
-        areas = eligibility.area_paths(row.labels, prefix=prefix)
-        if not areas:
-            continue
-        priority = row.priority if isinstance(row.priority, str) else ""
-        waiters.setdefault(entry.project, []).append((areas, priority, f"{row.repo}#{row.number}"))
+        holders = (area_rows_by_project or {}).get(project, ())
+        found = area_waiters(
+            project,
+            gated_rows,
+            by_key,
+            holders,
+            prefix=prefix,
+            hold_until_merged=hold_until_merged,
+            fail_open=fail_open,
+            area_cap=cap,
+            area_caps=caps,
+        )
+        if found:
+            waiters[project] = found
     if not waiters:
         return
     for index, entry in enumerate(gated_rows):
@@ -6805,6 +6867,8 @@ def _claim_and_launch(
     driven,
     area_rows=None,
     area_configs=None,
+    area_errors=None,
+    milestone_projects=None,
     idle=(),
     worker_resumes=None,
     worker_resume_max=None,
@@ -6894,7 +6958,11 @@ def _claim_and_launch(
     pass already claimed added as synthetic same-project holders: the
     start past the limit refuses with code `area` and its claim is
     never minted. A start a higher-priority limit waiter outranks
-    drains behind it with the drain reason instead. A synthetic holder
+    drains behind it with the drain reason instead. A project with an
+    `area_errors` entry refuses every start the same way, failing
+    closed. `milestone_projects` names the projects whose rebuilt
+    refusal reasons carry the milestone suffix, exactly as the gate
+    phase words them. A synthetic holder
     is dropped when its launch fails and its fresh claim is released (a
     lost race keeps both). Research rows bypass the re-check like they
     bypass the gate, and a gated start missing from the snapshot
@@ -7599,6 +7667,24 @@ def _claim_and_launch(
         prefix, hold_until_merged, fail_open, area_cap, area_caps = (area_configs or {}).get(
             gated.project, ("", True, False, 1, {})
         )
+        if gated.kind == "start" and (area_errors or {}).get(gated.project) is not None:
+            reason = f"{ref}: area configuration invalid, start refused"
+            if gated.project in (milestone_projects or ()) and area_rows is not None:
+                row_now = area_rows.get((gated.project, gated.repo, gated.number))
+                if row_now is not None:
+                    reason += milestone_suffix(row_now)
+            rows.append(
+                Gated(
+                    project=gated.project,
+                    repo=gated.repo,
+                    number=gated.number,
+                    kind=gated.kind,
+                    verdict="skip",
+                    reason=reason,
+                    code="area",
+                )
+            )
+            continue
         if gated.kind == "start" and prefix and area_rows is not None:
             candidate_row = area_rows.get((gated.project, gated.repo, gated.number))
             if candidate_row is None:
@@ -7658,6 +7744,8 @@ def _claim_and_launch(
             if drained is not None:
                 refusal = drained
             if refusal is not None:
+                if gated.project in (milestone_projects or ()):
+                    refusal += milestone_suffix(candidate_row)
                 rows.append(
                     Gated(
                         project=gated.project,
@@ -9511,7 +9599,10 @@ def backfill_candidates(items, *, driven, hold_label, hold_labels, area_configs)
 
     The one assembly for the backfill's candidates: the claiming
     pass and the plan preview share it, so the preview judges the
-    same rows the next pass would judge.
+    same rows the next pass would judge. `claimed` holds one entry
+    per holder area per project (holders sharing an area count once
+    each), so the release counts overlapping holders against the
+    area limit exactly like the gate.
     """
     labels_by_project = hold_labels if isinstance(hold_labels, dict) else {}
     configs = area_configs if isinstance(area_configs, dict) else {}
@@ -9548,7 +9639,7 @@ def backfill_candidates(items, *, driven, hold_label, hold_labels, area_configs)
             continue
         label_priority = getattr(item, "priority", "")
         extra = getattr(item, "extra", None)
-        prefix = configs.get(project, ("", True, False))[0]
+        prefix = configs.get(project, ("", True, False, 1, {}))[0]
         tickets.append(
             backfill.HeldTicket(
                 project=project,
@@ -9574,9 +9665,9 @@ def backfill_candidates(items, *, driven, hold_label, hold_labels, area_configs)
         project = driving_project(driven, getattr(item, "repo", ""))
         if not project:
             continue
-        prefix = configs.get(project, ("", True, False))[0]
+        prefix = configs.get(project, ("", True, False, 1, {}))[0]
         item_labels = getattr(item, "labels", None) or ()
-        claimed.setdefault(project, set()).update(
+        claimed.setdefault(project, []).extend(
             eligibility.area_paths(list(item_labels), prefix=prefix or "")
         )
     return tickets, open_keys, claimed
@@ -9620,13 +9711,15 @@ def decide_backfill(
     branch_green,
     config,
     used_today,
+    area_errors=None,
 ):
     """`(found, free_slots, proceeding)`: one backfill decision. Pure reads.
 
     The decision the claiming pass releases through and the plan
     preview prints: same candidates, same slots, same proceeding
     counts, so the preview names what the next pass would do. Never
-    releases.
+    releases. `area_errors` holds the unresolvable projects whose
+    held tickets stay held naming it, failing closed like the gate.
     """
     free_slots = backfill_free_slots(live_set, limits, driven)
     tickets, open_keys, claimed = backfill_candidates(
@@ -9638,6 +9731,8 @@ def decide_backfill(
     )
     proceeding = proceeding_counts(gated)
     branch_ok = branch_green if isinstance(branch_green, dict) else {}
+    configs = area_configs if isinstance(area_configs, dict) else {}
+    area_limits = {name: backfill.limit_parts(entry) for name, entry in configs.items()}
     found = backfill.pick(
         tickets,
         open_keys,
@@ -9648,6 +9743,8 @@ def decide_backfill(
         claimed_areas=claimed,
         used_today=used_today,
         hold_label=hold_label,
+        area_limits=area_limits,
+        area_errors=area_errors,
     )
     return found, free_slots, proceeding
 
@@ -9655,16 +9752,17 @@ def decide_backfill(
 def backfill_ticket_context(
     *, registered, repo_map, driven, repo, rows, forge, day_path=None, today=None
 ):
-    """`(project, free_slots, used_today, branch_ok, claimed_areas, prefix)`.
+    """`(project, free_slots, used_today, branch_ok, claimed_areas, prefix, limits)`.
 
     The read-only pass context one held ticket's backfill verdict
     reports through: the project driving `repo`, the free slots per
     project, today's used count, the branch reading for `repo`, the
-    claimed areas of the ticket's project and its area prefix.
-    Reads only (registry live set, admission limits, day count,
-    branch forge, store rows); raises on anything unresolvable, and
-    the caller reports the static verdict instead. Never the
-    tracker, never a write.
+    claimed areas of the ticket's project (one entry per holder
+    area), its area prefix and its `(cap, caps)` area limits. Reads
+    only (registry live set, admission limits, day count, branch
+    forge, store rows); raises on anything unresolvable, and the
+    caller reports the static verdict instead. Never the tracker,
+    never a write.
     """
     mapping = driven if isinstance(driven, dict) else {}
     project = driving_project(mapping, repo)
@@ -9680,17 +9778,19 @@ def backfill_ticket_context(
         branch_ok, _ = branch_green_map([repo], forge)
     else:
         branch_ok = {}
-    configs = area_configs_for(registered or [])
-    prefix = configs.get(project, ("", True, False))[0]
-    claimed: set = set()
+    configs, errors = area_configs_for(registered or [])
+    if project in errors:
+        raise ValueError(errors[project])
+    prefix, _, _, cap, caps = configs.get(project, ("", True, False, 1, {}))
+    claimed: list = []
     for row in rows or ():
         if not getattr(row, "agent", ""):
             continue
         if driving_project(mapping, getattr(row, "repo", "")) != project:
             continue
         row_labels = getattr(row, "labels", None) or ()
-        claimed.update(eligibility.area_paths(list(row_labels), prefix=prefix or ""))
-    return project, free_slots, used_today, branch_ok, {project: claimed}, prefix
+        claimed.extend(eligibility.area_paths(list(row_labels), prefix=prefix or ""))
+    return project, free_slots, used_today, branch_ok, {project: claimed}, prefix, (cap, caps)
 
 
 def plan_backfill_preview(
@@ -9752,10 +9852,10 @@ def plan_backfill_preview(
     else:
         used_today = 0
     hold_labels, _ = hold_labels_for(registered)
-    try:
-        area_configs = area_configs_for(registered)
-    except settings.SettingsError as problem:
-        print(f"korapy drive: {problem}", file=err)
+    area_configs, area_errors = area_configs_for(registered)
+    for message in area_errors.values():
+        print(f"korapy drive: {message}", file=err)
+    if area_errors:
         return None
     found, free_slots, proceeding = decide_backfill(
         items,
@@ -9829,6 +9929,7 @@ def run_backfill(
     out,
     err,
     note,
+    area_errors=None,
 ) -> int:
     """Release held low tickets into the leftover slots. Impure.
 
@@ -9865,6 +9966,7 @@ def run_backfill(
         branch_green=branch_green,
         config=config,
         used_today=used_today,
+        area_errors=area_errors,
     )
     print(
         backfill.summary_line(
@@ -10938,11 +11040,7 @@ def _launching_pass_body(
     except (board.StoreError, sqlite3.Error) as problem:
         print(f"korapy drive: cannot read Status records: {problem}", file=err)
         return finish(USAGE)
-    try:
-        area_configs = area_configs_for(registered)
-    except settings.SettingsError as problem:
-        print(f"korapy drive: {problem}", file=err)
-        return finish(USAGE)
+    area_configs, area_errors = area_configs_for(registered)
     branch_calls = 0
     if branch_green is None and forge is not None:
         branch_green, branch_calls = branch_green_map(
@@ -10987,6 +11085,7 @@ def _launching_pass_body(
             review_by_key=review_by_key,
             driven=driven,
             area_configs=area_configs,
+            area_errors=area_errors,
             branch_green=branch_green,
             held_worktrees=held_worktrees,
             load_per_cpu=load_per_cpu,
@@ -11081,6 +11180,8 @@ def _launching_pass_body(
             driven=driven,
             area_rows=area_rows,
             area_configs=area_configs,
+            area_errors=area_errors,
+            milestone_projects={name for name, on in milestone_first_for(registered).items() if on},
             idle=idle_projects(gated_rows, [project.name for project in registered]),
             worker_resumes=worker_resumes,
             worker_resume_max=worker_resume_max,
@@ -11163,6 +11264,7 @@ def _launching_pass_body(
         hold_labels=hold_labels,
         branch_green=branch_green,
         area_configs=area_configs,
+        area_errors=area_errors,
         tracker_factory=tracker_factory,
         backfill_path=(
             backfill_day_path if backfill_day_path is not None else drivestate.backfill_day_path()
