@@ -17,8 +17,8 @@ def state(live=(), pending=(), forced=()):
     return A.State(live=list(live), pending=list(pending), forced=list(forced))
 
 
-def limits(total=4, projects=None, repo_cap=0):
-    return A.Limits(total=total, projects=dict(projects or {}), repo_cap=repo_cap)
+def limits(total=4, projects=None, repo_cap=0, reserve=0):
+    return A.Limits(total=total, projects=dict(projects or {}), repo_cap=repo_cap, reserve=reserve)
 
 
 class MessageNames(unittest.TestCase):
@@ -223,6 +223,110 @@ class VerdictTable(unittest.TestCase):
             limits(total=4, projects={"a": {"floor": 0, "ceiling": 1}}, repo_cap=1),
         )
         self.assertEqual((verdict.allowed, verdict.code), (False, "project-ceiling"))
+
+
+class ReserveTable(unittest.TestCase):
+    """`admission.reserve_for_resumes` slots never go to fresh starts.
+
+    The reserve is a host-level holdback for in-flight work: a fresh
+    `start` or `research` is refused once the used count reaches the
+    effective total minus the reserve, while a `resume`, `fix` or
+    `review` at the same point is still admitted. With the reserve at
+    `0` the gate reads exactly as before.
+    """
+
+    def check(self, request, st, lim, allowed, code):
+        with self.subTest(request=request, state=st, limits=lim):
+            verdict = A.admit(request, st, lim)
+            self.assertEqual(verdict.allowed, allowed)
+            self.assertEqual(verdict.code, code)
+            self.assertTrue(verdict.reason)
+
+    def test_a_fresh_start_is_refused_one_slot_below_the_cap(self):
+        full_but_one = state(live=[("a", "r", 1), ("a", "r", 2), ("a", "r", 3)])
+        self.check(req(), full_but_one, limits(total=4, reserve=1), False, "reserve")
+
+    def test_a_resume_is_admitted_where_a_fresh_start_is_refused(self):
+        full_but_one = state(live=[("a", "r", 1), ("a", "r", 2), ("a", "r", 3)])
+        for kind in ("resume", "fix", "review"):
+            with self.subTest(kind=kind):
+                self.check(
+                    req("b", "s", 9, kind=kind),
+                    full_but_one,
+                    limits(total=4, reserve=1),
+                    True,
+                    "ok",
+                )
+
+    def test_a_reserve_refusal_names_the_reserve(self):
+        verdict = A.admit(
+            req(),
+            state(live=[("a", "r", 1), ("a", "r", 2), ("a", "r", 3)]),
+            limits(total=4, reserve=1),
+        )
+        self.assertIn("reserve", verdict.reason)
+        self.assertIn("admission.reserve_for_resumes", verdict.reason)
+
+    def test_a_floor_does_not_spend_the_reserve(self):
+        crowded = state(live=[("a", "r", 1), ("a", "r", 2), ("a", "r", 3)])
+        self.check(
+            req("b", "s", 9),
+            crowded,
+            limits(total=4, projects={"a": {"floor": 0}, "b": {"floor": 1}}, reserve=1),
+            False,
+            "reserve",
+        )
+
+    def test_a_floor_still_admits_past_a_truly_full_total(self):
+        full = state(live=[("a", "r", 1), ("a", "r", 2), ("a", "r", 3), ("a", "r", 4)])
+        verdict = A.admit(
+            req("b", "s", 9),
+            full,
+            limits(total=4, projects={"a": {"floor": 0}, "b": {"floor": 1}}, reserve=1),
+        )
+        self.assertEqual((verdict.allowed, verdict.code), (True, "ok"))
+
+    def test_research_counts_as_fresh_for_the_reserve(self):
+        full_but_one = state(live=[("a", "r", 1), ("a", "r", 2), ("a", "r", 3)])
+        self.check(
+            req("b", "s", 9, kind="research"),
+            full_but_one,
+            limits(total=4, reserve=1),
+            False,
+            "reserve",
+        )
+
+    def test_dispatch_now_skips_the_reserve_like_the_total(self):
+        full_but_one = state(live=[("a", "r", 1), ("a", "r", 2), ("a", "r", 3)])
+        self.check(
+            req(dispatch_now=True),
+            full_but_one,
+            limits(total=4, reserve=1),
+            True,
+            "ok",
+        )
+
+    def test_zero_reserve_reads_as_before(self):
+        full_but_one = state(live=[("a", "r", 1), ("a", "r", 2), ("a", "r", 3)])
+        self.check(req(), full_but_one, limits(total=4, reserve=0), True, "ok")
+        refused = A.admit(req(), state(live=[("a", "r", 1)]), limits(total=1, reserve=0))
+        self.assertEqual((refused.allowed, refused.code), (False, "total-full"))
+
+    def test_a_bad_reserve_is_a_configuration_error(self):
+        for bad in (-1, True, 2.5, "1"):
+            with self.subTest(reserve=bad):
+                with self.assertRaises(A.LimitsError) as caught:
+                    A.validate_limits(limits(total=4, reserve=bad))
+                self.assertIn("admission.reserve_for_resumes", str(caught.exception))
+        self.assertEqual(A.LimitsError.exit_code, 4)
+
+    def test_the_reserve_default_is_one_held_slot(self):
+        self.assertEqual(A.DEFAULT_RESERVE_FOR_RESUMES, 1)
+        self.assertEqual(settings.REGISTRY["admission.reserve_for_resumes"].default, 1)
+
+    def test_a_host_file_may_set_the_reserve(self):
+        resolved = settings.resolve(host={"admission": {"reserve_for_resumes": 2}}, env={})
+        self.assertEqual(resolved["admission.reserve_for_resumes"], 2)
 
 
 class ValidateLimits(unittest.TestCase):

@@ -132,6 +132,15 @@ is_project_maps = repomaps.is_project_maps
 tracker_key = repomaps.tracker_key
 project_tracker_key = repomaps.project_tracker_key
 area_configs_for = repomaps.area_configs_for
+entry_for_claim = repomaps.entry_for_claim
+status_live_keys = repomaps.status_live_keys
+production_orphan_inputs = repomaps.production_orphan_inputs
+production_stuck_inputs = repomaps.production_stuck_inputs
+production_status_inputs = repomaps.production_status_inputs
+_HolderClaim = repomaps._HolderClaim
+_holder_claim = repomaps._holder_claim
+_entry_project = repomaps._entry_project
+_resolved_maps = repomaps._resolved_maps
 
 settings.register(
     "drive.agent_host",
@@ -1595,6 +1604,7 @@ def _default_host_inputs(registered):
             registered,
             total_cap=resolved["admission.total_cap"],
             repo_cap=resolved["admission.repo_cap"],
+            reserve=admission.check_reserve(resolved["admission.reserve_for_resumes"]),
         ),
         resolved["board.hold_label"],
     )
@@ -3650,6 +3660,10 @@ def _gate_all(
 
     blocked_states = {key: crow.state for key, crow in by_key.items()}
     stop_starts = False
+    #: Resume, fix and review rows skipped only on capacity, oldest
+    #: first: a later fresh start is refused while any of these waits,
+    #: naming the first, so the refusal reads as waiting, not failure.
+    waiting: list[str] = []
     gated_rows = []
     for candidate in order(candidates, milestone_first=milestone_projects):
         suffix = ""
@@ -3664,6 +3678,9 @@ def _gate_all(
                 and counted.get(candidate.project, 0) >= floor_of(candidate.project)
             ):
                 ref = f"{candidate.request.repo}#{candidate.request.number}"
+                reason = f"{ref}: host full, new starts stop here{suffix}"
+                if waiting:
+                    reason += f"; {waiting[0]} waits on capacity, resumes and reviews first"
                 gated_rows.append(
                     Gated(
                         project=candidate.project,
@@ -3671,7 +3688,7 @@ def _gate_all(
                         number=candidate.request.number,
                         kind=effective_kind,
                         verdict="skip",
-                        reason=f"{ref}: host full, new starts stop here{suffix}",
+                        reason=reason,
                         code=admission.TOTAL_FULL,
                     )
                 )
@@ -3722,7 +3739,28 @@ def _gate_all(
             if _repo_unverified(repo, sync_failed_repos):
                 cause = _refusal_cause(repo, budget_skipped_repos)
                 verdict = replace(verdict, reason=f"{verdict.reason}; {cause}, row unverified")
-        if verdict.code == admission.TOTAL_FULL:
+        if verdict.code in (admission.TOTAL_FULL, admission.RESERVE):
+            stop_starts = True
+        if (
+            verdict.verdict == "skip"
+            and verdict.kind in admission.WAITING_KINDS
+            and verdict.code in (admission.TOTAL_FULL, admission.RESERVE)
+        ):
+            waiting.append(f"{verdict.repo}#{verdict.number}")
+        elif verdict.verdict != "skip" and verdict.kind in admission.FRESH_KINDS and waiting:
+            ref = f"{verdict.repo}#{verdict.number}"
+            verdict = Gated(
+                project=verdict.project,
+                repo=verdict.repo,
+                number=verdict.number,
+                kind=verdict.kind,
+                verdict="skip",
+                reason=(
+                    f"{ref}: fresh start refused: {waiting[0]} waits on capacity, "
+                    "resumes and reviews first" + suffix
+                ),
+                code=admission.TOTAL_FULL,
+            )
             stop_starts = True
         gated_rows.append(verdict)
     if any(entry.code == "area" and entry.kind == "start" for entry in gated_rows):
@@ -4389,6 +4427,7 @@ def sync_all(
     operators,
     now,
     pulls_max_calls=None,
+    live=None,
     audit_per_pass=None,
     rest_budget=None,
     driven=None,
@@ -4411,7 +4450,11 @@ def sync_all(
     for the Status step resolve once per repo through each
     reader's ``pulls_index`` seam, capped by ``pulls_max_calls`` (None
     reads the ``drive.pulls_max_calls`` host setting, the same budget
-    the gate's linked-pull map spends); ``audit_per_pass`` caps the
+    the gate's linked-pull map spends); ``live`` holds the
+    ``(repo, number)`` keys with a live agent, or None when liveness
+    is unknown: the board step derives Claimed only for live claims
+    (unknown reads every claim as live), so a stale Claimed card
+    falls back to In review or Available. ``audit_per_pass`` caps the
     rolling audit's re-reads per repo (None reads the
     ``sync.audit_per_pass`` host setting, 0 or less disables the
     audit; a broken host setting fails the pass as a configuration
@@ -4629,6 +4672,7 @@ def sync_all(
             now=now,
             max_pages=tracker.board_poll_pages,
             pulls_max_calls=pulls_max_calls,
+            live=live,
         )
         seen += board_result.items_seen
         board_kept, board_spent = _without_share_spent(board_result.errors, slice_budget)
@@ -5510,57 +5554,6 @@ def give_up_body(repo, number, *, observed, restarts):
         "Once decided, remove the needs-decision label and the loop "
         "picks the ticket up again."
     )
-
-
-@dataclass(frozen=True)
-class _HolderClaim:
-    """The (repo, number, agent) `entry_for_claim` reads off a claim."""
-
-    repo: str
-    number: int
-    agent: str
-
-
-def _holder_claim(holder, repo, number) -> _HolderClaim:
-    """The claim view for a bare holder id, for `entry_for_claim`."""
-    return _HolderClaim(repo=repo, number=number, agent=holder or "")
-
-
-def entry_for_claim(claim, *, agent_states, agent_tickets=None):
-    """`(entry id, state, last_seen)` of the registry entry for this claim. Pure.
-
-    The one resolver for which registry entry belongs to a claim, read
-    by the stuck sweep, the finished-claims scan and the fix-round
-    readiness: every one of them goes through here, never a second
-    copy. A claim's holder is an opaque id this loop minted
-    (`drive-<hash8>-<n>`); registry entries are keyed by unit name
-    (`<prefix>-<repo>-<n>`, `-r<gen>` on later generations), so the
-    holder id never names an entry. The link is the ticket:
-    `agent_tickets` maps entry id to the claim's (repo, number) store
-    key, built through the one short-to-tracker resolver, and the
-    newest entry for the claim's ticket wins by last heartbeat (a
-    relaunch heartbeats past the generation it replaced; a reviewer
-    heartbeats past the worker it took over from). With no ticket
-    index the holder id itself is the only key available: production
-    always passes the index, so that fallback never fires outside
-    tests. A ticket with no entry resolves to None.
-    """
-    states = agent_states or {}
-    if agent_tickets is None:
-        seen = states.get(claim.agent)
-        if seen is None:
-            return None
-        return (claim.agent, seen[0], seen[1])
-    newest = None
-    for entry_id, ticket in agent_tickets.items():
-        if ticket != (claim.repo, claim.number):
-            continue
-        seen = states.get(entry_id)
-        if seen is None:
-            continue
-        if newest is None or seen[1] > newest[2]:
-            newest = (entry_id, seen[0], seen[1])
-    return newest
 
 
 def holder_role(holder, repo, number, *, agent_states, agent_tickets, agent_roles):
@@ -6464,21 +6457,6 @@ def driven_repos(project, *, resolved=None, git=None):
     return frozenset(syncli.root_short_map(project.root, runner).values())
 
 
-def _resolved_maps(registered, mapping, git):
-    """The pass's maps when given, else ones built from `git`. The test seam."""
-    if mapping is not None:
-        return mapping
-    return production_repo_maps(registered, git=git)
-
-
-def _entry_project(entry):
-    """The project a registry entry's ticket names, or None. Pure."""
-    ticket = entry.get("ticket") if isinstance(entry, Mapping) else None
-    if isinstance(ticket, Mapping):
-        return ticket.get("project") or None
-    return None
-
-
 def _local_pairs(mapping):
     """`(short, tracker)` pairs over a flat or per-project mapping. Pure.
 
@@ -6494,38 +6472,6 @@ def _local_pairs(mapping):
             (short, tracker) for shorts in mapping.values() for short, tracker in shorts.items()
         ]
     return reviewrecord._pairs(mapping)
-
-
-def production_stuck_inputs(registered, *, now, path=None, git=None, mapping=None):
-    """`(agent_states, stale_s, agent_tickets)` from the registry for the stuck sweep.
-
-    `agent_states` maps every visible agent id to (state, last_seen);
-    an id with no entry reads as gone. `agent_tickets` maps every
-    visible agent id naming a ticket to its store key: the ticket
-    index `entry_for_claim` resolves holders through, since a claim's
-    holder id never names its unit-name entry. Keys go through the
-    one short-to-tracker resolver, so a short registry repo never
-    misses its tracker-repo claim. `path` is the registry dir seam
-    tests inject; production reads the host registry. `git` names the
-    origin-lookup seam for entries without an explicit tracker repo;
-    tests pass a fake, production the real runner. `mapping` is the
-    pass's one per-project short-to-tracker map; with none, the
-    builder resolves its own. Each entry keys under the project its
-    ticket names, so two projects sharing a short name keep their own
-    tracker repos. Raises SettingsError for bad registry or project
-    settings.
-    """
-    cfg = registry.config()
-    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
-    states = {}
-    tickets = {}
-    for entry, state in registry.visible(now, cfg, path):
-        last = entry.get("last_seen") or entry.get("started_at") or 0
-        states[entry["id"]] = (state, float(last))
-        ticket = registry.ticket_of(entry)
-        if ticket is not None:
-            tickets[entry["id"]] = project_tracker_key(_entry_project(entry), ticket, mapping)
-    return states, cfg["stale_s"], tickets
 
 
 def production_agent_roles(*, now):
@@ -7908,39 +7854,6 @@ def _worker_prompt(root, tgt, number, title, role="worker"):
     return render_prompt
 
 
-def production_orphan_inputs(registered, *, now, path=None, git=None, mapping=None):
-    """`(present_agents, live_units, gone_s)` from the registry and units.
-
-    `present_agents` is every agent id with a live or stale registry
-    entry; `live_units` is every (repo, number) with a live unit under
-    any registered prefix, as store keys through the one
-    short-to-tracker resolver, so the orphan and stuck checks join
-    them straight to claimed rows; `gone_s` is the registry setting
-    of the same name, the single resolver for it. `path` is the
-    registry dir seam tests inject; `git` names the origin-lookup
-    seam for entries without an explicit tracker repo. `mapping` is
-    the pass's one per-project short-to-tracker map; with none, the
-    builder resolves its own. Each project's units key under that
-    project, so two projects sharing a short name keep their own
-    tracker repos. Raises the settings error when the registry or
-    project settings are bad, and `units.Unreachable` when a unit
-    listing fails.
-    """
-    cfg = registry.config()
-    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
-    present = {
-        entry["id"]
-        for entry, state in registry.visible(now, cfg, path)
-        if state in (registry.LIVE, registry.STALE)
-    }
-    live = set()
-    for project in registered:
-        listed = units.list_units(project.unit_prefix, run=units.default_run)
-        for ticket in units.live_tickets(project.unit_prefix, listed):
-            live.add(project_tracker_key(project.name, ticket, mapping))
-    return present, live, cfg["gone_s"]
-
-
 def foreign_worktree_holders(registered, driven, live_units, *, run=None, git=None):
     """{(tracker repo, number): holder unit} for worktrees a live foreign unit holds.
 
@@ -8374,6 +8287,7 @@ def production_launcher(
                 host_ledger_fn=host_ledger.ensure,
                 idle=idle,
                 started_by="loop",
+                kind="review",
             )
             return unit, note
         if kind == "resume":
@@ -8414,6 +8328,7 @@ def production_launcher(
             host_ledger_fn=host_ledger.ensure,
             idle=idle,
             started_by="loop",
+            kind=kind,
         )
         return unit, note
 
@@ -10659,6 +10574,18 @@ def _launching_pass_body(
     read_starved: dict = {}
     pacer_hits: list = []
     budget_skipped: set = set()
+    try:
+        sync_live = status_live_keys(
+            store.claims_all(),
+            live_units=live_units,
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+        )
+    except (board.StoreError, sqlite3.Error):
+        # An unreadable claim table degrades the board step to
+        # unknown liveness instead of failing the pass: the per-repo
+        # reads below surface the corruption as store lines.
+        sync_live = None
     sync_order = None
     if project_budgets is not None:
         starred = (
@@ -10686,6 +10613,7 @@ def _launching_pass_body(
             operators=operators,
             now=now,
             pulls_max_calls=pulls_max_calls,
+            live=sync_live,
             rest_budget=rest_budget,
             driven=driven if project_budgets is not None else None,
             project_order=sync_order,

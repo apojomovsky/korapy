@@ -534,11 +534,15 @@ def unit_prefix(
     return resolved["agents.unit_prefix"]
 
 
-def limits(found: list[Project], *, total_cap: int, repo_cap: int) -> admission.Limits:
+def limits(
+    found: list[Project], *, total_cap: int, repo_cap: int, reserve: int = 0
+) -> admission.Limits:
     """The admission limits for these projects, validated.
 
     A ceiling above the host total is clamped to it. Floors that promise
-    more than the total holds are a LimitsError naming the numbers.
+    more than the total holds are a LimitsError naming the numbers, as
+    is a bad reserve. ``reserve`` holds that many total slots back from
+    fresh starts for resumes and reviews; zero admits like before.
     """
     table = {}
     for project in found:
@@ -546,7 +550,7 @@ def limits(found: list[Project], *, total_cap: int, repo_cap: int) -> admission.
         if ceiling is not None and ceiling > total_cap:
             ceiling = total_cap
         table[project.name] = {"floor": project.floor, "ceiling": ceiling}
-    built = admission.Limits(total=total_cap, projects=table, repo_cap=repo_cap)
+    built = admission.Limits(total=total_cap, projects=table, repo_cap=repo_cap, reserve=reserve)
     admission.validate_limits(built)
     return built
 

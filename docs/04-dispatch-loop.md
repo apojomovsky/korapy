@@ -293,9 +293,10 @@ Each pass builds one candidate list: every project's requests
 annotated with board facts (priority, `tracker_updated_at` for wait
 time, current agent and unit liveness). Global order is:
 
-1. Required-kind first: `resume` and `fix` for already-claimed tickets
-   before new `start` claims, so in-flight work is not starved by new
-   tickets.
+1. Required-kind first: `resume`, `fix` and `review` for already-claimed
+   tickets before new `start` (and `research`) claims, so in-flight work
+   is not starved by new tickets. A review gates on the finished worker
+   behind it, so it carries in-flight work like a resume does.
 2. Then priority rank from the board `priority` field, higher first.
 3. Then longest waiting (`tracker_updated_at` oldest first).
 4. Then `(project, repo, number)` for determinism.
@@ -305,6 +306,15 @@ total full, a project below its floor is still admitted (`admission`
 section: the floor rule), which is the whole fairness mechanism. No
 second balancer is added. One pass starts at most one agent per ticket
 and re-reads live state before every start, never a cached count.
+Before any fresh start, the pass holds back the
+`admission.reserve_for_resumes` (default in [`configuration.md`](configuration.md))
+slots, plus their matching memory, for in-flight work: a fresh start
+that would otherwise proceed is refused while a resume, fix or review
+is skipped only on capacity, and the refusal names the waiting ticket,
+so the coordinator reads it as waiting, not failure. Merges need no
+agent slot and run even when admission is full: the auto-merge step
+attempts its one candidate after the launches, whatever the gates
+decided.
 
 Per-candidate gate order, cheapest first:
 
@@ -483,7 +493,13 @@ Per-candidate gate order, cheapest first:
    not started, resumed or reviewed by the loop.
 6. Admission (`admission.admit` against live state from
    `launch.admission_state`): project ceiling and repo cap first, then
-   the host total with the floor rule.
+   the host total with the floor rule, then the reserve. The
+   `admission.reserve_for_resumes` (default in [`configuration.md`](configuration.md))
+   slots are never fresh slots: a fresh `start` or `research` is
+   refused with code `reserve` once the used count reaches the total
+   minus the reserve, while a resume, fix or review at the same point
+   is still admitted. With the reserve at `0` this step admits exactly
+   as before.
 7. Quota gate over the project's chains against the shared ledger. A
    refused role is a skip for that candidate only; another project's
    chains may route around the exhausted provider.
@@ -494,10 +510,17 @@ verdict), so 75 stays a per-candidate refusal for one blocked
 action, never the pass verdict for a full fleet:
 
 - `TOTAL_FULL` with the project at or above its floor: stop scanning
-  new starts entirely, but keep scanning `resume`/`fix` and
+  new starts entirely, but keep scanning `resume`/`fix`/`review` and
   below-floor candidates, which admission may still allow. When none
   remain, end the pass with exit 0 and record "host full". A full
-  host with zero starts still exits 0.
+  host with zero starts still exits 0. A below-floor fresh start that
+  would otherwise proceed is still refused while a resume, fix or
+  review waits only on capacity, naming the waiting ticket.
+- `RESERVE`: the fresh share of the host is spent down to the
+  `admission.reserve_for_resumes` (default in [`configuration.md`](configuration.md))
+  holdback. Stop scanning new starts the same way, but keep scanning
+  `resume`/`fix`/`review`, which may use the reserve. With the reserve
+  at `0` this code never fires.
 - `PROJECT_CEILING` or `REPO_CAP`: skip the candidate, keep scanning
   other projects and repos.
 - Quota refusal (exit 75 from the launch path): skip the candidate and

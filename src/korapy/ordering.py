@@ -20,11 +20,11 @@ from korapy import tracker
 if TYPE_CHECKING:
     from korapy.eligibility import StartRequest, TicketRow
 
-#: Required kinds first: resume and fix rounds for already-claimed
-#: tickets before new starts, so in-flight work is not starved by new
-#: tickets. Review waits its turn with the starts, and research with
-#: the starts too: it claims and launches exactly like one.
-KIND_GROUP = {"resume": 0, "fix": 0, "start": 1, "review": 1, "research": 1}
+#: Required kinds first: resume, fix and review rounds for
+#: already-claimed tickets before new starts, so in-flight work is not
+#: starved by new tickets. Research waits its turn with the starts: it
+#: claims and launches exactly like one.
+KIND_GROUP = {"resume": 0, "fix": 0, "review": 0, "start": 1, "research": 1}
 
 
 @dataclass(frozen=True)

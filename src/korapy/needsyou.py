@@ -42,6 +42,7 @@ LIMIT_CODES = frozenset(
         admission.PROJECT_CEILING,
         admission.REPO_CAP,
         admission.TOTAL_FULL,
+        admission.RESERVE,
     }
 )
 
@@ -52,6 +53,7 @@ LIMIT_WORDS = {
     admission.PROJECT_CEILING: "the project ceiling",
     admission.REPO_CAP: "the per-repo cap",
     admission.TOTAL_FULL: "the agent slots",
+    admission.RESERVE: "the reserved agent slots",
 }
 
 #: A decision item for an unknown source never lists: only the label

@@ -283,6 +283,7 @@ TAIL = """# Defaults: uncomment to override.
 # admission.max_load_factor = 1.2  # one-minute load per cpu above this refuses fresh starts
 # admission.max_unknown_passes = 3  # consecutive passes with unreadable host load before fresh starts refuse
 # admission.repo_cap = 0  # live plus pending agents per repo (0 means none)
+# admission.reserve_for_resumes = 1  # agent slots (plus their matching resource share) never given to fresh starts: resumes and reviews may use them (0 admits like before)
 # admission.total_cap = 4  # live plus pending agents the host admits in total
 #
 # [agents]
@@ -515,6 +516,7 @@ commits.conventional = false
 # admission.max_load_factor = 1.2  # one-minute load per cpu above this refuses fresh starts
 # admission.max_unknown_passes = 3  # consecutive passes with unreadable host load before fresh starts refuse
 # admission.repo_cap = 0  # live plus pending agents per repo (0 means none)
+# admission.reserve_for_resumes = 1  # agent slots (plus their matching resource share) never given to fresh starts: resumes and reviews may use them (0 admits like before)
 # admission.total_cap = 4  # live plus pending agents the host admits in total
 #
 # [agents]

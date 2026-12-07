@@ -831,6 +831,34 @@ class AdmitTest(OpsCase):
             )
         self.assertEqual(ctx.exception.exit_code, 3)
 
+    def test_a_fresh_start_is_refused_in_the_reserve_band(self):
+        self.system.units["korapy-agent-lib-6"] = "active"
+        self.system.units["korapy-agent-lib-7"] = "active"
+        self.system.units["korapy-agent-lib-8"] = "active"
+        with self.assertRaises(launch.CapFull) as ctx:
+            launch.admit(
+                dataclasses.replace(self.target(), cap=10),
+                5,
+                list_fn=self.system.list_fn,
+                usage=roomy,
+                host_ledger_fn=self.system.host_ledger_fn,
+            )
+        self.assertEqual(ctx.exception.exit_code, 75)
+        self.assertIn("reserve", str(ctx.exception))
+
+    def test_a_resume_is_admitted_in_the_reserve_band(self):
+        self.system.units["korapy-agent-lib-6"] = "active"
+        self.system.units["korapy-agent-lib-7"] = "active"
+        self.system.units["korapy-agent-lib-8"] = "active"
+        launch.admit(
+            dataclasses.replace(self.target(), cap=10),
+            5,
+            list_fn=self.system.list_fn,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            kind="resume",
+        )
+
 
 HOST_BUDGET = "[resources.host]\ncpu_m = 8000\nmemory_mb = 16000\npids = 4096\n"
 
@@ -884,6 +912,21 @@ class BudgetWiringTest(OpsCase):
         self.assertEqual(unit, "korapy-agent-lib-5")
         self.assertEqual(len(self.system.started), 1)
         self.assertFalse([a for a in self.system.started[0] if "Slice=" in a])
+
+    def test_a_fresh_start_keeps_the_reserve_memory_free(self):
+        self.host_config(
+            "[resources.host]\ncpu_m = 8000\nmemory_mb = 3000\npids = 4096\n" + WORKER_PRICE
+        )
+        with self.assertRaises(launch.CapFull) as caught:
+            self.admit()
+        self.assertEqual(caught.exception.exit_code, 75)
+        self.assertIn("reserve", str(caught.exception))
+
+    def test_a_resume_is_admitted_where_a_fresh_memory_start_is_refused(self):
+        self.host_config(
+            "[resources.host]\ncpu_m = 8000\nmemory_mb = 3000\npids = 4096\n" + WORKER_PRICE
+        )
+        self.admit(kind="resume")
 
     def test_a_full_budget_refuses_with_75_before_anything_is_made(self):
         self.host_config(
@@ -1142,8 +1185,7 @@ class BudgetWiringTest(OpsCase):
     def test_borrowing_from_an_idle_project_admits_past_the_share(self):
         self.host_config(
             "[resources.host]\ncpu_m = 2000\nmemory_mb = 16000\npids = 4096\n"
-            + WORKER_PRICE
-            + REVIEWER_PRICE
+            "[admission]\nreserve_for_resumes = 0\n" + WORKER_PRICE + REVIEWER_PRICE
         )
         self.register_web()
         other_root = os.path.join(self.tmp, "other-ops")
