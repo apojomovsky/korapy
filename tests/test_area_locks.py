@@ -1027,6 +1027,51 @@ class AreaDoctorTest(unittest.TestCase):
         sites = [doctor.AreaSite(project="blue", prefix="area:", area_column=False, unreadable=1)]
         self.assertEqual(doctor._check_area_sites(sites), [])
 
+    def test_an_area_error_warns_naming_the_message(self):
+        from korapy import doctor
+
+        sites = [
+            doctor.AreaSite(
+                project="blue",
+                prefix="",
+                area_column=False,
+                unreadable=0,
+                error="drive.area_caps sets limits without drive.area_prefix",
+            )
+        ]
+        found = doctor._check_area_sites(sites)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].status, "warn")
+        self.assertIn("blue", found[0].detail)
+        self.assertIn("drive.area_caps", found[0].detail)
+
+    def test_an_errored_project_reports_with_its_message(self):
+        from korapy import doctor
+
+        message = "drive.area_caps sets limits without drive.area_prefix"
+        project = mock.Mock()
+        project.name = "blue"
+        project.root = "/tmp/ops"
+        self.enterContext(mock.patch.object(doctor.projects, "load_all", return_value=[project]))
+        self.enterContext(
+            mock.patch.object(doctor.drivestate, "journal_path", return_value="/tmp/missing.jsonl")
+        )
+        self.enterContext(
+            mock.patch.object(
+                repomaps,
+                "area_configs_for",
+                return_value=({}, {"blue": message}),
+            )
+        )
+        sites = doctor.load_area_report()
+        assert sites is not None
+        self.assertEqual(len(sites), 1)
+        self.assertEqual(sites[0].project, "blue")
+        self.assertEqual(sites[0].error, message)
+        found = doctor._check_area_sites(sites)
+        self.assertEqual(len(found), 1)
+        self.assertIn(message, found[0].detail)
+
     def test_a_corrupt_journal_line_keeps_the_other_counts(self):
         import json
 

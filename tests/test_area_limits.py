@@ -1,4 +1,4 @@
-"""Per-area limits with priority drain (ticket 1976).
+"""Per-area limits with priority drain.
 
 The area lock lets one worker run per `area:` label. A limit per area
 replaces the single lane: `drive.area_cap` (default 1) with per-area
@@ -734,6 +734,39 @@ class InPassLimitTest(unittest.TestCase):
             by_number[13].reason,
             "app#13: area `ci` drains to app#12 (priority `high` waiting), start refused"
             "; milestone none",
+        )
+
+    def test_an_area_error_refuses_every_start_in_the_claim_loop(self):
+        store = stored(self.db, [("app", 12, "open")])
+        self.addCleanup(store.close)
+        area_rows = {("blue", "app", 12): row(number=12, labels=("area:ci",))}
+        rows, started, _ = self.claim_loop(
+            store,
+            [gated_start(number=12)],
+            area_rows,
+            launcher=FakeLauncher(),
+            area_errors={"blue": "misconfigured drive.area_caps"},
+        )
+        self.assertEqual(started, 0)
+        self.assertEqual([(item.verdict, item.code) for item in rows], [("skip", "area")])
+        self.assertEqual(rows[0].reason, "app#12: area configuration invalid, start refused")
+
+    def test_an_area_error_refusal_carries_the_milestone_suffix(self):
+        store = stored(self.db, [("app", 12, "open")])
+        self.addCleanup(store.close)
+        area_rows = {("blue", "app", 12): row(number=12, labels=("area:ci",))}
+        rows, started, _ = self.claim_loop(
+            store,
+            [gated_start(number=12)],
+            area_rows,
+            launcher=FakeLauncher(),
+            area_errors={"blue": "misconfigured drive.area_caps"},
+            milestone_projects={"blue"},
+        )
+        self.assertEqual(started, 0)
+        self.assertEqual(
+            rows[0].reason,
+            "app#12: area configuration invalid, start refused; milestone none",
         )
 
 

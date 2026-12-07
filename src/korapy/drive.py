@@ -9822,8 +9822,12 @@ def plan_backfill_preview(
     preview is unavailable (the cause is already on `err`). Pure
     reads through the same resolvers as the claiming pass: the
     store rows, the host settings, the branch map the plan just
-    read and the day count. Never the tracker, never the journal,
-    never a write.
+    read and the day count. Area misconfigurations fail per
+    project like the claiming pass, so a bad project stays held
+    naming it while a healthy one still previews its releases;
+    the gate problems the plan prints already name each message,
+    so the preview prints none itself. Never the tracker, never
+    the journal, never a write.
     """
     ctx, fatal = _read_inputs(
         store,
@@ -9853,10 +9857,6 @@ def plan_backfill_preview(
         used_today = 0
     hold_labels, _ = hold_labels_for(registered)
     area_configs, area_errors = area_configs_for(registered)
-    for message in area_errors.values():
-        print(f"korapy drive: {message}", file=err)
-    if area_errors:
-        return None
     found, free_slots, proceeding = decide_backfill(
         items,
         gated=gated,
@@ -9869,6 +9869,7 @@ def plan_backfill_preview(
         branch_green=branch_green,
         config=config,
         used_today=used_today,
+        area_errors=area_errors,
     )
     lines = []
     released_here: dict = {}

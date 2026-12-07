@@ -1864,6 +1864,26 @@ class DecideBackfillTest(unittest.TestCase):
         self.assertEqual(len(reasons), 1)
         self.assertIn("at limit 2", reasons[0])
 
+    def test_an_area_misconfigured_project_stays_held_while_others_release(self):
+        found, _, _ = decide(
+            items=[
+                bitem(7, repo="acme/blue-app"),
+                bitem(8, repo="acme/green-app", title="Finding 8", body="body 8"),
+            ],
+            driven={"blue": ["acme/blue-app"], "green": ["acme/green-app"]},
+            limits=admission.Limits(
+                total=10,
+                projects={"blue": {"floor": 0, "ceiling": 4}, "green": {"floor": 0, "ceiling": 4}},
+            ),
+            branch_green={"acme/blue-app": True, "acme/green-app": True},
+            area_configs={"green": ("area:", True, False, 1, {})},
+            area_errors={"blue": "korapy drive: misconfigured drive.area_caps"},
+        )
+        self.assertEqual([(t.project, t.number) for t in found.picked], [("green", 8)])
+        reasons = [reason for _, reason in found.skipped]
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("area limits misconfigured", reasons[0])
+
     def test_two_projects_split_free_slots_and_proceeding_rows(self):
         other_item = bitem(8, repo="acme/other", title="Finding 8", body="body 8")
         found, free, proceeding = decide(
@@ -2220,6 +2240,82 @@ class PlanPreviewTest(unittest.TestCase):
             code, out, _, _ = self.run_plan(tmp, backfill_config=None)
         self.assertEqual(code, 0)
         self.assertNotIn("backfill:", out)
+
+    def test_preview_releases_the_healthy_project_past_a_bad_one(self):
+        from korapy import projects as projects_mod
+
+        with tempfile.TemporaryDirectory(prefix="korapy-backfill-plan-") as tmp:
+            blue_root = os.path.join(tmp, "ops", "blue")
+            green_root = os.path.join(tmp, "ops", "green")
+            os.makedirs(blue_root)
+            os.makedirs(green_root)
+            with open(os.path.join(blue_root, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[drive]\narea_prefix = "area:"\n[drive.area_caps]\n"other:ci" = 1\n')
+            with open(os.path.join(green_root, "korapy.toml"), "w", encoding="utf-8") as handle:
+                handle.write('[drive]\narea_prefix = "area:"\n')
+            store = stored_backfill(
+                tmp,
+                [
+                    bitem(7, repo="acme/blue-app"),
+                    bitem(8, repo="acme/green-app", title="Finding 8", body="body 8"),
+                ],
+            )
+            out, err = io.StringIO(), io.StringIO()
+            result = drive.plan_backfill_preview(
+                store=store,
+                out=out,
+                err=err,
+                now=1796236800.0,
+                gated=[],
+                projects_fn=lambda: [
+                    projects_mod.Project(
+                        name="blue",
+                        unit_prefix="blue-agent-",
+                        root=blue_root,
+                        eligibility=None,
+                    ),
+                    projects_mod.Project(
+                        name="green",
+                        unit_prefix="green-agent-",
+                        root=green_root,
+                        eligibility=None,
+                    ),
+                ],
+                live=frozenset(),
+                limits=admission.Limits(
+                    total=10,
+                    projects={
+                        "blue": {"floor": 0, "ceiling": 4},
+                        "green": {"floor": 0, "ceiling": 4},
+                    },
+                ),
+                quotas={},
+                ledger={},
+                read_labels=lambda kind, repo, number: [],
+                hold_label="hold",
+                pool={},
+                repo_map=None,
+                driven={"blue": ["acme/blue-app"], "green": ["acme/green-app"]},
+                branch_green={"acme/blue-app": True, "acme/green-app": True},
+                config=config(),
+                day_path=os.path.join(tmp, "backfill-day.json"),
+                today="2026-12-03",
+            )
+            store.close()
+        self.assertIsNotNone(result)
+        assert result is not None
+        lines, doc = result
+        text = "\n".join(lines)
+        self.assertIn("would release acme/green-app#8", text)
+        self.assertNotIn("would release acme/blue-app#7", text)
+        self.assertIn("held=2 would-release=1", text)
+        self.assertEqual(
+            doc["would_release"],
+            [{"project": "green", "repo": "acme/green-app", "number": 8}],
+        )
+        # The gate problems carry the bad project's message once, so the
+        # preview itself prints nothing.
+        self.assertEqual(err.getvalue(), "")
 
     def test_plan_json_carries_the_preview_without_releasing(self):
         import json
