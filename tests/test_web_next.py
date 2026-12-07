@@ -347,12 +347,22 @@ class NextSourceDiscipline(unittest.TestCase):
     def test_poll_cadence_has_a_single_resolver(self):
         # The cadence resolves once in ../api.js (BACKOFF_MS/nextDelay):
         # the shell schedules through nextDelay, so a POLL_MS import
-        # here would be dead code, and a local constant a second resolver.
+        # here would be dead code, a BACKOFF_MS import a schedule around
+        # nextDelay, and a local constant a second resolver. Names match
+        # exactly: PEEK_POLL_MS is a live export of the same module and
+        # must not trip the POLL_MS denial.
         app = next_bytes("app.js").decode("utf-8")
         imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
         self.assertTrue(imports, "app.js imports from ../api.js")
-        self.assertIn("nextDelay", " ".join(imports))
-        self.assertNotIn("POLL_MS", " ".join(imports))
+        names = [
+            spec.split(" as ")[0].strip()
+            for chunk in imports
+            for spec in chunk.split(",")
+            if spec.strip()
+        ]
+        self.assertIn("nextDelay", names)
+        self.assertNotIn("POLL_MS", names)
+        self.assertNotIn("BACKOFF_MS", names)
         self.assertIsNone(re.search(r"(const|let|var)\s+POLL_MS\s*=", app))
         self.assertIsNone(re.search(r"POLL_MS\s*=\s*\d+", app))
 
