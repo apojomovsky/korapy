@@ -3262,8 +3262,7 @@ mod tests {
         };
         on_fetched(&mut state, &other, Ok(ready_doc(&["x"])), Some(&other));
         assert_eq!(
-            state.scroll,
-            usize::MAX,
+            state.scroll, TAIL_SCROLL,
             "a retarget opens at the tail while following"
         );
         assert_eq!(state.shown, Some(other));
