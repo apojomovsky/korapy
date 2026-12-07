@@ -10776,7 +10776,14 @@ def _launching_pass_body(
         drift_remaining = len(store.drift_flags())
     except (board.StoreError, sqlite3.Error):
         drift_remaining = 0
-    board_kept = boardsweep.board_line(len(sync_adopted), len(sync_written), drift_remaining)
+    try:
+        missing = store.missing_for()
+    except (board.StoreError, sqlite3.Error):
+        missing = []
+    oldest = f"{missing[0][0]}#{missing[0][1]}" if missing else None
+    board_kept = boardsweep.board_line(
+        len(sync_adopted), len(sync_written), drift_remaining, oldest=oldest
+    )
     if board_kept is not None:
         print(f"korapy drive: {board_kept}", file=err)
     if hub is not None:

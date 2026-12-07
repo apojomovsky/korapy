@@ -148,10 +148,22 @@ class BoardBackedTracker(BoardTracker):
         A targeted GraphQL read finds the issue's board item no matter
         how large the board is (no page cap, no poll). Anything short of
         the full shape is a ``TrackerError``; an issue the board does not
-        hold is one too, never a silent concept-less REST fallback.
+        hold is one too, unless the REST issue behind it is closed:
+        a closed issue never returns to the board, so it reads as the
+        closed REST item instead of failing every pass as ``unknown
+        board item``. An open issue missing from the board still
+        raises: the adopt step owns that path.
         """
         schema = self.board_schema()
-        node = self._fetch_single(schema.project_id, repo, number)
+        try:
+            node = self._fetch_single(schema.project_id, repo, number)
+        except iface.TrackerError as err:
+            if "unknown board item" not in str(err):
+                raise
+            rest_item, _ = self._issues.read_issue(repo, number)
+            if rest_item.state != "closed":
+                raise
+            return rest_item
         rest_item, milestone = self._issues.read_issue(repo, number)
         by_field = {field.id: concept for concept, field in schema.fields.items()}
         board_time, texts, selects = self._node_item(by_field, node)

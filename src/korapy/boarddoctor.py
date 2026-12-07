@@ -68,6 +68,11 @@ _WANT_KIND = {field.concept: field.kind for field in iface.STANDARD_BOARD}
 #: How many missing issue numbers one row names before counting the rest.
 _SHOWN_MISSING = 5
 
+#: Complete polls an open issue may stay off the board before the
+#: off-board row warns: past this many stalled passes the add budget
+#: is not pacing the backlog, it is stuck behind it.
+OFFBOARD_STALL_PASSES = 3
+
 
 def _status_options(
     repo: str, board_config: settings.BoardConfig, field_name: str, live: iface.LiveField
@@ -303,6 +308,43 @@ def missing_finding(repo: str, missing: Sequence[int]) -> FieldFinding:
             f"{repo}: {len(missing)} open issues are missing from the board (numbers {shown}{tail})"
         )
     return FieldFinding(detail=detail, severity="fail", fix="run `korapy github setup --populate`")
+
+
+def offboard_row(
+    site: BoardSite,
+    missing: Sequence[tuple],
+    *,
+    now: float,
+    threshold: int = OFFBOARD_STALL_PASSES,
+) -> BoardRow:
+    """One ``board-offboard`` row over the issues still off the board. Pure.
+
+    ``missing`` holds the ``(repo, number, passes, since)`` rows the
+    board step recorded for this repo, oldest number first. No rows
+    reads ok; rows all within ``threshold`` stalled passes read ok,
+    while a row past it warns, so a new-issue backlog pacing through
+    the per-pass adds stays quiet and only a stuck one surfaces. The
+    detail names the count, the first few numbers and the longest
+    stall; the fix sweeps the repo (or adds the issue by hand, which
+    clears the row on the next complete poll).
+    """
+    name = f"board-offboard:{site.repo}"
+    fix = f"run `korapy board sweep {site.repo} --apply`"
+    if not missing:
+        return BoardRow(name, "ok", f"{site.repo}: nothing off the board", "")
+    numbers = [number for _, number, _, _ in missing]
+    shown = ", ".join(f"#{number}" for number in numbers[:_SHOWN_MISSING])
+    rest = len(numbers) - _SHOWN_MISSING
+    tail = f" and {rest} more" if rest > 0 else ""
+    longest = max(passes for _, _, passes, _ in missing)
+    if len(numbers) == 1:
+        detail = f"{site.repo}: 1 open issue off the board (#{numbers[0]}"
+    else:
+        detail = f"{site.repo}: {len(numbers)} open issues off the board ({shown}{tail}"
+    detail += f"; longest stall {longest} passes)"
+    if longest > threshold:
+        return BoardRow(name, "warn", detail, fix)
+    return BoardRow(name, "ok", detail, "")
 
 
 def drift_row(site: BoardSite, flags: Sequence[tuple], *, now: float) -> BoardRow:
@@ -554,6 +596,35 @@ def _drift_rows(
     return rows
 
 
+def _offboard_rows(
+    sites: Sequence[BoardSite], store: board.Store, *, now: float
+) -> dict[str, BoardRow]:
+    """One ``board-offboard`` row per board site with issues off the board.
+
+    Reads the missing set the board step recorded; a repo with nothing
+    off the board gets no row, so a clean board adds no noise. A repo
+    whose missing set cannot be read fails that repo's row closed
+    instead of reporting on partial knowledge.
+    """
+    rows: dict[str, BoardRow] = {}
+    for site in sites:
+        if site.drift_max_age_s is None:
+            continue
+        try:
+            missing = store.missing_for(site.repo)
+        except Exception as err:
+            rows[site.repo] = BoardRow(
+                f"board-offboard:{site.repo}",
+                "fail",
+                f"{site.repo}: cannot read the off-board issues: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+            continue
+        if missing:
+            rows[site.repo] = offboard_row(site, missing, now=now)
+    return rows
+
+
 def check_sites(
     sites: Sequence[BoardSite],
     *,
@@ -586,6 +657,7 @@ def check_sites(
     board_sites = [site for kind, site in kinds if kind == "board"]
     board_rows: list[BoardRow] = []
     drift_rows: dict[str, BoardRow] = {}
+    offboard_rows: dict[str, BoardRow] = {}
     if board_sites:
         if fetch is None or open_store is None:
             board_rows = [
@@ -617,6 +689,7 @@ def check_sites(
                         for site in board_sites
                     ]
                     drift_rows = _drift_rows(board_sites, store, now=moment)
+                    offboard_rows = _offboard_rows(board_sites, store, now=moment)
                 finally:
                     store.close()
     positions = [index for index, (kind, _) in enumerate(kinds) if kind == "board"]
@@ -629,6 +702,8 @@ def check_sites(
             rows.append(placed[index])
             if site.repo in drift_rows:
                 rows.append(drift_rows[site.repo])
+            if site.repo in offboard_rows:
+                rows.append(offboard_rows[site.repo])
     return rows
 
 

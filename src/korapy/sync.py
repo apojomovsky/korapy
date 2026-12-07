@@ -91,6 +91,14 @@ settings.register(
     "rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)",
 )
 
+#: Seconds a refused board write stays set aside before the next retry.
+#: A stuck add or Status write counts once against the pass budget, then
+#: cools: while cooling the step skips it without attempting or counting
+#: it, so new issues stop queueing behind items the board cannot take.
+#: The sweep runs uncapped and ignores the cool-down, fixing everything
+#: in one run.
+BOARD_ADD_COOLDOWN_S = 3600.0
+
 
 def rolling_audit_limit(root=None) -> int:
     """One pass's rolling-audit cap: the `sync.audit_per_pass` setting.
@@ -331,22 +339,44 @@ def sync_repo(
     return SyncResult(seen, nxt, (), store_errors=tuple(store_errors))
 
 
-def _adopt_after_poll(reader, schema, repo, found, *, page_after, resume, now, uncapped=False):
+def _refused_add_target(line) -> tuple | None:
+    """The ``(repo, number)`` behind one ``could not add`` line, else None. Pure.
+
+    The one parser for the shared adder's refusal lines, so the adopt
+    step cools exactly the item the board refused instead of guessing.
+    """
+    head, sep, _ = line.partition(" to the board:")
+    if not sep:
+        return None
+    name = head[len("could not add ") :] if head.startswith("could not add ") else ""
+    repo, hash_mark, number = name.rpartition("#")
+    if not repo or hash_mark != "#" or not number.isdigit():
+        return None
+    return repo, int(number)
+
+
+def _adopt_after_poll(
+    reader, schema, repo, found, *, page_after, resume, now, uncapped=False, store=None
+):
     """Add the tracker's missing issues to the board.
 
     Returns ``(added, adopt_lines, refused_lines, outage_lines)``: the
     ``repo#N`` names adopted this call, one line per failed add
-    (retried next pass, never counted toward an exit), the rejection
-    line when the tracker answered with one, and the outage line when
-    the tracker was unreachable or rate limited. The adopt runs only
-    on a complete view: the poll started at the head (no resume token)
-    and reached the end, so the polled items are the whole membership
-    and adding cannot duplicate. A reader without an adopt cap
-    (``board_adopt_limit``) skips the adopt, unless the sweep runs
-    uncapped: then the cap reads as unlimited and every missing issue
-    is adopted in one run. A reader with no adopt seam at all reports
-    one refused line instead of crashing, so the sweep names the repo
-    it cannot fix.
+    (retried after the cool-down, never counted toward an exit), the
+    rejection line when the tracker answered with one, and the outage
+    line when the tracker was unreachable or rate limited. The adopt
+    runs only on a complete view: the poll started at the head (no
+    resume token) and reached the end, so the polled items are the
+    whole membership and adding cannot duplicate. A reader without an
+    adopt cap (``board_adopt_limit``) skips the adopt, unless the
+    sweep runs uncapped: then the cap reads as unlimited and every
+    missing issue is adopted in one run. A reader with no adopt seam
+    at all reports one refused line instead of crashing, so the sweep
+    names the repo it cannot fix. A refused add counts once and cools:
+    while cooling the item reads as already present, so it costs no
+    call and no budget and the next pass spends both on new issues.
+    A later success clears the set-aside. The sweep runs uncapped and
+    ignores the cool-down.
     """
     limit = None if uncapped else getattr(reader, "board_adopt_limit", None)
     if limit is None and not uncapped:
@@ -357,12 +387,35 @@ def _adopt_after_poll(reader, schema, repo, found, *, page_after, resume, now, u
     if adopt is None:
         return (), (), (f"{repo}: the board reader has no adopt seam",), ()
     present = {(item.repo, item.number) for item in found}
+    if store is not None and not uncapped:
+        try:
+            present |= set(store.add_cooling_for(repo, now=now))
+        except (board.StoreError, sqlite3.Error):
+            pass
     try:
         adopted = adopt(schema.project_id, repo, present, limit=limit, now=now)
     except iface.TrackerRejected as err:
         return (), (), (f"{repo}: {err}",), ()
     except iface.TrackerError as err:
         return (), (), (), (f"{repo}: {err}",)
+    if store is not None and not uncapped:
+        try:
+            for name in adopted.added:
+                target_repo, _, raw = name.rpartition("#")
+                if target_repo and raw.isdigit():
+                    store.clear_add_skip(target_repo, int(raw))
+            for line in adopted.refused:
+                target = _refused_add_target(line)
+                if target is not None:
+                    store.note_add_skip(
+                        target[0],
+                        target[1],
+                        now=now,
+                        cooldown_s=BOARD_ADD_COOLDOWN_S,
+                        error=line,
+                    )
+        except (board.StoreError, sqlite3.Error):
+            pass
     outage: list[str] = []
     if adopted.stopped is not None:
         message, retry_after = adopted.stopped
@@ -531,7 +584,9 @@ def sync_board_status(
     Status differs from the derived one, one write per changed card, at
     most the reader's cap per pass; the rest carries to the next pass.
     The sweep runs uncapped: every drifted card is written in one run.
-    A failed card is one status line and the step moves on.
+    A failed card is one status line and the step moves on, and a
+    persistently refused card cools: while cooling the step skips it
+    without attempting or counting it, like the adopt step.
 
     ``pulls`` is the per-issue set of issue numbers holding an open
     linked pull, resolved once per repo by the caller through the
@@ -585,6 +640,8 @@ def sync_board_status(
         elif action == "write":
             if limit is not None and len(written) >= limit:
                 continue
+            if not uncapped and store.add_skip_cooling(card.repo, card.number, now=now):
+                continue
             try:
                 write(card.repo, card.number, payload)
             except iface.TrackerRateLimited as err:
@@ -595,10 +652,31 @@ def sync_board_status(
                 return StatusOutcome(tuple(written), tuple(errors), tuple(status_errors))
             except iface.TrackerError as err:
                 status_errors.append(f"{card.repo}#{card.number}: {err}")
+                if not uncapped and _coolable_status_error(str(err)):
+                    store.note_add_skip(
+                        card.repo,
+                        card.number,
+                        now=now,
+                        cooldown_s=BOARD_ADD_COOLDOWN_S,
+                        error=str(err),
+                    )
                 continue
+            store.clear_add_skip(card.repo, card.number)
             store.record_status_set(card.repo, card.number, payload, derived, now=now)
             written.append(f"{card.repo}#{card.number}")
     return StatusOutcome(tuple(written), tuple(errors), tuple(status_errors))
+
+
+def _coolable_status_error(text) -> bool:
+    """Whether a Status write failure is set aside instead of retried next pass. Pure.
+
+    The one classifier for persistent write refusals: an unreachable
+    tracker or a rate limit is transient (the outage path already paces
+    it), while an unknown item, a missing field or a refused mutation
+    reads the same answer every pass until the board changes by hand.
+    """
+    lowered = text.lower()
+    return "unreachable" not in lowered and "rate limit" not in lowered
 
 
 def _sync_board_status(
@@ -652,7 +730,18 @@ def _sync_board_status(
 
 
 def _record_board_drift(
-    store, reader, schema, repo, found, *, pulls, pulls_error, now, complete, live=None
+    store,
+    reader,
+    schema,
+    repo,
+    found,
+    *,
+    pulls,
+    pulls_error,
+    now,
+    complete,
+    live=None,
+    adopted=(),
 ):
     """Reconcile this poll's drift verdicts in the store.
 
@@ -667,18 +756,21 @@ def _record_board_drift(
     per-pass caps only pace the pass; the verdicts stay objective. A
     corrupt stored row raises ``board.StoreError``: the caller reports
     it as one store line and records nothing, the way it already
-    reports rows the upsert cannot apply.
+    reports rows the upsert cannot apply. ``adopted`` names the
+    ``repo#N`` refs this poll just added: they are already on the
+    board, so the missing set clears them instead of counting them.
     """
     mapped = _status_setup(reader, schema, uncapped=True)
     status_active = mapped is not None
     names = boardstatus.option_names(mapped[3].options) if mapped is not None else {}
     ids = dict(mapped[2]) if mapped is not None else {}
     present = {(item.repo, item.number) for item in found}
+    open_cards = boardsweep.store_cards(store.items(repo=repo, state="open"))
     boardsweep.reconcile(
         store,
         repo,
         cards=boardsweep.poll_cards(found),
-        open_cards=boardsweep.store_cards(store.items(repo=repo, state="open")),
+        open_cards=open_cards,
         present=present,
         names=names,
         ids=ids,
@@ -690,6 +782,35 @@ def _record_board_drift(
         adopt_active=True,
         live=live,
     )
+    if complete:
+        landed = set()
+        for name in adopted:
+            target_repo, hash_mark, raw = name.rpartition("#")
+            if hash_mark == "#" and raw.isdigit():
+                landed.add((target_repo, int(raw)))
+        _record_board_missing(store, repo, open_cards, present, now=now, landed=landed)
+
+
+def _record_board_missing(store, repo, open_cards, present, *, now, landed=frozenset()):
+    """Maintain the off-board set over one complete poll. Pure bookkeeping.
+
+    The one writer of the missing table: every open stored row the
+    poll did not hold counts one more stalled pass, while a row back
+    on the board, closed or gone clears. A partial poll proves
+    nothing missing, so only a complete one reaches here. ``landed``
+    holds the ``(repo, number)`` keys this poll just added: they are
+    already on the board, so they clear instead of counting.
+    """
+    missing = {
+        (move.repo, move.number)
+        for move in boardsweep.missing_moves(open_cards, present=present, now=now)
+    }
+    for key in missing:
+        if key[0] == repo and key not in landed:
+            store.note_missing(key[0], key[1], now=now)
+    for _, number, _, _ in store.missing_for(repo):
+        if (repo, number) not in missing or (repo, number) in landed:
+            store.clear_missing(repo, number)
 
 
 def _stored_rows(store: board.Store):
@@ -847,6 +968,7 @@ def sync_board_repo(
         resume=resume,
         now=now,
         uncapped=uncapped,
+        store=store,
     )
     status, pulls, pulls_error = _sync_board_status(
         store,
@@ -872,6 +994,7 @@ def sync_board_repo(
                 now=now,
                 complete=resume is None and page_after is None,
                 live=live,
+                adopted=adopt_added,
             )
         except board.StoreError as err:
             # The upserts above read clean, so this is new information
