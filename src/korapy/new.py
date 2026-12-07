@@ -644,7 +644,7 @@ def _bootstrap_board(repo, entry_name, ops_root, provisioner_factory, target, gi
     sys.stdout.write(tracker_iface.render_provision(repo, provision))
     if provision.refused:
         return bool(provision.created), True
-    toml_target = os.path.join(ops_root, settings.PROJECT_FILE)
+    toml_target = settings.project_path(ops_root)
     new_text, noop = init.board_table_change(toml_target, entry_name, spec, provision)
     if not noop:
         try:

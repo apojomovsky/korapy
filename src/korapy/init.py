@@ -765,7 +765,7 @@ def _expected_ceiling(root, git):
     default = settings.REGISTRY["agents.cap"].default
     if not isinstance(default, int) or isinstance(default, bool):
         raise InitError("internal: agents.cap is not an int setting")
-    raw = _read_text(os.path.join(root, settings.PROJECT_FILE))
+    raw = _read_text(settings.project_path(root))
     if raw is None:
         return default
     try:
@@ -1343,7 +1343,7 @@ def apply(ops_root, clone_root, inputs, opts, git, split, ops_created=False, ops
     where both roots are the same directory. `ops_created` is true when the
     ops root did not exist; `ops_fresh` when apply runs `git init` there.
     """
-    toml_target = os.path.join(ops_root, settings.PROJECT_FILE)
+    toml_target = settings.project_path(ops_root)
     if split:
         try:
             stored = settings.covering_repo(ops_root, clone_root)
@@ -1765,7 +1765,7 @@ def _unapply(opts, remove, git):
         sys.stdout.write(f"kept {target} ({reason})\n")
     if removed or unset or exclude_removed:
         sys.stdout.write(
-            f"left for you to delete: {os.path.join(ops_root, settings.PROJECT_FILE)},"
+            f"left for you to delete: {settings.project_path(ops_root)},"
             f" {os.path.join(ops_root, OVERLAY_FILE)}\n"
         )
     else:

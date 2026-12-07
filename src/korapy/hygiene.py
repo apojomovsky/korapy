@@ -434,7 +434,7 @@ def rules(root):
     if not root:
         return {}
     table = settings.read_project(root)
-    return check_table(table.get("hygiene", {}), os.path.join(root, settings.PROJECT_FILE))
+    return check_table(table.get("hygiene", {}), settings.project_path(root))
 
 
 def _base_dir(rule, root, env, worktrees_setting):

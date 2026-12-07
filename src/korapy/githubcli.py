@@ -334,7 +334,7 @@ def _setup_mapping(root, resolved, spec, provision, out, err, *, plan):
     a board that does not exist) notes the deferred table instead: its
     number is unknowable until the board exists.
     """
-    toml_target = os.path.join(root, settings.PROJECT_FILE)
+    toml_target = settings.project_path(root)
     if plan and provision.number is None and not provision.project_id:
         out.write(f"would write the [repo.board] table for {resolved.name} once the board exists\n")
         return False

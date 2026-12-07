@@ -3857,7 +3857,7 @@ def load_resource_readings(
     tables = resolved.resources
     priced = frozenset(tables.roles) if tables is not None else frozenset()
     try:
-        where = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)
+        where = settings.host_config_path()
     except paths.PathError:
         where = "the host config"
     try:
