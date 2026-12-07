@@ -185,6 +185,44 @@ class AgentState(unittest.TestCase):
             "lost",
         )
 
+    def test_agent_status_stale_with_a_live_unit_is_quiet(self):
+        """Ticket 1977: a running unit with no fresh heartbeat reads quiet, not lost."""
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                600,
+                True,
+            ),
+            "quiet",
+        )
+
+    def test_agent_status_stale_with_a_dead_unit_is_lost(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                600,
+                False,
+            ),
+            "lost",
+        )
+
+    def test_agent_status_stale_with_unknown_liveness_stays_lost(self):
+        for unknown in (None, 0, "yes"):
+            self.assertEqual(
+                dashboard.agent_status(
+                    {
+                        "state": "stale",
+                        "derived": "stalled",
+                        "idle_s": 10_000,
+                        "command": None,
+                    },
+                    600,
+                    unknown,
+                ),
+                "lost",
+                repr(unknown),
+            )
+
     def test_agent_status_live_command_runs_past_the_quiet_bound(self):
         self.assertEqual(
             dashboard.agent_status(
