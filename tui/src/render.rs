@@ -293,8 +293,8 @@ pub(crate) fn saved_title(app: &App) -> String {
 /// The outage sentence for a saved screen, if the server is out:
 /// the existing down sentence with the retry countdown, or the
 /// slow sentence with the elapsed read when the build outlasts the
-/// read timeout. Home prints it below the saved title; the footer,
-/// agent and detail views pair it with the saved line through
+/// read timeout. Home prints it below the saved title; the footer
+/// and agent views pair it with the saved line through
 /// `down_sentence`, so every surface names the same sentence.
 fn saved_outage_sentence(app: &App) -> Option<String> {
     match &app.footer {

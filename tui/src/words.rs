@@ -81,7 +81,7 @@ pub const BACK_WORD: &str = "quit";
 /// The hint-bar word for opening the full-screen agent view, and for
 /// Enter on a needs-you row that jumps to its agent row first.
 pub const OPEN_WORD: &str = "open";
-/// The hint-bar word for opening the needs-you detail view: Enter on
+/// The hint-bar word for opening the needs-you popup: Enter on
 /// an item with no agent row shows the ticket there, never a jump.
 pub const DETAILS_WORD: &str = "details";
 /// The hint-bar word for Enter on a limit item: it parks focus on the
@@ -223,9 +223,9 @@ pub const EMPTY_AGE: &str = "·";
 /// render it exactly like a missing phrase, never as text.
 pub const UNKNOWN_WORD: &str = "unknown";
 /// The ledger detail-line labels (design 1.1): `why` and `do` mark
-/// the fixed foot-of-table line. The one-screen detail view keeps
-/// its colon labels; the ledger line reads without them, as the
-/// section 5 mockups show.
+/// the fixed foot-of-table line. The retired one-screen detail view
+/// kept its colon labels; the ledger line reads without them, as
+/// the section 5 mockups show.
 pub const DETAIL_WHY: &str = "why ";
 pub const DETAIL_DO: &str = "do ";
 /// The decision options label for the Needs-you detail line: the
