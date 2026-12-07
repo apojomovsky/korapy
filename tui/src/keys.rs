@@ -1068,7 +1068,7 @@ mod tests {
         }
         assert!(
             hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD)).contains("Enter details"),
-            "a row with no agent row opens the detail view, got {:?}",
+            "a row with no agent row opens the popup, got {:?}",
             hint_bar(Pane::NeedsYou, Some(words::DETAILS_WORD))
         );
         assert!(
