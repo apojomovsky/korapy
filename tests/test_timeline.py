@@ -253,6 +253,27 @@ class WorkerRunningNoPull(unittest.TestCase):
         self.assertEqual(steps["taken"]["at"], T1)
         self.assertEqual(steps["taken"]["detail"], "claimed, released")
 
+    def test_taken_reports_the_take_not_the_spawn_delay(self):
+        spawn = T1 + 60.0
+        journal = [journal_event("start", T1, kind="start", reason="started")]
+        agents = [agent("worker-1", "worker", spawn)]
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=T1,
+                claim_agent="worker-1",
+                journal=journal,
+                agents=agents,
+            ),
+            NOW,
+        )
+        check_shape(self, doc)
+        steps = main_steps(doc)
+        self.assertEqual(steps["taken"]["state"], "done")
+        self.assertEqual(steps["taken"]["at"], T1)
+        self.assertEqual(steps["taken"]["until"], spawn)
+        self.assertEqual(steps["ready"]["until"], T1)
+        self.assertEqual(steps["worker"]["at"], spawn)
+
 
 class HeldBehindRedBranch(unittest.TestCase):
     def test_waiting_names_the_block_and_folds(self):
@@ -422,6 +443,37 @@ class RetakenTicket(unittest.TestCase):
         self.assertEqual(steps["ready"]["at"], self.A1)
         self.assertEqual(steps["taken"]["at"], self.A3)
         self.assertNotIn("until", steps["taken"])
+
+    def test_worker_alone_marks_the_take(self):
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=None,
+                claim_agent=None,
+                journal=[],
+                agents=[agent("worker-1", "worker", self.A1)],
+            ),
+            self.NOW2,
+        )
+        check_shape(self, doc, now=self.NOW2)
+        steps = main_steps(doc)
+        self.assertEqual(steps["taken"]["at"], self.A1)
+        self.assertEqual(steps["taken"]["until"], self.A1)
+
+    def test_pull_alone_marks_the_take(self):
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=None,
+                claim_agent=None,
+                journal=[],
+                agents=[],
+                pull={"number": 12, "state": "open", "opened_at": self.A1},
+            ),
+            self.NOW2,
+        )
+        check_shape(self, doc, now=self.NOW2)
+        steps = main_steps(doc)
+        self.assertEqual(steps["ready"]["until"], self.A1)
+        self.assertEqual(steps["taken"]["at"], self.A1)
 
 
 class InReviewTwoFixRounds(unittest.TestCase):
@@ -1033,6 +1085,33 @@ class BadBundles(unittest.TestCase):
             NOW,
         )
         check_shape(self, doc)
+
+
+class NonFiniteStamps(unittest.TestCase):
+    def test_stamp_dates_skips_non_finite_times(self):
+        rows = [
+            {"key": "taken", "at": float("inf")},
+            {"key": "worker", "at": float("nan")},
+            {"key": "filed", "at": T},
+        ]
+        timeline._stamp_dates(rows)
+        for row in rows:
+            self.assertNotIn("date", row)
+
+    def test_build_timeline_with_non_finite_claim_never_crashes(self):
+        doc = timeline.build_timeline(
+            bundle(
+                claim_at=float("inf"),
+                claim_agent="worker-1",
+                journal=[journal_event("start", float("inf"), kind="start")],
+                agents=[agent("worker-1", "worker", float("inf"))],
+            ),
+            NOW,
+        )
+        for row in doc["steps"]:
+            self.assertNotIn("date", row)
+        for event in doc["events"]:
+            self.assertNotIn("date", event)
 
 
 def assembled_bundle(**over):
