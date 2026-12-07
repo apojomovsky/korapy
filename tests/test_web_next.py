@@ -72,6 +72,14 @@ def strip_full_line_comments(text):
     return re.sub(r"(?m)^[ \t]*//[^\n]*", "", text)
 
 
+# One resolver for "no inline style attribute": CSP style-src 'self'
+# silently drops style=, and HTML allows whitespace around the "="
+# in any case, so a plain "style=" substring check misses variants.
+# The lookbehind keeps data-style (a legal data-* attribute) clean:
+# "-" is a non-word char, so \b alone would match it as a boundary.
+STYLE_ATTR = re.compile(r"(?<![-\w])style\s*=", re.IGNORECASE)
+
+
 class NextCase(unittest.TestCase):
     """A live loopback server per test, shut down on cleanup."""
 
@@ -285,7 +293,25 @@ class NextSourceDiscipline(unittest.TestCase):
         for name in NEXT_FILES:
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn(".style", text, name)
-            self.assertNotIn("style=", text, name)
+            self.assertIsNone(STYLE_ATTR.search(text), name)
+
+    def test_style_attr_guard_catches_whitespace_and_case_variants(self):
+        # STYLE_ATTR is the guard above: without the \s* and IGNORECASE,
+        # '<div style = "x">' ships and the suite stays green.
+        for probe in (
+            '<div style="x">',
+            '<div style = "x">',
+            "<div STYLE=x>",
+            '<div STYLE = "x">',
+        ):
+            self.assertIsNotNone(STYLE_ATTR.search(probe), probe)
+        for clean in (
+            "<div>",
+            "list-style: none;",
+            '<div data-style="x">',
+            '<link rel="stylesheet" href="/ui/next/tokens.css">',
+        ):
+            self.assertIsNone(STYLE_ATTR.search(clean), clean)
 
     def test_running_now_prefers_the_server_summary(self):
         # The card reads the snapshot's agents_summary tallies, never
@@ -446,9 +472,7 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIsNone(
             re.search(r"<style", text, re.IGNORECASE), "no inline style element in the shell"
         )
-        self.assertIsNone(
-            re.search(r"\bstyle\s*=", text, re.IGNORECASE), "no inline style attribute in the shell"
-        )
+        self.assertIsNone(STYLE_ATTR.search(text), "no inline style attribute in the shell")
         self.assertIsNone(
             re.search(r"\son\w+\s*=", text, re.IGNORECASE), "no inline handler in the shell"
         )
