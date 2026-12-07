@@ -220,11 +220,38 @@ def startup_plain_names_the_prints(paragraph):
     The `--plain` sentence leads with the `(Home, ...)` print list,
     mirroring the `--plain` wording in `tui/README.md` and `--help`,
     and names the Agents table with `agents`, the Log ladder with
-    `log <ref>` and the peek rows with `peek`: a reader scanning only
-    the flags reference learns every print that exists.
+    `log <ref>`, the peek rows with `peek` and one decision's
+    choices with `choices <ref>`: a reader scanning only the flags
+    reference learns every print that exists.
     """
-    prints = ("`agents`", "`log <ref>`", "`peek`")
+    prints = ("`agents`", "`log <ref>`", "`peek`", "`choices <ref>`")
     return "(Home," in paragraph and all(print in paragraph for print in prints)
+
+
+def flags_sentence(section):
+    """The `The flags are ...` sentence of the Terminal dashboard section.
+
+    That sentence is the reference's flag list: it must name exactly
+    the flags `tui/README.md`'s Flags block (and `--help`) names, no
+    fewer and no staled extra.
+    """
+    start = section.index("The flags are ")
+    end = section.index("--help`;", start) + len("--help`")
+    return section[start:end]
+
+
+def plain_sentence_names_the_prints(section):
+    """Whether the flags-area `--plain` sentence names every print.
+
+    Beside the Startup paragraph, the `--plain` sentence above it
+    carries its own print list (the Agents table, the Log ladder,
+    the peek rows, one decision's choices): both lists must name
+    every print, so neither leaves a print to `--help` alone.
+    """
+    start = section.index("`--plain` (or a non-tty stdout)")
+    sentence = section[start : section.index("Startup flags:", start)]
+    prints = ("`agents`", "`log <ref>`", "`peek`", "`choices <ref>`")
+    return all(print in sentence for print in prints)
 
 
 def render_settings_table():
@@ -956,6 +983,39 @@ class TuiReference(unittest.TestCase):
         for flag in sorted(tui_readme_flags()):
             with self.subTest(flag=flag):
                 self.assertIn(flag, section)
+
+    def test_flags_sentence_names_exactly_the_readme_flags(self):
+        # Ticket 1854 (a review low from #1651): the pin read only
+        # from the README to the reference, so a staled extra flag
+        # in the sentence stayed green. The `The flags are ...`
+        # sentence must name exactly the README set: every flag,
+        # and nothing else.
+        section = self.section()
+        self.assertEqual(set(LONG_FLAG_RE.findall(flags_sentence(section))), tui_readme_flags())
+
+    def test_a_stale_extra_flag_disagrees_with_the_reference(self):
+        """The ticket's failing scenario: a renamed flag lingers."""
+        sentence = flags_sentence(self.section())
+        self.assertNotEqual(set(LONG_FLAG_RE.findall(sentence + " `--stream`")), tui_readme_flags())
+
+    def test_a_dropped_flag_disagrees_with_the_reference(self):
+        """The ticket's failing scenario: a flag falls out of the list."""
+        sentence = flags_sentence(self.section())
+        self.assertIn("`--verbose`,", sentence)
+        dropped = sentence.replace("`--verbose`,", "")
+        self.assertNotEqual(set(LONG_FLAG_RE.findall(dropped)), tui_readme_flags())
+
+    def test_flags_area_plain_sentence_names_every_print(self):
+        # Ticket 1854 (a review low from #1651): beside the Startup
+        # paragraph, the flags-area `--plain` sentence carries its
+        # own print list, which never named `choices <ref>`.
+        self.assertTrue(plain_sentence_names_the_prints(self.section()))
+
+    def test_flags_area_plain_sentence_without_the_print_list_stales(self):
+        """The ticket's failing scenario: the bare print sentence."""
+        stale = re.sub(r"\(the Agents table[^)]*\)", "", self.section())
+        self.assertNotIn("(the Agents table", stale)
+        self.assertFalse(plain_sentence_names_the_prints(stale))
 
     def test_terminal_section_names_the_current_tui_defaults(self):
         section = self.section()

@@ -173,11 +173,14 @@ Flags:
   --plain           print once as plain lines and exit (Home, the
                     agents table with `agents`, one ticket's Log
                     ladder with `log <ref>`, the selected agent's
-                    peek with `peek`)
+                    peek with `peek`, one decision's choices with
+                    `choices <ref>`)
   agents            open the Agents screen instead of Home (with
                     `--plain`, print its table and exit)
   log <ref>         print one ticket's Log ladder and exit (with
                     `--plain`; `repo#number`, e.g. `log repo-a#41`)
+  choices <ref>     print one decision's answer choices and exit
+                    (with `--plain`; `repo#number`)
   peek              with `--plain`, print the selected agent's peek
                     rows and exit (no interactive peek screen)
   --ascii           use the ASCII glyph set
