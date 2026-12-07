@@ -2746,7 +2746,8 @@ mod tests {
     /// A fake server scripting the `--plain peek` path: startup
     /// version, one snapshot poll with a listed agent, then the one
     /// peek fetch for that agent. The peek carries a says line and a
-    /// folded result, like the ticket's captured stream.
+    /// folded result, like the ticket's captured stream, with the
+    /// serve contract's head marks on every row.
     fn fake_snapshot_then_peek() -> (String, thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
@@ -2783,11 +2784,11 @@ mod tests {
                         "200 OK",
                         "{\"peek\":{\"state\":\"ready\",\"lines\":[\
                         {\"at\":\"2026-11-07T19:40:01-03:00\",\"kind\":\"bash\",\
-                        \"text\":\"{\\\"command\\\": \\\"make test\\\"}\"},\
+                        \"text\":\"{\\\"command\\\": \\\"make test\\\"}\",\"head\":true},\
                         {\"at\":\"2026-11-07T19:40:02-03:00\",\"kind\":\"result\",\
-                        \"text\":\"-> bash | success\"},\
+                        \"text\":\"-> bash | success\",\"head\":true},\
                         {\"at\":\"2026-11-07T19:40:02-03:00\",\"kind\":\"result\",\
-                        \"text\":\"line 0 ok\"}],\"truncated\":false}}",
+                        \"text\":\"line 0 ok\",\"head\":false}],\"truncated\":false}}",
                     )
                 } else {
                     response(
