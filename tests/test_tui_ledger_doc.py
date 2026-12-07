@@ -80,7 +80,7 @@ def pipeline_strip_lines(lines):
 
     Low 1451: key on any `tickets.STAGES` word (plus the drive
     `starts today` count that shares the ruled strip, plus a bare
-    `review \\d` count so a reflow stranding a renamed count alone
+    `\breview \\d` count so a reflow stranding a renamed count alone
     still selects it) instead of on `review` plus a rule character.
     A reflowed strip can wrap so the first ruled line reads
     `queued 2 ... working 2` with no `review` token, and a renamed
@@ -99,7 +99,7 @@ def pipeline_strip_lines(lines):
         line
         for line in lines
         if not line.startswith(BORDER_OPENERS)
-        and (any(token in line for token in tokens) or re.search(r"review \d", line) is not None)
+        and (any(token in line for token in tokens) or re.search(r"\breview \d", line) is not None)
     ]
 
 
@@ -262,6 +262,7 @@ class LedgerDocContent(unittest.TestCase):
         self.assertIsNotNone(re.search(r"(?<!in )review \d", renamed))
         self.assertEqual(pipeline_strip_lines(["foo 1 │ bar 2"]), [])
         self.assertEqual(pipeline_strip_lines(["│ in review 1 │"]), [])
+        self.assertEqual(pipeline_strip_lines(["preview 2 more rows"]), [])
         prose_text = (
             "the stages print in pipeline order: queued, blocked, working\n"
             "```\n"
