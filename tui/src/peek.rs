@@ -804,12 +804,13 @@ fn reanchored_scroll(
     while end < after.rows && after.row_entry[end] == index {
         end += 1;
     }
-    let rule_rows = usize::from(after.row_rule[after.entry_first_row[index]]);
-    let shown = (end - after.entry_first_row[index])
-        .saturating_sub(rule_rows)
-        .max(1);
+    // The entry head always opens the entry: entry_first_row names
+    // the first content row past any rule, never the rule itself,
+    // so no rule offset rides along here.
+    debug_assert!(!after.row_rule[after.entry_first_row[index]]);
+    let shown = (end - after.entry_first_row[index]).max(1);
     let intra = intra.min(shown - 1);
-    let first = first_row + rule_rows + intra;
+    let first = first_row + intra;
     let held = invert(first);
     (held, Some(rebuild(intra, false)))
 }
@@ -3785,6 +3786,79 @@ mod tests {
             again_rebuilt.as_ref().map(|anchor| anchor.head.as_str()),
             Some("c"),
             "the anchor still names the held entry"
+        );
+    }
+
+    #[test]
+    fn a_held_rule_reanchors_onto_its_entry_head() {
+        // A cursor parked on the thin dim rule belongs to the entry
+        // below it: the refresh re-anchors onto that entry's head,
+        // not the rule, so the viewport shifts one row while the
+        // entry under the cursor stays put.
+        fn doc(texts: &[(&str, &str)]) -> PeekDoc {
+            PeekDoc {
+                state: "ready".to_string(),
+                lines: texts
+                    .iter()
+                    .map(|(at, text)| PeekLine {
+                        at: at.to_string(),
+                        kind: String::new(),
+                        text: text.to_string(),
+                        head: true,
+                    })
+                    .collect(),
+                truncated: false,
+            }
+        }
+        let old = doc(&[("19:40:00", "a"), ("19:40:01", "b"), ("19:40:02", "c")]);
+        let new = doc(&[("19:40:01", "b"), ("19:40:02", "c"), ("19:40:03", "d")]);
+        let before = super::entry_layout(&old, 80, false);
+        assert_eq!(
+            before.row_rule,
+            vec![false, true, false, true, false],
+            "single-row heads with their rules, got {:?}",
+            before.row_rule
+        );
+        assert_eq!(
+            before.entry_first_row,
+            vec![0, 2, 4],
+            "each head follows its rule, got {:?}",
+            before.entry_first_row
+        );
+        // The raw offset path: body row 3 is the rule before `c`.
+        assert!(before.row_rule[3], "row 3 is the rule before `c`");
+        let (held, rebuilt) = super::reanchored_scroll(&old, &new, 3, None, 80, false);
+        assert_eq!(held, 2, "a held rule reads its entry's head, not the rule");
+        let rebuilt = rebuilt.expect("a held rule rebuilds its anchor");
+        assert_eq!(
+            rebuilt.head, "c",
+            "the anchor names the entry below the rule"
+        );
+        assert_eq!(
+            rebuilt.intra, 0,
+            "a rule anchor carries no intra-entry offset"
+        );
+        assert!(rebuilt.rule, "a rule anchor stays a rule anchor");
+        // The anchored path: the key path sticks the drawn rule row,
+        // and the refresh inverts the scroll so the frame draws the
+        // held entry first.
+        let mut drawn = super::first_row_anchor(&old, 80, false, 0, 3).expect("row 3 anchors");
+        assert_eq!(drawn.head, "c", "the rule anchors the entry below it");
+        assert!(drawn.rule, "row 3 is a rule anchor");
+        drawn.visible = 2;
+        let (anchored, again) = super::reanchored_scroll(&old, &new, 3, Some(&drawn), 80, false);
+        let again = again.expect("a rule anchor rebuilds");
+        assert_eq!(
+            again.head, "c",
+            "the rebuilt anchor still names the held entry"
+        );
+        assert!(again.rule, "the rebuilt anchor stays a rule anchor");
+        let rows = super::layout_rows(&new, 80, false, 0, None, true).0;
+        let rule_at = |row: usize| super::is_rule_row(&rows[row]);
+        let window = super::window_body(anchored, rows.len(), 2, None, &rule_at);
+        assert_eq!(
+            window.first, 2,
+            "the frame draws the held entry first, got scroll {anchored}"
         );
     }
 
