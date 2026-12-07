@@ -5678,6 +5678,28 @@ mod tests {
     }
 
     #[test]
+    fn mark_less_result_rows_open_their_own_entries() {
+        // Ticket 1927: a peek document without `head` marks (an older
+        // server, or a hand-built doc) carries two same-stamp `result`
+        // records; each mark-less row opens its own entry like the
+        // serve side's `normalize_line`, so the second summary never
+        // folds into the first entry's `+N lines` marker.
+        let doc: PeekDoc = serde_json::from_value(serde_json::json!({
+            "state": "ready",
+            "lines": [
+                {"at": "t", "kind": "result", "text": "-> bash | success"},
+                {"at": "t", "kind": "result", "text": "-> edit | success"},
+            ],
+            "truncated": false,
+        }))
+        .expect("a mark-less document reads");
+        let entries = entries_for(&doc);
+        assert_eq!(entries.len(), 2, "mark-less rows split, got {entries:?}");
+        assert_eq!(entries[0].texts, vec!["-> bash | success".to_string()]);
+        assert_eq!(entries[1].texts, vec!["-> edit | success".to_string()]);
+    }
+
+    #[test]
     fn an_arrow_prefixed_output_line_joins_its_record() {
         // A tool-result *output* line starting with `-> ` (shell
         // progress like `-> next`) is no new record: the boundary
