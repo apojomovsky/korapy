@@ -668,10 +668,18 @@ pub struct VersionDoc {
 /// line); the pane folds continuation rows under their head instead
 /// of re-inferring the boundary from the text. Older servers send no
 /// kind: it defaults to empty and the pane reads it as `says`. A row
-/// without a mark reads as a continuation, so an unknown row never
-/// opens a phantom entry; the serve side always marks every row (see
-/// `peek.normalize_line`), so the default only governs hand-built
-/// documents.
+/// without a mark opens its own entry, like the serve side's
+/// `peek.normalize_line`, so a mark-less document never folds two
+/// records into one through the compat path; the serve side always
+/// marks every row, so the default only governs hand-built documents
+/// and older servers. The default is behavior-neutral for
+/// non-folding kinds (every `says` line is its own entry either
+/// way); only `result`/`error` folds change, toward splitting, which
+/// matches the old text-prefix behavior for summaries.
+fn default_head() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct PeekLine {
     #[serde(default)]
@@ -680,7 +688,7 @@ pub struct PeekLine {
     pub kind: String,
     #[serde(default)]
     pub text: String,
-    #[serde(default)]
+    #[serde(default = "default_head")]
     pub head: bool,
 }
 
@@ -1091,6 +1099,35 @@ mod tests {
         assert_eq!(doc.steps[1].step, "ready");
         let value = serde_json::to_value(&doc).expect("timeline serializes");
         assert_eq!(value["steps"][0]["key"], "filed");
+    }
+
+    #[test]
+    fn a_missing_head_mark_opens_its_own_entry() {
+        // Ticket 1927: a row without a `head` mark (an older server,
+        // or a hand-built doc) opens its own entry, like the serve
+        // side's `normalize_line`, so two same-stamp `result` records
+        // never fold into one through the compat path.
+        let line: PeekLine = serde_json::from_value(serde_json::json!({
+            "at": "t",
+            "kind": "result",
+            "text": "-> bash | success",
+        }))
+        .expect("a mark-less row reads");
+        assert!(line.head, "a missing mark opens its own entry");
+        let doc: PeekDoc = serde_json::from_value(serde_json::json!({
+            "state": "ready",
+            "lines": [
+                {"at": "t", "kind": "result", "text": "-> bash | success"},
+                {"at": "t", "kind": "result", "text": "-> edit | success"},
+            ],
+            "truncated": false,
+        }))
+        .expect("a mark-less document reads");
+        assert!(
+            doc.lines.iter().all(|line| line.head),
+            "every mark-less row opens its own entry, got {:?}",
+            doc.lines
+        );
     }
 
     #[test]
