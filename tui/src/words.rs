@@ -559,6 +559,21 @@ pub const DRAFT_RESTORED: &str = "draft restored";
 pub fn draft_kept_cause(cause: &str) -> String {
     format!("failed, draft kept ({cause})")
 }
+/// The toast when a send fails and the kept draft never landed: the
+/// same cause in words, so the screen never promises words it lost.
+pub fn draft_not_kept_cause(cause: &str) -> String {
+    format!("failed, draft not kept ({cause})")
+}
+/// Correct a kept-draft toast after its save failed: the corrected
+/// text when the toast is the kept promise, else `None`, so a later
+/// toast (or an already corrected one) never rewinds to an older
+/// failure.
+pub fn correct_unsaved_draft(message: &str) -> Option<String> {
+    let cause = message
+        .strip_prefix("failed, draft kept (")?
+        .strip_suffix(')')?;
+    Some(draft_not_kept_cause(cause))
+}
 /// The pinned line while a post is in flight: the send happened on
 /// a worker thread, so the screen says it is sending instead of
 /// sitting on the old confirm line.
@@ -1381,6 +1396,36 @@ mod tests {
             copied_tmux_off_line("https://example.com/repo-a/38"),
             "copied through tmux (clipboard off: unverified): https://example.com/repo-a/38"
         );
+    }
+
+    #[test]
+    fn the_failed_save_corrects_the_kept_promise() {
+        // A draft save that never lands must not leave the kept
+        // promise on screen: the correction keeps the cause in
+        // words, and anything but the kept promise corrects to
+        // nothing, so a later toast never rewinds.
+        assert_eq!(
+            draft_not_kept_cause("exit 3"),
+            "failed, draft not kept (exit 3)"
+        );
+        assert_eq!(
+            correct_unsaved_draft(&draft_kept_cause("exit 3")),
+            Some(draft_not_kept_cause("exit 3"))
+        );
+        assert_eq!(
+            correct_unsaved_draft(&draft_kept_cause(
+                "exit 4: korapy answer needs an ops root (korapy.toml): no korapy.toml upward"
+            )),
+            Some(draft_not_kept_cause(
+                "exit 4: korapy answer needs an ops root (korapy.toml): no korapy.toml upward"
+            ))
+        );
+        assert_eq!(correct_unsaved_draft(&draft_not_kept_cause("exit 3")), None);
+        assert_eq!(
+            correct_unsaved_draft(&cannot_answer_here_cause("exit 3")),
+            None
+        );
+        assert_eq!(correct_unsaved_draft("posted, agent nudged"), None);
     }
 
     #[test]

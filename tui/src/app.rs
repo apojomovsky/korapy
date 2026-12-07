@@ -159,6 +159,13 @@ pub struct App {
     pub answer_seq: u64,
     /// The in-flight answer send, while one answers.
     pub answer_inflight: Option<AnswerInflight>,
+    /// The kept-draft promise the toast waits on: which save the
+    /// shown `failed, draft kept (...)` toast belongs to. The save
+    /// outcome folds back as `DraftSaved`, which corrects the toast
+    /// only while this promise still matches it, consuming the
+    /// promise on correction, so one save's outcome never rewrites
+    /// another send's toast.
+    pub draft_promise: Option<DraftPromise>,
     /// The exact `korapy answer ...` command the last send showed
     /// when no `korapy` sat on PATH, so `y` yanks it while its
     /// toast still shows. The toast gates the yank: any newer
@@ -344,6 +351,18 @@ pub enum Event {
         /// The kept text, or `None` when no draft waits.
         text: Option<String>,
     },
+    /// A draft save finished: the main loop wrote the kept text (or
+    /// tried to) and hands the outcome back. A failed save corrects
+    /// the kept-draft toast the failed post promised, so the screen
+    /// never claims words kept that never landed.
+    DraftSaved {
+        /// The decision ref the save went out for.
+        reference: String,
+        /// Which box the saved draft belongs to.
+        kind: crate::drafts::DraftKind,
+        /// Whether the write landed.
+        saved: bool,
+    },
     /// Pasted text: the terminal wrapped a bracketed paste, so the
     /// whole paste lands as one event instead of keystrokes. The
     /// fold inserts it literally (newlines included) into whatever
@@ -429,8 +448,10 @@ pub enum Effect {
         kind: crate::drafts::DraftKind,
     },
     /// Save the open box text as the kept draft for one decision ref
-    /// and box kind. The main loop writes it owner-only; a failed
-    /// write changes nothing on screen (the box keeps the text).
+    /// and box kind. The main loop writes it owner-only and folds the
+    /// outcome back as `DraftSaved`; a failed write after a failed
+    /// post corrects the kept-draft toast, and anywhere else the box
+    /// keeps the text.
     DraftSave {
         /// The decision ref the draft belongs to.
         reference: String,
@@ -469,6 +490,19 @@ pub enum AnswerRunResult {
     /// Nothing ran: the IO kind (`NotFound` reads as no `korapy` on
     /// PATH and shows the exact command to yank instead).
     Failed(std::io::ErrorKind),
+}
+
+/// Which save a shown kept-draft toast waits on: the fold matches
+/// `DraftSaved` against this, so a failed save corrects only the
+/// toast its own failed post promised, never another send's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftPromise {
+    /// The decision ref the promised save went out for.
+    pub reference: String,
+    /// Which box the promised save belongs to.
+    pub kind: crate::drafts::DraftKind,
+    /// The exact kept-promise toast text the fold corrects.
+    pub message: String,
 }
 
 /// One in-flight answer send: the fold matches `AnswerDone` against
@@ -672,6 +706,9 @@ fn cannot_answer_here(app: &mut App, pending: &AnswerInflight, cause: &str) -> V
         error: true,
         ticks_left: popup::TOAST_ERR_TICKS,
     });
+    // The refusal toast carries no kept promise, so no save outcome
+    // may rewrite it: the promise dies with the toast it belonged to.
+    app.draft_promise = None;
     app.answer_yank = failure_ticket_url(app, pending);
     effects
 }
@@ -703,9 +740,11 @@ fn draft_kind_for_send(discuss: bool) -> crate::drafts::DraftKind {
 
 /// Keep a failed send's words: the typed text saves as the draft
 /// and the toast names the cause in words (`failed, draft kept
-/// (exit 4)`), so the next open of the same box restores them. An
-/// option-only failure keeps the exit-code toast the fold already
-/// set: there are no words to keep.
+/// (exit 4)`), so the next open of the same box restores them. The
+/// promise is optimistic: the save outcome folds back as
+/// `DraftSaved`, which corrects the toast when the write never
+/// lands. An option-only failure keeps the exit-code toast the fold
+/// already set: there are no words to keep.
 fn keep_failed_draft(app: &mut App, pending: &AnswerInflight, cause: &str) -> Vec<Effect> {
     let text = pending.message.clone().or_else(|| {
         app.popup
@@ -716,14 +755,24 @@ fn keep_failed_draft(app: &mut App, pending: &AnswerInflight, cause: &str) -> Ve
     let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
         return Vec::new();
     };
+    let kind = draft_kind_for_send(pending.discuss);
+    let message = words::draft_kept_cause(cause);
     app.toast = Some(popup::Toast {
-        message: words::draft_kept_cause(cause),
+        message: message.clone(),
         error: true,
         ticks_left: popup::TOAST_ERR_TICKS,
     });
+    // The toast promises this save: its outcome folds back as
+    // `DraftSaved`, which corrects the toast only while the promise
+    // still matches.
+    app.draft_promise = Some(DraftPromise {
+        reference: pending.reference.clone(),
+        kind,
+        message,
+    });
     vec![Effect::DraftSave {
         reference: pending.reference.clone(),
-        kind: draft_kind_for_send(pending.discuss),
+        kind,
         text,
     }]
 }
@@ -969,6 +1018,38 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                 if let Some(pop) = app.popup.as_mut() {
                     pop.answer_text = kept;
                     pop.draft_restored = true;
+                }
+            }
+            Vec::new()
+        }
+        Event::DraftSaved {
+            reference,
+            kind,
+            saved,
+        } => {
+            // A save that never landed corrects the kept promise the
+            // failed post toasted, so the screen never claims words
+            // kept that never landed. The correction lands only
+            // while the promise still matches the event and the toast
+            // still shows the promised text: another box's save, a
+            // later toast, or an already corrected one never rewinds,
+            // and a landed save never consumes the promise out from
+            // under a newer failure's words. Only a correction
+            // consumes the promise.
+            if !saved {
+                if let Some(promise) = app.draft_promise.clone() {
+                    if promise.reference == reference && promise.kind == kind {
+                        if let Some(toast) = app.toast.as_mut() {
+                            if toast.message == promise.message {
+                                if let Some(corrected) =
+                                    words::correct_unsaved_draft(&toast.message)
+                                {
+                                    toast.message = corrected;
+                                    app.draft_promise = None;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Vec::new()
@@ -5799,6 +5880,156 @@ mod tests {
         assert_eq!(
             app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
             Some(popup::AnswerMode::Pick)
+        );
+    }
+
+    #[test]
+    fn failed_post_corrects_the_kept_toast_when_the_save_fails() {
+        // A failed post promises the draft before the write lands;
+        // the save outcome folds back, and a save that never lands
+        // corrects the toast instead of claiming words kept. The
+        // failing save here runs against a set-but-relative state
+        // base, which resolves to no draft file, so the test writes
+        // nowhere.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert_eq!(
+            press(&mut app, "x"),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "x".to_string(),
+            }]
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        let effects = press(&mut app, "Enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RunAnswer { argv, .. } if argv == &vec![
+                    "answer".to_string(),
+                    "repo-a#38".to_string(),
+                    "--message=x".to_string(),
+                ]
+            )),
+            "the typed answer sends with --message, got {effects:?}"
+        );
+        assert_eq!(
+            update(&mut app, answer_done_code(0, 3)),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "x".to_string(),
+            }],
+            "a refused typed send keeps its draft"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.clone()),
+            Some(words::draft_kept_cause("exit 3"))
+        );
+        assert_eq!(
+            app.draft_promise,
+            Some(DraftPromise {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                message: words::draft_kept_cause("exit 3"),
+            }),
+            "the toast promises this save"
+        );
+        // Another box's failed save never rewrites this toast: the
+        // promise still names the answer save.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftSaved {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Discuss,
+                    saved: false,
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.clone()),
+            Some(words::draft_kept_cause("exit 3"))
+        );
+        assert!(
+            app.draft_promise.is_some(),
+            "a foreign save never consumes the promise"
+        );
+        // A landed save keeps the promise as toasted, without
+        // consuming it out from under a newer failure's words.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftSaved {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                    saved: true,
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.clone()),
+            Some(words::draft_kept_cause("exit 3"))
+        );
+        assert!(
+            app.draft_promise.is_some(),
+            "a landed save never consumes the promise"
+        );
+        // A set-but-relative state base resolves to no draft file,
+        // so the failed-post save lands nowhere.
+        let unusable = crate::drafts::Env {
+            korapy_state: Some("relative".to_string()),
+            xdg_state_home: None,
+            home: None,
+        };
+        let outcome = crate::drafts::save(
+            "repo-a#38",
+            crate::drafts::DraftKind::Answer,
+            &unusable,
+            "x",
+        );
+        assert!(outcome.is_err(), "a set-but-relative base saves to no file");
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftSaved {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                    saved: outcome.is_ok(),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.clone()),
+            Some(words::draft_not_kept_cause("exit 3")),
+            "the toast corrects itself instead of claiming words kept"
+        );
+        assert_eq!(app.draft_promise, None, "a correction consumes the promise");
+        // A second failure never rewinds the corrected toast.
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftSaved {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                    saved: false,
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.clone()),
+            Some(words::draft_not_kept_cause("exit 3"))
         );
     }
 
