@@ -270,11 +270,14 @@ def format_move(move) -> str:
     )
 
 
-def board_line(added: int, written: int, remaining: int) -> str | None:
-    """One pass line when the board step changed or found drift, else None.
+def board_line(added: int, written: int, remaining: int, *, oldest=None) -> str | None:
+    """One pass line when the board step changed, found drift, or still has
+    issues off the board, else None.
 
     The dispatch pass prints the line, so the journal shows the board
-    being kept; a quiet pass prints nothing. Pure.
+    being kept; a quiet pass prints nothing. ``oldest`` names the
+    oldest issue number still off the board (``repo#N``), so a stall
+    is visible in the pass summary. Pure.
     """
     parts = []
     if added:
@@ -283,6 +286,8 @@ def board_line(added: int, written: int, remaining: int) -> str | None:
         parts.append(f"{written} status set")
     if remaining:
         parts.append(f"drift remaining: {remaining}")
+    if oldest is not None:
+        parts.append(f"oldest off-board: {oldest}")
     if not parts:
         return None
     return "board kept: " + ", ".join(parts)
