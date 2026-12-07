@@ -450,7 +450,7 @@ def resolve_root_repo(root, repo):
     in. The messages match the `korapy config` verb's, so every spelling
     agrees word for word.
     """
-    if root and not os.path.isfile(os.path.join(root, settings.PROJECT_FILE)):
+    if root and not os.path.isfile(settings.project_path(root)):
         raise settings.SettingsError(f"no {settings.PROJECT_FILE} in --root {root}")
     root = root or settings.find_root(os.getcwd())
     if repo and not root:
