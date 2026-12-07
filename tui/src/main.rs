@@ -1810,7 +1810,13 @@ fn main() {
                     kind,
                     text,
                 } => {
-                    let _ = korapy_tui::drafts::save(reference, *kind, &draft_env, text);
+                    let saved =
+                        korapy_tui::drafts::save(reference, *kind, &draft_env, text).is_ok();
+                    let _ = tx.send(Event::DraftSaved {
+                        reference: reference.clone(),
+                        kind: *kind,
+                        saved,
+                    });
                 }
                 Effect::DraftDelete { reference, kind } => {
                     korapy_tui::drafts::delete(reference, *kind, &draft_env);
