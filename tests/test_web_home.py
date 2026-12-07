@@ -262,6 +262,12 @@ class HomeSourceDiscipline(unittest.TestCase):
         self.assertIn("formatSpan(", body)
         self.assertIn('"not reported"', body)
         self.assertNotIn('" ago"', body)
+        # The miss path never stringifies a stamp: a missing header
+        # now must read "not reported", never raw epoch millis the
+        # way the retired fmt.js duration did with a null nowMs.
+        self.assertIn("Number.isFinite(startMs)", body)
+        self.assertIn("Number.isFinite(nowMs)", body)
+        self.assertNotIn("String(", body)
         section = js_body(text, "function runningSection(")
         self.assertIn("runningFor(parseEpoch(row.started_at), nowMs)", section)
         self.assertNotIn("formatDuration(", section)
