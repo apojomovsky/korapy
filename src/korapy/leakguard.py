@@ -91,7 +91,7 @@ def terms(ops_root, *, host, home, ops_name):
         host=host,
         home=home,
         ops_name=ops_name,
-        project_name=os.path.join(ops_root, settings.PROJECT_FILE),
+        project_name=settings.project_path(ops_root),
     )
 
 

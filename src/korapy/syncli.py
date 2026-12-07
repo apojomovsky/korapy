@@ -34,7 +34,7 @@ import sys
 import time
 from typing import Any
 
-from korapy import board, paths, settings, sync
+from korapy import board, settings, sync
 from korapy import tracker as iface
 from korapy.gitenv import clean_env
 from korapy.github import forge as ghforge
@@ -239,10 +239,8 @@ def repo_operators(root, names, git, *, project=None, host=None, env=None):
                     project=project,
                     repo=name,
                     env=env,
-                    host_name=os.path.join(paths.config_dir(env), settings.HOST_CONFIG_NAME),
-                    project_name=os.path.join(root, settings.PROJECT_FILE)
-                    if root
-                    else settings.PROJECT_FILE,
+                    host_name=settings.host_config_path(env),
+                    project_name=settings.project_path(root) if root else settings.PROJECT_FILE,
                 )
         except settings.SettingsError as problem:
             return None, str(problem)

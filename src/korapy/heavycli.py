@@ -61,13 +61,13 @@ def _resolve(root):
     live budget every admit pass through `budget_fn`, and the next lane
     write refreshes the cached copy.
     """
-    from korapy import heavy, paths, resources, settings
+    from korapy import heavy, resources, settings
 
     resolved = settings.load(root=root)
-    where = os.path.join(root, settings.PROJECT_FILE)
+    where = settings.project_path(root)
     cfg = heavy.check_table(resolved.heavy or None, where)
     host = resources.config(resolved).host
-    host_where = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)
+    host_where = settings.host_config_path()
     budget = heavy.lane_budget(cfg, host, where=host_where)
     return resolved, cfg, budget
 

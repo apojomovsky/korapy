@@ -800,5 +800,111 @@ class SettingReaderWalk(unittest.TestCase):
         self.assertEqual(self.find(files, ["a.key"]), set())
 
 
+#: The path facts with one resolver each: the host config file and the
+#: ops root's file. Every reader goes through `host_config_path` /
+#: `project_path`, so a later change to either derivation updates every
+#: namer at once instead of leaving a stale copy behind.
+PATH_FACT_CONSTS = ("PROJECT_FILE", "HOST_CONFIG_NAME")
+PATH_FACT_HELPERS = ("host_config_path", "project_path")
+
+
+def _join_const_lines(tree):
+    """Linenos of `os.path.join` calls naming a path-fact constant."""
+    lines = []
+    for node in ast.walk(tree):
+        func = getattr(node, "func", None)
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(func, ast.Attribute)
+            and func.attr == "join"
+            and isinstance(func.value, ast.Attribute)
+            and func.value.attr == "path"
+        ):
+            continue
+        if any(
+            isinstance(child, ast.Attribute) and child.attr in PATH_FACT_CONSTS
+            for child in ast.walk(node)
+        ):
+            lines.append(node.lineno)
+    return lines
+
+
+def path_fact_offenders(root):
+    """Files re-deriving the path facts with inline joins.
+
+    `{name: [lineno]}` for every `os.path.join` naming
+    `PROJECT_FILE`/`HOST_CONFIG_NAME` outside the helpers that own
+    those facts. A bare constant (a default name, a message word) is
+    not a join and never counts.
+    """
+    offenders = {}
+    for path in sorted(root.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owned = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name in PATH_FACT_HELPERS:
+                    owned.update(
+                        child.lineno for child in ast.walk(node) if isinstance(child, ast.Call)
+                    )
+        lines = [line for line in _join_const_lines(tree) if line not in owned]
+        if lines:
+            offenders[path.name] = lines
+    return offenders
+
+
+class PathFactResolvers(unittest.TestCase):
+    """Both path facts resolve through one helper each, nowhere else.
+
+    The review of the backfill snapshot fix found the helpers'
+    docstrings claiming what the tree did not yet hold: inline joins
+    across other modules re-derived the same two paths with nothing
+    pinning the copies together. This fails naming every stale copy.
+    """
+
+    def test_no_inline_join_rederives_the_path_facts(self):
+        self.assertEqual(path_fact_offenders(SRC_ROOT), {})
+
+
+class PathFactWalk(unittest.TestCase):
+    """The walk itself, over fixture trees: what counts as a copy."""
+
+    def find(self, files):
+        with tempfile.TemporaryDirectory(prefix="korapy-path-facts-") as tmp:
+            root = Path(tmp)
+            for name, text in files.items():
+                (root / name).write_text(text, encoding="utf-8")
+            return path_fact_offenders(root)
+
+    def test_a_helper_definition_is_owned(self):
+        files = {
+            "settings.py": (
+                "def project_path(root):\n    return os.path.join(root, PROJECT_FILE)\n"
+            ),
+        }
+        self.assertEqual(self.find(files), {})
+
+    def test_an_inline_project_join_is_an_offender(self):
+        files = {
+            "a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
+        }
+        self.assertEqual(self.find(files), {"a.py": [1]})
+
+    def test_an_inline_host_join_is_an_offender(self):
+        files = {
+            "a.py": ("where = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)\n"),
+        }
+        self.assertEqual(self.find(files), {"a.py": [1]})
+
+    def test_a_bare_constant_is_not_a_join(self):
+        files = {
+            "a.py": (
+                "project_name = settings.PROJECT_FILE\n"
+                'print(f"no {settings.PROJECT_FILE} in --root")\n'
+            ),
+        }
+        self.assertEqual(self.find(files), {})
+
+
 if __name__ == "__main__":
     unittest.main()
