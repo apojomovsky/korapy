@@ -45,7 +45,7 @@ def cmd_answer(args, *, tracker_factory=None, direct_tracker=None) -> int:
     from korapy import tracker as iface
     from korapy.github import gh
 
-    if args.root and not os.path.isfile(os.path.join(args.root, settings.PROJECT_FILE)):
+    if args.root and not os.path.isfile(settings.project_path(args.root)):
         _err(f"no {settings.PROJECT_FILE} in --root {args.root}")
         return USAGE
     root = args.root or settings.find_root(os.getcwd())
