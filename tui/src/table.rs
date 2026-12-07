@@ -1450,6 +1450,8 @@ mod tests {
         assert_eq!(display_width("◆▲"), 2);
         // A combining mark rides its base: no column of its own.
         assert_eq!(display_width("e\u{301}"), 1);
+        // Stacked marks on one base hold no columns together.
+        assert_eq!(display_width("a\u{301}\u{327}b"), 2);
     }
 
     #[test]
@@ -1458,6 +1460,8 @@ mod tests {
         assert_eq!(pad_to("日本", 6), "日本  ");
         assert_eq!(pad_to("●", 3), "●  ");
         assert_eq!(pad_to("e\u{301}x", 4), "e\u{301}x  ");
+        // Stacked marks ride the same base: padding counts the base once.
+        assert_eq!(pad_to("a\u{301}\u{327}b", 4), "a\u{301}\u{327}b  ");
         // Never cuts.
         assert_eq!(pad_to("abcdef", 4), "abcdef");
     }
@@ -1497,6 +1501,7 @@ mod tests {
             "\u{1F44B}\u{1F3FD} hi",
             "a\u{26A0}\u{FE0F}b",
             "ae\u{301}b",
+            "a\u{301}\u{327}b",
         ];
         for sample in samples {
             let clusters: Vec<&str> = sample.graphemes(true).collect();
