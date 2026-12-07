@@ -17,6 +17,7 @@ from tests.test_verbs import leaf_verbs
 
 TUI_CONSTANTS = Path(__file__).resolve().parent.parent / "tui" / "src" / "constants.rs"
 TUI_CLIENT = Path(__file__).resolve().parent.parent / "tui" / "src" / "client.rs"
+TUI_MAIN = Path(__file__).resolve().parent.parent / "tui" / "src" / "main.rs"
 TUI_README = Path(__file__).resolve().parent.parent / "tui" / "README.md"
 COMMANDS = Path(__file__).resolve().parent.parent / "docs" / "commands.md"
 CONFIGURATION = Path(__file__).resolve().parent.parent / "docs" / "configuration.md"
@@ -214,18 +215,46 @@ def exit_codes_mentioned(text):
     return found
 
 
+def tui_plain_prints():
+    """Every `--plain` positional print, from the TUI README's Usage line.
+
+    The Flags block's `[agents | log <ref> | ...]` bracket lists every
+    positional `--plain` accepts (bare `--plain` prints Home, which is
+    no positional): the one place the print list lives for the docs.
+    """
+    text = TUI_README.read_text(encoding="utf-8")
+    matches = re.findall(r"Usage: korapy-tui .*?\[(agents[^]]*\|[^]]*)\]", text)
+    assert len(matches) == 1, "want exactly one Usage print list in tui/README.md"
+    prints = tuple(f"`{part.strip()}`" for part in matches[0].split("|"))
+    assert prints, "no prints in the README Usage list"
+    return prints
+
+
+def tui_help_plain_prints():
+    """Every `--plain` positional print, from `--help`'s Usage line.
+
+    `help_text` in `tui/src/main.rs` owns the `--help` text the README
+    mirrors; resolving its print list the same way keeps a `--help`
+    rename that skips the README from leaving the reference green.
+    """
+    text = TUI_MAIN.read_text(encoding="utf-8")
+    matches = re.findall(r"Usage: korapy-tui .*?\[(agents[^]]*\|[^]]*)\]", text)
+    assert len(matches) == 1, "want exactly one Usage print list in tui/src/main.rs"
+    prints = tuple(f"`{part.strip()}`" for part in matches[0].split("|"))
+    assert prints, "no prints in the --help Usage list"
+    return prints
+
+
 def startup_plain_names_the_prints(paragraph):
     """Whether the Startup-flags paragraph names every `--plain` print.
 
-    The `--plain` sentence leads with the `(Home, ...)` print list,
-    mirroring the `--plain` wording in `tui/README.md` and `--help`,
-    and names the Agents table with `agents`, the Log ladder with
-    `log <ref>`, the peek rows with `peek` and one decision's
-    choices with `choices <ref>`: a reader scanning only the flags
-    reference learns every print that exists.
+    The `--plain` sentence leads with the `(Home, ...)` print list
+    (bare `--plain` prints Home), mirroring the `--plain` wording in
+    `tui/README.md` and `--help`, and names every positional print
+    `tui_plain_prints` resolves from the README's Usage: a reader
+    scanning only the flags reference learns every print that exists.
     """
-    prints = ("`agents`", "`log <ref>`", "`peek`", "`choices <ref>`")
-    return "(Home," in paragraph and all(print in paragraph for print in prints)
+    return "(Home," in paragraph and all(print in paragraph for print in tui_plain_prints())
 
 
 def flags_sentence(section):
@@ -244,14 +273,13 @@ def plain_sentence_names_the_prints(section):
     """Whether the flags-area `--plain` sentence names every print.
 
     Beside the Startup paragraph, the `--plain` sentence above it
-    carries its own print list (the Agents table, the Log ladder,
-    the peek rows, one decision's choices): both lists must name
-    every print, so neither leaves a print to `--help` alone.
+    carries its own print list: both lists must name every print
+    `tui_plain_prints` resolves, so neither leaves a print to
+    `--help` alone.
     """
     start = section.index("`--plain` (or a non-tty stdout)")
     sentence = section[start : section.index("Startup flags:", start)]
-    prints = ("`agents`", "`log <ref>`", "`peek`", "`choices <ref>`")
-    return all(print in sentence for print in prints)
+    return all(print in sentence for print in tui_plain_prints())
 
 
 def render_settings_table():
@@ -1046,6 +1074,32 @@ class TuiReference(unittest.TestCase):
         # reference never learned the Agents print exists. The
         # sentence must list every print, mirroring `tui/README.md`.
         self.assertTrue(startup_plain_names_the_prints(self.startup_paragraph()))
+
+    def test_startup_paragraph_names_every_readme_print(self):
+        # Ticket 1864 (a review low from #1682): the helper above
+        # hardcoded its print list, so renaming a positional in
+        # `tui/src/main.rs` `--help` and `tui/README.md` while leaving
+        # the Startup sentence stale stayed green. Every print the
+        # README's Usage names must read in the Startup paragraph,
+        # one subTest per print.
+        paragraph = self.startup_paragraph()
+        for print in tui_plain_prints():
+            with self.subTest(print=print):
+                self.assertIn(print, paragraph)
+
+    def test_startup_paragraph_missing_one_readme_print_stales(self):
+        """The ticket's failing scenario: one renamed print drops out."""
+        paragraph = self.startup_paragraph()
+        for print in tui_plain_prints():
+            with self.subTest(print=print):
+                self.assertFalse(startup_plain_names_the_prints(paragraph.replace(print, "")))
+
+    def test_plain_prints_match_the_help_usage(self):
+        # The README Usage mirrors the `--help` Usage owned by
+        # `help_text` in `tui/src/main.rs`: the two positional lists
+        # can never disagree, so `--help` cannot gain a print the
+        # README (and so the reference) never learns.
+        self.assertEqual(set(tui_plain_prints()), set(tui_help_plain_prints()))
 
     def test_startup_paragraph_without_the_print_list_stales(self):
         """The ticket's failing scenario: the bare Home-only sentence."""
