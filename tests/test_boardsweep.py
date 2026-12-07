@@ -160,6 +160,11 @@ class StatusMovesTest(unittest.TestCase):
         (move,) = moves
         self.assertEqual(move.want, "In review")
 
+    def test_live_claim_beats_an_open_pull(self):
+        moves, _ = moves_for([card(7, status="In review")], claims={(REPO, 7)}, pulls={7})
+        (move,) = moves
+        self.assertEqual(move.want, "Claimed")
+
     def test_ambiguous_display_name_resolves_to_neither(self):
         resolved = boardstatus.option_names(
             {"opt-a": "Available", "opt-c": "Available", "opt-r": "In review"}
@@ -395,6 +400,54 @@ class ReconcileTest(unittest.TestCase):
             status_active=False,
             adopt_active=True,
         )
+        self.assertEqual(moves, ())
+        self.assertEqual(self.store.drift_flags(), [])
+
+    def reconcile(self, cards, *, live=None, pulls=frozenset(), **over):
+        params = {
+            "open_cards": [],
+            "present": {(card.repo, card.number) for card in cards},
+            "names": dict(NAMES),
+            "ids": dict(IDS),
+            "pulls": set(pulls),
+            "now": T0,
+            "complete": True,
+            "status_active": True,
+            "adopt_active": True,
+        }
+        params.update(over)
+        return boardsweep.reconcile(self.store, REPO, cards=list(cards), live=live, **params)
+
+    def test_unknown_liveness_reads_store_claims_as_live(self):
+        self.seed(7, agent="agent-1")
+        moves, _ = self.reconcile([card(7, status="Available")])
+        (move,) = moves
+        self.assertEqual(move.want, "Claimed")
+
+    def test_live_claim_with_an_open_pull_moves_to_claimed(self):
+        self.seed(7, agent="agent-1")
+        moves, _ = self.reconcile([card(7, status="In review")], pulls={7}, live={(REPO, 7)})
+        (move,) = moves
+        self.assertEqual(move.want, "Claimed")
+        self.assertEqual(self.store.drift_flags(), [(REPO, 7, T0)])
+
+    def test_dead_claim_with_an_open_pull_moves_to_review(self):
+        self.seed(7, agent="agent-1")
+        moves, _ = self.reconcile([card(7, status="Claimed")], pulls={7}, live=set())
+        (move,) = moves
+        self.assertEqual(move.want, "In review")
+
+    def test_stale_claim_moves_to_available(self):
+        self.seed(7, agent="agent-1")
+        moves, _ = self.reconcile([card(7, status="Claimed")], live=set())
+        (move,) = moves
+        self.assertEqual(move.want, "Available")
+        self.assertEqual(self.store.drift_flags(), [(REPO, 7, T0)])
+
+    def test_stale_claim_already_available_rests_and_clears_drift(self):
+        self.seed(7, agent="agent-1")
+        self.store.note_drift(REPO, 7, now=T0 - 10)
+        moves, _ = self.reconcile([card(7, status="Available")], live=set())
         self.assertEqual(moves, ())
         self.assertEqual(self.store.drift_flags(), [])
 

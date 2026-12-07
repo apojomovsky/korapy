@@ -913,6 +913,9 @@ class UnreadableListingStore:
     def items(self, *args, **kwargs):
         raise self.problem
 
+    def claims_all(self):
+        raise self.problem
+
     def drift_flags(self):
         raise self.problem
 

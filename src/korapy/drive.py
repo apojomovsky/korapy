@@ -2801,6 +2801,33 @@ def claim_starts(store, items):
     return starts
 
 
+def status_live_keys(tickets, *, live_units=None, agent_states=None, agent_tickets=None) -> set:
+    """The subset of ``tickets`` with a live agent, for the Status step.
+
+    A ticket counts when a live unit works it, or its newest registry
+    entry (resolved by ticket through ``entry_for_claim``, the same
+    aliveness the orphan rule reads) is live or stale. The board step
+    then derives Claimed only for these tickets, so a stale claim
+    falls back to In review (open pull) or Available. Pure: every
+    input is injected, and unknown inputs read as nothing live from
+    that source.
+    """
+    live = set(live_units or frozenset())
+    found = {tuple(key) for key in tickets if tuple(key) in live}
+    for key in tickets:
+        pair = tuple(key)
+        if pair in found:
+            continue
+        seen = entry_for_claim(
+            _holder_claim("", pair[0], pair[1]),
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+        )
+        if seen is not None and seen[1] in (registry.LIVE, registry.STALE):
+            found.add(pair)
+    return found
+
+
 def board_review_keys(store, items):
     """{(repo, number): recorded in review} for the items. One query each.
 
@@ -4111,6 +4138,7 @@ def sync_all(
     operators,
     now,
     pulls_max_calls=None,
+    live=None,
     audit_per_pass=None,
     rest_budget=None,
     driven=None,
@@ -4133,7 +4161,11 @@ def sync_all(
     for the Status step resolve once per repo through each
     reader's ``pulls_index`` seam, capped by ``pulls_max_calls`` (None
     reads the ``drive.pulls_max_calls`` host setting, the same budget
-    the gate's linked-pull map spends); ``audit_per_pass`` caps the
+    the gate's linked-pull map spends); ``live`` holds the
+    ``(repo, number)`` keys with a live agent, or None when liveness
+    is unknown: the board step derives Claimed only for live claims
+    (unknown reads every claim as live), so a stale Claimed card
+    falls back to In review or Available. ``audit_per_pass`` caps the
     rolling audit's re-reads per repo (None reads the
     ``sync.audit_per_pass`` host setting, 0 or less disables the
     audit; a broken host setting fails the pass as a configuration
@@ -4351,6 +4383,7 @@ def sync_all(
             now=now,
             max_pages=tracker.board_poll_pages,
             pulls_max_calls=pulls_max_calls,
+            live=live,
         )
         seen += board_result.items_seen
         board_kept, board_spent = _without_share_spent(board_result.errors, slice_budget)
@@ -10348,6 +10381,18 @@ def _launching_pass_body(
     read_starved: dict = {}
     pacer_hits: list = []
     budget_skipped: set = set()
+    try:
+        sync_live = status_live_keys(
+            store.claims_all(),
+            live_units=live_units,
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+        )
+    except (board.StoreError, sqlite3.Error):
+        # An unreadable claim table degrades the board step to
+        # unknown liveness instead of failing the pass: the per-repo
+        # reads below surface the corruption as store lines.
+        sync_live = None
     sync_order = None
     if project_budgets is not None:
         starred = (
@@ -10375,6 +10420,7 @@ def _launching_pass_body(
             operators=operators,
             now=now,
             pulls_max_calls=pulls_max_calls,
+            live=sync_live,
             rest_budget=rest_budget,
             driven=driven if project_budgets is not None else None,
             project_order=sync_order,

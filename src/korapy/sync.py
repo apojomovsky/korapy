@@ -501,13 +501,27 @@ def status_pulls(reader, schema, repo, cards, *, pulls_max_calls, uncapped=False
 
 
 def sync_board_status(
-    store, reader, schema, repo, cards, *, now, pulls=None, pulls_error="", uncapped=False
+    store,
+    reader,
+    schema,
+    repo,
+    cards,
+    *,
+    now,
+    pulls=None,
+    pulls_error="",
+    live=None,
+    uncapped=False,
 ) -> StatusOutcome:
     """Set the Status column from the derived state, up to the pass cap.
 
-    The derived state per card is closed means done, an open linked
-    pull request means in review, a live claim means claimed, otherwise
-    available. Only states the board config names an option id for are
+    The derived state per card is closed means done, a live claim
+    means claimed, an open linked pull request means in review,
+    otherwise available. ``live`` holds the ``(repo, number)`` keys
+    with a live agent, or None when liveness is unknown: only live
+    claims derive Claimed, so a stale Claimed card falls back to In
+    review (open pull) or Available, while unknown reads every claim
+    as live. Only states the board config names an option id for are
     synced; a project mapping none of them, a reader without a status
     cap, or a schema without the Status column all read as unmapped
     and change nothing. Pull-request cards are skipped like everywhere
@@ -532,6 +546,16 @@ def sync_board_status(
         return StatusOutcome((), (), ())
     limit, write, ids, field = setup
     by_name = boardstatus.option_names(field.options)
+    claimed_keys = boardsweep.live_claims(
+        {
+            (card.repo, card.number)
+            for card in cards
+            if getattr(card, "kind", "issue") == "issue"
+            and card.state != "closed"
+            and store.claim_of(card.repo, card.number) is not None
+        },
+        live,
+    )
     written: list[str] = []
     errors: list[str] = []
     status_errors: list[str] = []
@@ -545,7 +569,7 @@ def sync_board_status(
             continue
         else:
             has_open_pull = card.number in pulls
-        claimed = card.state != "closed" and (store.claim_of(card.repo, card.number) is not None)
+        claimed = (card.repo, card.number) in claimed_keys
         derived = boardstatus.derive(card.state, has_open_pull, claimed)
         extra = card.extra if isinstance(card.extra, dict) else {}
         current_name = extra.get("board_status") or ""
@@ -577,7 +601,9 @@ def sync_board_status(
     return StatusOutcome(tuple(written), tuple(errors), tuple(status_errors))
 
 
-def _sync_board_status(store, reader, schema, repo, cards, *, now, pulls_max_calls, uncapped=False):
+def _sync_board_status(
+    store, reader, schema, repo, cards, *, now, pulls_max_calls, live=None, uncapped=False
+):
     """The Status step with its pulls resolved once for the repo.
 
     Resolves through `status_pulls`, the accessor the sweep plan
@@ -617,6 +643,7 @@ def _sync_board_status(store, reader, schema, repo, cards, *, now, pulls_max_cal
             now=now,
             pulls=resolved.pulls,
             pulls_error=resolved.pulls_error,
+            live=live,
             uncapped=uncapped,
         ),
         resolved.pulls,
@@ -624,7 +651,9 @@ def _sync_board_status(store, reader, schema, repo, cards, *, now, pulls_max_cal
     )
 
 
-def _record_board_drift(store, reader, schema, repo, found, *, pulls, pulls_error, now, complete):
+def _record_board_drift(
+    store, reader, schema, repo, found, *, pulls, pulls_error, now, complete, live=None
+):
     """Reconcile this poll's drift verdicts in the store.
 
     The one recording path: the status and missing verdicts come from
@@ -659,6 +688,7 @@ def _record_board_drift(store, reader, schema, repo, found, *, pulls, pulls_erro
         complete=complete,
         status_active=status_active,
         adopt_active=True,
+        live=live,
     )
 
 
@@ -728,6 +758,7 @@ def sync_board_repo(
     now: float,
     max_pages: int,
     pulls_max_calls=None,
+    live=None,
     uncapped=False,
 ) -> SyncResult:
     """Apply one board poll for ``repo``: page the board items oldest first
@@ -767,14 +798,18 @@ def sync_board_repo(
     the derived state through the reader, up to its status cap: each
     card's decision is independent, so a partial view still sets the
     cards it holds. Failed writes are reported without failing the
-    sync. Linked pulls resolve once per repo through the reader's
-    ``pulls_index`` seam, capped by ``pulls_max_calls`` (None reads
-    the ``drive.pulls_max_calls`` host setting): only the open ones
-    derive In review, while an unreadable or capped listing rests the
-    open cards with the cause and closed cards still derive Done, and
-    a rate-limited one halts the step with an outage line. The sweep
-    runs uncapped: both caps read as unlimited and every drifted card
-    is fixed in one run.
+    sync. The derived state is closed means Done, a live claim means
+    Claimed, an open linked pull means In review, otherwise
+    Available: ``live`` holds the ``(repo, number)`` keys with a live
+    agent (None reads every claim as live), so a stale Claimed card
+    falls back to In review or Available. Linked pulls resolve once
+    per repo through the reader's ``pulls_index`` seam, capped by
+    ``pulls_max_calls`` (None reads the ``drive.pulls_max_calls`` host
+    setting): only the open ones derive In review, while an unreadable
+    or capped listing rests the open cards with the cause and closed
+    cards still derive Done, and a rate-limited one halts the step
+    with an outage line. The sweep runs uncapped: both caps read as
+    unlimited and every drifted card is fixed in one run.
 
     Every poll also reconciles the board-drift verdicts in the store
     (``adopted`` and ``status_written`` name what this call fixed):
@@ -821,6 +856,7 @@ def sync_board_repo(
         found,
         now=now,
         pulls_max_calls=pulls_max_calls,
+        live=live,
         uncapped=uncapped,
     )
     if not store_errors:
@@ -835,6 +871,7 @@ def sync_board_repo(
                 pulls_error=pulls_error,
                 now=now,
                 complete=resume is None and page_after is None,
+                live=live,
             )
         except board.StoreError as err:
             # The upserts above read clean, so this is new information

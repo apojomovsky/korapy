@@ -245,6 +245,13 @@ class SweepCase(unittest.TestCase):
         finally:
             store.close()
 
+    def claim(self, number, agent="agent-1"):
+        store = board.open_store(self.path)
+        try:
+            store.claim(REPO, number, agent, "host-1", now=T0)
+        finally:
+            store.close()
+
     def sweep(
         self,
         entries,
@@ -252,6 +259,7 @@ class SweepCase(unittest.TestCase):
         *,
         plan=True,
         names=None,
+        live=None,
         lock=_DEFAULT_LOCK,
         lock_path="/state/drive.lock",
     ):
@@ -275,6 +283,7 @@ class SweepCase(unittest.TestCase):
             err=self.err,
             now=T0,
             plan=plan,
+            live=live,
             lock=lock,
             lock_path=lock_path,
         )
@@ -582,6 +591,33 @@ class SharedPullsAccessorTest(SweepCase):
         self.assertIn(f"{REPO}#7: state open, set Status to 'In review'", self.out.getvalue())
         self.assertEqual(len(tracker.pulls_calls), 1)
 
+    def test_plan_stale_claimed_card_lists_available_with_no_live_agent(self):
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Claimed")])
+        code = self.sweep([entry()], [tracker], plan=True, live=set())
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
+
+    def test_plan_live_claim_with_an_open_pull_lists_claimed(self):
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker(
+            [card(7, status="In review")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr")]},
+        )
+        code = self.sweep([entry()], [tracker], plan=True, live={(REPO, 7)})
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
+
+    def test_plan_unknown_liveness_reads_claims_as_live(self):
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Available")])
+        code = self.sweep([entry()], [tracker], plan=True)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
+
     def test_plan_with_rate_limited_pulls_notes_and_lists_no_moves(self):
         self.seed(7)
         tracker = FakeBoardTracker(
@@ -620,6 +656,27 @@ class SweepCapTest(SweepCase):
 
     def test_the_round_cap_is_generous(self):
         self.assertGreaterEqual(boardcli.MAX_APPLY_ROUNDS, 20)
+
+
+class ProductionLiveTest(unittest.TestCase):
+    def test_live_tickets_project_admission_triples(self):
+        with (
+            mock.patch("korapy.projects.load_all", return_value=["proj"]),
+            mock.patch(
+                "korapy.launch.admission_state",
+                return_value={("proj", REPO, 7), ("proj", REPO, 9)},
+            ),
+        ):
+            self.assertEqual(boardcli._production_live(), {(REPO, 7), (REPO, 9)})
+
+    def test_unreadable_host_state_reads_as_unknown(self):
+        err = io.StringIO()
+        with (
+            mock.patch("korapy.projects.load_all", side_effect=ValueError("nope")),
+            mock.patch("sys.stderr", err),
+        ):
+            self.assertIsNone(boardcli._production_live())
+        self.assertIn("live state unreadable", err.getvalue())
 
 
 if __name__ == "__main__":
