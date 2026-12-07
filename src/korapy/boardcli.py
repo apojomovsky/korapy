@@ -86,31 +86,43 @@ def _tracker_for(entry, tracker_factory):
     return entry_tracker, None
 
 
-def _production_live():
+def _production_live(store, *, now=None, path=None):
     """``{(repo, number)}`` with a live agent, or None when unreadable.
 
     The Status step's live input, rebuilt here so the sweep and the
-    loop pass agree on what drifted: the pass's admission triples
-    (live units plus live registry tickets) projected to store keys.
-    This reads a conservative subset of the pass's inputs (live
-    registry entries only, never stale ones), so a card whose agent
-    is dying may rest here and demote on the next loop pass instead.
-    Any host-state failure reads as unknown liveness (None): the
-    sweep then keeps today's behavior (every claim counts) and names
-    the cause, so a stale card is never demoted on partial knowledge.
+    loop pass agree on what drifted: the store's claims filtered
+    through ``status_live_keys`` over the production unit and registry
+    inputs, every repo a store key through the one short-to-tracker
+    map, exactly the resolver the pass feeds ``sync_all``. A ticket
+    counts while a live unit works it, or its newest registry entry
+    is live or stale (the same aliveness the orphan rule reads), so a
+    card whose agent is dying still derives Claimed here instead of
+    flapping against the next loop pass. ``path`` is the registry dir
+    seam tests inject; production reads the host registry. Any
+    host-state failure reads as unknown liveness (None): the sweep
+    then keeps today's behavior (every claim counts) and names the
+    cause, so a stale card is never demoted on partial knowledge.
     """
     try:
-        from korapy import launch, projects, registry, units
+        from korapy import projects, repomaps
 
         registered = projects.load_all()
-        state = launch.admission_state(registered, units.list_units, registry.config(), "")
+        claims = store.claims_all()
+        live_units, agent_states, agent_tickets = repomaps.production_status_inputs(
+            registered, now=time.time() if now is None else now, path=path
+        )
+        return repomaps.status_live_keys(
+            claims,
+            live_units=live_units,
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+        )
     except Exception as problem:  # noqa: BLE001 - any host-state failure degrades
         print(
             f"korapy board sweep: live state unreadable ({problem}), claims read as live",
             file=sys.stderr,
         )
         return None
-    return {(repo, number) for _, repo, number in state}
 
 
 def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, live=None, root=None):
@@ -309,6 +321,7 @@ def sweep_root(
     git=None,
     lock,
     lock_path,
+    production_live=False,
 ) -> int:
     """Sweep every named board entry. All seams injected; exit codes follow the module docstring.
 
@@ -318,8 +331,10 @@ def sweep_root(
     opens the board store once for the whole run. ``live`` holds the
     ``(repo, number)`` keys with a live agent, or None when liveness
     is unknown (every claim counts): only live claims derive Claimed.
-    A card whose agent is dying may rest here and demote on the next
-    loop pass instead. ``lock`` is the
+    ``production_live`` rebuilds that set from the host (units plus
+    the registry, through the same resolver the pass uses) when no
+    set was injected: production passes it, tests inject ``live``
+    instead. ``lock`` is the
     drive-lock seam (``drivestate.drive_lock``, taking ``lock_path`` from
     the one resolver ``drivestate.lock_path``), required for ``--apply``:
     the whole apply pass runs under it, so a timer drive pass running
@@ -347,6 +362,7 @@ def sweep_root(
             pulls_max_calls=pulls_max_calls,
             live=live,
             git=git,
+            production_live=production_live,
         )
     if lock is None:
         _err("cannot sweep without the drive lock: refusing unguarded", err)
@@ -368,6 +384,7 @@ def sweep_root(
                 pulls_max_calls=pulls_max_calls,
                 live=live,
                 git=git,
+                production_live=production_live,
             )
     except drivestate.LockHeld as held:
         _err(str(held), err)
@@ -391,6 +408,7 @@ def _sweep_body(
     pulls_max_calls=None,
     live=None,
     git=None,
+    production_live=False,
 ) -> int:
     """The resolve, sweep and report behind `sweep_root`: runs unlocked."""
     selected, problem = _resolve_names(root, names, git=git)
@@ -409,6 +427,8 @@ def _sweep_body(
     drifted = False
     applied_total = 0
     with store:
+        if production_live and live is None:
+            live = _production_live(store, now=now)
         for name in selected:
             try:
                 entry = entry_factory(name)
@@ -498,10 +518,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         err=sys.stderr,
         now=time.time(),
         plan=not args.apply,
-        live=_production_live(),
         git=syncli.git,
         lock=drivestate.drive_lock,
         lock_path=drivestate.lock_path(),
+        production_live=True,
     )
 
 

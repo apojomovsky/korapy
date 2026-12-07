@@ -132,6 +132,15 @@ is_project_maps = repomaps.is_project_maps
 tracker_key = repomaps.tracker_key
 project_tracker_key = repomaps.project_tracker_key
 area_configs_for = repomaps.area_configs_for
+entry_for_claim = repomaps.entry_for_claim
+status_live_keys = repomaps.status_live_keys
+production_orphan_inputs = repomaps.production_orphan_inputs
+production_stuck_inputs = repomaps.production_stuck_inputs
+production_status_inputs = repomaps.production_status_inputs
+_HolderClaim = repomaps._HolderClaim
+_holder_claim = repomaps._holder_claim
+_entry_project = repomaps._entry_project
+_resolved_maps = repomaps._resolved_maps
 
 settings.register(
     "drive.agent_host",
@@ -2801,33 +2810,6 @@ def claim_starts(store, items):
     return starts
 
 
-def status_live_keys(tickets, *, live_units=None, agent_states=None, agent_tickets=None) -> set:
-    """The subset of ``tickets`` with a live agent, for the Status step.
-
-    A ticket counts when a live unit works it, or its newest registry
-    entry (resolved by ticket through ``entry_for_claim``, the same
-    aliveness the orphan rule reads) is live or stale. The board step
-    then derives Claimed only for these tickets, so a stale claim
-    falls back to In review (open pull) or Available. Pure: every
-    input is injected, and unknown inputs read as nothing live from
-    that source.
-    """
-    live = set(live_units or frozenset())
-    found = {tuple(key) for key in tickets if tuple(key) in live}
-    for key in tickets:
-        pair = tuple(key)
-        if pair in found:
-            continue
-        seen = entry_for_claim(
-            _holder_claim("", pair[0], pair[1]),
-            agent_states=agent_states,
-            agent_tickets=agent_tickets,
-        )
-        if seen is not None and seen[1] in (registry.LIVE, registry.STALE):
-            found.add(pair)
-    return found
-
-
 def board_review_keys(store, items):
     """{(repo, number): recorded in review} for the items. One query each.
 
@@ -5267,57 +5249,6 @@ def give_up_body(repo, number, *, observed, restarts):
     )
 
 
-@dataclass(frozen=True)
-class _HolderClaim:
-    """The (repo, number, agent) `entry_for_claim` reads off a claim."""
-
-    repo: str
-    number: int
-    agent: str
-
-
-def _holder_claim(holder, repo, number) -> _HolderClaim:
-    """The claim view for a bare holder id, for `entry_for_claim`."""
-    return _HolderClaim(repo=repo, number=number, agent=holder or "")
-
-
-def entry_for_claim(claim, *, agent_states, agent_tickets=None):
-    """`(entry id, state, last_seen)` of the registry entry for this claim. Pure.
-
-    The one resolver for which registry entry belongs to a claim, read
-    by the stuck sweep, the finished-claims scan and the fix-round
-    readiness: every one of them goes through here, never a second
-    copy. A claim's holder is an opaque id this loop minted
-    (`drive-<hash8>-<n>`); registry entries are keyed by unit name
-    (`<prefix>-<repo>-<n>`, `-r<gen>` on later generations), so the
-    holder id never names an entry. The link is the ticket:
-    `agent_tickets` maps entry id to the claim's (repo, number) store
-    key, built through the one short-to-tracker resolver, and the
-    newest entry for the claim's ticket wins by last heartbeat (a
-    relaunch heartbeats past the generation it replaced; a reviewer
-    heartbeats past the worker it took over from). With no ticket
-    index the holder id itself is the only key available: production
-    always passes the index, so that fallback never fires outside
-    tests. A ticket with no entry resolves to None.
-    """
-    states = agent_states or {}
-    if agent_tickets is None:
-        seen = states.get(claim.agent)
-        if seen is None:
-            return None
-        return (claim.agent, seen[0], seen[1])
-    newest = None
-    for entry_id, ticket in agent_tickets.items():
-        if ticket != (claim.repo, claim.number):
-            continue
-        seen = states.get(entry_id)
-        if seen is None:
-            continue
-        if newest is None or seen[1] > newest[2]:
-            newest = (entry_id, seen[0], seen[1])
-    return newest
-
-
 def holder_role(holder, repo, number, *, agent_states, agent_tickets, agent_roles):
     """The registry role behind this claim holder, or None. Pure.
 
@@ -6219,21 +6150,6 @@ def driven_repos(project, *, resolved=None, git=None):
     return frozenset(syncli.root_short_map(project.root, runner).values())
 
 
-def _resolved_maps(registered, mapping, git):
-    """The pass's maps when given, else ones built from `git`. The test seam."""
-    if mapping is not None:
-        return mapping
-    return production_repo_maps(registered, git=git)
-
-
-def _entry_project(entry):
-    """The project a registry entry's ticket names, or None. Pure."""
-    ticket = entry.get("ticket") if isinstance(entry, Mapping) else None
-    if isinstance(ticket, Mapping):
-        return ticket.get("project") or None
-    return None
-
-
 def _local_pairs(mapping):
     """`(short, tracker)` pairs over a flat or per-project mapping. Pure.
 
@@ -6249,38 +6165,6 @@ def _local_pairs(mapping):
             (short, tracker) for shorts in mapping.values() for short, tracker in shorts.items()
         ]
     return reviewrecord._pairs(mapping)
-
-
-def production_stuck_inputs(registered, *, now, path=None, git=None, mapping=None):
-    """`(agent_states, stale_s, agent_tickets)` from the registry for the stuck sweep.
-
-    `agent_states` maps every visible agent id to (state, last_seen);
-    an id with no entry reads as gone. `agent_tickets` maps every
-    visible agent id naming a ticket to its store key: the ticket
-    index `entry_for_claim` resolves holders through, since a claim's
-    holder id never names its unit-name entry. Keys go through the
-    one short-to-tracker resolver, so a short registry repo never
-    misses its tracker-repo claim. `path` is the registry dir seam
-    tests inject; production reads the host registry. `git` names the
-    origin-lookup seam for entries without an explicit tracker repo;
-    tests pass a fake, production the real runner. `mapping` is the
-    pass's one per-project short-to-tracker map; with none, the
-    builder resolves its own. Each entry keys under the project its
-    ticket names, so two projects sharing a short name keep their own
-    tracker repos. Raises SettingsError for bad registry or project
-    settings.
-    """
-    cfg = registry.config()
-    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
-    states = {}
-    tickets = {}
-    for entry, state in registry.visible(now, cfg, path):
-        last = entry.get("last_seen") or entry.get("started_at") or 0
-        states[entry["id"]] = (state, float(last))
-        ticket = registry.ticket_of(entry)
-        if ticket is not None:
-            tickets[entry["id"]] = project_tracker_key(_entry_project(entry), ticket, mapping)
-    return states, cfg["stale_s"], tickets
 
 
 def production_agent_roles(*, now):
@@ -7632,39 +7516,6 @@ def _worker_prompt(root, tgt, number, title, role="worker"):
             raise launch.LaunchError(str(err)) from None
 
     return render_prompt
-
-
-def production_orphan_inputs(registered, *, now, path=None, git=None, mapping=None):
-    """`(present_agents, live_units, gone_s)` from the registry and units.
-
-    `present_agents` is every agent id with a live or stale registry
-    entry; `live_units` is every (repo, number) with a live unit under
-    any registered prefix, as store keys through the one
-    short-to-tracker resolver, so the orphan and stuck checks join
-    them straight to claimed rows; `gone_s` is the registry setting
-    of the same name, the single resolver for it. `path` is the
-    registry dir seam tests inject; `git` names the origin-lookup
-    seam for entries without an explicit tracker repo. `mapping` is
-    the pass's one per-project short-to-tracker map; with none, the
-    builder resolves its own. Each project's units key under that
-    project, so two projects sharing a short name keep their own
-    tracker repos. Raises the settings error when the registry or
-    project settings are bad, and `units.Unreachable` when a unit
-    listing fails.
-    """
-    cfg = registry.config()
-    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
-    present = {
-        entry["id"]
-        for entry, state in registry.visible(now, cfg, path)
-        if state in (registry.LIVE, registry.STALE)
-    }
-    live = set()
-    for project in registered:
-        listed = units.list_units(project.unit_prefix, run=units.default_run)
-        for ticket in units.live_tickets(project.unit_prefix, listed):
-            live.add(project_tracker_key(project.name, ticket, mapping))
-    return present, live, cfg["gone_s"]
 
 
 def foreign_worktree_holders(registered, driven, live_units, *, run=None, git=None):

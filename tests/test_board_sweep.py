@@ -14,8 +14,9 @@ import unittest
 from collections.abc import Iterable
 from unittest import mock
 
-from korapy import board, boardcli, boardstatus, settings, sync
+from korapy import board, boardcli, boardstatus, registry, repomaps, settings, sync
 from korapy import tracker as iface
+from korapy import projects as projects_mod
 from korapy.github.board import BoardSchema, FieldDef
 from korapy.trackers import SetupEntry
 from tests.test_tracker import reading
@@ -262,6 +263,7 @@ class SweepCase(unittest.TestCase):
         live=None,
         lock=_DEFAULT_LOCK,
         lock_path="/state/drive.lock",
+        production_live=False,
     ):
         table = {candidate.name: tracker for candidate, tracker in zip(entries, trackers)}
 
@@ -286,6 +288,7 @@ class SweepCase(unittest.TestCase):
             live=live,
             lock=lock,
             lock_path=lock_path,
+            production_live=production_live,
         )
 
 
@@ -658,25 +661,169 @@ class SweepCapTest(SweepCase):
         self.assertGreaterEqual(boardcli.MAX_APPLY_ROUNDS, 20)
 
 
-class ProductionLiveTest(unittest.TestCase):
-    def test_live_tickets_project_admission_triples(self):
-        with (
-            mock.patch("korapy.projects.load_all", return_value=["proj"]),
-            mock.patch(
-                "korapy.launch.admission_state",
-                return_value={("proj", REPO, 7), ("proj", REPO, 9)},
+class LiveAgreementCase(SweepCase):
+    """The sweep and the loop pass read liveness through one resolver. Fakes only.
+
+    The project names its repo short (``app``) while the board store
+    claims the tracker spelling (``example/demo``); the registry and
+    the unit names carry the short spelling too. A recording fake
+    stands in for the unit listing, real registry files in a scratch
+    dir for the registry, and a real scratch board store for the
+    claims. No ``gh``, no network, no real state dir.
+    """
+
+    SHORT = "app"
+    UNIT = "blue-agent-app-7"
+
+    def setUp(self):
+        super().setUp()
+        self.regdir = os.path.join(self.tmp.name, "agents")
+        os.makedirs(self.regdir)
+        self.registered = [
+            projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.tmp.name)
+        ]
+        self.cfg = registry.default_config()
+        self.listed = []
+        for patcher in (
+            mock.patch("korapy.projects.load_all", return_value=self.registered),
+            mock.patch.object(repomaps.registry, "config", return_value=dict(self.cfg)),
+            mock.patch.object(
+                repomaps.units, "list_units", side_effect=lambda *a, **k: list(self.listed)
+            ),
+            mock.patch.object(
+                repomaps.syncli, "git", side_effect=AssertionError("the map is explicit")
             ),
         ):
-            self.assertEqual(boardcli._production_live(), {(REPO, 7), (REPO, 9)})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def register_at(self, agent_id, at):
+        registry.register(
+            agent_id,
+            "muse",
+            ticket=registry.make_ticket(self.SHORT, 7, "blue"),
+            role="worker",
+            now=at,
+            path=self.regdir,
+        )
+
+    def loop_live(self, store, now):
+        """The pass's own live set over the store's claims."""
+        live_units, agent_states, agent_tickets = repomaps.production_status_inputs(
+            self.registered, now=now, path=self.regdir
+        )
+        return repomaps.status_live_keys(
+            store.claims_all(),
+            live_units=live_units,
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+        )
+
+    def sweep_live(self, store, now):
+        return boardcli._production_live(store, now=now, path=self.regdir)
+
+    def test_short_spelled_live_unit_agrees_with_the_loop(self):
+        self.listed.append((self.UNIT, "active", "running"))
+        self.seed(7)
+        self.claim(7)
+        with self.open_store() as store:
+            self.assertEqual(self.sweep_live(store, T0), {(REPO, 7)})
+            self.assertEqual(self.loop_live(store, T0), {(REPO, 7)})
+
+    def test_stale_registry_entry_counts_for_both(self):
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        self.seed(7)
+        self.claim(7)
+        with self.open_store() as store:
+            self.assertEqual(self.sweep_live(store, T0), {(REPO, 7)})
+            self.assertEqual(self.loop_live(store, T0), {(REPO, 7)})
+
+    def test_finished_registry_entry_counts_for_neither(self):
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        registry.done(self.UNIT, now=T0 - 1.0, path=self.regdir)
+        self.seed(7)
+        self.claim(7)
+        with self.open_store() as store:
+            self.assertEqual(self.sweep_live(store, T0), set())
+            self.assertEqual(self.loop_live(store, T0), set())
+
+    def test_empty_claims_read_as_no_live_keys(self):
+        self.listed.append((self.UNIT, "active", "running"))
+        with self.open_store() as store:
+            self.assertEqual(self.sweep_live(store, T0), set())
 
     def test_unreadable_host_state_reads_as_unknown(self):
         err = io.StringIO()
+        self.seed(7)
+        self.claim(7)
+        with (
+            mock.patch("korapy.projects.load_all", side_effect=ValueError("nope")),
+            mock.patch("sys.stderr", err),
+            self.open_store() as store,
+        ):
+            self.assertIsNone(self.sweep_live(store, T0))
+        self.assertIn("live state unreadable", err.getvalue())
+
+    def test_sweep_plan_with_production_live_keeps_a_working_claim(self):
+        self.listed.append((self.UNIT, "active", "running"))
+        self.seed(7)
+        self.claim(7)
+        with self.open_store() as store:
+            live = self.sweep_live(store, T0)
+        self.assertEqual(live, {(REPO, 7)})
+        tracker = FakeBoardTracker(
+            [card(7, status="Available")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr")]},
+        )
+        code = self.sweep([entry()], [tracker], plan=True, live=live)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
+
+    def test_sweep_plan_with_production_live_demotes_a_finished_claim(self):
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        registry.done(self.UNIT, now=T0 - 1.0, path=self.regdir)
+        self.seed(7)
+        self.claim(7)
+        with self.open_store() as store:
+            live = self.sweep_live(store, T0)
+        self.assertEqual(live, set())
+        tracker = FakeBoardTracker(
+            [card(7, status="Claimed")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr")]},
+        )
+        code = self.sweep([entry()], [tracker], plan=True, live=live)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'In review'", self.out.getvalue())
+
+    def test_production_live_flag_computes_only_when_uninjected(self):
+        err = io.StringIO()
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Available")])
         with (
             mock.patch("korapy.projects.load_all", side_effect=ValueError("nope")),
             mock.patch("sys.stderr", err),
         ):
-            self.assertIsNone(boardcli._production_live())
+            code = self.sweep(
+                [entry()], [tracker], plan=True, live={(REPO, 7)}, production_live=True
+            )
+        self.assertEqual(code, 1)
+        self.assertNotIn("live state unreadable", err.getvalue())
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
+
+    def test_production_live_flag_degrades_to_unknown_on_host_failure(self):
+        err = io.StringIO()
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Available")])
+        with (
+            mock.patch("korapy.projects.load_all", side_effect=ValueError("nope")),
+            mock.patch("sys.stderr", err),
+        ):
+            code = self.sweep([entry()], [tracker], plan=True, production_live=True)
+        self.assertEqual(code, 1)
         self.assertIn("live state unreadable", err.getvalue())
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
 
 
 if __name__ == "__main__":

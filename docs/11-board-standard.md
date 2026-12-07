@@ -965,18 +965,26 @@ outside the same derivation) sets it. Each transition below is the
 derived state above meeting a tracker or host fact within one loop
 pass; `korapy board sweep --plan` previews them and `--apply` writes
 them with the same derivation (the sweep reads live units plus live
-registry tickets; a card whose agent is dying converges on the next
-loop pass).
+or stale registry tickets through the same resolver the pass uses).
 
 | From | To | The fact the pass sees | Writer |
 | --- | --- | --- | --- |
 | Available | Claimed | the loop claims the ticket and starts an agent | board step (live claim) |
 | Claimed | In review | a pull request opens linking the ticket, worker gone | board step (open pull, no live agent) |
 | In review | Claimed | a worker resumes on the ticket (red check, findings) | board step (live claim beats the open pull) |
-| In review | Done | the pull merges, or the issue closes | board step (closed wins) |
+| In review | Done | the issue closes | board step (closed wins) |
 | Claimed | Available | the claim's agent is gone and no pull is open | board step (dead claim reads as no claim) |
 | Claimed | In review | the claim's agent is gone and a pull is open | board step (dead claim reads as no claim) |
 | Any | Done | the issue closes | board step (closed wins) |
+
+A pull request that merges without closing its ticket (a `Refs`
+link, not a close keyword) leaves the card out of Done until the
+issue itself closes: the Status listing reads open pulls only, so a
+merged pull never counts as in review either, and the card falls
+back to Available once its worker is gone. Promoting such cards to
+Done from the merge itself is follow-up work: it needs the merged
+listing the step skips today, scoped the way the dispatch gate
+scopes it, and it changes what the sweep plans.
 
 On a label-only repo there is no `Status` column and nothing writes
 one: claiming, labels and the mirror carry the lifecycle instead (the

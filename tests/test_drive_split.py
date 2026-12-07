@@ -62,7 +62,8 @@ DRIVESTATE_NAMES = (
     "failure_hook_problem",
 )
 
-#: Every per-project map name living in `repomaps`, re-exported by `drive`.
+#: Every per-project map and liveness-input name living in `repomaps`,
+#: re-exported by `drive` as the same object.
 REPOMAPS_NAMES = (
     "production_repo_maps",
     "resolved_entries",
@@ -70,6 +71,11 @@ REPOMAPS_NAMES = (
     "tracker_key",
     "project_tracker_key",
     "area_configs_for",
+    "entry_for_claim",
+    "status_live_keys",
+    "production_orphan_inputs",
+    "production_stuck_inputs",
+    "production_status_inputs",
 )
 
 

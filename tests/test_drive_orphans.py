@@ -149,6 +149,9 @@ class StatusLiveKeysTest(unittest.TestCase):
     def test_no_inputs_read_as_nobody_live(self):
         self.assertEqual(self.check([("app", 7)]), set())
 
+    def test_every_input_unknown_reads_liveness_as_unknown(self):
+        self.assertIsNone(self.check([("app", 7)], live_units=None))
+
     def test_a_live_unit_counts(self):
         self.assertEqual(
             self.check([("app", 7)], live_units=frozenset({("app", 7)})),
