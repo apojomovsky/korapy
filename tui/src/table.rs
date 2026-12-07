@@ -2226,6 +2226,7 @@ mod tests {
         assert_eq!(underline(&[], true, true).as_str(), "++");
         assert_eq!(underline(&[], false, true).as_str(), "++");
         assert_eq!(bottom_border(&[], &[], false, false).0.as_str(), "└┘");
+        assert_eq!(bottom_border(&[], &[], true, false).0.as_str(), "┗┛");
         assert_eq!(bottom_border(&[], &[], false, true).0.as_str(), "++");
         assert_eq!(header_row(&[], &[], &[], false).as_str(), "││");
         assert_eq!(header_row(&[], &[], &[], true).as_str(), "||");
