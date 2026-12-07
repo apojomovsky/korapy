@@ -146,6 +146,16 @@ def open_temp_store(directory):
     return store.open_store(os.path.join(directory, "board.sqlite"))
 
 
+def flag_write_failures(directory, *entries, repo=REPO):
+    """Recorded board write failures in a temp store: ``(number, error)`` pairs."""
+    handle = open_temp_store(directory)
+    try:
+        for number, error in entries:
+            handle.note_add_skip(repo, number, now=NOW, cooldown_s=3600.0, error=error)
+    finally:
+        handle.close()
+
+
 def stored_numbers(directory, *numbers, repo=REPO, state="open"):
     """Open (or ``state``) rows in a fresh temp store, closed on return."""
     handle = open_temp_store(directory)
@@ -882,6 +892,42 @@ class FlipRefusal(unittest.TestCase):
         finally:
             drained.close()
         (row,) = check([site()], store_dir=directory, refs=[(REPO, 7)])
+        self.assertEqual(row.status, "ok")
+
+
+class WriteFailures(unittest.TestCase):
+    ERROR = "board rejected: [{}]"
+
+    def test_no_recorded_failures_adds_no_write_finding(self):
+        directory = tempdir()
+        (row,) = check([site()], store_dir=directory)
+        self.assertEqual(row.status, "ok")
+        self.assertNotIn("write", row.detail)
+
+    def test_a_failing_write_fails_naming_the_number_and_first_error(self):
+        directory = tempdir()
+        flag_write_failures(directory, (7, self.ERROR))
+        (row,) = check([site()], store_dir=directory)
+        self.assertEqual(row.status, "fail")
+        self.assertIn(REPO, row.detail)
+        self.assertIn("#7", row.detail)
+        self.assertIn(self.ERROR, row.detail)
+        self.assertIn(f"korapy board sweep {REPO} --apply", row.fix)
+
+    def test_many_failures_name_the_count_and_only_the_first_error(self):
+        directory = tempdir()
+        flag_write_failures(directory, (7, "first boom"), (9, "second boom"))
+        (row,) = check([site()], store_dir=directory)
+        self.assertEqual(row.status, "fail")
+        self.assertIn("2 board writes", row.detail)
+        self.assertIn("#7", row.detail)
+        self.assertIn("first boom", row.detail)
+        self.assertNotIn("second boom", row.detail)
+
+    def test_other_repos_failures_are_not_counted(self):
+        directory = tempdir()
+        flag_write_failures(directory, (7, self.ERROR), repo="example/other")
+        (row,) = check([site()], store_dir=directory)
         self.assertEqual(row.status, "ok")
 
 

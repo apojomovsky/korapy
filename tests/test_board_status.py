@@ -555,6 +555,43 @@ class StatusStepTest(unittest.TestCase):
         self.assertEqual(outcome.errors, ())
         self.assertIsNone(self.store.status_set_of(REPO, 7))
 
+    def test_rejected_write_reports_cools_and_names_the_rejection(self):
+        reader = FakeStatusReader(
+            write_errors={(REPO, 7): iface.TrackerRejected("board rejected: [{}]")}
+        )
+        outcome = self.sync_cards(
+            [
+                card(7, state="closed", status="Available"),
+                card(8, state="closed", status="Available"),
+            ],
+            reader=reader,
+        )
+        self.assertEqual(outcome.written, (f"{REPO}#8",))
+        self.assertEqual(len(outcome.status_errors), 1)
+        self.assertIn(f"{REPO}#7", outcome.status_errors[0])
+        self.assertIn("board rejected", outcome.status_errors[0])
+        self.assertNotIn("unreachable", outcome.status_errors[0])
+        self.assertEqual(outcome.errors, ())
+        self.assertIsNone(self.store.status_set_of(REPO, 7))
+        self.assertTrue(self.store.add_skip_cooling(REPO, 7, now=T0))
+
+    def test_unreachable_write_reports_without_cooling(self):
+        reader = FakeStatusReader(
+            write_errors={(REPO, 7): iface.TrackerError("board unreachable: gone")}
+        )
+        outcome = self.sync_cards(
+            [
+                card(7, state="closed", status="Available"),
+                card(8, state="closed", status="Available"),
+            ],
+            reader=reader,
+        )
+        self.assertEqual(outcome.written, (f"{REPO}#8",))
+        self.assertEqual(len(outcome.status_errors), 1)
+        self.assertIn("board unreachable", outcome.status_errors[0])
+        self.assertEqual(outcome.errors, ())
+        self.assertFalse(self.store.add_skip_cooling(REPO, 7, now=T0))
+
     def test_rate_limit_mid_pass_halts_with_an_outage(self):
         reader = FakeStatusReader(
             write_errors={(REPO, 8): iface.TrackerRateLimited("slow down", 45.0)}

@@ -942,6 +942,23 @@ class Store:
             ).fetchall()
         ]
 
+    def write_errors(self, repo):
+        """The set-aside board writes of ``repo`` as ``(number, failures, last error)``.
+
+        Read-only: every recorded write failure the board has not taken
+        yet, oldest number first, so the doctor names the failing cards
+        with the first error. A cleared write reads as nothing, the way
+        the cooling check reads it.
+        """
+        return [
+            (row[0], row[1], row[2])
+            for row in self._conn.execute(
+                "SELECT number, failures, last_error FROM board_add_cooldown"
+                " WHERE repo=? ORDER BY number ASC",
+                (repo,),
+            ).fetchall()
+        ]
+
     def clear_add_skip(self, repo, number):
         """Forget the set-aside for (``repo``, ``number``): the board took it."""
         self._conn.execute(
