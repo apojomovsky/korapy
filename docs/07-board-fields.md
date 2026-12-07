@@ -87,10 +87,11 @@ Ownership follows `00-design.md` field ownership with no new rule:
 
 A project that maps Status option ids hands the `Status` column to
 korapy under the derived-state rule (section 4): a closed issue means
-done, an open linked pull request means in review, a ticket holding a
-live claim means claimed, otherwise available. A person's manual move
-wins until the derived state changes. A project mapping no Status
-option id keeps the read-only behavior above.
+done, a ticket holding a live claim means claimed, an open linked
+pull request means in review, otherwise available (a dead agent's
+claim reads as no claim). A person's manual move wins until the
+derived state changes. A project mapping no Status option id keeps
+the read-only behavior above.
 
 `TicketRow` gains `extra: Mapping[str, object] | None` defaulting to `None`
 and normalized to `{}` when the row is built, carrying these concepts.
@@ -439,7 +440,7 @@ fails if either real one is touched:
 | A missing option id drops with `unknown-option` and an error line; a missing field stays queued; rename by id is free | fake schema payloads |
 | Rate-limit answer halts the drain, rows stay queued, cooldown honored | fake `run` rate-limit text, fake pacer |
 | Budget exhausted: pass continues on store data with a board-outage line; stale-gated claim skips | fake pacer in cooldown, fake `Tracker` |
-| Derived Status per card (closed to done, open pull to in review, live claim to claimed, else available) and one select mutation per changed card only | fake `run` payloads, temp store |
+| Derived Status per card (closed to done, live claim to claimed, open pull to in review, else available; dead claims read as no claim) and one select mutation per changed card only | fake `run` payloads, temp store |
 | A manual Status move wins until the derived state changes, then writes again; the last-set record decides | fake `run` payloads, temp store |
 | A partial Status map syncs only what it names; an unmapped project changes nothing | fake `run` payloads, temp store |
 | The per-pass Status cap spreads a catch-up; a rate limit halts the step with the rest left for the next pass | fake `run` payloads, temp store |

@@ -1,9 +1,11 @@
 """The board Status sync: korapy sets the Status column from issue state.
 
-Derived state, in order: a closed issue means Done, an open linked pull
-request means In review, a ticket holding a live claim means Claimed,
-otherwise Available. A person's manual move wins until the derived
-state changes. Fakes only: no ``gh``, no GraphQL, no network, no real
+Derived state, in order: a closed issue means Done, a ticket holding
+a live claim means Claimed, an open linked pull request means In
+review, otherwise Available. A stale claim (no live agent) counts as
+no claim, so a dead worker's card falls back to In review or
+Available. A person's manual move wins until the derived state
+changes. Fakes only: no ``gh``, no GraphQL, no network, no real
 state dir.
 """
 
@@ -41,13 +43,19 @@ class DeriveTest(unittest.TestCase):
 
     def test_open_pull_means_review(self):
         self.assertEqual(
-            boardstatus.derive(state="open", has_open_pull=True, claimed=True),
+            boardstatus.derive(state="open", has_open_pull=True, claimed=False),
             boardstatus.REVIEW,
         )
 
     def test_live_claim_means_claimed(self):
         self.assertEqual(
             boardstatus.derive(state="open", has_open_pull=False, claimed=True),
+            boardstatus.CLAIMED,
+        )
+
+    def test_live_claim_beats_an_open_pull(self):
+        self.assertEqual(
+            boardstatus.derive(state="open", has_open_pull=True, claimed=True),
             boardstatus.CLAIMED,
         )
 
@@ -327,11 +335,100 @@ class StatusStepTest(unittest.TestCase):
         self.sync_cards([card(7, status="Available")], reader=reader)
         self.assertEqual(reader.index_calls, [])
 
-    def test_pull_beats_a_live_claim(self):
+    def test_live_claim_beats_an_open_pull(self):
         self.seed(7, agent="agent-1")
         reader = FakeStatusReader()
-        self.sync_cards([card(7, status="Claimed")], reader=reader, pulls={7})
+        self.sync_cards(
+            [card(7, status="In review")],
+            reader=reader,
+            pulls={7},
+            live={(REPO, 7)},
+        )
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-c")])
+
+    def test_open_pull_with_a_dead_claim_writes_review(self):
+        self.seed(7, agent="agent-1")
+        reader = FakeStatusReader()
+        outcome = self.sync_cards([card(7, status="Claimed")], reader=reader, pulls={7}, live=set())
         self.assertEqual(reader.writes, [(REPO, 7, "opt-r")])
+        self.assertEqual(outcome.written, (f"{REPO}#7",))
+
+    def test_live_claim_without_a_pull_writes_claimed(self):
+        self.seed(7, agent="agent-1")
+        reader = FakeStatusReader()
+        outcome = self.sync_cards([card(7, status="Available")], reader=reader, live={(REPO, 7)})
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-c")])
+        self.assertEqual(outcome.written, (f"{REPO}#7",))
+
+    def test_dead_claim_without_a_pull_writes_available(self):
+        self.seed(7, agent="agent-1")
+        reader = FakeStatusReader()
+        outcome = self.sync_cards([card(7, status="Claimed")], reader=reader, live=set())
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-a")])
+        self.assertEqual(outcome.written, (f"{REPO}#7",))
+
+    def test_stale_cards_share_the_write_budget(self):
+        self.seed(7, agent="agent-1")
+        self.seed(8, agent="agent-2")
+        reader = FakeStatusReader(limit=1)
+        outcome = self.sync_cards(
+            [card(7, status="Claimed"), card(8, status="Claimed")],
+            reader=reader,
+            live=set(),
+        )
+        self.assertEqual(outcome.written, (f"{REPO}#7",))
+        self.assertEqual(reader.writes, [(REPO, 7, "opt-a")])
+        self.assertIsNone(self.store.status_set_of(REPO, 8))
+
+    def test_one_pass_reconciles_every_column(self):
+        self.seed(9, agent="agent-9")
+        self.seed(10, agent="agent-10")
+        self.seed(11, agent="agent-11")
+        self.seed(12, agent="agent-12")
+        self.seed(13, agent="agent-13")
+        self.store.record_status_set(REPO, 13, "opt-c", boardstatus.CLAIMED, now=T0)
+        live = {(REPO, 9), (REPO, 10), (REPO, 13)}
+        reader = FakeStatusReader()
+        outcome = self.sync_cards(
+            [
+                card(7, state="closed", status="Available"),
+                card(8, status="Available"),
+                card(9, status="In review"),
+                card(10, status="Available"),
+                card(11, status="Claimed"),
+                card(12, status="Claimed"),
+                card(13, status="In review"),
+            ],
+            reader=reader,
+            pulls={8, 9, 12},
+            live=live,
+        )
+        self.assertEqual(
+            outcome.written,
+            (
+                f"{REPO}#7",
+                f"{REPO}#8",
+                f"{REPO}#9",
+                f"{REPO}#10",
+                f"{REPO}#11",
+                f"{REPO}#12",
+            ),
+        )
+        self.assertEqual(
+            reader.writes,
+            [
+                (REPO, 7, "opt-d"),
+                (REPO, 8, "opt-r"),
+                (REPO, 9, "opt-c"),
+                (REPO, 10, "opt-c"),
+                (REPO, 11, "opt-a"),
+                (REPO, 12, "opt-r"),
+            ],
+        )
+        self.assertEqual(
+            self.store.status_set_of(REPO, 13),
+            boardstatus.StatusRecord(option_id="opt-c", derived=boardstatus.CLAIMED),
+        )
 
     def test_unknown_pulls_rest_the_open_card_with_the_cause(self):
         reader = FakeStatusReader()
