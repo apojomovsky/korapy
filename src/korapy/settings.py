@@ -277,16 +277,26 @@ class Resolved:
         return self.values[key].value
 
 
+#: Settings whose TOML value is a table carried as one value, never
+#: flattened into dotted keys. `drive.area_caps` maps full area labels
+#: to per-area limits; flattening it would split it into unknown keys.
+#: An empty table reads as no overrides. One fact, one place: this is
+#: the only path that treats a table as a scalar.
+_TABLE_SETTINGS = frozenset({"drive.area_caps"})
+
+
 def _flatten(table, where, prefix=""):
     """Dotted keys to scalars. A key reached twice (a quoted `"a.b"` beside a
     `[a] b`) and an empty table are errors, never silently dropped."""
     out = {}
     for key, value in table.items():
         dotted = f"{prefix}{key}"
-        if isinstance(value, dict):
+        if isinstance(value, dict) and dotted not in _TABLE_SETTINGS:
             if not value:
                 raise SettingsError(f"{where}: {dotted} is an empty table")
             items = _flatten(value, where, dotted + ".").items()
+        elif isinstance(value, dict):
+            items = [(dotted, dict(value))]
         else:
             items = [(dotted, value)]
         for k, v in items:

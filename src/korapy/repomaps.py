@@ -139,30 +139,70 @@ def tracker_project(repo, maps):
 
 
 def area_configs_for(registered):
-    """Per-project (prefix, hold_until_merged, fail_open). Pure lookup.
+    """`(configs, errors)`: per-project area options plus per-project problems. Pure lookup.
 
     The one resolver for a pass: the drive pass resolves once and
     threads the map into its gate params and the claiming pass, and
     the snapshot holds collector reads the prefixes through the same
     map, so a project setting never resolves twice two ways in one
-    read. A project whose settings fail to load is left out of the
-    map and reads as opted out: the same broken file already fails
-    the pass through the quota settings the main loop resolves for
-    that project, so this reader adds no second problem for the same
-    file.
+    read. `configs` maps each resolvable project to (prefix,
+    hold_until_merged, fail_open, cap, caps); `errors` maps each
+    misconfigured project to its message. A project whose settings
+    fail to load is left out of both maps and reads as opted out:
+    the same broken file already fails the pass through the quota
+    settings the main loop resolves for that project, so this reader
+    adds no second problem for the same file. `cap` is the
+    `drive.area_cap` default and `caps` the `drive.area_caps`
+    overrides; an override key naming no area under the prefix, and
+    overrides without a prefix (where the lock is off and they would
+    read as no limits), land in `errors` naming the project and key,
+    so one project's misplaced override fails that project instead
+    of poisoning every project or running silent. Callers gate and
+    release fail-closed for errored projects and report each message.
     """
-    configs = {}
+    from korapy import eligibility
+
+    configs: dict = {}
+    errors: dict = {}
     for project in registered:
         try:
             resolved = settings.load(root=project.root)
         except settings.SettingsError:
             continue
+        prefix = resolved["drive.area_prefix"]
+        cap = resolved["drive.area_cap"]
+        caps = resolved["drive.area_caps"]
+        if not isinstance(caps, dict):
+            caps = {}
+        else:
+            caps = dict(caps)
+        if prefix:
+            bad = next(
+                (label for label in caps if not eligibility.area_paths([label], prefix=prefix)),
+                None,
+            )
+            if bad is not None:
+                errors[project.name] = (
+                    f"{project.root}: drive.area_caps key {bad!r} names no area "
+                    f"under prefix {prefix!r}"
+                )
+                continue
+        elif caps:
+            errors[project.name] = (
+                f"{project.root}: drive.area_caps sets limits without drive.area_prefix: "
+                "the lock is off, so the overrides never apply"
+            )
+            continue
+        else:
+            caps = {}
         configs[project.name] = (
-            resolved["drive.area_prefix"],
+            prefix,
             resolved["drive.area_hold_until_merged"],
             resolved["drive.area_fail_open"],
+            cap,
+            caps,
         )
-    return configs
+    return configs, errors
 
 
 @dataclass(frozen=True)

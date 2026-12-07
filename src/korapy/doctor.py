@@ -104,13 +104,16 @@ class AreaSite(NamedTuple):
     `prefix` is the resolved `drive.area_prefix` (empty means the lock
     is off); `area_column` whether any of the project's repos maps the
     board `area` column; `unreadable` how many `(pulls unreadable)`
-    area refusals the journal holds for the project.
+    area refusals the journal holds for the project; `error` names
+    the project's `drive.area_caps` misconfiguration (empty when the
+    project resolves, so the pass stays the only surface then).
     """
 
     project: str
     prefix: str
     area_column: bool
     unreadable: int
+    error: str = ""
 
 
 class MergeAutoSite(NamedTuple):
@@ -749,11 +752,23 @@ def _check_area_sites(sites: Sequence[AreaSite] | None) -> list[Check]:
     A project with two or more `(pulls unreadable)` area refusals in
     the journal warns: the lock is serializing on an outage, and
     `drive.area_fail_open` is the escape hatch during a known outage.
+    A project whose area configuration fails to resolve warns naming
+    the message, so the misconfiguration surfaces here and not only
+    in the drive pass that refuses its starts.
     """
     if sites is None:
         return []
     found = []
     for site in sites:
+        if site.error:
+            found.append(
+                Check(
+                    f"area:{site.project}",
+                    "warn",
+                    f"project {site.project} has an invalid area configuration: {site.error}",
+                    "fix drive.area_caps for the project, then run `korapy doctor` again",
+                )
+            )
         if site.prefix and site.area_column:
             found.append(
                 Check(
@@ -3967,9 +3982,11 @@ def load_area_report() -> list[AreaSite] | None:
     A project opted in (non-empty `drive.area_prefix`) reports whether
     any of its repos maps the board `area` column, plus its
     `(pulls unreadable)` area skip count from the live journal (0 when
-    the journal is missing or unreadable). Every fallible gathering
-    degrades to report data, never a traceback. Only the CLI calls
-    this; tests inject AreaSite data instead.
+    the journal is missing or unreadable). A project whose area
+    configuration fails to resolve reports with the message, so the
+    check names it instead of reading it as opted out. Every fallible
+    gathering degrades to report data, never a traceback. Only the
+    CLI calls this; tests inject AreaSite data instead.
     """
     try:
         registered = projects.load_all()
@@ -3989,13 +4006,22 @@ def load_area_report() -> list[AreaSite] | None:
         except ValueError:
             continue
     counts = unreadable_area_counts(entries)
+    try:
+        from korapy import repomaps
+
+        area_configs, area_errors = repomaps.area_configs_for(registered)
+    except Exception:  # noqa: BLE001 - without prefixes no row holds an area
+        area_configs = {}
+        area_errors = {}
     sites = []
     for project in registered:
-        try:
-            resolved = settings.load(root=project.root)
-        except settings.SettingsError:
+        if project.name not in area_configs and project.name not in area_errors:
             continue
-        prefix = resolved["drive.area_prefix"]
+        message = area_errors.get(project.name, "")
+        if message:
+            sites.append(AreaSite(project.name, "", False, counts.get(project.name, 0), message))
+            continue
+        prefix = area_configs[project.name][0]
         column = False
         try:
             names = settings.repo_names(project.root)

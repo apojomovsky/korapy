@@ -29,7 +29,7 @@ import json
 import os
 from dataclasses import dataclass, field
 
-from korapy import paths, settings
+from korapy import eligibility, paths, settings
 from korapy import tracker as iface
 
 #: Labels that always refuse a backfill release, whatever the class:
@@ -423,29 +423,72 @@ def static_reason(ticket, config, *, hold_label=None) -> str | None:
     return None
 
 
+def limit_parts(entry) -> tuple:
+    """`(cap, caps, prefix)`: the area limit one project releases against. Pure.
+
+    `entry` is either the project's `area_configs_for` value
+    `(prefix, hold_until_merged, fail_open, cap, caps)` or an
+    already-translated `(cap, caps, prefix)` triple; anything else
+    reads the single-lane default, so a project that never opted in
+    releases exactly as before. The one shape translation between
+    the pass map and the release decision; `pick` and `why_line`
+    share it.
+    """
+    if isinstance(entry, (tuple, list)):
+        if len(entry) == 5:
+            entry = (entry[3], entry[4], entry[0])
+        if len(entry) == 3:
+            cap, caps, prefix = entry
+            if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+                cap = 1
+            if not isinstance(caps, dict):
+                caps = {}
+            if not isinstance(prefix, str):
+                prefix = ""
+            return (cap, caps, prefix)
+    return (1, {}, "")
+
+
 def ineligible_reason(
-    ticket, config, *, branch_ok=None, claimed_areas=(), hold_label=None
+    ticket, config, *, branch_ok=None, claimed_areas=(), hold_label=None, area_limits=None
 ) -> str | None:
     """Why one held ticket must not release, or None when it may. Pure.
 
     `claimed_areas` are the ticket's own project areas under a live
-    claim or a running unit; `branch_ok` maps repos to the
-    default-branch gate reading (True green, False red, anything else
-    unreadable: a missing entry, and the `BRANCH_UNKNOWN` (no signal)
-    and `BRANCH_RUNNING` (checks in flight) sentinels the gate lets
+    claim or a running unit, one entry per holder area (holders sharing
+    an area count once each, so a limit of two sees two overlapping
+    holders); `branch_ok` maps repos to the default-branch gate
+    reading (True green, False red, anything else unreadable: a
+    missing entry, and the `BRANCH_UNKNOWN` (no signal) and
+    `BRANCH_RUNNING` (checks in flight) sentinels the gate lets
     through, all fail closed here, since the backfill only releases on
-    a proven green head). Attributes refuse first (see
-    `static_reason`), then area overlap and the branch reading, each
-    with the cause named.
+    a proven green head). `area_limits` maps project names to
+    `(cap, caps, prefix)` through `limit_parts` (None reads the
+    single lane, exactly as before). Attributes refuse first (see
+    `static_reason`), then the area limit and the branch reading, each
+    with the cause named: an area at its limit refuses naming the
+    area (and the limit past one, with its overlapping count), so the
+    release agrees with the gate's `area_refusal` on the same holders.
     """
     reason = static_reason(ticket, config, hold_label=hold_label)
     if reason is not None:
         return reason
-    areas = tuple(ticket.areas or ())
-    for area in areas:
-        for claimed in claimed_areas or ():
-            if areas_overlap(area, claimed):
+    areas = tuple(tuple(area) for area in (ticket.areas or ()))
+    if areas:
+        cap, caps, prefix = limit_parts((area_limits or {}).get(getattr(ticket, "project", "")))
+        for area in areas:
+            overlapping = sum(
+                1 for claimed in claimed_areas or () if areas_overlap(area, tuple(claimed))
+            )
+            limit = eligibility.area_limit(area, cap=cap, caps=caps, prefix=prefix)
+            if overlapping < limit:
+                continue
+            if limit == 1:
                 return f"area {'::'.join(area) or '?'} overlaps a claimed or running ticket's areas"
+            return (
+                f"area {'::'.join(area) or '?'} at limit {limit} with {overlapping} "
+                "overlapping claimed or running areas, backfill releases nothing"
+            )
     if config.require_green:
         state = _branch_state(branch_ok, ticket.repo)
         if state is not True:
@@ -559,6 +602,8 @@ def pick(
     claimed_areas=None,
     used_today=0,
     hold_label=None,
+    area_limits=None,
+    area_errors=None,
 ) -> PickResult:
     """The pass's backfill decision over held candidates. Pure.
 
@@ -569,11 +614,17 @@ def pick(
     this pass's earlier releases for the same project, and a
     project releases only while its net room reaches
     `config.min_free_slots`. `claimed_areas` maps project names to
-    their claimed or running areas; `branch_ok` maps repos to the
-    default-branch reading; `used_today` counts this UTC day's
-    releases against `config.max_per_day` (zero means no daily cap).
-    Order is oldest first with one release per distinct area per
-    project; duplicates never release and each group reports once.
+    their claimed or running areas (one entry per holder area);
+    `branch_ok` maps repos to the default-branch reading;
+    `used_today` counts this UTC day's releases against
+    `config.max_per_day` (zero means no daily cap). `area_limits`
+    maps project names to `(cap, caps, prefix)` through
+    `limit_parts` (None reads the single lane); `area_errors` maps
+    project names to their unresolvable area configuration, and a
+    ticket in such a project stays held naming it, failing closed.
+    Order is oldest first with each area releasing only up to its
+    limit per project (one per distinct area at the default limit);
+    duplicates never release and each group reports once.
     """
     groups = duplicate_groups(open_tickets)
     dup_keys = {group.key for group in groups}
@@ -601,6 +652,10 @@ def pick(
             skip(ticket, "backfill disabled, held for the maintainer")
             continue
         project = getattr(ticket, "project", "")
+        area_problem = (area_errors or {}).get(project) if isinstance(area_errors, dict) else None
+        if area_problem is not None:
+            skip(ticket, f"area limits misconfigured, backfill releases nothing ({area_problem})")
+            continue
         have = slots.get(project, 0)
         if isinstance(have, bool) or not isinstance(have, (int, float)):
             have = 0
@@ -640,16 +695,39 @@ def pick(
             branch_ok=branch_ok,
             claimed_areas=claimed.get(project, ()),
             hold_label=label,
+            area_limits=area_limits,
         )
         if reason is not None:
             skip(ticket, reason)
             continue
         areas = tuple(tuple(area) for area in (getattr(ticket, "areas", None) or ()))
-        if areas and any(
-            areas_overlap(area, used) for used in used_areas.get(project, ()) for area in areas
-        ):
-            skip(ticket, "area already released this pass, one per distinct area")
-            continue
+        if areas:
+            cap, caps, prefix = limit_parts(
+                (area_limits or {}).get(project) if isinstance(area_limits, dict) else None
+            )
+            claimed_here = list(claimed.get(project, ()))
+            used_here = used_areas.get(project, ())
+            full = []
+            for area in areas:
+                limit = eligibility.area_limit(area, cap=cap, caps=caps, prefix=prefix)
+                count = sum(
+                    1
+                    for seen in list(claimed_here) + list(used_here)
+                    if areas_overlap(area, tuple(seen))
+                )
+                if count >= limit:
+                    full.append((area, limit, count))
+            if full:
+                area, limit, count = full[0]
+                if limit == 1:
+                    skip(ticket, "area already released this pass, one per distinct area")
+                else:
+                    skip(
+                        ticket,
+                        f"area {'::'.join(area) or '?'} at limit {limit} with {count} "
+                        "overlapping claimed or released areas, backfill releases nothing",
+                    )
+                continue
         if config.max_per_pass <= 0:
             skip(ticket, "per-pass bound is zero, backfill releases nothing")
             continue
@@ -676,11 +754,14 @@ def why_line(
     used_today=0,
     duplicate_keys=(),
     hold_label=None,
+    area_limits=None,
 ) -> str:
     """The `korapy why` line for one held ticket. Pure.
 
     Either eligible-and-waiting or the first reason it is not, so the
-    line reads the same words the pass would log.
+    line reads the same words the pass would log. `area_limits` maps
+    project names to `(cap, caps, prefix)` through `limit_parts`, so
+    the verdict agrees with the pass on the same holders.
     """
     label = hold_label if isinstance(hold_label, str) and hold_label else iface.HOLD_LABEL
     if not config.enabled:
@@ -717,6 +798,7 @@ def why_line(
         branch_ok=branch_ok,
         claimed_areas=claimed.get(project, ()),
         hold_label=label,
+        area_limits=area_limits,
     )
     if reason is not None:
         return f"held: backfill not eligible: {reason}"

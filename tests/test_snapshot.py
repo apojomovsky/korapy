@@ -1173,6 +1173,37 @@ class ProjectsSection(unittest.TestCase):
         self.assertIsInstance(doc["agents"], list)
 
 
+class HoldsAreaErrors(unittest.TestCase):
+    def test_an_errored_project_lists_its_message_outside_the_prefixes(self):
+        message = "drive.area_caps sets limits without drive.area_prefix"
+        project = mock.Mock()
+        project.name = "blue"
+        project.root = "/tmp/ops"
+        self.enterContext(mock.patch("korapy.projects.load_all", return_value=[project]))
+        self.enterContext(
+            mock.patch("korapy.repomaps.area_configs_for", return_value=({}, {"blue": message}))
+        )
+        view = snapshot.collect_holds_view({}, {})
+        self.assertEqual(view["project_area_errors"], {"blue": message})
+        assert isinstance(view["project_prefix"], dict)
+        self.assertNotIn("blue", view["project_prefix"])
+
+    def test_resolving_projects_read_no_area_errors(self):
+        project = mock.Mock()
+        project.name = "blue"
+        project.root = "/tmp/ops"
+        self.enterContext(mock.patch("korapy.projects.load_all", return_value=[project]))
+        self.enterContext(
+            mock.patch(
+                "korapy.repomaps.area_configs_for",
+                return_value=({"blue": ("area:", True, False, 1, {})}, {}),
+            )
+        )
+        view = snapshot.collect_holds_view({}, {})
+        self.assertEqual(view["project_area_errors"], {})
+        self.assertEqual(view["project_prefix"], {"blue": "area:"})
+
+
 class PipelineSection(unittest.TestCase):
     """Ticket 1402: the snapshot carries the pipeline counts.
 

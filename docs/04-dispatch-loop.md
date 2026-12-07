@@ -445,35 +445,48 @@ Per-candidate gate order, cheapest first:
    plan never lists pulls, so only the claiming pass refuses it. The
    summary line counts the listing calls
    (`pulls calls`), so a regression is visible at once.
-4. Area lock: one lane per label path. A project opts in with the
+4. Area limit: a per-area worker cap with priority drain. A project opts in with the
    `drive.area_prefix` setting (default in [`configuration.md`](configuration.md)).
    Empty means off: a label with the prefix names an area path split
    on `:`, so `area:ci:suite` is the child of `area:ci`. Two areas
    overlap when their paths are equal or one is a strict prefix of
    the other, never siblings. The check refuses `start` only (a
    `fix` or `resume` reclassified as a fresh start counts as one)
-   when another ticket in the same project's driven set holds an
-   overlapping area: a live claim (managed or foreign) holds, as
-   does an open linked pull while `drive.area_hold_until_merged`
-   (default in [`configuration.md`](configuration.md)) keeps the lock
+   when the overlapping holders in the same project's driven set
+   reach the area's limit. `drive.area_cap`
+   (default in [`configuration.md`](configuration.md)) sets the
+   default workers per area, and `drive.area_caps`
+   (default in [`configuration.md`](configuration.md)) overrides it
+   for named areas (for example `"area:ci" = 1` while the default is
+   2, so the crowded lane stays serial while roomier areas run two);
+   the longest override that equals or prefixes the area wins.
+   A live claim (managed or foreign) holds, as does an open linked
+   pull while `drive.area_hold_until_merged`
+   (default in [`configuration.md`](configuration.md)) keeps the limit
    held through review, and unreadable pulls hold too, failing
    closed, unless `drive.area_fail_open`
    (default in [`configuration.md`](configuration.md)) reads
    claim-held areas only during a known outage. `resume`, `fix` and `review` on a
    claimed row bypass it, as does `research`, and an empty prefix
-   disables it. A ticket with no area label always passes. The
-   reason names the ticket, the area and the holder, and every
-   refusal lands one `area` count in the journal's
-   skipped-by-reason, so the `snapshot` drive section measures the
-   serialization cost. The claiming loop re-runs the lock for each
-   proceeding start immediately before its fresh claim (before any
-   hub grant), with the tickets this pass already claimed added as
-   synthetic holders: two tickets in overlapping areas never both
-   start in one pass, and a refused second start burns no hub
-   grant. A claim-held area releases when the claim releases; a
-   pull-held area releases when no open linked pull on another
-   ticket holds it anymore (merged or closed). A ticket that is
-   both area-blocked and held reports the area reason.
+   disables it. A ticket with no area label always passes. While a
+   ticket of a higher priority rank (`priority:high` over
+   `priority:normal` over `priority:low`) waits on a full area, the
+   loop starts no lower-priority ticket in an overlapping area;
+   `priority:urgent` neither waits nor drains on the drain, staying
+   the maintainers' own. The limit reason names the ticket, the
+   area and the limit with its holders, and the drain reason names
+   the ticket, the area and the waiting ticket; every refusal lands
+   one `area` count in the journal's skipped-by-reason, so the
+   `snapshot` drive section measures the serialization cost. The
+   claiming loop re-runs the limit for each proceeding start
+   immediately before its fresh claim (before any hub grant), with
+   the tickets this pass already claimed added as synthetic holders:
+   two tickets past the limit never both start in one pass, and a
+   refused second start burns no hub grant. A claim-held area
+   releases when the claim releases; a pull-held area releases when
+   no open linked pull on another ticket holds it anymore (merged or
+   closed). A ticket that is both area-blocked and held reports the
+   area reason.
 5. Hold: `hold.reason` over the ticket and linked PR labels.
    Unreadable labels fail closed (skip, record "unreadable").
    `needs-decision` label also skips: a ticket waiting on the maintainer is
@@ -600,6 +613,23 @@ so no proof
 rule is triggered. Anything less certain (a stale-but-present agent, a
 live unit with no heartbeat) is left for the stuck handling in
 section 5.
+
+Board write budget: a board repo's sync step adopts missing open
+(and recently closed) issues onto the board, up to
+`board.add_per_pass` per repo per pass, and syncs the Status column
+for a mapped project, up to `board.status_per_pass` per repo per
+pass. An item the board cannot take (closed, unknown to the board,
+or refused) counts once against that pass's budget, then cools for
+`sync.BOARD_ADD_COOLDOWN_S` (one hour): while cooling the step skips
+it without attempting or counting it, so new issues stop queueing
+behind stuck items. A later success clears the set-aside, and
+`korapy board sweep` runs uncapped and ignores it. Every complete
+poll also records which open rows are still off the board and for
+how many passes; the pass summary prints the adds and the oldest
+issue number still off the board (`board kept: N added, ...,
+oldest off-board: repo#N`), and `korapy doctor` warns with a
+`board-offboard:repo` row when an issue has been off the board for
+more than `boarddoctor.OFFBOARD_STALL_PASSES` (3) passes.
 
 ## 5. The ticket lifecycle the loop drives
 

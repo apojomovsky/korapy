@@ -49,7 +49,7 @@ from korapy import paths
 
 #: Schema version stamped as ``PRAGMA user_version``. A database with a
 #: newer or unknown version fails closed instead of migrating.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 #: The store file inside the state dir.
 DB_NAME = "board.sqlite"
@@ -103,6 +103,8 @@ RENAME_TABLES = (
     "drift",
     "etags",
     "board_schemas",
+    "board_add_cooldown",
+    "board_missing",
 )
 
 
@@ -259,6 +261,36 @@ _BOARD_SCHEMAS_DDL = """
         payload TEXT NOT NULL)
 """
 
+#: The board add cool-down: items the board refused to take, set aside
+#: so a stuck item stops consuming the per-pass write budget. One row
+#: per refused ``(repo, number)``: the pass time it may be retried, the
+#: consecutive refusal count and the last error. The adopt and Status
+#: steps read this before spending budget and write it on a persistent
+#: refusal; a later success clears the row. Created by a fresh
+#: database and by the v7 to v8 migration alike: one definition.
+_BOARD_ADD_COOLDOWN_DDL = """
+    CREATE TABLE IF NOT EXISTS board_add_cooldown(
+        repo TEXT NOT NULL, number INTEGER NOT NULL,
+        next_try REAL NOT NULL,
+        failures INTEGER NOT NULL DEFAULT 1,
+        last_error TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(repo, number))
+"""
+
+#: The issues still off the board: open stored rows the last complete
+#: board poll did not hold, with the consecutive complete polls they
+#: have been missing and the first sighting. The board step maintains
+#: this beside the drift verdicts; the pass summary names the oldest
+#: number and the doctor warns past the stall bound. Created by a
+#: fresh database and by the v7 to v8 migration alike: one definition.
+_BOARD_MISSING_DDL = """
+    CREATE TABLE IF NOT EXISTS board_missing(
+        repo TEXT NOT NULL, number INTEGER NOT NULL,
+        passes INTEGER NOT NULL DEFAULT 1,
+        since REAL NOT NULL,
+        PRIMARY KEY(repo, number))
+"""
+
 
 def _migrate(conn):
     """Create the schema forward from an empty database, in one place."""
@@ -302,6 +334,8 @@ def _migrate(conn):
     conn.execute(_DRIFT_DDL)
     conn.execute(_ETAGS_DDL)
     conn.execute(_BOARD_SCHEMAS_DDL)
+    conn.execute(_BOARD_ADD_COOLDOWN_DDL)
+    conn.execute(_BOARD_MISSING_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -343,6 +377,13 @@ def _migrate_5_to_6(conn):
 def _migrate_6_to_7(conn):
     """Forward a version-6 database: add the board schema cache table."""
     conn.execute(_BOARD_SCHEMAS_DDL)
+    conn.execute("PRAGMA user_version=7")
+
+
+def _migrate_7_to_8(conn):
+    """Forward a version-7 database: add the add cool-down and missing tables."""
+    conn.execute(_BOARD_ADD_COOLDOWN_DDL)
+    conn.execute(_BOARD_MISSING_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -862,6 +903,84 @@ class Store:
             for row in self._conn.execute(
                 "SELECT repo, number, since FROM drift ORDER BY repo ASC, number ASC"
             ).fetchall()
+        ]
+
+    def note_add_skip(self, repo, number, *, now, cooldown_s, error):
+        """Set aside a board write the board refused: retry past ``now`` + ``cooldown_s``.
+
+        The first sighting counts once against the pass budget and every
+        later sighting while cooling costs nothing: the adopt and Status
+        steps skip a cooling row without attempting or counting it, so a
+        stuck item stops eating the per-pass budget. A later success
+        clears the row with ``clear_add_skip``.
+        """
+        self._conn.execute(
+            "INSERT INTO board_add_cooldown(repo, number, next_try, failures, last_error)"
+            " VALUES(?, ?, ?, 1, ?)"
+            " ON CONFLICT(repo, number) DO UPDATE SET"
+            " next_try=excluded.next_try, failures=failures+1,"
+            " last_error=excluded.last_error",
+            (repo, number, now + cooldown_s, str(error or "")),
+        )
+
+    def add_skip_cooling(self, repo, number, *, now) -> bool:
+        """Whether (``repo``, ``number``) is still set aside: retry only past ``next_try``."""
+        row = self._conn.execute(
+            "SELECT next_try FROM board_add_cooldown WHERE repo=? AND number=?",
+            (repo, number),
+        ).fetchone()
+        return row is not None and now < row[0]
+
+    def add_cooling_for(self, repo, *, now):
+        """The ``(repo, number)`` pairs of ``repo`` still set aside at ``now``."""
+        return [
+            (row[0], row[1])
+            for row in self._conn.execute(
+                "SELECT repo, number FROM board_add_cooldown"
+                " WHERE repo=? AND next_try>? ORDER BY number ASC",
+                (repo, now),
+            ).fetchall()
+        ]
+
+    def clear_add_skip(self, repo, number):
+        """Forget the set-aside for (``repo``, ``number``): the board took it."""
+        self._conn.execute(
+            "DELETE FROM board_add_cooldown WHERE repo=? AND number=?", (repo, number)
+        )
+
+    def note_missing(self, repo, number, *, now):
+        """Count one more complete poll with (``repo``, ``number``) off the board.
+
+        The first sighting keeps its ``since``; later sightings only
+        raise the pass count, so the pass summary and the doctor read
+        the whole stall, not the last poll.
+        """
+        self._conn.execute(
+            "INSERT INTO board_missing(repo, number, passes, since)"
+            " VALUES(?, ?, 1, ?)"
+            " ON CONFLICT(repo, number) DO UPDATE SET passes=passes+1",
+            (repo, number, now),
+        )
+
+    def clear_missing(self, repo, number):
+        """Forget (``repo``, ``number``): it is on the board, closed or gone."""
+        self._conn.execute("DELETE FROM board_missing WHERE repo=? AND number=?", (repo, number))
+
+    def missing_for(self, repo=None):
+        """Off-board rows as ``(repo, number, passes, since)``, oldest number first.
+
+        Read-only: the pass summary names the oldest number and the
+        doctor warns past the stall bound. With ``repo`` only that
+        repository's rows are returned.
+        """
+        query = "SELECT repo, number, passes, since FROM board_missing"
+        args: list = []
+        if repo is not None:
+            query += " WHERE repo=?"
+            args.append(repo)
+        query += " ORDER BY number ASC, repo ASC"
+        return [
+            (row[0], row[1], row[2], row[3]) for row in self._conn.execute(query, args).fetchall()
         ]
 
     def queued_writes(self, limit=None):
@@ -1479,7 +1598,7 @@ def open_store(path=None):
         if version == 0:
             with _txn(conn):
                 _migrate(conn)
-        elif version in (1, 2, 3, 4, 5, 6):
+        elif version in (1, 2, 3, 4, 5, 6, 7):
             _backup_before_migrate(store, target)
             with _txn(conn):
                 if version <= 1:
@@ -1492,7 +1611,9 @@ def open_store(path=None):
                     _migrate_4_to_5(conn)
                 if version <= 5:
                     _migrate_5_to_6(conn)
-                _migrate_6_to_7(conn)
+                if version <= 6:
+                    _migrate_6_to_7(conn)
+                _migrate_7_to_8(conn)
         elif version != SCHEMA_VERSION:
             raise StoreError(
                 f"board store {target} has schema version {version},"

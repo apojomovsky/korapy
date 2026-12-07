@@ -1399,7 +1399,11 @@ def collect_holds_view(resolved, repo_maps):
     title join and the holds attribution alike. No GitHub, no
     network, no service control. Every sub-read fails into its
     unknown shape, never raises: a missing source reads unknown
-    beside the healthy parts.
+    beside the healthy parts. `project_area_errors` maps each
+    project whose area configuration fails to resolve to its
+    message; such a project stays out of `project_prefix` (fail
+    closed, read as opted out), so triage names the message here
+    while the drive pass refuses its starts.
     """
     from korapy import board, drivestate, freeze, hold, projects, repomaps
 
@@ -1435,11 +1439,13 @@ def collect_holds_view(resolved, repo_maps):
     except Exception:  # noqa: BLE001 - without names rows list with null projects
         registered = []
     prefixes = {}
+    area_errors: dict = {}
     if registered:
         try:
-            configs = repomaps.area_configs_for(registered)
+            configs, area_errors = repomaps.area_configs_for(registered)
         except Exception:  # noqa: BLE001 - without prefixes no row holds an area
             configs = {}
+            area_errors = {}
         for name, triple in (configs or {}).items():
             try:
                 prefix = triple[0]
@@ -1473,6 +1479,11 @@ def collect_holds_view(resolved, repo_maps):
         "rows": rows,
         "repo_maps": repo_maps if isinstance(repo_maps, dict) else None,
         "project_prefix": prefixes,
+        "project_area_errors": (
+            {name: message for name, message in area_errors.items() if isinstance(name, str)}
+            if isinstance(area_errors, dict)
+            else {}
+        ),
     }
 
 
