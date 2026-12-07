@@ -1323,6 +1323,86 @@ class HostFullExitTest(unittest.TestCase):
         launcher.assert_not_called()
 
 
+class WaiterTest(unittest.TestCase):
+    """Fresh starts wait while a resume or review waits only on capacity.
+
+    The pass orders resumes, fixes and reviews before fresh starts; a
+    fresh start that would otherwise proceed is refused while a resume
+    or review is skipped only on capacity, and the refusal names the
+    waiting ticket, so the coordinator reads it as waiting, not failure.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-waiter-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+
+    def test_a_fresh_start_names_the_capacity_blocked_resume(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-host-1-x", "host-1", now=1000.0)
+        fake = FakeTracker()
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=[("blue", [("app", 7, "resume"), ("app", 8, "start")])],
+            policy_dir=self.policies,
+            tracker_factory=lambda repo: fake,
+            index_for=drive.pulls_index_for(lambda repo: fake),
+            live=frozenset({("blue", "app", 7)}),
+            limits=admission.Limits(total=1),
+            stale_after=10**12,
+            launcher=None,
+        )
+        self.assertEqual(code, drive.OK)
+        text = out.getvalue()
+        self.assertIn("app#7: skip", text)
+        self.assertIn("app#8: skip", text)
+        skipped = [line for line in text.splitlines() if "app#8: skip" in line]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("app#7", skipped[0])
+
+    def test_a_floor_start_waits_while_a_resume_waits_on_capacity(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-host-1-x", "host-1", now=1000.0)
+        fake = FakeTracker()
+        out, err = io.StringIO(), io.StringIO()
+        code = hermetic_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=[
+                ("blue", [("app", 7, "resume")]),
+                ("green", [("app", 8, "start")]),
+            ],
+            policy_dir=self.policies,
+            tracker_factory=lambda repo: fake,
+            index_for=drive.pulls_index_for(lambda repo: fake),
+            live=frozenset({("blue", "app", 7), ("blue", "app", 9)}),
+            limits=admission.Limits(
+                total=2,
+                projects={"blue": {"floor": 0}, "green": {"floor": 1}},
+            ),
+            stale_after=10**12,
+            launcher=None,
+        )
+        self.assertEqual(code, drive.OK)
+        text = out.getvalue()
+        skipped = [line for line in text.splitlines() if "app#8: skip" in line]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("app#7", skipped[0])
+
+
 class CmdDriveTest(unittest.TestCase):
     def test_json_without_plan_is_a_usage_error(self):
         out, err = io.StringIO(), io.StringIO()

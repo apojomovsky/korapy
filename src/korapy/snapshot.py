@@ -221,6 +221,30 @@ def _quiet_after_s(stale_s):
     return stale_s
 
 
+def _tree_live(entry, trees, host):
+    """True when the entry's same-host unit reads live, False when dead, None unknown (pure).
+
+    The unit proof behind the row's status word: only the manager
+    listing behind `trees` proves a unit live, and only for an entry
+    from this host. Anything else (no table, a foreign entry, an id the
+    table never saw, an unreadable flag) reads as unproven, never as
+    live, so an unproven row keeps its old word.
+    """
+    if not isinstance(trees, dict) or host is None or not isinstance(entry, dict):
+        return None
+    if entry.get("host") != host:
+        return None
+    tree = trees.get(entry.get("id"))
+    if not isinstance(tree, dict):
+        return None
+    alive = tree.get("alive")
+    if alive is True:
+        return True
+    if alive is False:
+        return False
+    return None
+
+
 def _ended_runs(registry_view):
     """`[(project, role, duration_s, ended_at)]` of ended runs, oldest first (pure).
 
@@ -279,6 +303,7 @@ def _agent_row(
     host=None,
     quiet_after_s=None,
     histories=(),
+    unit_live=None,
 ):
     """One agent row from a registry entry and its status (pure).
 
@@ -307,7 +332,11 @@ def _agent_row(
     under "no project". `status` is the one server-decided status word
     (`dashboard.agent_status` over the built row); `quiet_after_s` is
     the bound it reads, falling back to the registry default through
-    `_quiet_after_s` when unusable.
+    `_quiet_after_s` when unusable. `unit_live` is the row's unit proof
+    (True only when the manager lists its unit live); None derives it
+    from `trees` through `_tree_live`, so a live unit with no registry
+    entry passes True while rows built from the registry read their
+    own table.
     """
     from korapy import dashboard, profiles, registry
 
@@ -371,7 +400,9 @@ def _agent_row(
     }
     if entry.get("started_by") in registry.STARTED_BY:
         row["started_by"] = entry.get("started_by")
-    row["status"] = dashboard.agent_status(row, bound)
+    if unit_live is None:
+        unit_live = _tree_live(entry, trees, host)
+    row["status"] = dashboard.agent_status(row, bound, unit_live)
     return row
 
 
@@ -438,6 +469,39 @@ def default_unit_trees(entries, prefixes, host):
         return None
 
 
+def _missing_unit_entry(unit, ticket, host):
+    """The registry-shaped entry for a live unit the registry never saw (pure).
+
+    Every field the row builder reads, with no heartbeat to time: the
+    row reads its ticket, a null everything else, and `stale` liveness
+    with a proven-live unit, so the fleet shows it `quiet` instead of
+    dropping it. `ticket` is the validated ticket dict the row joins
+    its title through, or None when the ticket itself is unusable.
+    """
+    if not isinstance(ticket, dict):
+        return None
+    return {
+        "id": unit,
+        "runtime": None,
+        "ticket": ticket,
+        "ticket_source": None,
+        "model": None,
+        "role": None,
+        "profile": None,
+        "max_time_s": None,
+        "started_by": None,
+        "host": host,
+        "started_at": None,
+        "last_seen": None,
+        "note": "",
+        "ended_at": None,
+        "outcome": None,
+        "pr": None,
+        "unit_cpu_s": None,
+        "unit_cpu_at": None,
+    }
+
+
 def _agents_and_header(
     registry_view,
     now=None,
@@ -446,8 +510,16 @@ def _agents_and_header(
     trees=None,
     host=None,
     quiet_after_s=None,
+    unit_tickets=None,
 ):
-    """`(fleet_header, agents)`: both error when the registry cannot be read."""
+    """`(fleet_header, agents)`: both error when the registry cannot be read.
+
+    `unit_tickets` maps live unit ids to their ticket dicts (the
+    collector's join over the manager listing): every live unit without
+    a registry entry of its own lists as a quiet row, so the rows never
+    undercount the fleet. With none the rows read the registry alone,
+    exactly as before.
+    """
     histories = _ended_runs(registry_view)
     rows = [
         _agent_row(
@@ -463,6 +535,43 @@ def _agents_and_header(
         )
         for entry, state in registry_view
     ]
+    if unit_tickets:
+        from korapy import registry
+
+        covered = {
+            entry.get("id") for entry, _state in registry_view or () if isinstance(entry, dict)
+        }
+        for unit in sorted(unit_tickets):
+            if not isinstance(unit, str) or not unit or unit in covered:
+                continue
+            raw = (unit_tickets or {}).get(unit)
+            if not isinstance(raw, dict):
+                continue
+            try:
+                ticket = registry.make_ticket(
+                    raw.get("repo"), raw.get("number"), raw.get("project")
+                )
+            except registry.RegistryError:
+                continue
+            if ticket is None:
+                continue
+            found = _missing_unit_entry(unit, ticket, host)
+            if found is None:
+                continue
+            rows.append(
+                _agent_row(
+                    found,
+                    "stale",
+                    now,
+                    board_titles=board_titles,
+                    repo_maps=repo_maps,
+                    trees=trees,
+                    host=host,
+                    quiet_after_s=quiet_after_s,
+                    histories=histories,
+                    unit_live=True,
+                )
+            )
     rows.sort(key=_sort_key)
     header = {
         "host": None,  # filled in by build, which owns `host`
@@ -540,6 +649,43 @@ def _disk(usage_fn):
         else:
             out.append({"path": name, "label": label, "total": total, "used": used, "free": free})
     return {"paths": out}
+
+
+def default_live_unit_tickets(registered, live_by_owner):
+    """`{live unit id: {"project", "repo", "number"}}` under registered prefixes (pure).
+
+    The collector's join for the agents section over
+    `resources.live_units_by_owner`'s listing: each owner's live units
+    parse under its own registered prefix, so the snapshot names the
+    ticket every live unit works. Owners without a registered prefix
+    and units that no longer parse are skipped, failing closed, never
+    guessed.
+    """
+    from korapy import units
+
+    prefixes = {}
+    for project in registered or ():
+        name = getattr(project, "name", None)
+        prefix = getattr(project, "unit_prefix", None)
+        if isinstance(name, str) and name and isinstance(prefix, str) and prefix:
+            prefixes.setdefault(name, prefix)
+    out = {}
+    for owner, names in (live_by_owner or {}).items():
+        prefix = prefixes.get(owner)
+        if prefix is None:
+            continue
+        for unit in names or ():
+            if not isinstance(unit, str) or not unit or unit in out:
+                continue
+            try:
+                parsed = units.parse_unit(prefix, unit)
+            except Exception:  # noqa: BLE001 - an unreadable name never breaks the join
+                continue
+            if parsed is None:
+                continue
+            repo, number, _gen = parsed
+            out[unit] = {"project": owner, "repo": repo, "number": number}
+    return out
 
 
 def default_measured(scope, name, project=None):
@@ -723,6 +869,7 @@ def build(
     quota_low_pct=None,
     unit_trees=None,
     ops_root=None,
+    unit_tickets=None,
 ):
     """The snapshot document from plain data (pure, except disk paths).
 
@@ -775,7 +922,11 @@ def build(
     absent and both read the registry default, like `project_shares`.
     In production `collect_kwargs` threads the same validated
     `cfg["stale_s"]` here and into `registry.visible`, so the row and
-    the registry state agree. `unit_trees` maps unit names to
+    the registry state agree. `unit_tickets` maps live unit ids to
+    their ticket dicts (the `default_live_unit_tickets` join over the
+    manager listing): every live unit without a registry entry of its
+    own lists as a quiet row, so the rows never undercount the fleet;
+    None reads the registry alone, exactly as before. `unit_trees` maps unit names to
     their `units.tree_table` readings for the rows' command facts; None
     reads every row heartbeat-only, exactly as before.
     `ops_root` is the ops root the server serves from, stamped on the
@@ -807,6 +958,7 @@ def build(
                 trees=unit_trees,
                 host=host,
                 quiet_after_s=bound,
+                unit_tickets=unit_tickets,
             )
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             header = agents = _section_error(exc)
@@ -1453,6 +1605,7 @@ def collect_kwargs() -> dict:
     notes = list(pressure_notes)
     repo_maps = None
     project_shares = None
+    unit_tickets = None
     if isinstance(registered, Exception):
         resources_view = registered
     else:
@@ -1483,6 +1636,10 @@ def collect_kwargs() -> dict:
         except Exception as exc:  # noqa: BLE001 - an unread listing charges nothing, noted
             notes.append(f"units listing unreadable: {error_text(exc)}")
             listing = {}
+        try:
+            unit_tickets = default_live_unit_tickets(registered, listing)
+        except Exception:  # noqa: BLE001 - an unread join reads the registry alone, never worse
+            unit_tickets = None
         try:
             resources_view = resources_section(
                 registry_view,
@@ -1543,6 +1700,7 @@ def collect_kwargs() -> dict:
         "quota_low_pct": low_pct,
         "unit_trees": unit_trees,
         "ops_root": ops_root,
+        "unit_tickets": unit_tickets,
     }
 
 

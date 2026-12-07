@@ -167,18 +167,18 @@ class RouteKindTest(unittest.TestCase):
 
 
 class OrderTest(unittest.TestCase):
-    def test_resume_and_fix_come_before_new_starts(self):
+    def test_resume_fix_and_review_come_before_new_starts(self):
         ordered = drive.order(
             [
-                entry(number=1, kind="start"),
-                entry(number=2, kind="review"),
-                entry(number=3, kind="fix"),
-                entry(number=4, kind="resume"),
+                entry(number=4, kind="start"),
+                entry(number=3, kind="review"),
+                entry(number=2, kind="fix"),
+                entry(number=1, kind="resume"),
             ]
         )
         self.assertEqual(
             [r.kind for r in requests_of(ordered)],
-            ["fix", "resume", "start", "review"],
+            ["resume", "fix", "review", "start"],
         )
 
     def test_higher_priority_first(self):
@@ -628,6 +628,69 @@ class AdmissionGateTest(unittest.TestCase):
         self.assertIn("floor", gated.reason)
 
 
+class ReserveGateTest(unittest.TestCase):
+    """The reserve holds fresh starts back while resumes proceed.
+
+    With `admission.reserve_for_resumes` slots held back, a fresh
+    start at one slot below the cap skips with the reserve code while
+    a resume, fix or review at the same point still proceeds. The
+    refusal names the reserve; the journal skip event carries the
+    row's code and `--plan --json` carries the reason, so the
+    coordinator reads it as waiting, not failure.
+    """
+
+    def reserve_limits(self, total=4, floor=0, ceiling=None, repo_cap=0, reserve=0, project="blue"):
+        return admission.Limits(
+            total=total,
+            projects={project: {"floor": floor, "ceiling": ceiling}},
+            repo_cap=repo_cap,
+            reserve=reserve,
+        )
+
+    def test_a_fresh_start_is_refused_one_slot_below_the_cap(self):
+        gated = gate(
+            entry(),
+            live=frozenset({("blue", "app", 1), ("blue", "app", 2), ("blue", "app", 3)}),
+            limits=self.reserve_limits(reserve=1),
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "reserve"))
+        self.assertIn("reserve", gated.reason)
+        self.assertIn("admission.reserve_for_resumes", gated.reason)
+
+    def test_a_resume_is_admitted_where_a_fresh_start_is_refused(self):
+        live = frozenset({("blue", "app", 1), ("blue", "app", 2), ("blue", "app", 3)})
+        for kind in ("resume", "fix"):
+            with self.subTest(kind=kind):
+                held = row(agent="drive-host-1-x")
+                gated = gate(
+                    entry(kind=kind, row_=held),
+                    live=live | frozenset({("blue", "app", 7)}),
+                    limits=self.reserve_limits(total=5, reserve=1),
+                )
+                self.assertEqual((gated.verdict, gated.kind), (kind, kind))
+                self.assertEqual(gated.code, "")
+
+    def test_a_review_is_admitted_where_a_fresh_start_is_refused(self):
+        live = frozenset({("blue", "app", 1), ("blue", "app", 2), ("blue", "app", 3)})
+        newest = {("app", 7): ("drive-host-1-x", "worker")}
+        gated = gate(
+            entry(kind="review"),
+            live=live,
+            limits=self.reserve_limits(reserve=1),
+            finished=newest,
+        )
+        self.assertEqual((gated.verdict, gated.kind), ("review", "review"))
+        self.assertEqual(gated.code, "")
+
+    def test_zero_reserve_reads_as_before(self):
+        gated = gate(
+            entry(),
+            live=frozenset({("blue", "app", 1), ("blue", "app", 2), ("blue", "app", 3)}),
+            limits=self.reserve_limits(reserve=0),
+        )
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+
 class LoadGateTest(unittest.TestCase):
     """No fresh agent starts while the host load sits above the factor.
 
@@ -969,7 +1032,12 @@ class PassWiringTest(unittest.TestCase):
         self.assertIn("host full", out)
         self.assertIn("app#2: skip", out)
         self.assertIn("new starts stop here", out)
-        self.assertIn("app#5: start", out)
+        # The below-floor fresh start waits while the resume waits only
+        # on capacity, naming it: in-flight work first.
+        self.assertIn("app#5: skip", out)
+        skipped = [line for line in out.splitlines() if "app#5: skip" in line]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("app#1 waits on capacity", skipped[0])
 
     def test_a_resume_without_a_store_row_skips_as_row_under_a_full_total(self):
         store = board.open_store(self.db)

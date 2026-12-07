@@ -51,6 +51,7 @@ class TransientNoteTest(unittest.TestCase):
             starve.transient_note(admission.PROJECT_CEILING, "at ceiling"), "project ceiling"
         )
         self.assertEqual(starve.transient_note(admission.TOTAL_FULL, "host full"), "host full")
+        self.assertEqual(starve.transient_note(admission.RESERVE, "reserve held"), "host reserve")
         self.assertEqual(starve.transient_note(admission.LOAD, "host load"), "host load")
 
     def test_launch_texts_read_transient(self):
@@ -58,6 +59,11 @@ class TransientNoteTest(unittest.TestCase):
             (REPO_CAP, "repo cap"),
             (CPU_SHARE, "resource share"),
             (HOST_FULL, "host full"),
+            (
+                "start a r#1 refused: host full (3 of 4); reserve 1 slot(s) "
+                "held for resumes and reviews (admission.reserve_for_resumes)",
+                "host reserve",
+            ),
             ("host saturated (load 9.1 per cpu): launches wait", "host full"),
             ("host load 9.1 per cpu above 1.2, start refused", "host load"),
             ("project at 4 of 3 ceiling, start refused", "project ceiling"),

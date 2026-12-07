@@ -494,6 +494,7 @@ def admit(
     usage,
     host_ledger_fn,
     role=None,
+    kind=None,
     now_fn=None,
     pressure_fn=None,
     controllers_read=None,
@@ -506,7 +507,12 @@ def admit(
     `launch`, after this returns). The count decision comes from
     `admission.admit` and the budget one from `resources.admit`: the
     project key is the registered name of the ops root, else the unit
-    prefix on a host with no registration. Raises units.UnitExists
+    prefix on a host with no registration. `kind` is the dispatch kind
+    being launched (None derives it from the role: the reviewer role
+    reads as `review`, anything else as `start`): only fresh kinds spend
+    the fresh share, while a resume, fix or review may use the slots and
+    matching memory `admission.reserve_for_resumes` holds back. Raises
+    units.UnitExists
     (exit 2) for the ticket, CapFull (exit 75) carrying the verdict's
     reason when a gate refuses, or the disk refusal when the pressure is
     critical (`low` and `unknown` never block, and a forced start does
@@ -530,6 +536,12 @@ def admit(
     naming the built-in default price when the launched role has no
     configured charge.
     """
+    if kind is None:
+        kind = (
+            "review"
+            if (prompts.DEFAULT_ROLE if role is None else role) == reviewrecord.REVIEWER_ROLE
+            else "start"
+        )
     registered = projects.load_all()
     cfg = registry.config(tgt.resolved)
     project = projects.for_root(tgt.root, registered)
@@ -563,13 +575,15 @@ def admit(
                 name=key, unit_prefix=own_prefix, root=tgt.root or "", floor=0, ceiling=tgt.cap
             )
         )
+    reserve = admission.check_reserve(tgt.resolved["admission.reserve_for_resumes"])
     decided = projects.limits(
         entries,
         total_cap=tgt.resolved["admission.total_cap"],
         repo_cap=tgt.resolved["admission.repo_cap"],
+        reserve=reserve,
     )
     verdict = admission.admit(
-        admission.Request(project=key, repo=tgt.repo, ticket=number, kind="start"),
+        admission.Request(project=key, repo=tgt.repo, ticket=number, kind=kind),
         admission.State(
             live=sorted(admission_state(registered, list_fn, cfg, key, own=from_units))
         ),
@@ -594,6 +608,8 @@ def admit(
         now,
         pressure=(pressure_fn() if pressure_fn is not None else None),
         idle=idle,
+        reserve=reserve,
+        fresh=kind in admission.FRESH_KINDS,
     )
     if not budget.allowed:
         raise CapFull(budget.reason)
@@ -1058,6 +1074,7 @@ def launch(
     gh_login=None,
     idle=None,
     started_by=None,
+    kind=None,
 ):
     """Start a new agent for ticket `number`. Returns `(unit, workdir, note)`.
 
@@ -1096,7 +1113,11 @@ def launch(
     naming the fix. Every launch records the resolved profile next to
     the runtime record, so a resume without flags reruns it. `note`
     names the built-in default price when the launched role has no
-    configured charge, else empty.
+    configured charge, else empty. `kind` is the dispatch kind being
+    launched (None derives it from the role: the reviewer role reads
+    as `review`, `research` as `research`, anything else as `start`):
+    only fresh kinds spend the fresh share, so a fix launch passes
+    `fix` to use the reserve like a resume does.
     """
     factory = prompt if callable(prompt) else None
     if factory is None:
@@ -1104,6 +1125,8 @@ def launch(
     role = _check_role(role)
     started_by = _check_started_by(started_by)
     reviewer = role == reviewrecord.REVIEWER_ROLE
+    if kind is None:
+        kind = "review" if reviewer else ("research" if role == "research" else "start")
     session_role = prompts.DEFAULT_ROLE if role is None else role
     model = _check_model(model)
     if title is not None and not isinstance(title, str):
@@ -1144,6 +1167,7 @@ def launch(
                 usage=usage,
                 host_ledger_fn=host_ledger_fn,
                 role=role,
+                kind=kind,
                 now_fn=now_fn,
                 pressure_fn=pressure_fn,
                 controllers_read=controllers_read,
@@ -1166,6 +1190,7 @@ def launch(
             usage=usage,
             host_ledger_fn=host_ledger_fn,
             role=role,
+            kind=kind,
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
@@ -1197,6 +1222,7 @@ def launch(
             usage=usage,
             host_ledger_fn=host_ledger_fn,
             role=role,
+            kind=kind,
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
@@ -1488,6 +1514,7 @@ def resume(
     idle=None,
     started_by=None,
     expect_session=None,
+    kind="resume",
 ):
     """Resume ticket `number`'s newest session of `role` in a new unit.
 
@@ -1519,7 +1546,10 @@ def resume(
     The reviewer mode is the one the launch ran with: a resumed reviewer
     stays read-only. `started_by` names who resumes the agent (`loop`,
     `coordinator`, default `hand`) and is recorded and exported like at
-    launch; an invalid value refuses (exit 4).
+    launch; an invalid value refuses (exit 4). `kind` is the dispatch
+    kind being resumed (`resume` by default): only fresh kinds spend
+    the fresh share, so a resume may use the slots `admission` holds
+    back for in-flight work.
     Raises LaunchError when there is no session to resume, HeldError
     when the ticket is held for the maintainer, and SessionChangedError when
     `expect_session` no longer matches the newest leaf. `hold_reason_fn(tgt, number)`
@@ -1590,6 +1620,7 @@ def resume(
             usage=usage,
             host_ledger_fn=host_ledger_fn,
             role=role,
+            kind=kind,
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
@@ -1612,6 +1643,7 @@ def resume(
             usage=usage,
             host_ledger_fn=host_ledger_fn,
             role=role,
+            kind=kind,
             now_fn=now_fn,
             pressure_fn=pressure_fn,
             controllers_read=controllers_read,
