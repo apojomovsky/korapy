@@ -745,7 +745,7 @@ def find_root(start):
     """The nearest directory at or above `start` holding korapy.toml, else None."""
     here = os.path.abspath(start)
     while True:
-        if os.path.isfile(os.path.join(here, PROJECT_FILE)):
+        if os.path.isfile(project_path(here)):
             return here
         parent = os.path.dirname(here)
         if parent == here:

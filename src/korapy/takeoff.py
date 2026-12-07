@@ -47,7 +47,6 @@ from korapy import (
     leakcli,
     leakguard,
     mergeup,
-    paths,
     prompts,
     prose,
     resources,
@@ -248,7 +247,7 @@ def _repo_state(ops_root, main_clone, git):
         host = settings.read_host()
     except settings.SettingsError as err:
         raise TakeoffError(str(err)) from None
-    project_path = os.path.join(ops_root, settings.PROJECT_FILE)
+    project_path = settings.project_path(ops_root)
     try:
         name = settings.match_covering(table, ops_root, main_clone, project_path)
         # The match validated this parse; the names below are the same
@@ -266,7 +265,7 @@ def _repo_state(ops_root, main_clone, git):
     else:
         ticket_repo, short, matched = os.path.basename(main_clone), None, False
     # The same joins `settings.load` uses; `resolve` only names them in errors.
-    host_name = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)
+    host_name = settings.host_config_path()
     try:
         if matched:
             resolved = settings.resolve(
@@ -802,9 +801,7 @@ def run_takeoff(
     )
     checks.append(worktree_check)
     rules = _commit_rules()
-    project_name = (
-        os.path.join(ops_root, settings.PROJECT_FILE) if ops_root else settings.PROJECT_FILE
-    )
+    project_name = settings.project_path(ops_root) if ops_root else settings.PROJECT_FILE
     found_terms = _leak_terms(ops_root, table, project_name)
 
     def scrub(detail):
@@ -855,7 +852,7 @@ def run_takeoff(
         raise TakeoffError(str(err)) from None
     budget = None
     if heavy_cfg is not None and heavy_cfg.commands:
-        host_where = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)
+        host_where = settings.host_config_path()
         try:
             budget = heavy.lane_budget(heavy_cfg, resources.config(resolved).host, where=host_where)
         except settings.SettingsError as err:
