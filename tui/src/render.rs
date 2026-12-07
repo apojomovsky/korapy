@@ -3734,6 +3734,28 @@ mod tests {
         assert_eq!(truncate_line("abcdef", 0, false), "");
     }
 
+    #[test]
+    fn truncate_line_counts_stacked_combining_marks_as_zero_columns() {
+        // Two marks on one base ride it with no columns of their
+        // own: the cut fills by the display-width ruler, so stacked
+        // marks never steal a column from the room. A per-char
+        // `max(1)` count reads six columns here and cuts early.
+        assert_eq!(crate::table::display_width("a\u{301}\u{327}bcd"), 4);
+        assert_eq!(
+            truncate_line("a\u{301}\u{327}bcd", 4, false),
+            "a\u{301}\u{327}bcd"
+        );
+        assert_eq!(crate::table::display_width("a\u{301}\u{327}bcde"), 5);
+        assert_eq!(
+            truncate_line("a\u{301}\u{327}bcde", 4, false),
+            "a\u{301}\u{327}bc\u{2026}"
+        );
+        assert_eq!(
+            truncate_line("a\u{301}\u{327}bcde", 3, false),
+            "a\u{301}\u{327}b\u{2026}"
+        );
+    }
+
     fn backend(width: u16, height: u16) -> Terminal<TestBackend> {
         Terminal::new(TestBackend::new(width, height)).unwrap()
     }
