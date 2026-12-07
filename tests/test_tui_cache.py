@@ -39,18 +39,45 @@ def cache_mounts(text):
     return mounts
 
 
+def normalized_target(target):
+    """Lexically resolve a mount target for comparison.
+
+    PurePosixPath collapses duplicate slashes and dot segments
+    but keeps parent segments, so resolve `name/..` pairs by
+    walking parts. A `..` above the root stays at the root, the
+    way an absolute mount target does.
+    """
+    parts = PurePosixPath(target or "").parts
+    absolute = PurePosixPath(target or "").is_absolute()
+    kept: list[str] = []
+    for part in parts:
+        if part in ("", "/", "."):
+            continue
+        if part == "..":
+            if kept and kept[-1] != "..":
+                kept.pop()
+            elif not absolute:
+                kept.append("..")
+            continue
+        kept.append(part)
+    if absolute:
+        return PurePosixPath("/" + "/".join(kept)) if kept else PurePosixPath("/")
+    return PurePosixPath("/".join(kept)) if kept else PurePosixPath(".")
+
+
 def target_mounts(text):
     """Cache mounts touching the crate target dir, if any.
 
-    The target spelling is normalized with PurePosixPath: a
-    trailing slash, doubled slashes, or dot segments name the same
-    directory to BuildKit but a different string, so compare parsed
-    paths instead of raw strings.
+    The target spelling is normalized lexically: a trailing
+    slash, doubled slashes, dot segments, or parent segments name
+    the same directory to BuildKit but a different string, so
+    compare resolved paths instead of raw strings.
     """
+    want = normalized_target(TARGET_DIR)
     return [
         mount
         for mount in cache_mounts(text)
-        if PurePosixPath(mount.get("target") or "") == PurePosixPath(TARGET_DIR)
+        if normalized_target(mount.get("target") or "") == want
     ]
 
 
@@ -72,6 +99,9 @@ class TuiCacheIsolation(unittest.TestCase):
             f"{TARGET_DIR}/",
             "/repo/tui//target",
             "/repo/./tui/target",
+            "/repo/tui/../tui/target",
+            "/repo/../repo/tui/target",
+            "/repo/x/../../repo/tui/target",
         )
         for spelling in spellings:
             with self.subTest(spelling=f"target={spelling}"):

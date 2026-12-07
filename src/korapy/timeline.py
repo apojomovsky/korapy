@@ -764,12 +764,18 @@ def build_timeline(bundle, now):
 
     take_events = sorted(starts + ([claim_at] if claim_at is not None else []))
     work_times = sorted(worker_starts + ([pull_opened] if pull_opened is not None else []))
-    productive = [claim_at] if claim_at is not None else []
-    productive += list(worker_starts)
-    productive += [
+    take_side = [claim_at] if claim_at is not None else []
+    take_side += [
         start for start in starts if _started_work(start, take_events, releases, work_times)
     ]
-    taken_at = max(productive) if productive else None
+    if take_side:
+        taken_at = max(take_side)
+    else:
+        fallback = list(worker_starts)
+        if pull_opened is not None:
+            fallback.append(pull_opened)
+        taken_at = max(fallback) if fallback else None
+    productive = list(take_side) + list(worker_starts)
     ready_until = min(productive) if productive else None
     if pull_opened is not None and (ready_until is None or pull_opened < ready_until):
         ready_until = pull_opened

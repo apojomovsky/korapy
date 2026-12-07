@@ -6841,12 +6841,20 @@ mod tests {
             "",
             true,
         );
+        let rule = table_rule(&frame, TableTag::Limits);
+        let rows = table_rows(&frame, TableTag::Limits);
         assert!(
-            !frame.limits_title.is_empty()
-                && !table_rule(&frame, TableTag::Limits).is_empty()
-                && table_rows(&frame, TableTag::Limits).is_empty(),
-            "40x12 leaves Limits its chrome with no rows, got {:?}",
+            !frame.limits_title.is_empty(),
+            "40x12 keeps the Limits title, got {:?}",
             frame.limits_block()
+        );
+        assert!(
+            !rule.is_empty(),
+            "40x12 keeps the Limits rule, got {rule:?}"
+        );
+        assert!(
+            rows.is_empty(),
+            "40x12 leaves Limits no meter rows, got {rows:?}"
         );
         let chrome = frame.limits_block().join("\n");
         assert!(
