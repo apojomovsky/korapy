@@ -4448,9 +4448,79 @@ mod tests {
     /// Whether a table text names windowed-out rows: a directional
     /// scroll count (`1 more below`, `1 above, 3 below`) or the
     /// `+N more` hidden-rows marker, which ends the line with no
-    /// trailing space on a narrow title.
+    /// trailing space on a narrow title. Only digit-led markers
+    /// count, so an item titled `Ask for more context` never reads
+    /// as a hidden-rows marker.
     fn names_hidden(text: &str) -> bool {
-        text.contains("more") || text.contains("above") || text.contains("below")
+        has_plus_more(text) || has_counted_side(text)
+    }
+
+    /// Whether `text` holds a `+N more` hidden-rows marker: a `+`
+    /// with ASCII digits, then ` more` ending at a word boundary,
+    /// so the end-of-line narrow-title marker counts while `Ask
+    /// for more context` never does.
+    fn has_plus_more(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'+' {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 && word_starts(&text[j..], " more") {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether `text` holds a digit-led scroll count: `N more
+    /// below`, `N more above`, or the `A above, B below` pair.
+    /// The digits anchor the match and every keyword ends at a
+    /// word boundary, so `moreover` and bare `see above` never
+    /// count. Bare `N above` or `N below` alone never names a
+    /// marker outside the pair, so the pair needs both sides.
+    fn has_counted_side(text: &str) -> bool {
+        has_digit_word(text, " more below")
+            || has_digit_word(text, " more above")
+            || (has_digit_word(text, " above") && has_digit_word(text, " below"))
+    }
+
+    /// Whether `text` holds an ASCII digit run followed by
+    /// `word` ending at a word boundary, so `1 more below`
+    /// counts while `moreover` and `see above` never do.
+    fn has_digit_word(text: &str, word: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if word_starts(&text[j..], word) {
+                    return true;
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        false
+    }
+
+    /// Whether `rest` starts with `word` followed by a word
+    /// boundary (end of text or a non-alphanumeric), so ` more`
+    /// rejects `moreover` and ` below` rejects `belowx`.
+    fn word_starts(rest: &str, word: &str) -> bool {
+        rest.strip_prefix(word).is_some_and(|tail| {
+            tail.chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric())
+        })
     }
 
     /// The non-blank body-row texts of one table: the pair pads
@@ -8857,13 +8927,22 @@ mod tests {
     fn names_hidden_spots_every_hidden_marker() {
         // Both hidden-rows wordings count: the directional scroll
         // counts and the `+N more` marker, which ends the line with
-        // no trailing space on a narrow title.
+        // no trailing space on a narrow title. Ordinary words
+        // containing the marker syllables never count.
         assert!(names_hidden("Needs you +12 more"));
         assert!(names_hidden("1 more below"));
         assert!(names_hidden("2 more above"));
         assert!(names_hidden("1 above, 3 below"));
         assert!(!names_hidden("Needs you"));
         assert!(!names_hidden(""));
+        assert!(!names_hidden("Ask for more context"));
+        assert!(!names_hidden("Read more about it"));
+        assert!(!names_hidden("moreover"));
+        assert!(!names_hidden("see above"));
+        assert!(!names_hidden("1 more"));
+        assert!(!names_hidden("+ more"));
+        assert!(!names_hidden("3 below zero"));
+        assert!(!names_hidden("level 5 above"));
     }
 
     #[test]
