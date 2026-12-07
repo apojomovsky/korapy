@@ -67,7 +67,7 @@ def cmd_deps(args: argparse.Namespace) -> int:
 
 
 def cmd_config(args: argparse.Namespace) -> int:
-    if args.root and not os.path.isfile(os.path.join(args.root, settings.PROJECT_FILE)):
+    if args.root and not os.path.isfile(settings.project_path(args.root)):
         print(f"korapy: no {settings.PROJECT_FILE} in --root {args.root}", file=sys.stderr)
         return USAGE
     root = args.root or settings.find_root(os.getcwd())

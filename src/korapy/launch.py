@@ -559,7 +559,7 @@ def admit(
     ledger = host_ledger_fn()
     limits = None
     now = None
-    where = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)
+    where = settings.host_config_path()
     if base.host is not None:
         shares = projects.budget_shares(registered, total_cap=tgt.resolved["admission.total_cap"])
         limits = resources.join(base, shares, ledger.get("foreign", []), where=where)
