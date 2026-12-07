@@ -1606,6 +1606,7 @@ pub fn ladder_lines(steps: &[Step], width: usize, ascii: bool) -> Vec<LadderLine
 /// Fold detail text to the detail width, word by word; a word
 /// longer than the width hard-splits, so a long URL still fits.
 fn fold_detail(detail: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
     let width = width.max(1);
     let mut chunks = vec![String::new()];
     for word in detail.split(' ').filter(|word| !word.is_empty()) {
@@ -1615,7 +1616,10 @@ fn fold_detail(detail: &str, width: usize) -> Vec<String> {
                 let mut cut = String::new();
                 let mut used = 0usize;
                 for ch in rest.chars() {
-                    let cell = crate::table::display_width(&ch.to_string()).max(1);
+                    // No `max(1)`: the cut fills by the same
+                    // display-width ruler the word measured with,
+                    // so a combining mark never steals a column.
+                    let cell = UnicodeWidthChar::width(ch).unwrap_or(0);
                     if !cut.is_empty() && used + cell > width {
                         break;
                     }
@@ -2179,6 +2183,24 @@ mod tests {
         let rows: Vec<&String> = lines.iter().skip(2).collect();
         assert_eq!(rows.len(), steps.len() * 2);
         assert!(rows[1].contains("done") || rows[1].contains("now"));
+    }
+
+    #[test]
+    fn fold_detail_counts_stacked_combining_marks_as_zero_columns() {
+        // A combining mark rides its base with no column of its
+        // own: the cut fills by the display-width ruler, so a mark
+        // never steals a column or strands at the next row's start.
+        assert_eq!(crate::table::display_width("abcd\u{301}efgh"), 8);
+        assert_eq!(
+            fold_detail("abcd\u{301}efgh", 4),
+            vec!["abcd\u{301}".to_string(), "efgh".to_string()]
+        );
+        // Stacked marks on one base hold no columns together.
+        assert_eq!(crate::table::display_width("a\u{301}\u{327}bcdefgh"), 8);
+        assert_eq!(
+            fold_detail("a\u{301}\u{327}bcdefgh", 4),
+            vec!["a\u{301}\u{327}bcd".to_string(), "efgh".to_string()]
+        );
     }
 
     #[test]
