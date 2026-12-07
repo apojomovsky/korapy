@@ -105,6 +105,27 @@ class StoreCooldownTest(unittest.TestCase):
         self.assertEqual(self.store.add_cooling_for(REPO, now=T0), [(REPO, 9)])
         self.assertEqual(self.store.add_cooling_for("example/other", now=T0), [])
 
+    def test_write_errors_reports_numbers_failures_and_last_errors(self):
+        self.store.note_add_skip(REPO, 9, now=T0, cooldown_s=3600.0, error="first")
+        self.store.note_add_skip(REPO, 7, now=T0, cooldown_s=3600.0, error="second")
+        self.store.note_add_skip(REPO, 7, now=T0 + 1.0, cooldown_s=3600.0, error="third")
+        self.assertEqual(
+            self.store.write_errors(REPO),
+            [(7, 2, "third"), (9, 1, "first")],
+        )
+
+    def test_write_errors_lists_only_this_repo(self):
+        self.store.note_add_skip(REPO, 9, now=T0, cooldown_s=3600.0, error="boom")
+        self.assertEqual(self.store.write_errors("example/other"), [])
+
+    def test_write_errors_is_empty_without_set_asides(self):
+        self.assertEqual(self.store.write_errors(REPO), [])
+
+    def test_write_errors_forgets_cleared_rows(self):
+        self.store.note_add_skip(REPO, 9, now=T0, cooldown_s=3600.0, error="boom")
+        self.store.clear_add_skip(REPO, 9)
+        self.assertEqual(self.store.write_errors(REPO), [])
+
 
 class StoreMissingTest(unittest.TestCase):
     def setUp(self):

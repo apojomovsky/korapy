@@ -529,6 +529,82 @@ class BoardStatusWriteTest(unittest.TestCase):
         self.assertIn("giving up after", str(caught.exception))
         self.assertEqual(pacer.cooldowns, [])
 
+    def test_select_mutation_declares_a_string_option(self):
+        self.assertIn("$option: String!", boardmod._WRITE_SELECT)
+        self.assertIn("singleSelectOptionId: $option", boardmod._WRITE_SELECT)
+        self.assertNotIn("$option: ID!", boardmod._WRITE_SELECT)
+
+    def test_single_select_option_has_one_shared_mutation(self):
+        found = [
+            text
+            for text in (boardmod._WRITE_TEXT, boardmod._CLEAR_TEXT, boardmod._WRITE_SELECT)
+            if "singleSelectOptionId" in text
+        ]
+        self.assertEqual(found, [boardmod._WRITE_SELECT])
+
+    def test_status_write_sends_the_option_id_as_a_string(self):
+        run = BoardFakeRun()
+        script_status_schema(run)
+        script_item(run, 7, [select_value("F_wf", "Status", "opt-a", "Available")])
+        script_select_mutation(run)
+        write_tracker(run).write_option(REPO, 7, "opt-c")
+        found = mutations(run, SELECT_MARKER)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["option"], "opt-c")
+        self.assertIsInstance(found[0]["option"], str)
+
+    def test_refused_select_mutation_is_rejected_not_unreachable(self):
+        run = BoardFakeRun()
+        script_status_schema(run)
+        script_item(run, 7)
+        run.script(
+            SELECT_MARKER,
+            [
+                {
+                    "errors": [
+                        {
+                            "message": "Type mismatch on variable $option"
+                            " and argument singleSelectOptionId (ID! / String)"
+                        }
+                    ],
+                    "data": None,
+                }
+            ],
+        )
+        with self.assertRaises(tracker.TrackerRejected) as caught:
+            write_tracker(run).write_option(REPO, 7, "opt-c")
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRateLimited)
+        self.assertIn("board rejected", str(caught.exception))
+        self.assertNotIn("unreachable", str(caught.exception))
+        self.assertEqual(caught.exception.exit_code, 1)
+
+    def test_refused_text_mutation_is_rejected_not_unreachable(self):
+        run = BoardFakeRun()
+        script_schema(run, *full_schema_fields())
+        script_item(run, 7)
+        run.script(
+            WRITE_MARKER,
+            [{"errors": [{"message": "something is not valid"}], "data": None}],
+        )
+        with self.assertRaises(tracker.TrackerRejected) as caught:
+            write_tracker(run).write(REPO, 7, "agent", "agent-1")
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRateLimited)
+        self.assertIn("board rejected", str(caught.exception))
+        self.assertNotIn("unreachable", str(caught.exception))
+        self.assertEqual(caught.exception.exit_code, 1)
+
+    def test_unreachable_select_mutation_stays_a_tracker_error(self):
+        run = BoardFakeRun()
+        script_status_schema(run)
+        script_item(run, 7)
+        run.script(SELECT_MARKER, [gh.GhError("other", "nope")])
+        with self.assertRaises(tracker.TrackerError) as caught:
+            write_tracker(run).write_option(REPO, 7, "opt-c")
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRejected)
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRateLimited)
+        self.assertIn("board unreachable", str(caught.exception))
+        self.assertEqual(caught.exception.exit_code, 3)
+
 
 class FieldWriteTracker(FakeTracker):
     """A tracker double failing per (repo, number, field) with scripted errors."""
