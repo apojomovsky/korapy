@@ -37,7 +37,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import cast
 
-from korapy import pressure, prompts, reviewrecord, settings
+from korapy import admission, pressure, prompts, reviewrecord, settings
 from korapy.pressure import saturated as _saturated_reading
 
 #: Verdict codes. Stable strings: callers branch on them.
@@ -717,14 +717,20 @@ def _borrow_note(borrowed, lenders):
     return f"; borrowed {lent} from idle {', '.join(lenders)}"
 
 
-def admit(request, charged, limits, now, pressure=None, *, idle=None):
+def admit(request, charged, limits, now, pressure=None, *, idle=None, reserve=0, fresh=False):
     """Whether ``request`` may start now against ``charged`` under ``limits``.
 
     Pure: the caller passes the charged usage, the clock reading and the
     pressure reading in, so no sum here can go stale. ``idle`` names the
     other projects with no startable candidate in the pass: their unused
     share joins the requester's cap, up to its ceiling and the host
-    budget, and the verdict names the lent amounts. A missing host
+    budget, and the verdict names the lent amounts. ``reserve`` holds
+    that many same-sized agents back from ``fresh`` requests (whole
+    roles, so the count and every resource dimension): a fresh request
+    is refused while the pool cannot still fit its cost plus the
+    holdback, even for a project below its floor, while a resume at the
+    same point is still admitted. Zero reads as no holdback, and a
+    non-fresh request never holds anything back. A missing host
     budget passes everything. A saturated pressure reading refuses even
     when shares are free; an unknown reading (None, the default) never
     blocks. Ceilings hold always; a project below its floor in every full
@@ -757,6 +763,12 @@ def admit(request, charged, limits, now, pressure=None, *, idle=None):
     gone_s = _moment(limits.gone_s, "gone_s")
     if gone_s < 0:
         raise LimitsError(f"gone_s {limits.gone_s!r} must be zero or more")
+    try:
+        reserve = admission.check_reserve(reserve)
+    except admission.LimitsError as err:
+        raise LimitsError(str(err)) from None
+    if not isinstance(fresh, bool):
+        raise LimitsError(f"fresh must be a boolean, not {fresh!r}")
     reading = _reading(pressure)
     line = _pressure_caps(limits.pressure)
     total = _usage(charged.total, "charged total")
@@ -860,19 +872,35 @@ def admit(request, charged, limits, now, pressure=None, *, idle=None):
             used,
             cost,
         )
-    full = [dim for dim in DIMS if _at(total, dim) + _at(cost, dim) > _at(avail, dim)]
-    if full and not all(_at(used, dim) < _floor(share, dim) for dim in full):
+    holdback = bool(fresh and reserve)
+    need = (
+        Usage(
+            cpu_m=_at(cost, "cpu_m") * reserve + _at(cost, "cpu_m"),
+            memory_mb=_at(cost, "memory_mb") * reserve + _at(cost, "memory_mb"),
+            pids=_at(cost, "pids") * reserve + _at(cost, "pids"),
+        )
+        if holdback
+        else cost
+    )
+    full = [dim for dim in DIMS if _at(total, dim) + _at(need, dim) > _at(avail, dim)]
+    if full and (holdback or not all(_at(used, dim) < _floor(share, dim) for dim in full)):
         names = ", ".join(
-            f"{dim} ({_n(_at(total, dim))} plus {_n(_at(cost, dim))} "
+            f"{dim} ({_n(_at(total, dim))} plus {_n(_at(need, dim))} "
             f"above {_n(_at(avail, dim))} available)"
             for dim in full
         )
+        held = ""
+        if holdback:
+            held = (
+                f"; reserve {reserve} slot(s) and their matching resource share held "
+                "for resumes and reviews (admission.reserve_for_resumes)"
+            )
         return Verdict(
             False,
             HOST_FULL,
             f"{described} refused: host full for {names}; "
             f"{request.project} at {_n(_at(used, full[0]))} "
-            f"{full[0]}, floor {_n(_floor(share, full[0]))}" + extra,
+            f"{full[0]}, floor {_n(_floor(share, full[0]))}" + held + extra,
             total,
             used,
             cost,

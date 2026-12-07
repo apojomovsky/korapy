@@ -251,6 +251,62 @@ class HostFull(unittest.TestCase):
         self.assertIn("3000", verdict.reason)
 
 
+class Reserve(unittest.TestCase):
+    """`reserve` slots and their matching memory never go to fresh starts.
+
+    A fresh request keeps one whole same-sized agent free (the count
+    and every resource dimension), while a resume at the same point
+    is still admitted. With the reserve at `0` the gate reads exactly
+    as before.
+    """
+
+    def test_a_fresh_start_keeps_one_matching_memory_free(self):
+        host = limits(host=(8000, 3000, 4096))
+        verdict = R.admit(req(), charged(), host, NOW, fresh=True, reserve=1)
+        self.assertEqual((verdict.allowed, verdict.code), (False, "host-full"))
+        self.assertIn("reserve", verdict.reason)
+        self.assertIn("memory_mb", verdict.reason)
+
+    def test_a_resume_is_admitted_where_a_fresh_start_is_refused(self):
+        host = limits(host=(8000, 3000, 4096))
+        verdict = R.admit(req(), charged(), host, NOW, fresh=False, reserve=1)
+        self.assertEqual((verdict.allowed, verdict.code), (True, "ok"))
+
+    def test_zero_reserve_reads_as_before(self):
+        host = limits(host=(8000, 3000, 4096))
+        verdict = R.admit(req(), charged(), host, NOW, fresh=True, reserve=0)
+        self.assertEqual((verdict.allowed, verdict.code), (True, "ok"))
+
+    def test_the_reserve_wins_over_the_floor(self):
+        host = limits(
+            host=(8000, 4000, 4096),
+            projects={
+                "a": {"weight": 1, "cpu_floor_m": 1000, "memory_floor_mb": 1000},
+                "b": {"weight": 1},
+            },
+            roles={"small": {"cpu_m": 100, "memory_mb": 100, "pids": 10}},
+        )
+        load = charged(
+            total=(7900, 3500, 0),
+            by_project={"a": (500, 500, 0), "b": (7400, 3000, 0)},
+        )
+        verdict = R.admit(req("a", "small"), load, host, NOW, fresh=True, reserve=1)
+        self.assertEqual((verdict.allowed, verdict.code), (False, "host-full"))
+        self.assertIn("reserve", verdict.reason)
+
+    def test_a_bad_reserve_is_a_configuration_error(self):
+        for bad in (-1, True, 2.5, "1"):
+            with self.subTest(reserve=bad):
+                with self.assertRaises(R.LimitsError) as caught:
+                    R.admit(req(), charged(), limits(), NOW, fresh=True, reserve=bad)
+                self.assertIn("reserve", str(caught.exception).lower())
+        self.assertEqual(R.LimitsError.exit_code, 4)
+
+    def test_a_bad_fresh_flag_is_a_configuration_error(self):
+        with self.assertRaises(R.LimitsError):
+            R.admit(req(), charged(), limits(), NOW, fresh="yes", reserve=1)
+
+
 class FloorBypassDimensions(unittest.TestCase):
     def host(self):
         return limits(

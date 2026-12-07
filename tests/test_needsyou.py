@@ -383,7 +383,14 @@ class LimitCodes(unittest.TestCase):
 
         self.assertEqual(
             needsyou.LIMIT_CODES,
-            {"cap", "quota", admission.PROJECT_CEILING, admission.REPO_CAP, admission.TOTAL_FULL},
+            {
+                "cap",
+                "quota",
+                admission.PROJECT_CEILING,
+                admission.REPO_CAP,
+                admission.TOTAL_FULL,
+                admission.RESERVE,
+            },
         )
 
     def test_limit_codes_agree_with_the_drive_skip_codes(self):
@@ -398,6 +405,7 @@ class LimitCodes(unittest.TestCase):
                 admission.PROJECT_CEILING,
                 admission.REPO_CAP,
                 admission.TOTAL_FULL,
+                admission.RESERVE,
             },
         )
         self.assertEqual(drive.DAY_CAP_CODE, drivestate.DAY_CAP_CODE)
@@ -699,7 +707,13 @@ class LimitBlockedItems(unittest.TestCase):
     def test_quota_and_slot_codes_count_as_limits(self):
         from korapy import admission
 
-        for code in ("quota", admission.TOTAL_FULL, admission.REPO_CAP, admission.PROJECT_CEILING):
+        for code in (
+            "quota",
+            admission.TOTAL_FULL,
+            admission.RESERVE,
+            admission.REPO_CAP,
+            admission.PROJECT_CEILING,
+        ):
             section = build(
                 tickets=[ticket_row()],
                 drive_view=dict(
