@@ -920,7 +920,7 @@ def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys
     inputs = getattr(setup, "inputs", None)
     if not isinstance(inputs, dict):
         raise ValueError("no plan inputs to resolve the project")
-    project, free_slots, used, branch_ok, claimed, prefix = drive.backfill_ticket_context(
+    project, free_slots, used, branch_ok, claimed, prefix, limits = drive.backfill_ticket_context(
         registered=setup.registered,
         repo_map=inputs.get("repo_map"),
         driven=inputs.get("driven"),
@@ -947,6 +947,7 @@ def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys
         body_hash=backfill.body_hash(getattr(mine, "body", "")),
         hold=hold_label if isinstance(hold_label, str) else "",
     )
+    cap, caps = limits
     return backfill.why_line(
         ticket,
         config,
@@ -957,6 +958,7 @@ def _full_backfill_line(setup, mine, rows, config, *, hold_label, duplicate_keys
         used_today=used,
         duplicate_keys=duplicate_keys,
         hold_label=hold_label,
+        area_limits={project: (cap, caps, prefix)},
     )
 
 

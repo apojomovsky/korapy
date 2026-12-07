@@ -356,7 +356,8 @@ than the pass, the reader is the one that is off.
   and a different `priority:*` label.
 - Per project (host, then the project's ops root, which wins):
   `drive.sync_order`, `drive.area_prefix`,
-  `drive.area_hold_until_merged`, `drive.area_fail_open`.
+  `drive.area_hold_until_merged`, `drive.area_fail_open`,
+  `drive.area_cap`, `drive.area_caps`.
 - Host only (the pass ignores an ops-root value):
   `drive.max_starts_per_day`, `drive.rest_max_calls`,
   `drive.fix_round_threshold`, `drive.pulls_max_calls`,
@@ -425,6 +426,8 @@ what it means. Do not edit this table by hand.
 | `disk.session_retention_days` | `14` | days before a finished ticket's session dir is a reclaim candidate |
 | `doctor.worker_stalled_after_s` | `1800` | seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it |
 | `drive.agent_host` | `''` | display name for the host segment of minted agent ids (empty hashes the hostname) |
+| `drive.area_cap` | `1` | workers that may run at once in one label area (1 keeps the single lane) |
+| `drive.area_caps` | `{}` | per-area worker limits by full area label, winning over drive.area_cap (for example "area:ci" = 1 while the default is 2) |
 | `drive.area_fail_open` | `False` | area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets |
 | `drive.area_hold_until_merged` | `True` | area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked |
 | `drive.area_prefix` | `''` | label prefix naming ticket areas for the area lock (empty means off; for example "area:") |

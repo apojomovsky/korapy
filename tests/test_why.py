@@ -1375,12 +1375,14 @@ def backfill_full_setup(store):
     )
 
 
-def backfill_context(*, free=3, used=0, branch_ok=None, claimed=None, prefix=""):
+def backfill_context(*, free=3, used=0, branch_ok=None, claimed=None, prefix="", limits=None):
     if branch_ok is None:
         branch_ok = {"owner/app": True}
     if claimed is None:
         claimed = {"acme": set()}
-    return ("acme", {"acme": free}, used, branch_ok, claimed, prefix)
+    if limits is None:
+        limits = (1, {})
+    return ("acme", {"acme": free}, used, branch_ok, claimed, prefix, limits)
 
 
 def backfill_patched(store, *, context, journal=()):
