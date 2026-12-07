@@ -861,6 +861,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             starve_renotify_s=host_settings["starvation.renotify"],
             worker_resume_max=host_settings["drive.worker_resume_max"],
             worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
+            no_checks_grace_s=host_settings["drive.no_checks_grace_s"],
             worker_resume_state_path=drive.worker_resume_path(),
             resume_worktree_of=drive.production_resume_worktree_of(registered, driven, repo_map),
             review_tip_of=drive.production_review_tip_of(registered, driven, repo_map),

@@ -340,6 +340,8 @@ def _parse_pull(payload, number):
     if not isinstance(head.get("ref"), str) or not head["ref"]:
         raise _shape(f"PR {number} has no head ref")
     state = _pr_state(payload)
+    raw_mergeable = payload.get("mergeable_state")
+    merge_state = raw_mergeable if isinstance(raw_mergeable, str) else ""
     return forge.PullRequest(
         repo=base_name,
         number=number,
@@ -355,6 +357,7 @@ def _parse_pull(payload, number):
         merge_sha=_merge_sha(payload, number, state),
         body=body,
         opened_at=_parse_created_at(payload, number),
+        merge_state=merge_state,
     )
 
 
@@ -658,6 +661,50 @@ class GithubForge:
         except Exception as err:
             raise forge.ForgeError(f"unusable check runs on {head}: {err}") from err
         return _pending_checks(payload, head)
+
+    def total_checks(self, repo: str, sha: str) -> int:
+        """How many checks (statuses plus check runs) exist on ``sha``.
+
+        The combined status plus every check-runs page: a head with no
+        signal at all reads as zero. A malformed page is ``ForgeError``,
+        never a zero guess.
+        """
+        if not _REPO.fullmatch(repo or ""):
+            raise forge.ForgeError(f"unusable forge repo {repo!r}")
+        try:
+            head = _sha(sha, "head sha")
+        except forge.ForgeError:
+            raise
+        try:
+            status_payload = json.loads(self._get(f"repos/{repo}/commits/{head}/status"))
+        except forge.ForgeError:
+            raise
+        except Exception as err:
+            raise forge.ForgeError(f"unusable branch status for {head}: {err}") from err
+        if not isinstance(status_payload, dict):
+            raise _shape(f"branch status for {head} is not an object")
+        total = _posted_statuses(status_payload, head)
+        page = 1
+        while True:
+            try:
+                payload = json.loads(
+                    self._get(
+                        f"repos/{repo}/commits/{head}/check-runs?per_page={PER_PAGE}&page={page}"
+                    )
+                )
+            except forge.ForgeError:
+                raise
+            except Exception as err:
+                raise forge.ForgeError(f"unusable check runs on {head}: {err}") from err
+            if not isinstance(payload, dict):
+                raise _shape(f"check runs on {head} are not an object")
+            runs = payload.get("check_runs")
+            if not isinstance(runs, list):
+                raise _shape(f"check runs on {head} are not a list")
+            total += len(runs)
+            if len(runs) < PER_PAGE:
+                return total
+            page += 1
 
     def review_threads(self, repo: str, number: int) -> forge.ReviewThreads:
         """One PR's review threads and review decision, as plain data.

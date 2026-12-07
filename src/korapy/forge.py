@@ -81,6 +81,12 @@ class PullRequest(NamedTuple):
     # null body reads as empty and the objectives row fails closed.
     # Fakes set it explicitly.
     body: str = ""
+    # The raw provider merge state (`dirty`, `behind`, `unknown`,
+    # `clean`, ...), from the same single-PR read. The loop's
+    # no-checks repair reads it directly; the merge gate keeps reading
+    # the derived `checks_state`. Empty when the adapter predates the
+    # field. Fakes set it explicitly.
+    merge_state: str = ""
 
 
 class ReviewThreads(NamedTuple):
@@ -162,6 +168,17 @@ class Forge(Protocol):
         Implementations written before this read joined the protocol
         may omit it; the merge verb degrades to the count-less pending
         message, the same as a failed count read."""
+        ...
+
+    def total_checks(self, repo: str, sha: str) -> int:
+        """How many checks (statuses plus check runs) exist on ``sha``.
+
+        Raises ``ForgeError`` when the forge is unreachable or answers
+        something unusable. The loop's no-checks repair reads it to
+        tell a head with no checks at all (zero) from one with checks
+        still running or already finished. Implementations written
+        before this read joined the protocol may omit it; the repair
+        then skips the ticket instead of guessing."""
         ...
 
     def review_threads(self, repo: str, number: int) -> ReviewThreads:
