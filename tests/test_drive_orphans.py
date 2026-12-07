@@ -136,6 +136,88 @@ class IsOrphanTest(unittest.TestCase):
         )
 
 
+class StatusLiveKeysTest(unittest.TestCase):
+    def check(self, tickets, **over):
+        values = {
+            "live_units": frozenset(),
+            "agent_states": None,
+            "agent_tickets": None,
+        }
+        values.update(over)
+        return drive.status_live_keys(tickets, **values)
+
+    def test_no_inputs_read_as_nobody_live(self):
+        self.assertEqual(self.check([("app", 7)]), set())
+
+    def test_every_input_unknown_reads_liveness_as_unknown(self):
+        self.assertIsNone(self.check([("app", 7)], live_units=None))
+
+    def test_a_live_unit_counts(self):
+        self.assertEqual(
+            self.check([("app", 7)], live_units=frozenset({("app", 7)})),
+            {("app", 7)},
+        )
+
+    def test_a_live_unit_for_another_ticket_does_not_cover(self):
+        self.assertEqual(
+            self.check([("app", 7)], live_units=frozenset({("app", 9)})),
+            set(),
+        )
+
+    def test_a_live_entry_for_the_ticket_counts(self):
+        self.assertEqual(
+            self.check(
+                [("app", 7)],
+                agent_states={"unit-1": (registry.LIVE, NOW - 10.0)},
+                agent_tickets={"unit-1": ("app", 7)},
+            ),
+            {("app", 7)},
+        )
+
+    def test_a_stale_entry_for_the_ticket_counts(self):
+        self.assertEqual(
+            self.check(
+                [("app", 7)],
+                agent_states={"unit-1": (registry.STALE, NOW - 10.0)},
+                agent_tickets={"unit-1": ("app", 7)},
+            ),
+            {("app", 7)},
+        )
+
+    def test_a_finished_entry_for_the_ticket_does_not_count(self):
+        self.assertEqual(
+            self.check(
+                [("app", 7)],
+                agent_states={"unit-1": (registry.FINISHED, NOW - 10.0)},
+                agent_tickets={"unit-1": ("app", 7)},
+            ),
+            set(),
+        )
+
+    def test_the_newest_entry_for_the_ticket_wins(self):
+        self.assertEqual(
+            self.check(
+                [("app", 7)],
+                agent_states={
+                    "unit-1": (registry.LIVE, NOW - 100.0),
+                    "unit-2": (registry.FINISHED, NOW - 10.0),
+                },
+                agent_tickets={"unit-1": ("app", 7), "unit-2": ("app", 7)},
+            ),
+            set(),
+        )
+
+    def test_an_entry_for_another_ticket_does_not_cover(self):
+        self.assertEqual(
+            self.check(
+                [("app", 7)],
+                agent_states={"unit-1": (registry.LIVE, NOW - 10.0)},
+                agent_tickets={"unit-1": ("app", 9)},
+            ),
+            set(),
+        )
+
+
 class ReleaseOrphansTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="korapy-orphans-")

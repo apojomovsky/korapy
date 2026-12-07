@@ -8,17 +8,17 @@ pi┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━�
 │ ┃Label: needs-decision                                                     ┃ │
 │ ┃                                                                          ┃ │
 │ ┃An Options block asks for a decision: 3 options, one recommended.         ┃ │
-│ ┃                                                                          ┃ │
-│ ┃a coordinator reads it                                                    ┃ │
 │ ┃1) cache on disk                                                          ┃ │
 │ ┃2) cache in memory ★ recommended                                          ┃ │
 │ ┃3) no cache                                                               ┃ │
-├─┃d) Discuss it                                                             ┃─┤
+│ ┃d) Discuss it                                                             ┃ │
 │ ┃o) My own answer                                                          ┃ │
-├─┃Answer repo-a#38 with option 1? Enter send, m note, Esc back              ┃─┤
-│ ┃Ticket URL: https://example.com/repo-a/38                                 ┃ │
-│ ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38      ┌───────────────────────┐
-│ ┃                                                    │answer failed: exit 3  │
-│ ┗ Enter send  m note  Esc back  y yank  q close  ? he└───────────────────────┘
+├─┃a coordinator reads it                                                    ┃─┤
+│ ┃Answer repo-a#38 with option 1? Enter send, m note, Esc back              ┃ │
+├─┃Ticket URL: https://example.com/repo-a/38                                 ┃─┤
+│ ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38                            ┃ │
+│ ┃                               ┌────────────────────────────────────────────┐
+│ ┗ Enter send  m note  Esc back━━│answer failed: exit 3: tracker unreachable  │
+│ ✕ failed    repo-a#40   worker  └────────────────────────────────────────────┘
 └─ ○ 1 ended, za to unfold  +1 more ───────┴─ 3 more below ────────────────────┘
 q quit Tab panes a j/k move Enter details y yank / search : command ? help

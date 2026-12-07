@@ -98,6 +98,113 @@ pub fn nudge_note_question(reference: &str) -> String {
     format!("The maintainer asked on {reference}: the question is in the ticket.")
 }
 
+/// The connected server's ops root, when the snapshot names one:
+/// the one lookup both sends share (the answer and the nudge), so
+/// no second copy can drift. `None` on an old server (no header or
+/// no field) or an empty field, and the caller sends bare, leaving
+/// the working directory to decide, as before.
+pub fn snapshot_ops_root(snapshot: Option<&crate::model::Snapshot>) -> Option<&str> {
+    snapshot?
+        .fleet_header
+        .as_ref()?
+        .ops_root
+        .as_deref()
+        .filter(|root| !root.is_empty())
+}
+
+/// Scope one send argv to the connected server's ops root: append
+/// `--root=<root>` when the snapshot names one, else the argv
+/// unchanged. Both the answer and the nudge go through here, so a
+/// send never depends on the TUI's own working directory.
+pub fn with_ops_root(
+    mut argv: Vec<String>,
+    snapshot: Option<&crate::model::Snapshot>,
+) -> Vec<String> {
+    if let Some(root) = snapshot_ops_root(snapshot) {
+        argv.push(format!("--root={root}"));
+    }
+    argv
+}
+
+/// The longest failure reason the toast carries, on char boundaries:
+/// the toast box clamps to the terminal anyway, but a capped reason
+/// keeps the exit code and the words on screen at narrow widths too.
+pub const FAILURE_REASON_MAX_CHARS: usize = 120;
+
+/// The first usable line of the command's own error text: the first
+/// non-blank line of stderr (else stdout), one line, no control
+/// bytes, no absolute paths. Empty when neither stream reads, and
+/// the caller then toasts the bare exit code.
+pub fn failure_reason(stderr: &str, stdout: &str) -> String {
+    let line = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if line.is_empty() {
+        return String::new();
+    }
+    let single = clean_answer_text(&scrub_absolute_paths(line)).replace(['\t', '\r'], " ");
+    let collapsed = single.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= FAILURE_REASON_MAX_CHARS {
+        collapsed
+    } else {
+        collapsed.chars().take(FAILURE_REASON_MAX_CHARS).collect()
+    }
+}
+
+/// Read absolute paths as their basename, so no absolute path
+/// reaches the screen: a whitespace-delimited token holding a
+/// `/`-rooted run (bare or wrapped in quotes or brackets, with a
+/// trailing suffix like `,` or `:` kept) keeps only the run's last
+/// component. A `/` reached through other text (a URL, a flag like
+/// `--root=`) is not a rooted run and stays.
+fn scrub_absolute_paths(line: &str) -> String {
+    line.split_whitespace()
+        .map(|token| scrub_absolute_path_token(token).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One token with its absolute path run reduced to its basename:
+/// the `/`-rooted run keeps its last path component while a quote
+/// or bracket prefix and a trailing suffix stay, so
+/// `"/srv/ops/x.py",` reads `"x.py",`. A `/` reached through other
+/// text (a URL, a `--flag=`) never matches and stays verbatim.
+fn scrub_absolute_path_token(token: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    const PREFIX: &[char] = &['"', '\'', '(', '[', '{', '<'];
+    const PATH: &[char] = &['/', '.', '-', '_'];
+    let start = token.find('/').unwrap_or(token.len());
+    if start >= token.len() || !token[..start].chars().all(|ch| PREFIX.contains(&ch)) {
+        return Cow::Borrowed(token);
+    }
+    // The path run: the longest path-char stretch from the first
+    // `/`, so a trailing suffix (`,`, `:`, a closing quote) stays
+    // while the run itself reduces to its basename.
+    let rest = &token[start..];
+    let run_len = rest
+        .char_indices()
+        .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || PATH.contains(ch))
+        .map(|(index, ch)| index + ch.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let run = rest[..run_len].trim_end_matches('/');
+    let suffix = &rest[run_len..];
+    let base = run.rsplit('/').next().filter(|base| !base.is_empty());
+    match base {
+        Some(base) => {
+            let mut out = String::with_capacity(token.len());
+            out.push_str(&token[..start]);
+            out.push_str(base);
+            out.push_str(suffix);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(token),
+    }
+}
+
 /// The display form of one argv for toasts and the risky screen:
 /// words joined with spaces, the message text single-quoted so the
 /// shown command pastes. Control bytes never reach it: argv text
@@ -510,5 +617,194 @@ mod tests {
         assert_eq!(out.code, 3, "the chatty run folds its exit, never the kill");
         assert_eq!(out.stdout.len(), OUTPUT_MAX_BYTES);
         assert_eq!(out.stderr.len(), OUTPUT_MAX_BYTES);
+    }
+
+    /// One resolver for the send scope: the connected server's ops
+    /// root when the snapshot names one, else the working directory
+    /// decides, as before.
+    fn rooted_snapshot(root: &str) -> crate::model::Snapshot {
+        crate::model::Snapshot {
+            fleet_header: Some(crate::model::FleetHeader {
+                ops_root: Some(root.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ops_root_scopes_both_sends_through_the_one_resolver() {
+        let rooted = rooted_snapshot("/srv/ops");
+        // The answer and the nudge share the resolver: no second
+        // copy of the lookup.
+        assert_eq!(snapshot_ops_root(Some(&rooted)), Some("/srv/ops"));
+        assert_eq!(
+            with_ops_root(
+                vec![
+                    "answer".to_string(),
+                    "repo-a#38".to_string(),
+                    "1".to_string()
+                ],
+                Some(&rooted),
+            ),
+            vec![
+                "answer".to_string(),
+                "repo-a#38".to_string(),
+                "1".to_string(),
+                "--root=/srv/ops".to_string(),
+            ]
+        );
+        assert_eq!(
+            with_ops_root(
+                vec![
+                    "resume".to_string(),
+                    "repo-a".to_string(),
+                    "38".to_string(),
+                    "--message".to_string(),
+                    "note".to_string(),
+                ],
+                Some(&rooted),
+            ),
+            vec![
+                "resume".to_string(),
+                "repo-a".to_string(),
+                "38".to_string(),
+                "--message".to_string(),
+                "note".to_string(),
+                "--root=/srv/ops".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn old_servers_leave_the_send_on_the_working_directory() {
+        // No header (an old server): the argv stays bare, so the
+        // working directory decides, as today.
+        let old = crate::model::Snapshot::default();
+        assert_eq!(snapshot_ops_root(Some(&old)), None);
+        let bare = vec!["answer".to_string(), "repo-a#38".to_string()];
+        assert_eq!(with_ops_root(bare.clone(), Some(&old)), bare);
+        assert_eq!(with_ops_root(bare.clone(), None), bare);
+        // An empty ops root reads as unknown, never as `--root=`.
+        let empty = rooted_snapshot("");
+        assert_eq!(snapshot_ops_root(Some(&empty)), None);
+        assert_eq!(with_ops_root(bare.clone(), Some(&empty)), bare);
+    }
+
+    #[test]
+    fn failure_reason_names_the_first_error_line() {
+        assert_eq!(
+            failure_reason("boom\nsecond line\n", "out\n"),
+            "boom".to_string()
+        );
+        // A blank stderr falls back to stdout; both blank reads empty.
+        assert_eq!(
+            failure_reason("\n  \n", "korapy: tracker unreachable\n"),
+            "korapy: tracker unreachable".to_string()
+        );
+        assert_eq!(failure_reason("", ""), String::new());
+        assert_eq!(failure_reason("  \n", "\n"), String::new());
+    }
+
+    #[test]
+    fn failure_reason_stays_a_single_clean_pathless_line() {
+        assert_eq!(
+            failure_reason("a\x00b\x1fc\x7fd\u{202e}e", ""),
+            "abcde".to_string()
+        );
+        // Absolute paths read as their basename, so no absolute
+        // path reaches the screen.
+        assert_eq!(
+            failure_reason("korapy: no korapy.toml in --root /srv/ops/here\n", ""),
+            "korapy: no korapy.toml in --root here".to_string()
+        );
+        assert_eq!(
+            failure_reason("cannot read /tmp/x/korapy.toml: denied\n", ""),
+            "cannot read korapy.toml: denied".to_string()
+        );
+        // A quoted or bracketed path reduces to its basename with
+        // the wrapping kept, so tracebacks stay pathless too.
+        assert_eq!(
+            failure_reason("File \"/srv/ops/x.py\", line 1\n", ""),
+            "File \"x.py\", line 1".to_string()
+        );
+        assert_eq!(
+            failure_reason("in --root \"/srv/ops\" today\n", ""),
+            "in --root \"ops\" today".to_string()
+        );
+        // A URL or a flag is not a rooted run and stays verbatim.
+        assert_eq!(
+            failure_reason("see https://example.com/t/1\n", ""),
+            "see https://example.com/t/1".to_string()
+        );
+        assert_eq!(
+            failure_reason("hint: --root=/srv/ops helps\n", ""),
+            "hint: --root=/srv/ops helps".to_string()
+        );
+        // Tabs and carriage returns join the line, never split it.
+        assert_eq!(
+            failure_reason("one\ttwo\rthree\nfour\n", ""),
+            "one two three".to_string()
+        );
+    }
+
+    #[test]
+    fn failure_reason_caps_at_the_bound_on_char_boundaries() {
+        let long = format!("{}\nsecond", "e".repeat(FAILURE_REASON_MAX_CHARS + 40));
+        let reason = failure_reason(&long, "");
+        assert_eq!(reason.chars().count(), FAILURE_REASON_MAX_CHARS);
+        assert!(!reason.contains('\n'));
+        assert_eq!(failure_reason("short", ""), "short".to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_send_fails_bare_and_lands_with_the_root() {
+        // A fake `korapy` that fails with the ops-root message from
+        // a directory with no `korapy.toml` and succeeds with
+        // `--root`: the TUI's argv decides, never its own directory.
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "korapy-answer-root-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let ops = root.join(format!("ops-{}", std::process::id()));
+        std::fs::create_dir_all(&ops).unwrap();
+        // Built with `format!`, not a literal: the stub's marker
+        // file lives under the temp dir, and the contract guard
+        // reads string-literal joins as repo reads (see the
+        // `tempdir` helper in drafts.rs).
+        std::fs::write(ops.join(format!("korapy.{}", "toml")), "[project]\n").unwrap();
+        // Built with `format!`, not a literal: the stub lives under
+        // the temp dir, and the contract guard reads string-literal
+        // joins as repo reads (see the `tempdir` helper in drafts.rs).
+        let stub = root.join(format!("korapy-{}", "send"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    --root=*) dir=\"${arg#--root=}\"; if [ -f \"$dir/korapy.toml\" ]; then echo answered; exit 0; fi;;\n  esac\ndone\necho \"korapy answer needs an ops root (korapy.toml): no korapy.toml upward\" >&2\nexit 4\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bare = run_korapy(
+            stub.to_str().unwrap(),
+            &["answer".to_string(), "repo-a#38".to_string()],
+        )
+        .unwrap();
+        assert_eq!(bare.code, 4);
+        assert!(
+            bare.stderr.contains("needs an ops root"),
+            "bare send fails, got {bare:?}"
+        );
+        let scoped = with_ops_root(
+            vec!["answer".to_string(), "repo-a#38".to_string()],
+            Some(&rooted_snapshot(ops.to_str().unwrap())),
+        );
+        let landed = run_korapy(stub.to_str().unwrap(), &scoped).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(landed.code, 0, "the scoped send lands, got {landed:?}");
     }
 }

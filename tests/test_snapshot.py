@@ -963,6 +963,18 @@ class SectionErrors(unittest.TestCase):
         doc = doc_of()
         self.assertNotIn("stale_s", doc["fleet_header"])
 
+    def test_ops_root_rides_the_header_when_given(self):
+        doc = doc_of(ops_root="/srv/ops")
+        self.assertEqual(doc["fleet_header"]["ops_root"], "/srv/ops")
+
+    def test_ops_root_key_is_absent_by_default(self):
+        doc = doc_of()
+        self.assertNotIn("ops_root", doc["fleet_header"])
+
+    def test_ops_root_never_lands_on_an_errored_header(self):
+        doc = doc_of(registry_view=OSError("agents dir gone"), ops_root="/srv/ops")
+        self.assertEqual(doc["fleet_header"], {"error": "agents dir gone"})
+
     def test_unusable_quiet_bound_stamps_and_reads_the_registry_default(self):
         rows = view((entry("q1", age=700), "live"))
         doc = doc_of(registry_view=rows, stale_s="soon")
@@ -1016,6 +1028,134 @@ class AgentStatusRow(unittest.TestCase):
         rows = view((entry("q1", age=700), "live"))
         doc = doc_of(registry_view=rows, stale_s=900)
         self.assertEqual(doc["agents"][0]["status"], "running")
+
+
+class LiveUnitsJoinAgents(unittest.TestCase):
+    """Ticket 1977: live units without a registry entry still list, as quiet.
+
+    The registry only knows agents that reported; the manager knows
+    every live unit. The snapshot joins the two, so the fleet never
+    undercounts: a running unit with no fresh heartbeat reads quiet
+    (with the idle time when one is known), never omitted and never
+    live, while a dead unit still reads lost.
+    """
+
+    U7 = "prefix-app-7"
+    U8_OLD = "prefix-app-8-r1"
+    U8_NEW = "prefix-app-8-r2"
+    U8_NEWER = "prefix-app-8-r3"
+    U9 = "prefix-app-9"
+
+    def tickets(self):
+        return {
+            self.U7: {"project": "proj-a", "repo": "app", "number": 7},
+            self.U8_NEW: {"project": "proj-a", "repo": "app", "number": 8},
+            self.U8_NEWER: {"project": "proj-a", "repo": "app", "number": 8},
+            self.U9: {"project": "proj-a", "repo": "app", "number": 9},
+        }
+
+    def rows(self):
+        return view(
+            (entry(self.U7, repo="app", number=7, age=10), "live"),
+            (entry(self.U8_OLD, repo="app", number=8, state="finished"), "finished"),
+        )
+
+    def doc(self, **overrides):
+        params = {"registry_view": self.rows(), "unit_tickets": self.tickets()}
+        params.update(overrides)
+        return doc_of(**params)
+
+    def live_status_of(self, doc, repo, number):
+        words = sorted(
+            row["status"]
+            for row in doc["agents"]
+            if (row["repo"], row["number"]) == (repo, number) and row["state"] != "finished"
+        )
+        self.assertTrue(words, (repo, number, doc["agents"]))
+        return words
+
+    def test_every_live_unit_lists_with_the_right_state(self):
+        doc = self.doc()
+        self.assertEqual(self.live_status_of(doc, "app", 7), ["running"])
+        self.assertEqual(self.live_status_of(doc, "app", 8), ["quiet", "quiet"])
+        self.assertEqual(self.live_status_of(doc, "app", 9), ["quiet"])
+
+    def test_two_live_units_on_one_ticket_list_twice(self):
+        doc = self.doc()
+        rows = [row["id"] for row in doc["agents"] if row["id"] in (self.U8_NEW, self.U8_NEWER)]
+        self.assertEqual(rows, [self.U8_NEW, self.U8_NEWER])
+        self.assertEqual(self.live_status_of(doc, "app", 8), ["quiet", "quiet"])
+
+    def test_live_plus_quiet_covers_every_unit(self):
+        doc = self.doc()
+        words = [row["status"] for row in doc["agents"]]
+        self.assertEqual(words.count("running") + words.count("quiet"), 4)
+        self.assertEqual(doc["agents_summary"]["by_status"], {"running": 1, "quiet": 3})
+
+    def test_the_finished_round_stays_listed_behind_the_quiet_one(self):
+        doc = self.doc()
+        ended = [
+            row["id"]
+            for row in doc["agents"]
+            if (row["repo"], row["number"]) == ("app", 8) and row["status"] == "ended"
+        ]
+        self.assertEqual(ended, [self.U8_OLD])
+
+    def test_a_covered_unit_lists_only_once(self):
+        doc = self.doc()
+        self.assertEqual([row["id"] for row in doc["agents"]].count(self.U7), 1)
+
+    def test_the_quiet_round_carries_its_ticket(self):
+        doc = self.doc()
+        rows = [row for row in doc["agents"] if row["id"] == self.U9]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(
+            (rows[0]["project"], rows[0]["repo"], rows[0]["number"]), ("proj-a", "app", 9)
+        )
+
+    def test_no_units_means_no_syntheses(self):
+        doc = doc_of(registry_view=self.rows())
+        self.assertEqual(
+            {(row["repo"], row["number"]) for row in doc["agents"]}, {("app", 7), ("app", 8)}
+        )
+
+    def test_a_stale_entry_with_a_live_unit_reads_quiet(self):
+        rows = view((entry("s1", repo="app", number=7, age=700), "stale"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_trees={"s1": {"alive": True, "procs": []}},
+        )
+        self.assertEqual(doc["agents"][0]["status"], "quiet")
+
+    def test_a_stale_entry_without_a_known_unit_stays_lost(self):
+        rows = view((entry("s1", repo="app", number=7, age=700), "stale"))
+        doc = doc_of(registry_view=rows, unit_trees={})
+        self.assertEqual(doc["agents"][0]["status"], "lost")
+
+    def test_a_foreign_entry_never_borrows_the_local_tree(self):
+        found = entry("f1", repo="app", number=7, age=700)
+        found["host"] = "other-host"
+        rows = view((found, "stale"))
+        doc = doc_of(registry_view=rows, unit_trees={"f1": {"alive": True, "procs": []}})
+        self.assertEqual(doc["agents"][0]["status"], "lost")
+
+    def test_unit_tickets_join_skips_what_they_cannot_prove(self):
+        from types import SimpleNamespace
+
+        registered = [SimpleNamespace(name="proj-a", unit_prefix="prefix-")]
+        listing = {
+            "proj-a": ["prefix-app-7", "prefix-app-7-r2", "other-agent-x"],
+            "unknown": ["prefix-app-9"],
+        }
+        self.assertEqual(
+            snapshot.default_live_unit_tickets(registered, listing),
+            {
+                "prefix-app-7": {"project": "proj-a", "repo": "app", "number": 7},
+                "prefix-app-7-r2": {"project": "proj-a", "repo": "app", "number": 7},
+            },
+        )
+        self.assertEqual(snapshot.default_live_unit_tickets([], listing), {})
+        self.assertEqual(snapshot.default_live_unit_tickets(registered, None), {})
 
 
 class ProjectsSection(unittest.TestCase):

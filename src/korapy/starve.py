@@ -135,7 +135,7 @@ def classify_refusal(code, reason) -> str | None:
         return "quota"
     if code in (admission.PROJECT_CEILING, admission.REPO_CAP):
         return "ceiling"
-    if code in (admission.TOTAL_FULL, admission.LOAD):
+    if code in (admission.TOTAL_FULL, admission.RESERVE, admission.LOAD):
         return "load"
     if code == "launch":
         text = reason if isinstance(reason, str) else ""
@@ -168,6 +168,7 @@ TRANSIENT_CODES = frozenset(
         admission.PROJECT_CEILING,
         admission.REPO_CAP,
         admission.TOTAL_FULL,
+        admission.RESERVE,
         admission.LOAD,
     }
 )
@@ -179,6 +180,7 @@ TRANSIENT_NOTES = {
     admission.PROJECT_CEILING: "project ceiling",
     admission.REPO_CAP: "repo cap",
     admission.TOTAL_FULL: "host full",
+    admission.RESERVE: "host reserve",
     admission.LOAD: "host load",
 }
 
@@ -187,6 +189,7 @@ TRANSIENT_NOTES = {
 #: clear by themselves. One place for the wording, so the pass, `why`
 #: and the doctor read the same refusals.
 _TRANSIENT_TEXTS = (
+    ("held for resumes", "host reserve"),
     ("repo cap", "repo cap"),
     ("project ceiling", "project ceiling"),
     ("ceiling", "project ceiling"),

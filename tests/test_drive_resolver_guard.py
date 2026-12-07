@@ -4,10 +4,10 @@ A claim holder is an opaque id this loop minted
 (`drive-<hash8>-<n>`); registry entries are keyed by unit name. Every
 reader resolves the holder to its entry through `entry_for_claim` (by
 ticket), never by keying a registry map with the holder id. This test
-parses `drive.py` and `drivehub.py` and fails when a `.get(`, `in` or
-`[...]` keys on `claim.agent`, `holder` or `agent` outside the
-allow-list below. Additions need the one resolver or an explicit
-allow-list entry with a comment.
+parses `drive.py`, `drivehub.py` and `repomaps.py` and fails when a
+`.get(`, `in` or `[...]` keys on `claim.agent`, `holder` or `agent`
+outside the allow-list below. Additions need the one resolver or an
+explicit allow-list entry with a comment.
 
 The same files must never compare anything with a claim's
 `(repo, number)` outside the resolver either: registry tickets carry
@@ -34,7 +34,7 @@ import unittest
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "src" / "korapy"
-FILES = ["drive.py", "drivehub.py"]
+FILES = ["drive.py", "drivehub.py", "repomaps.py"]
 HOLDER_KEYS = {"holder", "agent", "claim.agent"}
 
 #: (file, enclosing function, kind, key) uses that are not the bug.
@@ -44,14 +44,14 @@ HOLDER_KEYS = {"holder", "agent", "claim.agent"}
 #: `present_agents` check as a legacy fallback; ticket presence via the
 #: one resolver is primary.
 ALLOW = {
-    ("drive.py", "entry_for_claim", "get", "claim.agent"),
+    ("repomaps.py", "entry_for_claim", "get", "claim.agent"),
     ("drive.py", "is_orphan", "in", "claim.agent"),
 }
 
 #: (file, enclosing function) pairs allowed to compare a registry
 #: ticket against a claim's `(repo, number)`: the one resolver only.
 TICKET_COMPARE_ALLOW = {
-    ("drive.py", "entry_for_claim"),
+    ("repomaps.py", "entry_for_claim"),
 }
 
 #: (file, enclosing function) pairs allowed to compare a holder id

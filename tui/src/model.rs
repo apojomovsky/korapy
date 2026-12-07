@@ -236,6 +236,13 @@ pub struct FleetHeader {
     pub host: Option<String>,
     #[serde(default)]
     pub now: Option<f64>,
+    /// The ops root the connected server serves from: senders scope
+    /// their `korapy answer` and `korapy resume` calls to it with
+    /// `--root`, so a send never depends on the TUI's own working
+    /// directory. Absent on older servers (and when the server
+    /// itself knows none), which send bare, as before.
+    #[serde(default)]
+    pub ops_root: Option<String>,
     #[serde(default)]
     pub agents_live: Option<u32>,
     #[serde(default)]

@@ -133,7 +133,7 @@ class BuilderKeyTest(RepoKeyCase):
 
     def test_entries_for_an_unmapped_name_keep_their_short_key(self):
         self.register_done(UNIT, at=OLD)
-        with mock.patch.object(drive, "production_repo_maps", return_value={}):
+        with mock.patch.object(drive.repomaps, "production_repo_maps", return_value={}):
             states, _, tickets, finished_for = self.builders()
         self.assertEqual(tickets, {UNIT: (SHORT, NUMBER)})
         self.assertEqual(finished_for, {(SHORT, NUMBER): (UNIT, "worker", "ok")})

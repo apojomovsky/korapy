@@ -190,9 +190,10 @@ over the current view, with a back button, the facts block (doing,
 stage, running for and last output, model, runtime and profile,
 project), three buttons (pause peek, open ticket, copy link) and the
 peek pane filling the rest of the screen. Peek is `GET /v1/peek`
-(50 lines, 32 KiB, already bounded) polled every 3 s while the pane
-is open and visible, never otherwise; a missing session says so in
-words. Deep link: `#/a/<agent-id>`; on a cold load an unknown id says
+(the newest 40 entries, an entry-reaching read bounded at 1 MiB)
+polled every 3 s while the pane is open and visible, never
+otherwise; a missing session says so in words. Deep link: `#/a/<agent-id>`; on a cold
+load an unknown id says
 "this agent is no longer listed" and links its ticket if known.
 
 ```

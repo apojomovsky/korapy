@@ -50,7 +50,11 @@ pub struct Popup {
     pub need_id: Option<(String, String, String)>,
     /// The agent id the popup shows, when one reads.
     pub agent_id: Option<String>,
-    /// Body scroll offset in wrapped rows.
+    /// Body scroll offset in wrapped rows. `TAIL_SCROLL` parks the
+    /// tail: a following Peek tab opens on the newest entry and
+    /// tracks it until the reader scrolls, and a late fetch lands on
+    /// the tail too (its offset resolves at draw and key time, so an
+    /// offset parked before the rows arrive never reads top).
     pub scroll: usize,
     /// The selected answer row on a Decision: an index into
     /// [`answer_rows`] (every sent option, then discuss, then
@@ -571,6 +575,21 @@ pub fn more_lines_mark(count: usize, ascii: bool) -> String {
         format!("v {count} more lines")
     } else {
         format!("↓ {count} more lines")
+    }
+}
+
+/// The parked tail offset, shared with the peek pane: a scroll
+/// reading the newest rows, resolved against the drawn box at draw
+/// and key time.
+pub const TAIL_SCROLL: usize = usize::MAX;
+
+/// Resolve a popup scroll into a drawn box: a parked tail reads the
+/// bottom offset, any other offset clamps into the box.
+pub fn resolve_scroll(scroll: usize, max_scroll: usize) -> usize {
+    if scroll == TAIL_SCROLL {
+        max_scroll
+    } else {
+        scroll.min(max_scroll)
     }
 }
 

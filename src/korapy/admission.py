@@ -16,6 +16,9 @@ from korapy import settings
 DEFAULT_TOTAL_CAP = 4
 #: Slots admitted per repo; zero means no per-repo cap.
 DEFAULT_REPO_CAP = 0
+#: Agent slots (plus their matching resource share) held back from
+#: fresh starts for resumes and reviews.
+DEFAULT_RESERVE_FOR_RESUMES = 1
 #: Load per cpu above this factor times the core count refuses fresh starts.
 DEFAULT_MAX_LOAD_FACTOR = 1.2
 #: Consecutive passes with unreadable host load before fresh starts refuse.
@@ -29,6 +32,13 @@ settings.register(
 )
 settings.register(
     "admission.repo_cap", int, DEFAULT_REPO_CAP, "live plus pending agents per repo (0 means none)"
+)
+settings.register(
+    "admission.reserve_for_resumes",
+    int,
+    DEFAULT_RESERVE_FOR_RESUMES,
+    "agent slots (plus their matching resource share) never given to fresh "
+    "starts: resumes and reviews may use them (0 admits like before)",
 )
 settings.register(
     "admission.max_load_factor",
@@ -48,10 +58,31 @@ OK = "ok"
 PROJECT_CEILING = "project-ceiling"
 REPO_CAP = "repo-cap"
 TOTAL_FULL = "total-full"
+RESERVE = "reserve"
 LOAD = "load"
 
-#: Request kinds that start a fresh agent: only these wait for the load.
+#: Request kinds that start a fresh agent: only these wait for the load
+#: and only these are held back by the resume reserve.
 FRESH_KINDS = ("start", "research")
+
+#: Request kinds carrying in-flight work: these may use the reserve and
+#: are ordered before fresh starts in the pass.
+WAITING_KINDS = ("resume", "fix", "review")
+
+
+def check_reserve(value):
+    """`value` as usable reserved slots, else a LimitsError naming it.
+
+    The one check for `admission.reserve_for_resumes`: a whole number
+    of zero or more, so a negative, fractional, boolean or non-numeric
+    reserve refuses the pass (exit 4) instead of silently blocking
+    every fresh start or quietly disabling the holdback.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise LimitsError(
+            f"admission.reserve_for_resumes {value!r} must be a whole number of zero or more"
+        )
+    return value
 
 
 class LimitsError(Exception):
@@ -92,13 +123,18 @@ class Limits:
 
     ``projects`` maps a name to ``{"floor": int, "ceiling": int | None}``;
     a missing project means floor zero and no ceiling. ``repo_cap`` zero
-    means no per-repo cap. Per-project floors and ceilings come from the
-    caller; only the host totals live in settings.
+    means no per-repo cap. ``reserve`` holds that many total slots back
+    from fresh starts for resumes and reviews; zero admits like before.
+    Per-project floors and ceilings come from the caller; only the host
+    totals live in settings.
     """
 
     total: int = DEFAULT_TOTAL_CAP
     projects: dict = field(default_factory=dict)
     repo_cap: int = DEFAULT_REPO_CAP
+    #: Agent slots held back from fresh starts for resumes and reviews.
+    #: Zero admits like before.
+    reserve: int = 0
 
 
 @dataclass(frozen=True)
@@ -215,6 +251,12 @@ def admit(request, state, limits):
     stale. The project ceiling and the repo cap hold even for
     ``dispatch_now``; only the total check is skipped by it. Past a full
     total, a project below its floor is still allowed: that is the floor.
+    Fresh starts (``FRESH_KINDS``) are refused once the used count
+    reaches the effective total minus the reserve: the reserve is never
+    a fresh slot, so a project below its floor still waits inside the
+    band. Past a truly full total the floor rule still admits: there
+    the floor is fairness, not the reserve. Resumes, fixes and reviews
+    may use the reserve.
     """
     occupants = _occupants(state)
     forced = {tuple(entry) for entry in state.forced} & occupants
@@ -224,6 +266,7 @@ def admit(request, state, limits):
     repo_used = sum(1 for entry in occupants if entry[1] == request.repo)
     floor, ceiling = bounds(limits.projects.get(request.project))
     described = f"{request.kind} {request.project} {request.repo}#{request.ticket}"
+    reserve = check_reserve(limits.reserve)
 
     if ceiling is not None and project_used >= ceiling:
         return Verdict(
@@ -268,6 +311,23 @@ def admit(request, state, limits):
             project_used,
             repo_used,
         )
+    if (
+        not request.dispatch_now
+        and request.kind in FRESH_KINDS
+        and reserve
+        and used >= effective - reserve
+    ):
+        return Verdict(
+            False,
+            RESERVE,
+            f"{described} refused: host full ({used} of {effective}); "
+            f"reserve {reserve} slot(s) held for resumes and reviews "
+            "(admission.reserve_for_resumes)",
+            used,
+            effective,
+            project_used,
+            repo_used,
+        )
     return Verdict(
         True,
         OK,
@@ -290,6 +350,7 @@ def validate_limits(limits):
         raise LimitsError(f"admission.total_cap {limits.total} must be zero or more")
     if limits.repo_cap < 0:
         raise LimitsError(f"admission.repo_cap {limits.repo_cap} must be zero or more")
+    check_reserve(limits.reserve)
     floors = 0
     for name in sorted(limits.projects):
         floor, ceiling = bounds(limits.projects[name])

@@ -66,6 +66,12 @@ def next_bytes(name):
     return resources.files("korapy").joinpath(f"web/next/{name}").read_bytes()
 
 
+def strip_full_line_comments(text):
+    # Only full-line comments: a "//" inside a string literal
+    # ("http://...") must not hide a same-line localStorage use.
+    return re.sub(r"(?m)^[ \t]*//[^\n]*", "", text)
+
+
 class NextCase(unittest.TestCase):
     """A live loopback server per test, shut down on cleanup."""
 
@@ -380,7 +386,7 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertNotIn("sessionStorage", text, name)
             self.assertIsNone(re.search(r"\.clear\s*\(", text), name)
             self.assertIsNone(re.search(r"localStorage\s*\[", text), name)
-            code = re.sub(r"(?m)^[ \t]*//[^\n]*", "", text)
+            code = strip_full_line_comments(text)
             code = re.sub(r"localStorage\.(?:getItem|setItem|removeItem)\(", "", code)
             self.assertNotIn("localStorage", code, name)
         self.assertEqual(found, {"korapy.theme"})
@@ -391,6 +397,18 @@ class NextSourceDiscipline(unittest.TestCase):
                 "theme.js": [("getItem", "KEY"), ("setItem", "KEY")],
             },
         )
+
+    def test_storage_strip_keeps_same_line_url_use(self):
+        # The storage catch-all strips only full-line comments: the
+        # theme.js prose line goes, but a "//" inside a string
+        # literal ("http://...") must not hide a same-line
+        # localStorage use. Without this pin, reverting the strip to
+        # the broad "//..." pattern keeps the suite green on current
+        # sources while hiding such a line.
+        prose = '//   localStorage key "korapy.theme".\n'
+        self.assertNotIn("localStorage", strip_full_line_comments(prose))
+        tricky = 'const u = "http://example.com/x"; window.localStorage.getItem("k");\n'
+        self.assertIn("localStorage", strip_full_line_comments(tricky))
 
     def test_no_external_references_in_next_html_or_css(self):
         for name in ("index.html", "tokens.css", "components.css"):

@@ -162,8 +162,14 @@ pub struct App {
     /// The exact `korapy answer ...` command the last send showed
     /// when no `korapy` sat on PATH, so `y` yanks it while its
     /// toast still shows. The toast gates the yank: any newer
-    /// toast (or none) falls back to the ticket URL.
+    /// toast (or none) falls back to the ticket URL. The yanked
+    /// text keeps the send's `--root` scope; the shown toast never
+    /// does, so no absolute path reaches the screen.
     pub answer_yank: Option<String>,
+    /// The command text the missing-`korapy` toast shows (the send
+    /// without `--root`): while this text still shows as the toast,
+    /// `y` yanks `answer_yank` instead of the ticket URL.
+    pub answer_shown: Option<String>,
     /// Whether the last fold saw the server down (for the
     /// outage-change toast: an outage stays in the title row and a
     /// toast fires only on a change).
@@ -515,10 +521,17 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                 pending.discuss,
             )
             .unwrap_or_else(|| vec!["answer".to_string(), pending.reference.clone()]);
-            let command = crate::answer_run::display_command(&argv);
+            // The yank keeps the send's scope, through the one
+            // resolver, so it pastes runnable elsewhere; the shown
+            // toast drops `--root`, so no absolute path reaches the
+            // screen.
+            let scoped = crate::answer_run::with_ops_root(argv.clone(), app.snapshot.as_ref());
+            let command = crate::answer_run::display_command(&scoped);
+            let shown = crate::answer_run::display_command(&argv);
             app.answer_inflight = None;
-            app.answer_yank = Some(command.clone());
-            toast_error(app, command);
+            app.answer_yank = Some(command);
+            app.answer_shown = Some(shown.clone());
+            toast_error(app, shown);
             Vec::new()
         }
         AnswerRunResult::Failed(kind) => {
@@ -540,7 +553,11 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
             toast_error(app, format!("answer failed: {reason}"));
             keep_failed_draft(app, &pending, &reason)
         }
-        AnswerRunResult::Ran { code, .. } => {
+        AnswerRunResult::Ran {
+            code,
+            stdout,
+            stderr,
+        } => {
             if code != 0 {
                 // A refused send keeps its words: the box text saves
                 // as the draft, and a risky refusal lands the confirm
@@ -560,12 +577,16 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                         }
                     }
                 }
+                // The toast names the command's own first error
+                // line with the exit code; the draft still saves.
+                let reason = crate::answer_run::failure_reason(&stderr, &stdout);
+                let cause = words::failure_cause(code, &reason);
                 app.answer_inflight = None;
                 if decision_has_no_project(app, &pending.reference) {
-                    return cannot_answer_here(app, &pending, &format!("exit {code}"));
+                    return cannot_answer_here(app, &pending, &cause);
                 }
-                toast_error(app, words::toast_answer_failed(code));
-                return keep_failed_draft(app, &pending, &format!("exit {code}"));
+                toast_error(app, words::toast_answer_failed(code, &reason));
+                return keep_failed_draft(app, &pending, &cause);
             }
             let message = match (pending.option, pending.discuss) {
                 (Some(number), _) => words::toast_answered_option(&pending.reference, number),
@@ -602,6 +623,9 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                     crate::answer_run::nudge_note(&pending.reference)
                 };
                 if let Some(argv) = crate::answer_run::nudge_argv(&pending.reference, &note) {
+                    // The nudge shares the answer's scope: the same
+                    // server root, through the one resolver.
+                    let argv = crate::answer_run::with_ops_root(argv, app.snapshot.as_ref());
                     effects.push(Effect::RunNudge { seq, argv });
                     // The in-flight send stays until the nudge folds:
                     // a stale nudge changes nothing, and the answer
@@ -635,15 +659,16 @@ fn decision_project(app: &App, reference: &str) -> Option<Option<String>> {
 }
 
 /// The cannot-answer refusal for a failed post on a decision with
-/// no configured project: the required sentence, the draft kept,
-/// and the ticket URL on `y`, so the maintainer can open the
+/// no configured project: the required sentence carrying the cause
+/// (the exit code and the command's first error line), the draft
+/// kept, and the ticket URL on `y`, so the maintainer can open the
 /// ticket. Never a silent failure or a missing row. The sentence
 /// wins the toast: a kept draft restores itself on the next open
 /// with `draft restored`.
 fn cannot_answer_here(app: &mut App, pending: &AnswerInflight, cause: &str) -> Vec<Effect> {
     let effects = keep_failed_draft(app, pending, cause);
     app.toast = Some(popup::Toast {
-        message: words::CANNOT_ANSWER_HERE.to_string(),
+        message: words::cannot_answer_here_cause(cause),
         error: true,
         ticks_left: popup::TOAST_ERR_TICKS,
     });
@@ -1612,6 +1637,22 @@ fn on_decision_summary(app: &App) -> bool {
     })
 }
 
+/// Whether a post is in flight for the ticket the popup shows: the
+/// chrome and the key guard read this one helper, so the two can
+/// never disagree about what still acts mid-send.
+pub(crate) fn answer_sending_for_popup(app: &App) -> bool {
+    let pop = match app.popup.as_ref() {
+        Some(pop) => pop,
+        None => return false,
+    };
+    let shown = popup::popup_item(app.snapshot.as_ref(), pop).and_then(|item| item.ref_);
+    app.answer_inflight.as_ref().is_some_and(|pending| {
+        shown
+            .as_deref()
+            .is_some_and(|reference| reference == pending.reference)
+    })
+}
+
 /// The send refusal for this screen, with its sentence: saved
 /// copies, dead servers and stale reads refuse, everything else
 /// answers. One function, so the key handler and the plain path
@@ -1623,9 +1664,7 @@ pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
     let sentence = match &refusal {
         popup::AnswerRefusal::Saved { age_s } => words::answer_refused_saved(*age_s),
         popup::AnswerRefusal::Down { age_s } => words::answer_refused_down(&words::age_old(*age_s)),
-        popup::AnswerRefusal::Stale { age_s } => {
-            words::answer_refused_stale(&words::age_old(*age_s))
-        }
+        popup::AnswerRefusal::Stale { age_s } => words::answer_refused_stale(*age_s),
     };
     Some((refusal, sentence))
 }
@@ -1672,6 +1711,9 @@ fn answer_send(
         toast_error(app, words::CANNOT_ANSWER_HERE.to_string());
         return Vec::new();
     };
+    // The send scopes to the connected server's ops root, never the
+    // TUI's own working directory; an old server sends bare.
+    let argv = crate::answer_run::with_ops_root(argv, app.snapshot.as_ref());
     let seq = app.answer_seq;
     app.answer_seq = app.answer_seq.wrapping_add(1);
     app.answer_inflight = Some(AnswerInflight {
@@ -2055,7 +2097,7 @@ fn popup_yank_ref(app: &App) -> Option<String> {
 /// discuss, own-answer) and `1`–`9` pick an option, `d`/`o` open the
 /// text boxes; `Enter` chooses (the confirm line sends through
 /// `korapy answer`, opening the full agent view on an agent popup);
-/// the risky confirm screen never sends. `y` yanks; `Esc` steps back
+/// the risky confirm screen never sends; `Esc` steps back
 /// (confirm line, box with the draft kept, help in place, closed);
 /// `q` closes; `r` refetches; `?` shows help in place with `Esc` back
 /// to the popup.
@@ -2074,6 +2116,29 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         && !app.popup.as_ref().is_some_and(|pop| pop.help_in_popup);
     if box_open {
         return update_answer_box_key(app, key);
+    }
+    // On a Decision confirm line only the send, the step back and
+    // the note key act (`Ctrl-C` still quits through the global
+    // arm): without bracketed paste a terminal leaks pasted text as
+    // keystrokes, and no stray `y`, `q` or `k` may copy, close or
+    // move from an armed confirm. Every `Enter` is debounced at the
+    // send, so nothing here can double-send. Once the post is out
+    // the note key stays quiet too: the send already ran without
+    // `--message`, so a late note would read as kept on screen
+    // while the worker never sees it.
+    let confirm_armed = on_decision_summary(app)
+        && matches!(
+            app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+            Some(popup::AnswerMode::Confirm { .. })
+                | Some(popup::AnswerMode::ConfirmTyped { .. })
+                | Some(popup::AnswerMode::ConfirmRisky { .. })
+        );
+    if confirm_armed {
+        let sending = answer_sending_for_popup(app);
+        let note_key = key == "m" && !sending;
+        if !matches!(key, "Enter" | "Esc" | "Ctrl-C") && !note_key {
+            return Vec::new();
+        }
     }
     let pop = match app.popup.as_mut() {
         Some(pop) => pop,
@@ -2186,48 +2251,54 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         }
         "Tab" => {
             pop.tab = popup::next_tab(pop.tab);
-            pop.scroll = 0;
+            // A following Peek tab opens at the tail (newest entry
+            // visible under `following`); every other tab opens at
+            // the top. The parked offset resolves at draw time, so a
+            // fetch still in flight lands on the tail too.
+            if pop.tab == popup::PopupTab::Peek
+                && crate::peek::peek_tab_following(
+                    &app.peek,
+                    app.snapshot.as_ref(),
+                    pop.agent_id.as_deref(),
+                )
+            {
+                pop.scroll = popup::TAIL_SCROLL;
+            } else {
+                pop.scroll = 0;
+            }
             return Vec::new();
         }
         "Shift-Tab" => {
             pop.tab = popup::prev_tab(pop.tab);
-            pop.scroll = 0;
+            // Same tail park as `Tab`: the two keys share the tab
+            // cycle, so they share the opening offset too.
+            if pop.tab == popup::PopupTab::Peek
+                && crate::peek::peek_tab_following(
+                    &app.peek,
+                    app.snapshot.as_ref(),
+                    pop.agent_id.as_deref(),
+                )
+            {
+                pop.scroll = popup::TAIL_SCROLL;
+            } else {
+                pop.scroll = 0;
+            }
             return Vec::new();
         }
         "y" => {
-            // On the risky confirm screen `y` yanks the exact
-            // `korapy answer ... --confirm` command to run elsewhere:
-            // the dashboard never sends `--confirm` on its own.
-            if let Some(popup::AnswerMode::ConfirmRisky {
-                option,
-                message,
-                discuss,
-                ..
-            }) = app.popup.as_ref().map(|pop| pop.answer_mode.clone())
-            {
-                let reference = app
-                    .popup
-                    .as_ref()
-                    .and_then(|pop| popup::popup_item(app.snapshot.as_ref(), pop))
-                    .and_then(|item| item.ref_.clone())
-                    .unwrap_or_default();
-                if let Some(mut argv) =
-                    crate::answer_run::answer_argv(&reference, option, message.as_deref(), discuss)
-                {
-                    argv.push("--confirm".to_string());
-                    let command = crate::answer_run::display_command(&argv);
-                    return vec![Effect::Yank(command)];
-                }
-            }
+            // `y` stays quiet on an armed confirm (the guard above
+            // already returned): it only yanks here.
             // A send that found no `korapy` on PATH showed its exact
             // command to yank instead: while that toast still shows,
-            // `y` yanks the command, not the ticket URL. A refused
-            // post on a project-less decision shows the cannot-answer
-            // words instead, and `y` yanks the ticket URL it stashed
-            // beside that toast.
+            // `y` yanks the scoped command, not the ticket URL. A
+            // refused post on a project-less decision shows the
+            // cannot-answer words instead, and `y` yanks the ticket
+            // URL it stashed beside that toast.
             if let Some(yanked) = app.answer_yank.clone() {
                 if app.toast.as_ref().is_some_and(|toast| {
-                    toast.message == yanked || toast.message == words::CANNOT_ANSWER_HERE
+                    toast.message == yanked
+                        || Some(toast.message.as_str()) == app.answer_shown.as_deref()
+                        || words::is_cannot_answer_here(&toast.message)
                 }) {
                     return vec![Effect::Yank(yanked)];
                 }
@@ -2282,6 +2353,9 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
     // Answer rows while a Decision shows its Summary: digits pick an
     // option row (`1`–`9`), `d` opens discuss, `o` the own-answer
     // box. Picking shows the confirm line; `Enter` sends from there.
+    // While a post is in flight every key that opens an input or
+    // arms a send stays quiet: the screen already says `sending...`
+    // and a second answer would be swallowed as a duplicate.
     if on_decision_summary(app)
         && app.popup.as_ref().is_some_and(|pop| {
             matches!(
@@ -2290,6 +2364,14 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             )
         })
     {
+        if answer_sending_for_popup(app)
+            && (key == "d"
+                || key == "o"
+                || key == "m"
+                || (key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return Vec::new();
+        }
         if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
             if let Some(digit) = key.chars().next() {
                 let rows = popup_answer_rows(app);
@@ -2326,7 +2408,8 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         }
         // A note rides with the pick: `m` on the confirm line opens
         // the note box, sent as the pick plus `--message`. On the
-        // rows `m` does nothing.
+        // rows `m` does nothing, and once the post is out the guard
+        // above already swallowed it.
         if key == "m" {
             if let Some(popup::AnswerMode::Confirm { number, .. }) =
                 app.popup.as_ref().map(|pop| pop.answer_mode.clone())
@@ -2364,7 +2447,11 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 }
             }
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_add(count).min(scroll_max);
+                // A parked tail resolves first, so descending
+                // from the tail stays on the tail.
+                pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                    .saturating_add(count)
+                    .min(scroll_max);
             }
             Vec::new()
         }
@@ -2382,19 +2469,28 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                 return Vec::new();
             }
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_sub(count).min(scroll_max);
+                // A parked tail resolves first, so climbing from
+                // the tail moves up one line instead of sticking
+                // on an unclamped huge offset.
+                pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                    .saturating_sub(count)
+                    .min(scroll_max);
             }
             Vec::new()
         }
         "Ctrl-d" | "PgDn" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_add(10 * count).min(scroll_max);
+                pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                    .saturating_add(10 * count)
+                    .min(scroll_max);
             }
             Vec::new()
         }
         "Ctrl-u" | "PgUp" => {
             if let Some(pop) = app.popup.as_mut() {
-                pop.scroll = pop.scroll.saturating_sub(10 * count).min(scroll_max);
+                pop.scroll = popup::resolve_scroll(pop.scroll, scroll_max)
+                    .saturating_sub(10 * count)
+                    .min(scroll_max);
             }
             Vec::new()
         }
@@ -2415,12 +2511,18 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
             // the picked row chooses (the confirm line shows), the
             // confirm line sends through `korapy answer`, the boxes
             // send their text. The risky confirm screen never sends:
-            // only `Esc` (and `y` for the command) acts there. Off
+            // only `Esc` steps back there. Off
             // the Summary tab a Decision keeps its read-only shape.
             if on_decision_summary(app) {
                 let mode = app.popup.as_ref().map(|pop| pop.answer_mode.clone());
                 match mode {
                     Some(popup::AnswerMode::Pick) => {
+                        // While a post is in flight choosing a row
+                        // would arm a second answer the send swallows
+                        // as a duplicate, so `Enter` stays quiet too.
+                        if answer_sending_for_popup(app) {
+                            return Vec::new();
+                        }
                         let rows = popup_answer_rows(app);
                         let index = app.popup.as_ref().map(|pop| pop.option_idx).unwrap_or(0);
                         match rows.get(index).copied() {
@@ -2472,7 +2574,7 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
                     Some(popup::AnswerMode::ConfirmRisky { .. }) => {
                         // The dashboard never sends `--confirm` on its
                         // own: `Enter` here sends nothing. `Esc` steps
-                        // back, `y` yanks the command to run elsewhere.
+                        // back.
                         return Vec::new();
                     }
                     Some(popup::AnswerMode::Edit { .. }) => {
@@ -2593,6 +2695,85 @@ fn peek_body_len(app: &App) -> usize {
     .len()
 }
 
+/// One Home frame build for peek keys: the laid-out body rows at the
+/// box inner width, the frame's own visible body rows, and the drawn
+/// first row for the current offset. Scroll keys clamp into these
+/// same rows the draw path paints, and the drawn anchor re-sticks to
+/// the same drawn row, so the keys, the anchor and the frame can
+/// never disagree about the body height or the row on screen. A
+/// hidden peek reads zero rows.
+struct HomePeekNumbers {
+    /// Laid-out body rows the frame windows (title excluded).
+    body_len: usize,
+    /// Body rows the pane shows (title excluded).
+    visible: usize,
+    /// Box inner width the rows lay out at.
+    width: usize,
+    /// Newest entry's head row, for the one-row pin.
+    head: Option<usize>,
+    /// The laid-out body rows themselves, for the post-motion window.
+    rows: Vec<Vec<crate::table::CellSeg>>,
+}
+
+fn home_peek_numbers(app: &App) -> HomePeekNumbers {
+    let width = app.home.view_width.min(u16::MAX as usize) as u16;
+    let height = app.home.view_height.min(u16::MAX as usize) as u16;
+    // The scroll math windows the same inner-width rows the draw
+    // path paints, so the offset clamps into the rows it shows. The
+    // rows lay out whether the pane is open or not (like the laid-out
+    // length they replace): a closed pane keeps the offset inside
+    // the document until the pane draws.
+    let peek_width = (width as usize).saturating_sub(crate::home::PEEK_BOX_CHROME);
+    let peek = peek::render_full_rows(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+    let peek_head = peek::newest_head(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+    let coloured = app.coloured();
+    let visible = crate::home::home_frame_with_scroll(
+        &app.home,
+        app.snapshot.as_ref(),
+        app.selected.as_deref(),
+        app.footer_age().unwrap_or(0),
+        crate::render::Outage::of(&app.footer, crate::render::cold_info(app)),
+        width,
+        height,
+        app.ascii,
+        &peek,
+        peek_head,
+        app.peek.scroll,
+        &app.search.query,
+        coloured,
+    )
+    .peek_visible;
+    let rows = if peek.is_empty() {
+        Vec::new()
+    } else {
+        peek[1..].to_vec()
+    };
+    HomePeekNumbers {
+        body_len: rows.len(),
+        visible,
+        width: peek_width,
+        head: peek_head,
+        rows,
+    }
+}
+
+/// Re-stick the drawn anchor after a Home peek scroll motion: the
+/// entry under the row the frame actually shows first for the new
+/// offset, windowed through the same rows the motion clamped into.
+/// The refresh then anchors the entry on screen instead of the raw
+/// offset, whatever the window adjustments did to it.
+fn restick_drawn(app: &mut App, numbers: &HomePeekNumbers) {
+    let window = peek::AnchorWindow {
+        rows: &numbers.rows,
+        head: numbers.head,
+        scroll: app.peek.scroll,
+        visible: numbers.visible,
+    };
+    app.peek.drawn = app.peek.doc.as_ref().and_then(|doc| {
+        peek::anchor_after_scroll(doc, numbers.width, app.ascii, app.peek.fresh, &window)
+    });
+}
+
 /// The peek body rows the current surface shows (title excluded):
 /// the agent view's rows under its header, else the Home frame's own
 /// number. Scroll keys never change the layout, so the pre-mutation
@@ -2603,25 +2784,7 @@ fn peek_visible_body(app: &App) -> usize {
     if app.screen == Screen::Agent {
         return crate::render::agent_peek_visible(app, app.home.view_height.max(1));
     }
-    let width = app.home.view_width.min(u16::MAX as usize) as u16;
-    let height = app.home.view_height.min(u16::MAX as usize) as u16;
-    let peek = crate::render::peek_rows(app, width as usize, app.ascii);
-    let coloured = app.coloured();
-    crate::home::home_frame_with_scroll(
-        &app.home,
-        app.snapshot.as_ref(),
-        app.selected.as_deref(),
-        app.footer_age().unwrap_or(0),
-        crate::render::Outage::of(&app.footer, crate::render::cold_info(app)),
-        width,
-        height,
-        app.ascii,
-        &peek,
-        app.peek.scroll,
-        &app.search.query,
-        coloured,
-    )
-    .peek_visible
+    home_peek_numbers(app).visible
 }
 
 /// The peek pane's current rows for the Home focus probe: the same
@@ -2897,9 +3060,18 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         // a retarget fetch landing after it still reaches the new
         // tail, and move the shown pane at once. The peek-focus arm
         // below re-applies the same tail, idempotently.
-        let visible = peek_visible_body(app);
-        let body_len = peek_body_len(app);
-        peek::goto_tail(&mut app.peek, body_len, visible);
+        if app.screen == Screen::Agent {
+            let visible = peek_visible_body(app);
+            let body_len = peek_body_len(app);
+            peek::goto_tail(&mut app.peek, body_len, visible);
+        } else {
+            // One frame build feeds the clamp and the anchor
+            // together, so the tail the keys park on and the entry
+            // the refresh anchors can never disagree.
+            let numbers = home_peek_numbers(app);
+            peek::goto_tail(&mut app.peek, numbers.body_len, numbers.visible);
+            restick_drawn(app, &numbers);
+        }
     }
     // T3: movement keys scroll the peek pane while it holds focus
     // (design 1.1, key map section 3). A count rides along with its
@@ -2909,22 +3081,67 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
     // number the draw path windows), so `G` parks exactly on the
     // end and one `k` moves one line.
     if app.home.focus == Pane::Peek && action.is_some_and(peek::is_scroll_action) {
-        let visible = peek_visible_body(app);
-        let body_len = peek_body_len(app);
+        if app.screen == Screen::Agent {
+            let visible = peek_visible_body(app);
+            let body_len = peek_body_len(app);
+            match (action.unwrap(), count) {
+                (Action::MoveUp, Some(n)) => {
+                    // A counted climb (`5k`) pauses like a plain `k`:
+                    // the reader is leaving the live tail.
+                    peek::pause_for_up_scroll(&mut app.peek);
+                    peek::scroll_by(&mut app.peek, -(n as i64), body_len, visible);
+                    return Vec::new();
+                }
+                (Action::MoveDown, Some(n)) => {
+                    peek::scroll_by(&mut app.peek, n as i64, body_len, visible);
+                    return Vec::new();
+                }
+                // Scroll motions never retarget: no re-follow comparison.
+                (other, _) => {
+                    return peek::on_action(&mut app.peek, other, None, body_len, visible);
+                }
+            }
+        }
+        // One frame build feeds the clamp and the anchor together,
+        // so the row the keys move to and the entry the refresh
+        // anchors can never disagree.
+        let numbers = home_peek_numbers(app);
         match (action.unwrap(), count) {
             (Action::MoveUp, Some(n)) => {
                 // A counted climb (`5k`) pauses like a plain `k`: the
                 // reader is leaving the live tail.
                 peek::pause_for_up_scroll(&mut app.peek);
-                peek::scroll_by(&mut app.peek, -(n as i64), body_len, visible);
+                peek::scroll_by(
+                    &mut app.peek,
+                    -(n as i64),
+                    numbers.body_len,
+                    numbers.visible,
+                );
+                restick_drawn(app, &numbers);
                 return Vec::new();
             }
             (Action::MoveDown, Some(n)) => {
-                peek::scroll_by(&mut app.peek, n as i64, body_len, visible);
+                peek::scroll_by(&mut app.peek, n as i64, numbers.body_len, numbers.visible);
+                restick_drawn(app, &numbers);
                 return Vec::new();
             }
             // Scroll motions never retarget: no re-follow comparison.
-            (other, _) => return peek::on_action(&mut app.peek, other, None, body_len, visible),
+            // A re-pin keeps the reader's place and its anchor; every
+            // motion that moves the offset re-sticks the anchor to
+            // the row the frame actually shows.
+            (other, _) => {
+                let out = peek::on_action(
+                    &mut app.peek,
+                    other,
+                    None,
+                    numbers.body_len,
+                    numbers.visible,
+                );
+                if !matches!(other, Action::PeekFollow) {
+                    restick_drawn(app, &numbers);
+                }
+                return out;
+            }
         }
     }
     // The Home focus probe sizes these lines; rendering them once per
@@ -4112,6 +4329,66 @@ mod tests {
     }
 
     #[test]
+    fn tab_onto_a_following_peek_parks_the_tail() {
+        // Ticket 1790: a following Peek tab opens at the tail (the
+        // newest entry visible under `following`), never the oldest
+        // entry, and a late fetch lands on the tail too. A paused
+        // pane still opens at the top, and leaving Peek parks the
+        // top again.
+        let mut app = app_with_snapshot();
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Agent,
+            tab: popup::PopupTab::Log,
+            agent_id: Some("agent-a9".to_string()),
+            ..Default::default()
+        });
+        app.peek.following = true;
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Peek)
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(popup::TAIL_SCROLL),
+            "a following Peek tab parks the tail offset"
+        );
+        // Climbing from the park spends it: the reader moves up one
+        // line instead of sticking on the huge offset.
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_ne!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(popup::TAIL_SCROLL),
+            "a climb spends the parked tail"
+        );
+        // Leaving Peek parks the top again.
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Summary)
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(0),
+            "leaving Peek resets to the top"
+        );
+        // A paused pane opens at the top: its title reads held, so
+        // the tail would contradict it.
+        app.peek.following = false;
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(press(&mut app, "Tab"), Vec::new());
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.tab),
+            Some(popup::PopupTab::Peek)
+        );
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(0),
+            "a paused Peek tab opens at the top"
+        );
+    }
+
+    #[test]
     fn l_opens_the_popup_straight_on_the_log_tab() {
         // `L` opens the same target `Enter` would, with the Log tab
         // active; inside the popup `L` jumps back to Log from any
@@ -4541,6 +4818,123 @@ mod tests {
     }
 
     #[test]
+    fn confirm_modes_ignore_stray_keys() {
+        // Without bracketed paste a terminal leaks pasted text as
+        // keystrokes: on an armed confirm only the send, the step
+        // back and the note key may act (`Ctrl-C` still quits), so
+        // no stray `y`, `q` or `k` copies, closes or moves.
+        use crate::model::{DecisionOption, NeedsYouItem, Section};
+        let mut app = app_with_snapshot();
+        app.snapshot = Some(crate::model::Snapshot {
+            needs_you: Some(Section::Data(crate::model::NeedsYou {
+                items: vec![NeedsYouItem {
+                    kind: Some("decision".to_string()),
+                    ref_: Some("repo-a#38".to_string()),
+                    link: Some("#/t/repo-a/38".to_string()),
+                    options: vec![
+                        DecisionOption {
+                            number: Some(1),
+                            text: Some("ship it".to_string()),
+                            recommended: Some(false),
+                        },
+                        DecisionOption {
+                            number: Some(2),
+                            text: Some("hold it".to_string()),
+                            recommended: Some(true),
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let _ = press(&mut app, "Enter");
+        assert!(app.popup.is_some(), "Enter opens the popup");
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let confirm = |app: &App| app.popup.as_ref().map(|pop| pop.answer_mode.clone());
+        assert_eq!(
+            confirm(&app),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: None
+            }),
+            "the digit arms the confirm"
+        );
+        // `y` copies nothing, `q` closes nothing, `k`/`j` move
+        // nothing, and neither refetch, help, digits nor the boxes
+        // answer a pasted fragment.
+        for stray in ["y", "Y", "q", "k", "j", "r", "?", "L", "2", "d", "o", "Tab"] {
+            assert_eq!(
+                press(&mut app, stray),
+                Vec::new(),
+                "{stray:?} stays quiet on the confirm"
+            );
+        }
+        assert!(app.popup.is_some(), "no stray key closed the popup");
+        assert_eq!(
+            confirm(&app),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: None
+            })
+        );
+        assert!(
+            app.popup.as_ref().is_none_or(|pop| !pop.help_in_popup),
+            "no stray key opened help"
+        );
+        // The note key still opens the note box, and `Esc` still
+        // steps back to the rows.
+        assert_eq!(press(&mut app, "m"), Vec::new());
+        assert!(matches!(
+            confirm(&app),
+            Some(popup::AnswerMode::Edit { .. })
+        ));
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(
+            confirm(&app),
+            Some(popup::AnswerMode::Confirm {
+                number: 1,
+                note: None
+            })
+        );
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(confirm(&app), Some(popup::AnswerMode::Pick));
+        // The typed confirm swallows strays the same way, while
+        // `Enter` still sends. Opening the box loads the draft and
+        // typing saves it, so only the mode is pinned here.
+        let _ = press(&mut app, "o");
+        assert!(matches!(
+            confirm(&app),
+            Some(popup::AnswerMode::Edit { .. })
+        ));
+        let _ = press(&mut app, "h");
+        let _ = press(&mut app, "i");
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert!(matches!(
+            confirm(&app),
+            Some(popup::AnswerMode::ConfirmTyped { .. })
+        ));
+        for stray in ["y", "q", "k", "m"] {
+            assert_eq!(
+                press(&mut app, stray),
+                Vec::new(),
+                "{stray:?} stays quiet on the typed confirm"
+            );
+        }
+        assert!(matches!(
+            confirm(&app),
+            Some(popup::AnswerMode::ConfirmTyped { .. })
+        ));
+        assert!(
+            press(&mut app, "Enter")
+                .iter()
+                .any(|effect| matches!(effect, Effect::RunAnswer { .. })),
+            "Enter still sends the typed text"
+        );
+    }
+
+    #[test]
     fn popup_follows_the_identity_after_a_reorder() {
         // Two decisions listed: the popup opens on cursor 0, then a
         // refetch swaps the rows. The answer rows, the digit pick
@@ -4752,12 +5146,14 @@ mod tests {
     }
 
     fn answer_done_code(seq: u64, code: i32) -> Event {
+        // A silent refusal: no output lines, so the toast keeps the
+        // bare exit code. Tests with a reason build their own event.
         Event::AnswerDone {
             seq,
             result: AnswerRunResult::Ran {
                 code,
                 stdout: String::new(),
-                stderr: format!("exit {code}"),
+                stderr: String::new(),
             },
         }
     }
@@ -4889,12 +5285,15 @@ mod tests {
     }
 
     #[test]
-    fn y_yanks_the_shown_command_when_korapy_is_missing() {
-        // No `korapy` on PATH shows the exact command so the
-        // maintainer can yank it: `y` yanks that command, not the
-        // ticket URL. A newer toast retires the command and `y`
-        // falls back to the URL.
+    fn missing_korapy_yanks_the_scoped_command() {
+        // With the server's ops root known, `y` yanks the same
+        // `--root` the send carried, so it pastes runnable
+        // elsewhere; the toast drops `--root`, so no absolute path
+        // reaches the screen. The failed send stays on the armed
+        // confirm, so `y` and `q` stay quiet there and `y` yanks
+        // once `Esc` steps back to the rows.
         let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        set_ops_root(&mut app, "/srv/ops");
         assert_eq!(press(&mut app, "1"), Vec::new());
         assert!(press(&mut app, "Enter")
             .iter()
@@ -4910,9 +5309,99 @@ mod tests {
             Vec::new()
         );
         assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("korapy answer repo-a#38 1")
+        );
+        assert_eq!(press(&mut app, "y"), Vec::new(), "`y` stays quiet");
+        assert_eq!(press(&mut app, "q"), Vec::new(), "`q` stays quiet");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "korapy answer repo-a#38 1 --root=/srv/ops".to_string()
+            )],
+            "`y` on the rows yanks the scoped command"
+        );
+    }
+
+    #[test]
+    fn missing_korapy_toast_carries_no_absolute_path() {
+        // The send scopes to the server's ops root, but the toast
+        // names the bare command: no `--root`, no absolute path,
+        // while the yank keeps the full scoped command.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        set_ops_root(&mut app, "/srv/old/ops");
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Failed(std::io::ErrorKind::NotFound),
+                }
+            ),
+            Vec::new()
+        );
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|toast| toast.message.clone())
+            .unwrap_or_default();
+        assert!(
+            !toast.contains("--root") && !toast.contains('/'),
+            "no scope or absolute path reaches the screen, got {toast:?}"
+        );
+        assert_eq!(press(&mut app, "y"), Vec::new(), "`y` stays quiet");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "korapy answer repo-a#38 1 --root=/srv/old/ops".to_string()
+            )],
+            "`y` on the rows still yanks the full scoped command"
+        );
+    }
+
+    #[test]
+    fn failed_send_leaves_the_confirm_armed_and_quiet() {
+        // No `korapy` on PATH shows the exact command on the armed
+        // confirm so it reads on screen: `y` and `q` stay quiet
+        // there, `Esc` steps back, and `y` on the rows yanks the
+        // shown command. A newer toast retires the command and `y`
+        // on the rows falls back to the URL.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Failed(std::io::ErrorKind::NotFound),
+                }
+            ),
+            Vec::new()
+        );
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Confirm { .. })
+            ),
+            "the failed send stays on the confirm"
+        );
+        assert_eq!(press(&mut app, "y"), Vec::new(), "`y` stays quiet");
+        assert_eq!(press(&mut app, "q"), Vec::new(), "`q` stays quiet");
+        assert!(app.popup.is_some(), "no stray key closed the popup");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(
             press(&mut app, "y"),
             vec![Effect::Yank("korapy answer repo-a#38 1".to_string())],
-            "`y` yanks the shown command, not the ticket URL"
+            "`y` on the rows yanks the shown command"
         );
         // A newer toast retires the command: `y` yanks the URL.
         app.toast = Some(popup::Toast {
@@ -4927,6 +5416,117 @@ mod tests {
             )],
             "a replaced toast falls back to the ticket URL"
         );
+    }
+
+    #[test]
+    fn note_key_stays_quiet_while_a_send_is_in_flight() {
+        // `Enter` on the confirm starts the post without `--message`;
+        // `m` while it is out opens nothing, types nothing and sends
+        // nothing: a late note would read as kept on screen while
+        // the worker never sees it. `Enter` stays debounced to the
+        // same send.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let sent = press(&mut app, "Enter");
+        let argv = sent
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::RunAnswer { argv, .. } => Some(argv.clone()),
+                _ => None,
+            })
+            .expect("Enter sends the picked option");
+        assert!(
+            !argv.iter().any(|arg| arg == "--message"),
+            "no note rides the send, got {argv:?}"
+        );
+        assert!(
+            app.answer_inflight.is_some(),
+            "the post is in flight while the worker runs"
+        );
+        assert_eq!(
+            press(&mut app, "m"),
+            Vec::new(),
+            "`m` opens no note box mid-flight"
+        );
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Confirm { .. })
+            ),
+            "the confirm stays armed, no box opened"
+        );
+        for stray in ["h", "i", "y", "q"] {
+            assert_eq!(
+                press(&mut app, stray),
+                Vec::new(),
+                "{stray:?} stays quiet mid-flight"
+            );
+        }
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Confirm { .. })
+            ),
+            "no stray key left the armed confirm"
+        );
+        assert_eq!(
+            press(&mut app, "Enter"),
+            Vec::new(),
+            "Enter mid-flight is the same send, not a second"
+        );
+    }
+
+    #[test]
+    fn second_answer_stays_quiet_while_a_send_is_in_flight() {
+        // `Esc` mid-flight steps back to the rows, but the post is
+        // still out: `o`, `d`, a digit, `m` and `Enter` must open
+        // and arm nothing, or the second answer is swallowed as a
+        // duplicate of the first with no draft kept.
+        let mut app = decision_popup(
+            vec![(1, "ship it", false), (2, "hold it", true)],
+            vec![],
+            false,
+        );
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let sent = press(&mut app, "Enter");
+        assert!(
+            sent.iter()
+                .any(|effect| matches!(effect, Effect::RunAnswer { .. })),
+            "Enter sends the picked option, got {sent:?}"
+        );
+        assert!(
+            app.answer_inflight.is_some(),
+            "the post is in flight while the worker runs"
+        );
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Pick)
+            ),
+            "Esc steps back to the rows"
+        );
+        for key in ["o", "d", "2", "m", "Enter"] {
+            assert_eq!(
+                press(&mut app, key),
+                Vec::new(),
+                "{key:?} starts no second answer mid-flight"
+            );
+        }
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::Pick)
+            ),
+            "the rows never armed a confirm mid-flight"
+        );
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|pop| pop.answer_text.is_empty()),
+            "no box collected words mid-flight"
+        );
+        assert!(app.popup.is_some(), "no key closed the popup");
     }
 
     #[test]
@@ -5007,8 +5607,8 @@ mod tests {
     #[test]
     fn risky_ticket_shows_the_confirm_screen_and_never_sends() {
         // A `security` label shows the confirm screen printing why
-        // instead of building a send. `Enter` sends nothing, `y`
-        // yanks the exact `--confirm` command, `Esc` steps back.
+        // instead of building a send. `Enter` sends nothing, stray
+        // keys (`y`, `q`) stay quiet, `Esc` steps back.
         let mut app = decision_popup(vec![(1, "ship it", true)], vec!["security"], false);
         assert_eq!(press(&mut app, "1"), Vec::new());
         assert!(
@@ -5020,12 +5620,14 @@ mod tests {
         );
         assert_eq!(press(&mut app, "Enter"), Vec::new(), "Enter never sends");
         assert!(app.answer_inflight.is_none());
-        assert_eq!(
-            press(&mut app, "y"),
-            vec![Effect::Yank(
-                "korapy answer repo-a#38 1 --confirm".to_string()
-            )],
-            "`y` yanks the command to run elsewhere"
+        assert_eq!(press(&mut app, "y"), Vec::new(), "`y` stays quiet");
+        assert_eq!(press(&mut app, "q"), Vec::new(), "`q` stays quiet");
+        assert!(
+            matches!(
+                app.popup.as_ref().map(|pop| pop.answer_mode.clone()),
+                Some(popup::AnswerMode::ConfirmRisky { .. })
+            ),
+            "no stray key left the screen"
         );
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert_eq!(
@@ -5377,9 +5979,10 @@ mod tests {
     #[test]
     fn refused_post_with_no_project_names_the_ticket_and_keeps_the_draft() {
         // A decision whose repo has no configured project: a
-        // refused post reads the cannot-answer sentence (never a
-        // bare code), keeps the draft with its cause, and `y`
-        // copies the ticket URL while that sentence shows.
+        // refused post reads the cannot-answer sentence carrying
+        // the exit code (never a bare code and never silent), keeps
+        // the draft with its cause, and `y` copies the ticket URL
+        // while that sentence shows.
         let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
         if let Some(crate::model::Section::Data(needs)) =
             app.snapshot.as_mut().and_then(|doc| doc.needs_you.as_mut())
@@ -5413,15 +6016,30 @@ mod tests {
         );
         assert_eq!(
             app.toast.as_ref().map(|toast| toast.message.as_str()),
-            Some(words::CANNOT_ANSWER_HERE),
-            "the refusal reads the sentence, never the code"
+            Some("cannot answer from here (exit 4): open the ticket"),
+            "the refusal reads the sentence with the code"
+        );
+        assert_eq!(
+            press(&mut app, "y"),
+            Vec::new(),
+            "`y` stays quiet on the refused confirm"
+        );
+        // Stepping back re-saves the kept draft, like leaving the
+        // box did; `y` on the rows then copies the ticket URL.
+        assert_eq!(
+            press(&mut app, "Esc"),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "x".to_string(),
+            }]
         );
         assert_eq!(
             press(&mut app, "y"),
             vec![Effect::Yank(
                 "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
             )],
-            "`y` copies the ticket URL while the sentence shows"
+            "`y` on the rows copies the ticket URL while the sentence shows"
         );
         // An option-only refusal on the same ticket reads the
         // sentence too, with no draft to keep.
@@ -5446,7 +6064,107 @@ mod tests {
         );
         assert_eq!(
             bare.toast.as_ref().map(|toast| toast.message.as_str()),
-            Some(words::CANNOT_ANSWER_HERE)
+            Some("cannot answer from here (exit 4): open the ticket")
+        );
+    }
+
+    #[test]
+    fn refused_post_with_no_project_names_a_hostile_cause() {
+        // A decision whose repo has no configured project, refused
+        // with hostile error text (escapes, an override, an absolute
+        // path, a long run): the toast stays one clean line naming
+        // the exit code and the reason's basename, the draft keeps
+        // the typed words, and `y` on the rows copies the ticket
+        // URL once `Esc` steps back from the refused confirm.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        if let Some(crate::model::Section::Data(needs)) =
+            app.snapshot.as_mut().and_then(|doc| doc.needs_you.as_mut())
+        {
+            for item in &mut needs.items {
+                item.project = None;
+            }
+        }
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert!(press(&mut app, "x")
+            .iter()
+            .any(|effect| matches!(effect, Effect::DraftSave { .. })));
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        let hostile = format!(
+            "\u{1b}]0;evil gnp.exe\u{7} at /tmp/evil/ops/korapy.toml {}\u{202e}tail\n",
+            "x".repeat(300)
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Ran {
+                        code: 4,
+                        stdout: String::new(),
+                        stderr: hostile,
+                    },
+                }
+            ),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "x".to_string(),
+            }],
+            "the refused typed send keeps its draft"
+        );
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|toast| toast.message.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.starts_with("cannot answer from here (exit 4: "),
+            "the sentence carries the code and the reason, got {toast:?}"
+        );
+        assert!(
+            toast.ends_with("): open the ticket"),
+            "the sentence still names the ticket, got {toast:?}"
+        );
+        assert!(
+            toast.contains("korapy.toml") && !toast.contains("/tmp/evil"),
+            "the reason reads the basename, got {toast:?}"
+        );
+        for banned in ['\u{1b}', '\u{7}', '\u{202e}', '\n', '\r', '\t'] {
+            assert!(
+                !toast.contains(banned),
+                "no control byte reaches the screen, got {toast:?}"
+            );
+        }
+        assert_eq!(
+            press(&mut app, "y"),
+            Vec::new(),
+            "`y` stays quiet on the refused confirm"
+        );
+        // Stepping back re-saves the kept draft; `y` on the rows
+        // then copies the ticket URL while the sentence shows.
+        assert_eq!(
+            press(&mut app, "Esc"),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "x".to_string(),
+            }]
+        );
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
+            )],
+            "`y` on the rows copies the ticket URL while the sentence shows"
         );
     }
 
@@ -5574,6 +6292,193 @@ mod tests {
         assert_eq!(
             missed.toast.as_ref().map(|toast| toast.message.as_str()),
             Some(words::POSTED_NEXT_PASS)
+        );
+    }
+
+    /// The connected server's ops root, for one send test: the
+    /// snapshot names it, so the argv must scope to it.
+    fn set_ops_root(app: &mut App, root: &str) {
+        app.snapshot.as_mut().unwrap().fleet_header = Some(crate::model::FleetHeader {
+            ops_root: Some(root.to_string()),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn sends_carry_the_servers_ops_root() {
+        // The answer and the nudge share the one resolver: both
+        // scope to the snapshot's ops root instead of the TUI's
+        // working directory.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], true);
+        set_ops_root(&mut app, "/srv/ops");
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let effects = press(&mut app, "Enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RunAnswer { argv, .. } if argv.last().is_some_and(|last| last == "--root=/srv/ops")
+            )),
+            "the answer scopes to the server root, got {effects:?}"
+        );
+        let effects = update(&mut app, answer_done_ok(0));
+        assert!(
+            effects.iter().any(|effect| match effect {
+                Effect::RunNudge { argv, .. } => argv.contains(&"--root=/srv/ops".to_string()),
+                _ => false,
+            }),
+            "the nudge scopes to the server root too, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn old_servers_leave_the_send_on_the_working_directory() {
+        // No ops root in the snapshot (an old server): both argv
+        // stay bare, so the working directory decides, as today.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], true);
+        assert!(app
+            .snapshot
+            .as_ref()
+            .and_then(|doc| doc.fleet_header.as_ref())
+            .is_none());
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        let effects = press(&mut app, "Enter");
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RunAnswer { argv, .. } if !argv.iter().any(|word| word.starts_with("--root"))
+            )),
+            "an old server sends bare, got {effects:?}"
+        );
+        let effects = update(&mut app, answer_done_ok(0));
+        assert!(
+            effects.iter().any(|effect| match effect {
+                Effect::RunNudge { argv, .. } =>
+                    !argv.iter().any(|word| word.starts_with("--root")),
+                _ => false,
+            }),
+            "an old server nudges bare too, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn refused_option_send_toasts_the_commands_reason() {
+        // Exit 3 with an error line: the toast names the reason and
+        // keeps the exit code. An option-only failure has no words
+        // to keep, so nothing saves.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Ran {
+                        code: 3,
+                        stdout: String::new(),
+                        stderr: "korapy: tracker unreachable\n".to_string(),
+                    },
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("answer failed: exit 3: korapy: tracker unreachable")
+        );
+    }
+
+    #[test]
+    fn refused_typed_send_toasts_its_reason_and_keeps_the_draft() {
+        // Exit 4 with the ops-root message: the toast names the
+        // reason with the exit code, and the typed words save as
+        // the draft, so the next open restores them.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftLoaded {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                    text: Some("hold on".to_string()),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Ran {
+                        code: 4,
+                        stdout: String::new(),
+                        stderr:
+                            "korapy answer needs an ops root (korapy.toml): no korapy.toml upward\n"
+                                .to_string(),
+                    },
+                }
+            ),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "hold on".to_string(),
+            }]
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("failed, draft kept (exit 4: korapy answer needs an ops root (korapy.toml): no korapy.toml upward)")
+        );
+    }
+
+    #[test]
+    fn refused_send_never_shows_absolute_paths() {
+        // The --root refusal names the path on stderr: the toast
+        // reads its basename, never the absolute path.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Ran {
+                        code: 4,
+                        stdout: String::new(),
+                        stderr: "korapy: no korapy.toml in --root /srv/old/ops\n".to_string(),
+                    },
+                }
+            ),
+            Vec::new()
+        );
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|toast| toast.message.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.contains("no korapy.toml in --root ops"),
+            "the toast reads the basename, got {toast:?}"
+        );
+        assert!(
+            !toast.contains("/srv/old/ops"),
+            "no absolute path reaches the screen, got {toast:?}"
         );
     }
 
@@ -7351,6 +8256,407 @@ mod tests {
         assert!(app.peek.following, "`G` follows again away from Peek");
     }
 
+    /// Sixty one-line entries plus one multi-row tool result as the
+    /// newest, then the refresh that collapses it to head plus count
+    /// and appends arrivals: the serve shape of a real stream, long
+    /// enough that the Home peek at 120x40 windows into it.
+    fn collapse_pair(arrivals: usize) -> (crate::model::PeekDoc, crate::model::PeekDoc) {
+        use crate::model::{PeekDoc, PeekLine};
+        let says = |at: String, n: usize| PeekLine {
+            at,
+            kind: String::new(),
+            text: format!("entry {n}"),
+            head: true,
+        };
+        let elbows = |at: String, text: String, head: bool| PeekLine {
+            at,
+            kind: "bash".to_string(),
+            text,
+            head,
+        };
+        let mut old_lines: Vec<PeekLine> = (0..60)
+            .map(|n| says(format!("19:{:02}:{:02}", 40 + n / 60, n % 60), n))
+            .collect();
+        old_lines.push(elbows(
+            "19:41:00".to_string(),
+            "make check 2>&1 | tail -25".to_string(),
+            true,
+        ));
+        for n in 0..8 {
+            old_lines.push(elbows(
+                "19:41:00".to_string(),
+                format!("check output line {n}"),
+                false,
+            ));
+        }
+        let mut new_lines: Vec<PeekLine> = (0..60)
+            .map(|n| says(format!("19:{:02}:{:02}", 40 + n / 60, n % 60), n))
+            .collect();
+        new_lines.push(elbows(
+            "19:41:00".to_string(),
+            "make check 2>&1 | tail -25".to_string(),
+            true,
+        ));
+        new_lines.push(elbows(
+            "19:41:00".to_string(),
+            "+8 lines".to_string(),
+            false,
+        ));
+        for n in 0..arrivals {
+            new_lines.push(says(format!("19:42:{n:02}"), 60 + n));
+        }
+        let doc = |lines| PeekDoc {
+            state: "ready".to_string(),
+            lines,
+            truncated: false,
+        };
+        (doc(old_lines), doc(new_lines))
+    }
+
+    /// A running agent under an open Home peek pane at 120x40 with
+    /// the pane's target shown: the rig the paused-peek interaction
+    /// tests drive through the production key dispatch.
+    fn paused_peek_app(old: crate::model::PeekDoc) -> App {
+        use crate::layout::Pane;
+        let mut app = app_with_snapshot();
+        app.home.view_width = 120;
+        app.home.view_height = 40;
+        app.home.focus = Pane::Peek;
+        app.snapshot = Some(snapshot_with_agent("agent-a9", "repo-a", 41, "worker"));
+        app.peek.open = true;
+        app.peek.shown = Some(peek_target());
+        app.peek.doc = Some(old);
+        app
+    }
+
+    /// The drawn Home peek body row texts at 120x40, in order.
+    fn home_peek_texts(app: &App) -> Vec<String> {
+        use crate::home::{LineRole, TableTag};
+        let peek_width = 120usize.saturating_sub(crate::home::PEEK_BOX_CHROME);
+        let peek =
+            crate::peek::render_full_rows(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+        let head =
+            crate::peek::newest_head(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+        let frame = crate::home::home_frame_with_scroll(
+            &app.home,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            app.ascii,
+            &peek,
+            head,
+            app.peek.scroll,
+            "",
+            app.coloured(),
+        );
+        frame
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .filter(|half| {
+                matches!(half.table, TableTag::Peek) && matches!(half.role, LineRole::Row)
+            })
+            .map(|half| half.text.clone())
+            .collect()
+    }
+
+    /// The first drawn peek row carrying a time and a kind: the
+    /// first visible head, never a continuation line. The box edges
+    /// ride along in the row text, so the match reads past them.
+    fn first_peek_head(app: &App) -> Option<String> {
+        first_head_in(home_peek_texts(app))
+    }
+
+    /// The first row carrying a time and a kind among drawn peek
+    /// texts: the first visible head on any surface, never a
+    /// continuation line. Box edges ride along in Home texts, so the
+    /// match reads past them.
+    fn first_head_in(texts: Vec<String>) -> Option<String> {
+        texts.into_iter().find(|text| {
+            let content = text.trim_start_matches(['\u{2502}', '|', ' ']);
+            content.get(2..3) == Some(":") && content.get(5..6) == Some(":")
+        })
+    }
+
+    /// The Agents screen peek body row texts at 120x40, in order: the
+    /// real table frame, so the taller pane windows like the screen
+    /// does. The peek title opens the section and the hint closes the
+    /// frame, so the body reads between them.
+    fn agents_peek_texts(app: &App) -> Vec<String> {
+        let frame = crate::agents_view::agents_frame(
+            crate::agents_view::SortKey::Running,
+            false,
+            true,
+            app.snapshot.as_ref(),
+            app.selected.as_deref(),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            1,
+            app.ascii,
+            false,
+            String::new(),
+            "",
+            &app.peek,
+            false,
+        );
+        let title = frame.lines.iter().position(|line| line.contains("Peek: "));
+        match title {
+            Some(at) => frame.lines[at + 1..frame.lines.len().saturating_sub(1)].to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The popup Peek tab body row texts in draw order: the exact
+    /// content builder the popup draws (box inner width, unfolded),
+    /// from its top, like `pop.scroll = 0` shows.
+    fn popup_peek_texts(app: &App) -> Vec<String> {
+        let wrap_w = crate::popup::popup_width(120).saturating_sub(2).max(1);
+        crate::peek::render_following_rows(
+            &app.peek,
+            app.snapshot.as_ref(),
+            wrap_w,
+            app.ascii,
+            false,
+            false,
+        )
+        .into_iter()
+        .map(|row| crate::peek::row_text(&row))
+        .collect()
+    }
+
+    #[test]
+    fn g_then_one_k_then_arrival_holds_the_first_visible_head() {
+        // `G`, then ONE `k`, then one multi-row arrival that
+        // collapses the previous newest entry. The raw offset names
+        // a row the frame never drew (the single row below pins the
+        // tail shut, and the box skips the separator the window
+        // opened on), so the refresh must anchor the drawn entry:
+        // the first visible head never moves.
+        let (old, new) = collapse_pair(1);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(app.peek.following, "`G` follows the tail");
+        let parked = app.peek.scroll;
+        assert!(parked > 0, "the tail window sits below the top");
+        assert!(app.peek.drawn.is_some(), "`G` re-sticks the drawn anchor");
+        assert!(
+            !home_peek_texts(&app)[0].contains("entry 0"),
+            "the window scrolled past the oldest entry"
+        );
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses");
+        assert_eq!(app.peek.scroll, parked - 1, "one `k` moves one row");
+        assert!(app.peek.drawn.is_some(), "`k` re-sticks the drawn anchor");
+        let head0 = first_peek_head(&app).expect("a head on screen");
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.fresh, 1, "the one arrival marks new");
+        assert!(app.peek.drawn.is_some(), "the refresh rebuilds the anchor");
+        let head1 = first_peek_head(&app).expect("a head on screen");
+        assert_eq!(head0, head1, "the held entry stays under the cursor");
+        // The arrival waits two rows below the held window (its rule
+        // and its head): a paused pane never jumps to the tail.
+        // Following again lands on the arrival; reaching the tail
+        // spends its mark, like every scroll.
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        let texts = home_peek_texts(&app);
+        assert!(
+            texts.last().is_some_and(|last| last.contains("entry 60")),
+            "the newest entry shows, got {texts:?}"
+        );
+    }
+
+    fn following_arrivals_track_the_tail(arrivals: usize) {
+        // `G`, then arrivals in one refresh while following: the pane
+        // tracks the tail, so the newest entry is visible, nothing
+        // hides below, and the title still reads following.
+        let (old, new) = collapse_pair(arrivals);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert!(app.peek.following, "`G` follows the tail");
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert!(app.peek.following, "the refresh keeps following the tail");
+        assert_eq!(
+            app.peek.scroll,
+            crate::popup::TAIL_SCROLL,
+            "a following refresh parks the tail offset"
+        );
+        assert!(
+            app.peek.drawn.is_none(),
+            "a following refresh drops the anchor"
+        );
+        assert_eq!(app.peek.fresh, arrivals, "the arrivals mark new");
+        let newest = format!("entry {}", 60 + arrivals - 1);
+        let texts = home_peek_texts(&app);
+        assert!(
+            texts.iter().any(|text| text.contains(&newest)),
+            "the newest entry shows, got {texts:?}"
+        );
+        assert!(
+            texts.last().is_some_and(|last| last.contains(&newest)),
+            "nothing hides below the newest entry, got {texts:?}"
+        );
+        let peek_width = 120usize.saturating_sub(crate::home::PEEK_BOX_CHROME);
+        let rows =
+            crate::peek::render_full_rows(&app.peek, app.snapshot.as_ref(), peek_width, app.ascii);
+        let title = crate::peek::row_text(&rows[0]);
+        assert!(
+            title.contains("following"),
+            "the title reads following, got {title:?}"
+        );
+        assert!(
+            !title.contains("scrolled"),
+            "a following pane never reads scrolled, got {title:?}"
+        );
+    }
+
+    #[test]
+    fn one_arrival_while_following_tracks_the_tail() {
+        following_arrivals_track_the_tail(1);
+    }
+
+    #[test]
+    fn two_arrivals_while_following_track_the_tail() {
+        following_arrivals_track_the_tail(2);
+    }
+
+    #[test]
+    fn three_arrivals_while_following_track_the_tail() {
+        following_arrivals_track_the_tail(3);
+    }
+
+    #[test]
+    fn two_arrivals_paused_at_the_tail_hold_the_first_visible_head() {
+        // The same window paused at the tail (`G`, one `k` back up,
+        // one `j` back down) with two arrivals in one refresh: the
+        // drawn anchor holds the entry under the cursor.
+        let (old, new) = collapse_pair(2);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        let parked = app.peek.scroll;
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses");
+        assert_eq!(press(&mut app, "j"), Vec::new());
+        assert_eq!(app.peek.scroll, parked, "`j` climbs back to the tail");
+        assert!(
+            app.peek.drawn.is_some(),
+            "the tail window re-sticks the drawn anchor"
+        );
+        let head0 = first_peek_head(&app).expect("a head on screen");
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.fresh, 2, "both arrivals mark new");
+        let head1 = first_peek_head(&app).expect("a head on screen");
+        assert_eq!(head0, head1, "the held entry stays under the cursor");
+    }
+
+    #[test]
+    fn k_at_the_oldest_entry_holds_the_top_across_an_arrival() {
+        // `G`, then `gg` to the oldest entry, then one `k` that has
+        // nowhere to climb: the offset stays at the top and the
+        // arrival keeps the first entry under the cursor.
+        let (old, new) = collapse_pair(1);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(press(&mut app, "g"), Vec::new());
+        assert_eq!(app.peek.scroll, 0, "`gg` reaches the oldest entry");
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert_eq!(app.peek.scroll, 0, "a climb at the top stays put");
+        let head0 = first_peek_head(&app).expect("a head on screen");
+        assert!(
+            head0.contains("entry 0"),
+            "the oldest entry shows, got {head0:?}"
+        );
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.scroll, 0, "the top holds across the arrival");
+        let head1 = first_peek_head(&app).expect("a head on screen");
+        assert_eq!(head0, head1, "the oldest entry stays under the cursor");
+    }
+
+    #[test]
+    fn paused_near_the_tail_holds_on_the_agents_screen_across_two_arrivals() {
+        // Home `G`, ONE `k`, then the Agents screen at 120x40 with two
+        // arrivals in one refresh. The Agents peek pane is taller than
+        // Home's, so clamping the Home-held offset into its own tail
+        // slid the reader off the held entry while the title still
+        // read paused. The paused window starts at the held entry
+        // instead: the first visible head never moves, the title keeps
+        // its held word, and both arrivals mark `new`.
+        let (old, new) = collapse_pair(2);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses");
+        app.screen = Screen::Agents;
+        let head0 = first_head_in(agents_peek_texts(&app)).expect("a head on screen");
+        assert!(
+            !head0.contains("entry 0"),
+            "one `k` off the tail never shows the oldest entry, got {head0:?}"
+        );
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.fresh, 2, "both arrivals mark new");
+        let texts = agents_peek_texts(&app);
+        let head1 = first_head_in(texts.clone()).expect("a head on screen");
+        assert_eq!(
+            head0, head1,
+            "the held entry stays under the cursor on Agents"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains(" new")),
+            "the arrivals mark new on Agents, got {texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_popup_peek_opened_from_a_paused_pane_holds_across_two_arrivals() {
+        // The same held entry through the popup Peek tab: opened from
+        // a pane paused near the tail, the tab content starts at the
+        // held entry in its own layout (never a Home-width offset into
+        // the narrower box), so two arrivals leave the first visible
+        // head in place and mark `new`. The popup parks at its top
+        // (`pop.scroll = 0`): the held entry is the content it opens
+        // on.
+        let (old, new) = collapse_pair(2);
+        let mut app = paused_peek_app(old);
+        assert_eq!(press(&mut app, "G"), Vec::new());
+        assert_eq!(press(&mut app, "k"), Vec::new());
+        assert!(!app.peek.following, "`k` pauses");
+        app.popup = Some(popup::Popup {
+            kind: popup::PopupKind::Agent,
+            tab: popup::PopupTab::Peek,
+            agent_id: Some("agent-a9".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.popup.as_ref().map(|pop| pop.scroll),
+            Some(0),
+            "a paused Peek tab opens at its top"
+        );
+        let head0 = first_head_in(popup_peek_texts(&app)).expect("a head on screen");
+        let target = peek_target();
+        crate::peek::on_fetched(&mut app.peek, &target, Ok(new), Some(&target), 120, false);
+        assert_eq!(app.peek.fresh, 2, "both arrivals mark new");
+        let texts = popup_peek_texts(&app);
+        let head1 = first_head_in(texts.clone()).expect("a head on screen");
+        assert_eq!(
+            head0, head1,
+            "the held entry stays under the cursor in the popup"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains(" new")),
+            "the arrivals mark new in the popup, got {texts:?}"
+        );
+    }
+
     #[test]
     fn a_count_keeps_its_direction_in_the_peek_scroll() {
         use crate::model::{PeekDoc, PeekLine};
@@ -7694,10 +9000,18 @@ mod tests {
                 "Esc",
             ] {
                 press(&mut app, key);
-                let peek = if app.peek.open {
-                    peek::render_full_rows(&app.peek, app.snapshot.as_ref(), width as usize, false)
+                let (peek, peek_head) = if app.peek.open {
+                    let rows = peek::render_full_rows(
+                        &app.peek,
+                        app.snapshot.as_ref(),
+                        width as usize,
+                        false,
+                    );
+                    let head =
+                        peek::newest_head(&app.peek, app.snapshot.as_ref(), width as usize, false);
+                    (rows, head)
                 } else {
-                    Vec::new()
+                    (Vec::new(), None)
                 };
                 // The offset rides with the unscrolled rows, the same
                 // pair the draw path assembles.
@@ -7711,6 +9025,7 @@ mod tests {
                     height,
                     false,
                     &peek,
+                    peek_head,
                     app.peek.scroll,
                     "",
                     app.coloured(),

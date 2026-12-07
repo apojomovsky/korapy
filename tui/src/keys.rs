@@ -787,9 +787,10 @@ fn insert_agents_key(pairs: &mut Vec<HintPair>) {
 }
 
 /// The hint bar for the Agents screen: home, move, open, sort, fold,
-/// yank, search, command and help, all from the key table like the
-/// Home bars. `Enter` names `open` only while a row is selected, so
-/// the bar stays under 80 columns.
+/// peek, yank, search, command and help, all from the key table like
+/// the Home bars. `Enter` names `open` only while a row is selected
+/// and peek rides as its bare key, so the bar stays under 80
+/// columns.
 pub fn hint_bar_agents(enter: bool) -> String {
     let back = format!(
         "{} {}",
@@ -826,12 +827,17 @@ pub fn hint_bar_agents(enter: bool) -> String {
         crate::words::YANK_WORD
     );
     let help = format!("{} {}", first_key_for(Action::Help), help_for("?"));
+    // The bare peek key: `p peek` with its word does not fit the 80
+    // columns this bar guarantees (like the bare `a` key on the Home
+    // bars), so the key rides alone and `?` help names what it does.
+    let peek = first_key_for(Action::PeekFollow).to_string();
     let mut parts = vec![back, moves];
     if enter {
         parts.push(open);
     }
     parts.push(sort);
     parts.push(fold);
+    parts.push(peek);
     parts.push(yank);
     parts.push(search);
     parts.push(command);
@@ -857,6 +863,7 @@ pub fn hint_text_agents(width: u16, enter: bool) -> String {
         keys.push(first_key_for(Action::CycleSort).to_string());
         keys.push(first_key_for(Action::ReverseSort).to_string());
         keys.push(first_key_for(Action::FoldEnded).to_string());
+        keys.push(first_key_for(Action::PeekFollow).to_string());
         keys.push(first_key_for(Action::Yank).to_string());
         keys.push(first_key_for(Action::Search).to_string());
         keys.push(first_key_for(Action::CommandLine).to_string());
@@ -1264,7 +1271,16 @@ mod tests {
         assert!(bar.len() <= 80, "the agents bar fits 80, got {bar:?}");
         assert_eq!(hint_text_agents(80, true), bar);
         assert!(!hint_bar_agents(false).contains("Enter"));
+        assert!(
+            bar.split(' ').any(|key| key == "p"),
+            "the agents bar lists the peek key, got {bar:?}"
+        );
         assert!(hint_text_agents(79, true).contains('s'));
+        assert!(
+            hint_text_agents(79, true).split(' ').any(|key| key == "p"),
+            "the compact agents bar keeps `p`, got {:?}",
+            hint_text_agents(79, true)
+        );
     }
 
     #[test]

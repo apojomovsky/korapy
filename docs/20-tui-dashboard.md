@@ -144,7 +144,9 @@ and an underline, each formatting only what the snapshot sent:
   the heavy underline (`┝━━┷━━┥`, `+====+` in ASCII) under the
   focused pane's header, thin everywhere else. Selection is a
   full-width reverse bar (reverse video is an attribute, so it
-  survives `NO_COLOR`), never a `>` marker. Colour uses the
+  survives `NO_COLOR`), underlined where no colour reaches,
+  never a `>` marker. One rule everywhere: Home rows, Agents
+  rows and Decision options share it. Colour uses the
   terminal's own tokens only (section 4): focus border and title
   accent, unfocused borders dim, `◆` you, `✕` err, `▲` warn, `‖`
   and `○` idle, `●` and `✓` ok. Meaning never lives only in
@@ -449,7 +451,7 @@ exactly these routes, all GET, all read-only:
 | --- | --- | --- |
 | `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 14 after T0) and compares with the pair it was built for |
 | `GET /v1/snapshot` | every poll (default 5 s, section 2.2) | the one document Home formats |
-| `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; `last` at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
+| `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; no `last` reads the newest entries (`peek.MAX_ENTRIES`, 40), an explicit `last` reads lines at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
 | `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (a newer snapshot generation, at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
 
 The one exception to read-only is the copy key. `y` runs
@@ -480,16 +482,23 @@ The second exception to read-only is the answer flow. A Decision
 popup answers from the dashboard: its rows list the sent options
 (one marked recommended; the text shortens before the mark at
 narrow widths, never the reverse), `d` for discuss and `o` for a
-free-text answer; the confirm line (or the risky confirm screen,
-which prints why and never sends `--confirm` on its own) sends
-through `korapy answer <ref> <N> [--message=TEXT] [--discuss]`
-run as a subprocess with argv only, never a shell string (the
-message rides one `--message=TEXT` argument, so a leading-dash
-word never parses as a flag). `m` on the confirm line opens a
-note box, sent as the pick plus the note. Pastes insert literally:
-the terminal wraps them (bracketed paste, restored on every exit
-path including signals), so a multi-line paste lands in the box
-instead of firing keys. The TUI holds no token and calls no forge.
+free-text answer; under the rows a pinned who-acts line names who
+the send reaches, visible at every size. The confirm line (or the
+risky confirm screen, which prints why and never sends `--confirm`
+on its own) sends through `korapy answer <ref> <N>
+[--message=TEXT] [--discuss]` run as a subprocess with argv only,
+never a shell string (the message rides one `--message=TEXT`
+argument, so a leading-dash word never parses as a flag). `m` on
+the confirm line opens a note box, sent as the pick plus the note
+and echoed as its first line on the confirm line, like a typed
+answer echoes its own. Pastes insert literally: the terminal
+wraps them (bracketed paste, restored on every exit path including
+signals), so a multi-line paste lands in the box instead of firing
+keys; without bracketed paste an armed confirm still stays safe,
+because only `Enter`, `Esc` and `m` act there (`Ctrl-C` still quits),
+and the bottom keys name what acts in each mode (no `q close` with
+a box open, no `Enter send` while a post is in flight). The TUI holds
+no token and calls no forge.
 Both runs go through the one injected answer seam
 (`tui/src/answer_run.rs`, `run_answer` and `run_nudge` with the
 `korapy` literal): stdout and stderr drain on threads while the
@@ -513,8 +522,12 @@ restores it with a `draft restored` line (an unkeyed file from
 before the split restores as an answer draft), and the post
 deletes it. A decision whose repo has no configured project still
 posts the marker comment through the forge seam when one reads,
-else refuses in words (`cannot answer from here: open the ticket`,
-`y` copying the URL). A test pins this allowlist: the two
+else refuses in words (`cannot answer from here (exit N:
+<reason>): open the ticket`, carrying the failed send's exit code
+and first error line, `y` on the rows copying the URL). A live
+read older than the answer bound refuses with its age as a noun
+(`not answering: data is 28 d old, refetch first`), never with
+`ago`. A test pins this allowlist: the two
 binaries (`tmux`, `korapy`) with their exact argv forms, and no
 other spawn, exist in `tui/src`.
 
@@ -531,16 +544,26 @@ own ticket.
 
 The peek document is `{peek: {state, lines, truncated}}`
 (`peek_for_ticket` through the one bounded reader in `peek.py`):
-at most 50 lines and 32 KiB read from the end of the live
-session file of the ticket and role (the most recently written
-activity, whichever directory holds it), each line
-`{at, kind, text, head}` with the entry's local-offset stamp, its
-kind (`says`, a tool name, `result`, `error`, or `unknown` for a
-diagnosed-unparseable record), the one-line text, and whether the
-row opens its session record. A result carries its output lines
-behind the one-line summary head row, so the pane folds them
-without re-inferring the boundary from the summary's text.
-Streamed text fragments join into one `says` line per message. A
+the newest 40 entries from the end of the live session file of
+the ticket and role (the most recently written activity, whichever
+directory holds it), each line `{at, kind, text, head}` with the
+entry's local-offset stamp (`--:--:--` when the entry carries no
+time), its kind (`says`, `prompt` for the run header, a tool name
+for a tool call or result, `error` for a failing result, or
+`unknown` for a diagnosed-unparseable record; older servers send
+`result` for a result), the one-line text, and whether the row
+opens its session record.
+The read starts at 32 KiB and quadruples toward 40 rendered
+entries, never past 1 MiB. Streamed text fragments join into one
+`says` line per message, and a run's terminal echo drops whenever
+its run streamed any delta, so a finished turn shows its message
+once even with tool results in between; a tool result keeps its
+head row (the one-line command, description, or first output line)
+and a count of the cut output, and the newest multi-row entry keeps
+a bounded body behind the head so the pane can fold them on the
+contract instead of re-inferring the boundary from the text shape.
+An explicit `last` asks for the newest lines instead, clamped to
+50. A
 missing or unreadable session answers 200 with
 `state: not-available` (the pane states the miss, never an empty
 pane); a peek never answers 404 for a missing session, and the
@@ -857,8 +880,8 @@ from the one key table in section 6, rule 3):
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
 | `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
 | `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside an agent popup opens the full-screen agent view; an Agents-screen row opens the popup for the row (`Esc` closes it, `Enter` inside opens the agent view) |
-| `1`–`9`, `d`, `o` on a Decision | pick an option row (`1`–`9`, showing `Answer <ref> with option N? Enter send, m note, Esc back` under the rows), open the discuss box (`d`, asking under its own marker while `needs-decision` stays) or the own-answer box (`o`); an `Enter` inside the 250 ms pick window is the same reflex, not a send; `m` on the confirm line opens a note box, sent as the pick plus `--message`; a ticket carrying `security`, `money` or `public-interface` shows the confirm screen printing why instead (`Enter` never sends `--confirm` on its own; `y` yanks the exact command to run elsewhere) |
-| `Enter`, `Ctrl-Enter`, `Alt-Enter` in the box | move the typed text to its confirm line (`Enter`, `Ctrl-Enter`), break the line (`Alt-Enter`); a second `Enter` sends through `korapy answer` and toasts the result (`answered <ref> with option N`, `asked on <ref>, still waiting`, `answer failed: exit N`); a send in flight reads `sending...` under the confirm line; a posted answer nudges the waiting agent when the popup named a live row, else the toast says the loop picks it up on the next pass; a failed typed send keeps its draft with its cause (`failed, draft kept (exit N)`); a refused post on a decision whose repo has no configured project reads `cannot answer from here: open the ticket` (`y` copies the ticket URL) |
+| `1`–`9`, `d`, `o` on a Decision | pick an option row (`1`–`9`, showing `Answer <ref> with option N? Enter send, m note, Esc back` under the rows), open the discuss box (`d`, asking under its own marker while `needs-decision` stays) or the own-answer box (`o`); while a send is in flight the rows arm nothing (only `Esc` still acts); an `Enter` inside the 250 ms pick window is the same reflex, not a send; `m` on the confirm line opens a note box, sent as the pick plus `--message` (quiet while a send is in flight, when only `Esc` still acts); a ticket carrying `security`, `money` or `public-interface` shows the confirm screen printing why instead (`Enter` never sends `--confirm` on its own; the screen prints the exact command to run elsewhere while stray keys stay quiet) |
+| `Enter`, `Ctrl-Enter`, `Alt-Enter` in the box | move the typed text to its confirm line (`Enter`, `Ctrl-Enter`), break the line (`Alt-Enter`); a second `Enter` sends through `korapy answer`, scoped with `--root` to the ops root the snapshot's `fleet_header.ops_root` names (an older server sends from the TUI's working directory instead), and toasts the result (`answered <ref> with option N`, `asked on <ref>, still waiting`, `answer failed: exit N: <reason>` naming the command's first error line); a send in flight reads `sending...` in place of the confirm line (no key hints but `Esc back`); a posted answer nudges the waiting agent when the popup named a live row, else the toast says the loop picks it up on the next pass; a failed typed send keeps its draft with its cause (`failed, draft kept (exit N: <reason>)`); a refused post on a decision whose repo has no configured project reads `cannot answer from here (exit N: <reason>): open the ticket`, carrying the failed send's cause (`y` copies the ticket URL) |
 | `Esc` in the popup | step back (confirm line, then the text box with the draft kept, then help in place, then the closed popup), else close overlays and the agent view; never quits |
 | `L` | open the same popup straight on its Log tab (on a Needs you or Running now row, an Agents screen row or a search result; inside the popup, jump to the Log tab) |
 | `y` | yank the shown ticket's URL, never sending (the ticket URL the server sends, else the dashboard URL under the polled address; on an agent row, the row's ticket route under the polled address): inside tmux through `tmux load-buffer -w -` on a worker thread (needs tmux 3.2 or newer with `set-clipboard` set), else through an OSC 52 send; a toast bottom-right names the outcome (`copied ticket URL, 42 chars`, `copy sent, terminal did not answer`, `copy failed: <reason>`), success 2 s and error 4 s, a new toast replacing the old; a ticketless row flashes instead of copying |
@@ -910,8 +933,10 @@ else, tmux over ssh included, is the 16 named colours; the 256
 palette only when asked for by the flag); at truecolor and 256 the
 theme comes from `--theme`, then `COLORFGBG` (a light background
 picks the light tokens), then an OSC 11 background query (100 ms
-timeout, sent before the event loop starts and only for truecolor
-or 256, never eating a waiting keypress; a key typed exactly
+timeout, `KORAPY_TUI_QUERY_TIMEOUT_MS` to hold the window open
+longer in tests (clamped to 60 s), sent before the event loop
+starts and only for
+truecolor or 256, never eating a waiting keypress; a key typed exactly
 mid-reply that continues the reply bytes still reads as reply
 text), falling back to dark. At 16
 colours and under `NO_COLOR` the theme changes no rendering, so no

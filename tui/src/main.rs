@@ -1150,9 +1150,9 @@ struct OscRead {
     stashed: Vec<u8>,
 }
 
-/// Read the OSC 11 reply with a 100 ms budget over the injected
-/// input: one byte at a time, stopping at the completed reply, at
-/// the timeout, or at the first byte that cannot continue one (a
+/// Read the OSC 11 reply with the [`theme::query_timeout`] budget over
+/// the injected input: one byte at a time, stopping at the completed
+/// reply, at the timeout, or at the first byte that cannot continue one (a
 /// mid-query keypress, decided by [`theme::osc11_continues`]). That
 /// byte and its same-burst tail are stashed, never appended: the
 /// query falls back to dark and the event loop still sees the
@@ -2907,12 +2907,12 @@ mod tests {
         assert_eq!(code, 0);
         let rows: Vec<&str> = text.lines().collect();
         assert_eq!(rows[0], "Peek: running the board sync (following)");
-        assert_eq!(rows[1], "19:40:00 says     Working on it.");
-        assert_eq!(rows[2], "\u{2500}".repeat(80));
-        assert_eq!(rows[3], "19:40:01 bash     {\"command\": \"make test\"}");
-        assert_eq!(rows[4], "\u{2500}".repeat(80));
-        assert_eq!(rows[5], "19:40:02 result   -> bash | success +2 lines");
-        assert_eq!(rows[6], "Older lines are in the session file.");
+        assert_eq!(rows[1], "Older lines are in the session file.");
+        assert_eq!(rows[2], "19:40:00 says     Working on it.");
+        assert_eq!(rows[3], "\u{2500}".repeat(80));
+        assert_eq!(rows[4], "19:40:01 bash     {\"command\": \"make test\"}");
+        assert_eq!(rows[5], "\u{2500}".repeat(80));
+        assert_eq!(rows[6], "19:40:02 result   -> bash | success +2 lines");
         assert!(
             !text.contains("┏") && !text.contains("┗"),
             "no box chrome in plain, got {text:?}"

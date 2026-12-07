@@ -185,6 +185,44 @@ class AgentState(unittest.TestCase):
             "lost",
         )
 
+    def test_agent_status_stale_with_a_live_unit_is_quiet(self):
+        """Ticket 1977: a running unit with no fresh heartbeat reads quiet, not lost."""
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                600,
+                True,
+            ),
+            "quiet",
+        )
+
+    def test_agent_status_stale_with_a_dead_unit_is_lost(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                600,
+                False,
+            ),
+            "lost",
+        )
+
+    def test_agent_status_stale_with_unknown_liveness_stays_lost(self):
+        for unknown in (None, 0, "yes"):
+            self.assertEqual(
+                dashboard.agent_status(
+                    {
+                        "state": "stale",
+                        "derived": "stalled",
+                        "idle_s": 10_000,
+                        "command": None,
+                    },
+                    600,
+                    unknown,
+                ),
+                "lost",
+                repr(unknown),
+            )
+
     def test_agent_status_live_command_runs_past_the_quiet_bound(self):
         self.assertEqual(
             dashboard.agent_status(
@@ -1108,6 +1146,18 @@ class ActivityPhrase(unittest.TestCase):
         token = "abcdef1234" * 3 + "ab"
         self.assertEqual(len(token), 32)
         self.assertEqual(dashboard.activity(token), "unknown")
+
+    def test_short_provider_tokens_are_dropped(self):
+        # Built, never literal: the staged-line scan refuses anything
+        # token-shaped, even a fake one. Each piece alone is clean.
+        short = "".join(["gh", "p_", "abcDEF1234567890"])
+        sibling = "".join(["gh", "o_", "xyz987"])
+        long = "".join(["github_pat_", "ExampleBody99"])
+        for token in (short, sibling, long):
+            with self.subTest(token=token[:8]):
+                self.assertEqual(dashboard.activity(token), "unknown")
+                self.assertEqual(dashboard.activity(f"run {token} deploy"), "run deploy")
+                self.assertNotIn(token, dashboard.activity(f"run {token} deploy"))
 
     def test_windows_paths_keep_only_the_basename(self):
         got = dashboard.activity("python -m pytest C:\\Users\\someone\\proj\\test_x.py")

@@ -373,7 +373,7 @@ VERBS: tuple[Verb, ...] = (
         "name": "answer",
         "summary": "answer a ticket awaiting a decision",
         "args": ["ref", "option"],
-        "flags": ["--confirm", "--discuss", "--message", "-m"],
+        "flags": ["--confirm", "--discuss", "--message", "--root", "-m"],
         "access": "write",
         "supports_json": False,
         "json_schema": None,

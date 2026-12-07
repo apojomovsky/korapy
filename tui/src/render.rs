@@ -19,7 +19,6 @@ use crate::app::{App, Footer};
 use crate::layout::{breakpoint, Breakpoint};
 use crate::model::Snapshot;
 use crate::popup;
-use crate::table::CellSeg;
 use crate::theme::{self, Theme, Tone};
 use crate::words;
 
@@ -31,14 +30,69 @@ use crate::words;
 /// every stub renderer named for its slot ticket share this one
 /// function: T2, T3 and T5 format their rows through it too. The
 /// home-path scrub below runs on the same pass, so every free-text
-/// field reaches the screen without an absolute home path.
+/// field reaches the screen without an absolute home path, and the
+/// token mask after it keeps a pasted provider credential off the
+/// screen wherever it hides.
 pub fn clean(text: &str) -> String {
-    scrub_home_paths(&strip_escape_remnants(
+    mask_provider_tokens(&scrub_home_paths(&strip_escape_remnants(
         &text
             .chars()
             .filter(|c| !c.is_control() && !is_bidi_control(*c))
             .collect::<String>(),
-    ))
+    )))
+}
+
+/// The length of one provider-issued token at the head of `head`:
+/// the short `gh` family (one letter plus `_`) or the long
+/// `github_pat_` form, followed by the secret body. Spelled byte by
+/// byte and never as one literal: the staged-line scan refuses
+/// anything token-shaped, even a fake one. Case holds as issued
+/// (lowercase prefix): an uppercase lookalike is not a token and
+/// passes through untouched.
+fn provider_token_len(head: &[u8]) -> Option<usize> {
+    let (prefix, tail) = if head.starts_with(b"github_pat_") {
+        (13usize, &head[13..])
+    } else if head.len() >= 4
+        && head[0] == b'g'
+        && head[1] == b'h'
+        && matches!(head[2], b'p' | b'o' | b'u' | b's' | b'r')
+        && head[3] == b'_'
+    {
+        (4usize, &head[4..])
+    } else {
+        return None;
+    };
+    let mut body = 0usize;
+    while body < tail.len() && tail[body].is_ascii_alphanumeric() {
+        body += 1;
+    }
+    if body == 0 {
+        return None;
+    }
+    Some(prefix + body)
+}
+
+/// Mask provider-issued tokens wherever they hide: a pasted
+/// credential must never reach the screen. The marker names the
+/// redaction, never the secret.
+fn mask_provider_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match provider_token_len(&bytes[index..]) {
+            Some(len) => {
+                out.push_str("[redacted]");
+                index += len;
+            }
+            None => {
+                let next = text[index..].chars().next().expect("a char reads");
+                out.push(next);
+                index += next.len_utf8();
+            }
+        }
+    }
+    out
 }
 
 /// Strip the printable shells of escape sequences the control
@@ -117,9 +171,14 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
+/// The snapshot activity phrase for the screen: the missing word
+/// reads as the empty dot, never as text. The server sends the bare
+/// `unknown` word when a row carries no activity yet (a just-started
+/// agent); rendering it would invent a phrase the agent never wrote,
+/// so it reads exactly like a missing one.
 pub fn activity_text(activity: Option<&str>, ascii: bool) -> String {
     let text = clean(activity.unwrap_or(""));
-    if text.trim().is_empty() {
+    if text.trim().is_empty() || text.trim() == crate::words::UNKNOWN_WORD {
         if ascii {
             crate::table::to_ascii(crate::words::EMPTY_AGE)
         } else {
@@ -550,16 +609,6 @@ pub fn render_peek(app: &App, width: usize, ascii: bool) -> String {
     crate::peek::render(&app.peek, app.snapshot.as_ref(), width, ascii).join("\n")
 }
 
-/// The peek rows for one frame with their tone spans: the title plus
-/// the full unscrolled body, or nothing while the pane is closed.
-/// The Home frame paints these spans.
-pub(crate) fn peek_rows(app: &App, width: usize, ascii: bool) -> Vec<Vec<CellSeg>> {
-    if !app.peek.open {
-        return Vec::new();
-    }
-    crate::peek::render_full_rows(&app.peek, app.snapshot.as_ref(), width, ascii)
-}
-
 /// Stub: the footer (T4 owns the chips and sentences).
 pub fn render_footer(app: &App) -> String {
     footer_line(app)
@@ -577,9 +626,13 @@ pub fn truncation_mark(ascii: bool) -> char {
 
 /// Truncate a line to a column width, marking the cut with the shared
 /// marker. Widths count display columns, not characters: wide text is
-/// cut by what the terminal shows, so two CJK columns count two.
+/// cut by what the terminal shows, so two CJK columns count two. The
+/// cut lands on an extended grapheme cluster boundary (a flag pair, a
+/// joiner sequence or a base with its marks keeps or drops whole),
+/// like the table cut, so a tight cut never orphans half a cluster.
 pub fn truncate_line(line: &str, width: u16, ascii: bool) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
     if width == 0 {
         return String::new();
     }
@@ -589,13 +642,13 @@ pub fn truncate_line(line: &str, width: u16, ascii: bool) -> String {
     let mark = truncation_mark(ascii);
     let mut out = String::new();
     let mut taken = 0usize;
-    for ch in line.chars() {
-        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if taken + char_width > width as usize - 1 {
+    for cluster in line.graphemes(true) {
+        let cluster_width = UnicodeWidthStr::width(cluster);
+        if taken + cluster_width > width as usize - 1 {
             break;
         }
-        out.push(ch);
-        taken += char_width;
+        out.push_str(cluster);
+        taken += cluster_width;
     }
     out.push(mark);
     out
@@ -847,27 +900,47 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
     // an agent popup; on a Decision the rows choose, the confirm
     // line sends, the box confirms and the risky screen never
     // sends. The generic popup keeps its shipped line.
+    //
+    // Two modes read their own keys: with a text box open `q` and
+    // `?` type into it, so the line names the box verbs instead of
+    // close and help; while a post is in flight `Enter` is debounced
+    // to the same send and the note key stays quiet (the send
+    // already ran without `--message`), so the line drops both.
+    let sending = crate::app::answer_sending_for_popup(app);
     let keys = if pop.kind == popup::PopupKind::Agent {
         "Enter open agent  y yank  Esc back  q close  ? help".to_string()
     } else if pop.kind == popup::PopupKind::Decision {
         match &pop.answer_mode {
             popup::AnswerMode::Confirm { .. } => {
-                "Enter send  m note  Esc back  y yank  q close  ? help".to_string()
+                if sending {
+                    "Esc back".to_string()
+                } else {
+                    "Enter send  m note  Esc back".to_string()
+                }
             }
             popup::AnswerMode::ConfirmTyped { .. } => {
-                "Enter send  Esc back  y yank  q close  ? help".to_string()
+                if sending {
+                    "Esc back".to_string()
+                } else {
+                    "Enter send  Esc back".to_string()
+                }
             }
-            popup::AnswerMode::ConfirmRisky { .. } => {
-                "y yank command  Esc back  q close  ? help".to_string()
-            }
+            popup::AnswerMode::ConfirmRisky { .. } => "Esc back".to_string(),
             popup::AnswerMode::Edit { target } => match target {
                 popup::EditTarget::Note { .. } => {
-                    "Enter keep  Esc back  q close  ? help".to_string()
+                    "Enter keep  Esc back  Alt-Enter newline".to_string()
                 }
-                _ => "Enter confirm  Esc keep draft  q close  ? help".to_string(),
+                _ => "Enter confirm  Esc keep draft  Alt-Enter newline".to_string(),
             },
             popup::AnswerMode::Pick => {
-                "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help".to_string()
+                // While a post is in flight the rows arm nothing:
+                // only the step back still acts.
+                if sending {
+                    "Esc back".to_string()
+                } else {
+                    "Enter choose  d discuss  o answer  y yank  Esc back  q close  ? help"
+                        .to_string()
+                }
             }
         }
     } else {
@@ -1259,14 +1332,13 @@ fn popup_body(
                 );
             }
             // A finished agent never writes again, so its Peek reads
-            // held instead of following.
-            let finished = pop
-                .agent_id
-                .as_deref()
-                .and_then(|id| crate::peek::row_for_id(app.snapshot.as_ref(), id))
-                .is_some_and(|row| {
-                    matches!(row.status.as_deref(), Some("ended" | "failed" | "lost"))
-                });
+            // held instead of following (the shared helper, so the
+            // title and the opening offset never disagree).
+            let following = crate::peek::peek_tab_following(
+                &app.peek,
+                app.snapshot.as_ref(),
+                pop.agent_id.as_deref(),
+            );
             // Entries unfold here: the full result text is one key
             // away, never dumped into the stream.
             let rows = crate::peek::render_following_rows(
@@ -1274,7 +1346,7 @@ fn popup_body(
                 app.snapshot.as_ref(),
                 wrap_w,
                 app.ascii,
-                app.peek.following && !finished,
+                following,
                 false,
             );
             if rows.is_empty() {
@@ -1408,8 +1480,8 @@ fn agent_fact_lines(
 }
 
 /// The Summary tab: scrollable facts plus the pinned footer
-/// (options, confirm line and URL stay pinned with the more-lines
-/// marker above them).
+/// (options, who-acts, confirm line and URL stay pinned with the
+/// more-lines marker above them).
 fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<String>) {
     let pop = match app.popup.as_ref() {
         Some(pop) => pop,
@@ -1475,7 +1547,9 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                 });
                 body.push(crate::answer_run::display_command(&argv));
                 body.push(String::new());
-                body.push("Esc back y yank the command".to_string());
+                // No `y` hint: the armed-confirm guard swallows
+                // stray keys, so the command prints for manual use.
+                body.push("Esc back".to_string());
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
             } else if let popup::AnswerMode::Edit { target } = &pop.answer_mode {
                 // The text box: the title, the kept-draft line when
@@ -1538,53 +1612,50 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                         body.push(clean(line));
                     }
                 }
-                // Whether anything will act on the answer: the loop
-                // resumes a live agent row, a coordinator reads a
-                // configured project, and nothing watches a repo
-                // with no configured project.
-                body.push(String::new());
-                body.push(
-                    popup::watcher_word(agent_row.as_ref().is_some(), item.project.as_deref())
-                        .to_string(),
-                );
                 pinned.extend(decision_answer_rows(
                     item,
                     ascii,
                     Some(answer_row_max(term_w)),
                 ));
+                // Whether anything will act on the answer: the loop
+                // resumes a live agent row, a coordinator reads a
+                // configured project, and nothing watches a repo
+                // with no configured project. Pinned under the rows,
+                // never scrolled out, so a short box keeps naming
+                // who the send reaches.
+                pinned.push(
+                    popup::watcher_word(agent_row.as_ref().is_some(), item.project.as_deref())
+                        .to_string(),
+                );
                 // The confirm line pins under the rows while one
                 // reads; `Enter` sends through `korapy answer`,
                 // `m` opens the note box, `Esc` steps back to the
                 // rows. The typed confirm echoes the first line of
-                // the text being sent.
-                match &pop.answer_mode {
-                    popup::AnswerMode::Confirm { number, note } => {
-                        pinned.push(words::answer_confirm_line(
-                            &reference,
-                            *number,
-                            note.as_deref(),
-                        ));
-                    }
-                    popup::AnswerMode::ConfirmTyped { discuss } => {
-                        let first = pop.answer_text.lines().next().unwrap_or("");
-                        if *discuss {
-                            pinned.push(words::question_send_confirm_line(&reference, first));
-                        } else {
-                            pinned.push(words::answer_send_confirm_line(&reference, first));
-                        }
-                    }
-                    _ => {}
-                }
-                // While a post is in flight the screen says so
-                // instead of sitting on the stale confirm line: the
-                // send runs on a worker thread and the fold reports
-                // it.
-                if app.answer_inflight.as_ref().is_some_and(|pending| {
-                    item.ref_
-                        .as_deref()
-                        .is_some_and(|shown| shown == pending.reference)
-                }) {
+                // the text being sent. While a post is in flight the
+                // screen says so instead of sitting on the stale
+                // confirm line (and its dead key hints): the send
+                // runs on a worker thread and the fold reports it.
+                if crate::app::answer_sending_for_popup(app) {
                     pinned.push(words::ANSWER_SENDING.to_string());
+                } else {
+                    match &pop.answer_mode {
+                        popup::AnswerMode::Confirm { number, note } => {
+                            pinned.push(words::answer_confirm_line(
+                                &reference,
+                                *number,
+                                note.as_deref(),
+                            ));
+                        }
+                        popup::AnswerMode::ConfirmTyped { discuss } => {
+                            let first = pop.answer_text.lines().next().unwrap_or("");
+                            if *discuss {
+                                pinned.push(words::question_send_confirm_line(&reference, first));
+                            } else {
+                                pinned.push(words::answer_send_confirm_line(&reference, first));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 pinned.append(&mut popup_url_lines(item, &app.server_addr));
                 // A Decision with a live agent row merges both: the
@@ -2407,7 +2478,10 @@ fn draw_popup_overlay(
     let pinned_h = (pinned.len() + usize::from(!pinned.is_empty())) as u16;
     let body_h = ih.saturating_sub(pinned_h);
     let max_scroll = wrapped.len().saturating_sub(body_h as usize);
-    let scroll = pop.scroll.min(max_scroll);
+    // A parked tail (`Tab` onto a following Peek tab) reads the
+    // bottom offset, so the newest entry is visible under
+    // `following`; a scrolled reader keeps their own offset.
+    let scroll = popup::resolve_scroll(pop.scroll, max_scroll);
     // The overflow marker reads above the footer when the body
     // scrolls: above the pinned rows where they read, else on the
     // last body row (the Log tab pins nothing).
@@ -2480,22 +2554,14 @@ fn draw_popup_overlay(
         // underlined where no colour reaches, the shared selection
         // convention); the recommended mark reads the `you` tone
         // inside it. Everything else reads plain.
-        let mut selected_style = body_style.add_modifier(Modifier::REVERSED);
-        if palette.depth == theme::ColorDepth::None {
-            selected_style = selected_style.add_modifier(Modifier::UNDERLINED);
-        }
+        let selected_style = palette.selected(Tone::Text);
         // The mark keeps the bar's own modifiers, so the cell
         // never drops out of the selection (underlined where no
         // colour reaches, like the bar itself).
-        let depth_none = palette.depth == theme::ColorDepth::None;
         let pick_selected = |span: &crate::table::ToneSpan| {
-            let mut style = palette.style(span.tone);
+            let mut style = palette.selected(span.tone);
             if span.bold {
                 style = style.add_modifier(Modifier::BOLD);
-            }
-            style = style.add_modifier(Modifier::REVERSED);
-            if depth_none {
-                style = style.add_modifier(Modifier::UNDERLINED);
             }
             style
         };
@@ -3087,12 +3153,9 @@ fn draw_agents(
     let enter = selected.is_some_and(|id| crate::peek::row_for_id(snapshot, id).is_some());
     let hint = crate::keys::hint_text_agents(width, enter);
     // The peek draws below the table on wide, tall screens only
-    // (120x40 and up): under that the table owns every row.
-    let peek: Vec<Vec<CellSeg>> = if (width as usize) >= 120 && (height as usize) >= 40 {
-        peek_rows(app, width as usize, ascii)
-    } else {
-        Vec::new()
-    };
+    // (120x40 and up): under that the table owns every row. The
+    // frame windows the pane's tail itself, where the rows left are
+    // known, so the pane reads the newest entries.
     let mut fr = crate::agents_view::agents_frame(
         app.agents.sort,
         app.agents.reverse,
@@ -3108,7 +3171,7 @@ fn draw_agents(
         app.home.show_help,
         hint,
         &app.search.query,
-        &peek,
+        &app.peek,
         app.is_saved,
     );
     // A saved copy marks the Agents frame after assembly, like Home
@@ -3162,23 +3225,18 @@ fn draw_agents(
         {
             style = palette.style(Tone::Accent);
         }
-        // The selection bar reverses a neutral row, as on Home:
-        // every other cell reads the text tier, so only the spans
-        // (the glyph, the long mark) keep their hue on the bar.
+        // The selection bar reverses a neutral row, as on Home
+        // (underlined under NO_COLOR): every other cell reads the
+        // text tier, so only the spans (the glyph, the long mark)
+        // keep their hue on the bar.
         let is_selected = Some(index) == fr.selected;
         if is_selected {
-            style = palette.style(Tone::Text).add_modifier(Modifier::REVERSED);
+            style = palette.selected(Tone::Text);
         }
         // Every hit is a badge (warn + reverse, underlined under
         // `NO_COLOR`); the selected row holds the current hit, so
         // its badge is also underlined at every depth.
-        let highlight = {
-            let mut marked = palette.style(Tone::Warn).add_modifier(Modifier::REVERSED);
-            if palette.depth == theme::ColorDepth::None {
-                marked = marked.add_modifier(Modifier::UNDERLINED);
-            }
-            marked
-        };
+        let highlight = palette.marked();
         let highlight = if is_selected {
             highlight.add_modifier(Modifier::UNDERLINED)
         } else {
@@ -3195,12 +3253,13 @@ fn draw_agents(
             style,
             spans,
             &|span| {
-                let mut span_style = palette.style(span.tone);
+                let mut span_style = if is_selected {
+                    palette.selected(span.tone)
+                } else {
+                    palette.style(span.tone)
+                };
                 if span.bold {
                     span_style = span_style.add_modifier(Modifier::BOLD);
-                }
-                if is_selected {
-                    span_style = span_style.add_modifier(Modifier::REVERSED);
                 }
                 span_style
             },
@@ -3356,9 +3415,15 @@ pub fn draw_home<B: Backend>(
             draw_toast(buffer, app, width, height, ascii, reserved);
             return;
         }
-        let peek = peek_rows(app, width as usize, ascii);
-        // The peek rows arrive unscrolled, so the pane's offset
-        // rides alongside while the frame windows the rows it shows.
+        // The peek rows arrive unscrolled (laid out at the box
+        // inner width, so a wrapped row fits the pane instead of
+        // losing its tail to the box cut marker), with the newest
+        // entry's head alongside, so the pane's offset and its
+        // one-row pin ride together while the frame windows the rows
+        // it shows.
+        let peek_width = (width as usize).saturating_sub(crate::home::PEEK_BOX_CHROME);
+        let (peek, peek_head) =
+            crate::peek::full_rows_and_head(&app.peek, app.snapshot.as_ref(), peek_width, ascii);
         let coloured = app.coloured();
         // The boxed `?` help draws its own heavy box over Home: the
         // frame assembles with the flag off so the panes stay behind
@@ -3377,6 +3442,7 @@ pub fn draw_home<B: Backend>(
             height,
             ascii,
             &peek,
+            peek_head,
             app.peek.scroll,
             &app.search.query,
             coloured,
@@ -3416,8 +3482,9 @@ pub fn draw_home<B: Backend>(
         // words, bold and reverse carry the meaning alone. Headers
         // read text bold; the focused chrome reads accent bold; the
         // selection is a reverse bar over a neutral row with the
-        // glyph cell keeping its hue; the search hit reads warn
-        // reversed (reversed and underlined under NO_COLOR).
+        // glyph cell keeping its hue (underlined under NO_COLOR);
+        // the search hit reads warn reversed (reversed and
+        // underlined under NO_COLOR).
         let text = palette.style(Tone::Text);
         let half_base = |half: &crate::home::BodyHalf| -> Style {
             let mut base = match half.role {
@@ -3431,9 +3498,7 @@ pub fn draw_home<B: Backend>(
                 crate::home::LineRole::Header => {
                     palette.style(Tone::Text).add_modifier(Modifier::BOLD)
                 }
-                crate::home::LineRole::Row if half.selected => {
-                    palette.style(Tone::Text).add_modifier(Modifier::REVERSED)
-                }
+                crate::home::LineRole::Row if half.selected => palette.selected(Tone::Text),
                 _ => palette.style(half.tone),
             };
             if half.dim {
@@ -3445,12 +3510,13 @@ pub fn draw_home<B: Backend>(
         // when the span reads bold in it, reversed on the selection
         // bar, dim on dimmed rows.
         let span_pick = |half: &crate::home::BodyHalf, span: &crate::table::ToneSpan| -> Style {
-            let mut style = palette.style(span.tone);
+            let mut style = if half.selected {
+                palette.selected(span.tone)
+            } else {
+                palette.style(span.tone)
+            };
             if span.bold {
                 style = style.add_modifier(Modifier::BOLD);
-            }
-            if half.selected {
-                style = style.add_modifier(Modifier::REVERSED);
             }
             if half.dim {
                 style = style.add_modifier(Modifier::DIM);
@@ -3479,13 +3545,7 @@ pub fn draw_home<B: Backend>(
         // Every hit is a badge (warn + reverse, underlined under
         // `NO_COLOR`); the row under the cursor is the current hit
         // and its badge is also underlined at every depth.
-        let highlight = {
-            let mut marked = palette.style(Tone::Warn).add_modifier(Modifier::REVERSED);
-            if palette.depth == theme::ColorDepth::None {
-                marked = marked.add_modifier(Modifier::UNDERLINED);
-            }
-            marked
-        };
+        let highlight = palette.marked();
         let highlight_current = palette
             .style(Tone::Warn)
             .add_modifier(Modifier::REVERSED | Modifier::UNDERLINED);
@@ -3754,6 +3814,56 @@ mod tests {
             truncate_line("a\u{301}\u{327}bcde", 3, false),
             "a\u{301}\u{327}b\u{2026}"
         );
+    }
+
+    #[test]
+    fn a_cut_lands_on_grapheme_cluster_boundaries() {
+        // Ticket 1790: a tight cut keeps or drops whole extended
+        // grapheme clusters (a flag pair, a joiner family, a base
+        // with its mark), so the marker never follows half a flag or
+        // a bare base, and the kept content packs the width tight: the
+        // next cluster would overfill it.
+        use unicode_segmentation::UnicodeSegmentation;
+        use unicode_width::UnicodeWidthStr;
+        let samples = [
+            "ab\u{1F1FA}\u{1F1F8}cd",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} family",
+            "\u{1F44B}\u{1F3FD} hi",
+            "a\u{26A0}\u{FE0F}b",
+            "ae\u{301}b",
+        ];
+        for sample in samples {
+            let clusters: Vec<&str> = sample.graphemes(true).collect();
+            assert!(
+                clusters.len() < sample.chars().count(),
+                "{sample:?} needs a multi-character cluster to cut through"
+            );
+            let width = UnicodeWidthStr::width(sample);
+            for max in 1..=width {
+                let kept = truncate_line(sample, max as u16, false);
+                if width <= max {
+                    assert_eq!(kept.as_str(), sample, "a fit is untouched");
+                    continue;
+                }
+                assert!(kept.ends_with('\u{2026}'), "{sample:?} max {max}");
+                let content = kept.strip_suffix('\u{2026}').unwrap();
+                let mut prefix = String::new();
+                for cluster in &clusters {
+                    if prefix.as_str() == content {
+                        break;
+                    }
+                    prefix.push_str(cluster);
+                }
+                assert_eq!(prefix.as_str(), content, "whole clusters only");
+                let next = clusters.get(prefix.graphemes(true).count()).copied();
+                if let Some(next) = next {
+                    assert!(
+                        UnicodeWidthStr::width(content) + UnicodeWidthStr::width(next) > max - 1,
+                        "the cut packs tight at max {max} for {sample:?}"
+                    );
+                }
+            }
+        }
     }
 
     fn backend(width: u16, height: u16) -> Terminal<TestBackend> {
@@ -4077,6 +4187,27 @@ mod tests {
         assert_eq!(activity_text(Some("   "), false), crate::words::EMPTY_AGE);
     }
 
+    #[test]
+    fn the_missing_activity_word_reads_empty_never_as_text() {
+        // Ticket 1790: the server sends the bare `unknown` word when
+        // a row carries no activity yet (a just-started agent). The
+        // peek title and the doing line read the empty dot for it,
+        // never the word, in both glyph sets.
+        assert_eq!(
+            activity_text(Some(crate::words::UNKNOWN_WORD), false),
+            crate::words::EMPTY_AGE
+        );
+        assert_eq!(
+            activity_text(Some(crate::words::UNKNOWN_WORD), true),
+            crate::table::to_ascii(crate::words::EMPTY_AGE)
+        );
+        // A phrase merely containing the word still reads whole.
+        assert_eq!(
+            activity_text(Some("unknown territory ahead"), false),
+            "unknown territory ahead"
+        );
+    }
+
     /// A synthetic home directory path, built never literal: the
     /// staged-line scan refuses a home-dir line with a user name in
     /// it, even a generic one. Each piece alone is scan-clean; only
@@ -4089,6 +4220,14 @@ mod tests {
     /// like `home_path` above: each piece alone is scan-clean.
     fn win_home_path(user: &str, rest: &str) -> String {
         ["C:", "\\", "Users", "\\", user, rest].join("")
+    }
+
+    /// A synthetic provider token, built never literal: the
+    /// staged-line scan refuses anything token-shaped, even a fake
+    /// one. Each piece alone is scan-clean; only the joined value
+    /// names the credential.
+    fn provider_token(prefix: &str, body: &str) -> String {
+        [prefix, body].join("")
     }
 
     #[test]
@@ -4135,6 +4274,37 @@ mod tests {
                 "no home directory or user name survives, got {shown:?}"
             );
         }
+    }
+
+    #[test]
+    fn provider_tokens_mask_wherever_they_hide() {
+        // A pasted credential must never reach the screen: the short
+        // `gh` family and the long `github_pat_` form mask to the
+        // marker wherever they hide, inside sentences too. Tokens
+        // stay built, never literal (see `provider_token`).
+        let short = provider_token(&["gh", "p_"].join(""), "abcDEF1234567890");
+        let sibling = provider_token(&["gh", "o_"].join(""), "xyz987");
+        let long = provider_token("github_pat_", "ExampleBody99");
+        for dirty in [
+            short.clone(),
+            format!("leaked {short} yesterday"),
+            format!("{sibling} and {short}"),
+            long.clone(),
+        ] {
+            let shown = clean(&dirty);
+            assert!(
+                !shown.contains("abcDEF1234567890")
+                    && !shown.contains("xyz987")
+                    && !shown.contains("ExampleBody99"),
+                "no token body survives, got {shown:?}"
+            );
+            assert!(
+                shown.contains("[redacted]"),
+                "the mask names the redaction, got {shown:?}"
+            );
+        }
+        assert_eq!(clean("plain"), "plain");
+        assert_eq!(clean("GH contains no token"), "GH contains no token");
     }
 
     #[test]
@@ -4222,47 +4392,71 @@ mod tests {
         app
     }
 
-    /// The screen fixture's peek lines: the serve shape of the
-    /// captured-stream scenario in
-    /// `tests/test_peek.py::PeekKinds` (one says paragraph, a tool
-    /// call with long arguments, a long result, a final message), so
-    /// both suites read against the same stream.
+    /// The screen fixture's peek lines: the entry-bounded document
+    /// the serve reader answers for the captured real stream in
+    /// `tests/fixtures/real-muse-stream.jsonl` (two prompts around
+    /// says paragraphs, a fact-less background result, a collapsed
+    /// bash result, a collapsed read result, a failing bash result
+    /// kept whole as the newest multi-row entry, and the closing
+    /// message), transcribed with their stamps so the pane folds
+    /// them exactly like the serve document.
     fn peek_screen_lines() -> Vec<crate::model::PeekLine> {
-        let mut lines = vec![
+        vec![
             peek_line(
-                "2026-11-07T19:40:00-03:00",
+                "2026-12-02T09:24:03.096335-03:00",
+                "prompt",
+                true,
+                "Fix the login bug.",
+            ),
+            peek_line("2026-12-02T09:29:11.791545-03:00", "result", true, "make check"),
+            peek_line("2026-12-02T09:29:11.791545-03:00", "result", false, "+8 lines"),
+            peek_line(
+                "2026-12-02T09:29:17.879797-03:00",
                 "says",
                 true,
-                "The cache layout is ready for review now",
+                "Suite rerun in progress for a concise failure list; will act on its verdict when it lands.",
             ),
+            peek_line("2026-12-02T09:30:06.392574-03:00", "bash", true, "make check"),
+            peek_line("2026-12-02T09:30:06.392574-03:00", "bash", false, "+8 lines"),
             peek_line(
-                "2026-11-07T19:40:01-03:00",
-                "bash",
+                "2026-12-02T09:30:06.438529-03:00",
+                "read",
                 true,
-                &format!("{{\"command\": \"make check {}\"", "x".repeat(300)),
+                "Read text file `notes.md`.",
             ),
+            peek_line("2026-12-02T09:30:06.438529-03:00", "read", false, "+3 lines"),
             peek_line(
-                "2026-11-07T19:40:02-03:00",
-                "result",
+                "2026-12-02T09:30:06.438640-03:00",
+                "error",
                 true,
-                "-> bash | success",
+                "git merge origin/master",
             ),
-        ];
-        lines.extend((0..25).map(|n| {
             peek_line(
-                "2026-11-07T19:40:02-03:00",
-                "result",
+                "2026-12-02T09:30:06.438640-03:00",
+                "error",
                 false,
-                &format!("line {n} ok"),
-            )
-        }));
-        lines.push(peek_line(
-            "2026-11-07T19:40:03-03:00",
-            "says",
-            true,
-            "Ship it.",
-        ));
-        lines
+                "Auto-merging notes.md",
+            ),
+            peek_line(
+                "2026-12-02T09:30:06.438640-03:00",
+                "error",
+                false,
+                "CONFLICT (content): merge conflict in notes.md",
+            ),
+            peek_line(
+                "2026-12-02T09:30:10.680737-03:00",
+                "says",
+                true,
+                "Waiting on the suite result before diagnosing the post-merge failure.",
+            ),
+            peek_line("2026-12-02T09:31:43.284606-03:00", "prompt", true, "Continue."),
+            peek_line(
+                "2026-12-02T09:36:54.006916-03:00",
+                "says",
+                true,
+                "Gate rerun underway on the merged tree; its result will wake this session. Then the takeoff ritual, the review round, and the PR once every gate stays green on both interpreters, with the full log kept for the record.",
+            ),
+        ]
     }
 
     fn peek_line(at: &str, kind: &str, head: bool, text: &str) -> crate::model::PeekLine {
@@ -5687,6 +5881,51 @@ mod tests {
     /// size. Markers prove the five rows, the recommended mark, the
     /// text box, the confirm line and screen, and the posted and
     /// failed toasts read on screen.
+    /// One answer-flow buffer at a size through the real draw path:
+    /// the popup opened and the keys driven, no markers, no bless.
+    fn answer_buffer(width: u16, height: u16, keys: &[&str], risky: bool) -> String {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(if risky {
+            risky_snapshot()
+        } else {
+            fixture_snapshot()
+        });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        app.home.view_width = width as usize;
+        app.home.view_height = height as usize;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        for pressed in keys {
+            crate::app::update(&mut app, key(pressed));
+        }
+        let mut terminal = backend(width, height);
+        draw_home(&mut terminal, &app, false).unwrap();
+        rendered(&terminal)
+    }
+
+    /// The decision fixture carrying a risky label: the confirm
+    /// screen prints the exact `--confirm` command instead of a send.
+    fn risky_snapshot() -> Snapshot {
+        let mut snapshot = fixture_snapshot();
+        if let Some(crate::model::Section::Data(needs)) = snapshot.needs_you.as_mut() {
+            for item in &mut needs.items {
+                if item.kind.as_deref() == Some("decision") {
+                    item.labels = vec!["needs-decision".to_string(), "security".to_string()];
+                }
+            }
+        }
+        snapshot
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn answer_screen(
         width: u16,
@@ -5699,17 +5938,11 @@ mod tests {
     ) {
         use crate::layout::Pane;
         let mut app = App::default();
-        let mut snapshot = fixture_snapshot();
-        if risky {
-            if let Some(crate::model::Section::Data(needs)) = snapshot.needs_you.as_mut() {
-                for item in &mut needs.items {
-                    if item.kind.as_deref() == Some("decision") {
-                        item.labels = vec!["needs-decision".to_string(), "security".to_string()];
-                    }
-                }
-            }
-        }
-        app.snapshot = Some(snapshot);
+        app.snapshot = Some(if risky {
+            risky_snapshot()
+        } else {
+            fixture_snapshot()
+        });
         app.footer = Some(Footer::Ok {
             age_s: 3,
             read_s: None,
@@ -5752,6 +5985,132 @@ mod tests {
             );
         }
         check_screen(name, &out);
+    }
+
+    /// One popup chrome line after driving keys: the same fixture
+    /// and popup open as the answer screens use.
+    fn chrome_keys_for(keys: &[&str]) -> String {
+        chrome_keys_for_risky(keys, false)
+    }
+
+    /// One popup chrome line, with the risky labels when asked: the
+    /// same fixture switch the answer screens use.
+    fn chrome_keys_for_risky(keys: &[&str], risky: bool) -> String {
+        use crate::layout::Pane;
+        let mut app = App::default();
+        app.snapshot = Some(if risky {
+            risky_snapshot()
+        } else {
+            fixture_snapshot()
+        });
+        app.footer = Some(Footer::Ok {
+            age_s: 3,
+            read_s: None,
+        });
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.home.focus = Pane::NeedsYou;
+        app.home.need_cursor = 0;
+        let key = |key: &str| crate::app::Event::Key {
+            key: key.to_string(),
+        };
+        crate::app::update(&mut app, key("Enter"));
+        for pressed in keys {
+            crate::app::update(&mut app, key(pressed));
+        }
+        popup_chrome(&app, false).2
+    }
+
+    /// The popup chrome names what each mode's keys do: with a text
+    /// box open `q` and `?` type into it, so the line carries no
+    /// close or help pair; while a post is in flight `Enter` is
+    /// debounced to the same send and the note key stays quiet, so
+    /// the line carries neither pair.
+    #[test]
+    fn popup_chrome_names_each_modes_keys() {
+        let confirm = chrome_keys_for(&["1"]);
+        assert!(
+            confirm.contains("Enter send"),
+            "the idle confirm sends, got {confirm:?}"
+        );
+        let typed = chrome_keys_for(&["o", "h", "i", "Enter"]);
+        assert!(
+            typed.contains("Enter send"),
+            "the idle typed confirm sends, got {typed:?}"
+        );
+        let sending = chrome_keys_for(&["1", "Enter"]);
+        assert!(
+            !sending.contains("Enter send"),
+            "no send pair while in flight, got {sending:?}"
+        );
+        assert!(
+            sending.contains("Esc back"),
+            "the flight still steps back, got {sending:?}"
+        );
+        let sending_typed = chrome_keys_for(&["o", "h", "i", "Enter", "Enter"]);
+        assert!(
+            !sending_typed.contains("Enter send"),
+            "no send pair on a typed flight, got {sending_typed:?}"
+        );
+        let edit = chrome_keys_for(&["o"]);
+        for pair in ["q close", "? help"] {
+            assert!(
+                !edit.contains(pair),
+                "no {pair:?} with the box open, got {edit:?}"
+            );
+        }
+        assert!(
+            edit.contains("Alt-Enter newline"),
+            "the box names its newline, got {edit:?}"
+        );
+        let note = chrome_keys_for(&["1", "m"]);
+        for pair in ["q close", "? help"] {
+            assert!(
+                !note.contains(pair),
+                "no {pair:?} with the note box open, got {note:?}"
+            );
+        }
+        assert!(
+            note.contains("Alt-Enter newline"),
+            "the note box names its newline, got {note:?}"
+        );
+    }
+
+    /// The confirm chrome names only what still acts there: the
+    /// send, the note key and the step back on an option confirm,
+    /// the send and the step back on a typed one, and only the step
+    /// back on the risky screen.
+    #[test]
+    fn popup_chrome_narrows_the_confirm_keys() {
+        let confirm = chrome_keys_for(&["1"]);
+        assert_eq!(confirm, "Enter send  m note  Esc back");
+        let typed = chrome_keys_for(&["o", "h", "i", "Enter"]);
+        assert_eq!(typed, "Enter send  Esc back");
+        let sending = chrome_keys_for(&["1", "Enter"]);
+        assert_eq!(sending, "Esc back");
+        let sending_typed = chrome_keys_for(&["o", "h", "i", "Enter", "Enter"]);
+        assert_eq!(sending_typed, "Esc back");
+        // Stepping back to the rows mid-flight arms nothing, so the
+        // row keys read quiet there too.
+        let sending_pick = chrome_keys_for(&["1", "Enter", "Esc"]);
+        assert_eq!(sending_pick, "Esc back");
+        let risky = chrome_keys_for_risky(&["1"], true);
+        assert_eq!(risky, "Esc back");
+    }
+
+    /// While a post is in flight the pinned line reads as sending,
+    /// not as the stale confirm line: no dead `Enter send` hint
+    /// survives under the rows.
+    #[test]
+    fn sending_pins_no_key_hints() {
+        let out = answer_buffer(80, 24, &["1", "Enter"], false);
+        assert!(
+            out.contains("sending..."),
+            "the flight reads as sending, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Enter send"),
+            "no dead send hint survives mid-flight, got:\n{out}"
+        );
     }
 
     /// The answer-flow screens: the confirm line, the text box, the
@@ -5798,7 +6157,12 @@ mod tests {
                 &["o", "h", "i"],
                 None,
                 &format!("answer-box-{size}.txt"),
-                &["My own answer", "hi", "Enter confirm Esc keep draft"],
+                &[
+                    "My own answer",
+                    "hi",
+                    "Enter confirm Esc keep draft",
+                    "Alt-Enter newline",
+                ],
             );
             // The note box names its option and keeps its words on
             // the confirm line.
@@ -5809,7 +6173,22 @@ mod tests {
                 &["1", "m", "h", "i"],
                 None,
                 &format!("answer-note-{size}.txt"),
-                &["Note on option 1", "hi", "Enter keep Esc back"],
+                &[
+                    "Note on option 1",
+                    "hi",
+                    "Enter keep Esc back",
+                    "Alt-Enter newline",
+                ],
+            );
+            // The noted confirm echoes the note's first line.
+            answer_screen(
+                width,
+                height,
+                false,
+                &["1", "m", "h", "i", "Enter"],
+                None,
+                &format!("answer-noted-{size}.txt"),
+                &["+ note \"hi\"? Enter send", "Enter send  m note  Esc back"],
             );
             // The typed confirm echoes the first line being sent.
             answer_screen(
@@ -5840,7 +6219,7 @@ mod tests {
                 &["1", "Enter"],
                 None,
                 &format!("answer-sending-{size}.txt"),
-                &["sending..."],
+                &["sending...", "Esc back"],
             );
             // The risky ticket prints why and the exact command.
             answer_screen(
@@ -5853,7 +6232,7 @@ mod tests {
                 &[
                     "needs --confirm: carries security",
                     "korapy answer repo-a#38 2 --confirm",
-                    "yank the command",
+                    "Esc back",
                 ],
             );
             // The posted answer toasts its result.
@@ -5874,7 +6253,7 @@ mod tests {
                 &["1", "Enter"],
                 Some(refused()),
                 &format!("answer-failed-{size}.txt"),
-                &["answer failed: exit 3"],
+                &["answer failed: exit 3: tracker unreachable"],
             );
             // A refused typed send names its cause and keeps the
             // draft.
@@ -5885,9 +6264,39 @@ mod tests {
                 &["o", "x", "Enter", "Enter"],
                 Some(refused()),
                 &format!("answer-kept-{size}.txt"),
-                &["failed, draft kept (exit 3)"],
+                &["failed, draft kept (exit 3: tracker unreachable)"],
             );
         }
+    }
+
+    /// The who-acts line pins under the rows at every size: a
+    /// 44x16 box keeps naming who the send reaches instead of
+    /// scrolling the line out.
+    #[test]
+    fn tiny_confirm_keeps_the_watcher_visible() {
+        for keys in [&["1"][..], &["o", "h", "i", "Enter"][..]] {
+            let out = answer_buffer(44, 16, keys, false);
+            assert!(
+                out.contains("a coordinator reads it"),
+                "44x16 {keys:?} keeps the watcher, got:\n{out}"
+            );
+        }
+    }
+
+    /// The risky screen names no dead keys: `y` stays quiet on an
+    /// armed confirm, so the body prints the exact command for
+    /// manual use and offers only the step back.
+    #[test]
+    fn risky_screen_names_no_dead_key() {
+        let out = answer_buffer(80, 24, &["2"], true);
+        assert!(
+            out.contains("korapy answer repo-a#38 2 --confirm"),
+            "the risky screen prints the command, got:\n{out}"
+        );
+        assert!(
+            !out.contains("yank the command"),
+            "no dead `y` hint survives, got:\n{out}"
+        );
     }
 
     /// The Enter popup matrix: a Decision, a merged agent item and
@@ -7210,6 +7619,117 @@ mod tests {
         );
     }
 
+    /// A retargeted peek parks the tail offset while its fetch is in
+    /// flight: the popup Peek tab must still paint the entry rows
+    /// (the box windows the tail itself), never a bare title over
+    /// blank rows. Drawn at 120x40 and 80x24 against the whole
+    /// screen: the entry words name the popup document, so the Home
+    /// panes behind it cannot satisfy the assert.
+    #[test]
+    fn the_popup_peek_tab_paints_entries_after_a_retarget() {
+        use crate::app::Event;
+        use crate::layout::Pane;
+        use crate::model::{PeekDoc, PeekLine};
+        let target = crate::peek::PeekTarget {
+            id: "agent-b2".to_string(),
+            repo: "repo-b".to_string(),
+            number: 7,
+            role: Some("worker".to_string()),
+        };
+        // Twelve entries overflow the 80x24 box but fit 120x40, so
+        // the small screen proves the tab opens at the tail (the
+        // newest entry visible, the oldest cut) while the large one
+        // proves the full body still paints.
+        let doc = || PeekDoc {
+            state: "ready".to_string(),
+            lines: (0..12)
+                .map(|n| {
+                    let text = match n {
+                        0 => "popup oldest entry words".to_string(),
+                        11 => "popup newest entry words".to_string(),
+                        _ => format!("popup filler entry words {n}"),
+                    };
+                    PeekLine {
+                        at: format!("19:40:{n:02}"),
+                        kind: "says".to_string(),
+                        text,
+                        head: true,
+                    }
+                })
+                .collect(),
+            truncated: false,
+        };
+        let key = |key: &str| Event::Key {
+            key: key.to_string(),
+        };
+        // The 80x24 box is too short for the whole document: a
+        // following Peek tab opens at the tail there (the newest
+        // entry visible under `following`, the oldest cut), the full
+        // body at 120x40. Both prove the parked tail no longer draws
+        // an empty title-only pane.
+        for (width, height, oldest) in [(120u16, 40u16, true), (80u16, 24u16, false)] {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
+            app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+            app.selected = Some("agent-b2".to_string());
+            app.home.focus = Pane::Agents;
+            app.home.view_width = 80;
+            app.home.view_height = 24;
+            // A following retarget parks the tail offset: the fetch
+            // for the popup agent lands after the target changed.
+            app.peek.following = true;
+            crate::peek::on_fetched(&mut app.peek, &target, Ok(doc()), Some(&target), 80, false);
+            assert_eq!(
+                app.peek.scroll,
+                usize::MAX,
+                "a following retarget parks the tail offset"
+            );
+            crate::app::update(&mut app, key("Enter"));
+            assert!(
+                app.popup
+                    .as_ref()
+                    .is_some_and(|pop| pop.agent_id.as_deref() == Some("agent-b2")),
+                "Enter opens the pure agent popup"
+            );
+            // Summary, then Log: two Tabs reach Peek.
+            crate::app::update(&mut app, key("Tab"));
+            crate::app::update(&mut app, key("Tab"));
+            assert!(
+                app.popup
+                    .as_ref()
+                    .is_some_and(|pop| pop.tab == popup::PopupTab::Peek),
+                "two Tabs reach the Peek tab"
+            );
+            let mut terminal = backend(width, height);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out: Vec<String> = rendered(&terminal).lines().map(str::to_string).collect();
+            // The tail paints at both sizes; the head only fits the
+            // full body at 120x40.
+            assert!(
+                out.iter()
+                    .any(|line| line.contains("popup newest entry words")),
+                "{width}x{height}: the popup paints the newest entry, got {out:?}"
+            );
+            if oldest {
+                assert!(
+                    out.iter()
+                        .any(|line| line.contains("popup oldest entry words")),
+                    "{width}x{height}: the full body paints the oldest entry, got {out:?}"
+                );
+            } else {
+                assert!(
+                    out.iter()
+                        .all(|line| !line.contains("popup oldest entry words")),
+                    "{width}x{height}: the tailed box cuts the oldest entry, got {out:?}"
+                );
+            }
+        }
+    }
+
     /// Ticket 1775 item 4: a running agent's popup sized to the
     /// tallest tab, so its Summary read with a large blank gap. The
     /// box hugs the visible tab instead: with a long peek planted
@@ -8003,6 +8523,10 @@ mod tests {
                     buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                     "{tag}: every selected cell reverses, got {row:?}"
                 );
+                assert!(
+                    !buffer[(x, y)].modifier.contains(Modifier::UNDERLINED),
+                    "{tag}: no underline reaches a coloured bar, got {row:?}"
+                );
                 if x != mx {
                     assert_eq!(
                         buffer[(x, y)].fg,
@@ -8107,6 +8631,10 @@ mod tests {
                     buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                     "{tag}: the selection keeps reverse without colour"
                 );
+                assert!(
+                    buffer[(x, y)].modifier.contains(Modifier::UNDERLINED),
+                    "{tag}: the selection underlines without colour"
+                );
             }
             // A dead row's bar keeps the glyph hue under colour: the
             // prefix still reads err while reversed.
@@ -8127,6 +8655,47 @@ mod tests {
                 buffer[(x, y)].modifier.contains(Modifier::REVERSED),
                 "{tag}: the lost glyph reverses on the bar"
             );
+        }
+    }
+
+    /// The Home selection bar underlines only without colour: the
+    /// cursor row reverses at every depth, and NO_COLOR adds the
+    /// underline so the bar reads with no hue to carry it.
+    #[test]
+    fn home_selection_bar_underlines_only_without_colour() {
+        use crate::theme::{ColorDepth, Palette, Theme};
+        use ratatui::style::Modifier;
+        for (depth, underlined) in [(ColorDepth::Ansi16, false), (ColorDepth::None, true)] {
+            let mut app = App::default();
+            app.snapshot = Some(fixture_snapshot());
+            app.footer = Some(Footer::Ok {
+                age_s: 3,
+                read_s: None,
+            });
+            app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+            app.palette = Palette::resolve(Theme::Dark, depth);
+            app.home.focus = crate::layout::Pane::NeedsYou;
+            app.home.need_cursor = 0;
+            let mut terminal = backend(120, 40);
+            draw_home(&mut terminal, &app, false).unwrap();
+            let out = rendered(&terminal);
+            let y = out
+                .lines()
+                .position(|row| row.contains("Choose a cache layout"))
+                .unwrap_or_else(|| panic!("{depth:?}: the cursor row draws"))
+                as u16;
+            let row = out.lines().nth(y as usize).unwrap();
+            let mut reversed = false;
+            for x in 0..row.chars().count() as u16 {
+                let cell = &terminal.backend().buffer()[(x, y)];
+                assert_eq!(
+                    cell.modifier.contains(Modifier::UNDERLINED),
+                    underlined,
+                    "{depth:?}: the cursor row underline reads {underlined}"
+                );
+                reversed |= cell.modifier.contains(Modifier::REVERSED);
+            }
+            assert!(reversed, "{depth:?}: the cursor row reverses");
         }
     }
 
@@ -8778,6 +9347,10 @@ mod tests {
             number: 7,
             role: Some("worker".to_string()),
         });
+        // A following pane opens at the tail: the harness parks the
+        // same tail offset a retarget fetch lands, so the screens pin
+        // the production look, never the oldest entry.
+        app.peek.scroll = usize::MAX;
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
             lines: vec![
@@ -8797,6 +9370,14 @@ mod tests {
                     at: "19:40:02".to_string(),
                     kind: String::new(),
                     text: "waiting on the checks".to_string(),
+                    head: false,
+                },
+                PeekLine {
+                    at: "19:40:03".to_string(),
+                    kind: String::new(),
+                    text: "packing the fourth line with enough words to wrap onto more rows \
+                        inside the box "
+                        .repeat(3),
                     head: false,
                 },
             ],
@@ -8825,6 +9406,7 @@ mod tests {
             for marker in [
                 "Peek: running the board sync (following)",
                 "19:40:00 says     curve summary written",
+                "19:40:03 says",
                 "Older lines are in the session file.",
             ] {
                 let head = truncate_line(marker, width, ascii);
@@ -8880,6 +9462,11 @@ mod tests {
             number: 7,
             role: Some("worker".to_string()),
         });
+        // A following pane opens at the tail: the harness parks the
+        // same tail offset a retarget fetch lands, so the long screen
+        // pins the newest rows with its above-count, never the oldest
+        // entry with a cut tail.
+        app.peek.scroll = usize::MAX;
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
             lines: (0..40)

@@ -172,20 +172,26 @@ def _finite_number(value):
     return _math.isfinite(value)
 
 
-def agent_status(row, quiet_after_s):
+def agent_status(row, quiet_after_s, unit_live=None):
     """One agent's status word from its snapshot row (pure).
 
     The one classifier every client reads: the web pane, Home and
     Tickets views render the row's `status` verbatim, and the TUI reads
     the same word. Finished rows read their outcome (`failed` stays
-    `failed`, like `timed-out`, anything else reads `ended`). Stale
-    rows read `lost`: only a live unit is ever busy, so a command fact
-    never overrides it. A live row carrying the snapshot's command
-    reads `running` past the quiet bound: the agent is silent because
-    the command holds it, not because it went quiet. A silent row past
-    the bound reads `quiet`, everything else reads `running`. Anything
-    but a row reads `unknown`, never a guess; an unusable bound reads
-    as no bound, so the row reads `running` instead of `quiet`.
+    `failed`, like `timed-out`, anything else reads `ended`). A stale
+    row with a live unit reads `quiet`: the agent runs without a fresh
+    heartbeat, so the fleet shows it silent instead of dropping it. A
+    stale row without one reads `lost`: the unit is dead, or the unit
+    reading never proved it live. Only a live unit is ever busy, so a
+    command fact never overrides a stale row. A live row carrying the
+    snapshot's command reads `running` past the quiet bound: the agent
+    is silent because the command holds it, not because it went quiet.
+    A silent row past the bound reads `quiet`, everything else reads
+    `running`. Anything but a row reads `unknown`, never a guess; an
+    unusable bound reads as no bound, so the row reads `running`
+    instead of `quiet`. `unit_live` is the snapshot's unit reading for
+    the row (True only when the manager lists the unit live); None
+    reads as unproven, never as live.
     """
     word = "unknown"
     if isinstance(row, dict):
@@ -193,7 +199,7 @@ def agent_status(row, quiet_after_s):
         if state == "finished":
             word = "failed" if row.get("derived") in ("failed", "timed-out") else "ended"
         elif state == "stale":
-            word = "lost"
+            word = "quiet" if unit_live is True else "lost"
         elif state == "live" and isinstance(row.get("command"), str) and row.get("command") != "":
             word = "running"
         elif (
@@ -249,6 +255,12 @@ _WINDOWS_PATH = _re.compile(r"^[A-Za-z]:[\\/]")
 #: truncated to `ACTIVITY_MAX`: the screen favors keeping SHAs over
 #: dropping them, and the digit mix is what marks a blob a secret.
 _BLOB_CHARS = _re.compile(r"[A-Za-z0-9+/=_-]+\Z")
+
+#: Provider-issued tokens too short for the blob floor: the short
+#: `gh` family and the long `github_pat_` form, dropped whole
+#: wherever they hide. Spelled as a class plus a prefix, never as a
+#: token: no staged line may carry anything token-shaped, even fake.
+_GH_TOKEN = _re.compile(r"github_pat_[A-Za-z0-9]+|gh[phousr]_[A-Za-z0-9]+")
 _BLOB_MIN = 32
 
 
@@ -290,6 +302,8 @@ def _screen_token(word):
     fragment, a credentialed URL, a long blob) are dropped whole.
     """
     if _SECRET_KV.search(word):
+        return None
+    if _GH_TOKEN.search(word):
         return None
     if "://" in word and "@" in word:
         return None

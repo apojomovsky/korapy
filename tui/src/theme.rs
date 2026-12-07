@@ -220,6 +220,33 @@ impl Palette {
         Palette { theme, depth }
     }
 
+    /// The selection-bar style over one tone: a reverse bar,
+    /// underlined where no colour reaches. Home rows, Agents rows
+    /// and Decision options share it, so the cursor reads the same
+    /// at every depth: one helper, never a parallel rule.
+    pub fn selected(&self, tone: Tone) -> ratatui::style::Style {
+        use ratatui::style::Modifier;
+        let mut style = self.style(tone).add_modifier(Modifier::REVERSED);
+        if self.depth == ColorDepth::None {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        style
+    }
+
+    /// The search-hit badge: warn reversed, underlined where no
+    /// colour reaches. Home and Agents share it, so a hit reads the
+    /// same at every depth: one helper, never a parallel rule. The
+    /// row holding the current hit adds the underline itself, like
+    /// the selection bar does.
+    pub fn marked(&self) -> ratatui::style::Style {
+        use ratatui::style::Modifier;
+        let mut marked = self.style(Tone::Warn).add_modifier(Modifier::REVERSED);
+        if self.depth == ColorDepth::None {
+            marked = marked.add_modifier(Modifier::UNDERLINED);
+        }
+        marked
+    }
+
     /// The foreground style for one tone: the token hex as RGB at
     /// truecolor, the fixed index at 256 colours, the named colour
     /// at 16 colours, and no foreground at all under `NO_COLOR`
@@ -456,10 +483,32 @@ pub fn color_summary(choice: &ColorChoice) -> String {
     format!("colour: {} ({}), theme {}", depth, choice.reason, theme)
 }
 
+/// The OSC 11 background query budget: 100 ms by default, held open
+/// longer when `KORAPY_TUI_QUERY_TIMEOUT_MS` names milliseconds,
+/// clamped to 60 s so an exported huge value plus a silent terminal
+/// cannot hang startup for longer. The startup keypress smoke test
+/// holds the window open so its keypress lands mid-query on every
+/// run, however loaded the host is; the stashed byte ends the read
+/// at once, so startup never waits out the budget. Missing,
+/// unparsable and zero values fall back to the default, so a typo
+/// never hangs startup.
+pub fn query_timeout() -> Duration {
+    const DEFAULT_MS: u64 = 100;
+    const MAX_MS: u64 = 60_000;
+    let ms = std::env::var("KORAPY_TUI_QUERY_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(|ms| ms.min(MAX_MS))
+        .unwrap_or(DEFAULT_MS);
+    Duration::from_millis(ms)
+}
+
 /// Whether the terminal answers the OSC 11 background query through
 /// the injected IO: never touch input that is already waiting (a
 /// keypress in flight skips the query instead of being eaten), then
-/// send the query and parse the reply. Pure over the answers the
+/// send the query and parse the reply within the [`query_timeout`]
+/// budget. Pure over the answers the
 /// fakes give, so the keypress rule is tested, not trusted.
 pub fn query_background_color(
     input_pending: &dyn Fn() -> bool,
@@ -470,7 +519,7 @@ pub fn query_background_color(
         return OscAnswer::Unknown;
     }
     write_query();
-    match read_reply(Duration::from_millis(100)) {
+    match read_reply(query_timeout()) {
         Some(reply) => parse_osc11_reply(&reply),
         None => OscAnswer::Unknown,
     }
@@ -645,6 +694,7 @@ mod tests {
                 "COLORFGBG",
                 "COLORTERM",
                 "NO_COLOR",
+                "KORAPY_TUI_QUERY_TIMEOUT_MS",
             ] {
                 saved.push((key.to_string(), std::env::var(key).ok()));
             }
@@ -982,6 +1032,24 @@ mod tests {
     }
 
     #[test]
+    fn the_query_budget_defaults_to_100ms() {
+        // The smoke test holds the window open through the
+        // environment; anything missing, unparsable or zero falls
+        // back to the 100 ms default instead of hanging startup.
+        let _guard = LocaleGuard::take();
+        LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", None);
+        assert_eq!(query_timeout(), Duration::from_millis(100));
+        LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", Some("not-a-number"));
+        assert_eq!(query_timeout(), Duration::from_millis(100));
+        LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", Some("0"));
+        assert_eq!(query_timeout(), Duration::from_millis(100));
+        LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", Some(" 30000 "));
+        assert_eq!(query_timeout(), Duration::from_millis(30_000));
+        LocaleGuard::set("KORAPY_TUI_QUERY_TIMEOUT_MS", Some("999999999"));
+        assert_eq!(query_timeout(), Duration::from_millis(60_000));
+    }
+
+    #[test]
     fn status_words_map_to_the_sent_hues() {
         assert_eq!(tone_for_status("running"), Tone::Ok);
         assert_eq!(tone_for_status("quiet"), Tone::Warn);
@@ -1053,6 +1121,82 @@ mod tests {
             .style(Tone::Border)
             .add_modifier
             .contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn the_selection_bar_reverses_and_underlines_only_without_colour() {
+        use ratatui::style::Modifier;
+        // One rule for every selection bar: reverse everywhere,
+        // underlined where no colour reaches.
+        for depth in [
+            ColorDepth::Ansi16,
+            ColorDepth::Palette256,
+            ColorDepth::Truecolor,
+        ] {
+            let bar = Palette::resolve(Theme::Dark, depth).selected(Tone::Text);
+            assert!(
+                bar.add_modifier.contains(Modifier::REVERSED),
+                "{depth:?} reverses the bar"
+            );
+            assert!(
+                !bar.add_modifier.contains(Modifier::UNDERLINED),
+                "{depth:?} keeps colour bars underline-free"
+            );
+        }
+        let bare = Palette::resolve(Theme::Dark, ColorDepth::None).selected(Tone::Text);
+        assert!(
+            bare.add_modifier.contains(Modifier::REVERSED),
+            "NO_COLOR keeps the reverse"
+        );
+        assert!(
+            bare.add_modifier.contains(Modifier::UNDERLINED),
+            "NO_COLOR underlines the bar"
+        );
+        assert_eq!(
+            bare.fg,
+            Palette::resolve(Theme::Dark, ColorDepth::None)
+                .style(Tone::Text)
+                .fg,
+            "the bar keeps its tone"
+        );
+    }
+
+    #[test]
+    fn the_hit_badge_reverses_and_underlines_only_without_colour() {
+        use ratatui::style::Modifier;
+        // One rule for every search-hit badge: warn reversed
+        // everywhere, underlined where no colour reaches.
+        for depth in [
+            ColorDepth::Ansi16,
+            ColorDepth::Palette256,
+            ColorDepth::Truecolor,
+        ] {
+            let badge = Palette::resolve(Theme::Dark, depth).marked();
+            assert!(
+                badge.add_modifier.contains(Modifier::REVERSED),
+                "{depth:?} reverses the badge"
+            );
+            assert!(
+                !badge.add_modifier.contains(Modifier::UNDERLINED),
+                "{depth:?} keeps colour badges underline-free"
+            );
+        }
+        let bare = Palette::resolve(Theme::Dark, ColorDepth::None).marked();
+        assert!(
+            bare.add_modifier.contains(Modifier::REVERSED),
+            "NO_COLOR keeps the reverse"
+        );
+        assert!(
+            bare.add_modifier.contains(Modifier::UNDERLINED),
+            "NO_COLOR underlines the badge"
+        );
+        assert_eq!(
+            bare.fg,
+            Palette::resolve(Theme::Dark, ColorDepth::None)
+                .style(Tone::Warn)
+                .fg,
+            "the badge keeps its tone"
+        );
     }
 
     #[test]
