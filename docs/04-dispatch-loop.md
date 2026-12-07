@@ -601,6 +601,23 @@ rule is triggered. Anything less certain (a stale-but-present agent, a
 live unit with no heartbeat) is left for the stuck handling in
 section 5.
 
+Board write budget: a board repo's sync step adopts missing open
+(and recently closed) issues onto the board, up to
+`board.add_per_pass` per repo per pass, and syncs the Status column
+for a mapped project, up to `board.status_per_pass` per repo per
+pass. An item the board cannot take (closed, unknown to the board,
+or refused) counts once against that pass's budget, then cools for
+`sync.BOARD_ADD_COOLDOWN_S` (one hour): while cooling the step skips
+it without attempting or counting it, so new issues stop queueing
+behind stuck items. A later success clears the set-aside, and
+`korapy board sweep` runs uncapped and ignores it. Every complete
+poll also records which open rows are still off the board and for
+how many passes; the pass summary prints the adds and the oldest
+issue number still off the board (`board kept: N added, ...,
+oldest off-board: repo#N`), and `korapy doctor` warns with a
+`board-offboard:repo` row when an issue has been off the board for
+more than `boarddoctor.OFFBOARD_STALL_PASSES` (3) passes.
+
 ## 5. The ticket lifecycle the loop drives
 
 States and who moves them:

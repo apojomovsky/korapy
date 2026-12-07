@@ -153,7 +153,7 @@ class BoardSchemaStoreTest(unittest.TestCase):
         finally:
             raw.close()
         with open_store(self.tmp) as store:
-            self.assertEqual(board.SCHEMA_VERSION, 7)
+            self.assertEqual(board.SCHEMA_VERSION, 8)
             self.assertEqual(store.get_cursor(REPO, sync.CURSOR_NAME), "cursor-1")
             self.assertIsNone(store.board_schema_get(REPO))
             store.board_schema_put(REPO, sync.schema_payload(schema()), T0)
