@@ -162,6 +162,9 @@ class ClassifyRefusalTest(unittest.TestCase):
     def test_total_full_is_host_load(self):
         self.assertEqual(starve.classify_refusal(admission.TOTAL_FULL, "host full"), "load")
 
+    def test_reserve_is_host_load(self):
+        self.assertEqual(starve.classify_refusal(admission.RESERVE, "reserve"), "load")
+
     def test_load_factor_refusal_is_host_load(self):
         reason = admission.load_refusal(2.5, 1.2, described="start blue app#7")
         self.assertIsNotNone(reason)

@@ -1404,6 +1404,7 @@ def _default_host_inputs(registered):
             registered,
             total_cap=resolved["admission.total_cap"],
             repo_cap=resolved["admission.repo_cap"],
+            reserve=admission.check_reserve(resolved["admission.reserve_for_resumes"]),
         ),
         resolved["board.hold_label"],
     )
@@ -3452,6 +3453,10 @@ def _gate_all(
 
     blocked_states = {key: crow.state for key, crow in by_key.items()}
     stop_starts = False
+    #: Resume, fix and review rows skipped only on capacity, oldest
+    #: first: a later fresh start is refused while any of these waits,
+    #: naming the first, so the refusal reads as waiting, not failure.
+    waiting: list[str] = []
     gated_rows = []
     for candidate in order(candidates, milestone_first=milestone_projects):
         suffix = ""
@@ -3466,6 +3471,9 @@ def _gate_all(
                 and counted.get(candidate.project, 0) >= floor_of(candidate.project)
             ):
                 ref = f"{candidate.request.repo}#{candidate.request.number}"
+                reason = f"{ref}: host full, new starts stop here{suffix}"
+                if waiting:
+                    reason += f"; {waiting[0]} waits on capacity, resumes and reviews first"
                 gated_rows.append(
                     Gated(
                         project=candidate.project,
@@ -3473,7 +3481,7 @@ def _gate_all(
                         number=candidate.request.number,
                         kind=effective_kind,
                         verdict="skip",
-                        reason=f"{ref}: host full, new starts stop here{suffix}",
+                        reason=reason,
                         code=admission.TOTAL_FULL,
                     )
                 )
@@ -3522,7 +3530,28 @@ def _gate_all(
             if _repo_unverified(repo, sync_failed_repos):
                 cause = _refusal_cause(repo, budget_skipped_repos)
                 verdict = replace(verdict, reason=f"{verdict.reason}; {cause}, row unverified")
-        if verdict.code == admission.TOTAL_FULL:
+        if verdict.code in (admission.TOTAL_FULL, admission.RESERVE):
+            stop_starts = True
+        if (
+            verdict.verdict == "skip"
+            and verdict.kind in admission.WAITING_KINDS
+            and verdict.code in (admission.TOTAL_FULL, admission.RESERVE)
+        ):
+            waiting.append(f"{verdict.repo}#{verdict.number}")
+        elif verdict.verdict != "skip" and verdict.kind in admission.FRESH_KINDS and waiting:
+            ref = f"{verdict.repo}#{verdict.number}"
+            verdict = Gated(
+                project=verdict.project,
+                repo=verdict.repo,
+                number=verdict.number,
+                kind=verdict.kind,
+                verdict="skip",
+                reason=(
+                    f"{ref}: fresh start refused: {waiting[0]} waits on capacity, "
+                    "resumes and reviews first" + suffix
+                ),
+                code=admission.TOTAL_FULL,
+            )
             stop_starts = True
         gated_rows.append(verdict)
     return (
@@ -8067,6 +8096,7 @@ def production_launcher(
                 host_ledger_fn=host_ledger.ensure,
                 idle=idle,
                 started_by="loop",
+                kind="review",
             )
             return unit, note
         if kind == "resume":
@@ -8107,6 +8137,7 @@ def production_launcher(
             host_ledger_fn=host_ledger.ensure,
             idle=idle,
             started_by="loop",
+            kind=kind,
         )
         return unit, note
 
