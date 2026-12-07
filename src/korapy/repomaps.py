@@ -133,7 +133,7 @@ def tracker_project(repo, maps):
 
 
 def area_configs_for(registered):
-    """Per-project (prefix, hold_until_merged, fail_open). Pure lookup.
+    """Per-project (prefix, hold_until_merged, fail_open, cap, caps). Pure lookup.
 
     The one resolver for a pass: the drive pass resolves once and
     threads the map into its gate params and the claiming pass, and
@@ -143,17 +143,42 @@ def area_configs_for(registered):
     map and reads as opted out: the same broken file already fails
     the pass through the quota settings the main loop resolves for
     that project, so this reader adds no second problem for the same
-    file.
+    file. `cap` is the `drive.area_cap` default and `caps` the
+    `drive.area_caps` overrides; every override key must name an area
+    under the prefix, else this raises SettingsError naming the
+    project and key, so a misplaced override fails the pass instead
+    of running silent. Without a prefix the lock is off and overrides
+    read as no limits.
     """
+    from korapy import eligibility
+
     configs = {}
     for project in registered:
         try:
             resolved = settings.load(root=project.root)
         except settings.SettingsError:
             continue
+        prefix = resolved["drive.area_prefix"]
+        cap = resolved["drive.area_cap"]
+        caps = resolved["drive.area_caps"]
+        if not isinstance(caps, dict):
+            caps = {}
+        else:
+            caps = dict(caps)
+        if prefix:
+            for label in caps:
+                if not eligibility.area_paths([label], prefix=prefix):
+                    raise settings.SettingsError(
+                        f"{project.root}: drive.area_caps key {label!r} names no area "
+                        f"under prefix {prefix!r}"
+                    )
+        else:
+            caps = {}
         configs[project.name] = (
-            resolved["drive.area_prefix"],
+            prefix,
             resolved["drive.area_hold_until_merged"],
             resolved["drive.area_fail_open"],
+            cap,
+            caps,
         )
     return configs

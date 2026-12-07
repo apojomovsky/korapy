@@ -316,6 +316,8 @@ TAIL = """# Defaults: uncomment to override.
 #
 # [drive]
 # drive.agent_host = ""  # display name for the host segment of minted agent ids (empty hashes the hostname)
+# drive.area_cap = 1  # workers that may run at once in one label area (1 keeps the single lane)
+# drive.area_caps = {}  # per-area worker limits by full area label, winning over drive.area_cap (for example "area:ci" = 1 while the default is 2)
 # drive.area_fail_open = false  # area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets
 # drive.area_hold_until_merged = true  # area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
@@ -545,6 +547,8 @@ commits.conventional = false
 #
 # [drive]
 # drive.agent_host = ""  # display name for the host segment of minted agent ids (empty hashes the hostname)
+# drive.area_cap = 1  # workers that may run at once in one label area (1 keeps the single lane)
+# drive.area_caps = {}  # per-area worker limits by full area label, winning over drive.area_cap (for example "area:ci" = 1 while the default is 2)
 # drive.area_fail_open = false  # area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets
 # drive.area_hold_until_merged = true  # area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")

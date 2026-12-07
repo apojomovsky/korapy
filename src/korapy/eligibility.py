@@ -225,6 +225,72 @@ def area_hold(candidate: TicketRow, rows, *, prefix: str, hold_until_merged: boo
     return None
 
 
+def area_limit(area: tuple, *, cap: int = 1, caps=None, prefix: str = "") -> int:
+    """The worker limit for one candidate area path. Pure.
+
+    `area` is one path from `area_paths` (for example `("ci", "suite")`);
+    `cap` is the project default and `caps` maps full area labels (for
+    example `"area:ci"`) to per-area overrides. The longest override
+    that equals or prefixes the area wins, so a parent override covers
+    its children unless a child overrides it; with no match the
+    default wins. An empty prefix reads the default: without the lock
+    there are no limits to resolve.
+    """
+    if not prefix:
+        return cap
+    best = None
+    for label, limit in (caps or {}).items():
+        paths = area_paths([label], prefix=prefix)
+        if not paths:
+            continue
+        override = paths[0]
+        if len(override) <= len(area) and tuple(area[: len(override)]) == override:
+            if best is None or len(override) > len(best[0]):
+                best = (override, limit)
+    if best is None:
+        return cap
+    return best[1]
+
+
+def drain_block(candidate_areas, candidate_priority, waiters):
+    """The drain hit for a start candidate, else None. Pure.
+
+    `candidate_areas` are the candidate's paths from `area_paths` and
+    `waiters` are `(areas, priority, ref)` triples for the tickets
+    already refused on their area limit this pass. A waiter with a
+    strictly higher priority rank drains a candidate whose area
+    overlaps the waiter's: the loop starts no lower-priority ticket
+    while the higher one waits. `priority:urgent` never participates
+    on either side: urgent tickets stay the maintainers' own. Equal
+    ranks never drain. Returns `(area, waiter ref, waiter priority)`
+    for the highest-ranked overlapping waiter, naming the candidate's
+    overlapping area; ties keep the earliest waiter.
+    """
+    if candidate_priority == "urgent":
+        return None
+    rank = tracker.priority_rank(candidate_priority)
+    best = None
+    for waiter_areas, waiter_priority, waiter_ref in waiters or ():
+        if waiter_priority == "urgent":
+            continue
+        waiter_rank = tracker.priority_rank(waiter_priority)
+        if waiter_rank <= rank:
+            continue
+        for candidate_area in candidate_areas or ():
+            for waiter_area in waiter_areas or ():
+                if _areas_overlap(candidate_area, waiter_area):
+                    if best is None or waiter_rank > best[0]:
+                        best = (
+                            waiter_rank,
+                            ":".join(candidate_area),
+                            waiter_ref,
+                            waiter_priority,
+                        )
+    if best is None:
+        return None
+    return (best[1], best[2], best[3])
+
+
 @dataclass(frozen=True)
 class StartRequest:
     """One ticket the policy wants worked on, with its dispatch kind.

@@ -3989,13 +3989,17 @@ def load_area_report() -> list[AreaSite] | None:
         except ValueError:
             continue
     counts = unreadable_area_counts(entries)
+    try:
+        from korapy import repomaps
+
+        area_configs = repomaps.area_configs_for(registered)
+    except Exception:  # noqa: BLE001 - without prefixes no row holds an area
+        area_configs = {}
     sites = []
     for project in registered:
-        try:
-            resolved = settings.load(root=project.root)
-        except settings.SettingsError:
+        if project.name not in area_configs:
             continue
-        prefix = resolved["drive.area_prefix"]
+        prefix = area_configs[project.name][0]
         column = False
         try:
             names = settings.repo_names(project.root)

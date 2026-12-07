@@ -11,7 +11,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from korapy import admission, board, drive, drivehub, eligibility, settings
+from korapy import admission, board, drive, drivehub, eligibility, repomaps, settings
 from korapy.eligibility import LinkedPull, StartRequest
 from tests.test_drive import policy_source, stored
 from tests.test_drive_hub import FakeHub
@@ -426,7 +426,7 @@ class AreaFetchTest(unittest.TestCase):
                 pulls_max_calls=20,
                 claims_by_key={},
                 driven={"blue": frozenset({"app", "api"})},
-                area_configs={"blue": ("area:", True, False)},
+                area_configs={"blue": ("area:", True, False, 1, {})},
             )
         resolver.assert_not_called()
         self.assertEqual(problems, [])
@@ -512,7 +512,7 @@ def claim_loop(store, gated_rows, area_rows, **fields):
         "now": 2000.0,
         "stale_after": 3600.0,
         "area_rows": area_rows,
-        "area_configs": {"blue": ("area:", True, False)},
+        "area_configs": {"blue": ("area:", True, False, 1, {})},
         "driven": {"blue": frozenset({"app"})},
     }
     values.update(fields)
@@ -1058,7 +1058,11 @@ class AreaDoctorTest(unittest.TestCase):
             mock.patch.object(doctor.drivestate, "journal_path", return_value=journal)
         )
         self.enterContext(
-            mock.patch.object(doctor.settings, "load", return_value={"drive.area_prefix": "area:"})
+            mock.patch.object(
+                repomaps,
+                "area_configs_for",
+                return_value={"blue": ("area:", True, False, 1, {})},
+            )
         )
         self.enterContext(mock.patch.object(doctor.settings, "repo_names", return_value=[]))
         sites = doctor.load_area_report()
