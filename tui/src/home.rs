@@ -6822,7 +6822,10 @@ mod tests {
         // Pin the chrome the probe sees directly: focused at 40x12
         // Limits keeps its title and rule with zero meter rows, so
         // the message above cannot drift back to "title only" or
-        // "hidden entirely".
+        // "hidden entirely". Ticket 1847: no stored screen at this
+        // size: the sweep in `no_size_collapses_limits_to_its_title`
+        // covers every size and focus, and the collapsed chrome is
+        // blessed at 60x20, so this pin is the acceptance record.
         let mut probed = state.clone();
         probed.focus = Pane::Limits;
         let frame = home_frame(
@@ -6844,6 +6847,11 @@ mod tests {
                 && table_rows(&frame, TableTag::Limits).is_empty(),
             "40x12 leaves Limits its chrome with no rows, got {:?}",
             frame.limits_block()
+        );
+        let chrome = frame.limits_block().join("\n");
+        assert!(
+            chrome.contains("below") || chrome.contains("above"),
+            "40x12 names the rows its chrome hides, got {chrome:?}"
         );
         assert!(
             !limits_takes_focus(&state, None, None, &[], true),
