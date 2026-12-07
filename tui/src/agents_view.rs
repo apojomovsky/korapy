@@ -2215,7 +2215,7 @@ mod tests {
         let peek_state = crate::peek::PeekState {
             open: true,
             following: true,
-            scroll: usize::MAX,
+            scroll: crate::popup::TAIL_SCROLL,
             shown: Some(crate::peek::PeekTarget {
                 id: "agent-1".to_string(),
                 repo: "repo-a".to_string(),
