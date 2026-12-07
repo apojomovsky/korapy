@@ -8,7 +8,9 @@ label-derived and board-derived concepts per stored item and renders
 stable text (sorted by repo and number), so a one-time run after a
 board edit or a variant flip reports exactly what differs. The drift
 row counts the verdicts the board step recorded per repo and fails the
-ones out of step longer than the repo's ``board.drift_max_age_s``.
+ones out of step longer than the repo's ``board.drift_max_age_s``. The
+board row fails the recorded write failures the board keeps refusing,
+naming the first error instead of reading them as transient.
 
 Pure core plus three injected seams: ``fetch`` resolves one board
 config to its live snapshot (raw fields, title, owner boards, raising
@@ -293,6 +295,37 @@ def parity_lines(items: Sequence[board.Item]) -> list[str]:
     return lines
 
 
+def write_failure_finding(repo: str, failures: Sequence[tuple]) -> FieldFinding | None:
+    """One fail finding for board writes the board keeps refusing. Pure.
+
+    ``failures`` are the ``(number, failure count, last error)`` rows
+    the board step recorded for this repo, oldest number first. Names
+    the count, the first few numbers and the first error: a refused
+    mutation reads the same answer every pass until the cause is fixed
+    by hand, so it fails instead of reading as transient. The fix
+    retries the writes once the cause in the error is fixed.
+    """
+    if not failures:
+        return None
+    numbers = [number for number, _, _ in failures]
+    shown = ", ".join(f"#{number}" for number in numbers[:_SHOWN_MISSING])
+    rest = len(numbers) - _SHOWN_MISSING
+    tail = f" and {rest} more" if rest > 0 else ""
+    first = failures[0][2]
+    if len(numbers) == 1:
+        detail = f"{repo}: 1 board write failing (#{numbers[0]}: {first})"
+    else:
+        detail = (
+            f"{repo}: {len(numbers)} board writes failing"
+            f" ({shown}{tail}; first error #{numbers[0]}: {first})"
+        )
+    return FieldFinding(
+        detail=detail,
+        severity="fail",
+        fix=f"fix the cause in the error, then run `korapy board sweep {repo} --apply`",
+    )
+
+
 def missing_finding(repo: str, missing: Sequence[int]) -> FieldFinding:
     """One fail finding for open issues missing from the board. Pure.
 
@@ -517,6 +550,7 @@ def _check_site(site: BoardSite, *, store: board.Store, fetch, board_items) -> B
     try:
         queued = [row for row in store.queued_writes() if row.repo == site.repo]
         rows = store.items(repo=site.repo)
+        failures = store.write_errors(site.repo)
     except Exception as err:
         return BoardRow(
             name,
@@ -547,6 +581,9 @@ def _check_site(site: BoardSite, *, store: board.Store, fetch, board_items) -> B
     membership = _membership_finding(site, store, board_items)
     if membership is not None:
         findings.append(membership)
+    write_failure = write_failure_finding(site.repo, failures)
+    if write_failure is not None:
+        findings.append(write_failure)
     if findings:
         fixes = list(dict.fromkeys(finding.fix for finding in findings))
         status = "fail" if any(finding.severity == "fail" for finding in findings) else "warn"

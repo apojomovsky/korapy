@@ -295,6 +295,28 @@ class BoardReader:
         except Exception as err:
             raise iface.TrackerError(f"board unreachable: {err}") from err
 
+    def _write_mutation(self, query, caller="board", **variables):
+        """One paced GraphQL mutation as its ``data`` payload, else the write's error.
+
+        The mutation path the tracker's field writes share (text,
+        clear, select): a rate limit waits out the reported reset
+        through the reset-wait retry and maps past the bound like the
+        reads, while a refused mutation raises ``TrackerRejected``
+        through the shared write classifier instead of reading as
+        unreachable. Setup and the adder keep their own mutation path
+        in ``_mutate``. ``caller`` names the call-log tag, shared by
+        every retried line including the reset read, and is never sent
+        as a variable.
+        """
+        try:
+            return gh.graphql_with_reset_wait(
+                query, run=self._run, pacer=self._pacer, caller=caller, **variables
+            )
+        except gh.GhError as err:
+            raise _write_error(err) from err
+        except Exception as err:
+            raise iface.TrackerError(f"board unreachable: {err}") from err
+
     def schema(self) -> BoardSchema:
         """The project's node id, field ids and option ids, live."""
         return self._parse_schema(self._fetch_project())
@@ -779,7 +801,7 @@ _CLEAR_TEXT = """mutation BoardClearField($project: ID!, $item: ID!, $field: ID!
   }
 }"""
 
-_WRITE_SELECT = """mutation BoardWriteSelect($project: ID!, $item: ID!, $field: ID!, $option: ID!) {
+_WRITE_SELECT = """mutation BoardWriteSelect($project: ID!, $item: ID!, $field: ID!, $option: String!) {
   updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field, value: {singleSelectOptionId: $option}}) {
     projectV2Item { id }
   }
@@ -859,7 +881,7 @@ class BoardTracker(BoardReader):
         if texts.get(field_id, "") == value:
             return
         if value:
-            self._graphql(
+            self._write_mutation(
                 _WRITE_TEXT,
                 project=project_id,
                 item=item_id,
@@ -868,7 +890,7 @@ class BoardTracker(BoardReader):
                 caller="board",
             )
         else:
-            self._graphql(
+            self._write_mutation(
                 _CLEAR_TEXT,
                 project=project_id,
                 item=item_id,
@@ -905,7 +927,7 @@ class BoardTracker(BoardReader):
             raise _fail("board value for a select field is text")
         if selects.get(field.id) == option_id:
             return
-        self._graphql(
+        self._write_mutation(
             _WRITE_SELECT,
             project=project_id,
             item=item_id,
@@ -1544,6 +1566,49 @@ class _BoardForbidden(iface.TrackerError):
     still fail closed with exit code 3. The link step catches it and
     reports the refusal with its fix line instead.
     """
+
+
+def _refusal_errors(err, text):
+    """The GraphQL error entries behind a failed mutation, else None.
+
+    The one tolerant read of a refusal: the response body surviving on
+    the error when the runner printed one, else a bare errors list as
+    the message (the shape ``gh.graphql`` normalizes a refused mutation
+    to). Empty entries and NOT_FOUND-only entries read as None, so a
+    miss still fails closed as unreachable through the caller.
+    """
+    body = _response_body(err)
+    errors = body.get("errors") if isinstance(body, dict) else None
+    if errors is None:
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return None
+        errors = parsed if isinstance(parsed, list) else None
+    if not errors or not isinstance(errors, list):
+        return None
+    if all(isinstance(entry, dict) and entry.get("type") == "NOT_FOUND" for entry in errors):
+        return None
+    return errors
+
+
+def _write_error(err) -> iface.TrackerError:
+    """One failed board mutation as the write's error.
+
+    The one classifier the board writes share, mirroring the label
+    adapter's: a rate-limit answer raises ``TrackerRateLimited``
+    through the shared classifier so the pass stops; a mutation the
+    tracker answered and refused raises ``TrackerRejected`` naming the
+    error entries, so callers report rejected, never unreachable; a
+    failure with no answer behind it fails closed as ``TrackerError``.
+    """
+    text = str(err) or repr(err)
+    if (isinstance(err, gh.GhError) and err.kind == "unavailable") or gh.is_rate_limited(text):
+        return iface.TrackerRateLimited(text, gh.retry_after_s(text))
+    errors = _refusal_errors(err, text)
+    if errors is not None:
+        return iface.TrackerRejected(f"board rejected: {json.dumps(errors)}")
+    return iface.TrackerError(f"board unreachable: {text}")
 
 
 def _two_alias_data(
