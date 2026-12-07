@@ -8898,39 +8898,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn narrow_running_title_counts_the_fold_line_once() {
-        // Ticket 1698: narrow, folded, selection near the top with a
-        // starved cap that cuts the trailing fold line. The title
-        // marker must read the true hidden-row total, not one
-        // higher: the window counts whole line-pairs, so the single
-        // fold line never inflates above/below, and hidden_ended
-        // counts the ended rows beside them.
-        let doc = fixture_doc();
-        assert_eq!(ended_count(&doc), 1, "fixture carries one ended row");
+    /// The narrow hidden-count exactness sweep over one snapshot,
+    /// shared by the single- and multi-ended pins below. The fold
+    /// stays exactly one line no matter how many ended rows it
+    /// hides, so above/below count whole line-pairs only and
+    /// `hidden_ended` counts the ended rows beside them.
+    fn assert_narrow_marker_exact(doc: &Snapshot) {
+        let ended = ended_count(doc);
+        assert!(ended >= 1, "the probe hides at least one ended row");
         let mut state = state_on_agents();
         state.fold_ended = true;
-        let (rows, _) = agents_body(
-            &state,
-            &doc,
-            Some("agent-a9"),
-            fixture_now(&doc),
-            false,
-            true,
-        );
+        let (rows, _) = agents_body(&state, doc, Some("agent-a9"), fixture_now(doc), false, true);
         let (title, rows, _) = split_title(rows, None);
         assert!(
             title.starts_with(words::AGENTS_TITLE),
             "split strips the title only, got {title:?}"
         );
-        let ended = ended_count(&doc);
         let fold_line = words::ended_line(ended);
         assert_eq!(
             rows.last().map(|(line, _)| line.as_str()),
             Some(fold_line.as_str()),
             "the fold line rides the windowed rows"
         );
-        let visible = agent_rows(&doc, true).len();
+        let visible = agent_rows(doc, true).len();
         // Every cap from starved to ample, cursor parked or on any
         // agent row: the marker always reads the true total.
         let cursors: Vec<Option<usize>> = std::iter::once(None)
@@ -8943,16 +8933,51 @@ mod tests {
                 assert_eq!(
                     (shown.len() - fold_shown) % 2,
                     0,
-                    "pairs never split (cap {cap}, cursor {cursor:?})"
+                    "ended={ended}: pairs never split (cap {cap}, cursor {cursor:?})"
                 );
                 let shown_pairs = (shown.len() - fold_shown) / 2;
                 assert_eq!(
                     above + below + ended,
                     visible - shown_pairs + ended,
-                    "marker exact (cap {cap}, cursor {cursor:?})"
+                    "ended={ended}: marker exact (cap {cap}, cursor {cursor:?})"
                 );
             }
         }
+    }
+
+    #[test]
+    fn narrow_running_title_counts_the_fold_line_once() {
+        // Ticket 1698: narrow, folded, selection near the top with a
+        // starved cap that cuts the trailing fold line. The title
+        // marker must read the true hidden-row total, not one
+        // higher: the window counts whole line-pairs, so the single
+        // fold line never inflates above/below, and hidden_ended
+        // counts the ended rows beside them.
+        let doc = fixture_doc();
+        assert_eq!(ended_count(&doc), 1, "fixture carries one ended row");
+        assert_narrow_marker_exact(&doc);
+    }
+
+    #[test]
+    fn narrow_running_title_stays_exact_with_several_ended_rows() {
+        // Ticket 1898 (review low on #1698): the hidden count keys
+        // on ended rows and two or more can exist, so the same sweep
+        // runs with three. The fold stays one line however many rows
+        // it hides, so the marker reads the true total here too.
+        let mut doc = fixture_doc();
+        if let Some(Section::Data(rows)) = doc.agents.as_mut() {
+            for (n, id) in ["agent-e1", "agent-e2"].iter().enumerate() {
+                rows.push(AgentRow {
+                    id: Some(id.to_string()),
+                    repo: Some("repo-a".to_string()),
+                    number: Some(40 + n as u64),
+                    status: Some("ended".to_string()),
+                    ..Default::default()
+                });
+            }
+        }
+        assert_eq!(ended_count(&doc), 3, "the probe hides three ended rows");
+        assert_narrow_marker_exact(&doc);
     }
 
     #[test]
