@@ -16,7 +16,13 @@ from korapy import boardstatus
 from korapy import tracker as iface
 from korapy.github import forge as github_forge
 from korapy.github import gh
-from korapy.github.board import BoardReader, BoardSchema, BoardTracker, GithubBoardProvisioner
+from korapy.github.board import (
+    UNKNOWN_BOARD_ITEM,
+    BoardReader,
+    BoardSchema,
+    BoardTracker,
+    GithubBoardProvisioner,
+)
 from korapy.github.gh import paced_run_with_reset_wait
 from korapy.github.tracker import GithubTracker
 
@@ -150,15 +156,15 @@ class BoardBackedTracker(BoardTracker):
         the full shape is a ``TrackerError``; an issue the board does not
         hold is one too, unless the REST issue behind it is closed:
         a closed issue never returns to the board, so it reads as the
-        closed REST item instead of failing every pass as ``unknown
-        board item``. An open issue missing from the board still
+        closed REST item instead of failing every pass as
+        ``UNKNOWN_BOARD_ITEM``. An open issue missing from the board still
         raises: the adopt step owns that path.
         """
         schema = self.board_schema()
         try:
             node = self._fetch_single(schema.project_id, repo, number)
         except iface.TrackerError as err:
-            if "unknown board item" not in str(err):
+            if UNKNOWN_BOARD_ITEM not in str(err):
                 raise
             rest_item, _ = self._issues.read_issue(repo, number)
             if rest_item.state != "closed":
@@ -266,7 +272,7 @@ class BoardBackedTracker(BoardTracker):
                     return node
             end, more = self._resume(info, len(nodes))
             if not more:
-                raise iface.TrackerError(f"unknown board item {repo}#{number}")
+                raise iface.TrackerError(f"{UNKNOWN_BOARD_ITEM} {repo}#{number}")
             after = end
 
     def _single_page(self, payload, repo, number):
@@ -278,7 +284,7 @@ class BoardBackedTracker(BoardTracker):
             raise _fail("board repository is missing")
         issue = repository.get("issue")
         if issue is None:
-            raise iface.TrackerError(f"unknown board item {repo}#{number}")
+            raise iface.TrackerError(f"{UNKNOWN_BOARD_ITEM} {repo}#{number}")
         if not isinstance(issue, dict):
             raise _fail("board issue is not an object")
         scoped = issue.get("projectItems")

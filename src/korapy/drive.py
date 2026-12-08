@@ -11153,6 +11153,12 @@ def _launching_pass_body(
         missing = store.missing_for()
     except (board.StoreError, sqlite3.Error):
         missing = []
+    if driven:
+        # Name the stall of a repo this pass drove: the store-wide
+        # oldest row may belong to an undriven repo whose small number
+        # would otherwise stand in for this pass's own stall.
+        union = _driven_union(driven)
+        missing = [row for row in missing if row[0] in union]
     oldest = f"{missing[0][0]}#{missing[0][1]}" if missing else None
     board_kept = boardsweep.board_line(
         len(sync_adopted), len(sync_written), drift_remaining, oldest=oldest
