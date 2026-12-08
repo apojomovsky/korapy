@@ -6778,6 +6778,44 @@ mod tests {
     }
 
     #[test]
+    fn refused_equals_send_never_shows_absolute_paths() {
+        // An `--flag=value` refusal names the path after `=`: the
+        // toast reads the basename, and no `/` reaches the screen.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Ran {
+                        code: 4,
+                        stdout: String::new(),
+                        stderr: "korapy: no korapy.toml in --root=/srv/old/ops\n".to_string(),
+                    },
+                }
+            ),
+            Vec::new()
+        );
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|toast| toast.message.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.contains("no korapy.toml in --root=ops"),
+            "the toast reads the basename, got {toast:?}"
+        );
+        assert!(
+            !toast.contains('/'),
+            "no slash reaches the screen, got {toast:?}"
+        );
+    }
+
+    #[test]
     fn popup_help_swallows_option_and_scroll_keys() {
         // `?` help in place: `j`, `k`, `Tab`, digits, `g`, `G`,
         // `Ctrl-d` and `r` do nothing (no move, no scroll, no
