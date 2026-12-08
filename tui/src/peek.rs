@@ -954,8 +954,9 @@ pub fn is_rule_row(row: &[crate::table::CellSeg]) -> bool {
 /// above/below counts, never the newest entry (ticket 1969). A
 /// window opening on a separator yields to the next row either way
 /// (the separator counts above, so the pane never draws two rules
-/// in a row); a starved pane with no body budget shows the newest
-/// entry in the rule row's place. Above plus drawn plus below still
+/// in a row); a starved following pane with no body budget shows
+/// the newest entry in the rule row's place, while a starved paused
+/// pane shows its held row instead. Above plus drawn plus below still
 /// equals the whole document, and a lone hidden row never stands
 /// while following.
 pub fn window_body(
@@ -976,9 +977,22 @@ pub fn window_body(
     }
     let skip_rule = end == first && len > 0;
     if skip_rule {
-        first = len - 1;
-        end = len;
-        below = 0;
+        if following {
+            first = len - 1;
+            end = len;
+            below = 0;
+        } else {
+            // A starved paused pane holds its row instead of jumping
+            // to the newest entry: the collapsed one-row form shows
+            // the held row with its above/below counts. A held
+            // separator still yields to the next row, counted above.
+            first = scroll.min(len - 1);
+            if first_is_rule(first) && first + 1 < len {
+                first += 1;
+            }
+            end = first + 1;
+            below = len - end;
+        }
     }
     // Pin the newest head when the tail window holds no head row: a
     // trailing continuation line names no time and no kind. The
@@ -3738,16 +3752,61 @@ mod tests {
             (9, 10, 0),
             "at the tail the held row stays put"
         );
+        // A starved paused pane (no body budget: the unfocused Home
+        // one-row form draws the row in the underline's place) holds
+        // its row too, never the newest entry.
+        let starved = |scroll: usize, head: Option<usize>| {
+            let window = super::window_body(scroll, 10, 0, head, &is_rule, false);
+            (window.first, window.end, window.below, window.skip_rule)
+        };
+        assert_eq!(
+            starved(8, Some(9)),
+            (8, 9, 1, true),
+            "starved one above the tail stays put"
+        );
+        assert_eq!(
+            starved(9, Some(7)),
+            (9, 10, 0, true),
+            "starved at the tail stays put"
+        );
+        assert_eq!(
+            starved(usize::MAX, Some(9)),
+            (9, 10, 0, true),
+            "a parked tail offset clamps onto the tail row"
+        );
+        assert_eq!(
+            starved(0, Some(9)),
+            (0, 1, 9, true),
+            "starved at the top stays put"
+        );
+        // A starved window opening on a separator yields to the next
+        // row, counted above, so the pane never draws two rules.
+        let mut ruled = plain_rows(10);
+        ruled[4] = super::rule_row(80, false);
+        let rule_at = |row: usize| super::is_rule_row(&ruled[row]);
+        let window = super::window_body(4, 10, 0, None, &rule_at, false);
+        assert_eq!(
+            (window.first, window.end, window.below),
+            (5, 6, 4),
+            "a starved held separator yields to the next row"
+        );
         // A paused window is the clamped offset, nothing else: above
         // plus drawn plus below still equals the whole document, at
         // every height, with no row ever pinned away.
         let no_rule = |_: usize| false;
         for len in 1..=20usize {
-            for visible in 1..=8usize {
+            for visible in 0..=8usize {
                 for scroll in 0..=len.saturating_add(2) {
                     let window = super::window_body(scroll, len, visible, None, &no_rule, false);
-                    let first = scroll.min(len.saturating_sub(visible));
-                    let end = (first + visible).min(len);
+                    // No body budget still draws the held row in the
+                    // underline's place, never an empty pane.
+                    let (first, end) = if visible == 0 {
+                        let first = scroll.min(len - 1);
+                        (first, first + 1)
+                    } else {
+                        let first = scroll.min(len.saturating_sub(visible));
+                        (first, (first + visible).min(len))
+                    };
                     assert_eq!(
                         (window.first, window.end, window.below),
                         (first, end, len - end),

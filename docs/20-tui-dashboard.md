@@ -161,8 +161,10 @@ and an underline, each formatting only what the snapshot sent:
   selection keep working on the tables. A paused pane holds its
   entry at every height: when the lists squeeze it to one row it
   shows the held row with its above/below counts, never the
-  newest entry; only a following pane pins the newest head in
-  the one-row form (ticket 1969).
+  newest entry, even with no body budget left (the held row takes
+  the underline's place and the pane draws no underline); only a
+  following pane pins the newest head in the one-row form
+  (ticket 1969).
 - **Hint bar.** The version 1 keys (section 3), generated from
   the same key table as the help overlay, so the two can never
   disagree. On Needs you and Running now the `Enter` pair names

@@ -4506,6 +4506,79 @@ mod tests {
         );
     }
 
+    /// Ticket 1969: the real collapsed form has no body budget at
+    /// all (no underline), and the starved row still shows the held
+    /// entry, never the newest. The `visible == 1` case above keeps
+    /// its underline; here the pane draws title, one row, border.
+    #[test]
+    fn home_peek_paused_starved_row_holds_its_place() {
+        let doc = fixture_doc();
+        let (peek, head) = wrapping_peek(false);
+        let body_len = peek.len() - 1;
+        let scroll = body_len - 2;
+        let home_state = HomeState {
+            focus: Pane::Agents,
+            ..HomeState::default()
+        };
+        let frame = home_frame_with_scroll(
+            &home_state,
+            Some(&doc),
+            None,
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            26,
+            false,
+            &peek,
+            head,
+            scroll,
+            false,
+            "",
+            true,
+        );
+        assert_eq!(
+            frame.peek_visible, 0,
+            "no body budget is left, got {}",
+            frame.peek_visible
+        );
+        let rows = table_rows(&frame, TableTag::Peek);
+        assert_eq!(
+            rows.len(),
+            1,
+            "the starved pane shows one row, got {rows:?}"
+        );
+        assert!(
+            !rows[0].contains("19:40"),
+            "the row is the held continuation, not a head, got {:?}",
+            rows[0]
+        );
+        assert!(
+            frame.peek_title.contains("(paused"),
+            "the pane reads paused, got {:?}",
+            frame.peek_title
+        );
+        let has_underline = frame
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .any(|half| half.table == TableTag::Peek && half.role == LineRole::Rule);
+        assert!(
+            !has_underline,
+            "a starved pane draws no underline, only title, row, border"
+        );
+        let borders: Vec<&str> = frame
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .filter(|half| half.table == TableTag::Peek)
+            .map(|half| half.text.as_str())
+            .collect();
+        assert!(
+            borders.iter().any(|text| text.contains("1 below")),
+            "the held window counts the row below, got {borders:?}"
+        );
+    }
+
     fn state_on_agents() -> HomeState {
         HomeState {
             focus: Pane::Agents,
