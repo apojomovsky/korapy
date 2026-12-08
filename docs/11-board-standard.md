@@ -982,9 +982,9 @@ link, not a close keyword) leaves the card out of Done until the
 issue itself closes: the Status listing reads open pulls only, so a
 merged pull never counts as in review either, and the card falls
 back to Available once its worker is gone. Promoting such cards to
-Done from the merge itself is follow-up work: it needs the merged
-listing the step skips today, scoped the way the dispatch gate
-scopes it, and it changes what the sweep plans.
+Done from the merge itself is follow-up work, tracked in #2061: it
+needs the merged listing the step skips today, scoped the way the
+dispatch gate scopes it, and it changes what the sweep plans.
 
 On a label-only repo there is no `Status` column and nothing writes
 one: claiming, labels and the mirror carry the lifecycle instead (the
