@@ -1549,14 +1549,18 @@ class _Handler(BaseHTTPRequestHandler):
         # The bound holds at the seam, whichever reader answered, through
         # `peek.normalize_line`, the one row normalizer the fixture
         # reader shares: an explicit `last` keeps the newest lines, the
-        # entry-bounded default passes through whole (the reader's entry
-        # cap is the bound), every row carries its record head, each
-        # stamp, kind and text is capped, and a bare `unknown` says why
-        # in the text. Says rows keep the wider message width through
+        # entry-bounded default keeps the newest `MAX_DEFAULT_ROWS` rows
+        # (the production reader's entry cap fits inside, so its document
+        # still passes through whole), every row carries its record head,
+        # each stamp, kind and text is capped, and a bare `unknown` says
+        # why in the text. Says rows keep the wider message width through
         # the one peek cap, so a message is never cut mid-word here
         # after surviving the reader whole.
         raw_lines = doc.get("lines") or []
-        kept = raw_lines if limit is None else raw_lines[-limit:]
+        if limit is None:
+            kept = raw_lines[-peek_module.MAX_DEFAULT_ROWS :]
+        else:
+            kept = raw_lines[-limit:]
         lines = [peek_module.normalize_line(row) for row in kept]
         state = (
             doc.get("state") if doc.get("state") in ("ready", "not-available") else "not-available"
@@ -2215,7 +2219,8 @@ def make_server(
     (`projects.load_all` by default); `tail_fn` renders tail output
     (`read_tail` by default),
     capped at `tail_max` lines; `peek_fn` reads one ticket's peek
-    document (`read_peek` by default), bounded by the peek reader;
+    document (`read_peek` by default), bounded at the seam to the
+    peek row cap;
     `events_fn` reads one project's event
     rows (`read_project_events` by default); `journal_fn` reads one
     project's logbook (`read_project_journal` by default); `shipped_fn`
