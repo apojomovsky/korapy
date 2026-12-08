@@ -542,7 +542,7 @@ def _agents_and_header(
         covered = {
             entry.get("id")
             for entry, _state in registry_view or ()
-            if isinstance(entry, dict) and entry.get("host") == host
+            if isinstance(entry, dict) and entry.get("host") and entry.get("host") == host
         }
         for unit in sorted(unit_tickets):
             if not isinstance(unit, str) or not unit or unit in covered:
