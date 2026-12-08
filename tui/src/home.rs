@@ -4353,7 +4353,7 @@ mod tests {
                 ascii,
                 &peek,
                 head,
-                usize::MAX,
+                crate::popup::TAIL_SCROLL,
                 true,
                 "",
                 true,
@@ -4411,7 +4411,7 @@ mod tests {
                 false,
                 &peek,
                 head,
-                usize::MAX,
+                crate::popup::TAIL_SCROLL,
                 true,
                 "",
                 true,
@@ -8658,7 +8658,7 @@ mod tests {
                 // shares with the frame: no raw offset reaches the
                 // window unclamped.
                 let end = crate::peek::clamp_visible(
-                    usize::MAX,
+                    crate::popup::TAIL_SCROLL,
                     peek.len().saturating_sub(1),
                     head.peek_visible.max(1),
                 );
@@ -8814,7 +8814,7 @@ mod tests {
             false,
             &peek,
             None,
-            usize::MAX,
+            crate::popup::TAIL_SCROLL,
             true,
             "",
             true,
