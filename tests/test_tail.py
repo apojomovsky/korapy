@@ -800,6 +800,7 @@ class SubagentResults(unittest.TestCase):
     def test_the_fixture_reads_a_status_never_raw_json(self):
         import os
 
+        # A scrubbed captured slice of real one-line verdicts (ticket 1957).
         path = os.path.join(os.path.dirname(__file__), "fixtures", "subagent-result.jsonl")
         with open(path, encoding="utf-8") as handle:
             lines = [line for line in handle.read().splitlines() if line.strip()]
@@ -815,6 +816,15 @@ class SubagentResults(unittest.TestCase):
                 ("subagent_wait", "-> subagent_wait | success"),
                 ("subagent_wait", "ready, count 2"),
                 (tail.SAYS, "Routed both verdicts."),
+                # The run's terminal echo joins every message of its run
+                # (the real capture's shape); the tail shows each record,
+                # so the echo reads beside the joined deltas.
+                (
+                    tail.SAYS,
+                    "Checking the roster first."
+                    "First verdict back, waiting on the second."
+                    "Routed both verdicts.",
+                ),
             ],
         )
         self.assertNoBraces(kinds)
