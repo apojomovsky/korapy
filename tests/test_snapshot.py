@@ -2406,5 +2406,60 @@ class DefaultUnitTrees(unittest.TestCase):
         self.assertEqual(seen.get("trees"), "TABLE")
 
 
+class CollectKwargsOpsRoot(unittest.TestCase):
+    """Ticket 1975: only a korapy.toml-backed root rides the header.
+
+    `_settings_root` falls back to a registered project covering the
+    server cwd even when no korapy.toml exists upward, but `answer
+    --root` rejects such a dir; stamping it would fail every scoped
+    send, so the header carries only the `find_root` result and the
+    key stays absent otherwise.
+    """
+
+    def collect(self, settings_root, found_root):
+        # `tickets.gather` loads its own settings further down, so the
+        # collector's own root is the first call, not the last write.
+        calls = []
+
+        def fake_load(*args, **kwargs):
+            calls.append((args, kwargs))
+            return resolved_settings()
+
+        with (
+            mock.patch("korapy.snapshot._settings_root", return_value=settings_root),
+            mock.patch("korapy.settings.find_root", return_value=found_root),
+            mock.patch("korapy.settings.load", side_effect=fake_load),
+            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch("korapy.registry.load_all", return_value=[]),
+            mock.patch("korapy.units.tree_table", return_value="TABLE"),
+            mock.patch("korapy.units.list_units", return_value=[]),
+            mock.patch("korapy.registry.visible", return_value=default_rows()),
+            mock.patch("korapy.accounts.providers", return_value=[]),
+            mock.patch("korapy.quota_ledger.load", return_value={}),
+            mock.patch("korapy.quotacli.snapshot", return_value=quota_view()),
+            mock.patch("korapy.drivestate.drive_status", return_value={}),
+            mock.patch("korapy.coordevents.unresolved", return_value=[]),
+            mock.patch("korapy.doctorrecord.load_last_checks", return_value=None),
+            mock.patch("korapy.resources.read_pressure", return_value=(doc_pressure(), [])),
+            mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.snapshot.default_board_titles", return_value={}),
+            mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
+        ):
+            kwargs = snapshot.collect_kwargs()
+        return kwargs, calls
+
+    def test_registered_fallback_without_a_project_file_stamps_nothing(self):
+        kwargs, calls = self.collect("/registered/ops", None)
+        self.assertIsNone(kwargs["ops_root"])
+        self.assertEqual(calls[0], ((), {"root": "/registered/ops"}))
+        doc = doc_of(ops_root=kwargs["ops_root"])
+        self.assertNotIn("ops_root", doc["fleet_header"])
+
+    def test_a_project_file_upward_stamps_the_found_root(self):
+        kwargs, calls = self.collect("/srv/ops", "/srv/ops")
+        self.assertEqual(kwargs["ops_root"], "/srv/ops")
+        self.assertEqual(calls[0], ((), {"root": "/srv/ops"}))
+
+
 if __name__ == "__main__":
     unittest.main()

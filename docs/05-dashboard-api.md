@@ -40,7 +40,9 @@ The single source of truth is the `korapy snapshot --json` document
 carrying the registry's quiet bound in seconds, the bound the `status`
 word reads,
 `ops_root` carrying the ops root the server serves from (absent when
-unknown, so senders know when to scope their writes with `--root`),
+unknown: only a root holding `korapy.toml` stamps, never a bare
+registered fallback, so senders know when to scope their writes
+with `--root`),
 live/stale/finished counts), `agents` rows (id, project, repo, number,
 runtime, role, profile, model, title, state, the one server-decided
 status word `status` (`running`, `quiet`, `lost`, `failed`, `ended`,
