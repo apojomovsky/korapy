@@ -364,6 +364,35 @@ class ReadUntilInitial(unittest.TestCase):
             )
         self.assertIn("carried-tail-marker", str(ctx.exception))
 
+    def test_read_until_select_timeout_reports_the_carried_tail(self):
+        # An empty pipe with the write end held open never reads
+        # ready, so a positive budget reaches the `not ready` branch
+        # instead of the expired-deadline branch above.
+        with self.assertRaises(AssertionError) as ctx:
+            read_until(
+                self._pipe_with(b""),
+                b"needle-that-never-arrives",
+                timeout_s=0.2,
+                initial=b"earlier-bytes-carried-tail-marker",
+            )
+        self.assertIn("carried-tail-marker", str(ctx.exception))
+
+    def test_read_until_pty_closed_reports_the_carried_tail(self):
+        # A pty master whose slave is already closed selects ready
+        # but raises EIO on read: the real torn-down-pane path.
+        master, slave = pty.openpty()
+        os.close(slave)
+        self.addCleanup(os.close, master)
+        with self.assertRaises(AssertionError) as ctx:
+            read_until(
+                master,
+                b"needle-that-never-arrives",
+                timeout_s=5.0,
+                initial=b"earlier-bytes-carried-tail-marker",
+            )
+        self.assertIn("pty closed", str(ctx.exception))
+        self.assertIn("carried-tail-marker", str(ctx.exception))
+
     def test_read_until_pattern_timeout_reports_the_carried_tail(self):
         with self.assertRaises(AssertionError) as ctx:
             read_until_pattern(
@@ -385,6 +414,32 @@ class ReadUntilInitial(unittest.TestCase):
                 timeout_s=5.0,
                 initial=b"earlier-bytes-carried-tail-marker",
             )
+        self.assertIn("carried-tail-marker", str(ctx.exception))
+
+    def test_read_until_pattern_select_timeout_reports_the_carried_tail(self):
+        # Same never-ready pipe as above, for the pattern matcher.
+        with self.assertRaises(AssertionError) as ctx:
+            read_until_pattern(
+                self._pipe_with(b""),
+                re.compile(b"needle-that-never-arrives"),
+                timeout_s=0.2,
+                initial=b"earlier-bytes-carried-tail-marker",
+            )
+        self.assertIn("carried-tail-marker", str(ctx.exception))
+
+    def test_read_until_pattern_pty_closed_reports_the_carried_tail(self):
+        # Same torn-down pty as above, for the pattern matcher.
+        master, slave = pty.openpty()
+        os.close(slave)
+        self.addCleanup(os.close, master)
+        with self.assertRaises(AssertionError) as ctx:
+            read_until_pattern(
+                master,
+                re.compile(b"needle-that-never-arrives"),
+                timeout_s=5.0,
+                initial=b"earlier-bytes-carried-tail-marker",
+            )
+        self.assertIn("pty closed", str(ctx.exception))
         self.assertIn("carried-tail-marker", str(ctx.exception))
 
 
