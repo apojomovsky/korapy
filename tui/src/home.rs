@@ -226,14 +226,9 @@ pub fn format_age(since: Option<f64>, now: Option<f64>) -> String {
     let secs = (at - stamp).max(0.0).round() as u64;
     if secs < 5 {
         words::JUST_NOW.to_string()
-    } else if secs < 60 {
-        words::age_phrase(secs, words::AGE_SECONDS)
-    } else if secs / 60 < 60 {
-        words::age_phrase(secs / 60, words::AGE_MINUTES)
-    } else if secs / 3600 < 48 {
-        words::age_phrase(secs / 3600, words::AGE_HOURS)
     } else {
-        words::age_phrase(secs / 86_400, words::AGE_DAYS)
+        let (value, unit) = words::age_bucket(secs);
+        words::age_phrase(value, unit)
     }
 }
 
@@ -250,14 +245,9 @@ pub fn format_duration(start: Option<f64>, now: Option<f64>) -> String {
     let secs = (at - first).max(0.0).round() as u64;
     if secs < 5 {
         words::JUST_NOW.to_string()
-    } else if secs < 60 {
-        words::duration_phrase(secs, words::AGE_SECONDS)
-    } else if secs / 60 < 60 {
-        words::duration_phrase(secs / 60, words::AGE_MINUTES)
-    } else if secs / 3600 < 48 {
-        words::duration_phrase(secs / 3600, words::AGE_HOURS)
     } else {
-        words::duration_phrase(secs / 86_400, words::AGE_DAYS)
+        let (value, unit) = words::age_bucket(secs);
+        words::duration_phrase(value, unit)
     }
 }
 

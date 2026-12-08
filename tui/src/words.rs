@@ -117,21 +117,32 @@ pub fn age_old(age_s: u64) -> String {
     format!("{age_s} s ago")
 }
 
-/// An age noun without `ago` (`40 s`, `5 m`, `2 h`, `28 d`): the
-/// stale-data refusal reads `data is ... old`, so the phrase must
-/// never carry `ago`. Large ages collapse to minutes, hours and
-/// days like the table AGE column does.
-pub fn age_noun(age_s: u64) -> String {
+/// The one age-bucket rule (seconds to a value plus its unit):
+/// the spaced stale-refusal noun, the compact saved-copy label and
+/// the table AGE column all read this, so retuning a bucket moves
+/// every label together. The `48`-hour day bound keeps the web's
+/// quirk: 24h-47h reads hours and the day bucket starts at `2 d`,
+/// so `1 d` never renders.
+pub fn age_bucket(age_s: u64) -> (u64, &'static str) {
     if age_s < 60 {
-        return format!("{age_s} s");
+        return (age_s, AGE_SECONDS);
     }
     if age_s / 60 < 60 {
-        return format!("{} m", age_s / 60);
+        return (age_s / 60, AGE_MINUTES);
     }
     if age_s / 3600 < 48 {
-        return format!("{} h", age_s / 3600);
+        return (age_s / 3600, AGE_HOURS);
     }
-    format!("{} d", age_s / 86_400)
+    (age_s / 86_400, AGE_DAYS)
+}
+
+/// An age noun without `ago` (`40 s`, `5 m`, `2 h`, `28 d`): the
+/// stale-data refusal reads `data is ... old`, so the phrase must
+/// never carry `ago`. The buckets come from [`age_bucket`]; only
+/// the spaced shape lives here.
+pub fn age_noun(age_s: u64) -> String {
+    let (value, unit) = age_bucket(age_s);
+    format!("{value} {unit}")
 }
 
 /// The kept-query word when a `/` query matches nothing.
@@ -379,18 +390,8 @@ pub fn compact_age(age_s: u64) -> String {
     if age_s < 5 {
         return JUST_NOW.to_string();
     }
-    if age_s < 60 {
-        return format!("{age_s}s");
-    }
-    let mins = age_s / 60;
-    if mins < 60 {
-        return format!("{mins}m");
-    }
-    let hours = mins / 60;
-    if hours < 48 {
-        return format!("{hours}h");
-    }
-    format!("{}d", hours / 24)
+    let (value, unit) = age_bucket(age_s);
+    format!("{value}{unit}")
 }
 
 /// The saved-copy header line for an age (`saved copy, 4m`).
@@ -1772,6 +1773,33 @@ mod tests {
             agent_facts("running", MODEL_NOT_RECORDED, None),
             "running, model not recorded"
         );
+    }
+
+    #[test]
+    fn age_bucket_shares_one_rule_across_call_sites() {
+        // Ticket 1973: one bucket helper feeds the spaced noun, the
+        // compact saved-copy label and the AGE column, so retuning a
+        // bucket can never split them. The 24h-47h quirk stays: those
+        // ages read hours and the day bucket starts at 2 d.
+        assert_eq!(age_bucket(0), (0, AGE_SECONDS));
+        assert_eq!(age_bucket(59), (59, AGE_SECONDS));
+        assert_eq!(age_bucket(60), (1, AGE_MINUTES));
+        assert_eq!(age_bucket(3599), (59, AGE_MINUTES));
+        assert_eq!(age_bucket(3600), (1, AGE_HOURS));
+        assert_eq!(age_bucket(86_400), (24, AGE_HOURS));
+        assert_eq!(age_bucket(172_799), (47, AGE_HOURS));
+        assert_eq!(age_bucket(172_800), (2, AGE_DAYS));
+        assert_eq!(age_bucket(2_462_229), (28, AGE_DAYS));
+        // The spaced and compact labels spell the same bucket.
+        for age_s in [
+            0, 4, 40, 60, 300, 3600, 7200, 86_400, 172_799, 172_800, 2_462_229,
+        ] {
+            let (value, unit) = age_bucket(age_s);
+            assert_eq!(age_noun(age_s), format!("{value} {unit}"));
+            if age_s >= 5 {
+                assert_eq!(compact_age(age_s), format!("{value}{unit}"));
+            }
+        }
     }
 
     #[test]
