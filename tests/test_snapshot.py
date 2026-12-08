@@ -1038,8 +1038,8 @@ class LiveUnitsJoinAgents(unittest.TestCase):
     The registry only knows agents that reported; the manager knows
     every live unit. The snapshot joins the two, so the fleet never
     undercounts: a running unit with no fresh heartbeat reads quiet
-    (with the idle time when one is known), never omitted and never
-    live, while a dead unit still reads lost.
+    with unknown idle (no heartbeat, nothing to time), never omitted
+    and never live, while a dead unit still reads lost.
     """
 
     U7 = "prefix-app-7"
@@ -1107,6 +1107,23 @@ class LiveUnitsJoinAgents(unittest.TestCase):
         doc = self.doc()
         self.assertEqual([row["id"] for row in doc["agents"]].count(self.U7), 1)
 
+    def test_a_foreign_entry_never_covers_a_local_live_unit(self):
+        """Ticket 1982: unit names are host-local, so coverage is too.
+
+        A foreign entry with the same unit name must not suppress the
+        local quiet row, or the fleet undercounts its own live worker.
+        """
+        found = entry(self.U9, repo="app", number=9, age=700)
+        found["host"] = "other-host"
+        rows = view((found, "stale"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_tickets={self.U9: {"project": "proj-a", "repo": "app", "number": 9}},
+        )
+        same_name = [row for row in doc["agents"] if row["id"] == self.U9]
+        self.assertEqual(len(same_name), 2)
+        self.assertEqual(sorted(row["status"] for row in same_name), ["lost", "quiet"])
+
     def test_the_quiet_round_carries_its_ticket(self):
         doc = self.doc()
         rows = [row for row in doc["agents"] if row["id"] == self.U9]
@@ -1114,6 +1131,19 @@ class LiveUnitsJoinAgents(unittest.TestCase):
         self.assertEqual(
             (rows[0]["project"], rows[0]["repo"], rows[0]["number"]), ("proj-a", "app", 9)
         )
+
+    def test_a_synthesized_quiet_row_carries_unknown_timing(self):
+        """Ticket 1982: a never-registered unit has no heartbeat to time.
+
+        The synthesized row reads quiet with unknown idle and doing,
+        recorded as intended rather than threaded from anywhere.
+        """
+        doc = self.doc()
+        rows = [row for row in doc["agents"] if row["id"] == self.U9]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "quiet")
+        self.assertEqual(rows[0]["idle_s"], "unknown")
+        self.assertEqual(rows[0]["doing"], "unknown")
 
     def test_no_units_means_no_syntheses(self):
         doc = doc_of(registry_view=self.rows())

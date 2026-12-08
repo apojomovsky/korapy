@@ -14,7 +14,7 @@ pi┏ ◆ Decision repo-a#38  [Summary] Log Peek━━━━━━━━━━�
 │ ┃d) Discuss it                                                             ┃ │
 │ ┃o) My own answer                                                          ┃ │
 ├─┃a coordinator reads it                                                    ┃─┤
-│ ┃Answer repo-a#38 with option 1 + note "hi"? Enter send, m edit note, Esc …┃ │
+│ ┃Answer …-a#38 with option 1 + note "hi"? Enter send, m edit note, Esc back┃ │
 ├─┃Ticket URL: https://example.com/repo-a/38                                 ┃─┤
 │ ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38                            ┃ │
 │ ┃                                                                          ┃ │

@@ -331,6 +331,75 @@ pub fn fit_answer_row_line(
     }
 }
 
+/// Shorten a ticket reference from the left, keeping the ticket
+/// tail (`#1352`) whole: a narrow confirm line names the ticket and
+/// the option, never a cut repo head. The tail splits at the last
+/// `#` and is reserved before the head shortens, so even a zero
+/// room keeps naming the ticket; the head fills what room remains
+/// after the mark and the tail. When even mark plus tail overruns
+/// the budget the tail still rides along: the caller truncates the
+/// whole line at the draw layer, which cuts the hint end, never
+/// this head. The cut marker rides in front, the shared draw-layer
+/// mark, so a shortened ref never passes as whole. Keeps whole
+/// grapheme clusters, like the table cut does.
+fn shorten_reference(reference: &str, ascii: bool, budget: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    if UnicodeWidthStr::width(reference) <= budget {
+        return reference.to_string();
+    }
+    let mark = crate::render::truncation_mark(ascii);
+    let mark_w = UnicodeWidthStr::width(mark.to_string().as_str());
+    // `#` is one ASCII byte, so the split index is always a
+    // boundary; a ref without one has no tail to reserve.
+    let (head, tail) = match reference.rfind('#') {
+        Some(idx) => reference.split_at(idx),
+        None => (reference, ""),
+    };
+    let room = budget.saturating_sub(mark_w + UnicodeWidthStr::width(tail));
+    let mut taken = 0usize;
+    let mut kept: Vec<&str> = Vec::new();
+    for cluster in head.graphemes(true).rev() {
+        let width = UnicodeWidthStr::width(cluster);
+        if taken + width > room {
+            break;
+        }
+        taken += width;
+        kept.push(cluster);
+    }
+    kept.reverse();
+    let mut out = mark.to_string();
+    out.extend(kept);
+    out.push_str(tail);
+    out
+}
+
+/// One confirm line fitted to `max` display columns: the repo
+/// prefix shortens first, never the option number, so a narrow box
+/// keeps naming which option sends. Shortening keeps the ticket
+/// tail whole; what still overruns truncates at the draw layer as
+/// before, which cuts the hint end, never this head.
+pub fn fit_answer_confirm_line(
+    reference: &str,
+    number: usize,
+    note: Option<&str>,
+    ascii: bool,
+    max: usize,
+) -> String {
+    let full = crate::words::answer_confirm_line(reference, number, note);
+    if crate::table::display_width(&full) <= max {
+        return full;
+    }
+    let overhead =
+        crate::table::display_width(&full).saturating_sub(crate::table::display_width(reference));
+    let short = shorten_reference(reference, ascii, max.saturating_sub(overhead));
+    let line = crate::words::answer_confirm_line(&short, number, note);
+    if crate::table::display_width(&line) <= max {
+        return line;
+    }
+    crate::render::truncate_line(&line, max.min(u16::MAX as usize) as u16, ascii)
+}
+
 /// The risky labels on a ticket, in row order and lowercased for the
 /// screen. Pure: the popup's confirm screen prints exactly these.
 pub fn risky_labels(labels: &[String]) -> Vec<String> {
@@ -802,6 +871,78 @@ mod tests {
         let line = answer_row_line(&AnswerRow::Option { number: 1 }, "ship", true, false);
         assert!(line.starts_with("1) ship"), "got {line:?}");
         assert!(line.contains("recommended"), "got {line:?}");
+    }
+
+    /// The confirm line fitted to a narrow box shortens the repo
+    /// prefix first, never the option number: the send still names
+    /// which option it carries.
+    #[test]
+    fn fit_answer_confirm_line_keeps_the_option_number() {
+        let reference = "a-very-long-org-name/a-very-long-repo-name#1352";
+        // The narrow box keeps the option number: the repo head
+        // shortens first, even when the fixed words alone fill it.
+        let narrow = fit_answer_confirm_line(reference, 2, None, false, 42);
+        assert!(
+            crate::table::display_width(&narrow) <= 42,
+            "the fitted line fits, got {narrow:?}"
+        );
+        assert!(
+            narrow.contains("with option 2"),
+            "the option number survives, got {narrow:?}"
+        );
+        assert!(
+            !narrow.contains("a-very-long-org-name"),
+            "the repo head shortens first, got {narrow:?}"
+        );
+        // Room for the tail keeps the ticket number beside it.
+        let roomy = fit_answer_confirm_line(reference, 2, None, false, 80);
+        assert!(
+            crate::table::display_width(&roomy) <= 80,
+            "the fitted line fits, got {roomy:?}"
+        );
+        assert!(
+            roomy.contains("with option 2"),
+            "the option number survives, got {roomy:?}"
+        );
+        assert!(
+            roomy.contains("#1352"),
+            "the ticket tail survives, got {roomy:?}"
+        );
+        assert!(
+            !roomy.contains("a-very-long-org-name"),
+            "the repo head shortens first, got {roomy:?}"
+        );
+        let wide = fit_answer_confirm_line("repo-a#38", 1, None, false, 120);
+        assert_eq!(
+            wide,
+            crate::words::answer_confirm_line("repo-a#38", 1, None),
+            "a fitting line reads whole, got {wide:?}"
+        );
+    }
+
+    /// The confirm line fitted to a narrow box with a note keeps the
+    /// ticket tail whole: the reserved `#38` survives even when the
+    /// repo head has no room at all, so the screen never reads a
+    /// bare mark where the ticket belongs.
+    #[test]
+    fn fit_answer_confirm_line_keeps_the_ticket_tail_with_a_note() {
+        // The real 60-column noted width: the head budget hits zero
+        // and the whole line truncates at the draw layer instead.
+        for max in [56usize, 40, 30] {
+            let narrow = fit_answer_confirm_line("repo-a#38", 1, Some("hi"), false, max);
+            assert!(
+                crate::table::display_width(&narrow) <= max,
+                "the fitted line fits in {max}, got {narrow:?}"
+            );
+            assert!(
+                narrow.contains("#38"),
+                "the ticket tail survives at {max}, got {narrow:?}"
+            );
+            assert!(
+                narrow.contains("with option 1"),
+                "the option number survives at {max}, got {narrow:?}"
+            );
+        }
     }
 
     #[test]
