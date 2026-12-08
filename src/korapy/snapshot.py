@@ -517,8 +517,9 @@ def _agents_and_header(
     `unit_tickets` maps live unit ids to their ticket dicts (the
     collector's join over the manager listing): every live unit without
     a registry entry of its own lists as a quiet row, so the rows never
-    undercount the fleet. With none the rows read the registry alone,
-    exactly as before.
+    undercount the fleet. Coverage is host-local: only a same-host
+    entry covers its unit, since unit names repeat across hosts. With
+    none the rows read the registry alone, exactly as before.
     """
     histories = _ended_runs(registry_view)
     rows = [
@@ -539,7 +540,9 @@ def _agents_and_header(
         from korapy import registry
 
         covered = {
-            entry.get("id") for entry, _state in registry_view or () if isinstance(entry, dict)
+            entry.get("id")
+            for entry, _state in registry_view or ()
+            if isinstance(entry, dict) and entry.get("host") == host
         }
         for unit in sorted(unit_tickets):
             if not isinstance(unit, str) or not unit or unit in covered:

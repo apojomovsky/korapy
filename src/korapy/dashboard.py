@@ -181,8 +181,9 @@ def agent_status(row, quiet_after_s, unit_live=None):
     `failed`, like `timed-out`, anything else reads `ended`). A stale
     row with a live unit reads `quiet`: the agent runs without a fresh
     heartbeat, so the fleet shows it silent instead of dropping it. A
-    stale row without one reads `lost`: the unit is dead, or the unit
-    reading never proved it live. Only a live unit is ever busy, so a
+    stale row without one reads `lost`: the unit reading never proved
+    it live (a proven-dead unit drops out as `gone` before it lists).
+    Only a live unit is ever busy, so a
     command fact never overrides a stale row. A live row carrying the
     snapshot's command reads `running` past the quiet bound: the agent
     is silent because the command holds it, not because it went quiet.
@@ -199,6 +200,8 @@ def agent_status(row, quiet_after_s, unit_live=None):
         if state == "finished":
             word = "failed" if row.get("derived") in ("failed", "timed-out") else "ended"
         elif state == "stale":
+            # `False` is defensive: the collector drops proven-dead
+            # entries as `gone` before they reach this classifier.
             word = "quiet" if unit_live is True else "lost"
         elif state == "live" and isinstance(row.get("command"), str) and row.get("command") != "":
             word = "running"
