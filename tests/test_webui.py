@@ -23,7 +23,7 @@ import unittest
 from importlib import resources
 
 from korapy import serve
-from tests.test_web_next import STYLE_ATTR
+from tests.test_web_next import STYLE_ATTR, next_bytes
 
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
@@ -64,10 +64,6 @@ CONTENT_TYPES = {
 
 def web_bytes(name):
     return resources.files("korapy").joinpath(f"web/{name}").read_bytes()
-
-
-def next_bytes(name):
-    return resources.files("korapy").joinpath(f"web/next/{name}").read_bytes()
 
 
 def trivial_doc():

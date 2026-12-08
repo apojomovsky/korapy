@@ -22,7 +22,7 @@ import unittest
 from importlib import resources
 
 from korapy import serve, webui
-from tests.test_web_next import STYLE_ATTR, js_body
+from tests.test_web_next import STYLE_ATTR, js_body, next_bytes, next_text
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
@@ -35,10 +35,6 @@ CSP = (
     "object-src 'none'; base-uri 'none'; form-action 'self'; "
     "frame-ancestors 'none'"
 )
-
-
-def next_text(name):
-    return resources.files("korapy").joinpath(f"web/next/{name}").read_text(encoding="utf-8")
 
 
 class NextAgentCase(unittest.TestCase):
@@ -106,7 +102,7 @@ class NextAgentServing(NextAgentCase):
         server = self.start_server(lambda: {"schema_version": 1})
         status, headers, body = self.fetch(server, "GET", "/ui/next/agent.js")
         self.assertEqual(status, 200)
-        self.assertEqual(body, resources.files("korapy").joinpath("web/next/agent.js").read_bytes())
+        self.assertEqual(body, next_bytes("agent.js"))
         self.assertEqual(headers.get("Content-Type"), "text/javascript; charset=utf-8")
         self.assertEqual(headers.get("Content-Security-Policy"), CSP)
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
