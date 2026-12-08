@@ -387,18 +387,39 @@ class LedgerDocContent(unittest.TestCase):
         self.assertIn("starts today", joined)
         self.assertIn("in review", joined)
 
+    def assert_down_state_shape(self, flat):
+        """The down-state pin both down-state tests share.
+
+        The stale placeholder stays absent and the compact shape
+        stays present at no fewer than the three down-state sites,
+        so a reword fails here instead of sending a reader at a
+        suffix the screen never prints. Low 2103: the floor is
+        `assertGreaterEqual`, never an exact count, so a fourth
+        legitimate mention (a new mockup or example reusing the
+        down line) stays green while a regressed site still fails
+        here: losing one site drops the count below three and
+        rewording one site back trips the stale-placeholder pin.
+        """
+        self.assertNotIn("showing data from N ago", flat)
+        self.assertGreaterEqual(flat.count("showing data from 40s."), 3)
+
     def test_the_down_state_names_the_compact_age(self):
         """Low 2058: the down title names the compact age, never `N ago`.
 
         The screen renders `down_line(compact_age(..))` (`40s`, `4m`,
         `never`), with no `ago` suffix; the doc drifted to `showing
-        data from N ago` at its three down-state sites. Pin the stale
-        placeholder absent and the compact shape present at all three
-        sites, so a reword fails here instead of sending a reader at
-        a suffix the screen never prints.
+        data from N ago` at its three down-state sites.
         """
-        self.assertNotIn("showing data from N ago", self.flat)
-        self.assertEqual(self.flat.count("showing data from 40s."), 3)
+        self.assert_down_state_shape(self.flat)
+
+    def test_the_down_state_pin_tolerates_a_fourth_mention(self):
+        """Low 2103: a fourth legitimate down-line mention stays green.
+
+        Replay that scenario in memory through the shared pin, so
+        a future exact-count tightening fails here first.
+        """
+        flat = self.flat + " Cannot reach the server; showing data from 40s."
+        self.assert_down_state_shape(flat)
 
 
 if __name__ == "__main__":
