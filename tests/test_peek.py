@@ -1989,8 +1989,8 @@ class PeekView(ServeCase):
 
     def test_peek_without_a_last_reads_entries_not_lines(self):
         """With no `?last=` the seam asks for the entry-bounded
-        document and passes it through whole, never cut to a line
-        count."""
+        document and passes a bounded one through whole, never cut
+        to a line count."""
         fake = FakePeek(
             doc={
                 "state": "ready",
@@ -2007,6 +2007,82 @@ class PeekView(ServeCase):
         self.assertEqual(fake.calls, [("app", 7, None, None)])
         self.assertEqual(len(doc["peek"]["lines"]), peek.MAX_LINES + 10)
         self.assertTrue(doc["peek"]["truncated"])
+
+    def test_peek_default_caps_an_oversized_reader_at_the_seam(self):
+        """With no `?last=` an oversized reader is capped (ticket 1970).
+
+        Only the production reader's own entry cap used to bound the
+        default document, so an injected `peek_fn` returning thousands
+        of rows flowed through whole; the seam now keeps the newest
+        rows within the peek row cap and marks the cut.
+        """
+        cap = peek.MAX_DEFAULT_ROWS
+        oversized = cap + 25
+        fake = FakePeek(
+            doc={
+                "state": "ready",
+                "lines": [
+                    {"at": "t", "kind": "says", "text": f"line {n}", "head": n % 2 == 0}
+                    for n in range(oversized)
+                ],
+                "truncated": False,
+            }
+        )
+        server, _ = self.start(fake)
+        status, doc = self.get_json(server, "/v1/peek?repo=app&number=7")
+        self.assertEqual(status, 200)
+        self.assertEqual(fake.calls, [("app", 7, None, None)])
+        rows = doc["peek"]["lines"]
+        self.assertEqual(len(rows), cap)
+        self.assertEqual(rows[0]["text"], f"line {oversized - cap}")
+        self.assertEqual(rows[-1]["text"], f"line {oversized - 1}")
+        self.assertTrue(doc["peek"]["truncated"])
+
+    def test_peek_default_at_the_cap_passes_whole(self):
+        """A default document at the seam cap still passes whole."""
+        cap = peek.MAX_DEFAULT_ROWS
+        fake = FakePeek(
+            doc={
+                "state": "ready",
+                "lines": [{"at": "t", "kind": "says", "text": f"line {n}"} for n in range(cap)],
+                "truncated": False,
+            }
+        )
+        server, _ = self.start(fake)
+        status, doc = self.get_json(server, "/v1/peek?repo=app&number=7")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(doc["peek"]["lines"]), cap)
+        self.assertFalse(doc["peek"]["truncated"])
+
+    def test_production_default_document_fits_the_seam_cap(self):
+        """The largest production default document fits the seam cap.
+
+        Forty kept multi-row entries read head plus count, the newest
+        alone with its bounded body, so the production reader never
+        trips the seam cap the previous test pins.
+        """
+        self.assertEqual(peek.MAX_DEFAULT_ROWS, peek.MAX_ENTRIES * 2 + peek.MAX_ENTRY_BODY)
+        import shutil
+
+        tmp = tempfile.mkdtemp(prefix="korapy-peek-cap-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        big = "\n".join(f"output line {n}" for n in range(30))
+        target = os.path.join(tmp, "session.jsonl")
+        with open(target, "w", encoding="utf-8") as handle:
+            for n in range(60):
+                handle.write(
+                    real_line(
+                        "tool.result",
+                        {
+                            "correlation_facts": {"outcome": "success", "tool_name": "bash"},
+                            "text": f"command {n}\n{big}",
+                        },
+                    )
+                    + "\n"
+                )
+        got = peek.read_peek_file(target)
+        self.assertTrue(got["truncated"])
+        self.assertEqual(len(got["lines"]), peek.MAX_DEFAULT_ROWS)
 
     def test_peek_last_clamps_and_role_passes_through(self):
         fake = FakePeek()

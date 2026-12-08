@@ -139,8 +139,10 @@ pub const FAILURE_REASON_MAX_CHARS: usize = 120;
 
 /// The first usable line of the command's own error text: the first
 /// non-blank line of stderr (else stdout), one line, no control
-/// bytes, no absolute paths. Empty when neither stream reads, and
-/// the caller then toasts the bare exit code.
+/// bytes, no escape shells, no absolute paths. Empty when neither
+/// stream reads, and the caller then toasts the bare exit code. The
+/// shells strip before the collapse, so the draw layer's own strip
+/// never opens a double space in the stored words.
 pub fn failure_reason(stderr: &str, stdout: &str) -> String {
     let line = stderr
         .lines()
@@ -151,7 +153,9 @@ pub fn failure_reason(stderr: &str, stdout: &str) -> String {
     if line.is_empty() {
         return String::new();
     }
-    let single = clean_answer_text(&scrub_absolute_paths(line)).replace(['\t', '\r'], " ");
+    let stripped =
+        crate::render::strip_escape_remnants(&clean_answer_text(&scrub_absolute_paths(line)));
+    let single = stripped.replace(['\t', '\r'], " ");
     let collapsed = single.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= FAILURE_REASON_MAX_CHARS {
         collapsed
@@ -903,6 +907,29 @@ mod tests {
         assert_eq!(reason.chars().count(), FAILURE_REASON_MAX_CHARS);
         assert!(!reason.contains('\n'));
         assert_eq!(failure_reason("short", ""), "short".to_string());
+    }
+
+    #[test]
+    fn failure_reason_strips_escape_shells_before_collapsing() {
+        // An OSC shell the draw layer would strip (leaving a double
+        // space) never reaches the stored reason: the fold strips
+        // the shell first, then the collapse joins the words.
+        assert_eq!(
+            failure_reason("\u{1b}]0;evil\u{7} tracker unreachable\n", ""),
+            "tracker unreachable".to_string()
+        );
+        assert_eq!(
+            failure_reason("at /tmp/evil/ops/korapy.toml \u{1b}]0;evil\u{7} tail\n", ""),
+            "at korapy.toml tail".to_string()
+        );
+        // A CSI shell reads the same way: stripped, never drawn.
+        assert_eq!(failure_reason("[31mboom\n", ""), "boom".to_string());
+        // Both shells on one line strip together: no gap survives
+        // between the two folds for the collapse to double.
+        assert_eq!(
+            failure_reason("\u{1b}]0;evil\u{7} [31mboom\n", ""),
+            "boom".to_string()
+        );
     }
 
     #[cfg(unix)]

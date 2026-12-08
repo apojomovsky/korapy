@@ -101,8 +101,11 @@ fn mask_provider_tokens(text: &str) -> String {
 /// whose digits, semicolon and title survive). A bare bracketed
 /// number (`[12]`) is ordinary text and stays: only a letter-final
 /// parameter run reads as a CSI shell, and only digits plus a
-/// semicolon read as an OSC shell.
-fn strip_escape_remnants(text: &str) -> String {
+/// semicolon read as an OSC shell. The draw layer runs this inside
+/// `clean`, and the answer failure fold runs it too, so a stored
+/// reason never carries a shell the draw would remove (leaving a
+/// double space behind).
+pub(crate) fn strip_escape_remnants(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
