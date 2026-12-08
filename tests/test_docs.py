@@ -220,7 +220,8 @@ def tui_plain_prints():
 
     The Flags block's `[agents | log <ref> | ...]` bracket lists every
     positional `--plain` accepts (bare `--plain` prints Home, which is
-    no positional): the one place the print list lives for the docs.
+    no positional): the canonical list the `--plain` bullets and the
+    reference mirror.
     """
     text = TUI_README.read_text(encoding="utf-8")
     matches = re.findall(r"Usage: korapy-tui .*?\[(agents[^]]*\|[^]]*)\]", text)
@@ -228,6 +229,46 @@ def tui_plain_prints():
     prints = tuple(f"`{part.strip()}`" for part in matches[0].split("|"))
     assert prints, "no prints in the README Usage list"
     return prints
+
+
+def tui_readme_plain_bullet():
+    """The `--plain` bullet text in `tui/README.md`'s Flags block.
+
+    The bullet names the same print list the Usage bracket owns;
+    slicing it out pins the bullet to the Usage list below.
+    """
+    text = TUI_README.read_text(encoding="utf-8")
+    assert text.count("  --plain           print") == 1, (
+        "want exactly one --plain bullet in tui/README.md"
+    )
+    start = text.index("  --plain           print")
+    end = text.index("  agents            open", start)
+    bullet = text[start:end]
+    assert "`agents`" in bullet, "no prints in the README --plain bullet"
+    return bullet
+
+
+def tui_help_plain_bullet():
+    """The `--plain` bullet text in `--help` (`tui/src/main.rs`).
+
+    `help_text` owns the `--help` text the README mirrors; resolving
+    its bullet the same way keeps a `--help` bullet edit that skips
+    the README from leaving the reference green.
+    """
+    text = TUI_MAIN.read_text(encoding="utf-8")
+    assert text.count("  --plain           print") == 1, (
+        "want exactly one --plain bullet in tui/src/main.rs"
+    )
+    start = text.index("  --plain           print")
+    end = text.index("  agents            open", start)
+    bullet = text[start:end]
+    assert "`agents`" in bullet, "no prints in the --help --plain bullet"
+    return bullet
+
+
+def plain_bullet_names_the_prints(bullet, prints):
+    """Whether a `--plain` bullet names every Usage-resolved print."""
+    return all(print in bullet for print in prints)
 
 
 def tui_help_plain_prints():
@@ -1100,6 +1141,48 @@ class TuiReference(unittest.TestCase):
         # can never disagree, so `--help` cannot gain a print the
         # README (and so the reference) never learns.
         self.assertEqual(set(tui_plain_prints()), set(tui_help_plain_prints()))
+
+    def test_readme_plain_bullet_names_every_usage_print(self):
+        # Ticket 2011 (a review low from #1864): the `--plain`
+        # bullets named the same print list as the Usage brackets
+        # with no test pinning them together. Every Usage-resolved
+        # print must read in the README `--plain` bullet, one
+        # subTest per print.
+        bullet = tui_readme_plain_bullet()
+        for print in tui_plain_prints():
+            with self.subTest(print=print):
+                self.assertIn(print, bullet)
+
+    def test_help_plain_bullet_names_every_usage_print(self):
+        # Ticket 2011 (a review low from #1864): the `--help`
+        # `--plain` bullet mirrors the README bullet, so it needs
+        # the same pin to its own Usage line. Every `--help`
+        # Usage-resolved print must read in the `--help` bullet,
+        # one subTest per print.
+        bullet = tui_help_plain_bullet()
+        for print in tui_help_plain_prints():
+            with self.subTest(print=print):
+                self.assertIn(print, bullet)
+
+    def test_readme_plain_bullet_missing_one_print_stales(self):
+        """The ticket's failing scenario: one bullet print drops out."""
+        bullet = tui_readme_plain_bullet()
+        for print in tui_plain_prints():
+            with self.subTest(print=print):
+                self.assertFalse(
+                    plain_bullet_names_the_prints(bullet.replace(print, ""), tui_plain_prints())
+                )
+
+    def test_help_plain_bullet_missing_one_print_stales(self):
+        """The ticket's failing scenario: one `--help` print drops out."""
+        bullet = tui_help_plain_bullet()
+        for print in tui_help_plain_prints():
+            with self.subTest(print=print):
+                self.assertFalse(
+                    plain_bullet_names_the_prints(
+                        bullet.replace(print, ""), tui_help_plain_prints()
+                    )
+                )
 
     def test_startup_paragraph_without_the_print_list_stales(self):
         """The ticket's failing scenario: the bare Home-only sentence."""
