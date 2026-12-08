@@ -231,6 +231,17 @@ class LimitsTest(HostCase):
         self.assertEqual(table.projects["project-a"], {"floor": 1, "ceiling": 3})
         self.assertEqual(table.projects["project-b"], {"floor": 0, "ceiling": None})
 
+    def test_limits_default_holds_the_registered_reserve(self):
+        # One fact, one place: an omitted reserve keeps the holdback
+        # instead of silently disabling it.
+        table = projects.limits(
+            [projects.Project("project-a", "pa-", "/srv/ops/a")],
+            total_cap=3,
+            repo_cap=0,
+        )
+        self.assertEqual(table.reserve, admission.DEFAULT_RESERVE_FOR_RESUMES)
+        self.assertEqual(table.reserve, settings.REGISTRY["admission.reserve_for_resumes"].default)
+
     def test_floors_above_the_total_are_rejected(self):
         with self.assertRaises(admission.LimitsError) as ctx:
             projects.limits(
