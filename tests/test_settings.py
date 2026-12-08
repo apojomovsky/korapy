@@ -834,11 +834,18 @@ def path_fact_offenders(root):
 
     `{name: [lineno]}` for every `os.path.join` naming
     `PROJECT_FILE`/`HOST_CONFIG_NAME` outside the helpers that own
-    those facts. A bare constant (a default name, a message word) is
-    not a join and never counts.
+    those facts, where `name` is the path relative to `root`
+    (subpackages included). A bare constant (a default name, a
+    message word) is not a join and never counts. Files under a
+    `templates/` fixture tree are project scaffolding, not korapy's
+    own readers, and never count.
     """
     offenders = {}
-    for path in sorted(root.glob("*.py")):
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root)
+        if "templates" in rel.parts:
+            continue
+        name = rel.as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"))
         owned = set()
         for node in ast.walk(tree):
@@ -849,7 +856,7 @@ def path_fact_offenders(root):
                     )
         lines = [line for line in _join_const_lines(tree) if line not in owned]
         if lines:
-            offenders[path.name] = lines
+            offenders[name] = lines
     return offenders
 
 
@@ -873,7 +880,9 @@ class PathFactWalk(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-path-facts-") as tmp:
             root = Path(tmp)
             for name, text in files.items():
-                (root / name).write_text(text, encoding="utf-8")
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
             return path_fact_offenders(root)
 
     def test_a_helper_definition_is_owned(self):
@@ -902,6 +911,26 @@ class PathFactWalk(unittest.TestCase):
                 "project_name = settings.PROJECT_FILE\n"
                 'print(f"no {settings.PROJECT_FILE} in --root")\n'
             ),
+        }
+        self.assertEqual(self.find(files), {})
+
+    def test_a_nested_subpackage_join_is_an_offender(self):
+        files = {
+            "pkg/a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
+        }
+        self.assertEqual(self.find(files), {"pkg/a.py": [1]})
+
+    def test_a_nested_helper_definition_is_owned(self):
+        files = {
+            "pkg/settings.py": (
+                "def project_path(root):\n    return os.path.join(root, PROJECT_FILE)\n"
+            ),
+        }
+        self.assertEqual(self.find(files), {})
+
+    def test_a_templates_fixture_join_is_not_an_offender(self):
+        files = {
+            "templates/scaffold/a.py": ("where = os.path.join(root, settings.PROJECT_FILE)\n"),
         }
         self.assertEqual(self.find(files), {})
 
