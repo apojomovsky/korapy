@@ -1808,7 +1808,8 @@ def _check_body_errors(body, pacer) -> None:
     through ``_check_two_alias_errors`` instead. A transient conflict
     entry therefore fails closed here; only the populate operation
     retries those. A body with no errors, or only NOT_FOUND entries,
-    passes: the caller decides those from the data.
+    passes: the caller decides those from the data. Only-misses reads
+    through the shared predicate, so the classifiers agree.
     """
     errors = body.get("errors") if isinstance(body, dict) else None
     if not errors:
@@ -1818,7 +1819,7 @@ def _check_body_errors(body, pacer) -> None:
         raise iface.TrackerRateLimited(text, gh.retry_after_s(text))
     if any(isinstance(entry, dict) and entry.get("type") == "FORBIDDEN" for entry in errors):
         raise _BoardForbidden(json.dumps(errors))
-    if all(isinstance(entry, dict) and entry.get("type") == "NOT_FOUND" for entry in errors):
+    if _not_found_only(errors):
         return
     raise iface.TrackerError(f"board unreachable: {json.dumps(errors)}")
 

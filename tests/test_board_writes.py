@@ -656,6 +656,13 @@ class NotFoundOnlyTest(unittest.TestCase):
         self.assertTrue(boardmod._not_found_only([{"type": "NOT_FOUND"}]))
         self.assertFalse(boardmod._not_found_only([{"type": "NOT_FOUND"}, {"type": "FORBIDDEN"}]))
 
+    def test_body_errors_passes_only_misses_and_fails_closed_otherwise(self):
+        body = {"data": {}, "errors": [{"type": "NOT_FOUND"}]}
+        self.assertIsNone(boardmod._check_body_errors(body, None))
+        mixed = {"data": {}, "errors": [{"type": "NOT_FOUND"}, {"type": "FORBIDDEN"}]}
+        with self.assertRaises(tracker.TrackerError):
+            boardmod._check_body_errors(mixed, None)
+
 
 class FieldWriteTracker(FakeTracker):
     """A tracker double failing per (repo, number, field) with scripted errors."""
