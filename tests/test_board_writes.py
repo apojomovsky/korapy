@@ -605,6 +605,57 @@ class BoardStatusWriteTest(unittest.TestCase):
         self.assertIn("board unreachable", str(caught.exception))
         self.assertEqual(caught.exception.exit_code, 3)
 
+    def test_timeout_select_mutation_stays_a_tracker_error(self):
+        run = BoardFakeRun()
+        script_status_schema(run)
+        script_item(run, 7)
+        run.script(SELECT_MARKER, [gh.GhError("unavailable", "gh timed out after 30s")])
+        with self.assertRaises(tracker.TrackerError) as caught:
+            write_tracker(run).write_option(REPO, 7, "opt-c")
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRejected)
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRateLimited)
+        self.assertIn("board unreachable", str(caught.exception))
+        self.assertEqual(caught.exception.exit_code, 3)
+
+    def test_not_found_only_select_mutation_stays_a_tracker_error(self):
+        run = BoardFakeRun()
+        script_status_schema(run)
+        script_item(run, 7)
+        run.script(SELECT_MARKER, [gh.GhError("other", json.dumps([{"type": "NOT_FOUND"}]))])
+        with self.assertRaises(tracker.TrackerError) as caught:
+            write_tracker(run).write_option(REPO, 7, "opt-c")
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRejected)
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRateLimited)
+        self.assertIn("board unreachable", str(caught.exception))
+        self.assertEqual(caught.exception.exit_code, 3)
+
+
+class NotFoundOnlyTest(unittest.TestCase):
+    def test_missing_only_agrees_with_the_shared_predicate(self):
+        cases = [
+            [],
+            {},
+            "nope",
+            [{"type": "NOT_FOUND"}],
+            [{"type": "NOT_FOUND"}, {"type": "NOT_FOUND"}],
+            [{"type": "NOT_FOUND"}, {"type": "FORBIDDEN"}],
+            [{"message": "boom"}],
+            [None],
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(
+                    boardmod._missing_only(json.dumps(case)),
+                    boardmod._not_found_only(case),
+                )
+
+    def test_shared_predicate_rejects_non_lists_and_empty(self):
+        self.assertFalse(boardmod._not_found_only([]))
+        self.assertFalse(boardmod._not_found_only({}))
+        self.assertFalse(boardmod._not_found_only("nope"))
+        self.assertTrue(boardmod._not_found_only([{"type": "NOT_FOUND"}]))
+        self.assertFalse(boardmod._not_found_only([{"type": "NOT_FOUND"}, {"type": "FORBIDDEN"}]))
+
 
 class FieldWriteTracker(FakeTracker):
     """A tracker double failing per (repo, number, field) with scripted errors."""

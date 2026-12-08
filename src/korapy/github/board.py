@@ -1537,19 +1537,34 @@ def _response_body(err):
     return None
 
 
+def _not_found_only(errors) -> bool:
+    """Whether error entries are all NOT_FOUND misses, never a resolve.
+
+    The one predicate behind the miss and refusal classifiers, so a
+    second resolver cannot silently disagree: a failure that is only
+    misses fails closed as unreachable through the caller, never as a
+    rejection.
+    """
+    return (
+        isinstance(errors, list)
+        and len(errors) > 0
+        and all(isinstance(entry, dict) and entry.get("type") == "NOT_FOUND" for entry in errors)
+    )
+
+
 def _missing_only(text) -> bool:
     """Whether a failure is only NOT_FOUND entries, never a resolve.
 
     Seam doubles that raise instead of returning a body still name an
     unresolvable owner or board this way; anything broader fails closed.
+    Reads through the shared predicate, so the miss and refusal
+    classifiers agree on what counts as only-misses.
     """
     try:
         parsed = json.loads(text or "")
     except ValueError:
         return False
-    if not isinstance(parsed, list) or not parsed:
-        return False
-    return all(isinstance(entry, dict) and entry.get("type") == "NOT_FOUND" for entry in parsed)
+    return _not_found_only(parsed)
 
 
 def _errors_rate_limited(errors) -> bool:
@@ -1581,7 +1596,8 @@ def _refusal_errors(err, text):
     the error when the runner printed one, else a bare errors list as
     the message (the shape ``gh.graphql`` normalizes a refused mutation
     to). Empty entries and NOT_FOUND-only entries read as None, so a
-    miss still fails closed as unreachable through the caller.
+    miss still fails closed as unreachable through the caller. Only-misses
+    reads through the shared predicate, so this agrees with ``_missing_only``.
     """
     body = _response_body(err)
     errors = body.get("errors") if isinstance(body, dict) else None
@@ -1593,7 +1609,7 @@ def _refusal_errors(err, text):
         errors = parsed if isinstance(parsed, list) else None
     if not errors or not isinstance(errors, list):
         return None
-    if all(isinstance(entry, dict) and entry.get("type") == "NOT_FOUND" for entry in errors):
+    if _not_found_only(errors):
         return None
     return errors
 
@@ -1607,9 +1623,14 @@ def _write_error(err) -> iface.TrackerError:
     tracker answered and refused raises ``TrackerRejected`` naming the
     error entries, so callers report rejected, never unreachable; a
     failure with no answer behind it fails closed as ``TrackerError``.
+    The classifier reads the text only, like the label adapter's and
+    every sibling read path: an ``unavailable`` kind without
+    rate-limit wording (a timeout, a missing binary, a pacing
+    give-up) fails closed as unreachable instead of halting the pass
+    as a rate-limit outage.
     """
     text = str(err) or repr(err)
-    if (isinstance(err, gh.GhError) and err.kind == "unavailable") or gh.is_rate_limited(text):
+    if gh.is_rate_limited(text):
         return iface.TrackerRateLimited(text, gh.retry_after_s(text))
     errors = _refusal_errors(err, text)
     if errors is not None:
