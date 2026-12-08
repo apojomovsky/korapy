@@ -324,6 +324,22 @@ class ReserveTable(unittest.TestCase):
         self.assertEqual(A.DEFAULT_RESERVE_FOR_RESUMES, 1)
         self.assertEqual(settings.REGISTRY["admission.reserve_for_resumes"].default, 1)
 
+    def test_the_limits_default_holds_the_registered_reserve(self):
+        self.assertEqual(A.Limits().reserve, A.DEFAULT_RESERVE_FOR_RESUMES)
+        self.assertEqual(
+            A.Limits().reserve, settings.REGISTRY["admission.reserve_for_resumes"].default
+        )
+        A.validate_limits(A.Limits())
+
+    def test_a_default_limits_refuses_a_fresh_start_one_slot_below_the_cap(self):
+        full_but_one = state(live=[("a", "r", 1), ("a", "r", 2), ("a", "r", 3)])
+        self.check(req(), full_but_one, A.Limits(), False, "reserve")
+
+    def test_every_drive_kind_is_a_known_kind(self):
+        self.assertEqual(set(A.KINDS), {"start", "research", "resume", "fix", "review"})
+        self.assertEqual(set(A.KINDS), set(A.FRESH_KINDS) | set(A.WAITING_KINDS))
+        self.assertEqual(len(A.KINDS), 5)
+
     def test_a_host_file_may_set_the_reserve(self):
         resolved = settings.resolve(host={"admission": {"reserve_for_resumes": 2}}, env={})
         self.assertEqual(resolved["admission.reserve_for_resumes"], 2)
@@ -357,6 +373,18 @@ class ValidateLimits(unittest.TestCase):
                     A.validate_limits(lim)
                 self.assertTrue(str(ctx.exception))
         self.assertEqual(A.LimitsError.exit_code, 4)
+
+    def test_a_reserve_above_the_total_is_a_configuration_error(self):
+        for total, reserve in ((4, 10), (4, 5), (0, 1)):
+            with self.subTest(total=total, reserve=reserve):
+                with self.assertRaises(A.LimitsError) as ctx:
+                    A.validate_limits(limits(total=total, reserve=reserve))
+                self.assertIn("admission.reserve_for_resumes", str(ctx.exception))
+                self.assertIn("admission.total_cap", str(ctx.exception))
+        self.assertEqual(A.LimitsError.exit_code, 4)
+
+    def test_a_reserve_at_the_total_still_validates(self):
+        A.validate_limits(limits(total=4, reserve=4))
 
 
 class Settings(unittest.TestCase):

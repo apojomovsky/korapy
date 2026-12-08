@@ -8709,7 +8709,7 @@ def production_launcher(
         project, repo, number, kind, agent, title, *, now, author=None, idle=(), message=None
     ):
         _ = (agent, now)
-        if kind not in ("start", "review", "resume", "fix", "research"):
+        if kind not in admission.KINDS:
             raise launch.LaunchError(f"{repo}#{number}: unknown drive kind {kind!r}")
         if kind == "review" and not (author or "").strip():
             raise launch.LaunchError(

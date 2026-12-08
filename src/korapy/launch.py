@@ -532,9 +532,11 @@ def admit(
     controllers, None reading the real file: with a host budget a
     missing required controller refuses here (exit 4), before the
     launch makes any worktree or session. With no host budget the
-    delegation is never read. Returns the decided `Budget`, its `note`
-    naming the built-in default price when the launched role has no
-    configured charge.
+    delegation is never read. `kind` must be one of the five drive
+    kinds: an unknown one raises LaunchError (exit 4) instead of
+    silently borrowing the reserve. Returns the decided `Budget`, its
+    `note` naming the built-in default price when the launched role has
+    no configured charge.
     """
     if kind is None:
         kind = (
@@ -542,6 +544,7 @@ def admit(
             if (prompts.DEFAULT_ROLE if role is None else role) == reviewrecord.REVIEWER_ROLE
             else "start"
         )
+    kind = _check_kind(kind)
     registered = projects.load_all()
     cfg = registry.config(tgt.resolved)
     project = projects.for_root(tgt.root, registered)
@@ -1030,6 +1033,24 @@ def _check_role(role):
     return role
 
 
+#: Every dispatch kind a launch or resume may run as: the admission kinds.
+#: Anything else falls outside the fresh set and would silently borrow
+#: the reserve, so it refuses instead.
+KINDS = admission.KINDS
+
+
+def _check_kind(kind):
+    """The dispatch kind, or a LaunchError for anything but a known kind.
+
+    None is never valid here: the caller derives it from the role first,
+    so only the five drive kinds pass, and anything else refuses (exit 4)
+    naming the valid kinds instead of silently borrowing the reserve.
+    """
+    if kind not in KINDS:
+        raise LaunchError(f"unknown kind {kind!r}: expected one of {', '.join(KINDS)}")
+    return kind
+
+
 def _check_started_by(started_by):
     """Who starts the agent, or a LaunchError for anything but a known starter.
 
@@ -1101,7 +1122,8 @@ def launch(
     touches the reviewer's record either. `started_by` names who starts
     the agent (`loop`, `coordinator`, default `hand`); it is recorded in
     the registry entry and exported into the unit's environment, and an
-    invalid value refuses (exit 4).
+    invalid value refuses (exit 4). `kind` must be one of the five drive
+    kinds, validated like at admission; an unknown one refuses (exit 4).
 
     `profile` is the `--profile` flag: the layer-1 profile name. `model`
     and `runtime` are one-shot refinements of the resolved profile for
@@ -1549,7 +1571,8 @@ def resume(
     launch; an invalid value refuses (exit 4). `kind` is the dispatch
     kind being resumed (`resume` by default): only fresh kinds spend
     the fresh share, so a resume may use the slots `admission` holds
-    back for in-flight work.
+    back for in-flight work. It must be one of the five drive kinds,
+    validated like at admission; an unknown one refuses (exit 4).
     Raises LaunchError when there is no session to resume, HeldError
     when the ticket is held for the maintainer, and SessionChangedError when
     `expect_session` no longer matches the newest leaf. `hold_reason_fn(tgt, number)`
