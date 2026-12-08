@@ -80,7 +80,7 @@ def pipeline_strip_lines(lines):
 
     Low 1451: key on any `tickets.STAGES` word (plus the drive
     `starts today` count that shares the ruled strip, plus a bare
-    `\breview \\d` count so a reflow stranding a renamed count alone
+    `\\breview \\d` count so a reflow stranding a renamed count alone
     still selects it) instead of on `review` plus a rule character.
     A reflowed strip can wrap so the first ruled line reads
     `queued 2 ... working 2` with no `review` token, and a renamed
@@ -276,6 +276,12 @@ class LedgerDocContent(unittest.TestCase):
             pipeline_strip_lines(line for _info, lines in prose_blocks for line in lines),
             [" queued 2 │ in review 1"],
         )
+
+    def test_the_strip_pin_docstring_spells_the_word_boundary(self):
+        """Low 1880: the pin docstring carries no control characters."""
+        doc = pipeline_strip_lines.__doc__ or ""
+        self.assertNotIn("\x08", doc)
+        self.assertIn(r"`\breview \d`", doc)
 
     def test_the_status_word_names_its_key(self):
         """Low 1431/1: the never-derive rule names the `status` key.
