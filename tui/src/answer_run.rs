@@ -116,11 +116,17 @@ pub fn snapshot_ops_root(snapshot: Option<&crate::model::Snapshot>) -> Option<&s
 /// `--root=<root>` when the snapshot names one, else the argv
 /// unchanged. Both the answer and the nudge go through here, so a
 /// send never depends on the TUI's own working directory.
-pub fn with_ops_root(
-    mut argv: Vec<String>,
-    snapshot: Option<&crate::model::Snapshot>,
-) -> Vec<String> {
-    if let Some(root) = snapshot_ops_root(snapshot) {
+pub fn with_ops_root(argv: Vec<String>, snapshot: Option<&crate::model::Snapshot>) -> Vec<String> {
+    with_specific_root(argv, snapshot_ops_root(snapshot))
+}
+
+/// Scope one send argv to an already-resolved ops root: append
+/// `--root=<root>` when one is named, else the argv unchanged.
+/// The failure fold reuses the root the send went out with through
+/// here, so a snapshot refresh between send and fold cannot move
+/// the command onto a root it never used.
+pub fn with_specific_root(mut argv: Vec<String>, root: Option<&str>) -> Vec<String> {
+    if let Some(root) = root.filter(|root| !root.is_empty()) {
         argv.push(format!("--root={root}"));
     }
     argv
@@ -158,8 +164,9 @@ pub fn failure_reason(stderr: &str, stdout: &str) -> String {
 /// reaches the screen: a whitespace-delimited token holding a
 /// `/`-rooted run (bare or wrapped in quotes or brackets, with a
 /// trailing suffix like `,` or `:` kept) keeps only the run's last
-/// component. A `/` reached through other text (a URL, a flag like
-/// `--root=`) is not a rooted run and stays.
+/// component, and so does an equals-form value or a `~`-led run. A
+/// `/` reached through other text (a URL) is not a rooted run and
+/// stays.
 fn scrub_absolute_paths(line: &str) -> String {
     line.split_whitespace()
         .map(|token| scrub_absolute_path_token(token).into_owned())
@@ -170,20 +177,56 @@ fn scrub_absolute_paths(line: &str) -> String {
 /// One token with its absolute path run reduced to its basename:
 /// the `/`-rooted run keeps its last path component while a quote
 /// or bracket prefix and a trailing suffix stay, so
-/// `"/srv/ops/x.py",` reads `"x.py",`. A `/` reached through other
-/// text (a URL, a `--flag=`) never matches and stays verbatim.
+/// `"/srv/ops/x.py",` reads `"x.py",`. A `~`-led home run reduces
+/// the same way (`"~alice/x.py",` reads `"x.py",`, a bare `~alice`
+/// reads `~`), so no username reaches the screen. An equals-form
+/// value holding a path reduces too (`--root=/srv/ops` reads
+/// `--root=ops`), while a value that is no rooted run (a bare
+/// word, a URL query) stays verbatim.
 fn scrub_absolute_path_token(token: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
+    // An equals form never reaches the rooted run below (the head
+    // before `/` is flag text, not quotes): split on the last `=`
+    // and scrub a rooted value the same way. A head holding a `/`
+    // is no flag (a URL with a query), so it stays whole.
+    if let Some(eq) = token.rfind('=') {
+        let (head, value) = token.split_at(eq);
+        let value = &value[1..];
+        if !head.contains('/') {
+            if let Some(scrubbed) = scrub_path_value(value) {
+                let mut out = String::with_capacity(token.len());
+                out.push_str(head);
+                out.push('=');
+                out.push_str(&scrubbed);
+                return Cow::Owned(out);
+            }
+        }
+        return Cow::Borrowed(token);
+    }
+    scrub_path_value(token).map_or(Cow::Borrowed(token), Cow::Owned)
+}
+
+/// One token that is itself a rooted run, reduced to its basename:
+/// `None` when the token holds no rooted run and stays verbatim.
+fn scrub_path_value(token: &str) -> Option<String> {
     const PREFIX: &[char] = &['"', '\'', '(', '[', '{', '<'];
     const PATH: &[char] = &['/', '.', '-', '_'];
-    let start = token.find('/').unwrap_or(token.len());
-    if start >= token.len() || !token[..start].chars().all(|ch| PREFIX.contains(&ch)) {
-        return Cow::Borrowed(token);
+    let start = token
+        .char_indices()
+        .take_while(|(_, ch)| PREFIX.contains(ch))
+        .map(|(index, ch)| index + ch.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let rest = &token[start..];
+    if rest.starts_with('~') {
+        return scrub_home_run(token, start, rest);
+    }
+    if !rest.starts_with('/') {
+        return None;
     }
     // The path run: the longest path-char stretch from the first
     // `/`, so a trailing suffix (`,`, `:`, a closing quote) stays
     // while the run itself reduces to its basename.
-    let rest = &token[start..];
     let run_len = rest
         .char_indices()
         .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || PATH.contains(ch))
@@ -192,16 +235,52 @@ fn scrub_absolute_path_token(token: &str) -> std::borrow::Cow<'_, str> {
         .unwrap_or(0);
     let run = rest[..run_len].trim_end_matches('/');
     let suffix = &rest[run_len..];
-    let base = run.rsplit('/').next().filter(|base| !base.is_empty());
+    let base = run.rsplit('/').next().filter(|base| !base.is_empty())?;
+    let mut out = String::with_capacity(token.len());
+    out.push_str(&token[..start]);
+    out.push_str(base);
+    out.push_str(suffix);
+    Some(out)
+}
+
+/// One `~`-led home run reduced like a rooted one: the run keeps
+/// only its last path component (`~/a/b` reads `b`, `~alice/a`
+/// reads `a`), so neither a username nor a home path reaches the
+/// screen. A bare `~alice` with no path hides the name behind `~`;
+/// a bare `~` is no path and stays.
+fn scrub_home_run(token: &str, start: usize, rest: &str) -> Option<String> {
+    const PATH: &[char] = &['/', '.', '-', '_'];
+    let run_len = '~'.len_utf8()
+        + rest[1..]
+            .char_indices()
+            .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || PATH.contains(ch))
+            .map(|(index, ch)| index + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+    let run = rest[..run_len.min(rest.len())].trim_end_matches('/');
+    let suffix = &rest[run_len.min(rest.len())..];
+    let base = run
+        .find('/')
+        .map(|slash| &run[slash..])
+        .and_then(|path| path.rsplit('/').find(|part| !part.is_empty()));
     match base {
         Some(base) => {
             let mut out = String::with_capacity(token.len());
             out.push_str(&token[..start]);
             out.push_str(base);
             out.push_str(suffix);
-            Cow::Owned(out)
+            Some(out)
         }
-        None => Cow::Borrowed(token),
+        None if run.len() > 1 => {
+            // `~alice` with no path: no basename exists, so only
+            // the name goes, keeping `~`.
+            let mut out = String::with_capacity(token.len());
+            out.push_str(&token[..start]);
+            out.push('~');
+            out.push_str(suffix);
+            Some(out)
+        }
+        None => None,
     }
 }
 
@@ -692,6 +771,24 @@ mod tests {
     }
 
     #[test]
+    fn specific_root_replays_the_send_time_scope() {
+        // The fold reuses the root the send went out with, not the
+        // live snapshot: a refresh between send and fold keeps the
+        // old scope, and an empty root still sends bare.
+        let bare = vec!["answer".to_string(), "repo-a#38".to_string()];
+        assert_eq!(
+            with_specific_root(bare.clone(), Some("/srv/old/ops")),
+            vec![
+                "answer".to_string(),
+                "repo-a#38".to_string(),
+                "--root=/srv/old/ops".to_string(),
+            ]
+        );
+        assert_eq!(with_specific_root(bare.clone(), None), bare.clone());
+        assert_eq!(with_specific_root(bare.clone(), Some("")), bare);
+    }
+
+    #[test]
     fn failure_reason_names_the_first_error_line() {
         assert_eq!(
             failure_reason("boom\nsecond line\n", "out\n"),
@@ -732,19 +829,70 @@ mod tests {
             failure_reason("in --root \"/srv/ops\" today\n", ""),
             "in --root \"ops\" today".to_string()
         );
-        // A URL or a flag is not a rooted run and stays verbatim.
+        // A URL is not a rooted run and stays verbatim; a bare
+        // word value is no path either.
         assert_eq!(
             failure_reason("see https://example.com/t/1\n", ""),
             "see https://example.com/t/1".to_string()
         );
         assert_eq!(
-            failure_reason("hint: --root=/srv/ops helps\n", ""),
-            "hint: --root=/srv/ops helps".to_string()
+            failure_reason("hint: --message=hello helps\n", ""),
+            "hint: --message=hello helps".to_string()
         );
         // Tabs and carriage returns join the line, never split it.
         assert_eq!(
             failure_reason("one\ttwo\rthree\nfour\n", ""),
             "one two three".to_string()
+        );
+    }
+
+    #[test]
+    fn failure_reason_scrubs_equals_form_and_tilde_paths() {
+        // An equals-form value is a path too: the toast keeps the
+        // flag but never the username-bearing root.
+        assert_eq!(
+            failure_reason("hint: --root=/srv/ops helps\n", ""),
+            "hint: --root=ops helps".to_string()
+        );
+        assert_eq!(
+            failure_reason("cannot send: --root=/srv/team/ops missing\n", ""),
+            "cannot send: --root=ops missing".to_string()
+        );
+        // A quoted equals-form value reduces the same way.
+        assert_eq!(
+            failure_reason("in --root=\"/srv/ops\" today\n", ""),
+            "in --root=\"ops\" today".to_string()
+        );
+        // A tilde-led token is a home path: only the basename
+        // reaches the screen, never the username.
+        assert_eq!(
+            failure_reason("cannot read ~/ops/korapy.toml: denied\n", ""),
+            "cannot read korapy.toml: denied".to_string()
+        );
+        assert_eq!(
+            failure_reason("File \"~alice/x.py\", line 1\n", ""),
+            "File \"x.py\", line 1".to_string()
+        );
+        // A bare flag value or a URL query is not a rooted run and
+        // stays verbatim.
+        assert_eq!(
+            failure_reason("hint: --message=hello helps\n", ""),
+            "hint: --message=hello helps".to_string()
+        );
+        assert_eq!(
+            failure_reason("see https://example.com/t/1?x=2\n", ""),
+            "see https://example.com/t/1?x=2".to_string()
+        );
+        // Only the last `=` splits, so an early `=` is flag text.
+        assert_eq!(
+            failure_reason("hint: --a=b=/srv/ops helps\n", ""),
+            "hint: --a=b=ops helps".to_string()
+        );
+        // A rooted head is no flag (a URL with a query keeps its
+        // shape), so the token stays whole.
+        assert_eq!(
+            failure_reason("see /srv/ops=x today\n", ""),
+            "see /srv/ops=x today".to_string()
         );
     }
 
