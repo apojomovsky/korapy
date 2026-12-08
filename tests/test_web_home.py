@@ -608,10 +608,12 @@ class HomePaneSpanAgreement(unittest.TestCase):
             '" d"',
             '"not reported"',
             "Math.floor",
-            "48",
             "Math.max",
         ):
             self.assertIn(token, body, token)
+        # Boundary-aware: a bare "48" stays green when the day break
+        # is raised (e.g. `hours < 480`), so pin the comparison itself.
+        self.assertRegex(body, r"hours\s*<\s*48\b", "hours < 48")
 
     def test_loop_chip_wait_words(self):
         for seconds, words in (
@@ -783,7 +785,9 @@ class SnapshotPollCaching(unittest.TestCase):
     def test_poll_sends_if_none_match_and_keeps_its_doc_on_304(self):
         shell = self.shell()
         self.assertIn("If-None-Match", shell)
-        self.assertIn("304", shell)
+        # Boundary-aware: a bare "304" stays green beside e.g.
+        # `res.status === 3040`, so pin the comparison itself.
+        self.assertRegex(shell, r"status\s*===\s*304\b", "res.status === 304")
 
     def test_warming_never_marks_the_shell_offline(self):
         shell = self.shell()
