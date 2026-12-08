@@ -188,6 +188,45 @@ class ForgeNoChecksTest(unittest.TestCase):
         with self.assertRaises(forgeiface.ForgeError):
             self.total({"state": "success"}, {"check_runs": []})
 
+    def total_paged(self, status_payload, pages):
+        responses = {f"repos/{REPO}/commits/{HEAD_SHA}/status": status_payload}
+        for page, runs_payload in enumerate(pages, start=1):
+            responses[f"repos/{REPO}/commits/{HEAD_SHA}/check-runs?per_page=100&page={page}"] = (
+                runs_payload
+            )
+        run = FakeGhRun(responses)
+        return ghforge.GithubForge(run).total_checks(REPO, HEAD_SHA)
+
+    def test_total_checks_continues_past_a_full_page(self):
+        total = self.total_paged(
+            {"state": "success", "statuses": [], "total_count": 0},
+            [
+                {"check_runs": [{"status": "completed"}] * 100},
+                {"check_runs": [{"status": "completed"}] * 3},
+            ],
+        )
+        self.assertEqual(total, 103)
+
+    def test_total_checks_counts_statuses_across_pages(self):
+        total = self.total_paged(
+            {"state": "success", "statuses": [{"state": "success"}], "total_count": 1},
+            [
+                {"check_runs": [{"status": "completed"}] * 100},
+                {"check_runs": []},
+            ],
+        )
+        self.assertEqual(total, 101)
+
+    def test_total_checks_malformed_second_page_fails_closed(self):
+        with self.assertRaises(forgeiface.ForgeError):
+            self.total_paged(
+                {"state": "success", "statuses": [], "total_count": 0},
+                [
+                    {"check_runs": [{"status": "completed"}] * 100},
+                    {"check_runs": "not-a-list"},
+                ],
+            )
+
 
 class RunNoChecksRepairTest(unittest.TestCase):
     def make_row(self, updated_at):
@@ -227,7 +266,6 @@ class RunNoChecksRepairTest(unittest.TestCase):
             seen.append((project, repo, number, kind, holder, message))
             return ("unit-1", "")
 
-        fix_rounds = {}
         events = []
         result = drive.run_no_checks_repair(
             rows_by_key={(REPO, 7): row},
@@ -237,12 +275,14 @@ class RunNoChecksRepairTest(unittest.TestCase):
             launcher=launcher,
             now=NOW,
             grace_s=GRACE,
-            fix_rounds=fix_rounds,
+            worker_resumes={},
             events=events,
         )
         self.assertEqual(result["resumed"], [(REPO, 7)])
         self.assertEqual(result["forge_calls"], 2)
-        self.assertEqual(fix_rounds.get((REPO, 7)), 1)
+        recorded = result["worker_resumes"].get((REPO, 7))
+        self.assertEqual(recorded["agent"], "drive-abc-7")
+        self.assertEqual(recorded["count"], 1)
         self.assertEqual(len(events), 1)
         self.assertEqual(seen[0][3], "resume")
         self.assertIn("merge the base branch", seen[0][5])
@@ -280,7 +320,7 @@ class RunNoChecksRepairTest(unittest.TestCase):
             launcher=lambda *args, **kwargs: ("unit-1", ""),
             now=NOW,
             grace_s=GRACE,
-            fix_rounds={},
+            worker_resumes={},
         )
         self.assertEqual(result["resumed"], [(REPO, 7)])
 
@@ -349,10 +389,11 @@ class RunNoChecksRepairTest(unittest.TestCase):
                     launcher=launcher,
                     now=NOW,
                     grace_s=GRACE,
-                    fix_rounds={},
+                    worker_resumes={},
                 )
                 self.assertEqual(result["resumed"], [])
                 self.assertEqual(result["refused"], [])
+                self.assertEqual(result["worker_resumes"], {})
 
     def test_zero_grace_spends_no_forge_call(self):
         row = self.make_row(NOW - GRACE - 10)
@@ -375,50 +416,172 @@ class RunNoChecksRepairTest(unittest.TestCase):
             launcher=launcher,
             now=NOW,
             grace_s=0,
-            fix_rounds={},
+            worker_resumes={},
         )
-        self.assertEqual(result, {"resumed": [], "refused": [], "forge_calls": 0})
+        self.assertEqual(
+            result, {"resumed": [], "refused": [], "forge_calls": 0, "worker_resumes": {}}
+        )
+
+    def make_pr(self, merge_state="dirty"):
+        return forgeiface.PullRequest(
+            repo=REPO,
+            number=11,
+            state="open",
+            base_ref="master",
+            base_sha=BASE_SHA,
+            head_ref="feat/7-x",
+            head_sha=HEAD_SHA,
+            author="a",
+            from_fork=False,
+            labels=(),
+            checks_state="failing",
+            merge_sha=None,
+            merge_state=merge_state,
+        )
+
+    def make_forge(self, merge_state="dirty", check_count=0):
+        pr = self.make_pr(merge_state=merge_state)
+
+        class FakeForge:
+            def pull_request(self, repo, number):
+                return pr
+
+            def total_checks(self, repo, sha):
+                return check_count
+
+        return FakeForge()
+
+    def base_kwargs(self, **overrides):
+        kwargs = {
+            "rows_by_key": {(REPO, 7): self.make_row(NOW - GRACE - 10)},
+            "projects_for": {(REPO, 7): "blue"},
+            "live_units": {(REPO, 7)},
+            "forge": self.make_forge(),
+            "launcher": lambda *args, **kwargs: ("unit-1", ""),
+            "now": NOW,
+            "grace_s": GRACE,
+            "worker_resumes": {},
+        }
+        kwargs.update(overrides)
+        return kwargs
+
+    def test_backoff_window_refuses_without_launch(self):
+        launched = []
+
+        def launcher(*args, **kwargs):  # pragma: no cover
+            launched.append(args)
+            raise AssertionError("must not launch inside the backoff window")
+
+        saved = {(REPO, 7): {"agent": "drive-abc-7", "count": 1, "at": float(NOW - 10)}}
+        result = drive.run_no_checks_repair(
+            **self.base_kwargs(launcher=launcher, worker_resumes=saved)
+        )
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("backoff", result["refused"][0][2])
+        self.assertEqual(launched, [])
+        self.assertEqual(result["worker_resumes"], saved)
+
+    def test_exhausted_budget_refuses_without_launch(self):
+        def launcher(*args, **kwargs):  # pragma: no cover
+            raise AssertionError("must not launch past the budget")
+
+        saved = {(REPO, 7): {"agent": "drive-abc-7", "count": 3, "at": float(NOW - 10)}}
+        result = drive.run_no_checks_repair(
+            **self.base_kwargs(launcher=launcher, worker_resumes=saved)
+        )
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("exhausted", result["refused"][0][2])
+        self.assertEqual(result["worker_resumes"], saved)
+
+    def test_elapsed_backoff_resumes_and_counts_again(self):
+        saved = {(REPO, 7): {"agent": "drive-abc-7", "count": 1, "at": float(NOW - 10**6)}}
+        result = drive.run_no_checks_repair(**self.base_kwargs(worker_resumes=saved))
+        self.assertEqual(result["resumed"], [(REPO, 7)])
+        self.assertEqual(result["worker_resumes"][(REPO, 7)]["count"], 2)
+
+    def test_refused_launch_is_never_recorded(self):
+        def launcher(*args, **kwargs):
+            raise launch.CapFull(f"{REPO}#7: no free slot")
+
+        events = []
+        result = drive.run_no_checks_repair(**self.base_kwargs(launcher=launcher, events=events))
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertEqual(result["worker_resumes"], {})
+        self.assertEqual(events, [])
+
+    def test_skipped_keys_spend_no_forge_call(self):
+        class ExplodingForge:
+            def pull_request(self, repo, number):  # pragma: no cover
+                raise AssertionError("must not read the forge for a skipped ticket")
+
+            def total_checks(self, repo, sha):  # pragma: no cover
+                raise AssertionError("must not read the forge for a skipped ticket")
+
+        def launcher(*args, **kwargs):  # pragma: no cover
+            raise AssertionError("must not resume a ticket this pass already launched")
+
+        result = drive.run_no_checks_repair(
+            **self.base_kwargs(forge=ExplodingForge(), launcher=launcher, skip_keys={(REPO, 7)})
+        )
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(result["refused"], [])
+        self.assertEqual(result["forge_calls"], 0)
+
+    def test_idle_set_reaches_the_launcher(self):
+        seen = []
+
+        def launcher(project, repo, number, kind, holder, title, *, now, message, idle=()):
+            seen.append(idle)
+            return ("unit-1", "")
+
+        drive.run_no_checks_repair(**self.base_kwargs(launcher=launcher, idle={"blue"}))
+        self.assertEqual(seen, [{"blue"}])
+
+    def test_clean_merge_state_reads_checks_but_never_resumes(self):
+        result = drive.run_no_checks_repair(
+            **self.base_kwargs(forge=self.make_forge(merge_state="clean"))
+        )
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(result["refused"], [])
+        self.assertEqual(result["forge_calls"], 2)
 
 
 class NoChecksResumeTest(unittest.TestCase):
-    def test_success_resumes_through_seam_and_counts(self):
+    def test_success_resumes_through_seam_and_journals(self):
         seen = []
 
         def resume_one(repo, number, message):
             seen.append((repo, number, message))
             return "unit-1"
 
-        fix_rounds = {}
         events = []
         result = drive.apply_no_checks_resumes(
             [(REPO, 7, "drive-abc-7", 11)],
             resume_one=resume_one,
-            fix_rounds=fix_rounds,
             events=events,
             now=NOW,
         )
         self.assertEqual(result["resumed"], [(REPO, 7)])
         self.assertEqual(result["refused"], [])
-        self.assertEqual(fix_rounds.get((REPO, 7)), 1)
         self.assertTrue(any("merge the base branch" in m for _, _, m in seen))
         self.assertEqual(len(events), 1)
 
-    def test_refused_resume_is_not_counted(self):
+    def test_refused_resume_journals_nothing(self):
         def resume_one(repo, number, message):
             raise launch.CapFull(f"{repo}#{number}: no free slot")
 
-        fix_rounds = {}
         events = []
         result = drive.apply_no_checks_resumes(
             [(REPO, 7, "drive-abc-7", 11)],
             resume_one=resume_one,
-            fix_rounds=fix_rounds,
             events=events,
             now=NOW,
         )
         self.assertEqual(result["resumed"], [])
         self.assertEqual(len(result["refused"]), 1)
-        self.assertNotIn((REPO, 7), fix_rounds)
         self.assertEqual(events, [])
 
 
