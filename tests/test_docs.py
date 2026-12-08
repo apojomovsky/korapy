@@ -271,6 +271,20 @@ def plain_bullet_names_the_prints(bullet, prints):
     return all(print in bullet for print in prints)
 
 
+BULLET_PRINT_RE = re.compile(r"`([a-z]+(?: <[^`>]+>)?)`")
+
+
+def bullet_prints(bullet):
+    """Every print-like backticked token a `--plain` bullet names.
+
+    Prints read as a bare word with an optional `<arg>` qualifier
+    (`agents`, `log <ref>`), which is the shape the Usage brackets
+    own; resolving the bullet's set the same way keeps a bullet
+    print the Usage lines lack from leaving the reference green.
+    """
+    return {f"`{match}`" for match in BULLET_PRINT_RE.findall(bullet)}
+
+
 def tui_help_plain_prints():
     """Every `--plain` positional print, from `--help`'s Usage line.
 
@@ -1183,6 +1197,29 @@ class TuiReference(unittest.TestCase):
                         bullet.replace(print, ""), tui_help_plain_prints()
                     )
                 )
+
+    def test_readme_plain_bullet_names_exactly_the_usage_prints(self):
+        # Ticket 2076 (a review low from #2011): the pin read only
+        # from the Usage list to the bullet, so a bullet print the
+        # Usage bracket lacks stayed green. The README bullet must
+        # name exactly the Usage set: every print, and nothing else.
+        self.assertEqual(bullet_prints(tui_readme_plain_bullet()), set(tui_plain_prints()))
+
+    def test_help_plain_bullet_names_exactly_the_usage_prints(self):
+        # Ticket 2076 (a review low from #2011): the `--help`
+        # bullet mirrors the README bullet, so it needs the same
+        # exact pin to its own Usage line.
+        self.assertEqual(bullet_prints(tui_help_plain_bullet()), set(tui_help_plain_prints()))
+
+    def test_readme_plain_bullet_with_an_extra_print_disagrees(self):
+        """The ticket's failing scenario: a bullet print Usage lacks."""
+        bullet = tui_readme_plain_bullet()
+        self.assertNotEqual(bullet_prints(bullet + " `peek <id>`"), set(tui_plain_prints()))
+
+    def test_help_plain_bullet_with_an_extra_print_disagrees(self):
+        """The ticket's failing scenario: a `--help` print Usage lacks."""
+        bullet = tui_help_plain_bullet()
+        self.assertNotEqual(bullet_prints(bullet + " `peek <id>`"), set(tui_help_plain_prints()))
 
     def test_startup_paragraph_without_the_print_list_stales(self):
         """The ticket's failing scenario: the bare Home-only sentence."""
