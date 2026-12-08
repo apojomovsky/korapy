@@ -14,7 +14,7 @@ import unittest
 from collections.abc import Iterable
 from unittest import mock
 
-from korapy import board, boardcli, boardstatus, registry, repomaps, settings, sync
+from korapy import board, boardcli, boardstatus, registry, repomaps, settings, sync, units
 from korapy import tracker as iface
 from korapy import projects as projects_mod
 from korapy.github.board import BoardSchema, FieldDef
@@ -719,6 +719,32 @@ class LiveAgreementCase(SweepCase):
             agent_tickets=agent_tickets,
         )
 
+    def loop_live_without_units(self, store, now):
+        """The pass's live set when the unit listing is down: registry only.
+
+        Mirrors the pass's per-source degradation (a dead unit listing
+        reads as no live units while the registry inputs survive), so
+        the sweep's agreement with it pins the shared resolver instead
+        of the outage.
+        """
+        agent_states, _, agent_tickets = repomaps.production_stuck_inputs(
+            self.registered, now=now, path=self.regdir
+        )
+        return repomaps.status_live_keys(
+            store.claims_all(),
+            live_units=frozenset(),
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+        )
+
+    def break_units(self):
+        """The systemd listing reads as down for the rest of the test."""
+        broken = mock.patch.object(
+            repomaps.units, "list_units", side_effect=units.Unreachable("boom")
+        )
+        broken.start()
+        self.addCleanup(broken.stop)
+
     def sweep_live(self, store, now):
         return boardcli._production_live(store, now=now, path=self.regdir)
 
@@ -751,6 +777,71 @@ class LiveAgreementCase(SweepCase):
         self.listed.append((self.UNIT, "active", "running"))
         with self.open_store() as store:
             self.assertEqual(self.sweep_live(store, T0), set())
+
+    def test_unit_outage_keeps_a_registry_live_claim_for_both(self):
+        self.break_units()
+        self.register_at(self.UNIT, T0)
+        self.seed(7)
+        self.claim(7)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.open_store() as store:
+            live = self.sweep_live(store, T0)
+            self.assertEqual(live, {(REPO, 7)})
+            self.assertEqual(live, self.loop_live_without_units(store, T0))
+        self.assertIn("cannot read live units", err.getvalue())
+
+    def test_unit_outage_keeps_a_stale_registry_claim_for_both(self):
+        self.break_units()
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        self.seed(7)
+        self.claim(7)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.open_store() as store:
+            live = self.sweep_live(store, T0)
+            self.assertEqual(live, {(REPO, 7)})
+            self.assertEqual(live, self.loop_live_without_units(store, T0))
+        self.assertIn("cannot read live units", err.getvalue())
+
+    def test_unit_outage_newest_registry_entry_wins_for_both(self):
+        self.break_units()
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        other = "blue-agent-app-8"
+        registry.register(
+            other,
+            "muse",
+            ticket=registry.make_ticket(self.SHORT, 7, "blue"),
+            role="worker",
+            now=T0,
+            path=self.regdir,
+        )
+        registry.done(other, now=T0 - 0.5, path=self.regdir)
+        self.seed(7)
+        self.claim(7)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.open_store() as store:
+            live = self.sweep_live(store, T0)
+            self.assertEqual(live, set())
+            self.assertEqual(live, self.loop_live_without_units(store, T0))
+        tracker = FakeBoardTracker([card(7, status="Claimed")])
+        code = self.sweep([entry()], [tracker], plan=True, live=live)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
+
+    def test_unit_outage_demotes_a_dead_claim_like_the_loop(self):
+        self.break_units()
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        registry.done(self.UNIT, now=T0 - 1.0, path=self.regdir)
+        self.seed(7)
+        self.claim(7)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.open_store() as store:
+            live = self.sweep_live(store, T0)
+            self.assertEqual(live, set())
+            self.assertEqual(live, self.loop_live_without_units(store, T0))
+        tracker = FakeBoardTracker([card(7, status="Claimed")])
+        code = self.sweep([entry()], [tracker], plan=True, live=live)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
 
     def test_unreadable_host_state_reads_as_unknown(self):
         err = io.StringIO()
