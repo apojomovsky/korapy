@@ -624,7 +624,7 @@ def pick(
     project names to their unresolvable area configuration, and a
     ticket in such a project stays held naming it, failing closed.
     Order is oldest first with each area releasing only up to its
-    limit per project (one per distinct area at the default limit);
+    limit per project (one release per area at the default limit of one);
     duplicates never release and each group reports once.
     """
     groups = duplicate_groups(open_tickets)
@@ -720,14 +720,11 @@ def pick(
                     full.append((area, limit, count))
             if full:
                 area, limit, count = full[0]
-                if limit == 1:
-                    skip(ticket, "area already released this pass, one per distinct area")
-                else:
-                    skip(
-                        ticket,
-                        f"area {'::'.join(area) or '?'} at limit {limit} with {count} "
-                        "overlapping claimed or released areas, backfill releases nothing",
-                    )
+                skip(
+                    ticket,
+                    f"area {'::'.join(area) or '?'} at limit {limit} with {count} "
+                    "overlapping claimed or released areas, backfill releases nothing",
+                )
                 continue
         if config.max_per_pass <= 0:
             skip(ticket, "per-pass bound is zero, backfill releases nothing")
@@ -835,7 +832,7 @@ def skip_category(reason) -> str:
         return "blocked-label"
     if "overlaps a claimed or running" in reason:
         return "area-overlap"
-    if "one per distinct area" in reason:
+    if "overlapping claimed or released" in reason:
         return "area-per-pass"
     if "default branch is" in reason:
         return "branch-not-green"
