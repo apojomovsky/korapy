@@ -3447,6 +3447,7 @@ pub fn draw_home<B: Backend>(
             &peek,
             peek_head,
             app.peek.scroll,
+            app.peek.following,
             &app.search.query,
             coloured,
         );
