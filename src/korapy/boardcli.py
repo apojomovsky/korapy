@@ -91,31 +91,27 @@ def _production_live(store, *, now=None, path=None):
 
     The Status step's live input, rebuilt here so the sweep and the
     loop pass agree on what drifted: the store's claims filtered
-    through ``status_live_keys`` over the production unit and registry
-    inputs, every repo a store key through the one short-to-tracker
-    map, exactly the resolver the pass feeds ``sync_all``. A ticket
-    counts while a live unit works it, or its newest registry entry
-    is live or stale (the same aliveness the orphan rule reads), so a
-    card whose agent is dying still derives Claimed here instead of
-    flapping against the next loop pass. ``path`` is the registry dir
-    seam tests inject; production reads the host registry. Any
-    host-state failure reads as unknown liveness (None): the sweep
-    then keeps today's behavior (every claim counts) and names the
-    cause, so a stale card is never demoted on partial knowledge.
+    through the one shared resolver the pass feeds ``sync_all``
+    (``repomaps.production_status_live_keys``). A ticket counts while
+    a live unit works it, or its newest registry entry is live or
+    stale (the same aliveness the orphan rule reads), so a card whose
+    agent is dying still derives Claimed here instead of flapping
+    against the next loop pass. A dead unit listing degrades
+    per-source like the pass (the registry inputs survive, with a
+    note), instead of collapsing the whole set to unknown. ``path``
+    is the registry dir seam tests inject; production reads the host
+    registry. Any other host-state failure reads as unknown liveness
+    (None): the sweep then keeps today's behavior (every claim
+    counts) and names the cause, so a stale card is never demoted on
+    partial knowledge.
     """
     try:
         from korapy import projects, repomaps
 
         registered = projects.load_all()
         claims = store.claims_all()
-        live_units, agent_states, agent_tickets = repomaps.production_status_inputs(
-            registered, now=time.time() if now is None else now, path=path
-        )
-        return repomaps.status_live_keys(
-            claims,
-            live_units=live_units,
-            agent_states=agent_states,
-            agent_tickets=agent_tickets,
+        live, note = repomaps.production_status_live_keys(
+            registered, claims, now=time.time() if now is None else now, path=path
         )
     except Exception as problem:  # noqa: BLE001 - any host-state failure degrades
         print(
@@ -123,6 +119,9 @@ def _production_live(store, *, now=None, path=None):
             file=sys.stderr,
         )
         return None
+    if note is not None:
+        print(f"korapy board sweep: {note}", file=sys.stderr)
+    return live
 
 
 def _plan_repo(entry, entry_tracker, *, store, now, pulls_max_calls, live=None, root=None):
