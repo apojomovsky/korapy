@@ -13,7 +13,7 @@ p┃Project: proj-a                                         ┃…
 ├┃d) Discuss it                                           ┃┤
 │┃o) My own answer                                        ┃│
 └┃a coordinator reads it                                  ┃┘
-┌┃Answer repo-┌────────────────────────────────────────────┐
+┌┃Answer …a#38┌────────────────────────────────────────────┐
 │┃Ticket URL: │answer failed: exit 3: tracker unreachable  │
 ├┃Dashboard: h└────────────────────────────────────────────┘
 └┗ Enter send  m note  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘
