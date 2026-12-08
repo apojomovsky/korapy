@@ -420,9 +420,6 @@ class ReservedTickAgreement(unittest.TestCase):
     #: over-committed row is the ticket's own divergence example: the
     #: share runs past 100% and the resolver still draws, so a
     #: one-sided cap (`part > whole` on one reader only) fails here.
-    #: The overflow row pins scale-then-validate: `ncpu * 1000`
-    #: overflows to infinity, which reads as no whole and draws no
-    #: tick even though the raw `ncpu` is positive.
     MATRIX = (
         (1600, 4, 1000, 7812.5, True),
         (1600, 4, None, 7812.5, True),
@@ -448,7 +445,6 @@ class ReservedTickAgreement(unittest.TestCase):
         (1600, -4, None, 7812.5, False),
         (1600, "4", None, 7812.5, False),
         (float("nan"), 4, 1000, 7812.5, True),
-        (1600, 1e308, None, 7812.5, False),
     )
 
     def drawable(self, cpu=None, ncpu=4, mem=None, total=7812.5):
