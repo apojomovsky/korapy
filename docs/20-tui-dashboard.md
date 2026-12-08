@@ -69,8 +69,9 @@ and an underline, each formatting only what the snapshot sent:
   1 Hz ticker between polls so old data reads as old instead of
   passing for current. Freshness counts on a monotonic clock,
   never the wall clock. Down, the title bar keeps the host and
-  reads `Cannot reach the server; showing data from N ago.`
-  instead, so a frozen dashboard names the outage; the agent view
+  reads `Cannot reach the server; showing data from 40s.`
+  (the compact age: `just now`, `40s`, `4m`, `never`) instead,
+  so a frozen dashboard names the outage; the agent view
   header names the same sentence once, and the help overlay
   inherits it from the title.
 - **Verdict line.** `needs_you.verdict.sentence` verbatim
@@ -800,8 +801,8 @@ from the web, unchanged:
   `Loop paused` for the chip line.
 - `data as of HH:MM:SS, N s ago` for freshness, and `old data`
   beside a card whose reading the server marked old.
-- `Cannot reach the server; showing data from N ago.` for the
-  down state with data, and `Cannot reach the server at ADDR;
+- `Cannot reach the server; showing data from 40s.` for the
+  down state with data (the compact age), and `Cannot reach the server at ADDR;
   retrying in N s.` with the tunnel hint below it for the down
   state before the first read, where N counts down to the next
   retry instead of naming the bare interval.
@@ -1134,8 +1135,8 @@ empty fleet still tells the operator what comes next.
 
 Degraded state: after three missed polls the panes dim (amber)
 but nothing blanks and no row is dropped; the title bar reads
-`Cannot reach the server; showing data from N ago.` with the
-last-good host, and the first successful poll restores the
+`Cannot reach the server; showing data from 40s.` with the
+last-good host (the compact age), and the first successful poll restores the
 as-of title with no residue.
 
 ## 6. Architecture rules (for implementers)
