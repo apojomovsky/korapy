@@ -81,6 +81,28 @@ def storage_remainder(text):
     return re.sub(r"localStorage\.(?:getItem|setItem|removeItem)\(", "", code)
 
 
+def api_imports(text):
+    # One resolver for the ../api.js named-import list: quotes
+    # normalize, so single- and double-quoted specifiers match alike.
+    return re.findall(r'import\s*\{([^}]*)\}\s*from\s*[\'"]\.\./api\.js[\'"]', text)
+
+
+# One resolver for each poll-cadence import shape the pin denies: a
+# namespace import, a dynamic import (backticks included: import()
+# takes any expression), or a re-export would smuggle the cadence
+# past the named-import denial. The pin and its positive control
+# both route through these, so a silently edited pattern fails the
+# control instead of staying green.
+API_NAMESPACE_IMPORT = re.compile(r'import\s*\*\s*as\s+\w+\s+from\s*[\'"]\.\./api\.js[\'"]')
+API_DYNAMIC_IMPORT = re.compile(r'import\s*\(\s*[\'"`]\.\./api\.js[\'"`]')
+API_REEXPORT = re.compile(r'export\s+(?:\{[^}]*\}|\*).*from\s*[\'"]\.\./api\.js[\'"]')
+
+POLL_MS_DECLARATION = re.compile(r"(const|let|var)\s+POLL_MS\s*=")
+POLL_MS_VALUE = re.compile(r"\bPOLL_MS\s*=\s*\d+")
+BACKOFF_MS_DECLARATION = re.compile(r"(const|let|var)\s+BACKOFF_MS\s*=")
+BACKOFF_MS_VALUE = re.compile(r"\bBACKOFF_MS\s*=\s*[\d\[]")
+
+
 # One resolver for "no inline style attribute": CSP style-src 'self'
 # silently drops style=, and HTML allows whitespace around the "="
 # in any case, so a plain "style=" substring check misses variants.
@@ -353,7 +375,7 @@ class NextSourceDiscipline(unittest.TestCase):
 
     def test_token_key_has_a_single_resolver(self):
         app = next_bytes("app.js").decode("utf-8")
-        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
+        imports = api_imports(app)
         self.assertTrue(imports, "app.js imports from ../api.js")
         self.assertIn("TOKEN_KEY", " ".join(imports))
         self.assertIn("getItem(TOKEN_KEY)", app)
@@ -366,7 +388,7 @@ class NextSourceDiscipline(unittest.TestCase):
         for token_id in ("token-btn", "token", "token-input", "token-save", "token-forget"):
             self.assertIn('id="' + token_id + '"', html)
         app = next_bytes("app.js").decode("utf-8")
-        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
+        imports = api_imports(app)
         self.assertTrue(imports, "app.js imports from ../api.js")
         for name in ("saveToken", "forgetToken", "loadVersion"):
             self.assertIn(name, " ".join(imports))
@@ -384,16 +406,18 @@ class NextSourceDiscipline(unittest.TestCase):
         # the shell schedules through nextDelay, so a POLL_MS import
         # here would be dead code, a BACKOFF_MS import a schedule around
         # nextDelay, and a local constant a second resolver. A namespace
-        # or dynamic import would smuggle either cadence in past the
-        # named-import denial, so both are denied too. Quotes normalize:
+        # import, a dynamic import, or a re-export would smuggle either
+        # cadence in past the named-import denial, so all three are
+        # denied too. Quotes normalize:
         # single- and double-quoted specifiers match alike. Names match
         # exactly: PEEK_POLL_MS is a live export of the same module and
         # must not trip the POLL_MS denial.
         app = next_bytes("app.js").decode("utf-8")
-        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*[\'"]\.\./api\.js[\'"]', app)
+        imports = api_imports(app)
         self.assertTrue(imports, "app.js imports from ../api.js")
-        self.assertIsNone(re.search(r'import\s*\*\s*as\s+\w+\s+from\s*[\'"]\.\./api\.js[\'"]', app))
-        self.assertIsNone(re.search(r'import\s*\(\s*[\'"]\.\./api\.js[\'"]', app))
+        self.assertIsNone(API_NAMESPACE_IMPORT.search(app))
+        self.assertIsNone(API_DYNAMIC_IMPORT.search(app))
+        self.assertIsNone(API_REEXPORT.search(app))
         names = [
             side
             for chunk in imports
@@ -404,13 +428,47 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIn("nextDelay", names)
         self.assertNotIn("POLL_MS", names)
         self.assertNotIn("BACKOFF_MS", names)
-        self.assertIsNone(re.search(r"(const|let|var)\s+POLL_MS\s*=", app))
-        self.assertIsNone(re.search(r"\bPOLL_MS\s*=\s*\d+", app))
+        # A local constant anywhere is a second resolver, so the
+        # declaration and value denials run over every shipped file.
+        for name in NEXT_FILES:
+            text = next_bytes(name).decode("utf-8")
+            self.assertIsNone(POLL_MS_DECLARATION.search(text), name)
+            self.assertIsNone(POLL_MS_VALUE.search(text), name)
+            self.assertIsNone(BACKOFF_MS_DECLARATION.search(text), name)
+            self.assertIsNone(BACKOFF_MS_VALUE.search(text), name)
         # PEEK_POLL_MS is a live export of ../api.js: the value denial
         # above must not trip on its name.
-        self.assertIsNone(re.search(r"\bPOLL_MS\s*=\s*\d+", "PEEK_POLL_MS = 3000"))
-        self.assertIsNone(re.search(r"(const|let|var)\s+BACKOFF_MS\s*=", app))
-        self.assertIsNone(re.search(r"BACKOFF_MS\s*=\s*[\d\[]", app))
+        self.assertIsNone(POLL_MS_VALUE.search("PEEK_POLL_MS = 3000"))
+
+    def test_poll_cadence_denials_fire(self):
+        # Positive control for the pin above: every denial must fire
+        # on a synthetic dirty string, so a silently broken pattern
+        # fails here instead of staying green on clean sources.
+        self.assertIsNotNone(API_DYNAMIC_IMPORT.search('await import("../api.js")'))
+        self.assertIsNotNone(API_DYNAMIC_IMPORT.search("await import('../api.js')"))
+        self.assertIsNotNone(API_DYNAMIC_IMPORT.search("await import(`../api.js`)"))
+        self.assertIsNotNone(API_NAMESPACE_IMPORT.search('import * as api from "../api.js"'))
+        self.assertIsNotNone(API_REEXPORT.search("export { POLL_MS } from '../api.js'"))
+        self.assertIsNotNone(API_REEXPORT.search('export * from "../api.js"'))
+        self.assertIsNotNone(API_REEXPORT.search('export * as ns from "../api.js"'))
+        names = [
+            side
+            for chunk in api_imports("import { POLL_MS } from '../api.js'")
+            for spec in chunk.split(",")
+            if spec.strip()
+            for side in re.split(r"\s+as\s+", spec.strip())
+        ]
+        self.assertIn("POLL_MS", names)
+        self.assertIsNotNone(POLL_MS_DECLARATION.search("const POLL_MS = 5000"))
+        self.assertIsNotNone(POLL_MS_DECLARATION.search("let POLL_MS = 5000"))
+        self.assertIsNotNone(POLL_MS_DECLARATION.search("var POLL_MS = 5000"))
+        self.assertIsNotNone(POLL_MS_VALUE.search("POLL_MS = 5000"))
+        self.assertIsNotNone(BACKOFF_MS_DECLARATION.search("const BACKOFF_MS = [1]"))
+        self.assertIsNotNone(BACKOFF_MS_VALUE.search("BACKOFF_MS = [5000]"))
+        # ... but the value denials still match exactly: a longer name
+        # ending in a cadence name stays clean.
+        self.assertIsNone(POLL_MS_VALUE.search("PEEK_POLL_MS = 3000"))
+        self.assertIsNone(BACKOFF_MS_VALUE.search("FOO_BACKOFF_MS = 5"))
 
     def test_only_theme_and_token_touch_storage(self):
         # Literal keys: only the theme preference names one inline. The
