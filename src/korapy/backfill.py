@@ -561,11 +561,12 @@ def release_room(have, taken) -> int:
 def release_room_net(have, taken, released_here=0) -> int:
     """One project's release room net of this pass's earlier releases. Pure.
 
-    The one net-room resolver: `pick`, the release comment, the
-    drive's per-ticket lines and the pass's no-room skip reason all
-    read through it, so the room the pass releases against is the
-    room every surface names. Clamped at zero: a bad reading names
-    no room and releases nothing extra.
+    The one net-room resolver: `pick`, the release comment and the
+    drive's per-ticket lines read through it, and the pass's
+    no-room skip decision reads through it while its reason names
+    the same term through `_earlier_text`, so the room the pass
+    releases against is the room every surface names. Clamped at
+    zero: a bad reading names no room and releases nothing extra.
     """
     return max(0, release_room(have, taken) - _taken_slots(released_here))
 

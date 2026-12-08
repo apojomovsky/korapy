@@ -806,6 +806,18 @@ class PickTest(unittest.TestCase):
         self.assertNotIn("earlier release", found.skipped[0][1])
         self.assertEqual(backfill.skip_category(found.skipped[0][1]), "no-room")
 
+    def test_no_room_skip_reason_names_the_same_term_as_earlier_text(self):
+        tickets = [held(n) for n in (7, 8)]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(max_per_pass=10),
+            **base(free_slots={"acme": 1}),
+        )
+        self.assertEqual([t.number for t in found.picked], [7])
+        self.assertEqual(len(found.skipped), 1)
+        self.assertIn(backfill._earlier_text(1), found.skipped[0][1])
+
     def test_no_free_slots_releases_nothing(self):
         tickets = [held(7)]
         found = backfill.pick(
@@ -898,6 +910,12 @@ class ReleaseRoomTest(unittest.TestCase):
         ):
             with self.subTest(have=have, taken=taken):
                 self.assertEqual(backfill.release_room(have, taken), want)
+
+    def test_net_room_doc_names_the_skip_decision_not_the_reason(self):
+        doc = " ".join((backfill.release_room_net.__doc__ or "").split())
+        self.assertIn("no-room skip decision reads through it", doc)
+        self.assertIn("`_earlier_text`", doc)
+        self.assertNotIn("skip reason all", doc)
 
 
 class ReleaseTest(unittest.TestCase):
