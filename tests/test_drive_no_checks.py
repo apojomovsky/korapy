@@ -8,14 +8,21 @@ Fakes only: plain rows, an injected PR-info map, a fake resume seam.
 No `gh`, no systemd, no network, no real state dir.
 """
 
+import io
 import json
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 from korapy import drive
 from korapy import forge as forgeiface
 from korapy import launch
 from korapy.eligibility import LinkedPull, TicketRow
 from korapy.github import forge as ghforge
+from tests.test_drive import stored
+from tests.test_drive_claims import drive_pass
+from tests.test_tracker import FakeTracker
 
 
 REPO = "acme/app"
@@ -635,6 +642,95 @@ class NoChecksRepairCapTest(unittest.TestCase):
         self.assertEqual(result["forge_calls"], 2)
         self.assertFalse(result["forge_limited"])
         self.assertEqual(result["resumed"], [(REPO, 7)])
+
+    def test_non_int_forge_cap_fails_closed(self):
+        for bad in (False, True, 2.5, "2"):
+            with self.subTest(forge_max_calls=bad):
+                rows = {(REPO, 7): self.make_keyed_row(7, 11)}
+                forge = self.make_forge()
+                result = drive.run_no_checks_repair(
+                    **self.base_kwargs(rows, forge), forge_max_calls=bad
+                )
+                self.assertEqual(result["forge_calls"], 0)
+                self.assertEqual(forge.reads, 0)
+                self.assertTrue(result["forge_limited"])
+                self.assertEqual(result["resumed"], [])
+                self.assertEqual(result["refused"], [])
+
+
+class NoChecksRepairPassAccountingTest(unittest.TestCase):
+    """The launching pass folds repair reads into the rendered accounting.
+
+    The repair outcome is stubbed: the pass must add its `forge_calls`
+    to the `pulls calls` summary total and propagate `forge_limited`
+    to the limited flag plus the stderr note. Without the fold, reads
+    spent outside the rendered accounting stay invisible.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-no-checks-pass-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+
+    def run_pass(self, repair_outcome, **fields):
+        store = stored(self.db, [(REPO, 7, "closed")])
+        self.addCleanup(store.close)
+        fake = FakeTracker()
+        out, err = io.StringIO(), io.StringIO()
+
+        def launcher(*args, **kwargs):  # pragma: no cover
+            raise AssertionError("a closed ticket must not launch")
+
+        values = {
+            "plan": False,
+            "found": [("blue", [(REPO, 7, "start")])],
+            "policy_dir": self.policies,
+            "fake_tracker": fake,
+            "index_for": drive.pulls_index_for(lambda repo: fake),
+            "launcher": launcher,
+            "forge": object(),
+            "no_checks_grace_s": GRACE,
+        }
+        values.update(fields)
+        with mock.patch.object(
+            drive, "run_no_checks_repair", return_value=repair_outcome
+        ) as repair:
+            code = drive_pass(store, self.lock, out, err, **values)
+        return code, out.getvalue(), err.getvalue(), repair
+
+    def test_limited_repair_folds_calls_and_flags_into_the_summary(self):
+        outcome = {
+            "resumed": [],
+            "refused": [],
+            "forge_calls": 3,
+            "forge_limited": True,
+            "worker_resumes": {},
+        }
+        code, out, err, repair = self.run_pass(outcome)
+        self.assertEqual(code, 0)
+        self.assertEqual(repair.call_count, 1)
+        self.assertEqual(repair.call_args.kwargs["forge_max_calls"], drive.DEFAULT_PULLS_MAX_CALLS)
+        self.assertIn("pulls calls 3", out)
+        self.assertIn("pulls lookup limited", out)
+        self.assertIn("no-checks repair limited", err)
+
+    def test_unlimited_repair_folds_calls_without_the_limited_flag(self):
+        outcome = {
+            "resumed": [],
+            "refused": [],
+            "forge_calls": 2,
+            "forge_limited": False,
+            "worker_resumes": {},
+        }
+        code, out, err, repair = self.run_pass(outcome)
+        self.assertEqual(code, 0)
+        self.assertEqual(repair.call_count, 1)
+        self.assertIn("pulls calls 2", out)
+        self.assertNotIn("pulls lookup limited", out)
+        self.assertNotIn("no-checks repair limited", err)
 
 
 class NoChecksResumeTest(unittest.TestCase):
