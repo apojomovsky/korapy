@@ -1149,6 +1149,7 @@ def launch(
     reviewer = role == reviewrecord.REVIEWER_ROLE
     if kind is None:
         kind = "review" if reviewer else ("research" if role == "research" else "start")
+    kind = _check_kind(kind)
     session_role = prompts.DEFAULT_ROLE if role is None else role
     model = _check_model(model)
     if title is not None and not isinstance(title, str):
@@ -1588,6 +1589,7 @@ def resume(
     model_given = model is not None
     role = _check_role(role) or prompts.DEFAULT_ROLE
     started_by = _check_started_by(started_by)
+    kind = _check_kind(kind)
     session = _newest(tgt, number, role)
     if session is None:
         raise _no_session(tgt, number, role, "session to resume")

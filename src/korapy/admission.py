@@ -349,9 +349,11 @@ def validate_limits(limits):
 
     Floors summing above the total promise slots that do not exist; a
     floor above its ceiling admits nothing; a negative number is never a
-    cap. A reserve above the total wedges every fresh start shut with no
-    signal, so it refuses like any other unusable number. Each message
-    names the offending numbers.
+    cap. A reserve above the total names more held-back slots than exist,
+    so it refuses like any other unusable number. A reserve equal to the
+    total is drain mode, not a typo: every slot is held back, so fresh
+    starts wait with the reserve verdict while resumes, fixes and reviews
+    still pass. Each message names the offending numbers.
     """
     if limits.total < 0:
         raise LimitsError(f"admission.total_cap {limits.total} must be zero or more")
