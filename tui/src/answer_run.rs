@@ -776,6 +776,12 @@ mod tests {
         );
         // A CSI shell reads the same way: stripped, never drawn.
         assert_eq!(failure_reason("[31mboom\n", ""), "boom".to_string());
+        // Both shells on one line strip together: no gap survives
+        // between the two folds for the collapse to double.
+        assert_eq!(
+            failure_reason("\u{1b}]0;evil\u{7} [31mboom\n", ""),
+            "boom".to_string()
+        );
     }
 
     #[cfg(unix)]
