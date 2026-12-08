@@ -10,7 +10,6 @@ Exit codes: 0 answered (or already answered), 1 the ticket carries no
 """
 
 import argparse
-import os
 import sys
 
 from korapy import answer
@@ -45,10 +44,11 @@ def cmd_answer(args, *, tracker_factory=None, direct_tracker=None) -> int:
     from korapy import tracker as iface
     from korapy.github import gh
 
-    if args.root and not os.path.isfile(settings.project_path(args.root)):
-        _err(f"no {settings.PROJECT_FILE} in --root {args.root}")
+    try:
+        root = settings.resolve_root(args.root)
+    except settings.SettingsError as err:
+        _err(str(err))
         return USAGE
-    root = args.root or settings.find_root(os.getcwd())
     if root is None:
         _err("korapy answer needs an ops root (korapy.toml): no korapy.toml upward")
         return USAGE

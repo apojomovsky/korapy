@@ -1966,6 +1966,7 @@ mod tests {
             message: None,
             discuss: false,
             has_agent: false,
+            ops_root: None,
         };
         let now = std::time::Instant::now();
         let mut app = App {
