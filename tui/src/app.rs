@@ -6247,7 +6247,7 @@ mod tests {
         );
         assert_eq!(
             app.toast.as_ref().map(|toast| toast.message.as_str()),
-            Some("cannot answer from here (exit 4): open the ticket"),
+            Some("cannot answer from here: open the ticket (exit 4)"),
             "the refusal reads the sentence with the code"
         );
         assert_eq!(
@@ -6295,7 +6295,7 @@ mod tests {
         );
         assert_eq!(
             bare.toast.as_ref().map(|toast| toast.message.as_str()),
-            Some("cannot answer from here (exit 4): open the ticket")
+            Some("cannot answer from here: open the ticket (exit 4)")
         );
     }
 
@@ -6358,12 +6358,8 @@ mod tests {
             .map(|toast| toast.message.clone())
             .unwrap_or_default();
         assert!(
-            toast.starts_with("cannot answer from here (exit 4: "),
-            "the sentence carries the code and the reason, got {toast:?}"
-        );
-        assert!(
-            toast.ends_with("): open the ticket"),
-            "the sentence still names the ticket, got {toast:?}"
+            toast.starts_with("cannot answer from here: open the ticket (exit 4: "),
+            "the ticket action stays first with the code and reason after, got {toast:?}"
         );
         assert!(
             toast.contains("korapy.toml") && !toast.contains("/tmp/evil"),

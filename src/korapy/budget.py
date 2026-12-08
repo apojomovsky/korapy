@@ -25,7 +25,6 @@ one resolver: every reader goes through it.
 """
 
 import argparse
-import os
 import subprocess
 import sys
 import textwrap
@@ -445,14 +444,14 @@ def build_parser():
 def resolve_root_repo(root, repo):
     """The (root, repo) pair for a budget run, else a SettingsError (exit 4).
 
-    The one validation of the two spellings' --root/--repo pair: a --root
-    must hold a korapy.toml, and --repo needs the ops root that file lives
-    in. The messages match the `korapy config` verb's, so every spelling
-    agrees word for word.
+    The one validation of the two spellings' --root/--repo pair: the
+    --root check reads through `settings.resolve_root_flag`, and --repo
+    needs the ops root that file lives in. The messages match the
+    `korapy config` verb's, so every spelling agrees word for word.
     """
-    if root and not os.path.isfile(settings.project_path(root)):
-        raise settings.SettingsError(f"no {settings.PROJECT_FILE} in --root {root}")
-    root = root or settings.find_root(os.getcwd())
+    root, problem = settings.resolve_root_flag(root)
+    if problem is not None:
+        raise settings.SettingsError(problem)
     if repo and not root:
         raise settings.SettingsError("--repo needs an ops root (korapy.toml)")
     return root, repo

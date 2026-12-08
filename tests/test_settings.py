@@ -256,6 +256,43 @@ class Files(unittest.TestCase):
         self.assertIsNone(S.find_root(self.tmp))
 
 
+class ResolveRootFlag(unittest.TestCase):
+    """`resolve_root_flag`: the one `--root` check every verb shares."""
+
+    def test_a_flag_dir_without_korapy_toml_is_an_error(self):
+        with tempfile.TemporaryDirectory() as bare:
+            root, problem = S.resolve_root_flag(bare)
+            self.assertIsNone(root)
+            self.assertIn(S.PROJECT_FILE, problem)
+            self.assertIn("--root", problem)
+            self.assertIn(bare, problem)
+
+    def test_a_flag_dir_holding_korapy_toml_resolves(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "korapy.toml"), "w") as handle:
+                handle.write("")
+            self.assertEqual(S.resolve_root_flag(root), (root, None))
+
+    def test_no_flag_falls_back_to_the_upward_search(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(os.path.join(tmp, "korapy.toml"), "")
+            here = os.getcwd()
+            os.chdir(tmp)
+            self.addCleanup(os.chdir, here)
+            self.assertEqual(S.resolve_root_flag(None), (tmp, None))
+
+    def test_no_flag_and_no_root_upward_is_no_error_yet(self):
+        with tempfile.TemporaryDirectory() as bare:
+            here = os.getcwd()
+            os.chdir(bare)
+            self.addCleanup(os.chdir, here)
+            self.assertEqual(S.resolve_root_flag(None), (None, None))
+
+    def write(self, path, text):
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+
 class ConfigShow(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

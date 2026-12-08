@@ -67,10 +67,10 @@ def cmd_deps(args: argparse.Namespace) -> int:
 
 
 def cmd_config(args: argparse.Namespace) -> int:
-    if args.root and not os.path.isfile(settings.project_path(args.root)):
-        print(f"korapy: no {settings.PROJECT_FILE} in --root {args.root}", file=sys.stderr)
+    root, problem = settings.resolve_root_flag(args.root)
+    if problem is not None:
+        print(f"korapy: {problem}", file=sys.stderr)
         return USAGE
-    root = args.root or settings.find_root(os.getcwd())
     if args.repo and not root:
         print("korapy: --repo needs an ops root (korapy.toml)", file=sys.stderr)
         return USAGE

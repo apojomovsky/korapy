@@ -753,6 +753,23 @@ def find_root(start):
         here = parent
 
 
+def resolve_root_flag(flag):
+    """The ops root for a `--root` flag value, else the upward search.
+
+    Returns `(root, error)`: `error` names a `--root` pointing at a
+    directory without korapy.toml; otherwise `root` is the flag when
+    one reads, else the nearest directory at or above the working
+    directory holding korapy.toml (`None` when none reads, which the
+    caller reports in its own words). The one `--root` check, so
+    every verb reports the same flag error.
+    """
+    if flag and not os.path.isfile(project_path(flag)):
+        return None, f"no {PROJECT_FILE} in --root {flag}"
+    if flag:
+        return flag, None
+    return find_root(os.getcwd()), None
+
+
 def resolve(
     host: Mapping | None = None,
     project: Mapping | None = None,
