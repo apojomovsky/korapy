@@ -9093,6 +9093,8 @@ mod tests {
         assert!(!names_hidden("+ more"));
         assert!(!names_hidden("3 below zero"));
         assert!(!names_hidden("level 5 above"));
+        assert!(!names_hidden("+2 morex"));
+        assert!(!names_hidden("1 more belowx"));
     }
 
     #[test]
