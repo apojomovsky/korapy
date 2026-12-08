@@ -189,10 +189,12 @@ fn scrub_absolute_paths(line: &str) -> String {
 /// word, a URL query) stays verbatim.
 fn scrub_absolute_path_token(token: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    // An equals form never reaches the rooted run below (the head
-    // before `/` is flag text, not quotes): split on the last `=`
-    // and scrub a rooted value the same way. A head holding a `/`
-    // is no flag (a URL with a query), so it stays whole.
+    // An equals form usually scrubs its value: split on the last
+    // `=` and reduce a rooted value the same way. When the value
+    // is no rooted run (or the head itself holds a `/`, so no
+    // flag split applies), fall through to the whole-token run
+    // below: `/srv/ops=x` then reads `ops=x`, while a URL query
+    // holds no rooted run and stays whole.
     if let Some(eq) = token.rfind('=') {
         let (head, value) = token.split_at(eq);
         let value = &value[1..];
@@ -205,7 +207,6 @@ fn scrub_absolute_path_token(token: &str) -> std::borrow::Cow<'_, str> {
                 return Cow::Owned(out);
             }
         }
-        return Cow::Borrowed(token);
     }
     scrub_path_value(token).map_or(Cow::Borrowed(token), Cow::Owned)
 }
@@ -877,6 +878,11 @@ mod tests {
             failure_reason("File \"~alice/x.py\", line 1\n", ""),
             "File \"x.py\", line 1".to_string()
         );
+        // A bare `~user` with no path hides the name behind `~`.
+        assert_eq!(
+            failure_reason("user ~alice denied\n", ""),
+            "user ~ denied".to_string()
+        );
         // A bare flag value or a URL query is not a rooted run and
         // stays verbatim.
         assert_eq!(
@@ -892,11 +898,16 @@ mod tests {
             failure_reason("hint: --a=b=/srv/ops helps\n", ""),
             "hint: --a=b=ops helps".to_string()
         );
-        // A rooted head is no flag (a URL with a query keeps its
-        // shape), so the token stays whole.
+        // A rooted head is no flag split: the whole token still
+        // scrubs its rooted run, while a URL query holds no rooted
+        // run and stays whole.
         assert_eq!(
             failure_reason("see /srv/ops=x today\n", ""),
-            "see /srv/ops=x today".to_string()
+            "see ops=x today".to_string()
+        );
+        assert_eq!(
+            failure_reason("see \"/srv/ops\"=x today\n", ""),
+            "see \"ops\"=x today".to_string()
         );
     }
 
