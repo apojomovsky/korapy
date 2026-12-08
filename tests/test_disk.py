@@ -71,6 +71,8 @@ def _class_seam_users(cls, cls_name, marker, _seen=None):
             targets = (raw,)
         for target in targets:
             if inspect.isclass(target):
+                if getattr(target, "__module__", None) != cls.__module__:
+                    continue
                 if id(target) not in _seen:
                     users.update(
                         _class_seam_users(target, f"{cls_name}.{member_name}", marker, _seen)
@@ -119,7 +121,8 @@ def _direct_real_seam_users():
     methods, `@staticmethod`, `@classmethod` and `@property` members are
     all pinned. Only the defining class reports a member: inherited
     helpers are attributed to their base, not to every subclass. Nested
-    classes recurse and report as `Outer.Inner.member`. Attribute
+    classes recurse and report as `Outer.Inner.member`. A class alias
+    pointing outside this module is ignored, not attributed. Attribute
     aliases with no retrievable source (such as a `functools.partial`
     alias) are not pinned by this guard.
     """
@@ -1351,6 +1354,44 @@ class SeamGuardResolutionTest(unittest.TestCase):
             _class_seam_users(Dummy, "Dummy", self.SENTINEL),
             frozenset({"Dummy.prop"}),
         )
+
+    def test_property_deleter_reaches_marker(self):
+        class Dummy:
+            @property
+            def prop(self):
+                return "ok"
+
+            @prop.deleter
+            def prop(self):
+                return "PIN_SENTINEL_XYZ"
+
+        self.assertEqual(
+            _class_seam_users(Dummy, "Dummy", self.SENTINEL),
+            frozenset({"Dummy.prop"}),
+        )
+
+    def test_self_alias_terminates_without_users(self):
+        class Dummy:
+            def plain(self):
+                return "ok"
+
+        setattr(Dummy, "self", Dummy)
+        self.assertEqual(_class_seam_users(Dummy, "Dummy", self.SENTINEL), frozenset())
+
+    def test_foreign_class_alias_is_ignored(self):
+        class Foreign:
+            def helper(self):
+                return "PIN_SENTINEL_XYZ"
+
+        Foreign.__module__ = "foreign.module"
+
+        class Dummy:
+            Alias = Foreign
+
+            def plain(self):
+                return "ok"
+
+        self.assertEqual(_class_seam_users(Dummy, "Dummy", self.SENTINEL), frozenset())
 
     def test_inherited_members_attribute_to_the_defining_class(self):
         class Base:
