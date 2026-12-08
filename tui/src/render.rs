@@ -9409,7 +9409,7 @@ mod tests {
         // A following pane opens at the tail: the harness parks the
         // same tail offset a retarget fetch lands, so the screens pin
         // the production look, never the oldest entry.
-        app.peek.scroll = usize::MAX;
+        app.peek.scroll = crate::popup::TAIL_SCROLL;
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
             lines: vec![
@@ -9525,7 +9525,7 @@ mod tests {
         // same tail offset a retarget fetch lands, so the long screen
         // pins the newest rows with its above-count, never the oldest
         // entry with a cut tail.
-        app.peek.scroll = usize::MAX;
+        app.peek.scroll = crate::popup::TAIL_SCROLL;
         app.peek.doc = Some(PeekDoc {
             state: "ready".to_string(),
             lines: (0..40)

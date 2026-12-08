@@ -8635,7 +8635,7 @@ mod tests {
     #[test]
     fn a_parked_tail_request_frames_as_the_tail() {
         // Ticket 1547 re-review finding: `on_fetched` parks
-        // `usize::MAX` while a `G` tail request waits out its retarget
+        // `TAIL_SCROLL` while a `G` tail request waits out its retarget
         // fetch. The frame must window-clamp that raw offset onto the
         // tail: slicing with `min(len)` reads past the end and draws
         // an empty peek pane on Home until the next scroll key.
@@ -8667,11 +8667,11 @@ mod tests {
         let head = build(0);
         assert!(!head.peek_title.is_empty(), "the peek pane draws at 120x40");
         let end = crate::peek::clamp_visible(
-            usize::MAX,
+            crate::popup::TAIL_SCROLL,
             peek.len().saturating_sub(1),
             head.peek_visible.max(1),
         );
-        let raw = build(usize::MAX);
+        let raw = build(crate::popup::TAIL_SCROLL);
         let tail = build(end);
         assert_eq!(
             table_rows(&raw, TableTag::Peek),
