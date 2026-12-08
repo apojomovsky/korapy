@@ -4153,15 +4153,19 @@ pub fn home_lines(
     highlight: &str,
     coloured: bool,
 ) -> Vec<String> {
+    // The unscrolled print keeps the legacy following window,
+    // like every caller without a head index below.
     home_lines_with_scroll(
-        state, snapshot, selected, age_s, outage, width, height, ascii, peek, 0, highlight,
+        state, snapshot, selected, age_s, outage, width, height, ascii, peek, 0, true, highlight,
         coloured,
     )
 }
 
 /// The Home screen lines with the peek pane's scroll offset, like
 /// [`home_frame_with_scroll`]: the offset joins the windowed above
-/// count so the bottom border names every hidden row.
+/// count so the bottom border names every hidden row. The caller
+/// also names the pane's follow state, so a paused print holds its
+/// row instead of snapping onto the tail, exactly like the frame.
 #[allow(clippy::too_many_arguments)]
 pub fn home_lines_with_scroll(
     state: &HomeState,
@@ -4174,6 +4178,7 @@ pub fn home_lines_with_scroll(
     ascii: bool,
     peek: &[Vec<CellSeg>],
     peek_scroll: usize,
+    peek_following: bool,
     highlight: &str,
     coloured: bool,
 ) -> Vec<String> {
@@ -4183,8 +4188,8 @@ pub fn home_lines_with_scroll(
     // The text flattening carries no style: matched spans are
     // styled in the draw path from the threaded query, so the
     // plain print stays clean while the screen highlights. The flat
-    // print pins nothing: it reads the window the offset names, like
-    // every caller without a head index.
+    // print pins nothing itself: it reads the window the offset and
+    // the follow state name, like every caller without a head index.
     home_frame_with_scroll(
         state,
         snapshot,
@@ -4197,7 +4202,7 @@ pub fn home_lines_with_scroll(
         peek,
         None,
         peek_scroll,
-        true,
+        peek_following,
         highlight,
         coloured,
     )
@@ -4566,6 +4571,102 @@ mod tests {
         assert!(
             borders.iter().any(|text| text.contains("1 below")),
             "the held window counts the row below, got {borders:?}"
+        );
+    }
+
+    /// Ticket 2053: the flat print threads the pane's follow state
+    /// instead of pinning the tail, so a paused nonzero scroll with
+    /// one row below holds its row in print exactly like the live
+    /// pane, at every height and offset.
+    #[test]
+    fn home_lines_with_scroll_threads_the_follow_state() {
+        let doc = fixture_doc();
+        let (peek, _) = wrapping_peek(false);
+        let home_state = HomeState {
+            focus: Pane::Agents,
+            ..HomeState::default()
+        };
+        let mut saw_split = false;
+        for height in 24u16..=32 {
+            for scroll in 0..=peek.len() + 1 {
+                for following in [true, false] {
+                    let frame = home_frame_with_scroll(
+                        &home_state,
+                        Some(&doc),
+                        None,
+                        3,
+                        crate::render::Outage::Live { read_s: None },
+                        120,
+                        height,
+                        false,
+                        &peek,
+                        None,
+                        scroll,
+                        following,
+                        "",
+                        true,
+                    );
+                    let printed = home_lines_with_scroll(
+                        &home_state,
+                        Some(&doc),
+                        None,
+                        3,
+                        crate::render::Outage::Live { read_s: None },
+                        120,
+                        height,
+                        false,
+                        &peek,
+                        scroll,
+                        following,
+                        "",
+                        true,
+                    );
+                    assert_eq!(
+                        printed,
+                        frame.flatten(),
+                        "height={height} scroll={scroll} following={following}: the print reads the framed window"
+                    );
+                }
+                let following_text = home_frame_with_scroll(
+                    &home_state,
+                    Some(&doc),
+                    None,
+                    3,
+                    crate::render::Outage::Live { read_s: None },
+                    120,
+                    height,
+                    false,
+                    &peek,
+                    None,
+                    scroll,
+                    true,
+                    "",
+                    true,
+                )
+                .flatten();
+                let paused_text = home_frame_with_scroll(
+                    &home_state,
+                    Some(&doc),
+                    None,
+                    3,
+                    crate::render::Outage::Live { read_s: None },
+                    120,
+                    height,
+                    false,
+                    &peek,
+                    None,
+                    scroll,
+                    false,
+                    "",
+                    true,
+                )
+                .flatten();
+                saw_split |= following_text != paused_text;
+            }
+        }
+        assert!(
+            saw_split,
+            "the grid covers no window where the follow state matters, so the threading pins nothing"
         );
     }
 
