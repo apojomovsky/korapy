@@ -859,6 +859,25 @@ class AdmitTest(OpsCase):
             kind="resume",
         )
 
+    def test_an_unknown_kind_is_a_configuration_error(self):
+        with self.assertRaises(launch.LaunchError) as ctx:
+            launch.admit(
+                self.target(),
+                5,
+                list_fn=lambda prefix: [],
+                usage=roomy,
+                host_ledger_fn=self.system.host_ledger_fn,
+                kind="bogus",
+            )
+        self.assertEqual(ctx.exception.exit_code, 4)
+        self.assertIn("bogus", str(ctx.exception))
+
+    def test_every_drive_kind_passes_the_kind_check(self):
+        for kind in ("start", "review", "resume", "fix", "research"):
+            with self.subTest(kind=kind):
+                self.assertEqual(launch._check_kind(kind), kind)
+        self.assertEqual(set(launch.KINDS), {"start", "review", "resume", "fix", "research"})
+
 
 HOST_BUDGET = "[resources.host]\ncpu_m = 8000\nmemory_mb = 16000\npids = 4096\n"
 

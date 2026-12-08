@@ -1532,10 +1532,15 @@ def collect_kwargs() -> dict:
     plain = {
         "admission.total_cap": resolved["admission.total_cap"],
         "admission.repo_cap": resolved["admission.repo_cap"],
+        "admission.reserve_for_resumes": resolved["admission.reserve_for_resumes"],
         "registry.count_toward_cap": cfg["count_toward_cap"],
     }
     admission.validate_limits(
-        admission.Limits(total=plain["admission.total_cap"], repo_cap=plain["admission.repo_cap"])
+        admission.Limits(
+            total=plain["admission.total_cap"],
+            repo_cap=plain["admission.repo_cap"],
+            reserve=admission.check_reserve(plain["admission.reserve_for_resumes"]),
+        )
     )
     limits = resources.config(resolved)
     low_pct = resolved["quota.low_pct"]
