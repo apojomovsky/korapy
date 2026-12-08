@@ -14,7 +14,9 @@ import unittest
 from unittest import mock
 
 from korapy import board, boarddoctor, boardsweep, drive, sync, tracker
+from korapy.github import board as board_mod
 from korapy.github.board import BoardSchema
+from tests.test_board_adopt import AdoptingReader
 from tests.test_board_fields import FakePacer
 from tests.test_board_reader import (
     BoardFakeRun,
@@ -72,7 +74,7 @@ class HonoringAdoptReader(FakeBoardReader):
             self.attempts.append(key)
             name = f"{key[0]}#{key[1]}"
             if key[1] in self.refused_numbers:
-                refused.append(f"could not add {name} to the board: refused")
+                refused.append(board_mod.refused_add_line(name, "refused"))
             else:
                 added.append(name)
             if remaining is not None:
@@ -293,7 +295,9 @@ class StatusCooldownTest(unittest.TestCase):
         numbers = [901, 902, 903, 904, 905]
         reader = FakeStatusReader(
             write_errors={
-                (REPO, number): tracker.TrackerError(f"unknown board item {REPO}#{number}")
+                (REPO, number): tracker.TrackerError(
+                    f"{board_mod.UNKNOWN_BOARD_ITEM} {REPO}#{number}"
+                )
                 for number in numbers
             }
         )
@@ -391,7 +395,7 @@ class ClosedItemFallbackTest(unittest.TestCase):
         patcher = mock.patch.object(
             type(tracker_obj),
             "_fetch_single",
-            side_effect=tracker.TrackerError("unknown board item"),
+            side_effect=tracker.TrackerError(board_mod.UNKNOWN_BOARD_ITEM),
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -408,6 +412,178 @@ class ClosedItemFallbackTest(unittest.TestCase):
         rest_issue(run, 8, repo=REPO, state="open")
         with self.assertRaises(tracker.TrackerError):
             self.tracker_with_unknown(run).item(REPO, 8)
+
+
+class BatchAdoptRefusalTest(unittest.TestCase):
+    """A repo-level adopt refusal retries uncooled: loud, never silent.
+
+    Only per-item refusals name a stuck card to set aside; a batch
+    rejection carries no target, so the step surfaces one refused line
+    every pass and tries the whole adopt again next pass. The missing
+    set still counts the rows and the doctor warns past the stall
+    bound, so the stall stays visible instead of cooling invisible.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-batch-refusal-")
+        self.addCleanup(self.tmp.cleanup)
+        self.store = board.open_store(os.path.join(self.tmp.name, "board.sqlite"))
+        self.addCleanup(self.store.close)
+
+    def poll(self, reader, now):
+        return sync.sync_board_repo(
+            self.store,
+            reader,
+            schema(),
+            REPO,
+            operators=["alice"],
+            now=now,
+            max_pages=5,
+        )
+
+    def test_a_batch_rejection_is_refused_uncooled_and_retried(self):
+        reader = AdoptingReader(
+            [reading(repo=REPO, number=1, updated_at=T0)],
+            adopt_report=tracker.TrackerRejected("board rejected: []"),
+        )
+        first = self.poll(reader, T0)
+        self.assertEqual(first.refused, (f"{REPO}: board rejected: []",))
+        self.assertEqual(first.adopted, ())
+        self.assertEqual(self.store.add_cooling_for(REPO, now=T0), [])
+        second = self.poll(reader, T0 + 300.0)
+        self.assertEqual(second.refused, first.refused)
+        self.assertEqual(len(reader.adopt_calls), 2)
+
+
+class StatusCoolingScopeTest(unittest.TestCase):
+    """Only persistent write refusals cool; transient failures retry next pass."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-status-scope-")
+        self.addCleanup(self.tmp.cleanup)
+        self.count = 0
+
+    def attempt(self, text, *, now=T0):
+        self.count += 1
+        store = board.open_store(os.path.join(self.tmp.name, f"scope-{self.count}.sqlite"))
+        self.addCleanup(store.close)
+        reader = FakeStatusReader(
+            write_errors={(REPO, 901): tracker.TrackerError(text)},
+        )
+        cards = [closed_card(901)]
+        return (
+            store,
+            reader,
+            sync.sync_board_status(store, reader, status_schema(), REPO, cards, now=now),
+        )
+
+    def test_transient_errors_retry_every_pass(self):
+        for text in (
+            "boom (HTTP 500)",
+            "read timed out after 30s",
+            "unusable board answer: '<html>not json</html>'",
+        ):
+            with self.subTest(text=text):
+                store, reader, first = self.attempt(text)
+                self.assertEqual(len(first.status_errors), 1)
+                self.assertEqual(store.add_cooling_for(REPO, now=T0 + 300.0), [])
+                second = sync.sync_board_status(
+                    store,
+                    reader,
+                    status_schema(),
+                    REPO,
+                    [closed_card(901)],
+                    now=T0 + 300.0,
+                )
+                self.assertEqual(len(second.status_errors), 1)
+                self.assertEqual(len(reader.writes), 2)
+
+    def test_persistent_errors_cool_for_an_hour(self):
+        for text in (
+            f"{board_mod.UNKNOWN_BOARD_ITEM} {REPO}#901",
+            "board field 'Status' for board_status is missing",
+            "bad board option 'OPT_9' for 'board_status'",
+            "board option 'OPT_9' is not on field 'Status'",
+            f"board item {REPO}#901 not found within 5 pages",
+            'board rejected: [{"type": "FORBIDDEN"}]',
+            "board value for a select field is text",
+        ):
+            with self.subTest(text=text):
+                store, reader, first = self.attempt(text)
+                self.assertEqual(len(first.status_errors), 1)
+                self.assertTrue(store.add_skip_cooling(REPO, 901, now=T0 + 300.0))
+                second = sync.sync_board_status(
+                    store,
+                    reader,
+                    status_schema(),
+                    REPO,
+                    [closed_card(901)],
+                    now=T0 + 300.0,
+                )
+                self.assertEqual(second.status_errors, ())
+                self.assertEqual(len(reader.writes), 1)
+
+
+class SharedMarkerPinTest(unittest.TestCase):
+    """The real refused line parses to its real target: one marker, one fact."""
+
+    def test_the_real_adder_line_parses_to_its_target(self):
+        from tests.test_board_provision import ProvisionFakeRun
+        from korapy.github import gh
+
+        run = ProvisionFakeRun()
+        run.script("AddItem", [gh.GhError("other", "boom")])
+        report = board_mod.add_missing_issues(
+            run,
+            FakePacer(),
+            project_id="PVT_1",
+            present=set(),
+            candidates=[("I_2", "I_2", f"{REPO}#2")],
+            limit=None,
+        )
+        self.assertEqual(len(report.refused), 1)
+        self.assertIn(board_mod.ADD_REFUSED_PREFIX.strip(), report.refused[0])
+        self.assertIn(board_mod.ADD_REFUSED_SEPARATOR.strip(), report.refused[0])
+        self.assertEqual(board_mod.refused_add_target(report.refused[0]), (REPO, 2))
+
+    def test_the_unknown_item_marker_is_one_constant(self):
+        self.assertIn(board_mod.UNKNOWN_BOARD_ITEM, f"{board_mod.UNKNOWN_BOARD_ITEM} {REPO}#7")
+        self.assertTrue(sync._coolable_status_error(f"{board_mod.UNKNOWN_BOARD_ITEM} {REPO}#7"))
+
+
+class DriveOldestScopeTest(unittest.TestCase):
+    """The pass summary names the oldest off-board issue of a driven repo."""
+
+    def test_an_undriven_repo_never_names_the_stall(self):
+        from tests.test_board_adopt import AdoptingBoardTracker
+        from tests.test_drive import hermetic_pass, stored
+
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-oldest-scope-")
+        self.addCleanup(tmp.cleanup)
+        store = stored(
+            os.path.join(tmp.name, "board.sqlite"),
+            [(REPO, 7, "open"), (REPO, 8, "open"), (REPO, 9, "open")],
+        )
+        self.addCleanup(store.close)
+        store.note_missing("example/other", 1, now=1500.0)
+        out, err = io.StringIO(), io.StringIO()
+        fake = AdoptingBoardTracker(
+            items=[reading(repo=REPO, number=7, updated_at=2000.0)],
+            board_items=[reading(repo=REPO, number=7, updated_at=2000.0)],
+            adopt_report=tracker.BoardAdopt((f"{REPO}#8",), (), (), None),
+        )
+        code = hermetic_pass(
+            store,
+            os.path.join(tmp.name, "drive.lock"),
+            out,
+            err,
+            plan=False,
+            tracker_factory=lambda repo: fake,
+            driven={"proj": frozenset([REPO])},
+        )
+        self.assertEqual(code, drive.OK)
+        self.assertIn(f"oldest off-board: {REPO}#9", err.getvalue())
+        self.assertNotIn("example/other#1", err.getvalue())
 
 
 if __name__ == "__main__":

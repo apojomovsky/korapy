@@ -159,6 +159,12 @@ def _field_kind(node) -> str:
 _REF_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9_.-]+#[1-9][0-9]*")
 
 
+#: An issue the board does not hold: the one marker every raise site
+#: names and every fallback and classifier matches, so a reword cannot
+#: silently disable the closed-issue fallback or the write cool-down.
+UNKNOWN_BOARD_ITEM = "unknown board item"
+
+
 def _fail(text) -> iface.TrackerError:
     return iface.TrackerError(f"unusable board answer: {text}")
 
@@ -970,7 +976,7 @@ class BoardTracker(BoardReader):
                     return found
             end, more = self._resume(info, len(nodes))
             if not more:
-                raise iface.TrackerError(f"unknown board item {repo}#{number}")
+                raise iface.TrackerError(f"{UNKNOWN_BOARD_ITEM} {repo}#{number}")
             after = end
         raise iface.TrackerError(
             f"board item {repo}#{number} not found within {self._max_pages} pages"
@@ -1862,6 +1868,38 @@ def _add_item(run, pacer, project_id, content_id, caller="board"):
         return item_id
 
 
+#: The framing of one refused board-add line: the one format the shared
+#: adder emits and the adopt step parses, so a reword cannot silently
+#: stop cooling the stuck item it names.
+ADD_REFUSED_PREFIX = "could not add "
+ADD_REFUSED_SEPARATOR = " to the board: "
+
+
+def refused_add_line(name, err) -> str:
+    """One ``refused`` line for the add the board would not take. Pure.
+
+    The one producer for the shared adder's refusal lines; the adopt
+    step reads them back with ``refused_add_target``.
+    """
+    return f"{ADD_REFUSED_PREFIX}{name}{ADD_REFUSED_SEPARATOR}{err}"
+
+
+def refused_add_target(line) -> tuple | None:
+    """The ``(repo, number)`` behind one ``could not add`` line, else None. Pure.
+
+    The one parser for the shared adder's refusal lines, so the adopt
+    step cools exactly the item the board refused instead of guessing.
+    """
+    head, sep, _ = str(line).partition(ADD_REFUSED_SEPARATOR)
+    if not sep:
+        return None
+    name = head[len(ADD_REFUSED_PREFIX) :] if head.startswith(ADD_REFUSED_PREFIX) else ""
+    repo, hash_mark, number = name.rpartition("#")
+    if not repo or hash_mark != "#" or not number.isdigit():
+        return None
+    return repo, int(number)
+
+
 def add_missing_issues(run, pacer, *, project_id, present, candidates, limit=None, caller="board"):
     """Add each missing candidate to the board: the one shared adder.
 
@@ -1901,7 +1939,7 @@ def add_missing_issues(run, pacer, *, project_id, present, candidates, limit=Non
                 tuple(added), tuple(kept), tuple(refused), (str(err), err.retry_after)
             )
         except _ItemRefused as err:
-            refused.append(f"could not add {name} to the board: {err}")
+            refused.append(refused_add_line(name, err))
         else:
             added.append(name)
         if remaining is not None:

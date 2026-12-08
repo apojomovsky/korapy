@@ -16,7 +16,12 @@ import sqlite3
 from typing import Iterator, NamedTuple
 
 from korapy import board, boardsweep, boardstatus, settings, tracker as iface
-from korapy.github.board import BoardSchema, FieldDef
+from korapy.github.board import (
+    UNKNOWN_BOARD_ITEM,
+    BoardSchema,
+    FieldDef,
+    refused_add_target,
+)
 
 settings.register(
     "tracker.repo", str, "", "tracker repository as owner/name (default: the clone's origin)"
@@ -339,22 +344,6 @@ def sync_repo(
     return SyncResult(seen, nxt, (), store_errors=tuple(store_errors))
 
 
-def _refused_add_target(line) -> tuple | None:
-    """The ``(repo, number)`` behind one ``could not add`` line, else None. Pure.
-
-    The one parser for the shared adder's refusal lines, so the adopt
-    step cools exactly the item the board refused instead of guessing.
-    """
-    head, sep, _ = line.partition(" to the board:")
-    if not sep:
-        return None
-    name = head[len("could not add ") :] if head.startswith("could not add ") else ""
-    repo, hash_mark, number = name.rpartition("#")
-    if not repo or hash_mark != "#" or not number.isdigit():
-        return None
-    return repo, int(number)
-
-
 def _adopt_after_poll(
     reader, schema, repo, found, *, page_after, resume, now, uncapped=False, store=None
 ):
@@ -375,7 +364,11 @@ def _adopt_after_poll(
     names the repo it cannot fix. A refused add counts once and cools:
     while cooling the item reads as already present, so it costs no
     call and no budget and the next pass spends both on new issues.
-    A later success clears the set-aside. The sweep runs uncapped and
+    A later success clears the set-aside. A batch rejection names no
+    item, so it cools nothing on purpose: the refused line surfaces
+    every pass, the missing set still counts the rows, and the doctor
+    warns past the stall bound, so the stall stays loud until the
+    board permission is fixed by hand. The sweep runs uncapped and
     ignores the cool-down.
     """
     limit = None if uncapped else getattr(reader, "board_adopt_limit", None)
@@ -405,7 +398,7 @@ def _adopt_after_poll(
                 if target_repo and raw.isdigit():
                     store.clear_add_skip(target_repo, int(raw))
             for line in adopted.refused:
-                target = _refused_add_target(line)
+                target = refused_add_target(line)
                 if target is not None:
                     store.note_add_skip(
                         target[0],
@@ -667,16 +660,36 @@ def sync_board_status(
     return StatusOutcome(tuple(written), tuple(errors), tuple(status_errors))
 
 
+#: Markers of a Status write failure that repeats until the board is
+#: fixed by hand: the one allowlist the write cool-down reads. Anything
+#: else (an unreachable tracker, a rate limit, a malformed answer, a
+#: timeout) retries next pass, so one transient failure never silences
+#: a card's retries for an hour.
+_PERSISTENT_STATUS_MARKERS = (
+    UNKNOWN_BOARD_ITEM.lower(),
+    "is missing",
+    "bad board",
+    "is not on field",
+    "not found within",
+    "board rejected",
+    "board value for a",
+)
+
+
 def _coolable_status_error(text) -> bool:
     """Whether a Status write failure is set aside instead of retried next pass. Pure.
 
-    The one classifier for persistent write refusals: an unreachable
-    tracker or a rate limit is transient (the outage path already paces
-    it), while an unknown item, a missing field or a refused mutation
-    reads the same answer every pass until the board changes by hand.
+    The one classifier for persistent write refusals: only a failure
+    naming a marker above cools (an unknown item, a missing field, a
+    bad value, a stale option, an item past the scan cap, a refused
+    mutation, or a value of the wrong field kind reads the same answer
+    every pass until the board changes by hand). An unreachable tracker or a
+    rate limit is transient (the outage path already paces it), and so
+    is anything unrecognized: a malformed answer or a timeout retries
+    next pass instead of cooling for an hour.
     """
-    lowered = text.lower()
-    return "unreachable" not in lowered and "rate limit" not in lowered
+    lowered = str(text).lower()
+    return any(marker in lowered for marker in _PERSISTENT_STATUS_MARKERS)
 
 
 def _sync_board_status(

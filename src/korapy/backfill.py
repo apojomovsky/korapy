@@ -8,9 +8,9 @@ first piece that closes that gap: when a project has release room
 under its ceiling and the host cap once the pass's own proceeding
 rows take their slots, the pass releases a bounded few held low
 tickets through the tracker interface (one comment naming the rule,
-then the hold label removal), oldest first, one per distinct area
-per pass. Released tickets become startable on the next pass; this
-pass never starts them.
+then the hold label removal), oldest first, each area releasing
+only up to its limit per pass. Released tickets become startable
+on the next pass; this pass never starts them.
 
 Pure cores, thin seams: `parse_classes`, `free_slots`,
 `ineligible_reason`, `duplicate_groups`, `pick` and `why_line` are
