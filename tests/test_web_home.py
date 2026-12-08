@@ -21,7 +21,7 @@ import unittest
 from importlib import resources
 
 from korapy import dashboard, needsyou, serve, tickets, webui
-from tests.test_web_next import js_body
+from tests.test_web_next import STYLE_ATTR, js_body
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
@@ -180,8 +180,21 @@ class HomeSourceDiscipline(unittest.TestCase):
     def test_no_inline_style_vector(self):
         text = self.text()
         self.assertNotIn(".style", text)
-        self.assertNotIn("style=", text)
+        # The shared STYLE_ATTR resolver: a plain "style=" substring
+        # misses `style =` and `STYLE=` variants the next guard trips
+        # on, so this guard routes through the same fact.
+        self.assertIsNone(STYLE_ATTR.search(text), "no inline style attribute in home.js")
         self.assertIsNone(re.search(r"\son\w+\s*=", text))
+
+    def test_style_guard_catches_whitespace_and_case_variants(self):
+        # Ticket 2022 (review low from #1902): the failing scenario is
+        # a later edit adding `<div STYLE = "x">` to home.js while this
+        # guard stays green. Each variant must trip the shared guard on
+        # this file's own text.
+        text = self.text()
+        for probe in ('<div style = "x">', "<div STYLE=x>", '<div STYLE = "x">'):
+            with self.subTest(probe=probe):
+                self.assertIsNotNone(STYLE_ATTR.search(text + probe), probe)
 
     def test_only_the_theme_preference_touches_storage(self):
         text = self.text()
