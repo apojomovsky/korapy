@@ -23,6 +23,7 @@ import unittest
 from importlib import resources
 
 from korapy import serve
+from tests.test_web_next import STYLE_ATTR
 
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
@@ -380,14 +381,17 @@ class SourceDiscipline(unittest.TestCase):
             self.assertNotIn("https://", text, name)
 
     def test_no_inline_style_vector_in_js(self):
+        # The shared STYLE_ATTR resolver: a plain "style=" substring
+        # misses `style =` and `STYLE=` variants the next guard trips
+        # on, so this guard routes through the same fact.
         for name in ("api.js", "fmt.js"):
             text = web_bytes(name).decode("utf-8")
             self.assertNotIn(".style", text, name)
-            self.assertNotIn("style=", text, name)
+            self.assertIsNone(STYLE_ATTR.search(text), name)
         for name in ("agent.js", "app.js", "home.js", "words.js", "theme.js", "index.html"):
             text = next_bytes(name).decode("utf-8")
             self.assertNotIn(".style", text, name)
-            self.assertNotIn("style=", text, name)
+            self.assertIsNone(STYLE_ATTR.search(text), name)
 
     def test_no_external_references_in_html_or_css(self):
         for name in ("index.html", "tokens.css", "components.css"):
