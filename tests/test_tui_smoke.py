@@ -210,16 +210,16 @@ def read_until(master, needle, timeout_s=20.0, initial=b""):
     while needle not in window:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise AssertionError(f"timed out waiting for {needle!r}; saw {seen[-200:]!r}")
+            raise AssertionError(f"timed out waiting for {needle!r}; saw {window[-200:]!r}")
         ready, _, _ = select.select([master], [], [], remaining)
         if not ready:
-            raise AssertionError(f"timed out waiting for {needle!r}; saw {seen[-200:]!r}")
+            raise AssertionError(f"timed out waiting for {needle!r}; saw {window[-200:]!r}")
         try:
             chunk = os.read(master, 65536)
         except OSError:
-            raise AssertionError(f"pty closed before {needle!r}; saw {seen[-200:]!r}")
+            raise AssertionError(f"pty closed before {needle!r}; saw {window[-200:]!r}")
         if not chunk:
-            raise AssertionError(f"pty EOF before {needle!r}; saw {seen[-200:]!r}")
+            raise AssertionError(f"pty EOF before {needle!r}; saw {window[-200:]!r}")
         seen += chunk
         window += chunk
     return seen
@@ -269,16 +269,20 @@ def read_until_pattern(master, pattern, timeout_s=20.0, initial=b""):
     while not pattern.search(window):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise AssertionError(f"timed out waiting for {pattern.pattern!r}; saw {seen[-200:]!r}")
+            raise AssertionError(
+                f"timed out waiting for {pattern.pattern!r}; saw {window[-200:]!r}"
+            )
         ready, _, _ = select.select([master], [], [], remaining)
         if not ready:
-            raise AssertionError(f"timed out waiting for {pattern.pattern!r}; saw {seen[-200:]!r}")
+            raise AssertionError(
+                f"timed out waiting for {pattern.pattern!r}; saw {window[-200:]!r}"
+            )
         try:
             chunk = os.read(master, 65536)
         except OSError:
-            raise AssertionError(f"pty closed before {pattern.pattern!r}; saw {seen[-200:]!r}")
+            raise AssertionError(f"pty closed before {pattern.pattern!r}; saw {window[-200:]!r}")
         if not chunk:
-            raise AssertionError(f"pty EOF before {pattern.pattern!r}; saw {seen[-200:]!r}")
+            raise AssertionError(f"pty EOF before {pattern.pattern!r}; saw {window[-200:]!r}")
         seen += chunk
         window += chunk
     return seen
@@ -336,6 +340,52 @@ class ReadUntilInitial(unittest.TestCase):
             initial=b"7 things ",
         )
         self.assertEqual(seen, b"need you")
+
+    def test_read_until_timeout_reports_the_carried_tail(self):
+        with self.assertRaises(AssertionError) as ctx:
+            read_until(
+                self._pipe_with(b""),
+                b"needle-that-never-arrives",
+                timeout_s=0.0,
+                initial=b"earlier-bytes-carried-tail-marker",
+            )
+        self.assertIn("carried-tail-marker", str(ctx.exception))
+
+    def test_read_until_eof_reports_the_carried_tail(self):
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        self.addCleanup(os.close, read_fd)
+        with self.assertRaises(AssertionError) as ctx:
+            read_until(
+                read_fd,
+                b"needle-that-never-arrives",
+                timeout_s=5.0,
+                initial=b"earlier-bytes-carried-tail-marker",
+            )
+        self.assertIn("carried-tail-marker", str(ctx.exception))
+
+    def test_read_until_pattern_timeout_reports_the_carried_tail(self):
+        with self.assertRaises(AssertionError) as ctx:
+            read_until_pattern(
+                self._pipe_with(b""),
+                re.compile(b"needle-that-never-arrives"),
+                timeout_s=0.0,
+                initial=b"earlier-bytes-carried-tail-marker",
+            )
+        self.assertIn("carried-tail-marker", str(ctx.exception))
+
+    def test_read_until_pattern_eof_reports_the_carried_tail(self):
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        self.addCleanup(os.close, read_fd)
+        with self.assertRaises(AssertionError) as ctx:
+            read_until_pattern(
+                read_fd,
+                re.compile(b"needle-that-never-arrives"),
+                timeout_s=5.0,
+                initial=b"earlier-bytes-carried-tail-marker",
+            )
+        self.assertIn("carried-tail-marker", str(ctx.exception))
 
 
 @unittest.skipUnless(
