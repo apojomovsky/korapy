@@ -817,13 +817,14 @@ fn reanchored_scroll(
 
 /// The scroll the frame must hold so it draws `first` first: the
 /// entry's new row is not the scroll to keep, because the frame
-/// re-windows the offset through its snap and rule skip (a single
-/// row below pins the tail shut, a separator yields to the next
-/// row). The largest offset at most two rows above that still draws
-/// the row wins (the adjustments move the drawn row at most two
-/// past the offset, and the same offset back keeps the most history
-/// on screen); else the row itself, which degrades to the anchored
-/// entry row exactly like before.
+/// re-windows the offset through the paused window and its rule
+/// skip (a separator yields to the next row). The largest offset at
+/// most two rows above that still draws the row wins (the adjustment
+/// moves the drawn row at most one past the offset, and the same
+/// offset back keeps the most history on screen); else the row
+/// itself, which degrades to the anchored entry row exactly like
+/// before. Paused-only: only the paused re-anchor calls this, so the
+/// window never snaps or pins here, exactly like the paused frame.
 fn invert_window(first: usize, after: &EntryLayout, truncated: bool, visible: usize) -> usize {
     let shift = usize::from(truncated);
     let len = after.rows + shift;
@@ -831,7 +832,7 @@ fn invert_window(first: usize, after: &EntryLayout, truncated: bool, visible: us
     let is_rule =
         |row: usize| row >= shift && after.row_rule.get(row - shift).copied().unwrap_or(false);
     for scroll in (first.saturating_sub(2)..=first).rev() {
-        if window_body(scroll, len, visible, head, &is_rule).first == first {
+        if window_body(scroll, len, visible, head, &is_rule, false).first == first {
             return scroll;
         }
     }
@@ -943,41 +944,63 @@ pub fn is_rule_row(row: &[crate::table::CellSeg]) -> bool {
 /// windowing every peek surface reads, so the offset a key leaves
 /// and the rows a frame draws can never disagree. `first_is_rule`
 /// names the separator rows (the refresh answers from its folded
-/// layout, the frame from its drawn rows). A single hidden row below
-/// pins the tail instead of spending the pane on its marker; a
-/// window opening on a separator yields to the next row (the
-/// separator counts above, so the pane never draws two rules in a
-/// row); a one-row tail window on a trailing continuation pins the
-/// newest head instead (a continuation names no time and no kind); a
-/// starved pane with no body budget shows the newest entry in the
-/// rule row's place. Above plus drawn plus below still equals the
-/// whole document, and a lone hidden row never stands.
+/// layout, the frame from its drawn rows). `following` names the
+/// pane's follow state: while following, a single hidden row below
+/// pins the tail instead of spending the pane on its marker, and a
+/// one-row tail window on a trailing continuation pins the newest
+/// head instead (a continuation names no time and no kind). While
+/// paused the window holds the clamped offset instead, at every
+/// height: a collapsed one-row pane shows the held row with its
+/// above/below counts, never the newest entry (ticket 1969). A
+/// window opening on a separator yields to the next row either way
+/// (the separator counts above, so the pane never draws two rules
+/// in a row); a starved following pane with no body budget shows
+/// the newest entry in the rule row's place, while a starved paused
+/// pane shows its held row instead. Above plus drawn plus below still
+/// equals the whole document, and a lone hidden row never stands
+/// while following.
 pub fn window_body(
     scroll: usize,
     len: usize,
     visible: usize,
     head: Option<usize>,
     first_is_rule: &dyn Fn(usize) -> bool,
+    following: bool,
 ) -> BodyWindow {
     let mut first = clamp_visible(scroll, len, visible);
     let mut end = (first + visible).min(len);
     let mut below = len - end;
-    if below == 1 && end < len {
+    if following && below == 1 && end < len {
         first += 1;
         end += 1;
         below = 0;
     }
     let skip_rule = end == first && len > 0;
     if skip_rule {
-        first = len - 1;
-        end = len;
-        below = 0;
+        if following {
+            first = len - 1;
+            end = len;
+            below = 0;
+        } else {
+            // A starved paused pane holds its row instead of jumping
+            // to the newest entry: the collapsed one-row form shows
+            // the held row with its above/below counts. A held
+            // separator still yields to the next row, counted above.
+            first = scroll.min(len - 1);
+            if first_is_rule(first) && first + 1 < len {
+                first += 1;
+            }
+            end = first + 1;
+            below = len - end;
+        }
     }
     // Pin the newest head when the tail window holds no head row: a
     // trailing continuation line names no time and no kind. The
     // hidden continuations fold behind their shown head, so the
     // window reports no rows below and the follow title stands.
-    if end == len {
+    // Paused panes skip the pin: the held row stays put whatever
+    // the height (ticket 1969).
+    if following && end == len {
         if let Some(h) = head.filter(|&h| h < len) {
             if end == first || (end - first == 1 && h < first) {
                 first = h;
@@ -1248,7 +1271,7 @@ impl DrawnAnchor {
 pub struct AnchorWindow<'a> {
     /// The drawn body rows at the pane width (title excluded).
     pub rows: &'a [Vec<crate::table::CellSeg>],
-    /// The newest entry's head row, for the one-row pin.
+    /// The newest entry's head row, for the following one-row pin.
     pub head: Option<usize>,
     /// The held offset after the motion.
     pub scroll: usize,
@@ -1259,20 +1282,27 @@ pub struct AnchorWindow<'a> {
 /// The drawn anchor after a scroll motion: window the new offset
 /// through the same rows the frame shows and name the entry under
 /// the drawn first row. The Home key path calls this after every
-/// motion with the rows it clamped into, so the anchor always names
-/// the row on screen; callers on other surfaces leave the anchor
-/// cleared and the refresh falls back to the raw offset.
+/// motion with the rows it clamped into and the pane's follow state,
+/// so the anchor always names the row on screen; callers on other
+/// surfaces leave the anchor cleared and the refresh falls back to
+/// the raw offset.
 pub fn anchor_after_scroll(
     doc: &PeekDoc,
     width: usize,
     ascii: bool,
     fresh: usize,
     window: &AnchorWindow,
+    following: bool,
 ) -> Option<DrawnAnchor> {
     let len = window.rows.len();
-    let first = window_body(window.scroll, len, window.visible, window.head, &|row| {
-        is_rule_row(&window.rows[row])
-    })
+    let first = window_body(
+        window.scroll,
+        len,
+        window.visible,
+        window.head,
+        &|row| is_rule_row(&window.rows[row]),
+        following,
+    )
     .first;
     let mut anchor = first_row_anchor(doc, width, ascii, fresh, first)?;
     anchor.visible = window.visible;
@@ -1781,8 +1811,15 @@ fn layout_rows(
         ));
     }
     if let Some(status) = ended {
+        // Ticket 1969: a clean end reads bare, never repeated
+        // (`failed` and `lost` keep their word after the colon).
+        let line = if status == "ended" {
+            "(session ended)".to_string()
+        } else {
+            format!("(session ended: {status})")
+        };
         rows.push(vec![CellSeg::plain(
-            crate::render::clean(&format!("(session ended: {status})")),
+            crate::render::clean(&line),
             Tone::Text,
         )]);
     }
@@ -3522,6 +3559,7 @@ mod tests {
         visible: usize,
         head: Option<usize>,
         rules_at: &[usize],
+        following: bool,
     ) -> BodyWindow {
         let mut rows = plain_rows(len);
         for &i in rules_at {
@@ -3529,9 +3567,14 @@ mod tests {
                 rows[i] = super::rule_row(80, false);
             }
         }
-        super::window_body(scroll, len, visible, head, &|row| {
-            super::is_rule_row(&rows[row])
-        })
+        super::window_body(
+            scroll,
+            len,
+            visible,
+            head,
+            &|row| super::is_rule_row(&rows[row]),
+            following,
+        )
     }
 
     fn window_tuple(window: BodyWindow) -> (usize, usize, usize, bool) {
@@ -3544,8 +3587,9 @@ mod tests {
         // the pane on its marker; a starved pane with no body budget
         // shows the newest entry in the rule row's place instead of a
         // marker-only pane.
-        let win =
-            |scroll, len, visible, head| window_tuple(windowed(scroll, len, visible, head, &[]));
+        let win = |scroll, len, visible, head| {
+            window_tuple(windowed(scroll, len, visible, head, &[], true))
+        };
         assert_eq!(win(0, 10, 5, None), (0, 5, 5, false));
         assert_eq!(
             win(4, 10, 5, None),
@@ -3569,7 +3613,7 @@ mod tests {
         for len in 0..=20usize {
             for visible in 0..=8usize {
                 for scroll in 0..=len.saturating_add(2) {
-                    let window = windowed(scroll, len, visible, None, &[]);
+                    let window = windowed(scroll, len, visible, None, &[], true);
                     assert_eq!(
                         window.first + (window.end - window.first) + window.below,
                         len,
@@ -3599,7 +3643,7 @@ mod tests {
         // in a row. The separator counts above instead; above plus
         // drawn plus below still equals the total.
         let win = |scroll, len, visible, rule| {
-            let window = windowed(scroll, len, visible, None, &[rule]);
+            let window = windowed(scroll, len, visible, None, &[rule], true);
             (window.first, window.end, window.below)
         };
         assert_eq!(win(3, 10, 3, 3), (4, 6, 4));
@@ -3614,12 +3658,12 @@ mod tests {
             "a trailing separator at the tail yields an empty window"
         );
         assert_eq!(
-            window_tuple(windowed(3, 10, 3, None, &[])),
+            window_tuple(windowed(3, 10, 3, None, &[], true)),
             (3, 6, 4, false),
             "no separator: the window stands"
         );
         assert_eq!(
-            window_tuple(windowed(5, 10, 0, None, &[])),
+            window_tuple(windowed(5, 10, 0, None, &[], true)),
             (9, 10, 0, true),
             "an empty window reads the tail, never a bare count"
         );
@@ -3631,7 +3675,7 @@ mod tests {
                     let shapes: Vec<Vec<usize>> =
                         vec![Vec::new(), (0..len).filter(|i| i % 2 == 0).collect()];
                     for rules_at in &shapes {
-                        let window = windowed(scroll, len, visible, None, rules_at);
+                        let window = windowed(scroll, len, visible, None, rules_at, true);
                         assert_eq!(
                             window.first + (window.end - window.first) + window.below,
                             len,
@@ -3651,8 +3695,9 @@ mod tests {
         // the rule row's place. A scrolled window keeps its exact
         // offset: pinning only ever moves a window already on the
         // tail.
-        let win =
-            |scroll, len, visible, head| window_tuple(windowed(scroll, len, visible, head, &[]));
+        let win = |scroll, len, visible, head| {
+            window_tuple(windowed(scroll, len, visible, head, &[], true))
+        };
         assert_eq!(
             win(usize::MAX, 5, 1, Some(3)),
             (3, 4, 0, false),
@@ -3686,12 +3731,100 @@ mod tests {
     }
 
     #[test]
-    fn a_snapped_offset_anchors_the_drawn_entry_not_the_raw_row() {
-        // One `k` from the tail leaves a raw offset the frame never
-        // draws: the single row below pins the tail shut, and the box
-        // skips the separator the window opened on. The refresh must
-        // anchor the drawn entry, not the raw row, or the pane jumps
-        // an entry on every arrival while paused one row off the tail.
+    fn a_paused_one_row_window_holds_its_place() {
+        // Ticket 1969: a paused pane holds the held row at every
+        // height. The collapsed one-row form shows the held row
+        // with its above/below counts, never the newest entry: no
+        // lone-row snap onto the tail, no newest-head pin.
+        let rows = plain_rows(10);
+        let is_rule = |row: usize| super::is_rule_row(&rows[row]);
+        let at = |scroll: usize, head: Option<usize>| {
+            let window = super::window_body(scroll, 10, 1, head, &is_rule, false);
+            (window.first, window.end, window.below)
+        };
+        assert_eq!(
+            at(8, Some(9)),
+            (8, 9, 1),
+            "one row above the tail stays put"
+        );
+        assert_eq!(
+            at(9, Some(7)),
+            (9, 10, 0),
+            "at the tail the held row stays put"
+        );
+        // A starved paused pane (no body budget: the unfocused Home
+        // one-row form draws the row in the underline's place) holds
+        // its row too, never the newest entry.
+        let starved = |scroll: usize, head: Option<usize>| {
+            let window = super::window_body(scroll, 10, 0, head, &is_rule, false);
+            (window.first, window.end, window.below, window.skip_rule)
+        };
+        assert_eq!(
+            starved(8, Some(9)),
+            (8, 9, 1, true),
+            "starved one above the tail stays put"
+        );
+        assert_eq!(
+            starved(9, Some(7)),
+            (9, 10, 0, true),
+            "starved at the tail stays put"
+        );
+        assert_eq!(
+            starved(usize::MAX, Some(9)),
+            (9, 10, 0, true),
+            "a parked tail offset clamps onto the tail row"
+        );
+        assert_eq!(
+            starved(0, Some(9)),
+            (0, 1, 9, true),
+            "starved at the top stays put"
+        );
+        // A starved window opening on a separator yields to the next
+        // row, counted above, so the pane never draws two rules.
+        let mut ruled = plain_rows(10);
+        ruled[4] = super::rule_row(80, false);
+        let rule_at = |row: usize| super::is_rule_row(&ruled[row]);
+        let window = super::window_body(4, 10, 0, None, &rule_at, false);
+        assert_eq!(
+            (window.first, window.end, window.below),
+            (5, 6, 4),
+            "a starved held separator yields to the next row"
+        );
+        // A paused window is the clamped offset, nothing else: above
+        // plus drawn plus below still equals the whole document, at
+        // every height, with no row ever pinned away.
+        let no_rule = |_: usize| false;
+        for len in 1..=20usize {
+            for visible in 0..=8usize {
+                for scroll in 0..=len.saturating_add(2) {
+                    let window = super::window_body(scroll, len, visible, None, &no_rule, false);
+                    // No body budget still draws the held row in the
+                    // underline's place, never an empty pane.
+                    let (first, end) = if visible == 0 {
+                        let first = scroll.min(len - 1);
+                        (first, first + 1)
+                    } else {
+                        let first = scroll.min(len.saturating_sub(visible));
+                        (first, (first + visible).min(len))
+                    };
+                    assert_eq!(
+                        (window.first, window.end, window.below),
+                        (first, end, len - end),
+                        "len={len} visible={visible} scroll={scroll}: the held row stands"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_paused_window_shows_the_held_offset_not_the_tail() {
+        // Ticket 1969: one `k` from the tail leaves the held offset
+        // one row above the tail, and the paused frame draws it
+        // there: no lone-row snap onto the tail while paused, so the
+        // refresh anchors the same entry the frame shows and the pane
+        // never jumps on an arrival. The tail snap stays a
+        // following-only behavior.
         fn doc(texts: &[(&str, &str)]) -> PeekDoc {
             PeekDoc {
                 state: "ready".to_string(),
@@ -3710,36 +3843,35 @@ mod tests {
         let old = doc(&[("19:40:00", "a"), ("19:40:01", "b"), ("19:40:02", "c")]);
         let rows = super::layout_rows(&old, 80, false, 0, None, true).0;
         assert_eq!(rows.len(), 5, "heads with their rules, got {rows:?}");
-        // Offset 2 with two rows visible: the single row below pins
-        // the tail shut (first 3) and the separator yields (first 4):
-        // the frame shows `c` while the held offset names `b`.
+        // Offset 2 with two rows visible: the frame shows `b` with
+        // one row below, instead of snapping onto the tail.
         let rule_at = |row: usize| super::is_rule_row(&rows[row]);
-        let window = super::window_body(2, rows.len(), 2, None, &rule_at);
-        assert_eq!(window.first, 4, "the frame draws `c`, not `b`");
+        let window = super::window_body(2, rows.len(), 2, None, &rule_at, false);
+        assert_eq!(window.first, 2, "the frame draws the held `b`");
+        assert_eq!(window.below, 1, "one row hides below the held `b`");
         let mut drawn = super::first_row_anchor(&old, 80, false, 0, window.first)
             .expect("the drawn row anchors");
-        assert_eq!(drawn.head, "c", "the anchor names the drawn entry");
+        assert_eq!(drawn.head, "b", "the anchor names the drawn entry");
         drawn.visible = 2;
-        // One arrival after `a` drops out: the drawn entry `c` maps
-        // onto its re-sent self, and the scroll parks one row up so
-        // the frame draws the entry instead of re-snapping past it.
+        // One arrival after `a` drops out: the held entry `b` maps
+        // onto its re-sent self at the top, and the scroll names its
+        // row directly instead of parking one row up.
         let new = doc(&[("19:40:01", "b"), ("19:40:02", "c"), ("19:40:03", "d")]);
         let (held, rebuilt) = super::reanchored_scroll(&old, &new, 2, Some(&drawn), 80, false);
-        assert_eq!(held, 1, "the scroll parks so `c` draws first");
+        assert_eq!(held, 0, "the scroll names the held `b` itself");
         assert_eq!(
             rebuilt.as_ref().map(|anchor| anchor.head.as_str()),
-            Some("c"),
+            Some("b"),
             "the rebuilt anchor rides along for the next refresh"
         );
-        // Without the anchor the raw row maps onto `b`: the pane
-        // jumps to the top while the drawn entry `c` sits two rows
-        // down, exactly the jump the anchor fixes.
+        // Without the anchor the raw row maps the same way: the
+        // frame already drew the held row, so both paths agree.
         let (raw_held, raw_rebuilt) = super::reanchored_scroll(&old, &new, 2, None, 80, false);
-        assert_eq!(raw_held, 0, "the raw row names the older entry");
+        assert_eq!(raw_held, 0, "the raw row names the held entry too");
         assert_eq!(
             raw_rebuilt.as_ref().map(|anchor| anchor.head.as_str()),
             Some("b"),
-            "the raw row anchors `b`, not the drawn `c`"
+            "the raw row anchors `b` as well"
         );
     }
 
@@ -3748,7 +3880,10 @@ mod tests {
         // Two arrivals in two refreshes with no keypress between
         // them: the first refresh rebuilds the anchor onto the new
         // document, so the second keeps anchoring the same entry
-        // instead of degrading to the raw offset.
+        // instead of degrading to the raw offset. Ticket 1969: the
+        // paused frame draws the held row itself, so the scroll
+        // names the held entry directly instead of parking one row
+        // up for a snap that no longer fires while paused.
         fn doc(texts: &[(&str, &str)]) -> PeekDoc {
             PeekDoc {
                 state: "ready".to_string(),
@@ -3767,24 +3902,31 @@ mod tests {
         let old = doc(&[("19:40:00", "a"), ("19:40:01", "b"), ("19:40:02", "c")]);
         let rows = super::layout_rows(&old, 80, false, 0, None, true).0;
         let rule_at = |row: usize| super::is_rule_row(&rows[row]);
-        let window = super::window_body(2, rows.len(), 2, None, &rule_at);
+        let window = super::window_body(2, rows.len(), 2, None, &rule_at, false);
         let mut drawn = super::first_row_anchor(&old, 80, false, 0, window.first)
             .expect("the drawn row anchors");
+        assert_eq!(drawn.head, "b", "the frame draws the held `b`");
         drawn.visible = 2;
         let mid = doc(&[("19:40:01", "b"), ("19:40:02", "c"), ("19:40:03", "d")]);
         let (held, rebuilt) = super::reanchored_scroll(&old, &mid, 2, Some(&drawn), 80, false);
-        assert_eq!(held, 1, "the scroll parks so `c` draws first");
+        assert_eq!(held, 0, "the scroll names the held `b` itself");
         let rebuilt = rebuilt.expect("the anchor rebuilds");
-        let newer = doc(&[("19:40:02", "c"), ("19:40:03", "d"), ("19:40:04", "e")]);
+        assert_eq!(rebuilt.head, "b", "the rebuilt anchor names the held entry");
+        let newer = doc(&[
+            ("19:40:01", "b"),
+            ("19:40:02", "c"),
+            ("19:40:03", "d"),
+            ("19:40:04", "e"),
+        ]);
         let (again, again_rebuilt) =
             super::reanchored_scroll(&mid, &newer, held, Some(&rebuilt), 80, false);
         assert_eq!(
             again, 0,
-            "the entry follows its new position after `b` drops out"
+            "the entry keeps its position when nothing drops out"
         );
         assert_eq!(
             again_rebuilt.as_ref().map(|anchor| anchor.head.as_str()),
-            Some("c"),
+            Some("b"),
             "the anchor still names the held entry"
         );
     }
@@ -3855,7 +3997,7 @@ mod tests {
         assert!(again.rule, "the rebuilt anchor stays a rule anchor");
         let rows = super::layout_rows(&new, 80, false, 0, None, true).0;
         let rule_at = |row: usize| super::is_rule_row(&rows[row]);
-        let window = super::window_body(anchored, rows.len(), 2, None, &rule_at);
+        let window = super::window_body(anchored, rows.len(), 2, None, &rule_at, false);
         assert_eq!(
             window.first, 2,
             "the frame draws the held entry first, got scroll {anchored}"
@@ -5649,7 +5791,7 @@ mod tests {
     fn a_finished_agent_closes_with_its_session_end_word() {
         use crate::model::AgentRow;
         for (status, word) in [
-            ("ended", "(session ended: ended)"),
+            ("ended", "(session ended)"),
             ("failed", "(session ended: failed)"),
             ("lost", "(session ended: lost)"),
         ] {

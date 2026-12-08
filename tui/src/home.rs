@@ -2634,9 +2634,11 @@ pub fn home_frame(
 ) -> HomeFrame {
     // Unscrolled callers pin nothing: with the offset parked at zero
     // the tail pin can never move the window, so no head rides along.
+    // The following word preserves the exact legacy windowing for
+    // these probe and print paths.
     home_frame_with_scroll(
-        state, snapshot, selected, age_s, outage, width, height, ascii, peek, None, 0, highlight,
-        coloured,
+        state, snapshot, selected, age_s, outage, width, height, ascii, peek, None, 0, true,
+        highlight, coloured,
     )
 }
 
@@ -2644,9 +2646,10 @@ pub fn home_frame(
 /// peek rows arrive unscrolled (the title plus the full body), so the
 /// offset rides alongside while the frame windows the rows it shows.
 /// `peek_head` is the newest entry's head row in those same rows:
-/// when one body row is left, the window pins the head instead of a
-/// bare continuation line. Every caller without a scrolled peek uses
-/// [`home_frame`], which parks the offset at zero.
+/// when one body row is left, a following window pins the head
+/// instead of a bare continuation line, while a paused window holds
+/// the clamped offset (ticket 1969). Every caller without a scrolled
+/// peek uses [`home_frame`], which parks the offset at zero.
 #[allow(clippy::too_many_arguments)]
 pub fn home_frame_with_scroll(
     state: &HomeState,
@@ -2660,6 +2663,7 @@ pub fn home_frame_with_scroll(
     peek: &[Vec<CellSeg>],
     peek_head: Option<usize>,
     peek_scroll: usize,
+    peek_following: bool,
     highlight: &str,
     coloured: bool,
 ) -> HomeFrame {
@@ -2738,6 +2742,7 @@ pub fn home_frame_with_scroll(
         peek,
         peek_head,
         peek_scroll,
+        peek_following,
         wide,
         coloured,
     );
@@ -2762,6 +2767,7 @@ fn ledger_frame(
     peek: &[Vec<CellSeg>],
     peek_head: Option<usize>,
     peek_scroll: usize,
+    peek_following: bool,
     wide: bool,
     coloured: bool,
 ) {
@@ -3119,6 +3125,7 @@ fn ledger_frame(
             &peek_rows,
             peek_head,
             peek_scroll,
+            peek_following,
         );
     } else {
         // Stacked: needs, running, limits; peek never draws below 120.
@@ -3216,6 +3223,7 @@ fn assemble_pair_tables(
     peek_rows: &[Vec<CellSeg>],
     peek_head: Option<usize>,
     peek_scroll: usize,
+    peek_following: bool,
 ) {
     use crate::table::header_row;
     let focused = state.focus;
@@ -3359,10 +3367,14 @@ fn assemble_pair_tables(
         // window opening on an entry separator yields to the next
         // row, so the box keeps its one rule; a starved pane keeps
         // its newest entry in the underline's place instead.
-        let window =
-            crate::peek::window_body(peek_scroll, peek_rows.len(), visible_k, peek_head, &|row| {
-                crate::peek::is_rule_row(&peek_rows[row])
-            });
+        let window = crate::peek::window_body(
+            peek_scroll,
+            peek_rows.len(),
+            visible_k,
+            peek_head,
+            &|row| crate::peek::is_rule_row(&peek_rows[row]),
+            peek_following,
+        );
         let (eff_scroll, end, below_k, skip_rule) =
             (window.first, window.end, window.below, window.skip_rule);
         let rows: Vec<Vec<CellSeg>> = peek_rows[eff_scroll..end].to_vec();
@@ -4185,6 +4197,7 @@ pub fn home_lines_with_scroll(
         peek,
         None,
         peek_scroll,
+        true,
         highlight,
         coloured,
     )
@@ -4273,7 +4286,7 @@ mod tests {
     /// One laid-out peek document whose newest entry wraps: the
     /// head row carries the time and kind, continuations behind it.
     /// The frame test pins the one-row window below onto this head.
-    fn wrapping_peek() -> (Vec<Vec<CellSeg>>, Option<usize>) {
+    fn wrapping_peek(following: bool) -> (Vec<Vec<CellSeg>>, Option<usize>) {
         use crate::model::{PeekDoc, PeekLine};
         let lines = vec![
             PeekLine {
@@ -4291,6 +4304,7 @@ mod tests {
         ];
         let state = crate::peek::PeekState {
             open: true,
+            following,
             doc: Some(PeekDoc {
                 state: "ready".to_string(),
                 lines,
@@ -4312,7 +4326,7 @@ mod tests {
     #[test]
     fn home_peek_wraps_at_the_box_inner_width() {
         let doc = fixture_doc();
-        let (peek, head) = wrapping_peek();
+        let (peek, head) = wrapping_peek(true);
         for ascii in [false, true] {
             let (edge, mark) = if ascii {
                 ('|', '~')
@@ -4335,6 +4349,7 @@ mod tests {
                 &peek,
                 head,
                 usize::MAX,
+                true,
                 "",
                 true,
             );
@@ -4364,14 +4379,16 @@ mod tests {
         }
     }
 
-    /// The one-row Home peek shows the newest entry's head with its
-    /// time and kind, never a bare continuation line: focused with a
-    /// short pane, and unfocused with the lists leaving one row. The
-    /// title keeps following with nothing below.
+    /// The following one-row Home peek shows the newest entry's head
+    /// with its time and kind, never a bare continuation line:
+    /// focused with a short pane, and unfocused with the lists
+    /// leaving one row. The title keeps following with nothing
+    /// below. A paused one-row pane instead holds its row (the
+    /// test below).
     #[test]
     fn home_peek_pins_the_newest_head_with_one_body_row() {
         let doc = fixture_doc();
-        let (peek, head) = wrapping_peek();
+        let (peek, head) = wrapping_peek(true);
         assert!(head.is_some(), "the probe document wraps its newest entry");
         for (focus, height) in [(Pane::Peek, 16u16), (Pane::Agents, 30u16)] {
             let home_state = HomeState {
@@ -4390,6 +4407,7 @@ mod tests {
                 &peek,
                 head,
                 usize::MAX,
+                true,
                 "",
                 true,
             );
@@ -4414,6 +4432,141 @@ mod tests {
                 frame.peek_title
             );
         }
+    }
+
+    /// Ticket 1969: an unfocused paused Home peek collapsed to one
+    /// row shows the held row with its above/below counts, never the
+    /// newest entry. Focusing the pane brings more rows, not a
+    /// different entry: the held row is already on screen.
+    #[test]
+    fn home_peek_paused_one_row_holds_its_place() {
+        let doc = fixture_doc();
+        let (peek, head) = wrapping_peek(false);
+        let body_len = peek.len() - 1;
+        // Paused one row above the tail: the reviewer's collapsed
+        // pane showed the newest entry with `N more above` here.
+        let scroll = body_len - 2;
+        let home_state = HomeState {
+            focus: Pane::Agents,
+            ..HomeState::default()
+        };
+        let frame = home_frame_with_scroll(
+            &home_state,
+            Some(&doc),
+            None,
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            30,
+            false,
+            &peek,
+            head,
+            scroll,
+            false,
+            "",
+            true,
+        );
+        assert_eq!(
+            frame.peek_visible, 1,
+            "one body row is left, got {}",
+            frame.peek_visible
+        );
+        let rows = table_rows(&frame, TableTag::Peek);
+        assert_eq!(rows.len(), 1, "the pane shows one row, got {rows:?}");
+        assert!(
+            !rows[0].contains("19:40"),
+            "the row is the held continuation, not a head, got {:?}",
+            rows[0]
+        );
+        assert!(
+            frame.peek_title.contains("(paused"),
+            "the pane reads paused, got {:?}",
+            frame.peek_title
+        );
+        let borders: Vec<&str> = frame
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .filter(|half| half.table == TableTag::Peek)
+            .map(|half| half.text.as_str())
+            .collect();
+        assert!(
+            borders.iter().any(|text| text.contains("1 below")),
+            "the held window counts the row below, got {borders:?}"
+        );
+    }
+
+    /// Ticket 1969: the real collapsed form has no body budget at
+    /// all (no underline), and the starved row still shows the held
+    /// entry, never the newest. The `visible == 1` case above keeps
+    /// its underline; here the pane draws title, one row, border.
+    #[test]
+    fn home_peek_paused_starved_row_holds_its_place() {
+        let doc = fixture_doc();
+        let (peek, head) = wrapping_peek(false);
+        let body_len = peek.len() - 1;
+        let scroll = body_len - 2;
+        let home_state = HomeState {
+            focus: Pane::Agents,
+            ..HomeState::default()
+        };
+        let frame = home_frame_with_scroll(
+            &home_state,
+            Some(&doc),
+            None,
+            3,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            26,
+            false,
+            &peek,
+            head,
+            scroll,
+            false,
+            "",
+            true,
+        );
+        assert_eq!(
+            frame.peek_visible, 0,
+            "no body budget is left, got {}",
+            frame.peek_visible
+        );
+        let rows = table_rows(&frame, TableTag::Peek);
+        assert_eq!(
+            rows.len(),
+            1,
+            "the starved pane shows one row, got {rows:?}"
+        );
+        assert!(
+            !rows[0].contains("19:40"),
+            "the row is the held continuation, not a head, got {:?}",
+            rows[0]
+        );
+        assert!(
+            frame.peek_title.contains("(paused"),
+            "the pane reads paused, got {:?}",
+            frame.peek_title
+        );
+        let has_underline = frame
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .any(|half| half.table == TableTag::Peek && half.role == LineRole::Rule);
+        assert!(
+            !has_underline,
+            "a starved pane draws no underline, only title, row, border"
+        );
+        let borders: Vec<&str> = frame
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .filter(|half| half.table == TableTag::Peek)
+            .map(|half| half.text.as_str())
+            .collect();
+        assert!(
+            borders.iter().any(|text| text.contains("1 below")),
+            "the held window counts the row below, got {borders:?}"
+        );
     }
 
     fn state_on_agents() -> HomeState {
@@ -6188,6 +6341,7 @@ mod tests {
             &peek,
             None,
             peek_scroll,
+            true,
             "",
             true,
         );
@@ -6457,6 +6611,7 @@ mod tests {
                             &[],
                             None,
                             0,
+                            true,
                             "",
                             true,
                         );
@@ -8391,6 +8546,7 @@ mod tests {
                         &peek,
                         None,
                         scroll,
+                        true,
                         "",
                         true,
                     )
@@ -8502,6 +8658,7 @@ mod tests {
                 &peek,
                 None,
                 scroll,
+                true,
                 "",
                 true,
             )
@@ -8556,6 +8713,7 @@ mod tests {
             &peek,
             None,
             usize::MAX,
+            true,
             "",
             true,
         );
@@ -8616,6 +8774,7 @@ mod tests {
                 &peek,
                 None,
                 0,
+                true,
                 "",
                 true,
             );

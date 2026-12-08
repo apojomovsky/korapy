@@ -2832,6 +2832,7 @@ fn home_peek_numbers(app: &App) -> HomePeekNumbers {
         &peek,
         peek_head,
         app.peek.scroll,
+        app.peek.following,
         &app.search.query,
         coloured,
     )
@@ -2863,7 +2864,14 @@ fn restick_drawn(app: &mut App, numbers: &HomePeekNumbers) {
         visible: numbers.visible,
     };
     app.peek.drawn = app.peek.doc.as_ref().and_then(|doc| {
-        peek::anchor_after_scroll(doc, numbers.width, app.ascii, app.peek.fresh, &window)
+        peek::anchor_after_scroll(
+            doc,
+            numbers.width,
+            app.ascii,
+            app.peek.fresh,
+            &window,
+            app.peek.following,
+        )
     });
 }
 
@@ -8644,6 +8652,7 @@ mod tests {
             &peek,
             head,
             app.peek.scroll,
+            app.peek.following,
             "",
             app.coloured(),
         );
@@ -9322,6 +9331,7 @@ mod tests {
                     &peek,
                     peek_head,
                     app.peek.scroll,
+                    app.peek.following,
                     "",
                     app.coloured(),
                 );
