@@ -72,6 +72,15 @@ def strip_full_line_comments(text):
     return re.sub(r"(?m)^[ \t]*//[^\n]*", "", text)
 
 
+def storage_remainder(text):
+    # Single resolver for the storage catch-all's strip-then-check
+    # sequence: full-line comments first, then the allowed
+    # get/set/remove calls. The guard and its pin both route through
+    # here, so a later inline broad strip cannot bypass the pin.
+    code = strip_full_line_comments(text)
+    return re.sub(r"localStorage\.(?:getItem|setItem|removeItem)\(", "", code)
+
+
 # One resolver for "no inline style attribute": CSP style-src 'self'
 # silently drops style=, and HTML allows whitespace around the "="
 # in any case, so a plain "style=" substring check misses variants.
@@ -428,8 +437,10 @@ class NextSourceDiscipline(unittest.TestCase):
             self.assertNotIn("sessionStorage", text, name)
             self.assertIsNone(re.search(r"\.clear\s*\(", text), name)
             self.assertIsNone(re.search(r"localStorage\s*\[", text), name)
-            code = strip_full_line_comments(text)
-            code = re.sub(r"localStorage\.(?:getItem|setItem|removeItem)\(", "", code)
+            # Keep routing through storage_remainder: an inline broad
+            # "//..." strip here would hide a same-line "http://..."
+            # localStorage use that the pin below keeps visible.
+            code = storage_remainder(text)
             self.assertNotIn("localStorage", code, name)
         self.assertEqual(found, {"korapy.theme"})
         self.assertEqual(
@@ -441,16 +452,22 @@ class NextSourceDiscipline(unittest.TestCase):
         )
 
     def test_storage_strip_keeps_same_line_url_use(self):
-        # The storage catch-all strips only full-line comments: the
-        # theme.js prose line goes, but a "//" inside a string
-        # literal ("http://...") must not hide a same-line
-        # localStorage use. Without this pin, reverting the strip to
-        # the broad "//..." pattern keeps the suite green on current
-        # sources while hiding such a line.
+        # The storage catch-all runs the guard's full strip-then-check
+        # sequence (not the strip helper alone): the theme.js prose
+        # line goes, an allowed same-line "http://..." getItem use is
+        # blanked as allowed, but a same-line "http://..." use outside
+        # the allowed calls must survive so the guard flags it. A
+        # broad "//..." strip would hide that third line, so without
+        # this pin a later inline broad strip at the guard keeps the
+        # suite green on current sources while hiding such a line.
         prose = '//   localStorage key "korapy.theme".\n'
-        self.assertNotIn("localStorage", strip_full_line_comments(prose))
-        tricky = 'const u = "http://example.com/x"; window.localStorage.getItem("k");\n'
-        self.assertIn("localStorage", strip_full_line_comments(tricky))
+        self.assertNotIn("localStorage", storage_remainder(prose))
+        allowed = 'const u = "http://example.com/x"; window.localStorage.getItem("k");\n'
+        self.assertNotIn("localStorage", storage_remainder(allowed))
+        tricky = 'const u = "http://example.com/x"; window.localStorage.length;\n'
+        self.assertIn("localStorage", storage_remainder(tricky))
+        # The line is tricky because the old broad strip hides it.
+        self.assertNotIn("localStorage", re.sub(r"//[^\n]*", "", tricky))
 
     def test_no_external_references_in_next_html_or_css(self):
         for name in ("index.html", "tokens.css", "components.css"):
