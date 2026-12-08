@@ -660,6 +660,22 @@ States and who moves them:
   when the worker's unit or registry entry is still usable, else a
   fresh `fix` start on the same ticket and branch. Fix rounds count
   against the restart budget below.
+- Pull request with no checks: GitHub runs no workflows on a pull it
+  cannot merge cleanly, so the pull shows no check runs at all and the
+  loop would otherwise wait on pending CI forever. When the open pull
+  has had zero checks for the `drive.no_checks_grace_s` grace period
+  (default in [`configuration.md`](configuration.md)) and its merge
+  state is `dirty`, `behind` or `unknown`, the loop resumes the
+  ticket's live worker through the existing resume seam with a merge
+  note: merge the base branch (never rebase a pushed branch), resolve
+  conflicts keeping both sides' intent, run the checks, push, finish.
+  The age reads from the head's last update, so a new head resets the
+  grace period, and `0` disables the repair. The repair shares the
+  worker-resume budget and backoff (`drive.worker_resume_max`,
+  `drive.worker_resume_backoff_s`): a ticket inside the backoff window
+  or past its budget is refused without launching, a refused resume
+  (capacity, share, backoff, budget) is never recorded, and a ticket
+  the pass already launched is never resumed twice.
 - Approved with only lows: the ticket is merge-ready and the loop
   launches nothing. The lows stay in the review record for the
   coordinator (or a future merge verb) to file as issues; no fix
