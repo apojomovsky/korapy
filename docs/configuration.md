@@ -442,7 +442,7 @@ what it means. Do not edit this table by hand.
 | `drive.max_starts_per_day` | `50` | fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes) |
 | `drive.no_checks_grace_s` | `1200` | seconds a pull request with no check runs at all waits before the loop resumes its worker to merge the base branch (0 disables the repair) |
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
-| `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed) |
+| `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed; the no-checks repair shares what the listing leaves) |
 | `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
 | `drive.sync_order` | `0` | this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order) |
 | `drive.worker_resume_backoff_s` | `600` | seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead) |
