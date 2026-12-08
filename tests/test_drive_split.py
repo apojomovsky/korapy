@@ -197,6 +197,7 @@ class DriveSplitTest(unittest.TestCase):
             "import korapy.syncli as s\ns._git()\n",
             "from korapy import syncli as s\ngetattr(s, '_git')\n",
             "from korapy import syncli\nsyncli._git()\n",
+            "from korapy.syncli import git\nsyncli._git()\n",
         )
         for source in cases:
             with self.subTest(source=source.splitlines()[0]):
@@ -207,7 +208,7 @@ class DriveSplitTest(unittest.TestCase):
                 finally:
                     Path(tmp.name).unlink()
 
-    def test_private_drive_uses_flags_a_subpackage_path(self):
+    def test_private_drive_uses_takes_a_path(self):
         source = "from korapy import drive as d\nd._hidden()\n"
         with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
             tmp.write(source)
