@@ -69,6 +69,11 @@ FRESH_KINDS = ("start", "research")
 #: are ordered before fresh starts in the pass.
 WAITING_KINDS = ("resume", "fix", "review")
 
+#: Every dispatch kind: fresh starts plus the in-flight work that may use
+#: the reserve. The one tuple of valid kinds; the launch gate validates
+#: against it.
+KINDS = FRESH_KINDS + WAITING_KINDS
+
 
 def check_reserve(value):
     """`value` as usable reserved slots, else a LimitsError naming it.
@@ -134,7 +139,7 @@ class Limits:
     repo_cap: int = DEFAULT_REPO_CAP
     #: Agent slots held back from fresh starts for resumes and reviews.
     #: Zero admits like before.
-    reserve: int = 0
+    reserve: int = DEFAULT_RESERVE_FOR_RESUMES
 
 
 @dataclass(frozen=True)
@@ -344,13 +349,20 @@ def validate_limits(limits):
 
     Floors summing above the total promise slots that do not exist; a
     floor above its ceiling admits nothing; a negative number is never a
-    cap. Each message names the offending numbers.
+    cap. A reserve above the total wedges every fresh start shut with no
+    signal, so it refuses like any other unusable number. Each message
+    names the offending numbers.
     """
     if limits.total < 0:
         raise LimitsError(f"admission.total_cap {limits.total} must be zero or more")
     if limits.repo_cap < 0:
         raise LimitsError(f"admission.repo_cap {limits.repo_cap} must be zero or more")
     check_reserve(limits.reserve)
+    if limits.reserve > limits.total:
+        raise LimitsError(
+            f"admission.reserve_for_resumes {limits.reserve} holds back more "
+            f"than admission.total_cap {limits.total}: no fresh start could be admitted"
+        )
     floors = 0
     for name in sorted(limits.projects):
         floor, ceiling = bounds(limits.projects[name])

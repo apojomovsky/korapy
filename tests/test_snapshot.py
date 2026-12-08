@@ -80,10 +80,11 @@ def quota_view():
     }
 
 
-def config(total_cap=4, repo_cap=1, count=True):
+def config(total_cap=4, repo_cap=1, count=True, reserve=1):
     return {
         "admission.total_cap": total_cap,
         "admission.repo_cap": repo_cap,
+        "admission.reserve_for_resumes": reserve,
         "registry.count_toward_cap": count,
     }
 
@@ -121,6 +122,7 @@ def resolved_settings(**extra):
     values = {
         "admission.total_cap": 4,
         "admission.repo_cap": 1,
+        "admission.reserve_for_resumes": 1,
         "agents.unit_prefix": "korapy-agent-",
         "registry.count_toward_cap": True,
         "registry.stale_s": 600,

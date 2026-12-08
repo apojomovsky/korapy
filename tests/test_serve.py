@@ -1173,6 +1173,7 @@ class CollectWiring(unittest.TestCase):
             {
                 "admission.total_cap": 4,
                 "admission.repo_cap": 1,
+                "admission.reserve_for_resumes": 1,
                 "registry.count_toward_cap": True,
             },
         )
