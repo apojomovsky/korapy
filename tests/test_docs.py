@@ -271,18 +271,16 @@ def plain_bullet_names_the_prints(bullet, prints):
     return all(print in bullet for print in prints)
 
 
-BULLET_PRINT_RE = re.compile(r"`([a-z]+(?: <[^`>]+>)?)`")
-
-
 def bullet_prints(bullet):
-    """Every print-like backticked token a `--plain` bullet names.
+    """Every backticked token a `--plain` bullet names, shape-agnostically.
 
-    Prints read as a bare word with an optional `<arg>` qualifier
-    (`agents`, `log <ref>`), which is the shape the Usage brackets
-    own; resolving the bullet's set the same way keeps a bullet
-    print the Usage lines lack from leaving the reference green.
+    The `--plain` bullets carry no other backticked tokens, so the
+    whole bullet's span set is the print set; resolving it without a
+    token-shape filter keeps a bullet-only print outside `[a-z]`
+    (`diff2`, `my-print`) from leaving the exact pin green the way
+    the old `[a-z]` enumerator did.
     """
-    return {f"`{match}`" for match in BULLET_PRINT_RE.findall(bullet)}
+    return {f"`{span.strip()}`" for span in SPAN_RE.findall(bullet) if span.strip()}
 
 
 def tui_help_plain_prints():
@@ -310,6 +308,64 @@ def startup_plain_names_the_prints(paragraph):
     scanning only the flags reference learns every print that exists.
     """
     return "(Home," in paragraph and all(print in paragraph for print in tui_plain_prints())
+
+
+def startup_print_list(paragraph):
+    """The `(Home, ...)` print list of the Startup-flags paragraph.
+
+    That parenthetical is the paragraph's print list (bare `--plain`
+    prints Home, which is no positional): it carries no other
+    backticked tokens, so its span set is the paragraph's print set.
+    """
+    match = re.search(r"\(Home,[^)]*\)", paragraph)
+    assert match is not None, "no (Home, ...) print list in the Startup paragraph"
+    return match.group(0)
+
+
+def startup_prints(paragraph):
+    """Every backticked print the Startup-flags print list names.
+
+    Shape-agnostic like `bullet_prints`: the list carries only
+    prints, so its whole span set is the set to pin exactly to the
+    Usage prints, keeping a list-only extra print from staying green
+    the way the one-direction `startup_plain_names_the_prints` did.
+    """
+    return {
+        f"`{span.strip()}`"
+        for span in SPAN_RE.findall(startup_print_list(paragraph))
+        if span.strip()
+    }
+
+
+def plain_sentence_print_list(section):
+    """The `(the Agents table ...)` print list of the flags-area sentence.
+
+    That parenthetical is the flags-area `--plain` sentence's print
+    list: it carries no other backticked tokens, so its span set is
+    the sentence's print set. It is resolved inside the flags-area
+    block (up to `Startup flags:`) so the Startup list never answers
+    for it.
+    """
+    start = section.index("`--plain` (or a non-tty stdout)")
+    sentence = section[start : section.index("Startup flags:", start)]
+    match = re.search(r"\(the Agents table[^)]*\)", sentence)
+    assert match is not None, "no (the Agents table ...) print list in the plain sentence"
+    return match.group(0)
+
+
+def plain_sentence_prints(section):
+    """Every backticked print the flags-area sentence list names.
+
+    Shape-agnostic like `bullet_prints`: the list carries only
+    prints, so its whole span set is the set to pin exactly to the
+    Usage prints, keeping a list-only extra print from staying green
+    the way the one-direction `plain_sentence_names_the_prints` did.
+    """
+    return {
+        f"`{span.strip()}`"
+        for span in SPAN_RE.findall(plain_sentence_print_list(section))
+        if span.strip()
+    }
 
 
 def flags_sentence(section):
@@ -1220,6 +1276,65 @@ class TuiReference(unittest.TestCase):
         """The ticket's failing scenario: a `--help` print Usage lacks."""
         bullet = tui_help_plain_bullet()
         self.assertNotEqual(bullet_prints(bullet + " `peek <id>`"), set(tui_help_plain_prints()))
+
+    def test_bullet_prints_sees_a_non_lowercase_extra_token(self):
+        # Ticket 2110 (a review low from #2076): the bullet-side
+        # enumerator accepted only `[a-z]`, so a bullet-only print
+        # outside that shape stayed invisible to the exact pin.
+        self.assertEqual(bullet_prints("x `diff2` y"), {"`diff2`"})
+        self.assertEqual(bullet_prints("x `my-print` y"), {"`my-print`"})
+
+    def test_readme_plain_bullet_with_a_non_lowercase_extra_print_disagrees(self):
+        """The ticket's failing scenario: a bullet print outside `[a-z]`."""
+        bullet = tui_readme_plain_bullet()
+        self.assertNotEqual(bullet_prints(bullet + " `diff2`"), set(tui_plain_prints()))
+
+    def test_help_plain_bullet_with_a_non_lowercase_extra_print_disagrees(self):
+        """The ticket's failing scenario: a `--help` print outside `[a-z]`."""
+        bullet = tui_help_plain_bullet()
+        self.assertNotEqual(bullet_prints(bullet + " `diff2`"), set(tui_help_plain_prints()))
+
+    def test_startup_paragraph_names_exactly_the_usage_prints(self):
+        # Ticket 2110 (a review low from #2076): the Startup pin read
+        # only from Usage to the paragraph, so a paragraph print the
+        # Usage bracket lacks stayed green. The `(Home, ...)` list must
+        # name exactly the Usage set: every print, and nothing else.
+        self.assertEqual(startup_prints(self.startup_paragraph()), set(tui_plain_prints()))
+
+    def test_startup_paragraph_with_an_extra_print_disagrees(self):
+        """The ticket's failing scenario: a Startup print Usage lacks."""
+        paragraph = self.startup_paragraph()
+        extra = paragraph.replace("`choices <ref>`)", "`choices <ref>` `peek <id>`)")
+        self.assertIn("`peek <id>`", extra)
+        self.assertNotEqual(startup_prints(extra), set(tui_plain_prints()))
+
+    def test_startup_paragraph_with_a_non_lowercase_extra_print_disagrees(self):
+        """The ticket's failing scenario: a Startup print outside `[a-z]`."""
+        paragraph = self.startup_paragraph()
+        extra = paragraph.replace("`choices <ref>`)", "`choices <ref>` `diff2`)")
+        self.assertIn("`diff2`", extra)
+        self.assertNotEqual(startup_prints(extra), set(tui_plain_prints()))
+
+    def test_plain_sentence_names_exactly_the_usage_prints(self):
+        # Ticket 2110 (a review low from #2076): the flags-area pin
+        # read only from Usage to the sentence, so a sentence print
+        # the Usage bracket lacks stayed green. Its print list must
+        # name exactly the Usage set: every print, and nothing else.
+        self.assertEqual(plain_sentence_prints(self.section()), set(tui_plain_prints()))
+
+    def test_plain_sentence_with_an_extra_print_disagrees(self):
+        """The ticket's failing scenario: a sentence print Usage lacks."""
+        section = self.section()
+        extra = section.replace("`choices <ref>`)", "`choices <ref>` `peek <id>`)")
+        self.assertIn("`peek <id>`", extra)
+        self.assertNotEqual(plain_sentence_prints(extra), set(tui_plain_prints()))
+
+    def test_plain_sentence_with_a_non_lowercase_extra_print_disagrees(self):
+        """The ticket's failing scenario: a sentence print outside `[a-z]`."""
+        section = self.section()
+        extra = section.replace("`choices <ref>`)", "`choices <ref>` `diff2`)")
+        self.assertIn("`diff2`", extra)
+        self.assertNotEqual(plain_sentence_prints(extra), set(tui_plain_prints()))
 
     def test_startup_paragraph_without_the_print_list_stales(self):
         """The ticket's failing scenario: the bare Home-only sentence."""
