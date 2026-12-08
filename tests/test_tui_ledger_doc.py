@@ -387,6 +387,19 @@ class LedgerDocContent(unittest.TestCase):
         self.assertIn("starts today", joined)
         self.assertIn("in review", joined)
 
+    def test_the_down_state_names_the_compact_age(self):
+        """Low 2058: the down title names the compact age, never `N ago`.
+
+        The screen renders `down_line(compact_age(..))` (`40s`, `4m`,
+        `never`), with no `ago` suffix; the doc drifted to `showing
+        data from N ago` at its three down-state sites. Pin the stale
+        placeholder absent and the compact shape present at all three
+        sites, so a reword fails here instead of sending a reader at
+        a suffix the screen never prints.
+        """
+        self.assertNotIn("showing data from N ago", self.flat)
+        self.assertEqual(self.flat.count("showing data from 40s."), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
