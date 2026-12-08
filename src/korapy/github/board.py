@@ -1623,11 +1623,14 @@ def _write_error(err) -> iface.TrackerError:
     tracker answered and refused raises ``TrackerRejected`` naming the
     error entries, so callers report rejected, never unreachable; a
     failure with no answer behind it fails closed as ``TrackerError``.
-    The classifier reads the text only, like the label adapter's and
-    every sibling read path: an ``unavailable`` kind without
-    rate-limit wording (a timeout, a missing binary, a pacing
-    give-up) fails closed as unreachable instead of halting the pass
-    as a rate-limit outage.
+    The classifier reads the text only, like the label adapter's:
+    an ``unavailable`` kind without rate-limit wording (a timeout, a
+    missing binary, a pacing give-up) fails closed as unreachable for
+    the one card instead of halting the pass as a rate-limit outage.
+    This diverges from the sibling read paths on purpose: they halt
+    on the kind too, so a pacing give-up mid-status-pass fails each
+    remaining card individually here, and only the next read-path
+    scan re-halts the loop.
     """
     text = str(err) or repr(err)
     if gh.is_rate_limited(text):
