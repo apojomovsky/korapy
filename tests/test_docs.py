@@ -24,6 +24,7 @@ CONFIGURATION = Path(__file__).resolve().parent.parent / "docs" / "configuration
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 DOCS_INDEX = DOCS_DIR / "README.md"
 DISPATCH_LOOP = Path(__file__).resolve().parent.parent / "docs" / "04-dispatch-loop.md"
+FOCUS = Path(__file__).resolve().parent.parent / "docs" / "32-focus-and-critical-path.md"
 GUIDE = Path(__file__).resolve().parent.parent / "docs" / "guide.md"
 RELEASES = Path(__file__).resolve().parent.parent / "docs" / "30-releases.md"
 README = Path(__file__).resolve().parent.parent / "README.md"
@@ -213,6 +214,40 @@ def exit_codes_mentioned(text):
             elif seen_exit:
                 found.append(int(match.group(2)))
     return found
+
+
+def focus_flat():
+    """The focus design doc as one line: newlines collapse to one space."""
+    return " ".join(FOCUS.read_text(encoding="utf-8").split())
+
+
+def set_vs_clear_sentence(flat):
+    """The T1 set-vs-clear sentence, sliced out to pin it whole."""
+    start = flat.index("set-vs-clear on the same slot")
+    end = flat.index("clear-all against", start)
+    return flat[start:end]
+
+
+def clear_all_sentence(flat):
+    """The T1 clear-all sentence, sliced out to pin it whole."""
+    start = flat.index("clear-all against a concurrent set")
+    end = flat.index("a half-written file never reads", start)
+    return flat[start:end]
+
+
+def set_vs_clear_states_start(sentence):
+    """Whether the set-vs-clear sentence states the start state it needs."""
+    return "from a slot holding a record" in sentence and "both lines in the logbook" in sentence
+
+
+def clear_all_pins_the_raced_slot(sentence):
+    """Whether the clear-all sentence names the raced slot per outcome."""
+    return (
+        "against a concurrent set on secondary" in sentence
+        and "between the two per-slot clears converging cleared on secondary" in sentence
+        and "set after both clears converging set on secondary" in sentence
+        and "while primary stays cleared" in sentence
+    )
 
 
 def tui_plain_prints():
@@ -855,6 +890,59 @@ class DayCapCountsFreshStarts(unittest.TestCase):
         self.assertNotEqual(start, -1)
         self.assertNotEqual(end, -1)
         self.assertNotIn("daily start cap", flat[start:end])
+
+
+class FocusT1ClearPins(unittest.TestCase):
+    """The focus doc T1 clear cases pin their start state and raced slot.
+
+    Ticket 1752 (review lows from #1565): the T1 set-vs-clear case
+    states its start state ("from a slot holding a record") so both
+    orders yield two logbook lines without contradicting the
+    no-op-clear rule, and the clear-all case names the raced slot
+    (`secondary`) with one outcome per interleaving while primary
+    stays cleared, agreeing with the section 1 primary-then-secondary
+    clear order. Each wording is load-bearing: drop the start state
+    and the "both lines" claim contradicts the no-op rule; drop the
+    raced slot and the clear-wins path goes unexercised.
+    """
+
+    def test_set_vs_clear_states_its_start_state(self):
+        sentence = set_vs_clear_sentence(focus_flat())
+        self.assertTrue(set_vs_clear_states_start(sentence))
+        self.assertIn("set then clear reads null", sentence)
+        self.assertIn("clear then set reads the set", sentence)
+
+    def test_no_op_clear_rule_still_present(self):
+        flat = focus_flat()
+        self.assertIn("clearing an already-empty slot writes no line", flat)
+
+    def test_set_vs_clear_without_start_state_stales(self):
+        """The ticket's failing scenario: the start state drops out."""
+        sentence = set_vs_clear_sentence(focus_flat())
+        stale = sentence.replace("from a slot holding a record", "")
+        self.assertFalse(set_vs_clear_states_start(stale))
+
+    def test_clear_all_pins_the_raced_slot_per_outcome(self):
+        sentence = clear_all_sentence(focus_flat())
+        self.assertTrue(clear_all_pins_the_raced_slot(sentence))
+
+    def test_between_clears_agrees_with_the_clear_order(self):
+        flat = focus_flat()
+        self.assertIn("`clear --slot all` clears primary then secondary", flat)
+        sentence = clear_all_sentence(flat)
+        self.assertIn("converging cleared on secondary", sentence)
+
+    def test_clear_all_without_raced_slot_stales(self):
+        """The ticket's failing scenario: the raced slot drops out."""
+        sentence = clear_all_sentence(focus_flat())
+        stale = sentence.replace("on secondary", "")
+        self.assertFalse(clear_all_pins_the_raced_slot(stale))
+
+    def test_clear_all_without_between_outcome_stales(self):
+        """The ticket's failing scenario: one interleaving outcome drops."""
+        sentence = clear_all_sentence(focus_flat())
+        stale = sentence.replace("converging cleared on secondary", "")
+        self.assertFalse(clear_all_pins_the_raced_slot(stale))
 
 
 class MergedListingBound(unittest.TestCase):
