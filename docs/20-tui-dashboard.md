@@ -526,7 +526,7 @@ else refuses in words (`cannot answer from here (exit N:
 <reason>): open the ticket`, carrying the failed send's exit code
 and first error line, `y` on the rows copying the URL). A live
 read older than the answer bound refuses with its age as a noun
-(`not answering: data is 28 d old, refetch first`), never with
+(`not answering: data is 28d old, refetch first`), never with
 `ago`. A test pins this allowlist: the two
 binaries (`tmux`, `korapy`) with their exact argv forms, and no
 other spawn, exist in `tui/src`.

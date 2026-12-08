@@ -910,6 +910,12 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
     let keys = if pop.kind == popup::PopupKind::Agent {
         "Enter open agent  y yank  Esc back  q close  ? help".to_string()
     } else if pop.kind == popup::PopupKind::Decision {
+        // Off the Summary tab the rows choose, discuss and answer
+        // nowhere: only the keys that act there read, so the Log
+        // and Peek tabs name no dead row pair.
+        if pop.tab != popup::PopupTab::Summary {
+            return (title, tabs, "y yank  Esc back  q close  ? help".to_string());
+        }
         match &pop.answer_mode {
             popup::AnswerMode::Confirm { .. } => {
                 if sending {
@@ -1640,10 +1646,15 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                 } else {
                     match &pop.answer_mode {
                         popup::AnswerMode::Confirm { number, note } => {
-                            pinned.push(words::answer_confirm_line(
+                            // The fitted line shortens the repo
+                            // prefix first, never the option number,
+                            // so a narrow box still names the send.
+                            pinned.push(popup::fit_answer_confirm_line(
                                 &reference,
                                 *number,
                                 note.as_deref(),
+                                ascii,
+                                answer_row_max(term_w),
                             ));
                         }
                         popup::AnswerMode::ConfirmTyped { discuss } => {
@@ -6097,6 +6108,34 @@ mod tests {
         assert_eq!(risky, "Esc back");
     }
 
+    /// Off the Summary tab a Decision shows only the keys that act
+    /// there: the rows choose, discuss and answer nowhere else, so
+    /// the Log and Peek tabs name no `Enter choose`, `d discuss`
+    /// or `o answer` pair.
+    #[test]
+    fn popup_chrome_off_summary_names_only_live_keys() {
+        for keys in [&["Tab"][..], &["Tab", "Tab"][..]] {
+            let chrome = chrome_keys_for(keys);
+            for dead in ["Enter choose", "d discuss", "o answer"] {
+                assert!(
+                    !chrome.contains(dead),
+                    "no dead {dead:?} on {keys:?}, got {chrome:?}"
+                );
+            }
+            for live in ["y yank", "Esc back", "q close", "? help"] {
+                assert!(
+                    chrome.contains(live),
+                    "the {live:?} key still acts on {keys:?}, got {chrome:?}"
+                );
+            }
+        }
+        let summary = chrome_keys_for(&[]);
+        assert!(
+            summary.contains("Enter choose"),
+            "the Summary rows still choose, got {summary:?}"
+        );
+    }
+
     /// While a post is in flight the pinned line reads as sending,
     /// not as the stale confirm line: no dead `Enter send` hint
     /// survives under the rows.
@@ -6145,7 +6184,7 @@ mod tests {
                     "recommended",
                     "d) Discuss it",
                     "o) My own answer",
-                    "Answer repo-a#38 with option 1? Enter send, m note",
+                    "with option 1? Enter send, m note",
                     "Enter send  m note  Esc back",
                 ],
             );
@@ -6281,6 +6320,18 @@ mod tests {
                 "44x16 {keys:?} keeps the watcher, got:\n{out}"
             );
         }
+    }
+
+    /// The narrow confirm line keeps the option number: at 44x16
+    /// the fitted repo prefix shortens instead of cutting before
+    /// the option the send carries.
+    #[test]
+    fn tiny_confirm_keeps_the_option_number() {
+        let out = answer_buffer(44, 16, &["1"], false);
+        assert!(
+            out.contains("with option 1"),
+            "44x16 keeps the option number, got:\n{out}"
+        );
     }
 
     /// The risky screen names no dead keys: `y` stays quiet on an

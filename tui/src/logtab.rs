@@ -1368,7 +1368,9 @@ pub fn header_lines(facts: &TicketFacts, _now: f64, age_s: u64) -> Vec<String> {
 
 /// The header from a timeline document. The filed age reads the
 /// timeline's own filed step, never the snapshot's stage-entry
-/// stamp, so the two sources never disagree on the clock.
+/// stamp, so the two sources never disagree on the clock. The age
+/// reads the compact words (`3d`), never the running column's
+/// zero-padded shape (`3d00`).
 pub fn timeline_header_lines(
     doc: &crate::model::TimelineDoc,
     project: &str,
@@ -1394,8 +1396,9 @@ pub fn timeline_header_lines(
         .iter()
         .find(|row| row.step == "filed")
         .and_then(|row| row.at);
-    let filed = match filed_at {
-        Some(at) => crate::agents_view::format_running(Some(at), Some(now)),
+    let filed = match filed_at.and_then(|at| crate::agents_view::running_secs(Some(at), Some(now)))
+    {
+        Some(secs) => crate::words::compact_age(secs),
         None => "?".to_string(),
     };
     meta.push_str(&format!("  filed {filed} ago"));
@@ -1912,6 +1915,38 @@ mod tests {
         assert_eq!(now.id, "merged");
         assert!(now_line(&steps).contains("Merged"));
         assert_single_current(&steps);
+    }
+
+    /// The timeline header files the age in the compact words,
+    /// never the running column's zero-padded shape: three days
+    /// reads `filed 3d ago`, not `filed 3d00 ago`.
+    #[test]
+    fn timeline_header_files_the_age_in_days_compactly() {
+        let now = 1_794_091_436.0;
+        let doc = crate::model::TimelineDoc {
+            schema: 1,
+            ref_: "repo-a#42".to_string(),
+            title: "Review the dashboard patch".to_string(),
+            as_of: now,
+            steps: vec![timeline_step(
+                "filed",
+                "done",
+                "open",
+                Some(now - 3.0 * 86_400.0),
+                None,
+            )],
+            events: vec![],
+            truncated: false,
+        };
+        let header = timeline_header_lines(&doc, "proj-a", Some(1), None, now, 3);
+        assert!(
+            header.iter().any(|line| line.contains("filed 3d ago")),
+            "the filed age reads compact, got {header:?}"
+        );
+        assert!(
+            !header.iter().any(|line| line.contains("3d00")),
+            "no zero-padded running word survives, got {header:?}"
+        );
     }
 
     #[test]

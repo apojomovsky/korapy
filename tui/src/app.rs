@@ -1752,7 +1752,7 @@ pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
     let refusal = popup::answer_guard(app.is_saved, age_s, down, age_s)?;
     let sentence = match &refusal {
         popup::AnswerRefusal::Saved { age_s } => words::answer_refused_saved(*age_s),
-        popup::AnswerRefusal::Down { age_s } => words::answer_refused_down(&words::age_old(*age_s)),
+        popup::AnswerRefusal::Down { age_s } => words::answer_refused_down(*age_s),
         popup::AnswerRefusal::Stale { age_s } => words::answer_refused_stale(*age_s),
     };
     Some((refusal, sentence))
@@ -5289,7 +5289,7 @@ mod tests {
                 );
             } else {
                 assert!(
-                    toast.contains("server down") && toast.contains("60 s ago"),
+                    toast.contains("server down") && toast.contains("1m"),
                     "down refusal names why and when, got {toast:?}"
                 );
             }
