@@ -539,7 +539,8 @@ def run_no_checks_repair(
     `skip_keys` holds `(repo, number)` pairs this pass already launched;
     they are skipped before any forge read, so a ticket the claim path
     resumed is never resumed twice. `forge_max_calls` (None spends
-    uncapped) caps the forge reads for the pass: the launching pass
+    uncapped; any non-int spends nothing) caps the forge reads for
+    the pass: the launching pass
     threads what is left of its `drive.pulls_max_calls` budget, so the
     repair never spends outside the rendered pulls accounting. Returns
     `{"resumed": [...], "refused": [...], "forge_calls": N,
@@ -558,12 +559,12 @@ def run_no_checks_repair(
     refused: list = []
     calls = 0
     limited = False
-    if isinstance(forge_max_calls, bool):
+    if forge_max_calls is None:
         cap = None
-    elif isinstance(forge_max_calls, int):
-        cap = max(0, forge_max_calls)
+    elif isinstance(forge_max_calls, bool) or not isinstance(forge_max_calls, int):
+        cap = 0
     else:
-        cap = None
+        cap = max(0, forge_max_calls)
     resume_max = worker_resume_max if worker_resume_max is not None else DEFAULT_WORKER_RESUME_MAX
     resume_backoff = (
         worker_resume_backoff_s
@@ -11790,8 +11791,8 @@ def _launching_pass_body(
         )
         # The repair shares the pass's pulls budget: what the listing
         # already spent leaves this many reads, resolved through the
-        # same `_pulls_budget` helper the gate uses, so the repair never
-        # spends outside the rendered pulls accounting.
+        # `_pulls_budget` helper, so the repair never spends outside
+        # the rendered pulls accounting.
         no_checks_budget = max(0, sync._pulls_budget(pulls_max_calls) - pulls_calls)
         no_checks_outcome = run_no_checks_repair(
             rows_by_key=no_checks_rows,
