@@ -65,6 +65,13 @@ SAYS_WIDTH = runtime_tail.SAYS_WIDTH
 #: reads like every other hidden-lines marker.
 MAX_ENTRY_BODY = 10
 
+#: Rows one served default peek document keeps at most at the seam:
+#: every kept entry reads head plus count at most, and the newest
+#: multi-row entry alone keeps its bounded body too, so `MAX_ENTRIES`
+#: entries never read past this. The serve layer clamps any larger
+#: default document to it, whichever reader answered.
+MAX_DEFAULT_ROWS = MAX_ENTRIES * 2 + MAX_ENTRY_BODY
+
 #: Characters one peek timestamp keeps at most: an ISO stamp with an
 #: offset is far shorter, so anything longer is a corrupt stamp.
 STAMP_WIDTH = 64
