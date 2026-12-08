@@ -22,7 +22,7 @@ import unittest
 from importlib import resources
 
 from korapy import serve, webui
-from tests.test_web_next import js_body
+from tests.test_web_next import STYLE_ATTR, js_body
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
@@ -136,7 +136,10 @@ class NextAgentSourceDiscipline(unittest.TestCase):
     def test_no_inline_style_vector(self):
         text = next_text("agent.js")
         self.assertNotIn(".style", text)
-        self.assertNotIn("style=", text)
+        # The shared STYLE_ATTR resolver: a plain "style=" substring
+        # misses `style =` and `STYLE=` variants the next guard trips
+        # on, so this guard routes through the same fact.
+        self.assertIsNone(STYLE_ATTR.search(text), "no inline style attribute in agent.js")
 
     def test_peek_cadence_has_a_single_resolver(self):
         agent = next_text("agent.js")

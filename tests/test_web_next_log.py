@@ -24,6 +24,7 @@ import unittest
 
 from korapy import serve
 from tests.test_serve import FakeBuilder, healthy_doc
+from tests.test_web_next import STYLE_ATTR
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
@@ -335,7 +336,10 @@ class LogViewSources(unittest.TestCase):
         app = self.app()
         self.assertNotIn("innerHTML", app)
         self.assertNotIn(".style", app)
-        self.assertNotIn("style=", app)
+        # The shared STYLE_ATTR resolver: a plain "style=" substring
+        # misses `style =` and `STYLE=` variants the next guard trips
+        # on, so this guard routes through the same fact.
+        self.assertIsNone(STYLE_ATTR.search(app), "no inline style attribute in app.js")
 
 
 if __name__ == "__main__":
