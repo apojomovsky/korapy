@@ -29,6 +29,7 @@ from importlib import resources
 from pathlib import Path
 
 from korapy import serve
+from tests.test_web_next import STYLE_ATTR
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
@@ -363,9 +364,23 @@ class TicketsSource(unittest.TestCase):
 
     def test_no_forbidden_sinks_in_the_tickets_render(self):
         app = next_text("app.js")
-        for sink in ("innerHTML", "eval(", "document.write", ".style", "style=", "Date.now()"):
+        for sink in ("innerHTML", "eval(", "document.write", ".style", "Date.now()"):
             self.assertNotIn(sink, app, sink)
+        # The shared STYLE_ATTR resolver: a plain "style=" substring
+        # misses `style =` and `STYLE=` variants the next guard trips
+        # on, so this guard routes through the same fact.
+        self.assertIsNone(STYLE_ATTR.search(app), "no inline style attribute in app.js")
         self.assertNotIn("outerHTML", app)
+
+    def test_style_guard_catches_whitespace_and_case_variants(self):
+        # Ticket 2022 (review low from #1902): the failing scenario is
+        # a later edit adding `<div STYLE = "x">` to app.js while this
+        # guard stays green. Each variant must trip the shared guard on
+        # this file's own text.
+        app = next_text("app.js")
+        for probe in ('<div style = "x">', "<div STYLE=x>", '<div STYLE = "x">'):
+            with self.subTest(probe=probe):
+                self.assertIsNotNone(STYLE_ATTR.search(app + probe), probe)
 
     def test_detail_links_the_cause(self):
         app = next_text("app.js")
