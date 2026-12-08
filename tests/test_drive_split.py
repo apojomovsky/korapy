@@ -195,9 +195,11 @@ class DriveSplitTest(unittest.TestCase):
         cases = (
             "from korapy import syncli as s\ns._git()\n",
             "import korapy.syncli as s\ns._git()\n",
+            "import korapy.syncli\nsyncli._git()\n",
             "from korapy import syncli as s\ngetattr(s, '_git')\n",
             "from korapy import syncli\nsyncli._git()\n",
             "from korapy.syncli import git\nsyncli._git()\n",
+            "import korapy.syncli as a\nimport korapy.syncli as b\na._git()\nb._git()\n",
         )
         for source in cases:
             with self.subTest(source=source.splitlines()[0]):
@@ -209,13 +211,19 @@ class DriveSplitTest(unittest.TestCase):
                     Path(tmp.name).unlink()
 
     def test_private_drive_uses_takes_a_path(self):
-        source = "from korapy import drive as d\nd._hidden()\n"
-        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
-            tmp.write(source)
-        try:
-            self.assertNotEqual(private_drive_uses(Path(tmp.name)), [])
-        finally:
-            Path(tmp.name).unlink()
+        cases = (
+            "from korapy import drive as d\nd._hidden()\n",
+            "import korapy.drive\ndrive._hidden()\n",
+            "import korapy.drive as a\nimport korapy.drive as b\na._hidden()\nb._hidden()\n",
+        )
+        for source in cases:
+            with self.subTest(source=source.splitlines()[0]):
+                with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
+                    tmp.write(source)
+                try:
+                    self.assertNotEqual(private_drive_uses(Path(tmp.name)), [])
+                finally:
+                    Path(tmp.name).unlink()
 
     def test_reponame_uses_the_public_map_names(self):
         from korapy import repomaps, reponame

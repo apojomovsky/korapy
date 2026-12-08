@@ -419,7 +419,14 @@ class RunNoChecksRepairTest(unittest.TestCase):
             worker_resumes={},
         )
         self.assertEqual(
-            result, {"resumed": [], "refused": [], "forge_calls": 0, "worker_resumes": {}}
+            result,
+            {
+                "resumed": [],
+                "refused": [],
+                "forge_calls": 0,
+                "forge_limited": False,
+                "worker_resumes": {},
+            },
         )
 
     def make_pr(self, merge_state="dirty"):
@@ -547,6 +554,87 @@ class RunNoChecksRepairTest(unittest.TestCase):
         self.assertEqual(result["resumed"], [])
         self.assertEqual(result["refused"], [])
         self.assertEqual(result["forge_calls"], 2)
+
+
+class NoChecksRepairCapTest(unittest.TestCase):
+    def make_keyed_row(self, number, pr_number):
+        pulls = (LinkedPull(number=pr_number, state="open", updated_at=NOW - GRACE - 10),)
+        return TicketRow(
+            repo=REPO, number=number, state="open", agent="drive-abc-7", pulls=pulls, title="t"
+        )
+
+    def make_forge(self):
+        pr = forgeiface.PullRequest(
+            repo=REPO,
+            number=11,
+            state="open",
+            base_ref="master",
+            base_sha=BASE_SHA,
+            head_ref="feat/7-x",
+            head_sha=HEAD_SHA,
+            author="a",
+            from_fork=False,
+            labels=(),
+            checks_state="failing",
+            merge_sha=None,
+            merge_state="dirty",
+        )
+
+        class FakeForge:
+            def __init__(self):
+                self.reads = 0
+
+            def pull_request(self, repo, number):
+                self.reads += 1
+                return pr
+
+            def total_checks(self, repo, sha):
+                self.reads += 1
+                return 0
+
+        return FakeForge()
+
+    def base_kwargs(self, rows, forge):
+        return {
+            "rows_by_key": rows,
+            "projects_for": dict.fromkeys(rows, "blue"),
+            "live_units": set(rows),
+            "forge": forge,
+            "launcher": lambda *args, **kwargs: ("unit-1", ""),
+            "now": NOW,
+            "grace_s": GRACE,
+            "worker_resumes": {},
+        }
+
+    def test_forge_cap_stops_after_first_ticket_and_marks_limited(self):
+        rows = {
+            (REPO, 7): self.make_keyed_row(7, 11),
+            (REPO, 8): self.make_keyed_row(8, 12),
+            (REPO, 9): self.make_keyed_row(9, 13),
+        }
+        forge = self.make_forge()
+        result = drive.run_no_checks_repair(**self.base_kwargs(rows, forge), forge_max_calls=2)
+        self.assertEqual(result["forge_calls"], 2)
+        self.assertEqual(forge.reads, 2)
+        self.assertTrue(result["forge_limited"])
+        self.assertEqual(result["resumed"], [(REPO, 7)])
+
+    def test_zero_forge_cap_spends_nothing_and_marks_limited(self):
+        rows = {(REPO, 7): self.make_keyed_row(7, 11)}
+        forge = self.make_forge()
+        result = drive.run_no_checks_repair(**self.base_kwargs(rows, forge), forge_max_calls=0)
+        self.assertEqual(result["forge_calls"], 0)
+        self.assertEqual(forge.reads, 0)
+        self.assertTrue(result["forge_limited"])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(result["refused"], [])
+
+    def test_uncapped_repair_reports_not_limited(self):
+        rows = {(REPO, 7): self.make_keyed_row(7, 11)}
+        result = drive.run_no_checks_repair(**self.base_kwargs(rows, self.make_forge()))
+        self.assertEqual(result["forge_calls"], 2)
+        self.assertFalse(result["forge_limited"])
+        self.assertEqual(result["resumed"], [(REPO, 7)])
 
 
 class NoChecksResumeTest(unittest.TestCase):
