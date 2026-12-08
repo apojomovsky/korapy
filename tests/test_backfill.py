@@ -1201,6 +1201,10 @@ def each_reason_ticket():
             held(23, project="tight", repo="acme/tight", title="Tight 23"),
             "no-room",
         ),
+        (
+            held(24, project="wide", repo="acme/wide", areas=(("ci",),)),
+            "area-overlap",
+        ),
     ]
 
 
@@ -1210,10 +1214,15 @@ class SkipCategoryTest(unittest.TestCase):
         tickets.extend(ticket for ticket, _ in each_reason_ticket())
         tickets.append(held(22, title="Shared", body_hash=backfill.body_hash("shared")))
         ctx = base(
-            claimed_areas={"acme": {("ci",)}, "tight": set()},
-            free_slots={"acme": 8, "tight": 1},
+            claimed_areas={
+                "acme": {("ci",)},
+                "tight": set(),
+                "wide": [("ci",), ("ci",)],
+            },
+            free_slots={"acme": 8, "tight": 1, "wide": 8},
             proceeding={"tight": 1},
-            branch_ok={"acme/app": True, "acme/tight": True},
+            branch_ok={"acme/app": True, "acme/tight": True, "acme/wide": True},
+            area_limits={"wide": (2, {}, "area:")},
         )
         found = backfill.pick(
             tickets, [backfill.open_of(t) for t in tickets], config=config(), **ctx
@@ -1242,6 +1251,8 @@ class SkipCategoryTest(unittest.TestCase):
             "class 'normal' not in backfill classes (low)": "label-class",
             "carries blocked label 'design', backfill never releases it": "blocked-label",
             "area ci overlaps a claimed or running ticket's areas": "area-overlap",
+            "area ci at limit 2 with 2 overlapping claimed or running areas, "
+            "backfill releases nothing": "area-overlap",
             "area ci at limit 1 with 1 overlapping claimed or released areas, "
             "backfill releases nothing": "area-per-pass",
             "area ci at limit 2 with 2 overlapping claimed or released areas, "

@@ -832,6 +832,8 @@ def skip_category(reason) -> str:
         return "blocked-label"
     if "overlaps a claimed or running" in reason:
         return "area-overlap"
+    if "overlapping claimed or running" in reason:
+        return "area-overlap"
     if "overlapping claimed or released" in reason:
         return "area-per-pass"
     if "default branch is" in reason:
