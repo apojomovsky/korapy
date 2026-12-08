@@ -384,14 +384,16 @@ class NextSourceDiscipline(unittest.TestCase):
         # the shell schedules through nextDelay, so a POLL_MS import
         # here would be dead code, a BACKOFF_MS import a schedule around
         # nextDelay, and a local constant a second resolver. A namespace
-        # import would smuggle either cadence in past the named-import
-        # denial, so it is denied too. Names match exactly: PEEK_POLL_MS
-        # is a live export of the same module and must not trip the
-        # POLL_MS denial.
+        # or dynamic import would smuggle either cadence in past the
+        # named-import denial, so both are denied too. Quotes normalize:
+        # single- and double-quoted specifiers match alike. Names match
+        # exactly: PEEK_POLL_MS is a live export of the same module and
+        # must not trip the POLL_MS denial.
         app = next_bytes("app.js").decode("utf-8")
-        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
+        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*[\'"]\.\./api\.js[\'"]', app)
         self.assertTrue(imports, "app.js imports from ../api.js")
-        self.assertIsNone(re.search(r'import\s*\*\s*as\s+\w+\s+from\s*"\.\./api\.js"', app))
+        self.assertIsNone(re.search(r'import\s*\*\s*as\s+\w+\s+from\s*[\'"]\.\./api\.js[\'"]', app))
+        self.assertIsNone(re.search(r'import\s*\(\s*[\'"]\.\./api\.js[\'"]', app))
         names = [
             side
             for chunk in imports
@@ -403,7 +405,10 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertNotIn("POLL_MS", names)
         self.assertNotIn("BACKOFF_MS", names)
         self.assertIsNone(re.search(r"(const|let|var)\s+POLL_MS\s*=", app))
-        self.assertIsNone(re.search(r"POLL_MS\s*=\s*\d+", app))
+        self.assertIsNone(re.search(r"\bPOLL_MS\s*=\s*\d+", app))
+        # PEEK_POLL_MS is a live export of ../api.js: the value denial
+        # above must not trip on its name.
+        self.assertIsNone(re.search(r"\bPOLL_MS\s*=\s*\d+", "PEEK_POLL_MS = 3000"))
         self.assertIsNone(re.search(r"(const|let|var)\s+BACKOFF_MS\s*=", app))
         self.assertIsNone(re.search(r"BACKOFF_MS\s*=\s*[\d\[]", app))
 
