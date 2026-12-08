@@ -632,7 +632,7 @@ class PickTest(unittest.TestCase):
         )
         self.assertEqual([t.number for t in found.picked], [7, 8, 9])
 
-    def test_one_per_distinct_area(self):
+    def test_each_area_releases_only_up_to_its_limit(self):
         tickets = [
             held(7, areas=(("ci",),), updated_at=1007.0),
             held(8, areas=(("ci", "suite"),), updated_at=1008.0),
@@ -642,7 +642,12 @@ class PickTest(unittest.TestCase):
             tickets, [backfill.open_of(t) for t in tickets], config=config(), **base()
         )
         self.assertEqual([t.number for t in found.picked], [7, 9])
-        self.assertTrue(any("area" in reason for _, reason in found.skipped))
+        self.assertEqual(len(found.skipped), 1)
+        self.assertEqual(
+            found.skipped[0][1],
+            "area ci::suite at limit 1 with 1 overlapping claimed or released areas, "
+            "backfill releases nothing",
+        )
 
     def test_a_limit_of_two_releases_two_then_refuses_the_third(self):
         tickets = [
@@ -1237,7 +1242,10 @@ class SkipCategoryTest(unittest.TestCase):
             "class 'normal' not in backfill classes (low)": "label-class",
             "carries blocked label 'design', backfill never releases it": "blocked-label",
             "area ci overlaps a claimed or running ticket's areas": "area-overlap",
-            "area already released this pass, one per distinct area": "area-per-pass",
+            "area ci at limit 1 with 1 overlapping claimed or released areas, "
+            "backfill releases nothing": "area-per-pass",
+            "area ci at limit 2 with 2 overlapping claimed or released areas, "
+            "backfill releases nothing": "area-per-pass",
             "default branch is red, backfill waits for green": "branch-not-green",
             "default branch is unreadable, backfill waits for green": "branch-not-green",
             "per-pass bound is zero, backfill releases nothing": "per-pass-bound",
