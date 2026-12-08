@@ -2755,7 +2755,8 @@ mod tests {
     /// version, one snapshot poll with a listed agent, then the one
     /// peek fetch for that agent. The peek carries a says line and a
     /// folded result, like the ticket's captured stream, with the
-    /// serve contract's head marks on every row.
+    /// serve contract's head marks on every row, plus a mark-less
+    /// same-stamp `result` pair proving the compat path splits.
     fn fake_snapshot_then_peek() -> (String, thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
@@ -2796,7 +2797,11 @@ mod tests {
                         {\"at\":\"2026-11-07T19:40:02-03:00\",\"kind\":\"result\",\
                         \"text\":\"-> bash | success\",\"head\":true},\
                         {\"at\":\"2026-11-07T19:40:02-03:00\",\"kind\":\"result\",\
-                        \"text\":\"line 0 ok\",\"head\":false}],\"truncated\":false}}",
+                        \"text\":\"line 0 ok\",\"head\":false},\
+                        {\"at\":\"2026-11-07T19:40:03-03:00\",\"kind\":\"result\",\
+                        \"text\":\"-> bash | success\"},\
+                        {\"at\":\"2026-11-07T19:40:03-03:00\",\"kind\":\"result\",\
+                        \"text\":\"-> edit | success\"}],\"truncated\":false}}",
                     )
                 } else {
                     response(
@@ -2844,6 +2849,14 @@ mod tests {
         assert!(
             text.contains("19:40:02 result   -> bash | success +1 line"),
             "the folded result reaches the print, got {text:?}"
+        );
+        assert!(
+            text.contains("19:40:03 result   -> bash | success"),
+            "the first mark-less summary opens its entry, got {text:?}"
+        );
+        assert!(
+            text.contains("19:40:03 result   -> edit | success"),
+            "the second mark-less summary splits, got {text:?}"
         );
     }
 

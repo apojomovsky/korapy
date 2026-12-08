@@ -1342,6 +1342,15 @@ class PeekRecordBoundary(unittest.TestCase):
             [("says", "Working on it.", True), ("unknown", "not JSON", True)],
         )
 
+    def test_a_missing_head_mark_normalizes_to_open(self):
+        # Ticket 2028: the serve side of the 1927 agreement. A row
+        # without a `head` mark opens its own entry, so two
+        # same-stamp records never fold into one through the compat
+        # path; a later edit flipping the `None` default back to
+        # `False` fails here before the TUI refolds them.
+        row = peek.normalize_line({"at": "t", "kind": "result", "text": "-> bash | success"})
+        self.assertTrue(row["head"], f"a missing mark opens, got {row!r}")
+
 
 class DoctorRecord(unittest.TestCase):
     """The cached doctor run: one writer, one reader, no checks run."""
