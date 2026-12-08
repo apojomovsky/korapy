@@ -24,16 +24,10 @@ import unittest
 
 from korapy import serve
 from tests.test_serve import FakeBuilder, healthy_doc
-from tests.test_web_next import STYLE_ATTR
+from tests.test_web_next import STYLE_ATTR, next_bytes
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
-
-
-def next_bytes(name):
-    from importlib import resources
-
-    return resources.files("korapy").joinpath(f"web/next/{name}").read_bytes()
 
 
 def api_text():

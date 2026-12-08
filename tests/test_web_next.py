@@ -66,6 +66,10 @@ def next_bytes(name):
     return resources.files("korapy").joinpath(f"web/next/{name}").read_bytes()
 
 
+def next_text(name):
+    return next_bytes(name).decode("utf-8")
+
+
 def strip_full_line_comments(text):
     # Only full-line comments: a "//" inside a string literal
     # ("http://...") must not hide a same-line localStorage use.
@@ -856,9 +860,7 @@ class RootServesNewShell(NextCase):
         server = self.start_server(lambda: {"schema_version": 1})
         status, headers, body = self.fetch(server, "GET", "/")
         self.assertEqual(status, 200)
-        self.assertEqual(
-            body, resources.files("korapy").joinpath("web/next/index.html").read_bytes()
-        )
+        self.assertEqual(body, next_bytes("index.html"))
         self.assertEqual(headers.get("Content-Type"), "text/html; charset=utf-8")
 
     def test_old_asset_paths_are_gone(self):
