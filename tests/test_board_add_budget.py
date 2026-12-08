@@ -507,6 +507,10 @@ class StatusCoolingScopeTest(unittest.TestCase):
             f"board item {REPO}#901 not found within 5 pages",
             'board rejected: [{"type": "FORBIDDEN"}]',
             "board value for a select field is text",
+            "unusable board answer: board value for PVTF_1 is not text",
+            "unusable board answer: board value for PVTF_1 is not a select",
+            "unusable board answer: board item is not an object: 7",
+            "unusable board answer: board field values are not a list",
         ):
             with self.subTest(text=text):
                 store, reader, first = self.attempt(text)

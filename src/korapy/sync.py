@@ -672,7 +672,9 @@ _PERSISTENT_STATUS_MARKERS = (
     "is not on field",
     "not found within",
     "board rejected",
-    "board value for a",
+    "board value for ",
+    "board item is not an object",
+    "board field values are not a list",
 )
 
 
