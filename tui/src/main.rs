@@ -1479,7 +1479,8 @@ fn main() {
     // re-reads the flags and the environment, then the stored `App`
     // facts carry the session. The panic hook and the signal watcher
     // install before the colour query, not after it: the query holds
-    // raw mode for up to 100 ms, and a panic or a signal inside that
+    // raw mode for the query budget (100 ms by default, see
+    // `theme::query_timeout`), and a panic or a signal inside that
     // window must still restore the terminal instead of leaving raw
     // mode on.
     terminal::install_panic_hook();
