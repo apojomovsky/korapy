@@ -517,8 +517,9 @@ def _agents_and_header(
     `unit_tickets` maps live unit ids to their ticket dicts (the
     collector's join over the manager listing): every live unit without
     a registry entry of its own lists as a quiet row, so the rows never
-    undercount the fleet. With none the rows read the registry alone,
-    exactly as before.
+    undercount the fleet. Coverage is host-local: only a same-host
+    entry covers its unit, since unit names repeat across hosts. With
+    none the rows read the registry alone, exactly as before.
     """
     histories = _ended_runs(registry_view)
     rows = [
@@ -539,7 +540,9 @@ def _agents_and_header(
         from korapy import registry
 
         covered = {
-            entry.get("id") for entry, _state in registry_view or () if isinstance(entry, dict)
+            entry.get("id")
+            for entry, _state in registry_view or ()
+            if isinstance(entry, dict) and entry.get("host") and entry.get("host") == host
         }
         for unit in sorted(unit_tickets):
             if not isinstance(unit, str) or not unit or unit in covered:
@@ -931,7 +934,9 @@ def build(
     reads every row heartbeat-only, exactly as before.
     `ops_root` is the ops root the server serves from, stamped on the
     fleet header so senders can scope their writes to it; None leaves
-    the key absent, like an older server.
+    the key absent, like an older server. Only an upward search that
+    finds a korapy.toml stamps: a registered-project fallback without
+    one leaves the key absent too, since `answer --root` rejects it.
     `projects_view` is the list `collect_kwargs` builds from
     `projects.project_modes`, or the exception collecting it raised;
     None reads the section as not collected. `quota_low_pct` is the
@@ -1516,8 +1521,13 @@ def collect_kwargs() -> dict:
         units,
     )
 
-    ops_root = _settings_root(os.getcwd())
-    resolved = settings.load(root=ops_root)
+    settings_root = _settings_root(os.getcwd())
+    # The stamped root scopes the TUI's `answer --root`, which rejects a
+    # dir without korapy.toml: only the upward search stamps, never the
+    # registered-project fallback, so a bare send keeps working from the
+    # TUI's own directory when the server has no project file upward.
+    ops_root = settings.find_root(os.getcwd())
+    resolved = settings.load(root=settings_root)
     cfg = registry.config(resolved)
     plain = {
         "admission.total_cap": resolved["admission.total_cap"],

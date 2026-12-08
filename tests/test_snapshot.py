@@ -1036,8 +1036,8 @@ class LiveUnitsJoinAgents(unittest.TestCase):
     The registry only knows agents that reported; the manager knows
     every live unit. The snapshot joins the two, so the fleet never
     undercounts: a running unit with no fresh heartbeat reads quiet
-    (with the idle time when one is known), never omitted and never
-    live, while a dead unit still reads lost.
+    with unknown idle (no heartbeat, nothing to time), never omitted
+    and never live, while a dead unit still reads lost.
     """
 
     U7 = "prefix-app-7"
@@ -1105,6 +1105,23 @@ class LiveUnitsJoinAgents(unittest.TestCase):
         doc = self.doc()
         self.assertEqual([row["id"] for row in doc["agents"]].count(self.U7), 1)
 
+    def test_a_foreign_entry_never_covers_a_local_live_unit(self):
+        """Ticket 1982: unit names are host-local, so coverage is too.
+
+        A foreign entry with the same unit name must not suppress the
+        local quiet row, or the fleet undercounts its own live worker.
+        """
+        found = entry(self.U9, repo="app", number=9, age=700)
+        found["host"] = "other-host"
+        rows = view((found, "stale"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_tickets={self.U9: {"project": "proj-a", "repo": "app", "number": 9}},
+        )
+        same_name = [row for row in doc["agents"] if row["id"] == self.U9]
+        self.assertEqual(len(same_name), 2)
+        self.assertEqual(sorted(row["status"] for row in same_name), ["lost", "quiet"])
+
     def test_the_quiet_round_carries_its_ticket(self):
         doc = self.doc()
         rows = [row for row in doc["agents"] if row["id"] == self.U9]
@@ -1112,6 +1129,19 @@ class LiveUnitsJoinAgents(unittest.TestCase):
         self.assertEqual(
             (rows[0]["project"], rows[0]["repo"], rows[0]["number"]), ("proj-a", "app", 9)
         )
+
+    def test_a_synthesized_quiet_row_carries_unknown_timing(self):
+        """Ticket 1982: a never-registered unit has no heartbeat to time.
+
+        The synthesized row reads quiet with unknown idle and doing,
+        recorded as intended rather than threaded from anywhere.
+        """
+        doc = self.doc()
+        rows = [row for row in doc["agents"] if row["id"] == self.U9]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "quiet")
+        self.assertEqual(rows[0]["idle_s"], "unknown")
+        self.assertEqual(rows[0]["doing"], "unknown")
 
     def test_no_units_means_no_syntheses(self):
         doc = doc_of(registry_view=self.rows())
@@ -2404,6 +2434,61 @@ class DefaultUnitTrees(unittest.TestCase):
             kwargs = snapshot.collect_kwargs()
         self.assertEqual(kwargs["unit_trees"], "TABLE")
         self.assertEqual(seen.get("trees"), "TABLE")
+
+
+class CollectKwargsOpsRoot(unittest.TestCase):
+    """Ticket 1975: only a korapy.toml-backed root rides the header.
+
+    `_settings_root` falls back to a registered project covering the
+    server cwd even when no korapy.toml exists upward, but `answer
+    --root` rejects such a dir; stamping it would fail every scoped
+    send, so the header carries only the `find_root` result and the
+    key stays absent otherwise.
+    """
+
+    def collect(self, settings_root, found_root):
+        # `tickets.gather` loads its own settings further down, so the
+        # collector's own root is the first call, not the last write.
+        calls = []
+
+        def fake_load(*args, **kwargs):
+            calls.append((args, kwargs))
+            return resolved_settings()
+
+        with (
+            mock.patch("korapy.snapshot._settings_root", return_value=settings_root),
+            mock.patch("korapy.settings.find_root", return_value=found_root),
+            mock.patch("korapy.settings.load", side_effect=fake_load),
+            mock.patch("korapy.projects.load_all", return_value=[]),
+            mock.patch("korapy.registry.load_all", return_value=[]),
+            mock.patch("korapy.units.tree_table", return_value="TABLE"),
+            mock.patch("korapy.units.list_units", return_value=[]),
+            mock.patch("korapy.registry.visible", return_value=default_rows()),
+            mock.patch("korapy.accounts.providers", return_value=[]),
+            mock.patch("korapy.quota_ledger.load", return_value={}),
+            mock.patch("korapy.quotacli.snapshot", return_value=quota_view()),
+            mock.patch("korapy.drivestate.drive_status", return_value={}),
+            mock.patch("korapy.coordevents.unresolved", return_value=[]),
+            mock.patch("korapy.doctorrecord.load_last_checks", return_value=None),
+            mock.patch("korapy.resources.read_pressure", return_value=(doc_pressure(), [])),
+            mock.patch("korapy.snapshot.default_measured", return_value=None),
+            mock.patch("korapy.snapshot.default_board_titles", return_value={}),
+            mock.patch("korapy.snapshot.default_repo_maps", return_value={}),
+        ):
+            kwargs = snapshot.collect_kwargs()
+        return kwargs, calls
+
+    def test_registered_fallback_without_a_project_file_stamps_nothing(self):
+        kwargs, calls = self.collect("/registered/ops", None)
+        self.assertIsNone(kwargs["ops_root"])
+        self.assertEqual(calls[0], ((), {"root": "/registered/ops"}))
+        doc = doc_of(ops_root=kwargs["ops_root"])
+        self.assertNotIn("ops_root", doc["fleet_header"])
+
+    def test_a_project_file_upward_stamps_the_found_root(self):
+        kwargs, calls = self.collect("/srv/ops", "/srv/ops")
+        self.assertEqual(kwargs["ops_root"], "/srv/ops")
+        self.assertEqual(calls[0], ((), {"root": "/srv/ops"}))
 
 
 if __name__ == "__main__":
