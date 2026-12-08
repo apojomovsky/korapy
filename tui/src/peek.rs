@@ -3699,17 +3699,17 @@ mod tests {
             window_tuple(windowed(scroll, len, visible, head, &[], true))
         };
         assert_eq!(
-            win(usize::MAX, 5, 1, Some(3)),
+            win(TAIL_SCROLL, 5, 1, Some(3)),
             (3, 4, 0, false),
             "one row left shows the newest head, not its continuation"
         );
         assert_eq!(
-            win(usize::MAX, 5, 1, Some(4)),
+            win(TAIL_SCROLL, 5, 1, Some(4)),
             (4, 5, 0, false),
             "a head tail row stays put"
         );
         assert_eq!(
-            win(usize::MAX, 5, 0, Some(3)),
+            win(TAIL_SCROLL, 5, 0, Some(3)),
             (3, 4, 0, true),
             "a starved pane shows the newest head in the rule row's place"
         );
@@ -3719,12 +3719,12 @@ mod tests {
             "a scrolled window keeps its exact row"
         );
         assert_eq!(
-            win(usize::MAX, 5, 2, Some(3)),
+            win(TAIL_SCROLL, 5, 2, Some(3)),
             (3, 5, 0, false),
             "room for the head and its continuation shows both"
         );
         assert_eq!(
-            win(usize::MAX, 5, 1, Some(9)),
+            win(TAIL_SCROLL, 5, 1, Some(9)),
             (4, 5, 0, false),
             "an out-of-range head falls back to the tail row"
         );
@@ -3770,7 +3770,7 @@ mod tests {
             "starved at the tail stays put"
         );
         assert_eq!(
-            starved(usize::MAX, Some(9)),
+            starved(TAIL_SCROLL, Some(9)),
             (9, 10, 0, true),
             "a parked tail offset clamps onto the tail row"
         );
@@ -4277,14 +4277,14 @@ mod tests {
         state.following = false;
         state.shown = Some(target());
         state.doc = Some(ready_at(&["a", "b", "c", "d", "e", "f", "g"], 0));
-        state.scroll = usize::MAX;
+        state.scroll = TAIL_SCROLL;
         on_fetched(
             &mut state,
             &target(),
             Ok(ready_at(&["b", "c", "d", "e", "f", "g", "h"], 1)),
             Some(&target()),
         );
-        assert_eq!(state.scroll, usize::MAX, "the tail stays parked");
+        assert_eq!(state.scroll, TAIL_SCROLL, "the tail stays parked");
         let after = render_windowed(&state, None, 80, false, 6);
         assert!(
             after.last().is_some_and(|row| row.contains('h')),

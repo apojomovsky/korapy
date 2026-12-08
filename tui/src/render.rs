@@ -7744,7 +7744,7 @@ mod tests {
             crate::peek::on_fetched(&mut app.peek, &target, Ok(doc()), Some(&target), 80, false);
             assert_eq!(
                 app.peek.scroll,
-                usize::MAX,
+                crate::popup::TAIL_SCROLL,
                 "a following retarget parks the tail offset"
             );
             crate::app::update(&mut app, key("Enter"));
