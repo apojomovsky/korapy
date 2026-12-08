@@ -503,6 +503,11 @@ pub struct DraftPromise {
     pub kind: crate::drafts::DraftKind,
     /// The exact kept-promise toast text the fold corrects.
     pub message: String,
+    /// The failure cause the kept toast names: the fold renders
+    /// the correction from this instead of re-deriving it by
+    /// parsing the toast, so a later toast-format change (or an
+    /// unbalanced cause) never leaves the kept claim on screen.
+    pub cause: String,
 }
 
 /// One in-flight answer send: the fold matches `AnswerDone` against
@@ -777,6 +782,7 @@ fn keep_failed_draft(app: &mut App, pending: &AnswerInflight, cause: &str) -> Ve
         reference: pending.reference.clone(),
         kind,
         message,
+        cause: cause.to_string(),
     });
     vec![Effect::DraftSave {
         reference: pending.reference.clone(),
@@ -1049,12 +1055,14 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                     if promise.reference == reference && promise.kind == kind {
                         if let Some(toast) = app.toast.as_mut() {
                             if toast.message == promise.message {
-                                if let Some(corrected) =
-                                    words::correct_unsaved_draft(&toast.message)
-                                {
-                                    toast.message = corrected;
-                                    app.draft_promise = None;
-                                }
+                                // The correction parses the shown
+                                // toast and falls back to the carried
+                                // cause, so an unparseable kept toast
+                                // still corrects instead of claiming
+                                // words kept that never landed.
+                                toast.message = words::correct_unsaved_draft(&toast.message)
+                                    .unwrap_or_else(|| words::draft_not_kept_cause(&promise.cause));
+                                app.draft_promise = None;
                             }
                         }
                     }
@@ -5993,6 +6001,7 @@ mod tests {
                 reference: "repo-a#38".to_string(),
                 kind: crate::drafts::DraftKind::Answer,
                 message: words::draft_kept_cause("exit 3"),
+                cause: "exit 3".to_string(),
             }),
             "the toast promises this save"
         );
@@ -6085,6 +6094,45 @@ mod tests {
             app.toast.as_ref().map(|toast| toast.message.clone()),
             Some(words::draft_not_kept_cause("exit 3"))
         );
+    }
+
+    #[test]
+    fn failed_save_corrects_an_unparseable_kept_toast_from_the_promise() {
+        // The promise carries the cause, so a kept toast that no
+        // longer parses (a later format change, an unbalanced cause)
+        // still corrects instead of claiming words kept: the parse
+        // alone left the promise unconsumed and the toast promising
+        // words that never landed.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        let kept = "failed, draft kept: exit 3".to_string();
+        app.toast = Some(popup::Toast {
+            message: kept.clone(),
+            error: true,
+            ticks_left: popup::TOAST_ERR_TICKS,
+        });
+        app.draft_promise = Some(DraftPromise {
+            reference: "repo-a#38".to_string(),
+            kind: crate::drafts::DraftKind::Answer,
+            message: kept,
+            cause: "exit 3".to_string(),
+        });
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftSaved {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                    saved: false,
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.clone()),
+            Some(words::draft_not_kept_cause("exit 3")),
+            "an unparseable kept toast still corrects from the carried cause"
+        );
+        assert_eq!(app.draft_promise, None, "a correction consumes the promise");
     }
 
     #[test]
