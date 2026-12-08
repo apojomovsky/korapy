@@ -384,7 +384,14 @@ class ValidateLimits(unittest.TestCase):
         self.assertEqual(A.LimitsError.exit_code, 4)
 
     def test_a_reserve_at_the_total_still_validates(self):
+        # Drain mode: every slot held back, so fresh starts wait with
+        # the reserve verdict (even on an empty host) while resumes,
+        # fixes and reviews still pass. See `validate_limits`.
         A.validate_limits(limits(total=4, reserve=4))
+        fresh = A.admit(req(kind="start"), state(), limits(total=4, reserve=4))
+        self.assertEqual((fresh.allowed, fresh.code), (False, "reserve"))
+        waiting = A.admit(req(kind="resume"), state(), limits(total=4, reserve=4))
+        self.assertEqual((waiting.allowed, waiting.code), (True, "ok"))
 
 
 class Settings(unittest.TestCase):

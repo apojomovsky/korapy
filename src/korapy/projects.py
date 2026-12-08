@@ -535,14 +535,21 @@ def unit_prefix(
 
 
 def limits(
-    found: list[Project], *, total_cap: int, repo_cap: int, reserve: int = 0
+    found: list[Project],
+    *,
+    total_cap: int,
+    repo_cap: int,
+    reserve: int = admission.DEFAULT_RESERVE_FOR_RESUMES,
 ) -> admission.Limits:
     """The admission limits for these projects, validated.
 
     A ceiling above the host total is clamped to it. Floors that promise
     more than the total holds are a LimitsError naming the numbers, as
     is a bad reserve. ``reserve`` holds that many total slots back from
-    fresh starts for resumes and reviews; zero admits like before.
+    fresh starts for resumes and reviews; it defaults to the registered
+    `admission.reserve_for_resumes` holdback, so a caller that names no
+    reserve keeps it instead of silently disabling it. Zero admits like
+    before.
     """
     table = {}
     for project in found:

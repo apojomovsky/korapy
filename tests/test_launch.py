@@ -879,6 +879,86 @@ class AdmitTest(OpsCase):
         self.assertEqual(set(launch.KINDS), {"start", "review", "resume", "fix", "research"})
 
 
+class KindGateTest(OpsCase):
+    """Ticket 2065: `launch` and `resume` refuse an unknown kind before anything moves.
+
+    The kind check used to live only in `admit`, which runs after
+    `_close_previous` has already closed prior generations' registry
+    entries: a refusing path mutated state first. Both entry points
+    validate the kind up front, so a bogus kind refuses (exit 4) with
+    no unit started, no worktree made, and no registry write.
+    """
+
+    def start(self, number=5, **kwargs):
+        kwargs.setdefault("title", "feat: add the thing")
+        unit, workdir, _ = launch.launch(
+            self.target("lib"),
+            number,
+            "do the thing",
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            **kwargs,
+        )
+        return unit, workdir
+
+    def prepare_resume(self, number=5, **kwargs):
+        unit, _ = self.start(number=number, **kwargs)
+        with open(os.path.join(self.leaf("lib", number), "chat.jsonl"), "w", encoding="utf-8"):
+            pass
+        self.system.finish(unit)
+        return unit
+
+    def resume(self, number=5, **kwargs):
+        return launch.resume(
+            self.target("lib"),
+            number,
+            "keep going",
+            hold_reason_fn=_free_hold,
+            list_fn=self.system.list_fn,
+            run=self.system.run,
+            usage=roomy,
+            host_ledger_fn=self.system.host_ledger_fn,
+            **kwargs,
+        )
+
+    def test_a_launch_with_an_unknown_kind_refuses_before_anything_is_made(self):
+        before = len(self.system.started)
+        with self.assertRaisesRegex(launch.LaunchError, "unknown kind") as ctx:
+            self.start(kind="bogus")
+        self.assertEqual(ctx.exception.exit_code, 4)
+        self.assertIn("bogus", str(ctx.exception))
+        self.assertEqual(len(self.system.started), before)
+        self.assertEqual(registry.load_all(), [])
+        self.assertEqual(self.worktrees_of("lib"), [])
+
+    def test_a_launch_with_an_unknown_kind_leaves_prior_generations_open(self):
+        unit = self.start()[0]
+        self.system.finish(unit)
+        logged = registry.load_all()
+        self.assertEqual(len(logged), 1)
+        started = len(self.system.started)
+        trees = self.worktrees_of("lib")
+        with self.assertRaisesRegex(launch.LaunchError, "unknown kind") as ctx:
+            self.start(kind="bogus")
+        self.assertEqual(ctx.exception.exit_code, 4)
+        self.assertEqual(registry.load_all(), logged)
+        self.assertEqual(len(self.system.started), started)
+        self.assertEqual(self.worktrees_of("lib"), trees)
+
+    def test_a_resume_with_an_unknown_kind_refuses_before_anything_is_made(self):
+        self.prepare_resume()
+        logged = registry.load_all()
+        started = len(self.system.started)
+        with self.assertRaisesRegex(launch.LaunchError, "unknown kind") as ctx:
+            self.resume(kind="bogus")
+        self.assertEqual(ctx.exception.exit_code, 4)
+        self.assertIn("bogus", str(ctx.exception))
+        self.assertEqual(registry.load_all(), logged)
+        self.assertEqual(len(self.system.started), started)
+
+
 HOST_BUDGET = "[resources.host]\ncpu_m = 8000\nmemory_mb = 16000\npids = 4096\n"
 
 WORKER_PRICE = "[resources.role.worker]\ncpu_m = 1000\nmemory_mb = 2048\n"
