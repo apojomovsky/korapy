@@ -405,7 +405,10 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertNotIn("POLL_MS", names)
         self.assertNotIn("BACKOFF_MS", names)
         self.assertIsNone(re.search(r"(const|let|var)\s+POLL_MS\s*=", app))
-        self.assertIsNone(re.search(r"POLL_MS\s*=\s*\d+", app))
+        self.assertIsNone(re.search(r"\bPOLL_MS\s*=\s*\d+", app))
+        # PEEK_POLL_MS is a live export of ../api.js: the value denial
+        # above must not trip on its name.
+        self.assertIsNone(re.search(r"\bPOLL_MS\s*=\s*\d+", "PEEK_POLL_MS = 3000"))
         self.assertIsNone(re.search(r"(const|let|var)\s+BACKOFF_MS\s*=", app))
         self.assertIsNone(re.search(r"BACKOFF_MS\s*=\s*[\d\[]", app))
 
