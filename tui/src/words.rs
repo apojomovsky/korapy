@@ -582,20 +582,21 @@ pub const ANSWER_SENDING: &str = "sending...";
 /// and the write is refused: nothing is silent, and `y` copies the
 /// URL so the maintainer can open the ticket.
 pub const CANNOT_ANSWER_HERE: &str = "cannot answer from here: open the ticket";
-/// The same refusal with the cause in words: the exit code and the
-/// command's first error line ride inside the sentence, so a refused
-/// post on a project-less decision never loses why it failed. The
-/// cause arrives cleaned and capped from the failure fold, like the
-/// other failure toast.
+/// The same refusal with the cause in words: the ticket action
+/// stays first and the exit code with the command's first error
+/// line rides after it, so a refused post on a project-less
+/// decision never loses why it failed, and a long cause trims the
+/// reason tail instead of cutting the `open the ticket` close.
+/// The cause arrives cleaned and capped from the failure fold, like
+/// the other failure toast.
 pub fn cannot_answer_here_cause(cause: &str) -> String {
-    format!("cannot answer from here ({cause}): open the ticket")
+    format!("{CANNOT_ANSWER_HERE} ({cause})")
 }
 /// Whether a toast is the cannot-answer refusal, bare or carrying
 /// its cause: `y` yanks the ticket URL while either still shows.
 pub fn is_cannot_answer_here(message: &str) -> bool {
     message == CANNOT_ANSWER_HERE
-        || (message.starts_with("cannot answer from here (")
-            && message.ends_with("): open the ticket"))
+        || (message.starts_with(CANNOT_ANSWER_HERE) && message.ends_with(')'))
 }
 /// The watcher line when the decision names a live agent row: the
 /// loop resumes the agent once the label leaves.
@@ -1330,11 +1331,18 @@ mod tests {
         assert_eq!(draft_kept_cause("exit 4"), "failed, draft kept (exit 4)");
         assert_eq!(
             cannot_answer_here_cause("exit 4"),
-            "cannot answer from here (exit 4): open the ticket"
+            "cannot answer from here: open the ticket (exit 4)"
         );
         assert_eq!(
             cannot_answer_here_cause("exit 4: tracker unreachable"),
-            "cannot answer from here (exit 4: tracker unreachable): open the ticket"
+            "cannot answer from here: open the ticket (exit 4: tracker unreachable)"
+        );
+        // A long cause never cuts the ticket action: the bare
+        // sentence stays the head, so the reason tail trims first.
+        let long = cannot_answer_here_cause(&format!("exit 4: {}", "e".repeat(120)));
+        assert!(
+            long.starts_with(CANNOT_ANSWER_HERE),
+            "a long cause keeps the ticket action first, got {long:?}"
         );
         assert!(is_cannot_answer_here(CANNOT_ANSWER_HERE));
         assert!(is_cannot_answer_here(&cannot_answer_here_cause("exit 4")));
