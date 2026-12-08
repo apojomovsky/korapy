@@ -95,7 +95,7 @@ def api_imports(text):
 # control instead of staying green.
 API_NAMESPACE_IMPORT = re.compile(r'import\s*\*\s*as\s+\w+\s+from\s*[\'"]\.\./api\.js[\'"]')
 API_DYNAMIC_IMPORT = re.compile(r'import\s*\(\s*[\'"`]\.\./api\.js[\'"`]')
-API_REEXPORT = re.compile(r'export\s+(?:\{[^}]*\}|\*).*from\s*[\'"]\.\./api\.js[\'"]')
+API_REEXPORT = re.compile(r'export\s+(?:\{[^}]*\}|\*)[\s\S]*from\s*[\'"]\.\./api\.js[\'"]')
 
 POLL_MS_DECLARATION = re.compile(r"(const|let|var)\s+POLL_MS\s*=")
 POLL_MS_VALUE = re.compile(r"\bPOLL_MS\s*=\s*\d+")
@@ -451,6 +451,10 @@ class NextSourceDiscipline(unittest.TestCase):
         self.assertIsNotNone(API_REEXPORT.search("export { POLL_MS } from '../api.js'"))
         self.assertIsNotNone(API_REEXPORT.search('export * from "../api.js"'))
         self.assertIsNotNone(API_REEXPORT.search('export * as ns from "../api.js"'))
+        # A newline before `from` stays valid JS, so it must not
+        # bypass the denial.
+        self.assertIsNotNone(API_REEXPORT.search("export { POLL_MS }\nfrom '../api.js'"))
+        self.assertIsNotNone(API_REEXPORT.search('export *\nfrom "../api.js"'))
         names = [
             side
             for chunk in api_imports("import { POLL_MS } from '../api.js'")
