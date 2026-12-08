@@ -445,13 +445,11 @@ def resolve_root_repo(root, repo):
     """The (root, repo) pair for a budget run, else a SettingsError (exit 4).
 
     The one validation of the two spellings' --root/--repo pair: the
-    --root check reads through `settings.resolve_root_flag`, and --repo
-    needs the ops root that file lives in. The messages match the
-    `korapy config` verb's, so every spelling agrees word for word.
+    root half rides `settings.resolve_root`, and --repo needs the ops
+    root that file lives in. The messages match the `korapy config`
+    verb's, so every spelling agrees word for word.
     """
-    root, problem = settings.resolve_root_flag(root)
-    if problem is not None:
-        raise settings.SettingsError(problem)
+    root = settings.resolve_root(root)
     if repo and not root:
         raise settings.SettingsError("--repo needs an ops root (korapy.toml)")
     return root, repo

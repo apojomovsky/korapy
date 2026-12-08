@@ -44,9 +44,10 @@ def cmd_answer(args, *, tracker_factory=None, direct_tracker=None) -> int:
     from korapy import tracker as iface
     from korapy.github import gh
 
-    root, problem = settings.resolve_root_flag(args.root)
-    if problem is not None:
-        _err(problem)
+    try:
+        root = settings.resolve_root(args.root)
+    except settings.SettingsError as err:
+        _err(str(err))
         return USAGE
     if root is None:
         _err("korapy answer needs an ops root (korapy.toml): no korapy.toml upward")

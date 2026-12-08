@@ -753,21 +753,18 @@ def find_root(start):
         here = parent
 
 
-def resolve_root_flag(flag):
-    """The ops root for a `--root` flag value, else the upward search.
+def resolve_root(explicit=None):
+    """The ops root for a `--root` flag value, else a SettingsError.
 
-    Returns `(root, error)`: `error` names a `--root` pointing at a
-    directory without korapy.toml; otherwise `root` is the flag when
-    one reads, else the nearest directory at or above the working
-    directory holding korapy.toml (`None` when none reads, which the
-    caller reports in its own words). The one `--root` check, so
-    every verb reports the same flag error.
+    The one resolver for that fact: an explicit root must hold a
+    korapy.toml, else the nearest one upward wins (None when none
+    does). Every CLI spelling goes through here, so no second copy
+    can drift on the validation or the fallback. (Unrelated:
+    `init.resolve_root` finds a fresh clone's root through git.)
     """
-    if flag and not os.path.isfile(project_path(flag)):
-        return None, f"no {PROJECT_FILE} in --root {flag}"
-    if flag:
-        return flag, None
-    return find_root(os.getcwd()), None
+    if explicit and not os.path.isfile(project_path(explicit)):
+        raise SettingsError(f"no {PROJECT_FILE} in --root {explicit}")
+    return explicit or find_root(os.getcwd())
 
 
 def resolve(

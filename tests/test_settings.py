@@ -256,43 +256,6 @@ class Files(unittest.TestCase):
         self.assertIsNone(S.find_root(self.tmp))
 
 
-class ResolveRootFlag(unittest.TestCase):
-    """`resolve_root_flag`: the one `--root` check every verb shares."""
-
-    def test_a_flag_dir_without_korapy_toml_is_an_error(self):
-        with tempfile.TemporaryDirectory() as bare:
-            root, problem = S.resolve_root_flag(bare)
-            self.assertIsNone(root)
-            self.assertIn(S.PROJECT_FILE, problem)
-            self.assertIn("--root", problem)
-            self.assertIn(bare, problem)
-
-    def test_a_flag_dir_holding_korapy_toml_resolves(self):
-        with tempfile.TemporaryDirectory() as root:
-            with open(os.path.join(root, "korapy.toml"), "w") as handle:
-                handle.write("")
-            self.assertEqual(S.resolve_root_flag(root), (root, None))
-
-    def test_no_flag_falls_back_to_the_upward_search(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self.write(os.path.join(tmp, "korapy.toml"), "")
-            here = os.getcwd()
-            os.chdir(tmp)
-            self.addCleanup(os.chdir, here)
-            self.assertEqual(S.resolve_root_flag(None), (tmp, None))
-
-    def test_no_flag_and_no_root_upward_is_no_error_yet(self):
-        with tempfile.TemporaryDirectory() as bare:
-            here = os.getcwd()
-            os.chdir(bare)
-            self.addCleanup(os.chdir, here)
-            self.assertEqual(S.resolve_root_flag(None), (None, None))
-
-    def write(self, path, text):
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(text)
-
-
 class ConfigShow(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -941,6 +904,49 @@ class PathFactWalk(unittest.TestCase):
             ),
         }
         self.assertEqual(self.find(files), {})
+
+
+class ResolveRoot(unittest.TestCase):
+    """One helper for the `--root` flag both CLIs share.
+
+    The review of the toast-ops-root fix found the validation plus
+    upward-search pair copied across `answercli` and `cli`, each able
+    to drift on its own. This pins the single copy.
+    """
+
+    def make_root(self, tmp):
+        root = os.path.join(tmp, "ops")
+        os.mkdir(root)
+        with open(os.path.join(root, settings.PROJECT_FILE), "w", encoding="utf-8"):
+            pass
+        return root
+
+    def test_an_explicit_root_with_a_project_file_wins(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            root = self.make_root(tmp)
+            self.assertEqual(settings.resolve_root(root), root)
+
+    def test_an_explicit_root_without_a_project_file_is_usage(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            with self.assertRaises(settings.SettingsError) as ctx:
+                settings.resolve_root(tmp)
+            self.assertIn("--root", str(ctx.exception))
+            self.assertIn(settings.PROJECT_FILE, str(ctx.exception))
+
+    def test_no_flag_searches_upward_from_the_working_directory(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            root = self.make_root(tmp)
+            here = os.getcwd()
+            os.chdir(root)
+            self.addCleanup(os.chdir, here)
+            self.assertEqual(settings.resolve_root(None), root)
+
+    def test_no_flag_and_no_project_file_upward_is_none(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            here = os.getcwd()
+            os.chdir(tmp)
+            self.addCleanup(os.chdir, here)
+            self.assertIsNone(settings.resolve_root(None))
 
 
 if __name__ == "__main__":

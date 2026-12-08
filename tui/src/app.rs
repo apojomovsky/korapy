@@ -523,6 +523,11 @@ pub struct AnswerInflight {
     /// Whether the popup named a live agent row: only then does a
     /// posted answer nudge the waiting agent.
     pub has_agent: bool,
+    /// The ops root the send scoped to (the snapshot's root at send
+    /// time, or `None` on an old server): the fold reuses it, so a
+    /// refresh between send and fold never moves the yanked command
+    /// or the nudge onto a root the send never used.
+    pub ops_root: Option<String>,
 }
 
 /// Fold one finished answer send: toast the result, keep or drop
@@ -555,11 +560,12 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                 pending.discuss,
             )
             .unwrap_or_else(|| vec!["answer".to_string(), pending.reference.clone()]);
-            // The yank keeps the send's scope, through the one
-            // resolver, so it pastes runnable elsewhere; the shown
-            // toast drops `--root`, so no absolute path reaches the
-            // screen.
-            let scoped = crate::answer_run::with_ops_root(argv.clone(), app.snapshot.as_ref());
+            // The yank keeps the scope the send went out with, so
+            // it pastes runnable elsewhere even when the snapshot
+            // refreshed since; the shown toast drops `--root`, so no
+            // absolute path reaches the screen.
+            let scoped =
+                crate::answer_run::with_specific_root(argv.clone(), pending.ops_root.as_deref());
             let command = crate::answer_run::display_command(&scoped);
             let shown = crate::answer_run::display_command(&argv);
             app.answer_inflight = None;
@@ -658,8 +664,10 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                 };
                 if let Some(argv) = crate::answer_run::nudge_argv(&pending.reference, &note) {
                     // The nudge shares the answer's scope: the same
-                    // server root, through the one resolver.
-                    let argv = crate::answer_run::with_ops_root(argv, app.snapshot.as_ref());
+                    // server root the send went out with, even when
+                    // the snapshot refreshed since.
+                    let argv =
+                        crate::answer_run::with_specific_root(argv, pending.ops_root.as_deref());
                     effects.push(Effect::RunNudge { seq, argv });
                     // The in-flight send stays until the nudge folds:
                     // a stale nudge changes nothing, and the answer
@@ -1793,8 +1801,11 @@ fn answer_send(
         return Vec::new();
     };
     // The send scopes to the connected server's ops root, never the
-    // TUI's own working directory; an old server sends bare.
-    let argv = crate::answer_run::with_ops_root(argv, app.snapshot.as_ref());
+    // TUI's own working directory; an old server sends bare. The
+    // fold reuses the same root, so it is stored on the in-flight
+    // send beside the argv it scoped.
+    let ops_root = crate::answer_run::snapshot_ops_root(app.snapshot.as_ref()).map(str::to_string);
+    let argv = crate::answer_run::with_specific_root(argv, ops_root.as_deref());
     let seq = app.answer_seq;
     app.answer_seq = app.answer_seq.wrapping_add(1);
     app.answer_inflight = Some(AnswerInflight {
@@ -1804,6 +1815,7 @@ fn answer_send(
         message: message.clone(),
         discuss,
         has_agent: popup_has_agent(app),
+        ops_root,
     });
     // A typed send keeps its draft until the post lands; an option
     // send keeps whatever the box holds for the failure path.
@@ -5447,6 +5459,40 @@ mod tests {
     }
 
     #[test]
+    fn missing_korapy_yanks_the_sent_scope_after_a_snapshot_refresh() {
+        // The send scoped to the ops root the snapshot named when
+        // it went out: a refresh to a different root before the
+        // failure folds must not move `y` onto a command that was
+        // never sent.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        set_ops_root(&mut app, "/srv/old/ops");
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        set_ops_root(&mut app, "/srv/new/ops");
+        assert_eq!(
+            update(
+                &mut app,
+                Event::AnswerDone {
+                    seq: 0,
+                    result: AnswerRunResult::Failed(std::io::ErrorKind::NotFound),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(press(&mut app, "y"), Vec::new(), "`y` stays quiet");
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "korapy answer repo-a#38 1 --root=/srv/old/ops".to_string()
+            )],
+            "`y` yanks the sent scope, not the refreshed one"
+        );
+    }
+
+    #[test]
     fn failed_send_leaves_the_confirm_armed_and_quiet() {
         // No `korapy` on PATH shows the exact command on the armed
         // confirm so it reads on screen: `y` and `q` stay quiet
@@ -6554,6 +6600,28 @@ mod tests {
                 _ => false,
             }),
             "the nudge scopes to the server root too, got {effects:?}"
+        );
+    }
+
+    #[test]
+    fn the_nudge_reuses_the_sends_scope_after_a_refresh() {
+        // A post landing after the snapshot refreshed nudges the
+        // waiting agent at the ops root the answer used, not the
+        // refreshed one.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], true);
+        set_ops_root(&mut app, "/srv/old/ops");
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { .. })));
+        set_ops_root(&mut app, "/srv/new/ops");
+        let effects = update(&mut app, answer_done_ok(0));
+        assert!(
+            effects.iter().any(|effect| match effect {
+                Effect::RunNudge { argv, .. } => argv.contains(&"--root=/srv/old/ops".to_string()),
+                _ => false,
+            }),
+            "the nudge keeps the sent scope, got {effects:?}"
         );
     }
 
