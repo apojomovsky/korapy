@@ -836,14 +836,14 @@ def path_fact_offenders(root):
     `PROJECT_FILE`/`HOST_CONFIG_NAME` outside the helpers that own
     those facts, where `name` is the path relative to `root`
     (subpackages included). A bare constant (a default name, a
-    message word) is not a join and never counts. Files under a
-    `templates/` fixture tree are project scaffolding, not korapy's
-    own readers, and never count.
+    message word) is not a join and never counts. Files under the
+    top-level `templates/` fixture tree are project scaffolding,
+    not korapy's own readers, and never count.
     """
     offenders = {}
     for path in sorted(root.rglob("*.py")):
         rel = path.relative_to(root)
-        if "templates" in rel.parts:
+        if rel.parts[0] == "templates":
             continue
         name = rel.as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -933,6 +933,19 @@ class PathFactWalk(unittest.TestCase):
             "templates/scaffold/a.py": ("where = os.path.join(root, settings.PROJECT_FILE)\n"),
         }
         self.assertEqual(self.find(files), {})
+
+    def test_a_nested_templates_join_is_an_offender(self):
+        files = {
+            "pkg/templates/a.py": ("where = os.path.join(root, settings.PROJECT_FILE)\n"),
+        }
+        self.assertEqual(self.find(files), {"pkg/templates/a.py": [1]})
+
+    def test_same_basename_offenders_in_two_dirs_both_count(self):
+        files = {
+            "a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
+            "pkg/a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
+        }
+        self.assertEqual(self.find(files), {"a.py": [1], "pkg/a.py": [1]})
 
 
 class ResolveRoot(unittest.TestCase):
