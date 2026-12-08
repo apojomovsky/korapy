@@ -758,9 +758,18 @@ def resolve_root(explicit=None):
 
     The one resolver for that fact: an explicit root must hold a
     korapy.toml, else the nearest one upward wins (None when none
-    does). Every CLI spelling goes through here, so no second copy
-    can drift on the validation or the fallback. (Unrelated:
-    `init.resolve_root` finds a fresh clone's root through git.)
+    does). Every `--root` CLI spelling goes through here, so no
+    second copy can drift on the validation or the fallback.
+    (Unrelated: `init.resolve_root` finds a fresh clone's root
+    through git, and `snapshot._settings_root` probes which
+    project owns a directory for server-side settings loads,
+    falling back to registered coverage; the snapshot's
+    `ops_root` stamp uses `find_root`, never that fallback, so
+    a stale registration is never sent as `--root`. Likewise
+    `launchcli._root` resolves `--root` for the launch verbs
+    without the explicit-root project-file check, raising
+    `LaunchError` instead of `SettingsError`, so its errors
+    ride the launch exit-code mapping.)
     """
     if explicit and not os.path.isfile(project_path(explicit)):
         raise SettingsError(f"no {PROJECT_FILE} in --root {explicit}")
