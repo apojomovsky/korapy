@@ -350,7 +350,11 @@ def startup_print_list(paragraph):
 
     That parenthetical is the paragraph's print list (bare `--plain`
     prints Home, which is no positional): it carries no other
-    backticked tokens, so its span set is the paragraph's print set.
+    backticked tokens, so its span set is the set the exact pin
+    compares to the Usage prints. Only the list is read, not the
+    whole paragraph, so a print added outside the list stays
+    invisible to the pin; the list is the paragraph's canonical
+    print-naming site.
     """
     match = re.search(r"\(Home,[^)]*\)", paragraph)
     assert match is not None, "no (Home, ...) print list in the Startup paragraph"
@@ -364,6 +368,9 @@ def startup_prints(paragraph):
     prints, so its whole span set is the set to pin exactly to the
     Usage prints, keeping a list-only extra print from staying green
     the way the one-direction `startup_plain_names_the_prints` did.
+    List-scoped (see `startup_print_list`): the one-direction pin
+    reads the whole paragraph, so a print missing from the prose
+    still stales.
     """
     return {
         f"`{span.strip()}`"
@@ -377,9 +384,12 @@ def plain_sentence_print_list(section):
 
     That parenthetical is the flags-area `--plain` sentence's print
     list: it carries no other backticked tokens, so its span set is
-    the sentence's print set. It is resolved inside the flags-area
-    block (up to `Startup flags:`) so the Startup list never answers
-    for it.
+    the set the exact pin compares to the Usage prints. It is
+    resolved inside the flags-area block (up to `Startup flags:`) so
+    the Startup list never answers for it. Only the list is read, not
+    the whole sentence, so a print added outside the list stays
+    invisible to the pin; the list is the sentence's canonical
+    print-naming site.
     """
     start = section.index("`--plain` (or a non-tty stdout)")
     sentence = section[start : section.index("Startup flags:", start)]
@@ -395,6 +405,9 @@ def plain_sentence_prints(section):
     prints, so its whole span set is the set to pin exactly to the
     Usage prints, keeping a list-only extra print from staying green
     the way the one-direction `plain_sentence_names_the_prints` did.
+    List-scoped (see `plain_sentence_print_list`): the one-direction
+    pin reads the whole sentence, so a print missing from the prose
+    still stales.
     """
     return {
         f"`{span.strip()}`"
@@ -1382,7 +1395,7 @@ class TuiReference(unittest.TestCase):
         bullet = tui_help_plain_bullet()
         self.assertNotEqual(bullet_prints(bullet + " `diff2`"), set(tui_help_plain_prints()))
 
-    def test_startup_paragraph_names_exactly_the_usage_prints(self):
+    def test_startup_print_list_names_exactly_the_usage_prints(self):
         # Ticket 2110 (a review low from #2076): the Startup pin read
         # only from Usage to the paragraph, so a paragraph print the
         # Usage bracket lacks stayed green. The `(Home, ...)` list must
@@ -1403,7 +1416,7 @@ class TuiReference(unittest.TestCase):
         self.assertIn("`diff2`", extra)
         self.assertNotEqual(startup_prints(extra), set(tui_plain_prints()))
 
-    def test_plain_sentence_names_exactly_the_usage_prints(self):
+    def test_plain_sentence_print_list_names_exactly_the_usage_prints(self):
         # Ticket 2110 (a review low from #2076): the flags-area pin
         # read only from Usage to the sentence, so a sentence print
         # the Usage bracket lacks stayed green. Its print list must
