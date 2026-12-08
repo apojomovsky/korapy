@@ -25,6 +25,15 @@ FIXTURE = ROOT / "docs" / "assets" / "dashboard-fixture.json"
 #: strip and hint lines are unboxed and only need to fit.
 BORDER_OPENERS = ("┌", "│", "├", "└", "+", "|")
 
+#: (start, end) heading markers bounding each down-state section.
+#: The three down-line sites live in 1.1, 2.5 and 5; the pin
+#: asserts the compact shape inside each bound (Low 2122).
+DOWN_STATE_SECTION_BOUNDS = (
+    ("### 1.1 Home:", "### 1.2"),
+    ("### 2.5 Words:", "### 2.6"),
+    ("## 5. Layouts", "## 6."),
+)
+
 
 def display_width(line):
     """Display columns: wide and fullwidth count 2, the rest 1.
@@ -387,21 +396,25 @@ class LedgerDocContent(unittest.TestCase):
         self.assertIn("starts today", joined)
         self.assertIn("in review", joined)
 
-    def assert_down_state_shape(self, flat):
-        """The down-state pin both down-state tests share.
+    def assert_down_state_shape(self, text):
+        """The down-state pin the down-state tests share.
 
-        The stale placeholder stays absent and the compact shape
-        stays present at no fewer than the three down-state sites,
-        so a reword fails here instead of sending a reader at a
-        suffix the screen never prints. Low 2103: the floor is
-        `assertGreaterEqual`, never an exact count, so a fourth
-        legitimate mention (a new mockup or example reusing the
-        down line) stays green while a regressed site still fails
-        here: losing one site drops the count below three and
-        rewording one site back trips the stale-placeholder pin.
+        The stale placeholder stays absent everywhere and the
+        compact shape stays present once per down-state section
+        (1.1, 2.5, 5), so a reword fails here instead of sending
+        a reader at a suffix the screen never prints. Low 2122:
+        the pin is per section, never a global floor, so a
+        regressed site plus a fourth legitimate mention elsewhere
+        still fails here: the regressed section names no compact
+        shape even though the global count is back at three.
         """
-        self.assertNotIn("showing data from N ago", flat)
-        self.assertGreaterEqual(flat.count("showing data from 40s."), 3)
+        self.assertNotIn("showing data from N ago", text)
+        for start, end in DOWN_STATE_SECTION_BOUNDS:
+            self.assertIn(start, text)
+            self.assertIn(end, text)
+            begin = text.index(start)
+            section = text[begin : text.index(end, begin)]
+            self.assertIn("showing data from 40s.", section, f"down line missing in {start}")
 
     def test_the_down_state_names_the_compact_age(self):
         """Low 2058: the down title names the compact age, never `N ago`.
@@ -410,7 +423,7 @@ class LedgerDocContent(unittest.TestCase):
         `never`), with no `ago` suffix; the doc drifted to `showing
         data from N ago` at its three down-state sites.
         """
-        self.assert_down_state_shape(self.flat)
+        self.assert_down_state_shape(self.text)
 
     def test_the_down_state_pin_tolerates_a_fourth_mention(self):
         """Low 2103: a fourth legitimate down-line mention stays green.
@@ -418,8 +431,35 @@ class LedgerDocContent(unittest.TestCase):
         Replay that scenario in memory through the shared pin, so
         a future exact-count tightening fails here first.
         """
-        flat = self.flat + " Cannot reach the server; showing data from 40s."
-        self.assert_down_state_shape(flat)
+        text = self.text + "\nCannot reach the server; showing data from 40s.\n"
+        self.assert_down_state_shape(text)
+
+    def test_the_down_state_pin_catches_a_masked_regression(self):
+        """Low 2122: a regression plus an addition still fails.
+
+        Reword one down-state site to a non-compact shape (so the
+        global count drops to two) while a fourth legitimate
+        down-line mention is added elsewhere (so the count returns
+        to three with no stale placeholder): the old global floor
+        stays green, but the per-section pin fails on the
+        regressed section.
+        """
+        start, end = DOWN_STATE_SECTION_BOUNDS[1]
+        begin = self.text.index(start)
+        stop = self.text.index(end, begin)
+        reworded = self.text[begin:stop].replace(
+            "showing data from 40s.", "showing data from 40 seconds.", 1
+        )
+        masked = (
+            self.text[:begin]
+            + reworded
+            + self.text[stop:]
+            + "\nCannot reach the server; showing data from 40s.\n"
+        )
+        self.assertNotIn("showing data from N ago", masked)
+        self.assertGreaterEqual(masked.count("showing data from 40s."), 3)
+        with self.assertRaises(AssertionError):
+            self.assert_down_state_shape(masked)
 
 
 if __name__ == "__main__":
