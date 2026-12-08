@@ -373,6 +373,7 @@ class PullRequestTest(unittest.TestCase):
                 checks_state="passing",
                 checks_pending=0,
                 merge_sha=None,
+                merge_state="clean",
             ),
         )
         self.assertEqual(run.calls, [["api", "repos/acme/lib/pulls/7"]])
