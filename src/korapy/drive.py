@@ -352,6 +352,376 @@ settings.register(
     check=_nonnegative_int,
 )
 
+#: Seconds a pull request with no check runs at all waits before the
+#: loop asks its worker to merge the base branch. A fresh head resets
+#: the wait, and 0 disables the repair.
+DEFAULT_NO_CHECKS_GRACE_S = 1200
+
+settings.register(
+    "drive.no_checks_grace_s",
+    int,
+    DEFAULT_NO_CHECKS_GRACE_S,
+    "seconds a pull request with no check runs at all waits before the "
+    "loop resumes its worker to merge the base branch (0 disables the repair)",
+    check=_nonnegative_int,
+)
+
+#: Merge states that prove a check-less pull request waits on its
+#: branch, not on CI: a conflict, a branch behind its base, or a merge
+#: state GitHub has not computed yet. Anything else never qualifies.
+NO_CHECKS_MERGE_STATES = frozenset({"dirty", "behind", "unknown"})
+
+
+def no_checks_merge_due(
+    check_count, merge_state, age_s, worker_live, *, grace_s=DEFAULT_NO_CHECKS_GRACE_S
+) -> bool:
+    """Whether a check-less pull request needs a merge-base resume. Pure.
+
+    `check_count` is the check runs plus commit statuses on the head;
+    only zero qualifies. `merge_state` is the forge merge state
+    (`dirty`, `behind` or `unknown` qualify). `age_s` is the seconds
+    since the head last changed, so a new head resets the grace period.
+    `worker_live` is whether a worker unit still holds the ticket.
+    `grace_s` is the configured wait (0 disables the repair). Anything
+    unreadable fails closed.
+    """
+    if isinstance(grace_s, bool) or not isinstance(grace_s, (int, float)):
+        return False
+    if grace_s <= 0:
+        return False
+    if isinstance(check_count, bool) or not isinstance(check_count, int):
+        return False
+    if check_count != 0:
+        return False
+    if not isinstance(merge_state, str) or merge_state.lower() not in NO_CHECKS_MERGE_STATES:
+        return False
+    if isinstance(age_s, bool) or not isinstance(age_s, (int, float)):
+        return False
+    if age_s < grace_s:
+        return False
+    if worker_live is not True:
+        return False
+    return True
+
+
+def no_checks_merge_message(repo, number) -> str:
+    """The message a no-checks merge repair carries into the session. Pure."""
+    return (
+        f"{repo}#{number}: merge the base branch into your branch "
+        "(never rebase a pushed branch), resolve conflicts keeping both "
+        "sides' intent, run the checks, push, finish."
+    )
+
+
+def no_checks_candidates(rows, pr_info, live_set, now, *, grace_s=DEFAULT_NO_CHECKS_GRACE_S):
+    """Check-less pull requests owed a merge-base resume. Pure.
+
+    `rows` are the pass's ticket rows; `pr_info` maps
+    `(repo, pr number)` to `(check count, merge state, head updated at)`,
+    where the updated time is the linked pull's tracker `updated_at`
+    (a push bumps it, so a new head resets the grace period); rows
+    built without a tracker read carry no open pulls and never qualify.
+    `live_set` holds the `(repo, ticket number)` keys with a live
+    worker; `now` is the pass time. Returns
+    `[(repo, number, holder, pr number)]` in sorted order.
+    Anything unreadable fails closed.
+    """
+    if isinstance(grace_s, bool) or not isinstance(grace_s, (int, float)) or grace_s <= 0:
+        return []
+    live = set(live_set or ())
+    info = pr_info if isinstance(pr_info, dict) else {}
+    try:
+        moment = float(now)
+    except (TypeError, ValueError):
+        return []
+    due = []
+    for row in rows or ():
+        repo = getattr(row, "repo", "")
+        number = getattr(row, "number", 0)
+        holder = getattr(row, "agent", "")
+        if not isinstance(repo, str) or not repo:
+            continue
+        if isinstance(number, bool) or not isinstance(number, int):
+            continue
+        if not holder or not is_managed_agent(holder):
+            continue
+        pulls = getattr(row, "pulls", ()) or ()
+        opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+        if len(opened) != 1:
+            continue
+        pr_number = getattr(opened[0], "number", 0)
+        entry = info.get((repo, pr_number))
+        if not isinstance(entry, (tuple, list)) or len(entry) != 3:
+            continue
+        check_count, merge_state, updated_at = entry
+        try:
+            age = moment - float(updated_at)
+        except (TypeError, ValueError):
+            continue
+        if no_checks_merge_due(
+            check_count, merge_state, age, (repo, number) in live, grace_s=grace_s
+        ):
+            due.append((repo, number, holder, pr_number))
+    return sorted(due)
+
+
+def apply_no_checks_resumes(due, *, resume_one, events=None, now=0.0):
+    """Resume every due check-less ticket through the resume seam.
+
+    `due` is the `no_checks_candidates` list; `resume_one(repo, number,
+    message)` is the existing worker-resume seam, which refuses (by
+    raising) when the launch path rejects the resume. Returns
+    `{"resumed": [...], "refused": [...]}`. A refused resume is never
+    recorded and journals nothing; a success journals one event. The
+    resume bounds (budget and backoff) live in the caller, which
+    refuses through the same seam before launching.
+    """
+    resumed: list = []
+    refused: list = []
+    for repo, number, _holder, _pr_number in due or ():
+        try:
+            resume_one(repo, number, no_checks_merge_message(repo, number))
+        except Exception as err:
+            refused.append((repo, number, f"{err}"))
+            continue
+        resumed.append((repo, number))
+        if events is not None:
+            try:
+                events.append(
+                    {
+                        "event": "no-checks-merge-resume",
+                        "at": now,
+                        "ticket": f"{repo}#{number}",
+                    }
+                )
+            except Exception:
+                pass
+    return {"resumed": resumed, "refused": refused}
+
+
+def run_no_checks_repair(
+    *,
+    rows_by_key,
+    projects_for,
+    live_units,
+    forge,
+    launcher,
+    now,
+    grace_s=DEFAULT_NO_CHECKS_GRACE_S,
+    worker_resumes=None,
+    worker_resume_max=None,
+    worker_resume_backoff_s=None,
+    worker_resume_state_path=None,
+    finished=None,
+    skip_keys=(),
+    out=None,
+    err=None,
+    events=None,
+    idle=(),
+):
+    """Resume check-less stuck pull requests through the launch seam.
+
+    `rows_by_key` maps `(repo, number)` to the pass's rows with linked
+    pulls; `projects_for` maps each key to its owning project; `live_units`
+    holds the `(repo, number)` pairs with a live unit; `forge` reads the
+    pull request (merge state and head) plus the head check total; `launcher`
+    is the existing launch path (`launcher(project, repo, number, "resume",
+    holder, title, now=now, message=..., idle=idle)`). `worker_resumes`,
+    `worker_resume_max`, `worker_resume_backoff_s`,
+    `worker_resume_state_path` and `finished` are the pass's resume
+    accounting, resolved exactly as the claim path resolves them: the
+    same budget and backoff bound these resumes, a ticket inside the
+    backoff window or past its budget is refused without launching,
+    successes record through `record_worker_resume` and persist to the
+    state path, and the updated map returns under `"worker_resumes"`.
+    `skip_keys` holds `(repo, number)` pairs this pass already launched;
+    they are skipped before any forge read, so a ticket the claim path
+    resumed is never resumed twice. Returns `{"resumed": [...],
+    "refused": [...], "forge_calls": N, "worker_resumes": {...}}`.
+    Anything unreadable fails closed for that ticket; a refused launch
+    (and a backoff or exhausted budget) is never recorded. `grace_s`
+    of 0 disables the repair without spending any forge call. The loop
+    pre-filters on the grace period alone (a read-saving shortcut for
+    the age gate); every other gate lives in `no_checks_candidates`,
+    and the resume bounds live in `worker_resume_plan`, so this
+    function owns no second copy of either decision.
+    """
+    resumed: list = []
+    refused: list = []
+    calls = 0
+    resume_max = worker_resume_max if worker_resume_max is not None else DEFAULT_WORKER_RESUME_MAX
+    resume_backoff = (
+        worker_resume_backoff_s
+        if worker_resume_backoff_s is not None
+        else DEFAULT_WORKER_RESUME_BACKOFF_S
+    )
+    if worker_resume_state_path is not None:
+        resumes = prune_worker_resumes(load_worker_resumes(worker_resume_state_path), finished)
+    else:
+        resumes = dict(worker_resumes or {})
+    live = set(live_units or ())
+    skip = set(skip_keys or ())
+    try:
+        moment = float(now)
+    except (TypeError, ValueError):
+        return {
+            "resumed": resumed,
+            "refused": refused,
+            "forge_calls": calls,
+            "worker_resumes": resumes,
+        }
+    if isinstance(grace_s, bool) or not isinstance(grace_s, (int, float)) or grace_s <= 0:
+        return {
+            "resumed": resumed,
+            "refused": refused,
+            "forge_calls": calls,
+            "worker_resumes": resumes,
+        }
+    if forge is None or launcher is None:
+        return {
+            "resumed": resumed,
+            "refused": refused,
+            "forge_calls": calls,
+            "worker_resumes": resumes,
+        }
+    table = rows_by_key or {}
+    owners = projects_for or {}
+    rows = []
+    pr_info: dict = {}
+    for key in sorted(table):
+        row = table[key]
+        repo, number = key
+        if not owners.get(key, ""):
+            continue
+        if getattr(row, "state", "") != "open":
+            continue
+        holder = getattr(row, "agent", "") or ""
+        if not holder or not is_managed_agent(holder):
+            continue
+        if (repo, number) in skip:
+            continue
+        pulls = getattr(row, "pulls", ()) or ()
+        opened = [pull for pull in pulls if getattr(pull, "state", "") == "open"]
+        if len(opened) != 1:
+            continue
+        pr_number = getattr(opened[0], "number", 0)
+        try:
+            updated = float(getattr(opened[0], "updated_at", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if moment - updated < grace_s:
+            continue
+        try:
+            pr = forge.pull_request(repo, pr_number)
+            calls += 1
+        except Exception as problem:
+            if err is not None:
+                print(
+                    f"korapy drive: no-checks {repo}#{number}: pull read failed ({problem})",
+                    file=err,
+                )
+            continue
+        merge_state = getattr(pr, "merge_state", "")
+        total = getattr(forge, "total_checks", None)
+        if not callable(total):
+            continue
+        try:
+            check_count = total(repo, getattr(pr, "head_sha", ""))
+            calls += 1
+        except Exception as problem:
+            if err is not None:
+                print(
+                    f"korapy drive: no-checks {repo}#{number}: checks read failed ({problem})",
+                    file=err,
+                )
+            continue
+        rows.append(row)
+        pr_info[(repo, pr_number)] = (check_count, merge_state, updated)
+    due = no_checks_candidates(rows, pr_info, live, moment, grace_s=grace_s)
+    planned = []
+    for entry in due:
+        due_repo, due_number, due_holder = entry[0], entry[1], entry[2]
+        step = worker_resume_plan(
+            resumes,
+            due_repo,
+            due_number,
+            due_holder,
+            now=moment,
+            resume_max=resume_max,
+            backoff_s=resume_backoff,
+        )
+        if step[0] == "resume":
+            planned.append(entry)
+        elif step[0] == "wait":
+            _, wait_s, attempt = step
+            refused.append(
+                (
+                    due_repo,
+                    due_number,
+                    f"resume backoff, next try in {needsyou.format_span(wait_s)} "
+                    f"(resume {attempt} of {resume_max})",
+                )
+            )
+        else:
+            _, spent = step
+            refused.append(
+                (
+                    due_repo,
+                    due_number,
+                    f"resumes exhausted ({spent} of {resume_max}), held for the maintainer",
+                )
+            )
+
+    def resume_one(due_repo, due_number, message):
+        nonlocal resumes
+        due_row = table[(due_repo, due_number)]
+        due_holder = getattr(due_row, "agent", "") or ""
+        title = getattr(due_row, "title", "") or f"{due_repo}#{due_number}"
+        unit = launcher(
+            owners[(due_repo, due_number)],
+            due_repo,
+            due_number,
+            "resume",
+            due_holder,
+            title,
+            now=moment,
+            message=message,
+            idle=idle,
+        )
+        recorded = record_worker_resume(resumes, due_repo, due_number, due_holder, now=moment)
+        if worker_resume_state_path is not None:
+            try:
+                save_worker_resumes(worker_resume_state_path, recorded)
+            except OSError as problem:
+                if err is not None:
+                    print(
+                        f"korapy drive: cannot save the worker resume state: {problem}",
+                        file=err,
+                    )
+        resumes = recorded
+        return unit
+
+    outcome = apply_no_checks_resumes(planned, resume_one=resume_one, events=events, now=moment)
+    resumed.extend(outcome["resumed"])
+    refused.extend(outcome["refused"])
+    for repo, number in outcome["resumed"]:
+        if out is not None:
+            holder = getattr(table[(repo, number)], "agent", "")
+            print(
+                f"korapy drive: no-checks {repo}#{number}: resumed `{holder}` to merge the base",
+                file=out,
+            )
+    for repo, number, problem in refused:
+        if err is not None:
+            print(f"korapy drive: no-checks {repo}#{number}: resume refused ({problem})", file=err)
+    return {
+        "resumed": resumed,
+        "refused": refused,
+        "forge_calls": calls,
+        "worker_resumes": resumes,
+    }
+
+
 settings.register(
     "eligibility.milestone_first",
     bool,
@@ -10179,6 +10549,7 @@ def _launching_pass(
     resume_worktree_of=None,
     resume_git_run=None,
     review_tip_of=None,
+    no_checks_grace_s=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -10296,6 +10667,7 @@ def _launching_pass(
             resume_worktree_of=resume_worktree_of,
             resume_git_run=resume_git_run,
             review_tip_of=review_tip_of,
+            no_checks_grace_s=no_checks_grace_s,
         )
     except BaseException as problem:
         print(f"korapy drive: pass failed: {problem}", file=err)
@@ -10418,6 +10790,7 @@ def _launching_pass_body(
     resume_worktree_of=None,
     resume_git_run=None,
     review_tip_of=None,
+    no_checks_grace_s=None,
 ) -> int:
     """One claiming pass: sync, release, gate, claim, launch, merge, mirror, print.
 
@@ -11161,6 +11534,7 @@ def _launching_pass_body(
         for (repo, number), area_row in area_base.items():
             if repo in allowed:
                 area_rows[(project.name, repo, number)] = area_row
+    idle = idle_projects(gated_rows, [project.name for project in registered])
     try:
         final_rows, started, blocked, launched = _claim_and_launch(
             store,
@@ -11190,7 +11564,7 @@ def _launching_pass_body(
             area_configs=area_configs,
             area_errors=area_errors,
             milestone_projects={name for name, on in milestone_first_for(registered).items() if on},
-            idle=idle_projects(gated_rows, [project.name for project in registered]),
+            idle=idle,
             worker_resumes=worker_resumes,
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
@@ -11372,6 +11746,37 @@ def _launching_pass_body(
                         )
                 else:
                     _attempt_auto_merge(merge_run, candidate, err)
+    if no_checks_grace_s is not None and forge is not None and launcher is not None:
+        no_checks_projects = {}
+        for gated in final_rows:
+            no_checks_projects.setdefault((gated.repo, gated.number), gated.project)
+        no_checks_rows = _released_rows(
+            _items,
+            freed,
+            pulls_by_key=pulls_by_key,
+            pulls_errors=pull_errors,
+            claims_by_key=claims_by_key,
+        )
+        no_checks_outcome = run_no_checks_repair(
+            rows_by_key=no_checks_rows,
+            projects_for=no_checks_projects,
+            live_units=live_units,
+            forge=forge,
+            launcher=launcher,
+            now=now,
+            grace_s=no_checks_grace_s,
+            worker_resumes=worker_resumes,
+            worker_resume_max=worker_resume_max,
+            worker_resume_backoff_s=worker_resume_backoff_s,
+            worker_resume_state_path=worker_resume_state_path,
+            finished=finished,
+            skip_keys={(repo, number) for (_, repo, number) in launched},
+            out=out,
+            err=err,
+            events=journal,
+            idle=idle,
+        )
+        started += len(no_checks_outcome["resumed"])
     table = [
         Candidate(
             project=gated.project,
@@ -11517,6 +11922,7 @@ def run_pass(
     resume_worktree_of=None,
     resume_git_run=None,
     review_tip_of=None,
+    no_checks_grace_s=None,
 ) -> int:
     """One pass: gate and print, or sync, claim, launch, merge, mirror and print.
 
@@ -11888,6 +12294,7 @@ def run_pass(
                 resume_worktree_of=resume_worktree_of,
                 resume_git_run=resume_git_run,
                 review_tip_of=review_tip_of,
+                no_checks_grace_s=no_checks_grace_s,
                 **args,
             )
     except LockHeld as held:
