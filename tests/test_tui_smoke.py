@@ -195,16 +195,19 @@ class RefetchStubHandler(StubHandler):
         super().do_GET()
 
 
-def read_until(master, needle, timeout_s=20.0):
+def read_until(master, needle, timeout_s=20.0, initial=b""):
     """Read from the pty until ``needle`` appears or time runs out.
 
     Returns only the bytes read by this call, so a test can prove
     a sentence disappeared after a point instead of matching
-    output from before it.
+    output from before it. ``initial`` carries the tail already
+    seen by an earlier wait into the match, so a needle split
+    across the two reads still matches.
     """
     seen = b""
+    window = bytes(initial)
     deadline = time.monotonic() + timeout_s
-    while needle not in seen:
+    while needle not in window:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise AssertionError(f"timed out waiting for {needle!r}; saw {seen[-200:]!r}")
@@ -218,6 +221,7 @@ def read_until(master, needle, timeout_s=20.0):
         if not chunk:
             raise AssertionError(f"pty EOF before {needle!r}; saw {seen[-200:]!r}")
         seen += chunk
+        window += chunk
     return seen
 
 
@@ -252,11 +256,17 @@ def gap_pattern(text):
     return re.compile(sep.join(word_pattern(word) for word in text.split(b" ")))
 
 
-def read_until_pattern(master, pattern, timeout_s=20.0):
-    """Read until the regex ``pattern`` matches the bytes seen so far."""
+def read_until_pattern(master, pattern, timeout_s=20.0, initial=b""):
+    """Read until the regex ``pattern`` matches the bytes seen so far.
+
+    ``initial`` carries the tail already seen by an earlier wait
+    into the match, so a needle split across the two reads still
+    matches; only the newly read bytes are returned.
+    """
     seen = b""
+    window = bytes(initial)
     deadline = time.monotonic() + timeout_s
-    while not pattern.search(seen):
+    while not pattern.search(window):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise AssertionError(f"timed out waiting for {pattern.pattern!r}; saw {seen[-200:]!r}")
@@ -270,6 +280,7 @@ def read_until_pattern(master, pattern, timeout_s=20.0):
         if not chunk:
             raise AssertionError(f"pty EOF before {pattern.pattern!r}; saw {seen[-200:]!r}")
         seen += chunk
+        window += chunk
     return seen
 
 
@@ -299,6 +310,32 @@ def read_until_closed(master, needle, timeout_s=20.0):
             break
         seen += chunk
     return seen
+
+
+class ReadUntilInitial(unittest.TestCase):
+    """The ``initial`` tail threads an earlier wait into the next match."""
+
+    def _pipe_with(self, chunk):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        os.write(write_fd, chunk)
+        return read_fd
+
+    def test_read_until_matches_across_the_boundary(self):
+        master = self._pipe_with(b"\x1b[7m")
+        seen = read_until(master, b"\x1b[9;1H\x1b[7m", timeout_s=5.0, initial=b"\x1b[9;1H")
+        self.assertEqual(seen, b"\x1b[7m")
+
+    def test_read_until_pattern_matches_across_the_boundary(self):
+        master = self._pipe_with(b"need you")
+        seen = read_until_pattern(
+            master,
+            gap_pattern(b"7 things need you"),
+            timeout_s=5.0,
+            initial=b"7 things ",
+        )
+        self.assertEqual(seen, b"need you")
 
 
 @unittest.skipUnless(
@@ -342,7 +379,10 @@ class TuiSmoke(unittest.TestCase):
         the key): the query cases pass ``COLORTERM=truecolor`` with
         ``NO_COLOR`` and ``COLORFGBG`` scrubbed so the suite's own
         terminal never leaks into the detection, and the saved-copy
-        cases point ``KORAPY_CACHE`` at a scratch dir. ``extra_argv``
+        cases point ``KORAPY_CACHE`` at a scratch dir. The query
+        budget knob is scrubbed too, so an exported
+        ``KORAPY_TUI_QUERY_TIMEOUT_MS`` never leaks into a case
+        asserting the default budget. ``extra_argv``
         appends flags such as ``--poll-s``.
         """
         master, slave = pty.openpty()
@@ -351,6 +391,7 @@ class TuiSmoke(unittest.TestCase):
         env = dict(os.environ, TERM="xterm-256color")
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
+        env.pop("KORAPY_TUI_QUERY_TIMEOUT_MS", None)
         if extra_env:
             for key, value in extra_env.items():
                 if value is None:
@@ -1611,6 +1652,7 @@ class TuiSmoke(unittest.TestCase):
                     master,
                     verdict,
                     timeout_s=30,
+                    initial=seen,
                 )
             # Settle on the bar itself, not on an idle timer: the
             # first frame paints the verdict and the moved bar
@@ -1618,9 +1660,11 @@ class TuiSmoke(unittest.TestCase):
             # digit, so once the row-9 bar has arrived no later byte
             # can move it. The bar is emitted exactly once, so like
             # the verdict above, only wait for it when the earlier
-            # reads have not already carried it in.
+            # reads have not already carried it in. The earlier
+            # bytes ride along for the match, so a bar split
+            # across the two reads still settles.
             if b"\x1b[9;1H\x1b[7m" not in seen:
-                seen += read_until(master, b"\x1b[9;1H\x1b[7m", timeout_s=30)
+                seen += read_until(master, b"\x1b[9;1H\x1b[7m", timeout_s=30, initial=seen)
             self.assertNotIn(
                 b"\x1b[8;1H\x1b[7m",
                 seen,
