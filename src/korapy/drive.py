@@ -183,7 +183,8 @@ settings.register(
     int,
     DEFAULT_PULLS_MAX_CALLS,
     "max GitHub calls one pass spends listing open pulls plus recently "
-    "updated closed pulls (tickets past the cap fail closed)",
+    "updated closed pulls (tickets past the cap fail closed; the "
+    "no-checks repair shares what the listing leaves)",
     check=_positive_calls,
 )
 
@@ -508,6 +509,7 @@ def run_no_checks_repair(
     launcher,
     now,
     grace_s=DEFAULT_NO_CHECKS_GRACE_S,
+    forge_max_calls=None,
     worker_resumes=None,
     worker_resume_max=None,
     worker_resume_backoff_s=None,
@@ -536,19 +538,32 @@ def run_no_checks_repair(
     state path, and the updated map returns under `"worker_resumes"`.
     `skip_keys` holds `(repo, number)` pairs this pass already launched;
     they are skipped before any forge read, so a ticket the claim path
-    resumed is never resumed twice. Returns `{"resumed": [...],
-    "refused": [...], "forge_calls": N, "worker_resumes": {...}}`.
-    Anything unreadable fails closed for that ticket; a refused launch
-    (and a backoff or exhausted budget) is never recorded. `grace_s`
-    of 0 disables the repair without spending any forge call. The loop
-    pre-filters on the grace period alone (a read-saving shortcut for
-    the age gate); every other gate lives in `no_checks_candidates`,
-    and the resume bounds live in `worker_resume_plan`, so this
-    function owns no second copy of either decision.
+    resumed is never resumed twice. `forge_max_calls` (None spends
+    uncapped) caps the forge reads for the pass: the launching pass
+    threads what is left of its `drive.pulls_max_calls` budget, so the
+    repair never spends outside the rendered pulls accounting. Returns
+    `{"resumed": [...], "refused": [...], "forge_calls": N,
+    "forge_limited": bool, "worker_resumes": {...}}`: `forge_limited`
+    reads True when the cap stopped the repair with candidates left
+    unread. Anything unreadable fails closed for that ticket; a refused
+    launch (and a backoff or exhausted budget) is never recorded.
+    `grace_s` of 0 disables the repair without spending any forge call.
+    The loop pre-filters on the grace period alone (a read-saving
+    shortcut for the age gate); every other gate lives in
+    `no_checks_candidates`, and the resume bounds live in
+    `worker_resume_plan`, so this function owns no second copy of
+    either decision.
     """
     resumed: list = []
     refused: list = []
     calls = 0
+    limited = False
+    if isinstance(forge_max_calls, bool):
+        cap = None
+    elif isinstance(forge_max_calls, int):
+        cap = max(0, forge_max_calls)
+    else:
+        cap = None
     resume_max = worker_resume_max if worker_resume_max is not None else DEFAULT_WORKER_RESUME_MAX
     resume_backoff = (
         worker_resume_backoff_s
@@ -568,6 +583,7 @@ def run_no_checks_repair(
             "resumed": resumed,
             "refused": refused,
             "forge_calls": calls,
+            "forge_limited": limited,
             "worker_resumes": resumes,
         }
     if isinstance(grace_s, bool) or not isinstance(grace_s, (int, float)) or grace_s <= 0:
@@ -575,6 +591,7 @@ def run_no_checks_repair(
             "resumed": resumed,
             "refused": refused,
             "forge_calls": calls,
+            "forge_limited": limited,
             "worker_resumes": resumes,
         }
     if forge is None or launcher is None:
@@ -582,6 +599,7 @@ def run_no_checks_repair(
             "resumed": resumed,
             "refused": refused,
             "forge_calls": calls,
+            "forge_limited": limited,
             "worker_resumes": resumes,
         }
     table = rows_by_key or {}
@@ -611,6 +629,9 @@ def run_no_checks_repair(
             continue
         if moment - updated < grace_s:
             continue
+        if cap is not None and calls >= cap:
+            limited = True
+            break
         try:
             pr = forge.pull_request(repo, pr_number)
             calls += 1
@@ -625,6 +646,9 @@ def run_no_checks_repair(
         total = getattr(forge, "total_checks", None)
         if not callable(total):
             continue
+        if cap is not None and calls >= cap:
+            limited = True
+            break
         try:
             check_count = total(repo, getattr(pr, "head_sha", ""))
             calls += 1
@@ -718,6 +742,7 @@ def run_no_checks_repair(
         "resumed": resumed,
         "refused": refused,
         "forge_calls": calls,
+        "forge_limited": limited,
         "worker_resumes": resumes,
     }
 
@@ -11763,6 +11788,11 @@ def _launching_pass_body(
             pulls_errors=pull_errors,
             claims_by_key=claims_by_key,
         )
+        # The repair shares the pass's pulls budget: what the listing
+        # already spent leaves this many reads, resolved through the
+        # same `_pulls_budget` helper the gate uses, so the repair never
+        # spends outside the rendered pulls accounting.
+        no_checks_budget = max(0, sync._pulls_budget(pulls_max_calls) - pulls_calls)
         no_checks_outcome = run_no_checks_repair(
             rows_by_key=no_checks_rows,
             projects_for=no_checks_projects,
@@ -11771,6 +11801,7 @@ def _launching_pass_body(
             launcher=launcher,
             now=now,
             grace_s=no_checks_grace_s,
+            forge_max_calls=no_checks_budget,
             worker_resumes=worker_resumes,
             worker_resume_max=worker_resume_max,
             worker_resume_backoff_s=worker_resume_backoff_s,
@@ -11783,6 +11814,14 @@ def _launching_pass_body(
             idle=idle,
         )
         started += len(no_checks_outcome["resumed"])
+        pulls_calls += no_checks_outcome["forge_calls"]
+        if no_checks_outcome["forge_limited"]:
+            pulls_limited = True
+            print(
+                f"korapy drive: no-checks repair limited at "
+                f"{no_checks_budget} call(s), some tickets left unchecked",
+                file=err,
+            )
     table = [
         Candidate(
             project=gated.project,

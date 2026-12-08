@@ -675,7 +675,13 @@ States and who moves them:
   `drive.worker_resume_backoff_s`): a ticket inside the backoff window
   or past its budget is refused without launching, a refused resume
   (capacity, share, backoff, budget) is never recorded, and a ticket
-  the pass already launched is never resumed twice.
+  the pass already launched is never resumed twice. The repair's
+  forge reads (one pull read plus one check-total read per stale
+  ticket) share the pass's `drive.pulls_max_calls` budget
+  (default in [`configuration.md`](configuration.md)): the repair
+  spends only what the pulls listing left, stops capped with the
+  leftover tickets unchecked, and its calls fold into the pass's
+  `pulls calls` accounting, so the cap and the report stay honest.
 - Approved with only lows: the ticket is merge-ready and the loop
   launches nothing. The lows stay in the review record for the
   coordinator (or a future merge verb) to file as issues; no fix
