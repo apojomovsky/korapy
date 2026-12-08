@@ -906,5 +906,48 @@ class PathFactWalk(unittest.TestCase):
         self.assertEqual(self.find(files), {})
 
 
+class ResolveRoot(unittest.TestCase):
+    """One helper for the `--root` flag both CLIs share.
+
+    The review of the toast-ops-root fix found the validation plus
+    upward-search pair copied across `answercli` and `cli`, each able
+    to drift on its own. This pins the single copy.
+    """
+
+    def make_root(self, tmp):
+        root = os.path.join(tmp, "ops")
+        os.mkdir(root)
+        with open(os.path.join(root, settings.PROJECT_FILE), "w", encoding="utf-8"):
+            pass
+        return root
+
+    def test_an_explicit_root_with_a_project_file_wins(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            root = self.make_root(tmp)
+            self.assertEqual(settings.resolve_root(root), root)
+
+    def test_an_explicit_root_without_a_project_file_is_usage(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            with self.assertRaises(settings.SettingsError) as ctx:
+                settings.resolve_root(tmp)
+            self.assertIn("--root", str(ctx.exception))
+            self.assertIn(settings.PROJECT_FILE, str(ctx.exception))
+
+    def test_no_flag_searches_upward_from_the_working_directory(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            root = self.make_root(tmp)
+            here = os.getcwd()
+            os.chdir(root)
+            self.addCleanup(os.chdir, here)
+            self.assertEqual(settings.resolve_root(None), root)
+
+    def test_no_flag_and_no_project_file_upward_is_none(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            here = os.getcwd()
+            os.chdir(tmp)
+            self.addCleanup(os.chdir, here)
+            self.assertIsNone(settings.resolve_root(None))
+
+
 if __name__ == "__main__":
     unittest.main()
