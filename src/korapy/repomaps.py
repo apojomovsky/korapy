@@ -375,15 +375,16 @@ def production_status_inputs(registered, *, now, path=None, mapping=None, git=No
 
     The one builder of the Status step's liveness inputs: the live
     units plus the registry ticket index, every repo a store key
-    through the one short-to-tracker map. The loop pass and the board
-    sweep both feed these into `status_live_keys`, so the two never
-    disagree on which claims count as live. `path` is the registry
-    dir seam tests inject; production reads the host registry. `git`
-    names the origin-lookup seam for entries without an explicit
-    tracker repo; `mapping` is the pass's one per-project
-    short-to-tracker map, built when none is given. Raises the
-    settings error when the registry or project settings are bad, and
-    `units.Unreachable` when a unit listing fails.
+    through the one short-to-tracker map. The loop pass feeds these
+    into `status_live_keys`; the board sweep resolves the same set
+    through `production_status_live_keys`, which degrades per source
+    like the pass, so the two never disagree on which claims count as
+    live. `path` is the registry dir seam tests inject; production
+    reads the host registry. `git` names the origin-lookup seam for
+    entries without an explicit tracker repo; `mapping` is the pass's
+    one per-project short-to-tracker map, built when none is given.
+    Raises the settings error when the registry or project settings
+    are bad, and `units.Unreachable` when a unit listing fails.
     """
     mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
     _, live_units, _ = production_orphan_inputs(registered, now=now, path=path, mapping=mapping)
@@ -391,3 +392,44 @@ def production_status_inputs(registered, *, now, path=None, mapping=None, git=No
         registered, now=now, path=path, mapping=mapping
     )
     return live_units, agent_states, agent_tickets
+
+
+def production_status_live_keys(registered, claims, *, now, path=None, mapping=None, git=None):
+    """`(live, note)`: the Status live set, degraded per source like the pass.
+
+    The one resolver the board sweep shares with the loop pass: the
+    live units plus the registry ticket index feed `status_live_keys`
+    over `claims`, every repo a store key through the one
+    short-to-tracker map, resolved once and threaded into both input
+    builders. A dead unit listing degrades to no live units while the
+    registry inputs survive (with a note naming the cause), exactly
+    the pass's degradation, so the sweep derives the same set the
+    next loop pass derives instead of promoting a dead card the pass
+    would demote. `path` is the registry dir seam tests inject;
+    production reads the host registry. `git` names the origin-lookup
+    seam for entries without an explicit tracker repo; `mapping` is
+    the pass's one per-project short-to-tracker map, built when none
+    is given. Raises the settings error when the registry or project
+    settings are bad: liveness itself is unknown then, and the caller
+    holds every claim instead of demoting on partial knowledge.
+    """
+    mapping = _resolved_maps(registered, mapping, syncli.git if git is None else git)
+    agent_states, _, agent_tickets = production_stuck_inputs(
+        registered, now=now, path=path, mapping=mapping
+    )
+    try:
+        _, live_units, _ = production_orphan_inputs(registered, now=now, path=path, mapping=mapping)
+    except units.Unreachable as problem:
+        live_units = frozenset()
+        note = f"cannot read live units, liveness reads from the registry ({problem})"
+    else:
+        note = None
+    return (
+        status_live_keys(
+            claims,
+            live_units=live_units,
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+        ),
+        note,
+    )
