@@ -4722,7 +4722,7 @@ mod tests {
         let doc = fixture_doc();
         assert_eq!(
             title_line(Some(&doc), 40, crate::render::Outage::Down { cold: None }),
-            "host-1  Cannot reach the server; showing data from 40 s ago."
+            "host-1  Cannot reach the server; showing data from 40s."
         );
     }
 
@@ -4747,7 +4747,7 @@ mod tests {
                     cold: None
                 }
             ),
-            "host-1  Server slow (6 s); showing data from 40 s ago."
+            "host-1  Server slow (6 s); showing data from 40s."
         );
     }
 
@@ -4825,7 +4825,7 @@ mod tests {
         );
         assert_eq!(
             frame.header[0].text,
-            "host-1  Cannot reach the server; showing data from 40 s ago."
+            "host-1  Cannot reach the server; showing data from 40s."
         );
         assert_eq!(frame.header[0].tone, Tone::Err);
         assert_eq!(

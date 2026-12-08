@@ -184,10 +184,6 @@ pub fn goto_candidate_line(reference: &str, id: &str) -> String {
     format!("{reference} {id}")
 }
 
-/// The down age phrase (`40 s ago`, design 2.4).
-pub fn age_ago(age_s: u64) -> String {
-    format!("{age_s} s ago")
-}
 /// The host fallback when the snapshot names none.
 pub const UNKNOWN_HOST: &str = "unknown host";
 /// The skeleton screen title, pinned by the T1 snapshots.
@@ -377,7 +373,8 @@ pub fn ended_line(count: usize) -> String {
     }
 }
 
-/// The down line for an age phrase (`never`, `3 s ago`).
+/// The down line for an age phrase (`never`, `40s`): the age
+/// reads the compact words, so an old reading names its scale.
 pub fn down_line(age: &str) -> String {
     format!("{CANNOT_REACH}{age}.")
 }
@@ -403,7 +400,8 @@ pub fn saved_copy_line(age_s: u64) -> String {
 /// last-good age instead of reading unreachable.
 pub const SLOW: &str = "Server slow";
 
-/// The slow line for an age phrase and the elapsed read (`6 s`).
+/// The slow line for an age phrase and the elapsed read (`6 s`):
+/// the age reads the compact words (`40s`), like the down line.
 pub fn slow_line(age: &str, elapsed_s: u64) -> String {
     format!("{SLOW} ({elapsed_s} s); showing data from {age}.")
 }
@@ -1124,7 +1122,7 @@ mod tests {
             SKELETON_TITLE.to_string(),
             down_line(NEVER),
             down_line("3 s ago"),
-            down_line(&age_ago(40)),
+            down_line(&compact_age(40)),
             waiting_line("127.0.0.1:8420"),
             too_small_line(39, 12),
             age_old(40),
@@ -1681,14 +1679,14 @@ mod tests {
     #[test]
     fn slow_lines_name_the_elapsed_time_not_the_address() {
         assert_eq!(
-            slow_line(&age_ago(40), 6),
-            "Server slow (6 s); showing data from 40 s ago."
+            slow_line(&compact_age(40), 6),
+            "Server slow (6 s); showing data from 40s."
         );
         assert_eq!(
             slow_at_line("127.0.0.1:8420", 5, 6),
             "Server slow at 127.0.0.1:8420 (6 s); retrying in 5 s."
         );
-        assert_ne!(slow_line(&age_ago(40), 6), down_line(&age_ago(40)));
+        assert_ne!(slow_line(&compact_age(40), 6), down_line(&compact_age(40)));
         assert_eq!(read_word(3), "(read 3 s)");
     }
 
@@ -1699,8 +1697,8 @@ mod tests {
             "Cannot reach the server; showing data from never."
         );
         assert_eq!(
-            down_line(&age_ago(40)),
-            "Cannot reach the server; showing data from 40 s ago."
+            down_line(&compact_age(40)),
+            "Cannot reach the server; showing data from 40s."
         );
         assert_eq!(age_old(40), "40 s ago");
         assert_eq!(age_noun(4), "4 s");

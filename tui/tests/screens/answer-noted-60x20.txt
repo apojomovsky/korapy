@@ -13,7 +13,7 @@ p┃Project: proj-a                                         ┃…
 ├┃d) Discuss it                                           ┃┤
 │┃o) My own answer                                        ┃│
 └┃a coordinator reads it                                  ┃┘
-┌┃Answer … with option 1 + note "hi"? Enter send, m edit …┃┐
+┌┃Answer …#38 with option 1 + note "hi"? Enter send, m ed…┃┐
 │┃Ticket URL: https://example.com/repo-a/38               ┃│
 ├┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38          ┃┤
 └┗ Enter send  m note  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘

@@ -307,7 +307,7 @@ fn saved_outage_sentence(app: &App) -> Option<String> {
         )),
         Some(Footer::Slow { elapsed_s, .. }) => {
             let age_s = app.footer_age().unwrap_or(0);
-            Some(words::slow_line(&words::age_ago(age_s), *elapsed_s))
+            Some(words::slow_line(&words::compact_age(age_s), *elapsed_s))
         }
         _ => None,
     }
@@ -397,7 +397,7 @@ pub(crate) fn down_sentence(app: &App) -> Option<String> {
         }
         Some(Footer::Slow {
             age_s, elapsed_s, ..
-        }) => Some(words::slow_line(&words::age_ago(*age_s), *elapsed_s)),
+        }) => Some(words::slow_line(&words::compact_age(*age_s), *elapsed_s)),
         Some(Footer::Down {
             addr: Some(addr), ..
         }) if app.snapshot.is_none() => Some(words::cannot_reach_at_line(
@@ -405,7 +405,7 @@ pub(crate) fn down_sentence(app: &App) -> Option<String> {
             app.retry_in_s.max(1),
         )),
         Some(Footer::Down { .. }) if app.snapshot.is_none() => Some(words::down_line(words::NEVER)),
-        Some(Footer::Down { age_s, .. }) => Some(words::down_line(&words::age_ago(*age_s))),
+        Some(Footer::Down { age_s, .. }) => Some(words::down_line(&words::compact_age(*age_s))),
         _ => None,
     }
 }
@@ -486,12 +486,12 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
             };
             match outage {
                 Outage::Down { .. } => {
-                    return format!("{host}  {}", words::down_line(&words::age_ago(age_s)));
+                    return format!("{host}  {}", words::down_line(&words::compact_age(age_s)));
                 }
                 Outage::Slow { elapsed_s, .. } => {
                     return format!(
                         "{host}  {}",
-                        words::slow_line(&words::age_ago(age_s), elapsed_s)
+                        words::slow_line(&words::compact_age(age_s), elapsed_s)
                     );
                 }
                 Outage::Live { .. } => {}
@@ -3986,7 +3986,7 @@ mod tests {
         });
         let line = footer_line(&app);
         assert!(
-            line.contains("Cannot reach the server") && line.contains("40 s ago"),
+            line.contains("Cannot reach the server") && line.contains("40s"),
             "down names the last-good age, got {line:?}"
         );
     }
@@ -4001,7 +4001,7 @@ mod tests {
         });
         let line = footer_line(&app);
         assert!(
-            line.contains("Server slow (6 s)") && line.contains("40 s ago"),
+            line.contains("Server slow (6 s)") && line.contains("40s"),
             "slow names the elapsed read beside the age, got {line:?}"
         );
         assert!(
@@ -6231,7 +6231,11 @@ mod tests {
                 &["1", "m", "h", "i", "Enter"],
                 None,
                 &format!("answer-noted-{size}.txt"),
-                &["+ note \"hi\"? Enter send", "Enter send  m note  Esc back"],
+                &[
+                    "#38 with option 1 + note",
+                    "+ note \"hi\"? Enter send",
+                    "Enter send  m note  Esc back",
+                ],
             );
             // The typed confirm echoes the first line being sent.
             answer_screen(
@@ -8803,7 +8807,7 @@ mod tests {
         )
         .join("\n");
         assert!(
-            text.contains("Cannot reach the server; showing data from 40 s ago."),
+            text.contains("Cannot reach the server; showing data from 40s."),
             "{name}: the header names the outage, got {text:?}"
         );
         assert_eq!(
@@ -8816,7 +8820,7 @@ mod tests {
             "{name}: the verdict keeps the last good data, got {text:?}"
         );
         let head = truncate_line(
-            "host-1  Cannot reach the server; showing data from 40 s ago.",
+            "host-1  Cannot reach the server; showing data from 40s.",
             width,
             ascii,
         );
@@ -9171,7 +9175,7 @@ mod tests {
             "the slow footer keeps the saved line, got {line:?}"
         );
         assert!(
-            line.contains("Server slow (5 s); showing data from 240 s ago."),
+            line.contains("Server slow (5 s); showing data from 4m."),
             "the slow footer adds the slow sentence with the elapsed read, got {line:?}"
         );
         assert!(
@@ -9186,7 +9190,7 @@ mod tests {
             "the saved header survives the timeout, got {out:?}"
         );
         assert!(
-            out.contains("Server slow (5 s); showing data from 240 s ago."),
+            out.contains("Server slow (5 s); showing data from 4m."),
             "the drawn screen adds the slow sentence below the saved title, got {out:?}"
         );
     }
