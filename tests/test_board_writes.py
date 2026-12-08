@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from typing import Any
 
-from korapy import board, mirror, tracker
+from korapy import board, mirror, sync, tracker
 from korapy.github import board as boardmod
 from korapy.github import gh
 from tests.test_board_fields import FakePacer
@@ -604,6 +604,79 @@ class BoardStatusWriteTest(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, tracker.TrackerRateLimited)
         self.assertIn("board unreachable", str(caught.exception))
         self.assertEqual(caught.exception.exit_code, 3)
+
+    def test_timeout_select_mutation_stays_a_tracker_error(self):
+        run = BoardFakeRun()
+        script_status_schema(run)
+        script_item(run, 7)
+        run.script(SELECT_MARKER, [gh.GhError("unavailable", "gh timed out after 30s")])
+        with self.assertRaises(tracker.TrackerError) as caught:
+            write_tracker(run).write_option(REPO, 7, "opt-c")
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRejected)
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRateLimited)
+        self.assertIn("board unreachable", str(caught.exception))
+        self.assertEqual(caught.exception.exit_code, 3)
+
+    def test_not_found_only_select_mutation_stays_a_tracker_error(self):
+        run = BoardFakeRun()
+        script_status_schema(run)
+        script_item(run, 7)
+        run.script(SELECT_MARKER, [gh.GhError("other", json.dumps([{"type": "NOT_FOUND"}]))])
+        with self.assertRaises(tracker.TrackerError) as caught:
+            write_tracker(run).write_option(REPO, 7, "opt-c")
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRejected)
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRateLimited)
+        self.assertIn("board unreachable", str(caught.exception))
+        self.assertEqual(caught.exception.exit_code, 3)
+        self.assertFalse(sync._coolable_status_error(str(caught.exception)))
+
+    def test_pacing_give_up_select_mutation_stays_a_tracker_error(self):
+        pacing = "GraphQL pacing: 50 points unavailable for 10s; retry later"
+        self.assertFalse(gh.is_rate_limited(pacing))
+        run = BoardFakeRun()
+        script_status_schema(run)
+        script_item(run, 7)
+        run.script(SELECT_MARKER, [gh.GhError("unavailable", pacing)])
+        with self.assertRaises(tracker.TrackerError) as caught:
+            write_tracker(run).write_option(REPO, 7, "opt-c")
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRejected)
+        self.assertNotIsInstance(caught.exception, tracker.TrackerRateLimited)
+        self.assertIn("board unreachable", str(caught.exception))
+        self.assertEqual(caught.exception.exit_code, 3)
+
+
+class NotFoundOnlyTest(unittest.TestCase):
+    def test_missing_only_agrees_with_the_shared_predicate(self):
+        cases = [
+            [],
+            {},
+            "nope",
+            [{"type": "NOT_FOUND"}],
+            [{"type": "NOT_FOUND"}, {"type": "NOT_FOUND"}],
+            [{"type": "NOT_FOUND"}, {"type": "FORBIDDEN"}],
+            [{"message": "boom"}],
+            [None],
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(
+                    boardmod._missing_only(json.dumps(case)),
+                    boardmod._not_found_only(case),
+                )
+
+    def test_shared_predicate_rejects_non_lists_and_empty(self):
+        self.assertFalse(boardmod._not_found_only([]))
+        self.assertFalse(boardmod._not_found_only({}))
+        self.assertFalse(boardmod._not_found_only("nope"))
+        self.assertTrue(boardmod._not_found_only([{"type": "NOT_FOUND"}]))
+        self.assertFalse(boardmod._not_found_only([{"type": "NOT_FOUND"}, {"type": "FORBIDDEN"}]))
+
+    def test_body_errors_passes_only_misses_and_fails_closed_otherwise(self):
+        body = {"data": {}, "errors": [{"type": "NOT_FOUND"}]}
+        self.assertIsNone(boardmod._check_body_errors(body, None))
+        mixed = {"data": {}, "errors": [{"type": "NOT_FOUND"}, {"type": "FORBIDDEN"}]}
+        with self.assertRaises(tracker.TrackerError):
+            boardmod._check_body_errors(mixed, None)
 
 
 class FieldWriteTracker(FakeTracker):

@@ -1537,19 +1537,34 @@ def _response_body(err):
     return None
 
 
+def _not_found_only(errors) -> bool:
+    """Whether error entries are all NOT_FOUND misses, never a resolve.
+
+    The one predicate behind the miss and refusal classifiers, so a
+    second resolver cannot silently disagree: a failure that is only
+    misses fails closed as unreachable through the caller, never as a
+    rejection.
+    """
+    return (
+        isinstance(errors, list)
+        and len(errors) > 0
+        and all(isinstance(entry, dict) and entry.get("type") == "NOT_FOUND" for entry in errors)
+    )
+
+
 def _missing_only(text) -> bool:
     """Whether a failure is only NOT_FOUND entries, never a resolve.
 
     Seam doubles that raise instead of returning a body still name an
     unresolvable owner or board this way; anything broader fails closed.
+    Reads through the shared predicate, so the miss and refusal
+    classifiers agree on what counts as only-misses.
     """
     try:
         parsed = json.loads(text or "")
     except ValueError:
         return False
-    if not isinstance(parsed, list) or not parsed:
-        return False
-    return all(isinstance(entry, dict) and entry.get("type") == "NOT_FOUND" for entry in parsed)
+    return _not_found_only(parsed)
 
 
 def _errors_rate_limited(errors) -> bool:
@@ -1581,7 +1596,8 @@ def _refusal_errors(err, text):
     the error when the runner printed one, else a bare errors list as
     the message (the shape ``gh.graphql`` normalizes a refused mutation
     to). Empty entries and NOT_FOUND-only entries read as None, so a
-    miss still fails closed as unreachable through the caller.
+    miss still fails closed as unreachable through the caller. Only-misses
+    reads through the shared predicate, so this agrees with ``_missing_only``.
     """
     body = _response_body(err)
     errors = body.get("errors") if isinstance(body, dict) else None
@@ -1593,7 +1609,7 @@ def _refusal_errors(err, text):
         errors = parsed if isinstance(parsed, list) else None
     if not errors or not isinstance(errors, list):
         return None
-    if all(isinstance(entry, dict) and entry.get("type") == "NOT_FOUND" for entry in errors):
+    if _not_found_only(errors):
         return None
     return errors
 
@@ -1607,9 +1623,17 @@ def _write_error(err) -> iface.TrackerError:
     tracker answered and refused raises ``TrackerRejected`` naming the
     error entries, so callers report rejected, never unreachable; a
     failure with no answer behind it fails closed as ``TrackerError``.
+    The classifier reads the text only, like the label adapter's:
+    an ``unavailable`` kind without rate-limit wording (a timeout, a
+    missing binary, a pacing give-up) fails closed as unreachable for
+    the one card instead of halting the pass as a rate-limit outage.
+    This diverges from the sibling read paths on purpose: they halt
+    on the kind too, so a pacing give-up mid-status-pass fails each
+    remaining card individually here, and only the next read-path
+    scan re-halts the loop.
     """
     text = str(err) or repr(err)
-    if (isinstance(err, gh.GhError) and err.kind == "unavailable") or gh.is_rate_limited(text):
+    if gh.is_rate_limited(text):
         return iface.TrackerRateLimited(text, gh.retry_after_s(text))
     errors = _refusal_errors(err, text)
     if errors is not None:
@@ -1787,7 +1811,8 @@ def _check_body_errors(body, pacer) -> None:
     through ``_check_two_alias_errors`` instead. A transient conflict
     entry therefore fails closed here; only the populate operation
     retries those. A body with no errors, or only NOT_FOUND entries,
-    passes: the caller decides those from the data.
+    passes: the caller decides those from the data. Only-misses reads
+    through the shared predicate, so the classifiers agree.
     """
     errors = body.get("errors") if isinstance(body, dict) else None
     if not errors:
@@ -1797,7 +1822,7 @@ def _check_body_errors(body, pacer) -> None:
         raise iface.TrackerRateLimited(text, gh.retry_after_s(text))
     if any(isinstance(entry, dict) and entry.get("type") == "FORBIDDEN" for entry in errors):
         raise _BoardForbidden(json.dumps(errors))
-    if all(isinstance(entry, dict) and entry.get("type") == "NOT_FOUND" for entry in errors):
+    if _not_found_only(errors):
         return
     raise iface.TrackerError(f"board unreachable: {json.dumps(errors)}")
 
