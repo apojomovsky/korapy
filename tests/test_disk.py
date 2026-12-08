@@ -49,9 +49,14 @@ def _target_reaches_marker(target, marker):
     return marker in source
 
 
-def _class_seam_users(cls, cls_name, marker):
+def _class_seam_users(cls, cls_name, marker, _seen=None):
+    if _seen is None:
+        _seen = frozenset()
+    if id(cls) in _seen:
+        return frozenset()
+    _seen = _seen | {id(cls)}
     users = set()
-    for member_name in dir(cls):
+    for member_name in cls.__dict__:
         if member_name == "test_no_test_reaches_a_real_removal":
             continue
         try:
@@ -66,6 +71,10 @@ def _class_seam_users(cls, cls_name, marker):
             targets = (raw,)
         for target in targets:
             if inspect.isclass(target):
+                if id(target) not in _seen:
+                    users.update(
+                        _class_seam_users(target, f"{cls_name}.{member_name}", marker, _seen)
+                    )
                 continue
             if not callable(target):
                 continue
@@ -107,9 +116,12 @@ def _direct_real_seam_users():
     fails the guard instead of letting the docstring go stale.
 
     Class members resolve through `inspect.getattr_static`, so plain
-    methods, `@staticmethod` and `@classmethod` members are all pinned.
-    Attribute aliases with no retrievable source (such as a
-    `functools.partial` alias) are not pinned by this guard.
+    methods, `@staticmethod`, `@classmethod` and `@property` members are
+    all pinned. Only the defining class reports a member: inherited
+    helpers are attributed to their base, not to every subclass. Nested
+    classes recurse and report as `Outer.Inner.member`. Attribute
+    aliases with no retrievable source (such as a `functools.partial`
+    alias) are not pinned by this guard.
     """
     marker = "_REAL_PRODUCTION_REMOVE"
     users = set(_module_seam_users(globals(), marker))
@@ -1313,6 +1325,72 @@ class SeamGuardResolutionTest(unittest.TestCase):
                 return "ok"
 
         self.assertEqual(_class_seam_users(Dummy, "Dummy", self.SENTINEL), frozenset())
+
+    def test_property_getter_reaches_marker(self):
+        class Dummy:
+            @property
+            def prop(self):
+                return "PIN_SENTINEL_XYZ"
+
+        self.assertEqual(
+            _class_seam_users(Dummy, "Dummy", self.SENTINEL),
+            frozenset({"Dummy.prop"}),
+        )
+
+    def test_property_setter_reaches_marker(self):
+        class Dummy:
+            @property
+            def prop(self):
+                return self._prop
+
+            @prop.setter
+            def prop(self, value):
+                self._prop = "PIN_SENTINEL_XYZ"
+
+        self.assertEqual(
+            _class_seam_users(Dummy, "Dummy", self.SENTINEL),
+            frozenset({"Dummy.prop"}),
+        )
+
+    def test_inherited_members_attribute_to_the_defining_class(self):
+        class Base:
+            def helper(self):
+                return "PIN_SENTINEL_XYZ"
+
+        class Sub(Base):
+            pass
+
+        self.assertEqual(
+            _class_seam_users(Base, "Base", self.SENTINEL),
+            frozenset({"Base.helper"}),
+        )
+        self.assertEqual(_class_seam_users(Sub, "Sub", self.SENTINEL), frozenset())
+
+    def test_nested_class_method_reaches_marker(self):
+        class Dummy:
+            class Nested:
+                def helper(self):
+                    return "PIN_SENTINEL_XYZ"
+
+            def plain(self):
+                return "ok"
+
+        self.assertEqual(
+            _class_seam_users(Dummy, "Dummy", self.SENTINEL),
+            frozenset({"Dummy.Nested.helper"}),
+        )
+
+    def test_module_level_function_reaches_marker(self):
+        def probe():
+            return "PIN_SENTINEL_XYZ"
+
+        def clean():
+            return "ok"
+
+        self.assertEqual(
+            _module_seam_users({"probe": probe, "clean": clean}, self.SENTINEL),
+            frozenset({"probe"}),
+        )
 
 
 if __name__ == "__main__":
