@@ -1681,6 +1681,7 @@ class PeekLiveSession(unittest.TestCase):
         self.write_log(old, muse_line("run.output.delta", {"text": "old run"}) + "\n", self.OLD)
         ticket = self.ticket()
         os.makedirs(ticket, exist_ok=True)
+        # A scrubbed captured slice of a real resumed root (ticket 1957).
         fixture = os.path.join(os.path.dirname(__file__), "fixtures", "resumed-root-out.log")
         shutil.copy(fixture, os.path.join(ticket, "out.log"))
         os.utime(os.path.join(ticket, "out.log"), (self.NEW, self.NEW))
@@ -1834,6 +1835,7 @@ class PeekLiveSession(unittest.TestCase):
 
         ticket = self.ticket()
         os.makedirs(ticket, exist_ok=True)
+        # A scrubbed captured slice of real one-line verdicts (ticket 1957).
         fixture = os.path.join(os.path.dirname(__file__), "fixtures", "subagent-result.jsonl")
         shutil.copy(fixture, os.path.join(ticket, "out.log"))
         with open(os.path.join(ticket, "runtime"), "w", encoding="utf-8") as handle:
@@ -1892,6 +1894,58 @@ class PeekLiveSession(unittest.TestCase):
         for row in got["lines"]:
             self.assertNotIn("{", row["text"])
             self.assertNotIn("}", row["text"])
+
+
+class PeekScrubbedFixtures(unittest.TestCase):
+    """Both committed fixtures are scrubbed captured slices (ticket 1957).
+
+    `resumed-root-out.log` and `subagent-result.jsonl` carry the full
+    observed `muse exec --json` envelope (microsecond `recorded_at`,
+    `sequence`, `run_stream` linkage, roster noise, a terminal echo
+    joining every message of its run) with generic stand-in texts, the
+    shape the round-2 UI review of #1884 required instead of the old
+    hand-written synthetic records.
+    """
+
+    FIXTURES = ("resumed-root-out.log", "subagent-result.jsonl")
+
+    def records(self, name):
+        path = os.path.join(os.path.dirname(__file__), "fixtures", name)
+        with open(path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def test_every_record_carries_the_full_envelope(self):
+        for name in self.FIXTURES:
+            with self.subTest(fixture=name):
+                records = self.records(name)
+                self.assertGreater(len(records), 6)
+                stamps = [entry["recorded_at"] for entry in records]
+                self.assertTrue(all(isinstance(stamp, int) for stamp in stamps))
+                self.assertTrue(all(stamp >= 10**15 for stamp in stamps))
+                self.assertEqual(stamps, sorted(stamps))
+                sequences = [entry["sequence"] for entry in records]
+                self.assertEqual(sequences, sorted(sequences))
+                for entry in records:
+                    self.assertIn("run_stream", entry["payload"])
+                    self.assertIn("id", entry["payload"]["run_stream"])
+
+    def test_roster_noise_and_the_terminal_echo_read_nothing_twice(self):
+        for name in self.FIXTURES:
+            with self.subTest(fixture=name):
+                records = self.records(name)
+                types = [entry["payload_type"] for entry in records]
+                self.assertIn("task.lifecycle.status", types)
+                self.assertIn("run.usage", types)
+                terminal = [
+                    entry for entry in records if entry["payload_type"] == "run.terminal.completed"
+                ]
+                self.assertEqual(len(terminal), 1)
+                deltas = "".join(
+                    entry["payload"]["text"]
+                    for entry in records
+                    if entry["payload_type"] == "run.output.delta"
+                )
+                self.assertEqual(terminal[0]["payload"]["text"], deltas)
 
 
 class FakePeek:
