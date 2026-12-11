@@ -1016,17 +1016,22 @@ can drift; `--ascii` is the way out (ticket 1547).
 
 ## 5. Layouts
 
-The ledger rules from section 1.1 hold at every width. 80x24 is
-the floor for the full Home: the right-hand Running now and
-Limits tables split about 39 and 38 columns. 120x40 adds a NEXT
-STEP column to Needs you, DOING to Running now, a NOTE column
-(and the disk and github rows) to Limits, the Peek pane below
-the two tables, and the `merged` and `starts today` strip items.
-Between 60 and 79 columns the lower tables stack, under 60 the
-rows become two lines: the narrow-width ticket (#1405) owns those
-tiers, their thresholds and their screens. Under 40x12 the TUI
-shows only `terminal too small: needs 40x12, has WxH` with the
-real size, and still quits cleanly on `q` and `Ctrl-C`.
+The ledger rules from section 1.1 hold at every width. Home
+lays out in three tiers by terminal width: at 80 columns and up
+Running now and Limits sit side by side (80x24 is the floor for
+the full Home, splitting about 39 and 38 columns); from 60 to 79
+columns the two lower tables stack, Limits below Running now,
+one pane scrolling at a time under the one focus rule; below 60
+columns every row becomes two lines (ref, kind and age on the
+first line, the title on the second). 120x40 adds a NEXT STEP
+column to Needs you, DOING to Running now, a NOTE column (and
+the disk and github rows) to Limits, the Peek pane below the two
+tables, and the `merged` and `starts today` strip items. At the
+side-by-side widths Tab on the Limits pane opens the Limits
+overlay over the below-the-fold rows, and Esc closes it. Under
+40x12 the TUI shows only `terminal too small: needs 40x12, has
+WxH` with the real size, and still quits cleanly on `q` and
+`Ctrl-C`.
 
 All width math uses display width: box-drawing and `●◆▲` are
 East Asian ambiguous width (section 4), so a terminal that

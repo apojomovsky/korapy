@@ -3287,12 +3287,26 @@ fn dispatch(app: &mut App, action: Option<Action>) -> Vec<Effect> {
         }
         Some(Action::Close) => {
             // Esc closes the help overlay first and never quits;
-            // with no overlay open it closes the agent view (restoring
-            // the pane's prior openness), and on the peek pane it
-            // returns focus to the list (the spec: Esc back to the
-            // list). The pane stays open on Home.
+            // with no overlay open the Limits overlay goes next
+            // (staying on the Limits pane), then the agent view
+            // (restoring the pane's prior openness), and on the peek
+            // pane focus returns to the list (the spec: Esc back to
+            // the list). The pane stays open on Home.
             if app.home.show_help {
                 app.home.show_help = false;
+            } else if app.screen == Screen::Home && app.home.limits_overlay {
+                // The Limits overlay is one state bit with one
+                // resolver: route Esc through the Home slot, which
+                // dismisses the overlay in place.
+                let coloured = app.coloured();
+                home::on_action(
+                    &mut app.home,
+                    &mut app.selected,
+                    app.snapshot.as_ref(),
+                    Action::Close,
+                    &peek,
+                    coloured,
+                );
             } else if app.screen == Screen::Agent {
                 app.screen = app.agent_return;
                 app.peek.open = app.peek.open_before_agent;
@@ -4120,6 +4134,23 @@ mod tests {
             update(&mut app, Event::Key { key: "Esc".into() }),
             Vec::new()
         );
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn esc_dismisses_the_limits_overlay_in_place() {
+        // The overlay is one state bit with one resolver: Esc
+        // through dispatch routes to the Home slot, staying on the
+        // Limits pane with the overlay closed.
+        let mut app = app_with_snapshot();
+        app.home.focus = crate::layout::Pane::Limits;
+        app.home.limits_overlay = true;
+        assert_eq!(
+            update(&mut app, Event::Key { key: "Esc".into() }),
+            Vec::new()
+        );
+        assert!(!app.home.limits_overlay);
+        assert_eq!(app.home.focus, crate::layout::Pane::Limits);
         assert!(!app.quit);
     }
 
