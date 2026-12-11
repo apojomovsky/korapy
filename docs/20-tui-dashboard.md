@@ -886,7 +886,7 @@ from the one key table in section 6, rule 3):
 | `j`, `k`, Down, Up | move the selection by one row; counts work (`5j`) |
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
-| `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); quiet on the Agents screen, which keeps the one focus |
+| `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); at 80 to 119 columns a first `Tab`/`l` on the Limits pane opens the Limits overlay over the below-the-fold rows instead (the next `Tab` moves on, `Esc` closes it); quiet on the Agents screen, which keeps the one focus |
 | `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside an agent popup opens the full-screen agent view; an Agents-screen row opens the popup for the row (`Esc` closes it, `Enter` inside opens the agent view) |
 | `1`–`9`, `d`, `o` on a Decision | pick an option row (`1`–`9`, showing `Answer <ref> with option N? Enter send, m note, Esc back` under the rows), open the discuss box (`d`, asking under its own marker while `needs-decision` stays) or the own-answer box (`o`); while a send is in flight the rows arm nothing (only `Esc` still acts); an `Enter` inside the 250 ms pick window is the same reflex, not a send; `m` on the confirm line opens a note box, sent as the pick plus `--message` (quiet while a send is in flight, when only `Esc` still acts); a ticket carrying `security`, `money` or `public-interface` shows the confirm screen printing why instead (`Enter` never sends `--confirm` on its own; the screen prints the exact command to run elsewhere while stray keys stay quiet) |
 | `Enter`, `Ctrl-Enter`, `Alt-Enter` in the box | move the typed text to its confirm line (`Enter`, `Ctrl-Enter`), break the line (`Alt-Enter`); a second `Enter` sends through `korapy answer`, scoped with `--root` to the ops root the snapshot's `fleet_header.ops_root` names when the server stamps one (otherwise the TUI sends from its working directory as before), and toasts the result (`answered <ref> with option N`, `asked on <ref>, still waiting`, `answer failed: exit N: <reason>` naming the command's first error line); a send in flight reads `sending...` in place of the confirm line (no key hints but `Esc back`); a posted answer nudges the waiting agent when the popup named a live row, else the toast says the loop picks it up on the next pass; a failed typed send keeps its draft with its cause (`failed, draft kept (exit N: <reason>)`, corrected to `failed, draft not kept (exit N: <reason>)` when the draft save itself fails); a refused post on a decision whose repo has no configured project reads `cannot answer from here: open the ticket (exit N: <reason>)`, carrying the failed send's cause after the ticket action (`y` copies the ticket URL) |
@@ -920,8 +920,11 @@ it stays `next match` as in vim.
 
 The redesign changes no key: the ledger reuses the whole map.
 `Tab` (`h`/`l`) moves pane focus and the heavy underline follows
-it, marking the one focused pane; `j`/`k` move the reverse-bar
-selection and the detail line follows it. The hint bar wording in
+it, marking the one focused pane, except at 80 to 119 columns
+where a first `Tab`/`l` on the Limits pane opens the Limits
+overlay over the below-the-fold rows instead of moving focus
+(the next `Tab` moves on, `Esc` closes it); `j`/`k` move the
+reverse-bar selection and the detail line follows it. The hint bar wording in
 the section 5 mockups is generated from this table, not
 hand-written, so the two can never disagree.
 
@@ -1026,12 +1029,12 @@ columns every row becomes two lines (ref, kind and age on the
 first line, the title on the second). 120x40 adds a NEXT STEP
 column to Needs you, DOING to Running now, a NOTE column (and
 the disk and github rows) to Limits, the Peek pane below the two
-tables, and the `merged` and `starts today` strip items. At the
-side-by-side widths Tab on the Limits pane opens the Limits
-overlay over the below-the-fold rows, and Esc closes it. Under
-40x12 the TUI shows only `terminal too small: needs 40x12, has
-WxH` with the real size, and still quits cleanly on `q` and
-`Ctrl-C`.
+tables, and the `merged` and `starts today` strip items. At 80
+to 119 columns a first Tab (or `l`) on the Limits pane opens the
+Limits overlay over the below-the-fold rows (the next Tab moves
+on), and Esc closes it. Under 40x12 the TUI shows only
+`terminal too small: needs 40x12, has WxH` with the real size,
+and still quits cleanly on `q` and `Ctrl-C`.
 
 All width math uses display width: box-drawing and `●◆▲` are
 East Asian ambiguous width (section 4), so a terminal that

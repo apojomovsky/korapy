@@ -45,10 +45,20 @@ pub struct HomeState {
     /// beside the palette and stored: the help overlay shows what
     /// was detected, and `:theme` switches never rewrite it.
     pub help_color: String,
-    /// Whether the Limits overlay is open: at the side-by-side
-    /// widths Tab on the Limits pane opens it over the
-    /// below-the-fold rows, and Esc closes it.
+    /// Whether the Limits overlay is open: at the 80-119 widths a
+    /// first Tab on the Limits pane opens it over the below-the-fold
+    /// rows, and Esc closes it.
     pub limits_overlay: bool,
+    /// The Limits overlay window: the index of the row the window
+    /// opens on. Tab sets it to the first hidden row, j/k moves it
+    /// across the hidden rows. It is read only while the overlay is
+    /// open.
+    pub limits_cursor: usize,
+    /// The first below-the-fold Limits row when the overlay opened:
+    /// the overlay window shows exactly the hidden remainder and
+    /// its j/k range never scrolls past this row back into the rows
+    /// the closed pair already shows. Read only while open.
+    pub limits_open_first: usize,
 }
 
 impl Default for HomeState {
@@ -63,6 +73,8 @@ impl Default for HomeState {
             help_scroll: 0,
             help_color: String::new(),
             limits_overlay: false,
+            limits_cursor: 0,
+            limits_open_first: 0,
         }
     }
 }
@@ -833,22 +845,63 @@ fn focus_prev(pane: Pane, peek_open: bool) -> Pane {
 }
 
 /// Whether the terminal width lays Running now and Limits side by
-/// side: the overlay tier, where the overlay replaces the
-/// below-the-fold rows. Below it the tables stack, at and above
-/// the wide width Peek joins below the pair.
+/// side: the overlay tier, where the overlay re-windows the Limits
+/// side from the first hidden row. Below it the tables stack, at
+/// and above the wide width Peek joins below the pair.
 fn overlay_width(width: usize) -> bool {
     (80..120).contains(&width)
 }
 
-/// Whether the Limits table hides rows at the overlay widths: more
-/// than a pair body holds, so the overlay has rows to show. The
-/// count reads the narrow table rows, which never depend on the
-/// glyph set.
-fn limits_overflow(snapshot: Option<&Snapshot>) -> bool {
+/// The below-the-fold Limits rows at the mirrored size with the
+/// first hidden index: the probe lays out the closed pair and
+/// counts the drawn Limits rows, so the Tab gate and the opening
+/// window read the same screen Tab would leave. Row counts never
+/// depend on the glyph set or the footer age (both change text,
+/// never lines), so the probe fixes those and varies only the
+/// focus. No snapshot, off the overlay tier, an open help box, or
+/// no hidden row all read zero, and Tab moves focus instead.
+fn limits_hidden_below(
+    state: &HomeState,
+    selected: Option<&str>,
+    snapshot: Option<&Snapshot>,
+    peek: &[Vec<CellSeg>],
+    coloured: bool,
+) -> (usize, usize) {
     let Some(doc) = snapshot else {
-        return false;
+        return (0, 0);
     };
-    crate::limits::table_rows(doc, false, false).len() > 4
+    if !overlay_width(state.view_width) || state.show_help {
+        return (0, 0);
+    }
+    let total = crate::limits::table_rows(doc, false, false).len();
+    if total == 0 {
+        return (0, 0);
+    }
+    let mut probe = state.clone();
+    probe.limits_overlay = false;
+    probe.focus = Pane::Limits;
+    let width = state.view_width.min(u16::MAX as usize) as u16;
+    let height = state.view_height.min(u16::MAX as usize) as u16;
+    let frame = home_frame(
+        &probe,
+        snapshot,
+        selected,
+        0,
+        crate::render::Outage::Live { read_s: None },
+        width,
+        height,
+        false,
+        peek,
+        "",
+        coloured,
+    );
+    let shown = frame
+        .body
+        .iter()
+        .flat_map(|line| line.halves.iter())
+        .filter(|half| half.table == TableTag::Limits && half.role == LineRole::Row)
+        .count();
+    (total.saturating_sub(shown), shown.min(total))
 }
 
 /// Whether Tab may park focus on the pane: the pane draws a block at
@@ -983,8 +1036,10 @@ fn advance_focus(
 
 /// Move the focused list by `delta` rows, clamped to its ends. The
 /// agent selection keys on ids, never row indexes; the needs-you
-/// cursor keys on the sent item order. Peek and Limits scrolling
-/// belong to their own slots, so motions stay quiet there.
+/// cursor keys on the sent item order. The open Limits overlay
+/// scrolls its hidden rows the same way, opening on the first
+/// hidden row and never scrolling past it. Peek scrolling belongs
+/// to its own slot, so motions stay quiet there.
 fn step(
     state: &mut HomeState,
     selected: &mut Option<String>,
@@ -1017,6 +1072,16 @@ fn step(
             state.need_cursor =
                 (state.need_cursor as isize + delta).clamp(0, len as isize - 1) as usize;
         }
+        Pane::Limits if state.limits_overlay => {
+            let len = crate::limits::table_rows(doc, false, false).len();
+            let first = state.limits_open_first.min(len.saturating_sub(1));
+            if len == 0 {
+                state.limits_cursor = 0;
+                return;
+            }
+            state.limits_cursor = (state.limits_cursor as isize + delta)
+                .clamp(first as isize, len as isize - 1) as usize;
+        }
         Pane::Peek | Pane::Limits => {}
     }
 }
@@ -1047,6 +1112,11 @@ fn edge(
         Pane::NeedsYou => {
             let len = needs_items(doc).len();
             state.need_cursor = if len == 0 || !last { 0 } else { len - 1 };
+        }
+        Pane::Limits if state.limits_overlay => {
+            let len = crate::limits::table_rows(doc, false, false).len();
+            let first = state.limits_open_first.min(len.saturating_sub(1));
+            state.limits_cursor = if len == 0 || !last { first } else { len - 1 };
         }
         Pane::Peek | Pane::Limits => {}
     }
@@ -1103,16 +1173,33 @@ pub fn on_action(
             ensure_selection(state, selected, snapshot);
         }
         Action::FocusNext => {
-            // The Limits overlay toggles from Tab: a second Tab on
-            // the Limits pane at the side-by-side widths opens the
-            // overlay over the below-the-fold rows instead of moving
-            // on, and the next Tab moves on with it closed.
+            // The Limits overlay toggles from Tab and `l`: a first
+            // press on the Limits pane at the 80-119 widths opens the
+            // overlay in place instead of moving on, and the next
+            // press moves on with it closed. The overlay opens only
+            // while the pair actually hides Limits rows below the
+            // fold: the window opens on the first hidden row, j/k
+            // scrolls it, and Esc closes it.
             if state.focus == Pane::Limits
                 && !state.limits_overlay
                 && overlay_width(state.view_width)
-                && limits_overflow(snapshot)
             {
-                state.limits_overlay = true;
+                let (below, first) =
+                    limits_hidden_below(state, selected.as_deref(), snapshot, peek, coloured);
+                if below > 0 {
+                    state.limits_overlay = true;
+                    state.limits_cursor = first;
+                    state.limits_open_first = first;
+                } else {
+                    state.focus = advance_focus(
+                        state,
+                        selected.as_deref(),
+                        snapshot,
+                        peek,
+                        focus_next,
+                        coloured,
+                    );
+                }
             } else {
                 state.focus = advance_focus(
                     state,
@@ -3197,89 +3284,42 @@ fn ledger_frame(
             take_of[index] = takes[pos];
         }
         let (n_cap, p_cap, k_cap) = (cap_of[0], cap_of[1], cap_of[2]);
-        // The Limits overlay replaces the pair below the fold: the
-        // full-width Limits table shows every hidden row where the
-        // side-by-side pair could show only its cap, and Esc closes
-        // it back to the tables.
-        if state.limits_overlay && focused == Pane::Limits && overlay_width(width) {
-            assemble_pair_tables(
-                frame,
-                state,
-                ascii,
-                width,
-                pair_left,
-                &spec_n,
-                need_fitted,
-                cursor,
-                detail_n,
-                d_n,
-                n_cap,
-                take_of[0],
-                &spec_r,
-                run_fitted,
-                run_selected,
-                fold_label,
-                hidden_ended,
-                &spec_l,
-                lim_fitted,
-                detail_l.clone(),
-                d_p,
-                p_cap,
-                0,
-                peek_drawn,
-                k_cap,
-                take_of[2],
-                &peek_rows,
-                peek_head,
-                peek_scroll,
-                peek_following,
-            );
-            assemble_limits_overlay(
-                frame,
-                ascii,
-                width,
-                wide,
-                &lim_unfitted,
-                detail_l,
-                d_p,
-                p_cap,
-            );
-            frame.agents_title.clear();
-            frame.agents_heavy = false;
-        } else {
-            assemble_pair_tables(
-                frame,
-                state,
-                ascii,
-                width,
-                pair_left,
-                &spec_n,
-                need_fitted,
-                cursor,
-                detail_n,
-                d_n,
-                n_cap,
-                take_of[0],
-                &spec_r,
-                run_fitted,
-                run_selected,
-                fold_label,
-                hidden_ended,
-                &spec_l,
-                lim_fitted,
-                detail_l,
-                d_p,
-                p_cap,
-                take_of[1],
-                peek_drawn,
-                k_cap,
-                take_of[2],
-                &peek_rows,
-                peek_head,
-                peek_scroll,
-                peek_following,
-            );
-        }
+        // The Limits overlay keeps the side-by-side pair (Running
+        // now stays drawn) and re-windows the Limits side from the
+        // first hidden row, with the Esc hint on its border: the
+        // below-the-fold rows read in place with j/k scroll.
+        assemble_pair_tables(
+            frame,
+            state,
+            ascii,
+            width,
+            pair_left,
+            &spec_n,
+            need_fitted,
+            cursor,
+            detail_n,
+            d_n,
+            n_cap,
+            take_of[0],
+            &spec_r,
+            run_fitted,
+            run_selected,
+            fold_label,
+            hidden_ended,
+            &spec_l,
+            lim_fitted,
+            detail_l,
+            d_p,
+            p_cap,
+            take_of[1],
+            peek_drawn,
+            k_cap,
+            take_of[2],
+            &peek_rows,
+            peek_head,
+            peek_scroll,
+            peek_following,
+        );
     } else {
         // Stacked: needs, running, limits; peek never draws below 120.
         let wants = [
@@ -3342,65 +3382,6 @@ fn ledger_frame(
             take_of[2],
         );
     }
-}
-
-/// Assemble the Limits overlay: the full-width Limits table that
-/// replaces the pair below the fold at the side-by-side widths.
-/// The overlay windows every Limits row into the pair cap with the
-/// focused detail line, names its scroll counts, and carries the
-/// Esc hint, so the hidden rows read without losing the Needs
-/// table above.
-#[allow(clippy::too_many_arguments)]
-fn assemble_limits_overlay(
-    frame: &mut HomeFrame,
-    ascii: bool,
-    width: usize,
-    wide: bool,
-    lim_unfitted: &[crate::limits::LimitRow],
-    detail: Option<FittedRow>,
-    d_p: usize,
-    cap: usize,
-) {
-    use crate::table::header_row;
-    let spec = crate::ledger::limits_spec(width, wide);
-    let fitted: Vec<FittedRow> = lim_unfitted
-        .iter()
-        .map(|row| fit_limit_row(row, &spec, wide, width, ascii))
-        .collect();
-    // The overlay owns its chrome (top, header, rule, bottom), so
-    // the rows budget the pair cap minus those four lines and the
-    // detail line: the overlay never overflows the rows the pair
-    // would have held. Starved, it draws chrome only with counts.
-    let rows_cap = cap.saturating_sub(4 + d_p);
-    let (shown, above, below) = window_capped(&fitted, None, rows_cap, 1);
-    frame.limits_title = words::LIMITS_TITLE.to_string();
-    frame.limits_heavy = true;
-    let header = header_row(
-        &spec.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
-        &spec.widths,
-        &spec.aligns,
-        ascii,
-    );
-    let scroll = scroll_label(above, below);
-    let labels: Vec<String> = if scroll.is_empty() {
-        vec!["Esc close".to_string()]
-    } else {
-        vec![scroll, "Esc close".to_string()]
-    };
-    frame.body.extend(assemble_table(
-        words::LIMITS_TITLE,
-        &spec.widths,
-        header,
-        true,
-        true,
-        TableTag::Limits,
-        shown,
-        None,
-        if cap > 0 { detail } else { None },
-        &labels,
-        false,
-        ascii,
-    ));
 }
 
 /// Assemble the side-by-side pair tables into the frame body.
@@ -3517,7 +3498,33 @@ fn assemble_pair_tables(
             rows_cap,
             1,
         );
-        let (lim_rows, above_l, below_l) = window_capped(&lim_fitted, None, rows_cap, 1);
+        // The open Limits overlay shows exactly the hidden
+        // remainder: the cap is the pair rows beside the rows the
+        // closed pair already showed, and the window starts on the
+        // cursor row (the first hidden row at open, j/k from there
+        // without ever scrolling past it). The window helper ends
+        // its window on the cursor, so the call aims past it by the
+        // window size. Closed, the side windows from the top with
+        // the pair cap as before.
+        let open_first = state
+            .limits_open_first
+            .min(lim_fitted.len().saturating_sub(1));
+        let lim_cap = if state.limits_overlay && focused == Pane::Limits {
+            rows_cap.min(lim_fitted.len().saturating_sub(open_first))
+        } else {
+            rows_cap
+        };
+        let lim_cursor =
+            if state.limits_overlay && focused == Pane::Limits && !lim_fitted.is_empty() {
+                Some(
+                    (state.limits_cursor + lim_cap)
+                        .saturating_sub(1)
+                        .min(lim_fitted.len() - 1),
+                )
+            } else {
+                None
+            };
+        let (lim_rows, above_l, below_l) = window_capped(&lim_fitted, lim_cursor, lim_cap, 1);
         let right_detail = if focused == Pane::Limits && p_cap > 0 {
             detail_l
         } else {
@@ -3672,7 +3679,16 @@ fn assemble_pair_sides(
         (true, false) => vec![hidden_r],
         (false, false) => vec![format!("{fold_label}  {hidden_r}")],
     };
-    let right_labels = vec![scroll_label(above_l, below_l)];
+    // The open Limits overlay names its scroll counts with the Esc
+    // hint, so the hidden rows read reachable in place.
+    let right_labels: Vec<String> = if state.limits_overlay && focused == Pane::Limits {
+        match scroll_label(above_l, below_l) {
+            scroll if scroll.is_empty() => vec!["Esc close".to_string()],
+            scroll => vec![scroll, "Esc close".to_string()],
+        }
+    } else {
+        vec![scroll_label(above_l, below_l)]
+    };
     frame.body.extend(assemble_pair(
         &frame.agents_title,
         &spec_r.widths,
@@ -9442,19 +9458,58 @@ mod tests {
     }
 
     #[test]
-    fn limits_overlay_replaces_below_fold_rows_at_80x24() {
-        // Ticket 1405: the Limits overlay opens from Tab at 80x24,
-        // replaces the below-the-fold rows, and Esc dismisses it.
+    fn limits_overlay_opens_only_over_hidden_rows_and_scrolls_them() {
+        // Ticket 1405: the Limits overlay opens from Tab only while
+        // the pair actually hides Limits rows below the fold.
+        // Running now stays drawn, the Limits side windows from the
+        // first hidden row, j/k scrolls every hidden row into view,
+        // and Esc dismisses the overlay in place.
         let doc = fixture_doc();
+        let total = crate::limits::table_rows(&doc, false, false).len();
+        assert!(total > 4, "the fixture hides Limits rows, got {total}");
+        // At 80x21 the focused pair still hides Limits rows below
+        // the fold; at 80x24 it shows every row, so the gate below
+        // pins both sides.
         let mut state = HomeState {
             focus: Pane::Limits,
+            view_width: 80,
+            view_height: 21,
             ..HomeState::default()
         };
-        state.view_width = 80;
-        state.view_height = 24;
+        let closed = home_frame(
+            &state,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            80,
+            21,
+            false,
+            &[],
+            "",
+            true,
+        );
+        // Padding halves carry no row: only halves with an
+        // alphanumeric read as rows.
+        let content_rows = |frame: &HomeFrame| -> Vec<String> {
+            table_content_rows(frame, TableTag::Limits)
+                .into_iter()
+                .filter(|text| text.chars().any(|c| c.is_alphanumeric()))
+                .collect()
+        };
+        let shown_closed = content_rows(&closed);
         assert!(
-            crate::limits::table_rows(&doc, false, false).len() > 4,
-            "the fixture hides Limits rows at 80x24"
+            !closed.agents_title.is_empty(),
+            "Running now draws beside Limits"
+        );
+        assert!(
+            !table_rows(&closed, TableTag::Agents).is_empty(),
+            "Running now keeps its rows beside Limits"
+        );
+        assert!(
+            shown_closed.len() < total,
+            "the pair hides Limits rows below the fold, got {} of {total}",
+            shown_closed.len(),
         );
         on_action(
             &mut state,
@@ -9469,26 +9524,153 @@ mod tests {
             "Tab on Limits opens the overlay, got focus {:?}",
             state.focus
         );
-        let frame = home_frame(
+        assert_eq!(state.focus, Pane::Limits);
+        let open = home_frame(
             &state,
             Some(&doc),
             Some("agent-b2"),
             3,
             crate::render::Outage::Live { read_s: None },
             80,
-            24,
+            21,
             false,
             &[],
             "",
             true,
         );
+        // Running now stays drawn with the same rows: the overlay
+        // only re-windows the Limits side.
         assert!(
-            !frame.limits_title.is_empty(),
-            "the overlay keeps the Limits title"
+            !open.agents_title.is_empty(),
+            "the overlay keeps Running now drawn"
         );
-        // The open overlay fits every height it can draw at: the
-        // overlay budgets the pair cap minus its own chrome, so no
-        // height overflows.
+        assert_eq!(
+            table_rows(&open, TableTag::Agents),
+            table_rows(&closed, TableTag::Agents),
+            "the overlay keeps the Running now rows",
+        );
+        // The window opens on the first hidden row: every shown row
+        // was hidden below the fold before.
+        let shown_open = content_rows(&open);
+        assert!(!shown_open.is_empty(), "the overlay shows the hidden rows");
+        assert!(
+            !shown_closed.contains(&shown_open[0]),
+            "a previously hidden row becomes visible, got {:?}",
+            shown_open[0],
+        );
+        // j/k scrolls every hidden row into view, down to the last
+        // row and back to the first hidden one; the overlay never
+        // scrolls past it back into the rows the closed pair shows.
+        let mut seen: Vec<String> = shown_open.clone();
+        for _ in 0..total {
+            on_action(
+                &mut state,
+                &mut None,
+                Some(&doc),
+                Action::MoveDown,
+                &[],
+                true,
+            );
+            let frame = home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                crate::render::Outage::Live { read_s: None },
+                80,
+                21,
+                false,
+                &[],
+                "",
+                true,
+            );
+            seen.extend(content_rows(&frame));
+        }
+        for _ in 0..total {
+            on_action(&mut state, &mut None, Some(&doc), Action::MoveUp, &[], true);
+            let frame = home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                crate::render::Outage::Live { read_s: None },
+                80,
+                21,
+                false,
+                &[],
+                "",
+                true,
+            );
+            seen.extend(content_rows(&frame));
+        }
+        seen.sort();
+        seen.dedup();
+        assert!(
+            seen.iter().all(|row| !shown_closed.contains(row)),
+            "the overlay scrolls only hidden rows, got {seen:?}",
+        );
+        assert_eq!(
+            seen.len(),
+            total - shown_closed.len(),
+            "j/k reaches every hidden row, got {seen:?}",
+        );
+        // No hidden rows, no overlay: at 80x40 the pair shows every
+        // Limits row, so Tab moves focus instead of opening.
+        let mut tall = HomeState {
+            focus: Pane::Limits,
+            view_width: 80,
+            view_height: 40,
+            ..HomeState::default()
+        };
+        let tall_frame = home_frame(
+            &tall,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            80,
+            40,
+            false,
+            &[],
+            "",
+            true,
+        );
+        assert_eq!(
+            table_content_rows(&tall_frame, TableTag::Limits).len(),
+            total,
+            "at 80x40 the pair shows every Limits row"
+        );
+        on_action(
+            &mut tall,
+            &mut None,
+            Some(&doc),
+            Action::FocusNext,
+            &[],
+            true,
+        );
+        assert!(!tall.limits_overlay, "Tab moves on while no row hides");
+        assert_eq!(tall.focus, Pane::NeedsYou);
+        // Below the side-by-side tier Tab never opens the overlay.
+        let mut narrow = HomeState {
+            focus: Pane::Limits,
+            view_width: 60,
+            view_height: 20,
+            ..HomeState::default()
+        };
+        on_action(
+            &mut narrow,
+            &mut None,
+            Some(&doc),
+            Action::FocusNext,
+            &[],
+            true,
+        );
+        assert!(
+            !narrow.limits_overlay,
+            "no overlay below the side-by-side tier"
+        );
+        // The open overlay fits every height it can draw at, and
+        // Esc dismisses it in place.
         for height in [12u16, 13, 21, 24] {
             let open = HomeState {
                 focus: Pane::Limits,
@@ -9526,6 +9708,7 @@ mod tests {
             "Esc dismisses the overlay, got {}",
             state.limits_overlay
         );
+        assert_eq!(state.focus, Pane::Limits);
     }
 
     #[test]
@@ -9534,6 +9717,7 @@ mod tests {
         // 100 and 120, exactly one focus rule shows, a drawn pane
         // polls while an undrawn one does not, and the selection
         // stays visible.
+        use crate::app::App;
         let doc = fixture_doc();
         let ids = visible_ids(&doc, false);
         let selected = ids.first().map(String::as_str);
@@ -9569,6 +9753,33 @@ mod tests {
                             "{tag}: no peek drawn below 120 columns"
                         );
                     }
+                    // The poll half of the sweep: with the peek pane
+                    // open it polls exactly where the width draws it
+                    // (120 columns), and draws no poll where no pane
+                    // draws; closed it makes zero calls everywhere.
+                    let mut app = App::default();
+                    app.snapshot = Some(doc.clone());
+                    app.selected = Some("agent-b2".to_string());
+                    app.home.focus = focus;
+                    app.home.view_width = width as usize;
+                    app.home.view_height = height as usize;
+                    app.peek.open = true;
+                    if crate::ledger::peek_draws(width as usize) {
+                        assert!(
+                            crate::peek::ask_for(&app).is_some(),
+                            "{tag}: the drawn pane polls"
+                        );
+                    } else {
+                        assert!(
+                            crate::peek::ask_for(&app).is_none(),
+                            "{tag}: no poll where no pane draws"
+                        );
+                    }
+                    app.peek.open = false;
+                    assert!(
+                        crate::peek::ask_for(&app).is_none(),
+                        "{tag}: the closed pane makes zero calls"
+                    );
                     if focus == Pane::Agents {
                         if let Some(id) = selected {
                             if frame.agents_title.is_empty() {
