@@ -190,6 +190,35 @@ class DecideTest(unittest.TestCase):
         verdict = self.wake.decide(snap)
         self.assertEqual(verdict["state"], "parked-empty")
 
+    def test_an_event_row_without_a_ref_stays_quiet(self):
+        snap = quiet_snapshot(events=[{"kind": "coordinator-review", "evidence": "waiting"}])
+        verdict = self.wake.decide(snap)
+        self.assertEqual(verdict["state"], "parked-empty")
+        snap = quiet_snapshot(events=[{"kind": "coordinator-review", "ref": "", "evidence": "w"}])
+        verdict = self.wake.decide(snap)
+        self.assertEqual(verdict["state"], "parked-empty")
+
+    def test_a_stuck_row_without_a_ref_stays_quiet(self):
+        snap = quiet_snapshot(stuck=[{"detail": "fix rounds spent"}])
+        verdict = self.wake.decide(snap)
+        self.assertEqual(verdict["state"], "parked-empty")
+
+    def test_a_design_row_without_a_ref_stays_quiet(self):
+        snap = quiet_snapshot(designs=[{"detail": "needs-decision open"}])
+        verdict = self.wake.decide(snap)
+        self.assertEqual(verdict["state"], "parked-empty")
+
+    def test_a_blocked_row_without_a_ref_parks_empty(self):
+        snap = quiet_snapshot(blocked=[{"reason": "needs-decision open"}])
+        verdict = self.wake.decide(snap)
+        self.assertEqual(verdict["state"], "parked-empty")
+
+    def test_a_mixed_stuck_feed_wakes_naming_only_the_ref(self):
+        snap = quiet_snapshot(stuck=[{"detail": "no ref"}, {"ref": "app#9"}])
+        verdict = self.wake.decide(snap)
+        self.assertEqual(verdict["state"], "awake")
+        self.assertEqual(verdict["triggers"][0]["refs"], ["app#9"])
+
     def test_two_rows_of_one_kind_fire_once_with_both_refs(self):
         snap = quiet_snapshot(
             events=[event(ref="app#1"), event(ref="app#2")],
