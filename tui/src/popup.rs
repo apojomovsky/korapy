@@ -383,17 +383,26 @@ pub fn fit_answer_confirm_line(
     reference: &str,
     number: usize,
     note: Option<&str>,
+    read_only: bool,
     ascii: bool,
     max: usize,
 ) -> String {
-    let full = crate::words::answer_confirm_line(reference, number, note);
+    let full = if read_only {
+        crate::words::answer_confirm_line_readonly(reference, number, note)
+    } else {
+        crate::words::answer_confirm_line(reference, number, note)
+    };
     if crate::table::display_width(&full) <= max {
         return full;
     }
     let overhead =
         crate::table::display_width(&full).saturating_sub(crate::table::display_width(reference));
     let short = shorten_reference(reference, ascii, max.saturating_sub(overhead));
-    let line = crate::words::answer_confirm_line(&short, number, note);
+    let line = if read_only {
+        crate::words::answer_confirm_line_readonly(&short, number, note)
+    } else {
+        crate::words::answer_confirm_line(&short, number, note)
+    };
     if crate::table::display_width(&line) <= max {
         return line;
     }
@@ -881,7 +890,7 @@ mod tests {
         let reference = "a-very-long-org-name/a-very-long-repo-name#1352";
         // The narrow box keeps the option number: the repo head
         // shortens first, even when the fixed words alone fill it.
-        let narrow = fit_answer_confirm_line(reference, 2, None, false, 42);
+        let narrow = fit_answer_confirm_line(reference, 2, None, false, false, 42);
         assert!(
             crate::table::display_width(&narrow) <= 42,
             "the fitted line fits, got {narrow:?}"
@@ -895,7 +904,7 @@ mod tests {
             "the repo head shortens first, got {narrow:?}"
         );
         // Room for the tail keeps the ticket number beside it.
-        let roomy = fit_answer_confirm_line(reference, 2, None, false, 80);
+        let roomy = fit_answer_confirm_line(reference, 2, None, false, false, 80);
         assert!(
             crate::table::display_width(&roomy) <= 80,
             "the fitted line fits, got {roomy:?}"
@@ -912,7 +921,7 @@ mod tests {
             !roomy.contains("a-very-long-org-name"),
             "the repo head shortens first, got {roomy:?}"
         );
-        let wide = fit_answer_confirm_line("repo-a#38", 1, None, false, 120);
+        let wide = fit_answer_confirm_line("repo-a#38", 1, None, false, false, 120);
         assert_eq!(
             wide,
             crate::words::answer_confirm_line("repo-a#38", 1, None),
@@ -929,7 +938,7 @@ mod tests {
         // The real 60-column noted width: the head budget hits zero
         // and the whole line truncates at the draw layer instead.
         for max in [56usize, 40, 30] {
-            let narrow = fit_answer_confirm_line("repo-a#38", 1, Some("hi"), false, max);
+            let narrow = fit_answer_confirm_line("repo-a#38", 1, Some("hi"), false, false, max);
             assert!(
                 crate::table::display_width(&narrow) <= max,
                 "the fitted line fits in {max}, got {narrow:?}"
@@ -940,6 +949,34 @@ mod tests {
             );
             assert!(
                 narrow.contains("with option 1"),
+                "the option number survives at {max}, got {narrow:?}"
+            );
+        }
+    }
+
+    /// The read-only fit reads the command wording, never a send:
+    /// the fitted line offers the exact command at every width, so
+    /// a `--read-only` run cannot promise a run.
+    #[test]
+    fn fit_answer_confirm_line_read_only_offers_the_command() {
+        let line = fit_answer_confirm_line("repo-a#38", 2, None, true, false, 120);
+        assert_eq!(
+            line,
+            crate::words::answer_confirm_line_readonly("repo-a#38", 2, None),
+            "a fitting read-only line reads whole, got {line:?}"
+        );
+        assert!(
+            line.contains("show command") && !line.contains("send"),
+            "no send wording in read-only, got {line:?}"
+        );
+        for max in [56usize, 40, 30] {
+            let narrow = fit_answer_confirm_line("repo-a#38", 2, None, true, false, max);
+            assert!(
+                crate::table::display_width(&narrow) <= max,
+                "the fitted line fits in {max}, got {narrow:?}"
+            );
+            assert!(
+                narrow.contains("with option 2"),
                 "the option number survives at {max}, got {narrow:?}"
             );
         }

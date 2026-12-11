@@ -495,7 +495,12 @@ risky confirm screen, which prints why and never sends `--confirm`
 on its own) sends through `korapy answer <ref> <N>
 [--message=TEXT] [--discuss]` run as a subprocess with argv only,
 never a shell string (the message rides one `--message=TEXT`
-argument, so a leading-dash word never parses as a flag). `m` on
+argument, so a leading-dash word never parses as a flag). Under
+`--read-only` the popup still shows the options and the confirm
+lines, but `Enter` shows the exact `korapy answer` command
+(yankable with `y`) instead of running it. A posted answer shows
+its result once and refetches the snapshot, so the answered row
+clears without waiting out the poll interval. `m` on
 the confirm line opens a note box, sent as the pick plus the note
 and echoed as its first line on the confirm line, like a typed
 answer echoes its own. Pastes insert literally: the terminal

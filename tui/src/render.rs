@@ -1652,17 +1652,30 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                             // The fitted line shortens the repo
                             // prefix first, never the option number,
                             // so a narrow box still names the send.
+                            // Read-only offers the exact command,
+                            // never a send.
                             pinned.push(popup::fit_answer_confirm_line(
                                 &reference,
                                 *number,
                                 note.as_deref(),
+                                app.read_only,
                                 ascii,
                                 answer_row_max(term_w),
                             ));
                         }
                         popup::AnswerMode::ConfirmTyped { discuss } => {
                             let first = pop.answer_text.lines().next().unwrap_or("");
-                            if *discuss {
+                            if app.read_only {
+                                if *discuss {
+                                    pinned.push(words::question_send_confirm_line_readonly(
+                                        &reference, first,
+                                    ));
+                                } else {
+                                    pinned.push(words::answer_send_confirm_line_readonly(
+                                        &reference, first,
+                                    ));
+                                }
+                            } else if *discuss {
                                 pinned.push(words::question_send_confirm_line(&reference, first));
                             } else {
                                 pinned.push(words::answer_send_confirm_line(&reference, first));

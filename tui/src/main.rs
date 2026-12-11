@@ -62,6 +62,9 @@ struct Config {
     /// machines). The `KORAPY_TUI_NO_SAVED_COPY=1` environment value
     /// disables it the same way.
     no_saved_copy: bool,
+    /// `--read-only`: the Decision popup shows the options and the
+    /// exact command instead of offering to run it.
+    read_only: bool,
     /// `--verbose`: one debug line per ignored saved copy.
     verbose: bool,
 }
@@ -74,7 +77,7 @@ fn help_text() -> String {
         "Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref> | peek | choices <ref>]"
             .to_string(),
         "                   [--theme dark|light|auto] [--color auto|16|256|truecolor]".to_string(),
-        "                   [--no-saved-copy] [--verbose] [--version] [--help]".to_string(),
+        "                   [--no-saved-copy] [--read-only] [--verbose] [--version] [--help]".to_string(),
         String::new(),
         "Flags:".to_string(),
         format!(
@@ -113,6 +116,8 @@ fn help_text() -> String {
         "                    colour depth (default auto: 16 named colours,".to_string(),
         "                    truecolor on COLORTERM=truecolor or 24bit)".to_string(),
         "  --no-saved-copy   never read or write the saved copy".to_string(),
+        "  --read-only       show the exact korapy answer command instead".to_string(),
+        "                    of running it (options still show)".to_string(),
         "  --verbose         one debug line per ignored saved copy".to_string(),
         "  --version         print the crate version and the built-for pair".to_string(),
         "  --help            print this help and exit".to_string(),
@@ -153,6 +158,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
         version: false,
         help: false,
         no_saved_copy: false,
+        read_only: false,
         verbose: false,
     };
     let mut i = 1;
@@ -174,6 +180,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
             "--plain" => config.plain = true,
             "--ascii" => config.ascii = true,
             "--no-saved-copy" => config.no_saved_copy = true,
+            "--read-only" => config.read_only = true,
             "--verbose" => config.verbose = true,
             "--theme" => {
                 i += 1;
@@ -1538,6 +1545,7 @@ fn main() {
             addr: client.addr().to_string(),
         }),
         server_addr: client.addr().to_string(),
+        read_only: config.read_only,
         poll_s: config.poll_s,
         ascii: config.ascii,
         auto_ascii,
@@ -1921,11 +1929,13 @@ mod tests {
         // sends: the option pick and the typed text alike.
         use korapy_tui::popup::{AnswerMode, Popup};
         let confirming = |mode| {
-            let mut app = App::default();
-            app.popup = Some(Popup {
-                answer_mode: mode,
+            let app = App {
+                popup: Some(Popup {
+                    answer_mode: mode,
+                    ..Default::default()
+                }),
                 ..Default::default()
-            });
+            };
             is_confirming(&app)
         };
         assert!(confirming(AnswerMode::Confirm {
@@ -3135,15 +3145,17 @@ mod tests {
         let data_now = unix_now().saturating_sub(3600);
         let addr = "127.0.0.1:8420";
         let (env, root) = saver_env("data-age");
-        let mut app = App::default();
-        app.snapshot = Some(korapy_tui::model::Snapshot {
-            fleet_header: Some(korapy_tui::model::FleetHeader {
-                now: Some(data_now as f64),
-                host: Some("host-1".to_string()),
+        let app = App {
+            snapshot: Some(korapy_tui::model::Snapshot {
+                fleet_header: Some(korapy_tui::model::FleetHeader {
+                    now: Some(data_now as f64),
+                    host: Some("host-1".to_string()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             ..Default::default()
-        });
+        };
         let mut saver = Saver {
             enabled: true,
             verbose: false,
@@ -3216,6 +3228,7 @@ mod tests {
             "--theme",
             "--color",
             "--no-saved-copy",
+            "--read-only",
             "--verbose",
             "--version",
             "--help",
@@ -3239,6 +3252,7 @@ mod tests {
             "--theme",
             "--color auto|16|256|truecolor",
             "--no-saved-copy",
+            "--read-only",
             "--verbose",
             "--version",
             "--help",
@@ -3252,6 +3266,17 @@ mod tests {
             readme.contains("127.0.0.1:8420") && readme.contains("(default 5)"),
             "the README names the same defaults, got {readme:?}"
         );
+    }
+
+    #[test]
+    fn read_only_parses_off_by_default() {
+        // `--read-only` shows the options and the exact command
+        // instead of offering to run it; a plain run stays ready
+        // to send unless the flag says otherwise.
+        let argv = vec!["korapy-tui".to_string()];
+        assert!(!parse_args(&argv).unwrap().read_only);
+        let argv = vec!["korapy-tui".to_string(), "--read-only".to_string()];
+        assert!(parse_args(&argv).unwrap().read_only);
     }
 
     #[test]
@@ -3664,9 +3689,8 @@ mod tests {
         // with exit 1, never a silent no-op.
         use korapy_tui::model::{DecisionOption, NeedsYou, NeedsYouItem, Section};
         use korapy_tui::popup::ANSWER_STALE_AFTER_S;
-        let decided = || {
-            let mut app = App::default();
-            app.snapshot = Some(korapy_tui::model::Snapshot {
+        let decided = || App {
+            snapshot: Some(korapy_tui::model::Snapshot {
                 needs_you: Some(Section::Data(NeedsYou {
                     items: vec![NeedsYouItem {
                         kind: Some("decision".to_string()),
@@ -3683,8 +3707,8 @@ mod tests {
                     ..Default::default()
                 })),
                 ..Default::default()
-            });
-            app
+            }),
+            ..Default::default()
         };
         let choices = || PlainView::Choices("repo-a#38".to_string());
         // A live read prints the choices.
@@ -3748,21 +3772,22 @@ mod tests {
 
     fn app_with_stale_read() -> App {
         use korapy_tui::model::{FleetHeader, Snapshot};
-        let mut app = App::default();
-        app.snapshot = Some(Snapshot {
-            fleet_header: Some(FleetHeader {
-                now: Some(1000.0),
-                now_iso: Some("2026-11-07T19:42:16.000000-03:00".to_string()),
-                host: Some("host-1".to_string()),
+        App {
+            snapshot: Some(Snapshot {
+                fleet_header: Some(FleetHeader {
+                    now: Some(1000.0),
+                    now_iso: Some("2026-11-07T19:42:16.000000-03:00".to_string()),
+                    host: Some("host-1".to_string()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
+            footer: Some(Footer::Ok {
+                age_s: 40,
+                read_s: None,
+            }),
             ..Default::default()
-        });
-        app.footer = Some(Footer::Ok {
-            age_s: 40,
-            read_s: None,
-        });
-        app
+        }
     }
 
     fn backoff_at(now: Instant, poll_s: u64) -> VersionBackoff {

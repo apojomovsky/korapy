@@ -146,6 +146,11 @@ pub struct App {
     /// startup from the client address; the draw paths never parse
     /// flags or the environment themselves.
     pub server_addr: String,
+    /// `--read-only`: the Decision popup still shows the options
+    /// and the confirm lines, but Enter shows the exact `korapy
+    /// answer` command instead of running it. Set once at startup
+    /// from the flag; the send path reads this one fact.
+    pub read_only: bool,
     /// The modal Enter popup (ticket 1553): `None` on Home with no
     /// popup, `Some` while the popup holds focus over a dimmed Home.
     pub popup: Option<popup::Popup>,
@@ -558,25 +563,14 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
             // No `korapy` on PATH: the exact command shows instead,
             // so the maintainer can yank and run it elsewhere. The
             // mode stays, and the draft stays with it.
-            let argv = crate::answer_run::answer_argv(
+            show_exact_command(
+                app,
                 &pending.reference,
                 pending.option,
                 pending.message.as_deref(),
                 pending.discuss,
-            )
-            .unwrap_or_else(|| vec!["answer".to_string(), pending.reference.clone()]);
-            // The yank keeps the scope the send went out with, so
-            // it pastes runnable elsewhere even when the snapshot
-            // refreshed since; the shown toast drops `--root`, so no
-            // absolute path reaches the screen.
-            let scoped =
-                crate::answer_run::with_specific_root(argv.clone(), pending.ops_root.as_deref());
-            let command = crate::answer_run::display_command(&scoped);
-            let shown = crate::answer_run::display_command(&argv);
-            app.answer_inflight = None;
-            app.answer_yank = Some(command);
-            app.answer_shown = Some(shown.clone());
-            toast_error(app, shown);
+                pending.ops_root.as_deref(),
+            );
             Vec::new()
         }
         AnswerRunResult::Failed(kind) => {
@@ -654,6 +648,10 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                 reference: pending.reference.clone(),
                 kind: draft_kind_for_send(pending.discuss),
             }];
+            // The result shows once and the snapshot refetches, so
+            // the answered row clears on the next poll instead of
+            // sitting stale until the interval lapses.
+            effects.push(Effect::FetchSnapshot);
             // Right after the comment posts, the waiting agent gets
             // nudged (resuming its session with a one-line note), so
             // it continues without waiting for the next loop pass.
@@ -1776,6 +1774,35 @@ fn toast_error(app: &mut App, message: String) {
     });
 }
 
+/// Show one exact `korapy answer` command instead of running it:
+/// the toast carries the send without `--root` (no absolute path
+/// reaches the screen) while `y` yanks the scoped command, so it
+/// pastes runnable elsewhere. The mode stays and no send stays in
+/// flight. Read for `--read-only` sends and for sends when no
+/// `korapy` sat on PATH.
+fn show_exact_command(
+    app: &mut App,
+    reference: &str,
+    option: Option<usize>,
+    message: Option<&str>,
+    discuss: bool,
+    ops_root: Option<&str>,
+) {
+    let argv = crate::answer_run::answer_argv(reference, option, message, discuss)
+        .unwrap_or_else(|| vec!["answer".to_string(), reference.to_string()]);
+    // The yank keeps the scope the send went out with, so it
+    // pastes runnable elsewhere even when the snapshot refreshed
+    // since; the shown toast drops `--root`, so no absolute path
+    // reaches the screen.
+    let scoped = crate::answer_run::with_specific_root(argv.clone(), ops_root);
+    let command = crate::answer_run::display_command(&scoped);
+    let shown = crate::answer_run::display_command(&argv);
+    app.answer_inflight = None;
+    app.answer_yank = Some(command);
+    app.answer_shown = Some(shown.clone());
+    toast_error(app, shown);
+}
+
 /// Build and issue one answer send: the guard first, then the argv
 /// (argv only, never a shell string). The fold matches the answer
 /// against the stored in-flight send.
@@ -1814,6 +1841,21 @@ fn answer_send(
     // send beside the argv it scoped.
     let ops_root = crate::answer_run::snapshot_ops_root(app.snapshot.as_ref()).map(str::to_string);
     let argv = crate::answer_run::with_specific_root(argv, ops_root.as_deref());
+    if app.read_only {
+        // `--read-only` shows the options and the exact command
+        // instead of offering to run it: no run, no draft save,
+        // no in-flight send. Esc still steps back and `y` still
+        // yanks the shown command.
+        show_exact_command(
+            app,
+            &reference,
+            option,
+            message.as_deref(),
+            discuss,
+            ops_root.as_deref(),
+        );
+        return Vec::new();
+    }
     let seq = app.answer_seq;
     app.answer_seq = app.answer_seq.wrapping_add(1);
     app.answer_inflight = Some(AnswerInflight {
@@ -4908,10 +4950,13 @@ mod tests {
                     },
                 }
             ),
-            vec![Effect::DraftDelete {
-                reference: "repo-a#38".to_string(),
-                kind: crate::drafts::DraftKind::Answer,
-            }],
+            vec![
+                Effect::DraftDelete {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                },
+                Effect::FetchSnapshot,
+            ],
             "a posted answer drops its draft with no nudge"
         );
         assert_eq!(
@@ -5689,10 +5734,13 @@ mod tests {
         assert!(app.toast.is_none());
         assert_eq!(
             update(&mut app, answer_done_ok(0)),
-            vec![Effect::DraftDelete {
-                reference: "repo-a#38".to_string(),
-                kind: crate::drafts::DraftKind::Answer,
-            }]
+            vec![
+                Effect::DraftDelete {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                },
+                Effect::FetchSnapshot,
+            ]
         );
         assert_eq!(
             app.toast.as_ref().map(|toast| toast.message.as_str()),
@@ -5847,14 +5895,167 @@ mod tests {
         );
         assert_eq!(
             update(&mut app, answer_done_ok(0)),
-            vec![Effect::DraftDelete {
+            vec![
+                Effect::DraftDelete {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Discuss,
+                },
+                Effect::FetchSnapshot,
+            ]
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("asked on repo-a#38, still waiting")
+        );
+    }
+
+    #[test]
+    fn read_only_enter_shows_the_command_and_sends_nothing() {
+        // `--read-only` shows the options and the exact command
+        // instead of offering to run it: Enter on the confirm
+        // shows the `korapy answer` line with no RunAnswer, no
+        // in-flight send and no draft save, while Esc still steps
+        // back and `y` still yanks the shown command.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        app.read_only = true;
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            Vec::new(),
+            "no run goes out while read-only"
+        );
+        assert!(
+            app.answer_inflight.is_none(),
+            "no send stays in flight read-only"
+        );
+        assert_eq!(
+            app.answer_shown.as_deref(),
+            Some("korapy answer repo-a#38 1"),
+            "the exact command shows"
+        );
+        assert_eq!(
+            app.answer_yank.as_deref(),
+            Some("korapy answer repo-a#38 1"),
+            "the shown command yanks"
+        );
+        assert_eq!(press(&mut app, "Esc"), Vec::new());
+        assert!(app.popup.is_some(), "Esc steps back, never out");
+        // Stepping back to the rows arms `y`: it yanks the shown
+        // command, never the ticket URL, while its toast shows.
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank("korapy answer repo-a#38 1".to_string())],
+            "`y` yanks the read-only command"
+        );
+    }
+
+    #[test]
+    fn read_only_typed_and_discuss_show_the_command_and_send_nothing() {
+        // The free-text paths read the same rule: a typed answer
+        // or a discuss question confirm shows its `korapy answer`
+        // command with no run, and `y` yanks it after stepping
+        // back, exactly like the option pick.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        app.read_only = true;
+        assert_eq!(
+            press(&mut app, "o"),
+            vec![Effect::DraftLoad {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+            }]
+        );
+        assert_eq!(
+            update(
+                &mut app,
+                Event::DraftLoaded {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Answer,
+                    text: Some("hold on".to_string()),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            Vec::new(),
+            "no typed run goes out while read-only"
+        );
+        assert_eq!(
+            app.answer_shown.as_deref(),
+            Some("korapy answer repo-a#38 --message='hold on'"),
+            "the typed command shows"
+        );
+        assert_eq!(
+            press(&mut app, "Esc"),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Answer,
+                text: "hold on".to_string(),
+            }],
+            "Esc keeps the typed words"
+        );
+        assert_eq!(
+            press(&mut app, "d"),
+            vec![Effect::DraftLoad {
                 reference: "repo-a#38".to_string(),
                 kind: crate::drafts::DraftKind::Discuss,
             }]
         );
         assert_eq!(
-            app.toast.as_ref().map(|toast| toast.message.as_str()),
-            Some("asked on repo-a#38, still waiting")
+            update(
+                &mut app,
+                Event::DraftLoaded {
+                    reference: "repo-a#38".to_string(),
+                    kind: crate::drafts::DraftKind::Discuss,
+                    text: Some("why not?".to_string()),
+                }
+            ),
+            Vec::new()
+        );
+        assert_eq!(press(&mut app, "Enter"), Vec::new());
+        assert_eq!(
+            press(&mut app, "Enter"),
+            Vec::new(),
+            "no discuss run goes out while read-only"
+        );
+        assert_eq!(
+            app.answer_shown.as_deref(),
+            Some("korapy answer repo-a#38 --message='why not?' --discuss"),
+            "the discuss command shows"
+        );
+        assert_eq!(
+            press(&mut app, "Esc"),
+            vec![Effect::DraftSave {
+                reference: "repo-a#38".to_string(),
+                kind: crate::drafts::DraftKind::Discuss,
+                text: "why not?".to_string(),
+            }],
+            "Esc keeps the question words"
+        );
+        assert_eq!(
+            press(&mut app, "y"),
+            vec![Effect::Yank(
+                "korapy answer repo-a#38 --message='why not?' --discuss".to_string()
+            )],
+            "`y` yanks the read-only discuss command"
+        );
+    }
+
+    #[test]
+    fn a_posted_answer_refetches_the_snapshot() {
+        // The result shows once and the snapshot refetches, so the
+        // answered row clears on the next poll instead of waiting
+        // out the interval on a stale screen.
+        let mut app = decision_popup(vec![(1, "ship it", true)], vec![], false);
+        assert_eq!(press(&mut app, "1"), Vec::new());
+        assert!(press(&mut app, "Enter")
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunAnswer { seq: 0, .. })));
+        let effects = update(&mut app, answer_done_ok(0));
+        assert!(
+            effects.contains(&Effect::FetchSnapshot),
+            "a posted answer refetches, got {effects:?}"
         );
     }
 
@@ -6559,12 +6760,16 @@ mod tests {
         let effects = update(&mut app, answer_done_ok(0));
         assert_eq!(
             effects.len(),
-            2,
-            "draft delete plus the nudge, got {effects:?}"
+            3,
+            "draft delete plus the refetch plus the nudge, got {effects:?}"
         );
         assert!(effects
             .iter()
             .any(|effect| matches!(effect, Effect::DraftDelete { .. })));
+        assert!(
+            effects.contains(&Effect::FetchSnapshot),
+            "a posted answer refetches, got {effects:?}"
+        );
         let nudge = effects.iter().find_map(|effect| match effect {
             Effect::RunNudge { seq, argv } => Some((*seq, argv.clone())),
             _ => None,

@@ -163,7 +163,7 @@ korapy-tui: the read-only terminal dashboard for `korapy serve`
 
 Usage: korapy-tui [--addr HOST:PORT] [--poll-s SECS] [--plain] [--ascii] [agents | log <ref> | peek | choices <ref>]
                    [--theme dark|light|auto] [--color auto|16|256|truecolor]
-                   [--no-saved-copy] [--verbose] [--version] [--help]
+                   [--no-saved-copy] [--read-only] [--verbose] [--version] [--help]
 
 Flags:
   --addr HOST:PORT  the loopback server to poll (default 127.0.0.1:8420)
@@ -190,6 +190,8 @@ Flags:
                     colour depth (default auto: 16 named colours,
                     truecolor on COLORTERM=truecolor or 24bit)
   --no-saved-copy   never read or write the saved copy
+  --read-only       show the exact korapy answer command instead
+                    of running it (options still show)
   --verbose         one debug line per ignored saved copy
   --version         print the crate version and the built-for pair
   --help            print this help and exit

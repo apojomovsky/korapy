@@ -486,6 +486,25 @@ pub fn answer_confirm_line(reference: &str, number: usize, note: Option<&str>) -
         }
     }
 }
+/// The read-only confirm line after picking an option: it names
+/// the same ticket and answer but offers the exact command, so a
+/// `--read-only` run never promises a send.
+pub fn answer_confirm_line_readonly(reference: &str, number: usize, note: Option<&str>) -> String {
+    match note.filter(|text| !text.trim().is_empty()) {
+        Some(text) => match confirm_echo(text.lines().next().unwrap_or("")) {
+            Some(echo) => format!(
+                "Answer {reference} with option {number} + note {echo}? Enter show command, m edit note, Esc back"
+            ),
+            None => format!(
+                "Answer {reference} with option {number} + note? Enter show command, m edit note, Esc back"
+            ),
+        },
+        None => {
+            format!("Answer {reference} with option {number}? Enter show command, m note, Esc back")
+        }
+    }
+}
+
 /// The confirm line before sending a typed answer: it echoes the
 /// first line of the text being sent, so the send names its words.
 pub fn answer_send_confirm_line(reference: &str, first: &str) -> String {
@@ -494,12 +513,32 @@ pub fn answer_send_confirm_line(reference: &str, first: &str) -> String {
         None => format!("Send answer on {reference}? Enter send, Esc back"),
     }
 }
+/// The read-only confirm line before sending a typed answer: it
+/// echoes the first line and offers the exact command, so a
+/// `--read-only` run never promises a send.
+pub fn answer_send_confirm_line_readonly(reference: &str, first: &str) -> String {
+    match confirm_echo(first) {
+        Some(echo) => format!("Send answer on {reference} {echo}? Enter show command, Esc back"),
+        None => format!("Send answer on {reference}? Enter show command, Esc back"),
+    }
+}
+
 /// The confirm line before sending a discuss question: it echoes
 /// the first line of the question, so the send names its words.
 pub fn question_send_confirm_line(reference: &str, first: &str) -> String {
     match confirm_echo(first) {
         Some(echo) => format!("Send question on {reference} {echo}? Enter send, Esc back"),
         None => format!("Send question on {reference}? Enter send, Esc back"),
+    }
+}
+
+/// The read-only confirm line before sending a discuss question:
+/// it echoes the first line and offers the exact command, so a
+/// `--read-only` run never promises a send.
+pub fn question_send_confirm_line_readonly(reference: &str, first: &str) -> String {
+    match confirm_echo(first) {
+        Some(echo) => format!("Send question on {reference} {echo}? Enter show command, Esc back"),
+        None => format!("Send question on {reference}? Enter show command, Esc back"),
     }
 }
 /// The quoted first line for a typed-text confirm line: cleaned and
@@ -1414,6 +1453,33 @@ mod tests {
         assert_eq!(
             copied_tmux_off_line("https://example.com/repo-a/38"),
             "copied through tmux (clipboard off: unverified): https://example.com/repo-a/38"
+        );
+    }
+
+    #[test]
+    fn the_read_only_words_offer_the_command_not_a_send() {
+        // Under `--read-only` the confirm lines name the same
+        // ticket and answer but offer the exact command instead of
+        // a send, so the screen never promises a run it refuses.
+        assert_eq!(
+            answer_confirm_line_readonly("repo-a#38", 2, None),
+            "Answer repo-a#38 with option 2? Enter show command, m note, Esc back"
+        );
+        assert_eq!(
+            answer_confirm_line_readonly("repo-a#38", 2, Some("cheap")),
+            "Answer repo-a#38 with option 2 + note \"cheap\"? Enter show command, m edit note, Esc back"
+        );
+        assert_eq!(
+            answer_send_confirm_line_readonly("repo-a#38", "hold on"),
+            "Send answer on repo-a#38 \"hold on\"? Enter show command, Esc back"
+        );
+        assert_eq!(
+            answer_send_confirm_line_readonly("repo-a#38", "   "),
+            "Send answer on repo-a#38? Enter show command, Esc back"
+        );
+        assert_eq!(
+            question_send_confirm_line_readonly("repo-a#38", "why not?"),
+            "Send question on repo-a#38 \"why not?\"? Enter show command, Esc back"
         );
     }
 
