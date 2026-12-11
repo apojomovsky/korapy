@@ -148,8 +148,9 @@ def charged_totals(path=None):
     balance the state file does not prove: no file yet, an
     unreadable or corrupt file, or an unusable value all read as
     unknown instead of breaking the report. Reading never charges or
-    waits on the bucket, like the snapshot reader, and no reader
-    reaches the default pacer without an injected path.
+    waits on the bucket, like the snapshot reader; tests pass an
+    injected path while production reads the default pacer file
+    read-only.
     """
     from korapy.github.gh import pacing_path
 

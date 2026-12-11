@@ -1331,7 +1331,7 @@ def refund_not_modified(pacer, run, *, cost: float, resource: str) -> None:
     if getattr(run, "last_not_modified", False) is not True:
         return
     try:
-        reduced = charge_for("not-modified", cost, not_modified=_default_not_modified_cost())
+        reduced = charge_for("not-modified", cost, not_modified=not_modified_cost())
     except (ValueError, settings.SettingsError):
         return
     if reduced >= cost:
