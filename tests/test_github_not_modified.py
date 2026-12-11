@@ -182,6 +182,16 @@ class PacedRunRefundTest(unittest.TestCase):
             gh.paced_run(["api", "x"], run=run, pacer=pacer)
         self.assertEqual(pacer.refunded, [])
 
+    def test_the_refund_reads_the_public_not_modified_cost(self):
+        run = SignalRun('{"ok": true}', last_not_modified=True)
+        pacer = FakePacer()
+        with (
+            mock.patch.object(gh, "_default_not_modified_cost", return_value=0.1),
+            mock.patch.object(gh, "not_modified_cost", return_value=0.5),
+        ):
+            gh.refund_not_modified(pacer, run, cost=gh.REST_READ_COST, resource="core")
+        self.assertEqual(pacer.refunded, [(gh.REST_READ_COST - 0.5, "core")])
+
 
 class GraphqlRefundTest(unittest.TestCase):
     def setUp(self):
@@ -313,6 +323,11 @@ class ChargedTotalsTest(unittest.TestCase):
                 handle.write("not json")
             totals = ghbudget.charged_totals(path=path)
             self.assertEqual(totals, {"core": None, "graphql": None})
+
+    def test_charged_totals_docstring_scopes_the_injected_path_to_tests(self):
+        doc = " ".join((ghbudget.charged_totals.__doc__ or "").split())
+        self.assertNotIn("no reader reaches the default pacer without an injected path", doc)
+        self.assertIn("production reads the default", doc)
 
 
 class TransportSignalTest(unittest.TestCase):
