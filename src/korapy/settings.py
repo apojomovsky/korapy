@@ -146,6 +146,7 @@ PROVIDERS = (
     "korapy.sync",
     "korapy.takeoff",
     "korapy.units",
+    "korapy.wake",
 )
 
 
