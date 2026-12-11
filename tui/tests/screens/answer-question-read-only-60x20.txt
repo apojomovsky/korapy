@@ -16,5 +16,5 @@ p┃Project: proj-a                                         ┃…
 ┌┃Send question on …#38 "why"? Enter show command, Esc ba…┃┐
 │┃Ticket URL: https://example.com/repo-a/38               ┃│
 ├┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/38          ┃┤
-└┗ Enter send  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘
+└┗ Enter show command  Esc back━━━━━━━━━━━━━━━━━━━━━━━━━━━┛┘
 q Tab a j/k Enter y za / : r ?

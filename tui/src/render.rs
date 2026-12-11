@@ -923,6 +923,8 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
             popup::AnswerMode::Confirm { .. } => {
                 if sending {
                     "Esc back".to_string()
+                } else if app.read_only {
+                    "Enter show command  m note  Esc back".to_string()
                 } else {
                     "Enter send  m note  Esc back".to_string()
                 }
@@ -930,6 +932,8 @@ fn popup_chrome(app: &App, ascii: bool) -> (String, String, String) {
             popup::AnswerMode::ConfirmTyped { .. } => {
                 if sending {
                     "Esc back".to_string()
+                } else if app.read_only {
+                    "Enter show command  Esc back".to_string()
                 } else {
                     "Enter send  Esc back".to_string()
                 }
@@ -6032,8 +6036,15 @@ mod tests {
     /// One popup chrome line, with the risky labels when asked: the
     /// same fixture switch the answer screens use.
     fn chrome_keys_for_risky(keys: &[&str], risky: bool) -> String {
+        chrome_keys_for_risky_read_only(keys, risky, false)
+    }
+
+    /// One popup chrome line under `--read-only`: the same fixture
+    /// switch the answer screens use.
+    fn chrome_keys_for_risky_read_only(keys: &[&str], risky: bool, read_only: bool) -> String {
         use crate::layout::Pane;
         let mut app = App::default();
+        app.read_only = read_only;
         app.snapshot = Some(if risky {
             risky_snapshot()
         } else {
@@ -6131,6 +6142,17 @@ mod tests {
         assert_eq!(sending_pick, "Esc back");
         let risky = chrome_keys_for_risky(&["1"], true);
         assert_eq!(risky, "Esc back");
+    }
+
+    /// Under `--read-only` the confirm chrome offers the exact
+    /// command, never a send: the hint bar matches the confirm
+    /// line it sits under.
+    #[test]
+    fn popup_chrome_read_only_names_show_command() {
+        let confirm = chrome_keys_for_risky_read_only(&["1"], false, true);
+        assert_eq!(confirm, "Enter show command  m note  Esc back");
+        let typed = chrome_keys_for_risky_read_only(&["o", "h", "i", "Enter"], false, true);
+        assert_eq!(typed, "Enter show command  Esc back");
     }
 
     /// Off the Summary tab a Decision shows only the keys that act
@@ -6356,7 +6378,12 @@ mod tests {
                 &["1"],
                 None,
                 &format!("answer-confirm-read-only-{size}.txt"),
-                &["with option 1", "show command", "#38"],
+                &[
+                    "with option 1",
+                    "show command",
+                    "#38",
+                    "Enter show command  m note  Esc back",
+                ],
             );
             // The read-only typed confirm keeps the echoed words
             // and the command hint through the fitted line.
@@ -6368,7 +6395,12 @@ mod tests {
                 &["o", "h", "i", "Enter"],
                 None,
                 &format!("answer-typed-read-only-{size}.txt"),
-                &["\"hi\"", "show command", "#38"],
+                &[
+                    "\"hi\"",
+                    "show command",
+                    "#38",
+                    "Enter show command  Esc back",
+                ],
             );
             // The read-only question confirm keeps its echo and the
             // command hint the same way.
@@ -6380,7 +6412,12 @@ mod tests {
                 &["d", "w", "h", "y", "Enter"],
                 None,
                 &format!("answer-question-read-only-{size}.txt"),
-                &["\"why\"", "show command", "#38"],
+                &[
+                    "\"why\"",
+                    "show command",
+                    "#38",
+                    "Enter show command  Esc back",
+                ],
             );
         }
     }
