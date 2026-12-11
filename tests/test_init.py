@@ -307,6 +307,10 @@ TAIL = """# Defaults: uncomment to override.
 # checks.takeoff = []  # takeoff gate commands, run in order in the worktree
 # checks.timeout_s = 1800  # seconds before a takeoff command is killed
 #
+# [coord]
+# coord.block_age_s = 3600  # seconds a quota or budget block may refuse starts before the wake fires
+# coord.digest_every = 21600  # seconds between coordinator digests when quiet (a wake even with no triggers)
+#
 # [disk]
 # disk.min_free_gb = 5  # free gigabytes under which the disk reads low
 # disk.min_free_pct = 10  # free-space percent under which the disk reads low
@@ -334,6 +338,7 @@ TAIL = """# Defaults: uncomment to override.
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed; the no-checks repair shares what the listing leaves)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
+# drive.stage_age_s = 86400  # seconds a ticket may sit in a waiting stage with no advance before it counts as stalled
 # drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
 # drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
 # drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer
@@ -540,6 +545,10 @@ commits.conventional = false
 # checks.takeoff = []  # takeoff gate commands, run in order in the worktree
 # checks.timeout_s = 1800  # seconds before a takeoff command is killed
 #
+# [coord]
+# coord.block_age_s = 3600  # seconds a quota or budget block may refuse starts before the wake fires
+# coord.digest_every = 21600  # seconds between coordinator digests when quiet (a wake even with no triggers)
+#
 # [disk]
 # disk.min_free_gb = 5  # free gigabytes under which the disk reads low
 # disk.min_free_pct = 10  # free-space percent under which the disk reads low
@@ -567,6 +576,7 @@ commits.conventional = false
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
 # drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed; the no-checks repair shares what the listing leaves)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
+# drive.stage_age_s = 86400  # seconds a ticket may sit in a waiting stage with no advance before it counts as stalled
 # drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
 # drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
 # drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer

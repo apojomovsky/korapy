@@ -39,7 +39,7 @@ verbs is [`guide.md`](guide.md); every setting they read is listed in
 | `korapy prompts show ROLE [--ops DIR]` | print the effective role prompt template (override or built-in), unrendered |
 | `korapy prompts eject ROLE [--ops DIR] [--force]` | copy the built-in template to `.korapy/prompts/` for editing; prints the path and refuses to overwrite without `--force` |
 | `korapy prompts check [--ops DIR]` | validate every override's placeholders and report stale ejections; exit 1 when something is stale or invalid |
-| `korapy coord ... --project <name>` | one coordinator per project: a lease (`acquire`, `heartbeat`, `release`, `takeover`, `status`), a logbook (`log`, `followup`, `handoff`, `brief`) and an event queue (`wait`, `events`, `ack`). `KORAPY_PROJECT` names the project when `--project` is not given. |
+| `korapy coord ... --project <name>` | one coordinator per project: a lease (`acquire`, `heartbeat`, `release`, `takeover`, `status`), a logbook (`log`, `followup`, `handoff`, `brief`) and an event queue (`wait`, `events`, `ack`). `korapy coord wake --check` is the cheap periodic check: it reads only local state, decides, and records the verdict, naming the triggers; exit 0 wake, 1 nothing to judge, 4 on a usage error. (Exit 2 stays reserved for a lost wake race, which the run ticket wires; the check never returns it.) `KORAPY_PROJECT` names the project when `--project` is not given. |
 
 ## State and quota
 

@@ -1,6 +1,6 @@
 # 29: korapy wakes its own coordinator
 
-Status: design, approved 2026-12-03: option 1 (off by default, the maintainer enables it); section 11 marks it chosen (no product code ships with this doc).
+Status: partly built (T1 ships as `wake.py` with `coord wake --check` plus `drive.stage_age_s`, `coord.block_age_s` and `coord.digest_every`: ticket #1364, section 10; T2 to T9 remain). Approved 2026-12-03: option 1 (off by default, the maintainer enables it); section 11 marks it chosen.
 
 Update (ticket 1101): the coordinator role prompt ships with the
 code now (`korapy launch --role coordinator`, printable with

@@ -385,7 +385,9 @@ seconds), `coord.pr_idle_after_s` (default 7200 seconds),
 `public-interface`). None of these is registered yet, so the generated
 table below carries none of them; the implementing tickets in doc 29
 section 10 register each key and this subsection goes away when they
-land. The invariants reuse existing readings already in the table
+land. T1 already registered the wake's own check keys
+(`drive.stage_age_s`, `coord.block_age_s`, `coord.digest_every`),
+which the table below carries. The invariants reuse existing readings already in the table
 (`disk.min_free_gb`, `disk.min_free_pct`,
 `drive.max_starts_per_day`, `board.hold_label`, `drive.area_prefix`),
 which stay the single source for those facts.
@@ -422,6 +424,8 @@ what it means. Do not edit this table by hand.
 | `checks.timeout_s` | `1800` | seconds before a takeoff command is killed |
 | `clone.default_branch` | `'main'` | the default branch of the clone |
 | `clone.path` | `''` | the repository's main clone (relative to the ops root) |
+| `coord.block_age_s` | `3600` | seconds a quota or budget block may refuse starts before the wake fires |
+| `coord.digest_every` | `21600` | seconds between coordinator digests when quiet (a wake even with no triggers) |
 | `disk.min_free_gb` | `5` | free gigabytes under which the disk reads low |
 | `disk.min_free_pct` | `10` | free-space percent under which the disk reads low |
 | `disk.session_retention_days` | `14` | days before a finished ticket's session dir is a reclaim candidate |
@@ -444,6 +448,7 @@ what it means. Do not edit this table by hand.
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed; the no-checks repair shares what the listing leaves) |
 | `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
+| `drive.stage_age_s` | `86400` | seconds a ticket may sit in a waiting stage with no advance before it counts as stalled |
 | `drive.sync_order` | `0` | this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order) |
 | `drive.worker_resume_backoff_s` | `600` | seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead) |
 | `drive.worker_resume_max` | `3` | max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer |
