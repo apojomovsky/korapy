@@ -409,6 +409,54 @@ pub fn fit_answer_confirm_line(
     crate::render::truncate_line(&line, max.min(u16::MAX as usize) as u16, ascii)
 }
 
+/// One typed or question confirm line fitted to `max` display
+/// columns: the repo prefix shortens first, never the echoed words
+/// or the show command hint, so a narrow box still names the send.
+/// Shortening keeps the ticket tail whole; what still overruns
+/// truncates at the draw layer as before, which cuts the hint end,
+/// never this head.
+pub fn fit_answer_typed_confirm_line(
+    reference: &str,
+    first: &str,
+    discuss: bool,
+    read_only: bool,
+    ascii: bool,
+    max: usize,
+) -> String {
+    let full = if read_only {
+        if discuss {
+            crate::words::question_send_confirm_line_readonly(reference, first)
+        } else {
+            crate::words::answer_send_confirm_line_readonly(reference, first)
+        }
+    } else if discuss {
+        crate::words::question_send_confirm_line(reference, first)
+    } else {
+        crate::words::answer_send_confirm_line(reference, first)
+    };
+    if crate::table::display_width(&full) <= max {
+        return full;
+    }
+    let overhead =
+        crate::table::display_width(&full).saturating_sub(crate::table::display_width(reference));
+    let short = shorten_reference(reference, ascii, max.saturating_sub(overhead));
+    let line = if read_only {
+        if discuss {
+            crate::words::question_send_confirm_line_readonly(&short, first)
+        } else {
+            crate::words::answer_send_confirm_line_readonly(&short, first)
+        }
+    } else if discuss {
+        crate::words::question_send_confirm_line(&short, first)
+    } else {
+        crate::words::answer_send_confirm_line(&short, first)
+    };
+    if crate::table::display_width(&line) <= max {
+        return line;
+    }
+    crate::render::truncate_line(&line, max.min(u16::MAX as usize) as u16, ascii)
+}
+
 /// The risky labels on a ticket, in row order and lowercased for the
 /// screen. Pure: the popup's confirm screen prints exactly these.
 pub fn risky_labels(labels: &[String]) -> Vec<String> {
@@ -979,6 +1027,58 @@ mod tests {
                 narrow.contains("with option 2"),
                 "the option number survives at {max}, got {narrow:?}"
             );
+        }
+    }
+
+    /// The fitted typed line keeps its echo and the command hint:
+    /// the repo prefix shortens first, so a narrow read-only box
+    /// still names the echoed words and `show command`.
+    #[test]
+    fn fit_answer_typed_confirm_line_keeps_echo_and_command() {
+        let line = fit_answer_typed_confirm_line("repo-a#38", "hi", false, true, false, 120);
+        assert_eq!(
+            line,
+            crate::words::answer_send_confirm_line_readonly("repo-a#38", "hi"),
+            "a fitting read-only typed line reads whole, got {line:?}"
+        );
+        assert!(
+            line.contains("show command") && !line.contains("Enter send"),
+            "no send wording in read-only typed, got {line:?}"
+        );
+        let question = fit_answer_typed_confirm_line("repo-a#38", "why", true, true, false, 120);
+        assert_eq!(
+            question,
+            crate::words::question_send_confirm_line_readonly("repo-a#38", "why"),
+            "a fitting read-only question line reads whole, got {question:?}"
+        );
+        // At the real 60-column width the full hint survives;
+        // narrower boxes shorten the repo prefix first (the echo
+        // rides along) and only the draw-layer cut touches the
+        // hint tail, like the option line.
+        let roomy = fit_answer_typed_confirm_line("repo-a#38", "hi", false, true, false, 56);
+        assert!(
+            roomy.contains("show command"),
+            "the command hint survives at 56, got {roomy:?}"
+        );
+        for max in [56usize, 40, 30] {
+            let narrow = fit_answer_typed_confirm_line("repo-a#38", "hi", false, true, false, max);
+            assert!(
+                crate::table::display_width(&narrow) <= max,
+                "the fitted typed line fits in {max}, got {narrow:?}"
+            );
+            assert!(
+                narrow.contains("\"hi\""),
+                "the echo survives at {max}, got {narrow:?}"
+            );
+            // The hint tail is the draw-layer cut at the narrowest
+            // widths, like the option line: it starts at 40 and
+            // reads whole at 56.
+            if max > 30 {
+                assert!(
+                    narrow.contains("show"),
+                    "the command hint starts at {max}, got {narrow:?}"
+                );
+            }
         }
     }
 

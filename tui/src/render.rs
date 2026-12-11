@@ -1664,22 +1664,19 @@ fn popup_summary(app: &App, ascii: bool, term_w: usize) -> (Vec<String>, Vec<Str
                             ));
                         }
                         popup::AnswerMode::ConfirmTyped { discuss } => {
+                            // The fitted line shortens the repo
+                            // prefix first, never the echoed words
+                            // or the show command hint, so a narrow
+                            // box still names the send.
                             let first = pop.answer_text.lines().next().unwrap_or("");
-                            if app.read_only {
-                                if *discuss {
-                                    pinned.push(words::question_send_confirm_line_readonly(
-                                        &reference, first,
-                                    ));
-                                } else {
-                                    pinned.push(words::answer_send_confirm_line_readonly(
-                                        &reference, first,
-                                    ));
-                                }
-                            } else if *discuss {
-                                pinned.push(words::question_send_confirm_line(&reference, first));
-                            } else {
-                                pinned.push(words::answer_send_confirm_line(&reference, first));
-                            }
+                            pinned.push(popup::fit_answer_typed_confirm_line(
+                                &reference,
+                                first,
+                                *discuss,
+                                app.read_only,
+                                ascii,
+                                answer_row_max(term_w),
+                            ));
                         }
                         _ => {}
                     }
@@ -5911,9 +5908,18 @@ mod tests {
     /// failed toasts read on screen.
     /// One answer-flow buffer at a size through the real draw path:
     /// the popup opened and the keys driven, no markers, no bless.
-    fn answer_buffer(width: u16, height: u16, keys: &[&str], risky: bool) -> String {
+    /// `read_only` runs the same flow under `--read-only`, so the
+    /// confirm lines offer the exact command instead of a send.
+    fn answer_buffer(
+        width: u16,
+        height: u16,
+        keys: &[&str],
+        risky: bool,
+        read_only: bool,
+    ) -> String {
         use crate::layout::Pane;
         let mut app = App::default();
+        app.read_only = read_only;
         app.snapshot = Some(if risky {
             risky_snapshot()
         } else {
@@ -5959,6 +5965,7 @@ mod tests {
         width: u16,
         height: u16,
         risky: bool,
+        read_only: bool,
         keys: &[&str],
         answer: Option<crate::app::AnswerRunResult>,
         name: &str,
@@ -5966,6 +5973,7 @@ mod tests {
     ) {
         use crate::layout::Pane;
         let mut app = App::default();
+        app.read_only = read_only;
         app.snapshot = Some(if risky {
             risky_snapshot()
         } else {
@@ -6158,7 +6166,7 @@ mod tests {
     /// survives under the rows.
     #[test]
     fn sending_pins_no_key_hints() {
-        let out = answer_buffer(80, 24, &["1", "Enter"], false);
+        let out = answer_buffer(80, 24, &["1", "Enter"], false, false);
         assert!(
             out.contains("sending..."),
             "the flight reads as sending, got:\n{out}"
@@ -6170,8 +6178,9 @@ mod tests {
     }
 
     /// The answer-flow screens: the confirm line, the text box, the
-    /// risky confirm screen and the posted and failed toasts at
-    /// 120x40, 80x24 and 60x20, pinned under `tests/screens/`.
+    /// risky confirm screen, the read-only confirm lines and the
+    /// posted and failed toasts at 120x40, 80x24 and 60x20, pinned
+    /// under `tests/screens/`.
     #[test]
     fn answer_flow_screens_pin_the_states() {
         use crate::app::AnswerRunResult;
@@ -6192,6 +6201,7 @@ mod tests {
                 width,
                 height,
                 false,
+                false,
                 &["1"],
                 None,
                 &format!("answer-confirm-{size}.txt"),
@@ -6210,6 +6220,7 @@ mod tests {
                 width,
                 height,
                 false,
+                false,
                 &["o", "h", "i"],
                 None,
                 &format!("answer-box-{size}.txt"),
@@ -6226,6 +6237,7 @@ mod tests {
                 width,
                 height,
                 false,
+                false,
                 &["1", "m", "h", "i"],
                 None,
                 &format!("answer-note-{size}.txt"),
@@ -6241,6 +6253,7 @@ mod tests {
                 width,
                 height,
                 false,
+                false,
                 &["1", "m", "h", "i", "Enter"],
                 None,
                 &format!("answer-noted-{size}.txt"),
@@ -6255,6 +6268,7 @@ mod tests {
                 width,
                 height,
                 false,
+                false,
                 &["o", "h", "i", "Enter"],
                 None,
                 &format!("answer-typed-{size}.txt"),
@@ -6264,6 +6278,7 @@ mod tests {
             answer_screen(
                 width,
                 height,
+                false,
                 false,
                 &["d", "w", "h", "y", "Enter"],
                 None,
@@ -6276,6 +6291,7 @@ mod tests {
                 width,
                 height,
                 false,
+                false,
                 &["1", "Enter"],
                 None,
                 &format!("answer-sending-{size}.txt"),
@@ -6286,6 +6302,7 @@ mod tests {
                 width,
                 height,
                 true,
+                false,
                 &["2"],
                 None,
                 &format!("answer-risky-{size}.txt"),
@@ -6300,6 +6317,7 @@ mod tests {
                 width,
                 height,
                 false,
+                false,
                 &["1", "Enter"],
                 Some(ok()),
                 &format!("answer-posted-{size}.txt"),
@@ -6309,6 +6327,7 @@ mod tests {
             answer_screen(
                 width,
                 height,
+                false,
                 false,
                 &["1", "Enter"],
                 Some(refused()),
@@ -6321,10 +6340,47 @@ mod tests {
                 width,
                 height,
                 false,
+                false,
                 &["o", "x", "Enter", "Enter"],
                 Some(refused()),
                 &format!("answer-kept-{size}.txt"),
                 &["failed, draft kept (exit 3: tracker unreachable)"],
+            );
+            // Read-only offers the exact command instead of a send:
+            // the option confirm keeps its number and the hint.
+            answer_screen(
+                width,
+                height,
+                false,
+                true,
+                &["1"],
+                None,
+                &format!("answer-confirm-read-only-{size}.txt"),
+                &["with option 1", "show command", "#38"],
+            );
+            // The read-only typed confirm keeps the echoed words
+            // and the command hint through the fitted line.
+            answer_screen(
+                width,
+                height,
+                false,
+                true,
+                &["o", "h", "i", "Enter"],
+                None,
+                &format!("answer-typed-read-only-{size}.txt"),
+                &["\"hi\"", "show command", "#38"],
+            );
+            // The read-only question confirm keeps its echo and the
+            // command hint the same way.
+            answer_screen(
+                width,
+                height,
+                false,
+                true,
+                &["d", "w", "h", "y", "Enter"],
+                None,
+                &format!("answer-question-read-only-{size}.txt"),
+                &["\"why\"", "show command", "#38"],
             );
         }
     }
@@ -6335,7 +6391,7 @@ mod tests {
     #[test]
     fn tiny_confirm_keeps_the_watcher_visible() {
         for keys in [&["1"][..], &["o", "h", "i", "Enter"][..]] {
-            let out = answer_buffer(44, 16, keys, false);
+            let out = answer_buffer(44, 16, keys, false, false);
             assert!(
                 out.contains("a coordinator reads it"),
                 "44x16 {keys:?} keeps the watcher, got:\n{out}"
@@ -6348,10 +6404,28 @@ mod tests {
     /// the option the send carries.
     #[test]
     fn tiny_confirm_keeps_the_option_number() {
-        let out = answer_buffer(44, 16, &["1"], false);
+        let out = answer_buffer(44, 16, &["1"], false, false);
         assert!(
             out.contains("with option 1"),
             "44x16 keeps the option number, got:\n{out}"
+        );
+    }
+
+    /// The narrow read-only typed line keeps its echo and the
+    /// command hint start: at 44x16 the fitted repo prefix
+    /// shortens instead of cutting the echoed words, and only the
+    /// draw-layer cut touches the hint tail (the 60x20 screens pin
+    /// the full `show command`).
+    #[test]
+    fn tiny_read_only_typed_keeps_echo_and_command() {
+        let out = answer_buffer(44, 16, &["o", "h", "i", "Enter"], false, true);
+        assert!(
+            out.contains("\"hi\""),
+            "44x16 read-only keeps the echo, got:\n{out}"
+        );
+        assert!(
+            out.contains("show"),
+            "44x16 read-only keeps the hint start, got:\n{out}"
         );
     }
 
@@ -6360,7 +6434,7 @@ mod tests {
     /// manual use and offers only the step back.
     #[test]
     fn risky_screen_names_no_dead_key() {
-        let out = answer_buffer(80, 24, &["2"], true);
+        let out = answer_buffer(80, 24, &["2"], true, false);
         assert!(
             out.contains("korapy answer repo-a#38 2 --confirm"),
             "the risky screen prints the command, got:\n{out}"

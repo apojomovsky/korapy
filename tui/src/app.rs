@@ -2431,8 +2431,9 @@ fn update_popup_key(app: &mut App, key: &str) -> Vec<Effect> {
         "y" => {
             // `y` stays quiet on an armed confirm (the guard above
             // already returned): it only yanks here.
-            // A send that found no `korapy` on PATH showed its exact
-            // command to yank instead: while that toast still shows,
+            // A send that shows its exact command instead of running
+            // (no `korapy` on PATH, or `--read-only`) yanks it
+            // instead: while that toast still shows,
             // `y` yanks the scoped command, not the ticket URL. A
             // refused post on a project-less decision shows the
             // cannot-answer words instead, and `y` yanks the ticket
