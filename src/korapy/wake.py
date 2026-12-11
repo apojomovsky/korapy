@@ -134,7 +134,9 @@ def decide(snapshot, *, stage_age_s=DEFAULT_STAGE_AGE_S, block_age_s=DEFAULT_BLO
     snapshot = snapshot or {}
     triggers = []
 
-    events = [row for row in (snapshot.get("events") or []) if isinstance(row, dict)]
+    events = [
+        row for row in (snapshot.get("events") or []) if isinstance(row, dict) and row.get("ref")
+    ]
     if events:
         triggers.append(
             {
@@ -163,7 +165,9 @@ def decide(snapshot, *, stage_age_s=DEFAULT_STAGE_AGE_S, block_age_s=DEFAULT_BLO
             }
         )
 
-    stuck = [row for row in (snapshot.get("stuck") or []) if isinstance(row, dict)]
+    stuck = [
+        row for row in (snapshot.get("stuck") or []) if isinstance(row, dict) and row.get("ref")
+    ]
     if stuck:
         triggers.append(
             {
@@ -200,7 +204,9 @@ def decide(snapshot, *, stage_age_s=DEFAULT_STAGE_AGE_S, block_age_s=DEFAULT_BLO
             }
         )
 
-    designs = [row for row in (snapshot.get("designs") or []) if isinstance(row, dict)]
+    designs = [
+        row for row in (snapshot.get("designs") or []) if isinstance(row, dict) and row.get("ref")
+    ]
     if designs:
         triggers.append(
             {
@@ -229,7 +235,9 @@ def decide(snapshot, *, stage_age_s=DEFAULT_STAGE_AGE_S, block_age_s=DEFAULT_BLO
             "reason": "work remains and nothing needs judging",
         }
 
-    blocked = [row for row in (snapshot.get("blocked") or []) if isinstance(row, dict)]
+    blocked = [
+        row for row in (snapshot.get("blocked") or []) if isinstance(row, dict) and row.get("ref")
+    ]
     if blocked:
         return {
             "state": PARKED_HUMAN,
