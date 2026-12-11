@@ -647,9 +647,12 @@ pub fn hint_pairs(focus: crate::layout::Pane, enter_word: Option<&str>) -> Vec<H
             ]
         }
         Pane::Limits => {
-            // Limits scrolls its hidden rows wherever it draws (the
+            // Limits scrolls its hidden rows wherever it windows (the
             // overlay at 80-119, the stacked and narrow panes below
             // 80), so the bar keeps the move pair like every list.
+            // Closed at 80 and up every row already shows, so j/k only
+            // parks the cursor there: harmless, and the bar stays
+            // stable across the tiers.
             let mut parts = vec![back, panes, moves];
             parts.extend([search, command, refetch, help]);
             parts

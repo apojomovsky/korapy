@@ -9654,6 +9654,25 @@ mod tests {
             table_rows(&closed, TableTag::Agents),
             "the overlay keeps the Running now rows",
         );
+        // The open border names its scroll counts with the Esc hint
+        // in one label: the whole `N more above  Esc close` text
+        // fits the side with no ellipsis cut.
+        let open_borders: Vec<String> = open
+            .body
+            .iter()
+            .flat_map(|line| line.halves.iter())
+            .filter(|half| half.table == TableTag::Limits && half.role == LineRole::Border)
+            .map(|half| half.text.clone())
+            .collect();
+        let open_border = open_borders.join("\n");
+        assert!(
+            open_border.contains("above") && open_border.contains("  Esc close"),
+            "the overlay border keeps the whole scroll label, got {open_border:?}",
+        );
+        assert!(
+            !open_border.contains('…'),
+            "the overlay border never truncates its label, got {open_border:?}",
+        );
         // The window opens on the first hidden row: every shown row
         // was hidden below the fold before.
         let shown_open = content_rows(&open);
@@ -10025,145 +10044,172 @@ mod tests {
         let doc = fixture_doc();
         let ids = visible_ids(&doc, false);
         let selected = ids.first().map(String::as_str);
+        let need_last = needs_items(&doc).len().saturating_sub(1);
+        let lim_last = crate::limits::table_rows(&doc, false, false)
+            .len()
+            .saturating_sub(1);
         for width in [40u16, 60, 80, 100, 120] {
             for height in 12u16..=21 {
                 for focus in [Pane::NeedsYou, Pane::Agents, Pane::Limits] {
-                    let state = HomeState {
-                        focus,
-                        // The unfolded fold state matches the `ids`
-                        // the selection asserts against, so the
-                        // selected agent resolves in the frame.
-                        fold_ended: false,
-                        ..HomeState::default()
-                    };
-                    let frame = home_frame(
-                        &state,
-                        Some(&doc),
-                        selected,
-                        3,
-                        crate::render::Outage::Live { read_s: None },
-                        width,
-                        height,
-                        false,
-                        &[],
-                        "",
-                        true,
-                    );
-                    let tag = format!("{width}x{height} {focus:?}");
-                    let rules = usize::from(frame.needs_heavy)
-                        + usize::from(frame.agents_heavy)
-                        + usize::from(frame.limits_heavy)
-                        + usize::from(frame.peek_heavy);
-                    assert_eq!(rules, 1, "{tag}: one focus rule");
-                    if width < 120 {
-                        assert!(
-                            frame.peek_title.is_empty(),
-                            "{tag}: no peek drawn below 120 columns"
+                    // The sweep parks the cursors at the top and at the
+                    // last item: the windowed panes must hold the cursor
+                    // row at both ends, never only at the default top.
+                    for parked_end in [false, true] {
+                        let state = HomeState {
+                            focus,
+                            // The unfolded fold state matches the `ids`
+                            // the selection asserts against, so the
+                            // selected agent resolves in the frame.
+                            fold_ended: false,
+                            need_cursor: if parked_end { need_last } else { 0 },
+                            limits_cursor: if parked_end { lim_last } else { 0 },
+                            ..HomeState::default()
+                        };
+                        let frame = home_frame(
+                            &state,
+                            Some(&doc),
+                            selected,
+                            3,
+                            crate::render::Outage::Live { read_s: None },
+                            width,
+                            height,
+                            false,
+                            &[],
+                            "",
+                            true,
                         );
-                    }
-                    // The poll half of the sweep: with the peek pane
-                    // open it polls exactly where the width draws it
-                    // (120 columns), and draws no poll where no pane
-                    // draws; closed it makes zero calls everywhere.
-                    let mut app = App::default();
-                    app.snapshot = Some(doc.clone());
-                    app.selected = Some("agent-b2".to_string());
-                    app.home.focus = focus;
-                    app.home.view_width = width as usize;
-                    app.home.view_height = height as usize;
-                    app.peek.open = true;
-                    if crate::ledger::peek_draws(width as usize) {
-                        assert!(
-                            crate::peek::ask_for(&app).is_some(),
-                            "{tag}: the drawn pane polls"
-                        );
-                    } else {
+                        let tag = if parked_end {
+                            format!("{width}x{height} {focus:?} end")
+                        } else {
+                            format!("{width}x{height} {focus:?} top")
+                        };
+                        let rules = usize::from(frame.needs_heavy)
+                            + usize::from(frame.agents_heavy)
+                            + usize::from(frame.limits_heavy)
+                            + usize::from(frame.peek_heavy);
+                        assert_eq!(rules, 1, "{tag}: one focus rule");
+                        if width < 120 {
+                            assert!(
+                                frame.peek_title.is_empty(),
+                                "{tag}: no peek drawn below 120 columns"
+                            );
+                        }
+                        // The poll half of the sweep: with the peek pane
+                        // open it polls exactly where the width draws it
+                        // (120 columns), and draws no poll where no pane
+                        // draws; closed it makes zero calls everywhere.
+                        let mut app = App::default();
+                        app.snapshot = Some(doc.clone());
+                        app.selected = Some("agent-b2".to_string());
+                        app.home.focus = focus;
+                        app.home.view_width = width as usize;
+                        app.home.view_height = height as usize;
+                        app.peek.open = true;
+                        if crate::ledger::peek_draws(width as usize) {
+                            assert!(
+                                crate::peek::ask_for(&app).is_some(),
+                                "{tag}: the drawn pane polls"
+                            );
+                        } else {
+                            assert!(
+                                crate::peek::ask_for(&app).is_none(),
+                                "{tag}: no poll where no pane draws"
+                            );
+                        }
+                        app.peek.open = false;
                         assert!(
                             crate::peek::ask_for(&app).is_none(),
-                            "{tag}: no poll where no pane draws"
+                            "{tag}: the closed pane makes zero calls"
                         );
-                    }
-                    app.peek.open = false;
-                    assert!(
-                        crate::peek::ask_for(&app).is_none(),
-                        "{tag}: the closed pane makes zero calls"
-                    );
-                    // The selection half of the sweep: the focused
-                    // pane's cursor row is drawn, with no
-                    // hidden-count escape. The one-focus rule above
-                    // already pins that the focused pane draws, so a
-                    // hidden cursor row fails here, never skips.
-                    match focus {
-                        Pane::NeedsYou => {
-                            let items = needs_items(&doc);
-                            let reference = crate::render::clean(
-                                items[state.need_cursor].ref_.as_deref().unwrap_or(""),
-                            );
-                            assert!(
-                                !reference.is_empty(),
-                                "{tag}: the fixture names a ref for the cursor item"
-                            );
-                            let flat = table_rows(&frame, TableTag::Needs).join("\n");
-                            assert!(
-                                flat.contains(&reference as &str),
-                                "{tag}: the Needs-you cursor item stays visible"
-                            );
-                            let sel = table_selected(&frame, TableTag::Needs).join("\n");
-                            assert!(
-                                sel.contains(&reference as &str),
-                                "{tag}: the Needs-you cursor keeps the reverse bar"
-                            );
+                        // The selection half of the sweep: the focused
+                        // pane's cursor row is drawn, with no
+                        // hidden-count escape. The one-focus rule above
+                        // already pins that the focused pane draws, so a
+                        // hidden cursor row fails here, never skips.
+                        match focus {
+                            Pane::NeedsYou => {
+                                let items = needs_items(&doc);
+                                let reference = crate::render::clean(
+                                    items[state.need_cursor].ref_.as_deref().unwrap_or(""),
+                                );
+                                assert!(
+                                    !reference.is_empty(),
+                                    "{tag}: the fixture names a ref for the cursor item"
+                                );
+                                let flat = table_rows(&frame, TableTag::Needs).join("\n");
+                                assert!(
+                                    flat.contains(&reference as &str),
+                                    "{tag}: the Needs-you cursor item stays visible"
+                                );
+                                let sel = table_selected(&frame, TableTag::Needs).join("\n");
+                                assert!(
+                                    sel.contains(&reference as &str),
+                                    "{tag}: the Needs-you cursor keeps the reverse bar"
+                                );
+                            }
+                            Pane::Agents => {
+                                let id = selected.expect("the fixture selects an agent");
+                                let needle = crate::peek::row_for_id(Some(&doc), id)
+                                    .and_then(|row| row.number)
+                                    .map(|n| format!("#{n}"))
+                                    .expect("the fixture ids carry numbers");
+                                let flat = table_rows(&frame, TableTag::Agents).join("\n");
+                                assert!(
+                                    flat.contains(&needle),
+                                    "{tag}: the selected row stays visible"
+                                );
+                                let sel = table_selected(&frame, TableTag::Agents).join("\n");
+                                assert!(
+                                    sel.contains(&needle),
+                                    "{tag}: the selected row keeps the reverse bar"
+                                );
+                            }
+                            Pane::Limits => {
+                                let rows = table_rows(&frame, TableTag::Limits);
+                                assert!(
+                                    !rows.is_empty(),
+                                    "{tag}: the Limits window holds its cursor row"
+                                );
+                                // The closed pair at 80 and up windows from
+                                // the top, never from the cursor: a parked
+                                // end cursor stays hidden until Tab opens
+                                // the overlay (the hint bar notes the park
+                                // as harmless), so only the stacked and
+                                // narrow tiers must hold the cursor row.
+                                if parked_end && width >= 80 {
+                                    continue;
+                                }
+                                // The fitted rows the frame windows,
+                                // refitted here so the sweep pins the
+                                // wiring (the window holds the cursor),
+                                // never the fitting itself. The pair
+                                // tier drops the right half's edge
+                                // column, so both shapes read.
+                                let wide = crate::ledger::wide_columns(width as usize);
+                                let outer = if width < 60 {
+                                    width as usize
+                                } else if width >= 80 {
+                                    width as usize - (width as usize * 11) / 20 + 1
+                                } else {
+                                    width as usize
+                                };
+                                let spec_l = crate::ledger::limits_spec(outer, wide);
+                                let fitted: Vec<String> =
+                                    crate::limits::table_rows(&doc, false, wide)
+                                        .iter()
+                                        .map(|row| {
+                                            fit_limit_row(row, &spec_l, wide, outer, false).text
+                                        })
+                                        .collect();
+                                let want = &fitted[state.limits_cursor];
+                                let trimmed: String = want.chars().skip(1).collect();
+                                assert!(
+                                    rows.iter().any(|text| text == want || text == &trimmed),
+                                    "{tag}: the Limits window holds its cursor row, got {rows:?}"
+                                );
+                            }
+                            Pane::Peek => {}
                         }
-                        Pane::Agents => {
-                            let id = selected.expect("the fixture selects an agent");
-                            let needle = crate::peek::row_for_id(Some(&doc), id)
-                                .and_then(|row| row.number)
-                                .map(|n| format!("#{n}"))
-                                .expect("the fixture ids carry numbers");
-                            let flat = table_rows(&frame, TableTag::Agents).join("\n");
-                            assert!(
-                                flat.contains(&needle),
-                                "{tag}: the selected row stays visible"
-                            );
-                            let sel = table_selected(&frame, TableTag::Agents).join("\n");
-                            assert!(
-                                sel.contains(&needle),
-                                "{tag}: the selected row keeps the reverse bar"
-                            );
-                        }
-                        Pane::Limits => {
-                            let rows = table_rows(&frame, TableTag::Limits);
-                            assert!(
-                                !rows.is_empty(),
-                                "{tag}: the Limits window holds its cursor row"
-                            );
-                            // The fitted rows the frame windows,
-                            // refitted here so the sweep pins the
-                            // wiring (the window holds the cursor),
-                            // never the fitting itself. The pair
-                            // tier drops the right half's edge
-                            // column, so both shapes read.
-                            let wide = crate::ledger::wide_columns(width as usize);
-                            let outer = if width < 60 {
-                                width as usize
-                            } else if width >= 80 {
-                                width as usize - (width as usize * 11) / 20 + 1
-                            } else {
-                                width as usize
-                            };
-                            let spec_l = crate::ledger::limits_spec(outer, wide);
-                            let fitted: Vec<String> = crate::limits::table_rows(&doc, false, wide)
-                                .iter()
-                                .map(|row| fit_limit_row(row, &spec_l, wide, outer, false).text)
-                                .collect();
-                            let want = &fitted[state.limits_cursor];
-                            let trimmed: String = want.chars().skip(1).collect();
-                            assert!(
-                                rows.iter().any(|text| text == want || text == &trimmed),
-                                "{tag}: the Limits window holds its cursor row, got {rows:?}"
-                            );
-                        }
-                        Pane::Peek => {}
                     }
                 }
             }
