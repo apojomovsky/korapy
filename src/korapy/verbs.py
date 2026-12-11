@@ -379,7 +379,7 @@ VERBS: tuple[Verb, ...] = (
         "json_schema": None,
         "no_json_reason": "one line names the verdict; the wake state file carries the machine copy",
         "replays_inner": False,
-        "exit_codes": [0, 1, 2, 4],
+        "exit_codes": [0, 1, 4],
     },
     {
         "name": "answer",

@@ -284,7 +284,6 @@ class CheckTest(unittest.TestCase):
         code, verdict, launched = self.wake.run_check(
             self.root(),
             snapshot=quiet_snapshot(events=[event()]),
-            remote_fn=refuse,
             launch_fn=launch,
         )
         self.assertEqual(code, 0)
@@ -297,7 +296,6 @@ class CheckTest(unittest.TestCase):
         code, verdict, launched = self.wake.run_check(
             self.root(),
             snapshot=quiet_snapshot(events=[event()]),
-            remote_fn=refuse,
             launch_fn=None,
         )
         self.assertEqual(code, 0)
@@ -308,7 +306,6 @@ class CheckTest(unittest.TestCase):
         self.wake.run_check(
             self.root(),
             snapshot=quiet_snapshot(events=[event()]),
-            remote_fn=refuse,
             launch_fn=None,
         )
         state = self.wake.read_state(self.root())
@@ -320,7 +317,6 @@ class CheckTest(unittest.TestCase):
         code, verdict, _ = self.wake.run_check(
             self.root(),
             snapshot=quiet_snapshot(),
-            remote_fn=refuse,
             launch_fn=refuse,
         )
         self.assertEqual(code, 1)
@@ -334,7 +330,6 @@ class CheckTest(unittest.TestCase):
             self.root(),
             now=moment,
             snapshot=quiet_snapshot(digest_due=True),
-            remote_fn=refuse,
             launch_fn=None,
         )
         first = self.wake.read_state(self.root())["last_digest_at"]
@@ -343,7 +338,6 @@ class CheckTest(unittest.TestCase):
             self.root(),
             now=moment,
             snapshot=quiet_snapshot(digest_due=False),
-            remote_fn=refuse,
             launch_fn=refuse,
         )
         self.assertEqual(code, 1)
@@ -353,6 +347,27 @@ class CheckTest(unittest.TestCase):
     def test_a_non_mapping_remote_reader_is_a_configuration_error(self):
         with self.assertRaises(settings.SettingsError):
             self.wake.read_snapshot(self.root(), remote_fn=lambda root: ["x"])
+
+    def test_a_snapshot_and_a_remote_reader_together_are_refused(self):
+        with self.assertRaises(ValueError):
+            self.wake.run_check(
+                self.root(),
+                snapshot=quiet_snapshot(),
+                remote_fn=refuse,
+                launch_fn=refuse,
+            )
+
+    def test_a_non_mapping_fleet_reader_is_a_configuration_error(self):
+        with self.assertRaises(settings.SettingsError):
+            self.wake.read_snapshot(self.root(), fleet_fn=lambda root, now: ["x"])
+
+    def test_a_missing_wake_key_is_a_configuration_error(self):
+        with self.assertRaises(settings.SettingsError):
+            self.wake.run_check(
+                self.root(),
+                resolved={"drive.stage_age_s": 60},
+                launch_fn=refuse,
+            )
 
     def test_an_unparsable_digest_stamp_refreshes_quiet(self):
         import json

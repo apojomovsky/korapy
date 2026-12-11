@@ -345,6 +345,10 @@ def read_snapshot(root=None, *, now=None, events_fn=None, fleet_fn=None, remote_
     snapshot = empty_snapshot()
     snapshot["events"] = (events_fn or _local_events)(root)
     fleet = (fleet_fn or _local_fleet)(root, now)
+    if not isinstance(fleet, dict):
+        raise settings.SettingsError(
+            f"wake fleet reader returned {type(fleet).__name__}, not a mapping"
+        )
     snapshot["live_agents"] = fleet.get("live_agents", 0)
     snapshot["startable"] = fleet.get("startable", 0)
     if remote_fn is not None:
@@ -373,8 +377,10 @@ def run_check(root=None, *, now=None, resolved=None, snapshot=None, remote_fn=No
 
     `resolved` is the settings resolution (defaults to `settings.load`,
     so host config, defaults and the environment apply); `snapshot`
-    overrides the local read (canned snapshots in tests);
-    `remote_fn` feeds the tracker-backed fields (None in T1);
+    overrides the local read (canned snapshots in tests) and is
+    mutually exclusive with `remote_fn`: passing both raises
+    `ValueError`, so a future caller cannot silently drop the remote
+    merge; `remote_fn` feeds the tracker-backed fields (None in T1);
     `launch_fn` is the run launcher seam, required with no default: a
     later ticket wires the coordinator run through it, and passing None
     records the wake without launching (the quiet path never reaches
@@ -384,6 +390,8 @@ def run_check(root=None, *, now=None, resolved=None, snapshot=None, remote_fn=No
     """
     from korapy.coord import project_root
 
+    if snapshot is not None and remote_fn is not None:
+        raise ValueError("run_check takes a snapshot or a remote_fn, not both")
     moment = now if now is not None else _utcnow()
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=datetime.timezone.utc)
