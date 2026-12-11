@@ -924,7 +924,9 @@ it, marking the one focused pane, except at 80 to 119 columns
 where a first `Tab`/`l` on the Limits pane opens the Limits
 overlay over the below-the-fold rows instead of moving focus
 (the next `Tab` moves on, `Esc` closes it); `j`/`k` move the
-reverse-bar selection and the detail line follows it. The hint bar wording in
+reverse-bar selection and the detail line follows it, and scroll
+the Limits window where Limits holds focus (the overlay, the
+stacked pane and the narrow pane all window from its cursor). The hint bar wording in
 the section 5 mockups is generated from this table, not
 hand-written, so the two can never disagree.
 
@@ -1024,7 +1026,8 @@ lays out in three tiers by terminal width: at 80 columns and up
 Running now and Limits sit side by side (80x24 is the floor for
 the full Home, splitting about 39 and 38 columns); from 60 to 79
 columns the two lower tables stack, Limits below Running now,
-one pane scrolling at a time under the one focus rule; below 60
+one pane scrolling at a time under the one focus rule, with `j`/`k`
+reaching every row; below 60
 columns every row becomes two lines (ref, kind and age on the
 first line, the title on the second). 120x40 adds a NEXT STEP
 column to Needs you, DOING to Running now, a NOTE column (and

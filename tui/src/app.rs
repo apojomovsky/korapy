@@ -7655,10 +7655,11 @@ mod tests {
 
     #[test]
     fn enter_on_a_limit_item_stays_put_when_limits_draws_nothing() {
-        // At 40x12 the narrow cascade leaves Limits its chrome
-        // only, with no row to park on, so Enter stays on Needs you
-        // instead of parking focus where no title, rule and row can
-        // show.
+        // Below its chrome budget Limits draws nothing to park on,
+        // so Enter stays on Needs you instead of parking focus
+        // where no title, rule and row can show. (At 40x12 the
+        // focused narrow pane keeps its one-row floor, so the
+        // starved size below owns this case.)
         use crate::layout::Pane;
         use crate::model::{AgentRow, Section};
         let mut app = app_with_snapshot();
@@ -7670,7 +7671,7 @@ mod tests {
         }]));
         app.snapshot = Some(doc);
         app.home.view_width = 40;
-        app.home.view_height = 12;
+        app.home.view_height = 8;
         assert!(!crate::home::limits_takes_focus(
             &app.home,
             app.snapshot.as_ref(),

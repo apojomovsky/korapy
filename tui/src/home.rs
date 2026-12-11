@@ -49,10 +49,11 @@ pub struct HomeState {
     /// first Tab on the Limits pane opens it over the below-the-fold
     /// rows, and Esc closes it.
     pub limits_overlay: bool,
-    /// The Limits overlay window: the index of the row the window
+    /// The Limits scroll cursor: the index of the row the window
     /// opens on. Tab sets it to the first hidden row, j/k moves it
-    /// across the hidden rows. It is read only while the overlay is
-    /// open.
+    /// across the hidden rows while the overlay is open (clamped to
+    /// the last live window start), and across every row in the
+    /// stacked and narrow panes below 80 columns.
     pub limits_cursor: usize,
     /// The first below-the-fold Limits row when the overlay opened:
     /// the overlay window shows exactly the hidden remainder and
@@ -327,7 +328,9 @@ fn need_head(item: &NeedsYouItem, now: Option<f64>, ascii: bool) -> String {
 /// One narrow Needs-you row over two lines: the ref, kind and age
 /// on the first line, the title on the second. The title line
 /// always reads, even when the title repeats the ref, so every
-/// row holds the stride the narrow window steps.
+/// row holds the stride the narrow window steps. The ref leads
+/// the first line, matching the ticket and the section 5 tier
+/// text (ref, kind and age).
 fn need_lines_narrow(item: &NeedsYouItem, now: Option<f64>, ascii: bool) -> Vec<String> {
     let kind = item.kind.as_deref().unwrap_or("");
     let title = crate::render::clean(words::kind_title(kind));
@@ -346,9 +349,9 @@ fn need_lines_narrow(item: &NeedsYouItem, now: Option<f64>, ascii: bool) -> Vec<
         } else {
             words::EMPTY_AGE.to_string()
         };
-        format!("  {diamond} {title} {reference} {dot}")
+        format!("  {diamond} {reference} {title} {dot}")
     } else {
-        format!("  {diamond} {title} {reference} ({age})")
+        format!("  {diamond} {reference} {title} ({age})")
     };
     let name = crate::render::clean(item.title.as_deref().unwrap_or(""));
     // The second line falls back to the ref when the title names
@@ -1034,17 +1037,80 @@ fn advance_focus(
     }
 }
 
+/// The last window start the open Limits overlay may show: the
+/// open window holds its cap of rows from the cursor, so past
+/// `len - cap` the view stops moving while the cursor still does
+/// (dead keys). The cap rides the real layout, so the probe
+/// renders the overlay at the mirrored size with the cursor on
+/// the opening row and counts the drawn Limits rows: that count
+/// is the cap while rows still hide, and when every remaining row
+/// fits the window never moves past its opening row.
+fn overlay_cursor_max(
+    state: &HomeState,
+    selected: Option<&str>,
+    snapshot: Option<&Snapshot>,
+    peek: &[Vec<CellSeg>],
+    coloured: bool,
+) -> usize {
+    let Some(doc) = snapshot else {
+        return 0;
+    };
+    let len = crate::limits::table_rows(doc, false, false).len();
+    if len == 0 {
+        return 0;
+    }
+    let first = state.limits_open_first.min(len - 1);
+    let mut probe = state.clone();
+    probe.focus = Pane::Limits;
+    probe.limits_overlay = true;
+    probe.limits_cursor = first;
+    probe.limits_open_first = first;
+    let width = state.view_width.min(u16::MAX as usize) as u16;
+    let height = state.view_height.min(u16::MAX as usize) as u16;
+    let frame = home_frame(
+        &probe,
+        snapshot,
+        selected,
+        0,
+        crate::render::Outage::Live { read_s: None },
+        width,
+        height,
+        false,
+        peek,
+        "",
+        coloured,
+    );
+    let shown = frame
+        .body
+        .iter()
+        .flat_map(|line| line.halves.iter())
+        .filter(|half| half.table == TableTag::Limits && half.role == LineRole::Row)
+        .count();
+    if shown == 0 {
+        return first;
+    }
+    if shown >= len.saturating_sub(first) {
+        first
+    } else {
+        len.saturating_sub(shown).max(first)
+    }
+}
+
 /// Move the focused list by `delta` rows, clamped to its ends. The
 /// agent selection keys on ids, never row indexes; the needs-you
-/// cursor keys on the sent item order. The open Limits overlay
-/// scrolls its hidden rows the same way, opening on the first
-/// hidden row and never scrolling past it. Peek scrolling belongs
-/// to its own slot, so motions stay quiet there.
+/// cursor keys on the sent item order. Limits scrolls wherever it
+/// draws: the open overlay windows from the cursor across the
+/// hidden rows (clamped to the last live window start, never
+/// scrolling past it), and the stacked and narrow panes window
+/// from the same cursor with no lower clamp. Peek scrolling
+/// belongs to its own slot, so motions stay quiet there.
 fn step(
     state: &mut HomeState,
     selected: &mut Option<String>,
     snapshot: Option<&Snapshot>,
     delta: isize,
+    peek: &[Vec<CellSeg>],
+    coloured: bool,
 ) {
     let Some(doc) = snapshot else {
         return;
@@ -1079,10 +1145,21 @@ fn step(
                 state.limits_cursor = 0;
                 return;
             }
-            state.limits_cursor = (state.limits_cursor as isize + delta)
-                .clamp(first as isize, len as isize - 1) as usize;
+            let max =
+                overlay_cursor_max(state, selected.as_deref(), snapshot, peek, coloured).max(first);
+            state.limits_cursor =
+                (state.limits_cursor as isize + delta).clamp(first as isize, max as isize) as usize;
         }
-        Pane::Peek | Pane::Limits => {}
+        Pane::Limits => {
+            let len = crate::limits::table_rows(doc, false, false).len();
+            if len == 0 {
+                state.limits_cursor = 0;
+                return;
+            }
+            state.limits_cursor =
+                (state.limits_cursor as isize + delta).clamp(0, len as isize - 1) as usize;
+        }
+        Pane::Peek => {}
     }
 }
 
@@ -1092,6 +1169,8 @@ fn edge(
     selected: &mut Option<String>,
     snapshot: Option<&Snapshot>,
     last: bool,
+    peek: &[Vec<CellSeg>],
+    coloured: bool,
 ) {
     let Some(doc) = snapshot else {
         return;
@@ -1116,9 +1195,17 @@ fn edge(
         Pane::Limits if state.limits_overlay => {
             let len = crate::limits::table_rows(doc, false, false).len();
             let first = state.limits_open_first.min(len.saturating_sub(1));
-            state.limits_cursor = if len == 0 || !last { first } else { len - 1 };
+            state.limits_cursor = if len == 0 || !last {
+                first
+            } else {
+                overlay_cursor_max(state, selected.as_deref(), snapshot, peek, coloured).max(first)
+            };
         }
-        Pane::Peek | Pane::Limits => {}
+        Pane::Limits => {
+            let len = crate::limits::table_rows(doc, false, false).len();
+            state.limits_cursor = if len == 0 || !last { 0 } else { len - 1 };
+        }
+        Pane::Peek => {}
     }
 }
 
@@ -1155,18 +1242,18 @@ pub fn on_action(
     coloured: bool,
 ) -> Vec<Effect> {
     match action {
-        Action::MoveUp => step(state, selected, snapshot, -1),
-        Action::MoveDown => step(state, selected, snapshot, 1),
-        Action::MoveCount(n) => step(state, selected, snapshot, n as isize),
-        Action::FirstRow => edge(state, selected, snapshot, false),
-        Action::LastRow => edge(state, selected, snapshot, true),
+        Action::MoveUp => step(state, selected, snapshot, -1, peek, coloured),
+        Action::MoveDown => step(state, selected, snapshot, 1, peek, coloured),
+        Action::MoveCount(n) => step(state, selected, snapshot, n as isize, peek, coloured),
+        Action::FirstRow => edge(state, selected, snapshot, false, peek, coloured),
+        Action::LastRow => edge(state, selected, snapshot, true, peek, coloured),
         Action::HalfDown => {
             let half = (state.view_height / 2).max(1) as isize;
-            step(state, selected, snapshot, half);
+            step(state, selected, snapshot, half, peek, coloured);
         }
         Action::HalfUp => {
             let half = (state.view_height / 2).max(1) as isize;
-            step(state, selected, snapshot, -half);
+            step(state, selected, snapshot, -half, peek, coloured);
         }
         Action::FoldEnded => {
             state.fold_ended = !state.fold_ended;
@@ -3680,11 +3767,12 @@ fn assemble_pair_sides(
         (false, false) => vec![format!("{fold_label}  {hidden_r}")],
     };
     // The open Limits overlay names its scroll counts with the Esc
-    // hint, so the hidden rows read reachable in place.
+    // hint in one label, so the counts span the full side instead of
+    // cutting at the next segment edge.
     let right_labels: Vec<String> = if state.limits_overlay && focused == Pane::Limits {
         match scroll_label(above_l, below_l) {
             scroll if scroll.is_empty() => vec!["Esc close".to_string()],
-            scroll => vec![scroll, "Esc close".to_string()],
+            scroll => vec![format!("{scroll}  Esc close")],
         }
     } else {
         vec![scroll_label(above_l, below_l)]
@@ -3840,7 +3928,12 @@ fn assemble_stacked_tables(
         } else {
             0
         });
-        let (lim_rows, above_l, below_l) = window_capped(&lim_fitted, None, rows_cap, 1);
+        // The focused stacked pane scrolls from the Limits cursor
+        // like the overlay does, so j/k reaches every hidden row;
+        // unfocused it windows from the top as before.
+        let lim_cursor = (focused == Pane::Limits && !lim_fitted.is_empty())
+            .then(|| state.limits_cursor.min(lim_fitted.len() - 1));
+        let (lim_rows, above_l, below_l) = window_capped(&lim_fitted, lim_cursor, rows_cap, 1);
         let lim_header = header_row(
             &spec_l.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
             &spec_l.widths,
@@ -4134,7 +4227,14 @@ fn narrow_frame(
     let wants = [
         (need_rows.len(), 2usize, 2usize),
         (agent_rows.len(), 2usize, 2usize),
-        (lim_fitted.len() + d_l, 0usize, 4usize),
+        // A focused Limits pane keeps a row for its detail line to
+        // name (like the stacked tier), so j/k always has a row to
+        // move from; unfocused it collapses first.
+        (
+            lim_fitted.len() + d_l,
+            if focused == Pane::Limits { 1 + d_l } else { 0 },
+            4usize,
+        ),
     ];
     let mut alloc_order = vec![match focused {
         Pane::NeedsYou => 0,
@@ -4222,15 +4322,19 @@ fn narrow_frame(
             ascii,
         );
     }
-    // Limits takes the rest, windowed from the top. A hidden table
-    // draws nothing; a starved table draws its chrome only, with the
-    // scroll label naming the rows it could not show.
+    // Limits takes the rest, windowed from the cursor while
+    // focused so j/k reaches every hidden row, from the top
+    // otherwise. A hidden table draws nothing; a starved table
+    // draws its chrome only, with the scroll label naming the rows
+    // it could not show.
     if take_of[2] == 0 {
         frame.limits_title.clear();
         frame.limits_heavy = false;
     } else {
         let lim_cap = cap_of[2].saturating_sub(d_l);
-        let (lim_shown, above_l, below_l) = window_capped(&lim_fitted, None, lim_cap, 1);
+        let narrow_cursor = (focused == Pane::Limits && !lim_fitted.is_empty())
+            .then(|| state.limits_cursor.min(lim_fitted.len() - 1));
+        let (lim_shown, above_l, below_l) = window_capped(&lim_fitted, narrow_cursor, lim_cap, 1);
         frame.limits_title = words::LIMITS_TITLE.to_string();
         frame.limits_heavy = focused == Pane::Limits;
         let hot = focused == Pane::Limits;
@@ -7359,8 +7463,9 @@ mod tests {
     #[test]
     fn limits_takes_focus_only_where_it_can_show_title_rule_and_row() {
         // The one Tab/Enter predicate: the fixture draws Limits at
-        // 80x24, draws its chrome with no rows at 40x12, and draws
-        // nothing with no snapshot at all.
+        // 80x24, at 60x20, and at 40x12 (where the focused narrow
+        // pane keeps two meter rows beside its detail line), and
+        // draws nothing with no snapshot at all.
         let doc = fixture_doc();
         let mut state = HomeState::default();
         state.view_width = 80;
@@ -7378,17 +7483,16 @@ mod tests {
         state.view_width = 40;
         state.view_height = 12;
         assert!(
-            !limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
-            "40x12 leaves Limits its chrome with no rows"
+            limits_takes_focus(&state, Some(&doc), Some("agent-b2"), &[], true),
+            "40x12 keeps the Limits title, rule and meter rows"
         );
-        // Pin the chrome the probe sees directly: focused at 40x12
-        // Limits keeps its title and rule with zero meter rows, so
-        // the message above cannot drift back to "title only" or
-        // "hidden entirely". Ticket 1847: no stored screen shows
-        // the focused collapsed chrome at this size: the sweep in
-        // `no_size_collapses_limits_to_its_title` covers every size
-        // and focus, and the collapsed chrome is blessed at 60x20,
-        // so this pin is the acceptance record.
+        // Pin the floor the probe sees directly: focused at 40x12
+        // Limits keeps its title and rule with exactly two meter
+        // rows, so the message above cannot drift back to "title
+        // only", "chrome only" or "hidden entirely". No stored
+        // screen shows this focused floor at this size: the sweep
+        // below covers every size and focus, so this pin is the
+        // acceptance record.
         let mut probed = state.clone();
         probed.focus = Pane::Limits;
         let frame = home_frame(
@@ -7415,14 +7519,15 @@ mod tests {
             !rule.is_empty(),
             "40x12 keeps the Limits rule, got {rule:?}"
         );
-        assert!(
-            rows.is_empty(),
-            "40x12 leaves Limits no meter rows, got {rows:?}"
+        assert_eq!(
+            rows.len(),
+            2,
+            "40x12 keeps two meter rows under focus, got {rows:?}"
         );
         let chrome = frame.limits_block().join("\n");
         assert!(
-            chrome.contains(&words::more_below(7)),
-            "40x12 names the 7 rows its chrome hides, got {chrome:?}"
+            chrome.contains(&words::more_below(5)),
+            "40x12 names the 5 rows it hides, got {chrome:?}"
         );
         assert!(
             !limits_takes_focus(&state, None, None, &[], true),
@@ -9614,6 +9719,79 @@ mod tests {
             total - shown_closed.len(),
             "j/k reaches every hidden row, got {seen:?}",
         );
+        // The cursor clamps to the last live window start: past it
+        // the view stops moving, so extra presses change neither the
+        // cursor nor the view (no dead keys). G lands on the same
+        // start, gg back on the first hidden row.
+        for _ in 0..total {
+            on_action(
+                &mut state,
+                &mut None,
+                Some(&doc),
+                Action::MoveDown,
+                &[],
+                true,
+            );
+        }
+        let end_frame = home_frame(
+            &state,
+            Some(&doc),
+            Some("agent-b2"),
+            3,
+            crate::render::Outage::Live { read_s: None },
+            80,
+            21,
+            false,
+            &[],
+            "",
+            true,
+        );
+        let end_shown = content_rows(&end_frame);
+        assert_eq!(
+            state.limits_cursor + end_shown.len(),
+            total,
+            "the saturated cursor ends its window on the last row, got cursor {} with {end_shown:?}",
+            state.limits_cursor,
+        );
+        let parked = state.limits_cursor;
+        on_action(
+            &mut state,
+            &mut None,
+            Some(&doc),
+            Action::MoveDown,
+            &[],
+            true,
+        );
+        assert_eq!(
+            state.limits_cursor, parked,
+            "an extra j past the last window holds the cursor"
+        );
+        on_action(
+            &mut state,
+            &mut None,
+            Some(&doc),
+            Action::LastRow,
+            &[],
+            true,
+        );
+        assert_eq!(
+            state.limits_cursor, parked,
+            "G lands on the last live window start, got {}",
+            state.limits_cursor,
+        );
+        on_action(
+            &mut state,
+            &mut None,
+            Some(&doc),
+            Action::FirstRow,
+            &[],
+            true,
+        );
+        assert_eq!(
+            state.limits_cursor, state.limits_open_first,
+            "gg returns to the first hidden row, got {}",
+            state.limits_cursor,
+        );
         // No hidden rows, no overlay: at 80x40 the pair shows every
         // Limits row, so Tab moves focus instead of opening.
         let mut tall = HomeState {
@@ -9712,6 +9890,132 @@ mod tests {
     }
 
     #[test]
+    fn stacked_and_narrow_limits_scroll_reaches_every_row() {
+        // Below 80 columns the focused Limits pane windows from its
+        // cursor: j/k reaches every row at 60x20 and 70x24 (stacked)
+        // and at 50x16 (narrow, where the focused pane keeps its
+        // one-row floor), while Running now stays drawn and the
+        // other panes hold still.
+        let doc = fixture_doc();
+        let total = crate::limits::table_rows(&doc, false, false).len();
+        assert!(total > 4, "the fixture hides Limits rows, got {total}");
+        for (width, height) in [(60u16, 20u16), (70, 24), (50, 16)] {
+            let tag = format!("{width}x{height}");
+            // The fitted rows the frame windows, refitted here so
+            // the test pins the wiring (which cursor the frame
+            // passes), never the fitting itself.
+            let spec_l = crate::ledger::limits_spec(width as usize, false);
+            let fitted: Vec<String> = crate::limits::table_rows(&doc, false, false)
+                .iter()
+                .map(|row| fit_limit_row(row, &spec_l, false, width as usize, false).text)
+                .collect();
+            assert_eq!(fitted.len(), total, "{tag}: the rows refit one to one");
+            let mut state = HomeState {
+                focus: Pane::Limits,
+                view_width: width as usize,
+                view_height: height as usize,
+                ..HomeState::default()
+            };
+            let render = |state: &HomeState| {
+                home_frame(
+                    state,
+                    Some(&doc),
+                    Some("agent-b2"),
+                    3,
+                    crate::render::Outage::Live { read_s: None },
+                    width,
+                    height,
+                    false,
+                    &[],
+                    "",
+                    true,
+                )
+            };
+            let first = render(&state);
+            // The unfocused panes collapse where the focused pane
+            // needs the rows (Running now is already gone at 60x20
+            // and 50x16): the one focus rule holds everywhere, and
+            // whatever Running now shows stays put while Limits
+            // scrolls.
+            assert_eq!(
+                usize::from(first.needs_heavy)
+                    + usize::from(first.agents_heavy)
+                    + usize::from(first.limits_heavy),
+                1,
+                "{tag}: one focus rule"
+            );
+            assert!(
+                !first.limits_title.is_empty() && first.limits_heavy,
+                "{tag}: the focused Limits pane holds focus"
+            );
+            assert!(
+                !table_rows(&first, TableTag::Limits).is_empty(),
+                "{tag}: a focused Limits pane draws at least one row"
+            );
+            let agents_rows = table_rows(&first, TableTag::Agents);
+            // j/k walks the cursor end to end: every fitted row
+            // appears, the cursor parks on the last row, and an
+            // extra press holds still.
+            let mut seen: Vec<String> = table_rows(&first, TableTag::Limits);
+            for _ in 0..total {
+                on_action(
+                    &mut state,
+                    &mut None,
+                    Some(&doc),
+                    Action::MoveDown,
+                    &[],
+                    true,
+                );
+                let frame = render(&state);
+                assert_eq!(
+                    table_rows(&frame, TableTag::Agents),
+                    agents_rows,
+                    "{tag}: scrolling Limits holds Running now still"
+                );
+                assert_eq!(
+                    state.need_cursor, 0,
+                    "{tag}: scrolling Limits holds Needs you still"
+                );
+                seen.extend(table_rows(&frame, TableTag::Limits));
+            }
+            for row in &fitted {
+                assert!(
+                    seen.contains(row),
+                    "{tag}: j/k reaches every Limits row, missing {row:?} in {seen:?}"
+                );
+            }
+            assert_eq!(
+                state.limits_cursor,
+                total - 1,
+                "{tag}: j parks the cursor on the last row"
+            );
+            let parked = state.limits_cursor;
+            on_action(
+                &mut state,
+                &mut None,
+                Some(&doc),
+                Action::MoveDown,
+                &[],
+                true,
+            );
+            assert_eq!(
+                state.limits_cursor, parked,
+                "{tag}: an extra j past the last row holds still"
+            );
+            // k walks back to the opening window.
+            for _ in 0..total {
+                on_action(&mut state, &mut None, Some(&doc), Action::MoveUp, &[], true);
+            }
+            assert_eq!(state.limits_cursor, 0, "{tag}: k returns to the first row");
+            assert_eq!(
+                table_rows(&render(&state), TableTag::Limits),
+                table_rows(&first, TableTag::Limits),
+                "{tag}: the opening window returns"
+            );
+        }
+    }
+
+    #[test]
     fn narrow_sweep_holds_one_focus_drawn_poll_and_visible_selection() {
         // Ticket 1405: over heights 12 to 21 at widths 40, 60, 80,
         // 100 and 120, exactly one focus rule shows, a drawn pane
@@ -9726,6 +10030,10 @@ mod tests {
                 for focus in [Pane::NeedsYou, Pane::Agents, Pane::Limits] {
                     let state = HomeState {
                         focus,
+                        // The unfolded fold state matches the `ids`
+                        // the selection asserts against, so the
+                        // selected agent resolves in the frame.
+                        fold_ended: false,
                         ..HomeState::default()
                     };
                     let frame = home_frame(
@@ -9780,25 +10088,82 @@ mod tests {
                         crate::peek::ask_for(&app).is_none(),
                         "{tag}: the closed pane makes zero calls"
                     );
-                    if focus == Pane::Agents {
-                        if let Some(id) = selected {
-                            if frame.agents_title.is_empty() {
-                                continue;
-                            }
-                            let rows = table_rows(&frame, TableTag::Agents);
-                            let flat: String = rows.join("\n");
-                            let number = crate::peek::row_for_id(Some(&doc), id)
-                                .and_then(|row| row.number)
-                                .map(|n| format!("#{n}"));
-                            let shown = number.as_ref().is_some_and(|needle| flat.contains(needle));
+                    // The selection half of the sweep: the focused
+                    // pane's cursor row is drawn, with no
+                    // hidden-count escape. The one-focus rule above
+                    // already pins that the focused pane draws, so a
+                    // hidden cursor row fails here, never skips.
+                    match focus {
+                        Pane::NeedsYou => {
+                            let items = needs_items(&doc);
+                            let reference = crate::render::clean(
+                                items[state.need_cursor].ref_.as_deref().unwrap_or(""),
+                            );
                             assert!(
-                                shown
-                                    || frame.agents_title.contains("more")
-                                    || flat.contains("more below")
-                                    || flat.contains("more above"),
-                                "{tag}: the selection stays visible"
+                                !reference.is_empty(),
+                                "{tag}: the fixture names a ref for the cursor item"
+                            );
+                            let flat = table_rows(&frame, TableTag::Needs).join("\n");
+                            assert!(
+                                flat.contains(&reference as &str),
+                                "{tag}: the Needs-you cursor item stays visible"
+                            );
+                            let sel = table_selected(&frame, TableTag::Needs).join("\n");
+                            assert!(
+                                sel.contains(&reference as &str),
+                                "{tag}: the Needs-you cursor keeps the reverse bar"
                             );
                         }
+                        Pane::Agents => {
+                            let id = selected.expect("the fixture selects an agent");
+                            let needle = crate::peek::row_for_id(Some(&doc), id)
+                                .and_then(|row| row.number)
+                                .map(|n| format!("#{n}"))
+                                .expect("the fixture ids carry numbers");
+                            let flat = table_rows(&frame, TableTag::Agents).join("\n");
+                            assert!(
+                                flat.contains(&needle),
+                                "{tag}: the selected row stays visible"
+                            );
+                            let sel = table_selected(&frame, TableTag::Agents).join("\n");
+                            assert!(
+                                sel.contains(&needle),
+                                "{tag}: the selected row keeps the reverse bar"
+                            );
+                        }
+                        Pane::Limits => {
+                            let rows = table_rows(&frame, TableTag::Limits);
+                            assert!(
+                                !rows.is_empty(),
+                                "{tag}: the Limits window holds its cursor row"
+                            );
+                            // The fitted rows the frame windows,
+                            // refitted here so the sweep pins the
+                            // wiring (the window holds the cursor),
+                            // never the fitting itself. The pair
+                            // tier drops the right half's edge
+                            // column, so both shapes read.
+                            let wide = crate::ledger::wide_columns(width as usize);
+                            let outer = if width < 60 {
+                                width as usize
+                            } else if width >= 80 {
+                                width as usize - (width as usize * 11) / 20 + 1
+                            } else {
+                                width as usize
+                            };
+                            let spec_l = crate::ledger::limits_spec(outer, wide);
+                            let fitted: Vec<String> = crate::limits::table_rows(&doc, false, wide)
+                                .iter()
+                                .map(|row| fit_limit_row(row, &spec_l, wide, outer, false).text)
+                                .collect();
+                            let want = &fitted[state.limits_cursor];
+                            let trimmed: String = want.chars().skip(1).collect();
+                            assert!(
+                                rows.iter().any(|text| text == want || text == &trimmed),
+                                "{tag}: the Limits window holds its cursor row, got {rows:?}"
+                            );
+                        }
+                        Pane::Peek => {}
                     }
                 }
             }
