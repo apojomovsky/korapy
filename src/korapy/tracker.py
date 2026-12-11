@@ -48,6 +48,15 @@ class TrackerRejected(TrackerError):
     exit_code = 1
 
 
+class TrackerNotFound(TrackerError):
+    """The tracker answered, but the item is not there: a proven miss.
+
+    A subclass of ``TrackerError`` so callers that do not distinguish it
+    still fail closed with exit code 3. Callers that do (the ticket lint)
+    read it as missing, never as unreachable.
+    """
+
+
 #: Priority names, highest first. The shared vocabulary every adapter
 #: derives the plain priority string from, and the order the dispatch
 #: pass ranks by. A second adapter reuses this order; it never forks it.
@@ -57,6 +66,42 @@ PRIORITIES = ("urgent", "high", "normal", "low", "backlog")
 #: plain priority strings from it; the bootstrap set below derives the
 #: priority label names from it. One fact, one place.
 PRIORITY_PREFIX = "priority:"
+
+
+def priority_rank(priority) -> int:
+    """The board priority's rank, higher first. Pure.
+
+    The one rank behind both the dispatch sort and the policy weights:
+    it follows the shared highest-first order above; anything outside
+    it (including no priority) ranks zero and sorts last.
+    """
+    if priority in PRIORITIES:
+        return len(PRIORITIES) - PRIORITIES.index(priority)
+    return 0
+
+
+def priority_class(labels, priority="", extra=None) -> str:
+    """The ticket's priority class from its labels and board rank. Pure.
+
+    The one resolver for a ticket's class: the board rank in `extra`
+    wins when present (the stored override), else the label-derived
+    `priority` (the `priority:*` rank the adapter derives through the
+    one order above), else the bare `low` label the review process
+    files its lows under, else "". A `priority:*` label always beats
+    the bare `low` label, so a ticket carrying both resolves to the
+    prefixed rank. Anything unreadable (no labels, a non-string
+    rank) reads empty, failing closed.
+    """
+    if isinstance(extra, dict):
+        board_rank = extra.get("priority")
+        if isinstance(board_rank, str) and board_rank:
+            return board_rank
+    if isinstance(priority, str) and priority:
+        return priority
+    for name in labels or ():
+        if isinstance(name, str) and name == "low":
+            return "low"
+    return ""
 
 
 class BootstrapLabel(NamedTuple):
@@ -71,20 +116,28 @@ class BootstrapLabel(NamedTuple):
 
 
 #: The people-owned labels korapy ever adds. The decision protocol
-#: holds a ticket for a human with `needs-decision`; the research
+#: holds a ticket for the maintainer with `needs-decision`; the research
 #: finish adds `researched` to an answered question. No adapter
 #: exposes a general label write, so any other name is refused.
 NEEDS_DECISION = "needs-decision"
 
 #: A ticket carrying this label waits for triage to a repository: no
-#: agent takes it until a human routes it.
+#: agent takes it until the maintainer routes it.
 NEEDS_TRIAGE = "needs-triage"
 
 #: A ticket carrying this label must run on real hardware: no agent
 #: takes it. The ready-made policy holds it with the other
-#: human-owned labels; korapy never adds or removes it, so the label
+#: people-owned labels; korapy never adds or removes it, so the label
 #: joins no bootstrap set and no adapter write.
 NEEDS_HARDWARE = "needs-hardware"
+
+#: A ticket carrying this label is held for the maintainer: no agent takes
+#: it and no resume revives it. The one fact behind the hold
+#: predicate (`hold`), the setting default (`board.hold_label`) and
+#: the label bootstrap below: every reader goes through this name,
+#: never a second literal. A configured `board.hold_label` names a
+#: different label; the default is this one.
+HOLD_LABEL = "hold"
 
 #: A ticket carrying this label is a research question, not a change:
 #: it starts with the research worker prompt and finishes as a
@@ -106,8 +159,8 @@ RESEARCHED = "researched"
 BOOTSTRAP_LABELS = (
     BootstrapLabel("ready", "marks an issue an agent may take"),
     BootstrapLabel(NEEDS_TRIAGE, "waiting for triage to a repository"),
-    BootstrapLabel(NEEDS_DECISION, "waiting on a human decision"),
-    BootstrapLabel("hold", "held for a human; resume refuses while present"),
+    BootstrapLabel(NEEDS_DECISION, "waiting on the maintainer's decision"),
+    BootstrapLabel(HOLD_LABEL, "held for the maintainer; resume refuses while present"),
     BootstrapLabel(RESEARCH, "a research question, answered by a Findings comment"),
     BootstrapLabel(RESEARCHED, "a research question with its Findings comment"),
     BootstrapLabel(f"{PRIORITY_PREFIX}urgent", "handled first"),
@@ -116,6 +169,29 @@ BOOTSTRAP_LABELS = (
     BootstrapLabel(f"{PRIORITY_PREFIX}low", "cleanup or docs"),
     BootstrapLabel(f"{PRIORITY_PREFIX}backlog", "someday, when nothing else waits"),
 )
+
+
+def bootstrap_labels(hold_label: str | None = None) -> tuple[BootstrapLabel, ...]:
+    """The effective bootstrap set for a project. Pure.
+
+    The one resolver for which labels setup bootstraps: `hold_label`
+    carries the project's resolved `board.hold_label` and substitutes
+    the hold entry's name, keeping its description, so setup, the gate
+    and the policy agree on one label. None or empty reads as the
+    default, failing closed: the hold never opts out through this
+    parameter. A custom label that names another bootstrap label is a
+    `ValueError`: setup would otherwise create two labels with one
+    name, and the gate could no longer tell them apart.
+    """
+    if not hold_label or hold_label == HOLD_LABEL:
+        return BOOTSTRAP_LABELS
+    others = {label.name for label in BOOTSTRAP_LABELS if label.name != HOLD_LABEL}
+    if hold_label in others:
+        raise ValueError(f"board.hold_label {hold_label!r} collides with a bootstrap label")
+    return tuple(
+        BootstrapLabel(hold_label, label.description) if label.name == HOLD_LABEL else label
+        for label in BOOTSTRAP_LABELS
+    )
 
 
 class LabelReport(NamedTuple):
@@ -163,6 +239,10 @@ class TrackerItem(NamedTuple):
     # reads the merge time, not the last activity, so a comment after
     # the merge never re-arms the withdrawal.
     merged_at: float = 0.0
+    # Epoch seconds of the ticket's creation, else 0.0: the timeline
+    # reads the filed time from here, never from a sync stamp. A
+    # missing or null creation stamp reads as unknown, never a guess.
+    created_at: float = 0.0
 
 
 class PullsIndex(NamedTuple):
@@ -218,8 +298,9 @@ class Tracker(Protocol):
         the listing calls the index cost; ``complete`` is False when
         ``max_calls`` stopped the listing early, in which case the
         index is partial and callers fail closed. ``merged_since``
-        None lists no closed pull requests: with no live claim behind
-        the tickets only open pulls can still change a verdict. A pull
+        None lists no closed pull requests; production callers always
+        pass the ``merged_since_for`` bound instead, so a recently
+        merged unclaimed pull still lists. A pull
         request closed without merging is filed nowhere. A failed call
         raises `TrackerError`; a rate-limit answer raises
         `TrackerRateLimited` with the seconds to wait.
@@ -245,8 +326,8 @@ class Tracker(Protocol):
     def comment(self, repo: str, number: int, body: str) -> None:
         """Post one comment on an item, for the decision protocol only.
 
-        The loop calls this with its own question when a ticket needs a
-        human; nothing else posts comments. A failed call raises
+        The loop calls this with its own question when a ticket needs the
+        maintainer; nothing else posts comments. A failed call raises
         ``TrackerError``; a rate-limit answer raises ``TrackerRateLimited``
         with the seconds to wait.
         """
@@ -275,11 +356,13 @@ class Tracker(Protocol):
         """
         ...
 
-    def remove_label(self, repo: str, number: int, label: str) -> None:
-        """Remove one decision label from an item, for the decision protocol only.
+    def remove_label(self, repo: str, number: int, label: str, *, hold_label=None) -> None:
+        """Remove one loop-owned label from an item, for the protocols only.
 
         The decision verb calls this with the single needs-decision label;
-        any other name is refused with ``ValueError``. Removing a label the
+        the backfill calls it with the resolved hold label (``hold_label``,
+        None reading as the default) to release a held ticket. Any other
+        name is refused with ``ValueError``. Removing a label the
         item does not carry succeeds, so a retry converges instead of
         failing on its own earlier write. A failed call raises
         ``TrackerError``; a rate-limit answer raises ``TrackerRateLimited``
@@ -287,24 +370,29 @@ class Tracker(Protocol):
         """
         ...
 
-    def ensure_labels(self, repo: str) -> LabelReport:
+    def ensure_labels(self, repo: str, *, hold_label: str | None = None) -> LabelReport:
         """Create the missing bootstrap labels on ``repo``, leave the rest alone.
 
         Idempotent: missing labels are created, existing labels are left
         byte-identical (never overwritten with an edited color or
         description), and labels the account may not create are reported
-        as refused. A failed call raises ``TrackerError``; a rate-limit
-        answer raises ``TrackerRateLimited`` with the seconds to wait.
+        as refused. `hold_label` carries the entry's resolved
+        `board.hold_label` (None reads as the default): the hold entry
+        is created under that name. A failed call raises ``TrackerError``;
+        a rate-limit answer raises ``TrackerRateLimited`` with the
+        seconds to wait.
         """
         ...
 
-    def missing_labels(self, repo: str) -> tuple[str, ...]:
+    def missing_labels(self, repo: str, *, hold_label: str | None = None) -> tuple[str, ...]:
         """Names of the bootstrap labels absent on ``repo``, in bootstrap order.
 
         Read-only: one label listing, never a create, so `doctor` can
-        check the board labels without changing them. A failed call
-        raises ``TrackerError``; a rate-limit answer raises
-        ``TrackerRateLimited`` with the seconds to wait.
+        check the board labels without changing them. `hold_label`
+        carries the entry's resolved `board.hold_label` (None reads as
+        the default). A failed call raises ``TrackerError``; a
+        rate-limit answer raises ``TrackerRateLimited`` with the seconds
+        to wait.
         """
         ...
 
@@ -564,9 +652,13 @@ def _spec_error(text: str) -> ValueError:
     return ValueError(text)
 
 
-def _split_spec_repo(repo: str) -> tuple[str, str]:
+def _split_spec_repo(repo: object) -> tuple[str, str]:
     """``(owner, name)`` for a tracker repo, else ``ValueError``."""
-    parts = repo.split("/") if isinstance(repo, str) else []
+    # `object` on purpose: misuse reads as `ValueError` (exit 4), never a
+    # bare `AttributeError`, and the guard below stays a live check, not a dead one.
+    if not isinstance(repo, str):
+        raise _spec_error(f"bad board repo {repo!r}: want 'owner/name'")
+    parts = repo.split("/")
     if len(parts) != 2 or not all(parts):
         raise _spec_error(f"bad board repo {repo!r}: want 'owner/name'")
     return parts[0], parts[1]

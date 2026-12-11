@@ -14,7 +14,23 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import cli, drive, mergeup, paths, prompts, reviewcli, reviewrecord, settings, units
+from korapy import (
+    cli,
+    dashboard,
+    doctor,
+    drive,
+    launch,
+    mergeup,
+    paths,
+    prompts,
+    resources,
+    reviewcli,
+    reviewrecord,
+    settings,
+    tickets,
+    timeline,
+    units,
+)
 from tests.test_forge import FakeForge, make_pr
 
 REPO = "lib"
@@ -276,6 +292,109 @@ class ProvingLeafTest(unittest.TestCase):
         prove_reviewer(REPO, 1, "reviewer-1", self.root)
         roles = {leaf.role for leaf in prompts.ticket_sessions(REPO, 1, root=self.root)}
         self.assertIn(reviewrecord.REVIEWER_ROLE, roles)
+
+    def test_drive_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(drive).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        compact = [line.replace(" ", "") for line in lines]
+        others = [
+            line
+            for line, nospace in zip(lines, compact)
+            if '{"reviewer":' not in nospace and "{'reviewer':" not in nospace
+        ]
+        self.assertEqual(
+            others,
+            [],
+            "drive must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "only the record field key {'reviewer': ...} keeps its literal",
+        )
+
+    def test_launch_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(launch).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        self.assertEqual(
+            lines,
+            [],
+            "launch must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "no inline copy keeps its literal",
+        )
+
+    def test_tickets_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(tickets).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        self.assertEqual(
+            lines,
+            [],
+            "tickets must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "no inline copy keeps its literal",
+        )
+
+    def test_dashboard_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(dashboard).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        self.assertEqual(
+            lines,
+            [],
+            "dashboard must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "no inline copy keeps its literal",
+        )
+
+    def test_doctor_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(doctor).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        self.assertEqual(
+            lines,
+            [],
+            "doctor must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "no inline copy keeps its literal",
+        )
+
+    def test_timeline_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(timeline).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        compact = [line.replace(" ", "") for line in lines]
+        others = [
+            line
+            for line, nospace in zip(lines, compact)
+            if '.get("reviewer")' not in nospace and ".get('reviewer')" not in nospace
+        ]
+        self.assertEqual(
+            others,
+            [],
+            "timeline must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            'only the record field key .get("reviewer") keeps its literal',
+        )
+
+    def test_resources_spells_the_reviewer_role_through_the_constant(self):
+        lines = [
+            line
+            for line in inspect.getsource(resources).splitlines()
+            if '"reviewer"' in line or "'reviewer'" in line
+        ]
+        self.assertEqual(
+            lines,
+            [],
+            "resources must spell the reviewer role as reviewrecord.REVIEWER_ROLE; "
+            "no inline copy keeps its literal",
+        )
 
     def test_a_record_without_a_session_is_unproven(self):
         prove_reviewer(REPO, 1, "reviewer-1", self.root)

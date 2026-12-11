@@ -11,8 +11,8 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from korapy import admission, board, drive, drivehub, eligibility, settings
-from korapy.eligibility import LinkedPull, StartRequest, TicketRow
+from korapy import admission, board, drive, drivehub, eligibility, repomaps, settings
+from korapy.eligibility import LinkedPull, StartRequest
 from tests.test_drive import policy_source, stored
 from tests.test_drive_hub import FakeHub
 from tests.test_tracker import FakeTracker, reading
@@ -426,7 +426,7 @@ class AreaFetchTest(unittest.TestCase):
                 pulls_max_calls=20,
                 claims_by_key={},
                 driven={"blue": frozenset({"app", "api"})},
-                area_configs={"blue": ("area:", True, False)},
+                area_configs={"blue": ("area:", True, False, 1, {})},
             )
         resolver.assert_not_called()
         self.assertEqual(problems, [])
@@ -472,9 +472,11 @@ class FakeLauncher:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+    def __call__(
+        self, project, repo, number, kind, agent, title, *, now, author=None, idle=(), message=None
+    ):
         self.calls.append((project, repo, number, kind, agent, title, author))
-        return f"{agent}-unit"
+        return (f"{agent}-unit", "")
 
 
 def gated_start(project="blue", repo="app", number=12):
@@ -510,7 +512,7 @@ def claim_loop(store, gated_rows, area_rows, **fields):
         "now": 2000.0,
         "stale_after": 3600.0,
         "area_rows": area_rows,
-        "area_configs": {"blue": ("area:", True, False)},
+        "area_configs": {"blue": ("area:", True, False, 1, {})},
         "driven": {"blue": frozenset({"app"})},
     }
     values.update(fields)
@@ -638,11 +640,24 @@ class InPassAreaTest(unittest.TestCase):
         }
 
         class FlakyLauncher(FakeLauncher):
-            def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+            def __call__(
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
+            ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise RuntimeError("launch refused")
-                return f"{agent}-unit"
+                return (f"{agent}-unit", "")
 
         launcher = FlakyLauncher()
         rows, started, _ = claim_loop(
@@ -670,11 +685,24 @@ class InPassAreaTest(unittest.TestCase):
         }
 
         class RacingLauncher(FakeLauncher):
-            def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+            def __call__(
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
+            ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise units.UnitExists("app-12 already live")
-                return f"{agent}-unit"
+                return (f"{agent}-unit", "")
 
         launcher = RacingLauncher()
         rows, started, _ = claim_loop(
@@ -700,14 +728,27 @@ class InPassAreaTest(unittest.TestCase):
         }
 
         class ReclaimingLauncher(FakeLauncher):
-            def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+            def __call__(
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
+            ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     current = store.claim_of(repo, number)
                     store.release(repo, number, agent, current.epoch, now=now)
                     store.claim(repo, number, "drive-other-12", "host-1", now=now)
                     raise RuntimeError("launch refused")
-                return f"{agent}-unit"
+                return (f"{agent}-unit", "")
 
         launcher = ReclaimingLauncher()
         rows, started, _ = claim_loop(
@@ -739,11 +780,24 @@ class InPassAreaTest(unittest.TestCase):
         store.release = failing_release
 
         class FlakyLauncher(FakeLauncher):
-            def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+            def __call__(
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
+            ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise RuntimeError("launch refused")
-                return f"{agent}-unit"
+                return (f"{agent}-unit", "")
 
         launcher = FlakyLauncher()
         rows, started, _ = claim_loop(
@@ -757,6 +811,62 @@ class InPassAreaTest(unittest.TestCase):
         self.assertIsNotNone(store.claim_of("app", 12))
         self.assertIsNone(store.claim_of("app", 34))
 
+    def test_a_post_release_reread_failure_keeps_its_synthetic_holder(self):
+        store = stored(self.db, [("app", 12, "open"), ("app", 34, "open")])
+        self.addCleanup(store.close)
+        labels = ("area:ci",)
+        area_rows = {
+            ("blue", "app", 12): row(number=12, labels=labels),
+            ("blue", "app", 34): row(number=34, labels=labels),
+        }
+        real_claim_of = store.claim_of
+        calls = []
+
+        def flaky_claim_of(repo, number):
+            if (repo, number) == ("app", 12):
+                calls.append(1)
+                if len(calls) == 2:
+                    raise board.StoreError("re-read refused")
+            return real_claim_of(repo, number)
+
+        store.claim_of = flaky_claim_of
+
+        class FlakyLauncher(FakeLauncher):
+            def __call__(
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
+            ):
+                self.calls.append((project, repo, number, kind, agent, title, author))
+                if number == 12:
+                    raise RuntimeError("launch refused")
+                return (f"{agent}-unit", "")
+
+        launcher = FlakyLauncher()
+        rows, started, _ = claim_loop(
+            store,
+            [gated_start(number=12), gated_start(number=34)],
+            area_rows,
+            launcher=launcher,
+        )
+        self.assertEqual(started, 0)
+        self.assertEqual((rows[0].verdict, rows[0].code), ("skip", "launch"))
+        self.assertIn("fresh claim released", rows[0].reason)
+        self.assertEqual((rows[1].verdict, rows[1].code), ("skip", "area"))
+        self.assertIn("app#12", rows[1].reason)
+        self.assertEqual([call[2] for call in launcher.calls], [12])
+        self.assertIsNone(store.claim_of("app", 12))
+        self.assertIsNone(store.claim_of("app", 34))
+
     def test_removing_one_synthetic_keeps_another_holder(self):
         store = stored(self.db, [("app", 12, "open"), ("app", 34, "open"), ("app", 56, "open")])
         self.addCleanup(store.close)
@@ -767,11 +877,24 @@ class InPassAreaTest(unittest.TestCase):
         }
 
         class FlakyLauncher(FakeLauncher):
-            def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+            def __call__(
+                self,
+                project,
+                repo,
+                number,
+                kind,
+                agent,
+                title,
+                *,
+                now,
+                author=None,
+                idle=(),
+                message=None,
+            ):
                 self.calls.append((project, repo, number, kind, agent, title, author))
                 if number == 12:
                     raise RuntimeError("launch refused")
-                return f"{agent}-unit"
+                return (f"{agent}-unit", "")
 
         launcher = FlakyLauncher()
         rows, started, _ = claim_loop(
@@ -796,7 +919,7 @@ class InPassAreaTest(unittest.TestCase):
         self.assertEqual(started, 0)
         self.assertEqual((rows[0].verdict, rows[0].code), ("skip", "area"))
         self.assertEqual(rows[0].kind, "start")
-        self.assertEqual([call for call in launcher.calls], [])
+        self.assertEqual(list(launcher.calls), [])
         self.assertIsNone(store.claim_of("app", 12))
 
 
@@ -904,6 +1027,51 @@ class AreaDoctorTest(unittest.TestCase):
         sites = [doctor.AreaSite(project="blue", prefix="area:", area_column=False, unreadable=1)]
         self.assertEqual(doctor._check_area_sites(sites), [])
 
+    def test_an_area_error_warns_naming_the_message(self):
+        from korapy import doctor
+
+        sites = [
+            doctor.AreaSite(
+                project="blue",
+                prefix="",
+                area_column=False,
+                unreadable=0,
+                error="drive.area_caps sets limits without drive.area_prefix",
+            )
+        ]
+        found = doctor._check_area_sites(sites)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].status, "warn")
+        self.assertIn("blue", found[0].detail)
+        self.assertIn("drive.area_caps", found[0].detail)
+
+    def test_an_errored_project_reports_with_its_message(self):
+        from korapy import doctor
+
+        message = "drive.area_caps sets limits without drive.area_prefix"
+        project = mock.Mock()
+        project.name = "blue"
+        project.root = "/tmp/ops"
+        self.enterContext(mock.patch.object(doctor.projects, "load_all", return_value=[project]))
+        self.enterContext(
+            mock.patch.object(doctor.drivestate, "journal_path", return_value="/tmp/missing.jsonl")
+        )
+        self.enterContext(
+            mock.patch.object(
+                repomaps,
+                "area_configs_for",
+                return_value=({}, {"blue": message}),
+            )
+        )
+        sites = doctor.load_area_report()
+        assert sites is not None
+        self.assertEqual(len(sites), 1)
+        self.assertEqual(sites[0].project, "blue")
+        self.assertEqual(sites[0].error, message)
+        found = doctor._check_area_sites(sites)
+        self.assertEqual(len(found), 1)
+        self.assertIn(message, found[0].detail)
+
     def test_a_corrupt_journal_line_keeps_the_other_counts(self):
         import json
 
@@ -935,7 +1103,11 @@ class AreaDoctorTest(unittest.TestCase):
             mock.patch.object(doctor.drivestate, "journal_path", return_value=journal)
         )
         self.enterContext(
-            mock.patch.object(doctor.settings, "load", return_value={"drive.area_prefix": "area:"})
+            mock.patch.object(
+                repomaps,
+                "area_configs_for",
+                return_value=({"blue": ("area:", True, False, 1, {})}, {}),
+            )
         )
         self.enterContext(mock.patch.object(doctor.settings, "repo_names", return_value=[]))
         sites = doctor.load_area_report()

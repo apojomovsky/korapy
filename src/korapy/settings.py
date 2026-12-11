@@ -17,6 +17,7 @@ Secrets are never settings: tokens and keys are read at call time from
 their own stores. Nothing in the registry holds one.
 """
 
+import json
 import os
 import re
 import tomllib
@@ -55,6 +56,27 @@ FLAG = "flag"
 
 HOST_CONFIG_NAME = "config.toml"
 PROJECT_FILE = "korapy.toml"
+
+
+def host_config_path(env=None):
+    """The host config file path: `<config_dir>/config.toml`.
+
+    The one resolver for that path: file readers and error names go
+    through it, so a later change to config path resolution updates
+    every namer at once instead of leaving a stale copy behind.
+    """
+    env = os.environ if env is None else env
+    return os.path.join(paths.config_dir(env), HOST_CONFIG_NAME)
+
+
+def project_path(root):
+    """The ops root's ``korapy.toml`` path.
+
+    The one resolver for that path: file readers and error names go
+    through it, so a later change to project path resolution updates
+    every namer at once instead of leaving a stale copy behind.
+    """
+    return os.path.join(root, PROJECT_FILE)
 
 
 class SettingsError(ValueError):
@@ -98,26 +120,33 @@ def register(key, type_, default, help_, check=None):
 #: `config show` lists them. A test keeps this list complete.
 PROVIDERS = (
     "korapy.admission",
+    "korapy.backfill",
     "korapy.budget",
     "korapy.detect",
     "korapy.disk",
+    "korapy.doctor",
     "korapy.drive",
     "korapy.drivestate",
     "korapy.freeze",
+    "korapy.github.gh",
     "korapy.github.retry",
     "korapy.github.transport",
     "korapy.hold",
     "korapy.hub",
+    "korapy.lane",
     "korapy.launch",
     "korapy.merge",
+    "korapy.pause",
     "korapy.prompts",
     "korapy.quota",
     "korapy.registry",
     "korapy.resources",
     "korapy.serve",
+    "korapy.starve",
     "korapy.sync",
     "korapy.takeoff",
     "korapy.units",
+    "korapy.wake",
 )
 
 
@@ -249,16 +278,26 @@ class Resolved:
         return self.values[key].value
 
 
+#: Settings whose TOML value is a table carried as one value, never
+#: flattened into dotted keys. `drive.area_caps` maps full area labels
+#: to per-area limits; flattening it would split it into unknown keys.
+#: An empty table reads as no overrides. One fact, one place: this is
+#: the only path that treats a table as a scalar.
+_TABLE_SETTINGS = frozenset({"drive.area_caps"})
+
+
 def _flatten(table, where, prefix=""):
     """Dotted keys to scalars. A key reached twice (a quoted `"a.b"` beside a
     `[a] b`) and an empty table are errors, never silently dropped."""
     out = {}
     for key, value in table.items():
         dotted = f"{prefix}{key}"
-        if isinstance(value, dict):
+        if isinstance(value, dict) and dotted not in _TABLE_SETTINGS:
             if not value:
                 raise SettingsError(f"{where}: {dotted} is an empty table")
             items = _flatten(value, where, dotted + ".").items()
+        elif isinstance(value, dict):
+            items = [(dotted, dict(value))]
         else:
             items = [(dotted, value)]
         for k, v in items:
@@ -592,7 +631,7 @@ def read_project(root):
     _load_providers()
     if not root:
         return {}
-    return _load(os.path.join(root, PROJECT_FILE))
+    return _load(project_path(root))
 
 
 def read_host(env=None):
@@ -600,8 +639,7 @@ def read_host(env=None):
 
     ``{}`` when there is no file. A broken file raises SettingsError.
     """
-    env = os.environ if env is None else env
-    return _load(os.path.join(paths.config_dir(env), HOST_CONFIG_NAME))
+    return _load(host_config_path(env))
 
 
 def entry_names(table, project_name):
@@ -621,8 +659,20 @@ def repo_names(root):
     _load_providers()
     if not root:
         return []
-    project_path = os.path.join(root, PROJECT_FILE)
-    return entry_names(read_project(root), project_path)
+    return entry_names(read_project(root), project_path(root))
+
+
+def abs_clone(root, clone):
+    """A clone path as an absolute path, resolved against the ops root.
+
+    The one resolver for a relative `clone.path`: every reader joins
+    the ops root and normalizes here, so the worktree base, the
+    recorded clone ground, the launch target and both doctors never
+    disagree after a one-sided normalization edit.
+    """
+    if os.path.isabs(clone):
+        return os.path.normpath(clone)
+    return os.path.normpath(os.path.join(root, clone))
 
 
 def match_covering(table, root, clone, project_name):
@@ -643,8 +693,7 @@ def match_covering(table, root, clone, project_name):
         path = values.get("clone.path")
         if not path:
             continue
-        if not os.path.isabs(path):
-            path = os.path.normpath(os.path.join(root, path))
+        path = abs_clone(root, path)
         if os.path.realpath(path) == want:
             matched.append(name)
     if len(matched) > 1:
@@ -667,8 +716,7 @@ def covering_repo(root, clone):
     _load_providers()
     if not root:
         return None
-    project_path = os.path.join(root, PROJECT_FILE)
-    return match_covering(read_project(root), root, clone, project_path)
+    return match_covering(read_project(root), root, clone, project_path(root))
 
 
 def private(root):
@@ -681,8 +729,7 @@ def private(root):
     only ``[private]`` resolution."""
     if not root:
         return Private(terms=[], patterns=[])
-    project_path = os.path.join(root, PROJECT_FILE)
-    return private_from_table(read_project(root), project_path)
+    return private_from_table(read_project(root), project_path(root))
 
 
 def private_from_table(table, project_name):
@@ -699,12 +746,35 @@ def find_root(start):
     """The nearest directory at or above `start` holding korapy.toml, else None."""
     here = os.path.abspath(start)
     while True:
-        if os.path.isfile(os.path.join(here, PROJECT_FILE)):
+        if os.path.isfile(project_path(here)):
             return here
         parent = os.path.dirname(here)
         if parent == here:
             return None
         here = parent
+
+
+def resolve_root(explicit=None):
+    """The ops root for a `--root` flag value, else a SettingsError.
+
+    The one resolver for that fact: an explicit root must hold a
+    korapy.toml, else the nearest one upward wins (None when none
+    does). Every `--root` CLI spelling goes through here, so no
+    second copy can drift on the validation or the fallback.
+    (Unrelated: `init.resolve_root` finds a fresh clone's root
+    through git, and `snapshot._settings_root` probes which
+    project owns a directory for server-side settings loads,
+    falling back to registered coverage; the snapshot's
+    `ops_root` stamp uses `find_root`, never that fallback, so
+    a stale registration is never sent as `--root`. Likewise
+    `launchcli._root` resolves `--root` for the launch verbs
+    without the explicit-root project-file check, raising
+    `LaunchError` instead of `SettingsError`, so its errors
+    ride the launch exit-code mapping.)
+    """
+    if explicit and not os.path.isfile(project_path(explicit)):
+        raise SettingsError(f"no {PROJECT_FILE} in --root {explicit}")
+    return explicit or find_root(os.getcwd())
 
 
 def resolve(
@@ -822,8 +892,8 @@ def resolve(
             "roles": role_profiles,
         },
         profile_sources={
-            **{name: project_name for name in project_profiles},
-            **{name: host_name for name in host_profiles},
+            **dict.fromkeys(project_profiles, project_name),
+            **dict.fromkeys(host_profiles, host_name),
         },
         profile_shadowed={name: project_name for name in project_profiles if name in host_profiles},
     )
@@ -832,8 +902,8 @@ def resolve(
 def load(root=None, repo=None, env=None, flags=None):
     """Resolve from the files on disk: the host config and the ops root's korapy.toml."""
     env = os.environ if env is None else env
-    host_path = os.path.join(paths.config_dir(env), HOST_CONFIG_NAME)
-    project_path = os.path.join(root, PROJECT_FILE) if root else None
+    host_path = host_config_path(env)
+    project_file = project_path(root) if root else None
     return resolve(
         host=read_host(env),
         project=read_project(root),
@@ -841,8 +911,27 @@ def load(root=None, repo=None, env=None, flags=None):
         env=env,
         flags=flags,
         host_name=host_path,
-        project_name=project_path or PROJECT_FILE,
+        project_name=project_file or PROJECT_FILE,
     )
+
+
+def toml_scalar(value):
+    """`value` as TOML: one scalar writer for every file korapy writes.
+
+    Booleans render as `true`/`false`, integers plain, strings as basic
+    strings with their escapes rendered. Anything else is a `TypeError`:
+    only scalars ride along here, never a table or list. The one
+    writer behind `init`'s entry rendering, `profiles`' selection
+    rendering and `projects`' registration rendering, so the three
+    can never disagree on an escape.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    raise TypeError(f"not a TOML scalar: {value!r}")
 
 
 def render(resolved, origin=False):

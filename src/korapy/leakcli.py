@@ -103,7 +103,7 @@ def find_ops_root(cwd, flag=None):
     a gate fails closed.
     """
     if flag is not None:
-        if not os.path.isfile(os.path.join(flag, settings.PROJECT_FILE)):
+        if not os.path.isfile(settings.project_path(flag)):
             raise CollectError(f"--ops {flag} has no {settings.PROJECT_FILE}")
         return os.path.abspath(flag)
     root = settings.find_root(cwd)
@@ -152,7 +152,7 @@ def guard_terms(ops_root):
     return guard_terms_from_table(
         settings.read_project(ops_root),
         ops_root,
-        project_name=os.path.join(ops_root, settings.PROJECT_FILE),
+        project_name=settings.project_path(ops_root),
     )
 
 

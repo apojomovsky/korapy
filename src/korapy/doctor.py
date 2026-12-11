@@ -3,7 +3,7 @@
 One report over the checks that already exist, plus the host checks that do
 not. It installs nothing and changes no fleet state; its one write is
 recording the run itself (`doctorrecord`) for the dashboard. A failing
-check prints the command a human would run, in the style of `korapy deps`.
+check prints the command the maintainer would run, in the style of `korapy deps`.
 
 Every external call comes through `Env`: `run` reads `loginctl` and the
 slice dumps, `list_fn` lists the systemd user units, and the rest arrives
@@ -24,23 +24,30 @@ import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from korapy import (
     accounts,
     admission,
+    backfill,
     boarddoctor,
     deps,
+    disk,
+    diskcli,
     drivestate,
     freeze,
     heavy,
     hold,
     host_ledger,
     hub,
+    hygiene,
+    lane,
     launch,
     merge,
     mergesetup,
     models,
+    ordering,
     paths,
+    pause,
     pressure,
     profiles,
     projects,
@@ -51,10 +58,15 @@ from korapy import (
     quotacli,
     registry,
     repodoctor,
+    repomaps,
+    reviewrecord,
     resourcedoctor,
     resources,
     settings,
+    starve,
     syncli,
+    ticketlint,
+    tracker,
     units,
 )
 from korapy import board as store
@@ -62,6 +74,19 @@ from korapy import board as store
 OK, UNREACHABLE, USAGE = 0, 3, 4
 
 SCHEMA_VERSION = 1
+
+
+#: Seconds a claimed ticket in the worker stage may sit with no live
+#: agent entry before the attention row names it.
+DEFAULT_WORKER_STALLED_AFTER_S = 1800
+
+settings.register(
+    "doctor.worker_stalled_after_s",
+    int,
+    DEFAULT_WORKER_STALLED_AFTER_S,
+    "seconds a claimed ticket in the worker stage may sit with no live "
+    "agent entry before the doctor names it",
+)
 
 
 class Check(NamedTuple):
@@ -79,20 +104,23 @@ class AreaSite(NamedTuple):
     `prefix` is the resolved `drive.area_prefix` (empty means the lock
     is off); `area_column` whether any of the project's repos maps the
     board `area` column; `unreadable` how many `(pulls unreadable)`
-    area refusals the journal holds for the project.
+    area refusals the journal holds for the project; `error` names
+    the project's `drive.area_caps` misconfiguration (empty when the
+    project resolves, so the pass stays the only surface then).
     """
 
     project: str
     prefix: str
     area_column: bool
     unreadable: int
+    error: str = ""
 
 
 class MergeAutoSite(NamedTuple):
     """One project's auto-merge reading for the doctor rows.
 
     `auto` is the resolved `merge.auto` for the project: true means
-    the drive pass merges a ready pull request without a human.
+    the drive pass merges a ready pull request without the maintainer.
     """
 
     project: str
@@ -113,6 +141,50 @@ class HubProbe(NamedTuple):
     detail: str
     hub_api: int = 0
     hub_schema: int = 0
+
+
+class ServeSnapshot(NamedTuple):
+    """The served snapshot's build cost, gathered once by production.
+
+    `build_s` is the last background build's duration, `age_s` the age
+    the server is serving at, `error` the last rebuild failure while
+    the server keeps serving the last good build (None when the last
+    rebuild succeeded). Tests inject values; only production probes
+    the local health route.
+    """
+
+    build_s: float | None
+    age_s: float | None
+    error: str | None
+
+
+#: Seconds a snapshot build may take before the `serve-snapshot` row
+#: warns: the TUI names its own read time past this bound, so a slower
+#: build means a slow dashboard, never just a number.
+SERVE_SNAPSHOT_WARN_S = 2.0
+
+
+def _as_float(value: object) -> float | None:
+    """`value` as a float, or None when it is missing or not numeric.
+
+    The health payload is plain JSON from the local server: a wrong
+    type here is report data ("unknown"), never a traceback.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+#: Seconds the doctor waits for the local serve health route: a bound
+#: on the report, never a second slow read beside the server's own.
+SERVE_SNAPSHOT_TIMEOUT_S = 2.0
 
 
 class HubAuth(NamedTuple):
@@ -183,6 +255,14 @@ class Env(NamedTuple):
     #: The disk pressure (`ok`, `low`, `critical`, `unknown`), or None when
     #: the caller has no reading: then the report carries no disk row.
     disk: str | None = None
+    #: The test-lane readiness reading (`lane.Capacity`): None means the
+    #: caller has no reading, and then the report carries no test-lane row.
+    lane_readiness: lane.Capacity | None = None
+    #: Live agent units whose launch environment lacks `KORAPY_LANE=1`:
+    #: their suites run outside the lane. Empty means every live agent
+    #: queues; None means the caller has no reading, and then no extra
+    #: row is added. Only the CLI builds this; tests inject names.
+    lane_unmarked: Sequence[str] | None = None
     #: The host-budget readings for the `resources*` rows. None means the
     #: caller has no reading, and then the report carries no resources row.
     resource_readings: resourcedoctor.ResourceReadings | None = None
@@ -209,6 +289,12 @@ class Env(NamedTuple):
     #: "missing", or "unreachable: ..."): None means the caller has no
     #: reading, and then the report carries no `drive-timer` row.
     timer_state: str | None = None
+    #: Why the installed pass units cannot report a dying loop (a
+    #: service file predating the failure reporter, or a missing
+    #: reporter unit), or None when the hook reads complete. None
+    #: means the caller has no reading, and then the timer row carries
+    #: no reinstall warning.
+    drive_unit_stale: str | None = None
     #: The resolved `hub.url`: None or empty means single-host, and then
     #: the report carries no hub rows. Every hub call site branches on
     #: this once, so single-host behavior is the absence of the step.
@@ -219,6 +305,10 @@ class Env(NamedTuple):
     #: The hub version probe. None means the caller has no reading, and
     #: then the report carries no `hub` row.
     hub_probe: HubProbe | None = None
+    #: The serve-snapshot reading: the probed `/v1/health` build cost,
+    #: or the exception reading it raised. None means the caller has
+    #: no reading, and then the report carries no `serve-snapshot` row.
+    serve_snapshot_view: ServeSnapshot | Exception | None = None
     #: The profile readings. None means the caller has no reading, and
     #: then the report carries no profile row.
     profile_state: ProfileState | None = None
@@ -236,6 +326,11 @@ class Env(NamedTuple):
     #: no reading, and then the report carries no `drive-operators`
     #: row.
     operator_problems: Sequence[str] | None = None
+    #: Hold-label disagreements on tracker repos shared across
+    #: registered projects, gathered once by production. None means
+    #: the caller has no reading, and then the report carries no
+    #: `drive-hold-labels` row.
+    hold_label_problems: Sequence[str] | None = None
     #: Per-project area-lock readings, gathered once by production.
     #: None means the caller has no reading, and then the report
     #: carries no `area:*` rows.
@@ -251,12 +346,45 @@ class Env(NamedTuple):
     #: The `freeze.max_age_s` setting the staleness warning reads
     #: against, resolved once by production.
     freeze_max_age_s: int = freeze.DEFAULT_MAX_AGE_S
+    #: The pause reading: the dict `pause.pause_view` returns, the
+    #: exception reading it raised, or None. None means the caller has
+    #: no reading, and then the report carries no pause row.
+    pause_view: Mapping[str, object] | Exception | None = None
+    #: The `pause.max_age_s` setting the staleness warning reads
+    #: against, resolved once by production.
+    pause_max_age_s: int = pause.DEFAULT_MAX_AGE_S
     #: The drive pass reading: the dict `load_pass_view` returns (with
     #: `pending_since`, the last `pass_start` with no `pass_end` after
     #: it, or None when every pass finished), or None. None means the
     #: caller has no reading, and then the report carries no
     #: `drive-pass` row.
     pass_view: Mapping[str, object] | None = None
+    #: The daily start cap reading: the dict `load_day_cap_view`
+    #: returns (with `used`, `cap` and `held`), the `{"error": ...}`
+    #: refusal for a bad setting, or None. None means the caller has
+    #: no reading, or the cap is off, and then the report carries no
+    #: `drive-cap` row.
+    day_cap_view: Mapping[str, object] | None = None
+    #: The starvation reading: the dict `load_starvation_view`
+    #: returns (with the active `episode`, or None when the fleet is
+    #: quiet), the `{"error": ...}` refusal for an unreadable watchdog
+    #: input, or None. None means the watchdog has no reading yet, and
+    #: then the report carries no `starvation` row.
+    starvation_view: Mapping[str, object] | None = None
+    #: The per-project read-starvation reading: the dict
+    #: `load_read_starvation_view` returns (with the consecutive
+    #: counts, empty when every project syncs within its share), the
+    #: `{"error": ...}` refusal for an unreadable record, or None.
+    #: None means the pass recorded no read starvation yet, and then
+    #: the report carries no `read-starvation` rows.
+    read_starvation_view: Mapping[str, object] | None = None
+    #: The machine-wide pacer-starvation reading: the dict
+    #: `load_pacer_starvation_view` returns (with the consecutive
+    #: stalled-pass count, empty when every pass syncs within the
+    #: bucket), the `{"error": ...}` refusal for an unreadable
+    #: record, or None. None means no pass ended early at the bucket
+    #: yet, and then the report carries no `pacer-starvation` row.
+    pacer_starvation_view: Mapping[str, object] | None = None
     #: The selected GitHub transport (`"http"` or `"gh"`), resolved
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
@@ -272,6 +400,46 @@ class Env(NamedTuple):
     #: Seconds a held ticket may sit unchanged before the
     #: `held-tickets` row names it, resolved once by production.
     held_max_age_s: int = hold.DEFAULT_HOLD_MAX_AGE_S
+    #: Seconds a claimed ticket in the worker stage may sit with no
+    #: live agent entry before the `worker-stalled` row names it,
+    #: resolved once by production.
+    worker_stalled_max_age_s: int = DEFAULT_WORKER_STALLED_AFTER_S
+    #: Why the hygiene rules are unusable, or None. Set means the
+    #: report carries a failing `hygiene` row; None with `hygiene_uncovered`
+    #: None means no reading and no row.
+    hygiene_error: str | None = None
+    #: Per-ticket artifact paths under a base no rule covers, or None
+    #: for no reading. A list (possibly empty) means the report carries
+    #: the `hygiene` row: warn when non-empty, ok when empty.
+    hygiene_uncovered: Sequence[str] | None = None
+    #: Token-carrying paths under a ticket-keyed root that match no
+    #: rule's template (planning never makes them candidates), or None
+    #: for no reading. Named separately in the `hygiene` row detail.
+    hygiene_shadowed: Sequence[str] | None = None
+    #: Declared-root entries the sweep cannot delete (owned by another
+    #: user, for example a container build that ran as root), or None
+    #: for no reading. The `hygiene` row warns naming the rule and the
+    #: project, with the fix.
+    hygiene_root_owned: Sequence[str] | None = None
+    #: The recent drive journal tail (parsed dict rows, oldest first),
+    #: or None for no reading. The `held-transient` row judges held
+    #: tickets against it, so a missing tail means no row.
+    journal_tail: Sequence[Mapping[str, object]] | None = None
+    #: The backfill report reading: the dict `load_backfill_view`
+    #: returns (with the config, today's used count and cap), the
+    #: `{"error": ...}` refusal for an unreadable config or day
+    #: count, or None. None means the settings never resolved, and
+    #: then the report carries no `backfill` row.
+    backfill_view: Mapping[str, object] | None = None
+    #: Per-project short-to-tracker maps for the `worker-stalled` row's
+    #: store join, or None for the raw spelling join. None means the
+    #: caller has no reading, and then known short spellings never match
+    #: their tracker rows.
+    repo_maps: Mapping[str, object] | None = None
+    #: The TUI saved-copy check failure, resolved once by production.
+    #: None means the caller has no reading, and then the report
+    #: carries no `tui-saved-copy` row.
+    tui_saved_copy_error: str | None = None
 
 
 def _check_deps(results: Sequence[deps.Result], error: str | None = None) -> list[Check]:
@@ -328,6 +496,52 @@ def _check_state_dirs(error: str | None) -> Check:
     return Check("state-dir", "fail", error, "create the directory or fix its permissions")
 
 
+def check_tui_saved_copy(env: Mapping[str, str] | None = None) -> str | None:
+    """None when the TUI saved-copy dir and files are owner-only.
+
+    The saved-copy root resolves through `paths` (never built here),
+    one file per server address. A missing dir is None (no copy saved
+    yet); an existing group- or world-writable dir or saved-copy file
+    fails, and the `state-dir` owner-only rule applies: the operator
+    fixes it by hand with `chmod`. Unreadable entries fail closed like
+    the state-dir probe does.
+    """
+    try:
+        target = paths.tui_saved_copy_dir(env)
+    except paths.PathError as err:
+        return str(err)
+    if not os.path.exists(target):
+        return None
+    if not os.path.isdir(target):
+        return f"{target} is not a directory: remove it so the TUI can save a copy"
+    if paths.is_group_or_world_writable(target):
+        return f"{target} is group- or world-writable: run `chmod 700` on the TUI saved-copy dir"
+    try:
+        names = sorted(os.listdir(target))
+    except OSError as err:
+        return f"{target} is not readable: {err}"
+    for name in names:
+        if not name.startswith(paths.TUI_SAVED_COPY_PREFIX) or not name.endswith(".json"):
+            continue
+        full = os.path.join(target, name)
+        if os.path.isfile(full) and paths.is_group_or_world_writable(full):
+            return f"{full} is group- or world-writable: run `chmod 600` on the TUI saved-copy file"
+    return None
+
+
+def _check_tui_saved_copy(error: str | None) -> Check:
+    if error is None:
+        return Check(
+            "tui-saved-copy",
+            "ok",
+            "the TUI saved-copy dir and files are owner-only",
+            "",
+        )
+    return Check(
+        "tui-saved-copy", "fail", error, "fix the named mode so only the owner can read it"
+    )
+
+
 def _check_linger(user: str, run: Callable[[Sequence[str]], object]) -> Check:
     argv = ["loginctl", "show-user", user, "--property=Linger"]
     try:
@@ -371,13 +585,20 @@ def _check_manager(prefix: str, list_fn: Callable[[str], list]) -> Check:
     return Check("user-manager", "ok", f"the user manager answers ({len(found)} units)", "")
 
 
-def _check_drive_timer(state: str | None) -> list[Check]:
-    """The drive timer row: no row without a reading, warn when the pass
-    would never wake on its own, fail when the manager cannot be asked."""
+def _check_drive_timer(state: str | None, unit_stale: str | None = None) -> list[Check]:
+    """The drive timer rows: no row without a reading, warn when the pass
+    would never wake on its own, fail when the manager cannot be asked.
+
+    `unit_stale` is the install step's own verdict on the installed
+    units (None when the hook reads complete): an installed timer
+    whose service predates the failure reporter warns with the
+    reinstall fix, so a dying loop is reported even when the loop
+    cannot report itself.
+    """
     if state is None:
         return []
     if state == "enabled":
-        return [
+        rows = [
             Check(
                 "drive-timer",
                 "ok",
@@ -385,8 +606,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "",
             )
         ]
-    if state == "disabled":
-        return [
+    elif state == "disabled":
+        rows = [
             Check(
                 "drive-timer",
                 "warn",
@@ -394,8 +615,8 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "run `korapy drive install-timer`",
             )
         ]
-    if state == "masked":
-        return [
+    elif state == "masked":
+        rows = [
             Check(
                 "drive-timer",
                 "warn",
@@ -404,16 +625,20 @@ def _check_drive_timer(state: str | None) -> list[Check]:
                 "then `korapy drive install-timer`",
             )
         ]
-    if state.startswith("unreachable:"):
+    elif state.startswith("unreachable:"):
         return [Check("drive-timer", "fail", state, _MANAGER_BUS_FIX)]
-    return [
-        Check(
-            "drive-timer",
-            "warn",
-            f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
-            "run `korapy drive install-timer`",
-        )
-    ]
+    else:
+        rows = [
+            Check(
+                "drive-timer",
+                "warn",
+                f"the user timer {drivestate.TIMER_NAME} is not installed ({state})",
+                "run `korapy drive install-timer`",
+            )
+        ]
+    if unit_stale and state in ("enabled", "disabled", "masked"):
+        rows.append(Check("drive-timer", "warn", unit_stale, "run `korapy drive install-timer`"))
+    return rows
 
 
 def _check_drive_projects(
@@ -488,6 +713,36 @@ def _check_drive_operators(problems: Sequence[str] | None) -> list[Check]:
     ]
 
 
+def _check_drive_hold_labels(problems: Sequence[str] | None) -> list[Check]:
+    """The `drive-hold-labels` row: no row without a reading.
+
+    None means the caller has no reading: no row. A disagreement
+    fails: two projects map one tracker repo with different
+    `board.hold_label` values, so the pass refuses (exit 4) naming
+    both projects and both values. No disagreement is ok.
+    """
+    if problems is None:
+        return []
+    if problems:
+        return [
+            Check(
+                "drive-hold-labels",
+                "fail",
+                "; ".join(problems),
+                "make board.hold_label agree on the shared tracker repo,"
+                " then run `korapy doctor` again",
+            )
+        ]
+    return [
+        Check(
+            "drive-hold-labels",
+            "ok",
+            "every tracker repo shared across projects agrees on the hold label",
+            "",
+        )
+    ]
+
+
 def _check_area_sites(sites: Sequence[AreaSite] | None) -> list[Check]:
     """Area-lock warnings: label/board clashes and outage stalls.
 
@@ -497,11 +752,23 @@ def _check_area_sites(sites: Sequence[AreaSite] | None) -> list[Check]:
     A project with two or more `(pulls unreadable)` area refusals in
     the journal warns: the lock is serializing on an outage, and
     `drive.area_fail_open` is the escape hatch during a known outage.
+    A project whose area configuration fails to resolve warns naming
+    the message, so the misconfiguration surfaces here and not only
+    in the drive pass that refuses its starts.
     """
     if sites is None:
         return []
     found = []
     for site in sites:
+        if site.error:
+            found.append(
+                Check(
+                    f"area:{site.project}",
+                    "warn",
+                    f"project {site.project} has an invalid area configuration: {site.error}",
+                    "fix drive.area_caps for the project, then run `korapy doctor` again",
+                )
+            )
         if site.prefix and site.area_column:
             found.append(
                 Check(
@@ -532,7 +799,7 @@ def _check_merge_auto(sites: Sequence[MergeAutoSite] | None) -> list[Check]:
 
     None means the caller has no reading: no rows. A project with
     `merge.auto` on warns: the drive pass merges a ready pull
-    request there without a human, so the opt-in stays visible
+    request there without the maintainer, so the opt-in stays visible
     after the default flip. A project with it off (the default)
     reports nothing.
     """
@@ -546,7 +813,7 @@ def _check_merge_auto(sites: Sequence[MergeAutoSite] | None) -> list[Check]:
                     f"merge-auto:{site.project}",
                     "warn",
                     f"project {site.project} sets merge.auto = true: the drive pass "
-                    "merges a ready pull request without a human",
+                    "merges a ready pull request without the maintainer",
                     "set merge.auto = false in korapy.toml to report readiness only, "
                     "then run `korapy doctor` again",
                 )
@@ -569,6 +836,54 @@ def _check_readers(errors: Sequence[tuple[str, str, str]]) -> list[Check]:
             )
         )
     return named
+
+
+def check_serve_snapshot(view: ServeSnapshot | Exception | None) -> list[Check]:
+    """The `serve-snapshot` row, pure over the probed health reading.
+
+    None means the caller has no reading (the server is not running
+    under this report): no row. An exception is one failing row: the
+    health route answered wrongly. A build slower than
+    `SERVE_SNAPSHOT_WARN_S` warns with its duration, and a served
+    stale build warns with the rebuild failure, so a 6 s build reads
+    as slow, never as unreachable. Anything else reads ok with the
+    build time and the served age.
+    """
+    if view is None:
+        return []
+    if isinstance(view, Exception):
+        return [
+            Check(
+                "serve-snapshot",
+                "fail",
+                f"serve health unreadable: {view}",
+                "check that `korapy serve` is running and serves `/v1/health`",
+            )
+        ]
+    build_s = _as_float(view.build_s)
+    age_s = _as_float(view.age_s)
+    build = f"{build_s:.3f} s" if build_s is not None else "unknown"
+    age = f"{age_s:.0f} s" if age_s is not None else "unknown"
+    if view.error is not None:
+        return [
+            Check(
+                "serve-snapshot",
+                "warn",
+                f"serving last good build (age {age}) while the rebuild fails: {view.error}",
+                "check the server log; the next background rebuild retries",
+            )
+        ]
+    if build_s is not None and build_s > SERVE_SNAPSHOT_WARN_S:
+        return [
+            Check(
+                "serve-snapshot",
+                "warn",
+                f"snapshot build {build} is slower than the {SERVE_SNAPSHOT_WARN_S} s read bound",
+                "profile the snapshot build and bound the slow sections;"
+                " `serve.snapshot_ttl_s` only spaces rebuilds",
+            )
+        ]
+    return [Check("serve-snapshot", "ok", f"snapshot build {build}, serving age {age}", "")]
 
 
 def check_quota(view: Mapping[str, object] | Exception | None) -> list[Check]:
@@ -755,12 +1070,12 @@ def check_max_time(limit_s, rows, reviewer_limit_s=None) -> list[Check]:
     worker = [
         (entry, state)
         for entry, state in (rows or ())
-        if not (isinstance(entry, Mapping) and entry.get("role") == "reviewer")
+        if not (isinstance(entry, Mapping) and entry.get("role") == reviewrecord.REVIEWER_ROLE)
     ]
     reviewing = [
         (entry, state)
         for entry, state in (rows or ())
-        if isinstance(entry, Mapping) and entry.get("role") == "reviewer"
+        if isinstance(entry, Mapping) and entry.get("role") == reviewrecord.REVIEWER_ROLE
     ]
     return [
         *_max_time_rows("agents.max_time", limit_s, worker, ""),
@@ -825,6 +1140,103 @@ def _check_disk(pressure: str | None) -> list[Check]:
             "check the state, cache and sessions dirs, then run `korapy doctor` again",
         )
     ]
+
+
+#: The detail suffix naming rule-root entries no template manages.
+_SHADOWED_SUFFIX = "entries under a rule root match no ticket template (never candidates)"
+
+
+def _shadowed_suffix(shadowed) -> str:
+    if not shadowed:
+        return ""
+    return f"; {_SHADOWED_SUFFIX}: {', '.join(shadowed)}"
+
+
+def check_hygiene(error, uncovered, shadowed=(), root_owned=()) -> list[Check]:
+    """The hygiene row: fail on unusable rules, warn on uncovered artifacts.
+
+    `error` names rules that cannot run (bad shape): fail loudly,
+    never silently doing nothing. `uncovered`
+    lists per-ticket artifact paths under a base no rule covers: warn
+    naming them. `shadowed` lists token-carrying paths under a
+    ticket-keyed root that match no rule's template: named separately
+    in the detail, never as covered. `root_owned` lists declared-root
+    entries the sweep cannot delete, each naming its rule and project:
+    warned with the fix. `(None, None)` carries no reading and no row.
+    """
+    if error is not None:
+        return [
+            Check(
+                "hygiene",
+                "fail",
+                f"hygiene rules are unusable: {error}",
+                "fix the [hygiene.*] tables in korapy.toml, then run `korapy doctor` again",
+            )
+        ]
+    if uncovered is None:
+        return []
+    rows = []
+    if uncovered:
+        rows.append(
+            Check(
+                "hygiene",
+                "warn",
+                f"per-ticket artifacts with no covering rule: {', '.join(uncovered)}"
+                f"{_shadowed_suffix(shadowed)}",
+                'declare a [hygiene.<name>] dir rule with selector "worktree" '
+                "in korapy.toml, then run `korapy doctor` again",
+            )
+        )
+    if root_owned:
+        rows.append(
+            Check(
+                "hygiene",
+                "warn",
+                f"root-owned files the sweep cannot delete: {', '.join(root_owned)}",
+                "run the build container as the invoking user, then run `korapy doctor` again",
+            )
+        )
+    if rows:
+        return rows
+    return [
+        Check(
+            "hygiene",
+            "ok",
+            f"hygiene rules cover the per-ticket artifacts{_shadowed_suffix(shadowed or ())}",
+            "",
+        )
+    ]
+
+
+def _check_lane(env: Env) -> list[Check]:
+    """The test-lane rows: none without any reading, else the verdict.
+
+    Pure over the `lane.Capacity` and the unmarked units in the env: a
+    hot host or a saturated lane warns with the numbers, so the cap is
+    raised on data; anything else is ok with headroom named. Live
+    agent units whose launch environment lacks `KORAPY_LANE=1` warn on
+    their own row, since their suites run outside the lane while the
+    readiness row stays green.
+    """
+    if env.lane_readiness is None and not env.lane_unmarked:
+        return []
+    checks = []
+    if env.lane_unmarked:
+        names = ", ".join(sorted(set(env.lane_unmarked)))
+        checks.append(
+            Check(
+                "test-lane",
+                "warn",
+                f"agent units outside the test lane: {names} run with no "
+                "KORAPY_LANE=1 in their launch environment, so their suites "
+                "never queue",
+                "relaunch the units from this korapy so the overlay exports KORAPY_LANE=1",
+            )
+        )
+    if env.lane_readiness is not None:
+        status, detail, fix = lane.readiness_verdict(env.lane_readiness)
+        checks.append(Check("test-lane", status, detail, fix))
+    return checks
 
 
 def _check_resources(env: Env) -> list[Check]:
@@ -904,6 +1316,53 @@ def check_freeze(view: Mapping[str, object] | Exception | None, max_age_s: int) 
     ]
 
 
+def check_pause(view: Mapping[str, object] | Exception | None, max_age_s: int) -> list[Check]:
+    """The `drive-pause` row: no row without a reading.
+
+    A standing pause reads ok with its kind, reason and age; past
+    `max_age_s` it warns, so a forgotten hand-held pause never blocks
+    dispatch silently. A frozen-only stand carries no row: the
+    `drive-freeze` row already owns it. An unreadable pause state
+    fails: the loop holds on broken state and the operator must repair
+    it.
+    """
+    if view is None:
+        return []
+    if isinstance(view, Exception):
+        return [
+            Check(
+                "drive-pause",
+                "fail",
+                f"pause state unreadable: {view}",
+                "repair or remove the pause files, then run `korapy doctor` again",
+            )
+        ]
+    if view.get("kind") == "frozen":
+        return []
+    kind = view.get("kind")
+    kind_text = f" ({kind})" if kind in ("soft", "hard") else ""
+    reason = view.get("reason") or "no reason recorded"
+    age = view.get("age_s")
+    detail = f"paused{kind_text}: {reason}"
+    if isinstance(age, bool) or not isinstance(age, (int, float)):
+        age_text = "age unknown"
+        stale = False
+    else:
+        age_text = f"age {quotacli.format_age(age)}"
+        stale = age > max_age_s
+    detail += f", {age_text}"
+    if not stale:
+        return [Check("drive-pause", "ok", detail, "")]
+    return [
+        Check(
+            "drive-pause",
+            "warn",
+            f"{detail}: older than the {max_age_s}s pause window",
+            "run `korapy resume` to resume dispatch",
+        )
+    ]
+
+
 def check_drive_pass(
     view: Mapping[str, object] | None, *, now: float, timeout_s: float
 ) -> list[Check]:
@@ -930,6 +1389,436 @@ def check_drive_pass(
             f"a drive pass started {age} ago with no pass end "
             f"(older than the {int(timeout_s)}s pass start timeout)",
             "check whether a drive pass is still running, then run `korapy drive` again",
+        )
+    ]
+
+
+def check_branch_unknown(view: Mapping[str, object] | None) -> list[Check]:
+    """The `drive-branches` row: warn while a repo has no settled CI signal.
+
+    No reading, or the last pass finding every repository with a
+    settled default-branch signal, carries no row. Otherwise one warn
+    row names the repositories the last pass read as unknown (no
+    posted status and no check run on the default branch head),
+    through the same `no signal on the default branch` wording the
+    pass prints, plus the repositories read as still running (runs in
+    flight, no completed failure), through the pass's `still running`
+    wording. Warn-only, so the row never flips the exit code on its
+    own: neither unknown nor running ever pauses fresh starts or
+    auto-merge.
+    """
+    if view is None or not isinstance(view, dict):
+        return []
+    repos = view.get("unknown_branches")
+    running = view.get("running_branches")
+    if repos is None:
+        repos = []
+    if running is None:
+        running = []
+    if not isinstance(repos, list) or not all(isinstance(repo, str) and repo for repo in repos):
+        repos = []
+    if not isinstance(running, list) or not all(isinstance(repo, str) and repo for repo in running):
+        running = []
+    if not repos and not running:
+        return []
+    parts = []
+    if repos:
+        parts.append(
+            f"no signal on the default branch: {', '.join(repos)} "
+            "(unknown never pauses fresh starts or auto-merge)"
+        )
+    if running:
+        parts.append(
+            f"default branch checks still running: {', '.join(running)} "
+            "(running never pauses fresh starts or auto-merge)"
+        )
+    return [
+        Check(
+            "drive-branches",
+            "warn",
+            "; ".join(parts),
+            "add CI checks to the default branch, or ignore: neither unknown nor running pauses",
+        )
+    ]
+
+
+def check_day_cap(view: Mapping[str, object] | None, *, now=None) -> list[Check]:
+    """The `drive-cap` attention row: fail while the cap is blocking.
+
+    No row without a reading, with the cap off, while fresh starts
+    remain, or while the cap holds nothing. A bad setting fails naming
+    it. Otherwise one fail row names the setting, the count and the
+    UTC-midnight reset, through the one wording in
+    `drivestate.day_cap_attention`, so the row and the pass summary
+    line never disagree. Fail (not warn) on a blocking cap, so the
+    existing fail-only attention seam (`needsyou.doctor_failing`, read
+    by the dashboard band and the needs-you list) carries it; the exit
+    code follows the documented failing-check rule.
+    """
+    _ = now
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        return [
+            Check(
+                "drive-cap",
+                "fail",
+                f"drive.max_starts_per_day {view['error']}",
+                "set drive.max_starts_per_day to 0 for no cap or a positive integer",
+            )
+        ]
+    attention = drivestate.day_cap_attention(
+        used=view.get("used"), cap=view.get("cap"), held=view.get("held", 0)
+    )
+    if attention is None:
+        return []
+    return [Check("drive-cap", "fail", attention["detail"], attention["fix"])]
+
+
+#: The fix for an unreadable watchdog input: the operator's state dir.
+_STARVATION_INPUT_FIX = "make the state dir usable, then run `korapy doctor` again"
+
+
+def check_starvation(view: Mapping[str, object] | None) -> list[Check]:
+    """The `starvation` attention row: fail while an episode is active.
+
+    No row without a reading or while the fleet is quiet: a
+    ticket-less fleet is not an incident. An active episode fails
+    naming the cause and the one fix line, so the existing fail-only
+    attention seam (`needsyou.doctor_failing`, read by the dashboard
+    band and the needs-you list) carries it; the exit code follows the
+    documented failing-check rule. An unreadable watchdog input fails
+    with the loader's exact message instead.
+    """
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        error = view["error"]
+        if not isinstance(error, str) or not error:
+            error = "unknown starvation reading"
+        return [Check("starvation", "fail", error, _STARVATION_INPUT_FIX)]
+    episode = view.get("episode")
+    if episode is None:
+        return []
+    if not isinstance(episode, dict):
+        detail = "unknown starvation reading"
+        return [Check("starvation", "fail", detail, _STARVATION_INPUT_FIX)]
+    detail = episode.get("detail")
+    fix = episode.get("fix")
+    if not isinstance(detail, str) or not detail:
+        detail = "unknown starvation reading"
+    if not isinstance(fix, str) or not fix:
+        fix = _STARVATION_INPUT_FIX
+    return [Check("starvation", "fail", detail, fix)]
+
+
+#: The fix for a project starved of its read share: the operator's
+#: levers are a bigger pass allowance, a bigger project weight, a
+#: bigger bucket, or a faster bucket refill.
+_READ_STARVATION_FIX = (
+    "raise drive.rest_max_calls, the project's [resources] weight, "
+    "github.bucket_capacity, or github.refill_per_min, "
+    "then run `korapy drive` again"
+)
+
+
+#: The fix for passes ended early at the shared bucket: the
+#: operator's levers are a bigger bucket or a faster refill (the
+#: same levers, because the whole pass shares one bucket).
+_PACER_STARVATION_FIX = (
+    "raise github.bucket_capacity or github.refill_per_min, then run `korapy drive` again"
+)
+
+
+def check_pacer_starvation(view: Mapping[str, object] | None) -> list[Check]:
+    """The `pacer-starvation` attention row: fail while the bucket stalls.
+
+    No row without a reading or while every pass syncs within the
+    bucket. Passes ended early at the shared bucket's loop reserve
+    for at least the record's consecutive-pass threshold fail naming
+    the count, so the existing fail-only attention seam
+    (`needsyou.doctor_failing`, read by the dashboard band and the
+    needs-you list) carries it; the exit code follows the
+    documented failing-check rule. An unreadable record fails with
+    the loader's exact message instead. This is the row feeds #1100.
+    """
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        error = view["error"]
+        if not isinstance(error, str) or not error:
+            error = "unknown pacer-starvation reading"
+        return [Check("pacer-starvation", "fail", error, _PACER_STARVATION_FIX)]
+    passes = view.get("passes")
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    starved = view.get("starved")
+    if not isinstance(starved, dict):
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    entry = starved.get("pacer")
+    if entry is None:
+        return []
+    if not isinstance(entry, dict):
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    consecutive = entry.get("consecutive")
+    if isinstance(consecutive, bool) or not isinstance(consecutive, int):
+        return [
+            Check(
+                "pacer-starvation",
+                "fail",
+                "unknown pacer-starvation reading",
+                _PACER_STARVATION_FIX,
+            )
+        ]
+    if consecutive < passes:
+        return []
+    return [
+        Check(
+            "pacer-starvation",
+            "fail",
+            "passes ended early at the shared GitHub bucket "
+            f"{consecutive} consecutive passes; "
+            "later steps starve until the bucket fits a pass",
+            _PACER_STARVATION_FIX,
+        )
+    ]
+
+
+def check_read_starvation(view: Mapping[str, object] | None) -> list[Check]:
+    """The `read-starvation` attention rows: fail while a project starves.
+
+    No row without a reading or while every project syncs within its
+    share. A project starved of GitHub reads for at least the
+    record's consecutive-pass threshold fails naming the project, the
+    count and the carried repos, so the existing fail-only attention
+    seam (`needsyou.doctor_failing`, read by the dashboard band and
+    the needs-you list) carries it; the exit code follows the
+    documented failing-check rule. An unreadable record fails with
+    the loader's exact message instead.
+    """
+    if view is None or not isinstance(view, dict):
+        return []
+    if "error" in view:
+        error = view["error"]
+        if not isinstance(error, str) or not error:
+            error = "unknown read-starvation reading"
+        return [Check("read-starvation", "fail", error, _STARVATION_INPUT_FIX)]
+    passes = view.get("passes")
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return [
+            Check(
+                "read-starvation",
+                "fail",
+                "unknown read-starvation reading",
+                _STARVATION_INPUT_FIX,
+            )
+        ]
+    starved = view.get("starved")
+    if not isinstance(starved, dict):
+        return [
+            Check(
+                "read-starvation",
+                "fail",
+                "unknown read-starvation reading",
+                _STARVATION_INPUT_FIX,
+            )
+        ]
+    rows = []
+    for name in sorted(starved):
+        entry = starved[name]
+        if not isinstance(entry, dict):
+            return [
+                Check(
+                    "read-starvation",
+                    "fail",
+                    "unknown read-starvation reading",
+                    _STARVATION_INPUT_FIX,
+                )
+            ]
+        consecutive = entry.get("consecutive")
+        if isinstance(consecutive, bool) or not isinstance(consecutive, int):
+            return [
+                Check(
+                    "read-starvation",
+                    "fail",
+                    "unknown read-starvation reading",
+                    _STARVATION_INPUT_FIX,
+                )
+            ]
+        if consecutive < passes:
+            continue
+        repos = entry.get("repos")
+        if isinstance(repos, bool) or not isinstance(repos, int) or repos < 0:
+            return [
+                Check(
+                    "read-starvation",
+                    "fail",
+                    "unknown read-starvation reading",
+                    _STARVATION_INPUT_FIX,
+                )
+            ]
+        noun = "repo" if repos == 1 else "repos"
+        rows.append(
+            Check(
+                "read-starvation",
+                "fail",
+                f"project {name} starved of GitHub reads "
+                f"{consecutive} consecutive passes "
+                f"({repos} {noun} carry over)",
+                _READ_STARVATION_FIX,
+            )
+        )
+    return rows
+
+
+#: The managed-holder namespace the dispatch loop mints. Mirrors
+#: `drive.MANAGED_PREFIX` (the loop owns that namespace; this module
+#: sits below it, so the value is repeated here and a test pins the
+#: copies, the way `sync.RESERVED_AGENT_PREFIXES` does).
+MANAGED_AGENT_PREFIX = "drive-"
+
+#: How many stalled tickets one `worker-stalled` row names before counting the rest.
+_SHOWN_STALLED = 5
+
+
+def _is_managed_holder(holder) -> bool:
+    """Whether `holder` names an id the dispatch loop minted. Pure.
+
+    Mirrors `drive.is_managed_agent` over the mirrored prefix above:
+    only the prefix decides, never the rest of the id.
+    """
+    return isinstance(holder, str) and holder.startswith(MANAGED_AGENT_PREFIX)
+
+
+def check_worker_stalled(
+    open_store, registry_rows, *, max_age_s, now, repo_maps=None
+) -> list[Check]:
+    """The `worker-stalled` attention row: claimed work with no live agent. Pure reads.
+
+    No row without a store seam. A store read that fails fails the row,
+    like the board rows. Otherwise one warn row names the open claimed
+    tickets in the worker stage (a managed holder whose ticket's newest
+    entry is not a reviewer, so reviewer rounds never land here) with no
+    live registry entry, claimed longer than `max_age_s` ago, each with
+    its last run's terminal state (the newest finished outcome, `no
+    finished run` when the run never recorded one, or `no registry
+    entry` when the ticket names no entry at all), or one ok row when
+    nothing qualifies. `repo_maps` is the per-project short-to-tracker
+    maps the store join reads through (None reads the raw spelling, as
+    before): a registry ticket the maps do not know never matches a
+    store row. Liveness reads from the registry: a dead unit stops
+    heartbeating, so its entry leaves `live` and the row fires.
+    Warn-only, so the row never flips the exit code on its own.
+    """
+
+    def store_key(entry):
+        ticket = registry.ticket_of(entry)
+        project = (entry.get("ticket") or {}).get("project") or None
+        if repo_maps is None or ticket is None:
+            return ticket
+        return repomaps.project_tracker_key(project, ticket, repo_maps)
+
+    if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
+        max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
+    if max_age_s <= 0:
+        max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
+    if open_store is None:
+        return []
+    fail = "make the state dir usable, then run `korapy doctor` again"
+    try:
+        with open_store() as handle:
+            claimed_rows = []
+            for item in handle.items(state="open"):
+                claim = handle.claim_of(item.repo, item.number)
+                if claim is None or not claim.agent:
+                    continue
+                claimed_rows.append((item.repo, item.number, claim.agent, claim.claimed_at))
+    except Exception as err:
+        return [Check("worker-stalled", "fail", f"cannot read the board store: {err}", fail)]
+    live = set()
+    newest = {}
+    for entry, state in registry_rows or ():
+        if not isinstance(entry, Mapping):
+            continue
+        key = store_key(entry)
+        if key is None:
+            continue
+        if state == registry.LIVE:
+            live.add(key)
+        try:
+            end = entry.get("ended_at") or entry.get("last_seen") or 0
+        except AttributeError:
+            continue
+        prior = newest.get(key)
+        if prior is None or end > prior[0]:
+            newest[key] = (end, entry.get("role") or "", entry.get("outcome"))
+    stalled = []
+    for repo, number, holder, claimed_at in claimed_rows:
+        if not _is_managed_holder(holder):
+            continue
+        key = (repo, number)
+        if key in live:
+            continue
+        if (
+            isinstance(claimed_at, bool)
+            or not isinstance(claimed_at, (int, float))
+            or now - claimed_at < max_age_s
+        ):
+            continue
+        info = newest.get(key)
+        if info is None:
+            terminal = "no registry entry"
+        elif info[1] == reviewrecord.REVIEWER_ROLE:
+            continue
+        elif info[2]:
+            terminal = f"last run {info[2]}"
+        else:
+            terminal = "no finished run"
+        stalled.append((key, now - claimed_at, terminal))
+    if not stalled:
+        return [
+            Check(
+                "worker-stalled",
+                "ok",
+                "no claimed worker ticket sits without a live agent",
+                "",
+            )
+        ]
+    stalled.sort()
+    shown = "; ".join(
+        f"{repo}#{number} ({_format_span(age)} ago, {terminal})"
+        for (repo, number), age, terminal in stalled[:_SHOWN_STALLED]
+    )
+    rest = len(stalled) - _SHOWN_STALLED
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(stalled) == 1 else "tickets"
+    return [
+        Check(
+            "worker-stalled",
+            "warn",
+            f"{len(stalled)} claimed worker {tickets} with no live agent: {shown}{tail}",
+            "read `korapy why REPO N` for each stalled ticket, then resume or release its worker",
         )
     ]
 
@@ -986,6 +1875,602 @@ def check_held_tickets(label, *, max_age_s, open_store, now) -> list[Check]:
             "warn",
             f"{len(flagged)} held {tickets} need attention: {shown}{tail}",
             "review each held ticket, then drop the hold label or close it",
+        )
+    ]
+
+
+#: How many stranded tickets one `held-transient` row names before counting the rest.
+_SHOWN_STRANDED = 5
+
+
+def stranded_notes(journal_tail) -> dict:
+    """`{ref: waiting note}` for tickets with a transient refusal note. Pure.
+
+    Reads the recent journal tail through the one transient classifier
+    in `starve`: a waiting event carries its note, a skip event with a
+    transient gate or launch refusal reads through the classifier. The
+    latest note per ticket wins. Non-dict rows and rows without a
+    ticket read as nothing, the way the pass view skips corrupt lines.
+    """
+    found: dict = {}
+    for row in journal_tail or ():
+        if not isinstance(row, dict):
+            continue
+        ref = row.get("ticket")
+        if not isinstance(ref, str) or not ref:
+            continue
+        event = row.get("event")
+        if event == "waiting" and isinstance(row.get("reason"), str) and row["reason"]:
+            found[ref] = row["reason"]
+        elif event == "skip":
+            note = starve.transient_note(row.get("code"), row.get("reason"))
+            if note is not None:
+                found[ref] = note
+    return found
+
+
+def check_held_transient(held_label, open_store, journal_tail) -> list[Check]:
+    """The `held-transient` attention row: held tickets stranded on a wait. Pure reads.
+
+    A held ticket whose recent journal carries a transient refusal note
+    (a cap, share, quota or pacer refusal that clears by itself) is
+    stranded: the slot frees on its own, but the hold label keeps the
+    loop from retrying it. No row without a label reading, a store seam
+    and a journal tail. A store read that fails fails the row, like the
+    board rows. Otherwise one warn row names the stranded tickets and
+    their notes, or one ok row when nothing is stranded. Warn-only, so
+    the row never flips the exit code on its own.
+    """
+    if held_label is None or open_store is None or journal_tail is None:
+        return []
+    try:
+        with open_store() as handle:
+            held = sorted(
+                {
+                    f"{item.repo}#{item.number}"
+                    for item in handle.items(state="open")
+                    if isinstance(item.labels, (list, tuple)) and held_label in item.labels
+                }
+            )
+    except Exception as err:
+        return [
+            Check(
+                "held-transient",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    notes = stranded_notes(journal_tail)
+    stranded = [(ref, notes[ref]) for ref in held if ref in notes]
+    if not stranded:
+        return [
+            Check("held-transient", "ok", "no held tickets stranded on a transient refusal", "")
+        ]
+    shown = "; ".join(f"{ref} ({note})" for ref, note in stranded[:_SHOWN_STRANDED])
+    rest = len(stranded) - _SHOWN_STRANDED
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(stranded) == 1 else "tickets"
+    return [
+        Check(
+            "held-transient",
+            "warn",
+            f"{len(stranded)} held {tickets} look stranded on a transient refusal: {shown}{tail}",
+            "remove the hold label so the next pass retries them; the refusal clears by itself",
+        )
+    ]
+
+
+#: How many duplicate groups one `backfill-duplicates` row names before counting the rest.
+_SHOWN_BACKFILL_GROUPS = 3
+
+
+def check_backfill_duplicates(open_store, *, hold_label) -> list[Check]:
+    """The `backfill-duplicates` attention row from the store's open tickets.
+
+    No row without a label reading and a store seam. A store read
+    that fails fails the row, like the board rows. Otherwise one warn
+    row per duplicate group holding a held ticket back (same title
+    and body as another open ticket, so the backfill never releases
+    it), or one ok row when no held ticket is duplicated. Warn-only,
+    so the row never flips the exit code on its own.
+    """
+    if hold_label is None or open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows: list[dict[str, Any]] = [
+                {
+                    "repo": item.repo,
+                    "number": item.number,
+                    "labels": list(item.labels or []),
+                    "title": item.title if isinstance(item.title, str) else "",
+                    "body": item.body if isinstance(item.body, str) else "",
+                }
+                for item in handle.items(state="open")
+            ]
+    except Exception as err:
+        return [
+            Check(
+                "backfill-duplicates",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    held_refs = {f"{row['repo']}#{row['number']}" for row in rows if hold_label in row["labels"]}
+    if not held_refs:
+        return [Check("backfill-duplicates", "ok", "no held tickets to duplicate", "")]
+    keys = [
+        backfill.OpenTicket(
+            repo=row["repo"],
+            number=row["number"],
+            title=row["title"],
+            body_hash=backfill.body_hash(row["body"]),
+        )
+        for row in rows
+    ]
+    groups = [
+        group
+        for group in backfill.duplicate_groups(keys)
+        if any(ref in held_refs for ref in group.refs)
+    ]
+    if not groups:
+        return [
+            Check("backfill-duplicates", "ok", "no duplicate groups hold a held ticket back", "")
+        ]
+    shown = "; ".join(
+        f"{group.key[0]!r} ({len(group.refs)} open: {', '.join(group.refs[:3])})"
+        for group in groups[:_SHOWN_BACKFILL_GROUPS]
+    )
+    rest = len(groups) - _SHOWN_BACKFILL_GROUPS
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "group" if len(groups) == 1 else "groups"
+    return [
+        Check(
+            "backfill-duplicates",
+            "warn",
+            f"{len(groups)} duplicate {tickets} hold a held ticket back: {shown}{tail}",
+            "close or retitle the duplicates, then the backfill can release the survivor",
+        )
+    ]
+
+
+#: How many conflicting tickets one `priority-labels` row names before counting the rest.
+_SHOWN_PRIORITY_CONFLICTS = 5
+
+
+def _priority_conflict_detail(row) -> str:
+    """The detail naming one ticket whose bare `low` label loses. Pure.
+
+    The class comes through the one resolver in `tracker` over the
+    same labels, label rank and board rank every production reader
+    resolves, so the detail cites the class the ticket really reads.
+    """
+    resolved = tracker.priority_class(row["labels"], row["priority"], row["extra"])
+    extra = row["extra"] if isinstance(row["extra"], dict) else {}
+    board_rank = extra.get("priority")
+    if isinstance(board_rank, str) and board_rank:
+        return (
+            f"{row['repo']}#{row['number']} sets a board rank "
+            f"'{board_rank}' over a bare 'low' (resolves to '{resolved}')"
+        )
+    return (
+        f"{row['repo']}#{row['number']} carries both "
+        f"'priority:{row['priority']}' and 'low' (resolves to '{resolved}')"
+    )
+
+
+def check_priority_labels(open_store) -> list[Check]:
+    """The `priority-labels` attention row from the store's open tickets.
+
+    No row without a store seam. A store read that fails fails the
+    row, like the board rows. Otherwise one warn row names the open
+    tickets whose bare `low` label loses: a different `priority:*`
+    label names the class, or a board rank in `extra` overrides it
+    (both win through the one class resolver in `tracker`, so the
+    bare label can never release them), or one ok row when no bare
+    `low` label loses. Warn-only, so the row never flips the exit
+    code on its own.
+    """
+    if open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows = [
+                {
+                    "repo": item.repo,
+                    "number": item.number,
+                    "labels": list(item.labels or []),
+                    "priority": item.priority if isinstance(item.priority, str) else "",
+                    "extra": item.extra if isinstance(item.extra, dict) else {},
+                }
+                for item in handle.items(state="open")
+            ]
+    except Exception as err:
+        return [
+            Check(
+                "priority-labels",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    conflicts = sorted(
+        _priority_conflict_detail(row)
+        for row in rows
+        if "low" in row["labels"]
+        and tracker.priority_class(row["labels"], row["priority"], row["extra"]) not in ("", "low")
+    )
+    if not conflicts:
+        return [Check("priority-labels", "ok", "no conflicting priority labels", "")]
+    shown = "; ".join(conflicts[:_SHOWN_PRIORITY_CONFLICTS])
+    rest = len(conflicts) - _SHOWN_PRIORITY_CONFLICTS
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(conflicts) == 1 else "tickets"
+    return [
+        Check(
+            "priority-labels",
+            "warn",
+            f"{len(conflicts)} conflicting {tickets} carry a bare 'low' label "
+            f"that loses: {shown}{tail}",
+            "remove the bare 'low' label where a 'priority:*' label or board rank names the class",
+        )
+    ]
+
+
+#: How many consecutive zero-release backfill summaries trigger the
+#: quiet warning while held tickets and free slots coexist.
+BACKFILL_QUIET_PASSES = 3
+
+
+def _backfill_int(value) -> int | None:
+    """An int count from a journal row, or None when it is not one. Pure."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def check_backfill(view, journal_tail) -> list[Check]:
+    """The `backfill` attention row: enabled or not, last pass, quiet streak.
+
+    No view means no row. An error view fails naming it. A disabled
+    backfill reads ok (held tickets wait for the maintainer). An enabled one
+    reads ok naming the last pass's release count and the daily bound
+    with its count, and warns when the last `BACKFILL_QUIET_PASSES`
+    summaries released nothing while the latest shows held tickets
+    and free slots coexisting, naming the top skip bucket with the
+    `drive --plan` and `why` fix lines. Warn-only otherwise ok, so the
+    row never flips the exit code on its own except for an unreadable
+    reading.
+    """
+    if view is None:
+        return []
+    if not isinstance(view, dict):
+        return []
+    error = view.get("error")
+    if error is not None:
+        return [
+            Check(
+                "backfill",
+                "fail",
+                f"backfill reading unavailable: {error}",
+                "fix the named backfill setting or day count, then run `korapy doctor` again",
+            )
+        ]
+    if not view.get("enabled", False):
+        return [
+            Check(
+                "backfill",
+                "ok",
+                "backfill disabled: held tickets wait for the maintainer"
+                " (enable `drive.backfill.enabled` to release them into the release room)",
+                "",
+            )
+        ]
+    used = view.get("used", 0)
+    cap = view.get("max_per_day", 0)
+    daily = (
+        f"{used}/{cap}"
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0
+        else f"{used}/off"
+    )
+    summaries = [
+        entry
+        for entry in journal_tail or ()
+        if isinstance(entry, dict) and entry.get("event") == backfill.SUMMARY_EVENT
+    ]
+    window = summaries[-BACKFILL_QUIET_PASSES:] if summaries else []
+    if not window:
+        return [
+            Check(
+                "backfill",
+                "ok",
+                f"backfill enabled, no pass has reported a summary yet (daily {daily})",
+                "",
+            )
+        ]
+    latest = window[-1]
+    released = _backfill_int(latest.get("released"))
+    held = _backfill_int(latest.get("held"))
+    free = latest.get("free")
+    if not isinstance(free, dict):
+        free = {}
+    free_any = any(
+        isinstance(value, int) and not isinstance(value, bool) and value > 0
+        for value in free.values()
+    )
+    top = latest.get("top")
+    if (
+        released == 0
+        and all(_backfill_int(entry.get("released")) == 0 for entry in window)
+        and held is not None
+        and held > 0
+        and free_any
+    ):
+        count = len(window)
+        passes = "1 pass" if count == 1 else f"{count} passes"
+        free_text = ",".join(f"{name}:{free[name]}" for name in sorted(free))
+        return [
+            Check(
+                "backfill",
+                "warn",
+                f"backfill released nothing for the last {passes} while {held} held"
+                f" tickets wait and free slots remain (free={free_text});"
+                f" top skip: {top}",
+                "run `korapy drive --plan` to preview the backfill verdict,"
+                " then `korapy why REPO N` for a held ticket",
+            )
+        ]
+    detail = f"backfill enabled, last pass released {released} (daily {daily})"
+    skipped = latest.get("skipped")
+    if released == 0 and isinstance(top, str) and top:
+        count = skipped.get(top) if isinstance(skipped, dict) else None
+        detail += f"; top skip: {top}" + (f" ({count})" if isinstance(count, int) else "")
+    return [Check("backfill", "ok", detail, "")]
+
+
+def _backfill_config_for_roots(roots):
+    """`(error, config)`: the backfill setup agreed across ops roots.
+
+    Each root resolves through the one resolver
+    (`backfill.resolve_config`, the same layers the pass reads per
+    driven project), so the report never drifts off the pass: a
+    mislayered key or an unloadable project file is an error naming
+    it, and roots that disagree are an error naming them, since the
+    pass refuses both with exit 4. No roots reads the host layer
+    alone, like the pass with no driven project.
+    """
+    configs = {}
+    for root in roots or ():
+        try:
+            configs[root] = backfill.resolve_config(root=root)
+        except (backfill.BackfillError, settings.SettingsError, paths.PathError) as err:
+            return str(err), None
+    if not configs:
+        try:
+            return None, backfill.resolve_config()
+        except (backfill.BackfillError, settings.SettingsError, paths.PathError) as err:
+            return str(err), None
+    found = set(configs.values())
+    if len(found) != 1:
+        return (
+            "drive.backfill settings disagree across projects "
+            f"({', '.join(sorted(configs))}): set them once in the host "
+            "config or give every project the same values",
+            None,
+        )
+    return None, found.pop()
+
+
+def load_backfill_view(resolved=None, *, roots=None, day_path=None, today=None):
+    """The backfill report reading: config, today's used count and cap.
+
+    `{"enabled", "min_free_slots", "max_per_pass", "max_per_day",
+    "classes", "require_green", "used", "cap", "day"}` on success,
+    `{"error": ...}` when the config or the day count is unreadable,
+    None when neither settings source resolved (the settings or
+    project rows own that failure). `roots` is the registered ops
+    roots (the production read): each resolves through the one
+    resolver the pass and `why` share, so this row reports what the
+    pass would act on. `resolved` is an already-loaded settings object
+    (the test seam); a plain mapping without origins skips the
+    mislayered-key check. Only the CLI calls this; tests inject the
+    view directly.
+    """
+    if roots is not None:
+        error, config = _backfill_config_for_roots(roots)
+        if error is not None:
+            return {"error": error}
+    elif resolved is not None:
+        try:
+            config = backfill.resolve_config(resolved)
+        except backfill.BackfillError as err:
+            return {"error": str(err)}
+    else:
+        return None
+    path = day_path if day_path is not None else drivestate.backfill_day_path()
+    day = today if today is not None else drivestate._day_string(time.time())
+    try:
+        used = backfill.read_used(path, day)
+    except (backfill.BackfillError, OSError) as err:
+        return {"error": f"backfill day count {path} is unreadable: {err}"}
+    return {
+        "enabled": config.enabled,
+        "min_free_slots": config.min_free_slots,
+        "max_per_pass": config.max_per_pass,
+        "max_per_day": config.max_per_day,
+        "classes": list(config.classes),
+        "require_green": config.require_green,
+        "used": used,
+        "cap": config.max_per_day,
+        "day": day,
+    }
+
+
+#: How many flagged tickets one `ticket-lint` row names before counting the rest.
+_SHOWN_TICKET_LINT = 5
+
+#: The lint rules the doctor row runs: bare refs, dependency wording
+#: and loop pickup. R1 stays out (its findings would print private
+#: data into a health report) and R4 stays out (it is for drafts).
+_TICKET_LINT_RULES = ("R2", "R3", "R5")
+
+
+def check_ticket_lint(open_store) -> list[Check]:
+    """The `ticket-lint` attention row from the store's open tickets.
+
+    No row without a store seam. Otherwise one warn row names the open
+    tickets failing the R2/R3/R5 ticket checks (count and the first few
+    numbers, with the exact fix line), or one ok row when nothing
+    qualifies. Kinds resolve from the store's own issue and pull rows,
+    so the row costs no GitHub calls. Advisory, never an error: even an
+    unreadable store only warns, so the row never flips the exit code.
+    """
+    if open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            kinds = {}
+            for row in handle.items():
+                kinds.setdefault((row.repo, row.number), getattr(row, "kind", "issue") or "issue")
+            try:
+                pulls = handle.poll_snapshot()
+            except Exception:  # noqa: BLE001 - without pulls every ref reads as missing
+                pulls = ()
+            for pull in pulls or ():
+                if getattr(pull, "kind", "") == "pr":
+                    kinds.setdefault((pull.repo, pull.number), "pr")
+            lookup = ticketlint.kinds_tracker(kinds)
+            flagged = []
+            for row in handle.items(state="open"):
+                if getattr(row, "kind", "issue") != "issue":
+                    continue
+                extra = row.extra if isinstance(row.extra, dict) else {}
+                found = ticketlint.lint(
+                    row.body or "",
+                    repo=row.repo,
+                    labels=tuple(row.labels or ()),
+                    priority=row.priority if isinstance(row.priority, str) else "",
+                    milestone=ordering.milestone_title(extra),
+                    tracker=lookup,
+                    rules=_TICKET_LINT_RULES,
+                )
+                # R3 lists every wording so the author confirms it: a proper
+                # `Depends on:` line always reports "declares a dependency".
+                # That confirmation is not a failure the row should chase,
+                # so a pure-confirmation R3 never flags the ticket. The
+                # question goes to the structured check, never the
+                # finding's English detail, so a rewording cannot re-flag
+                # every properly-declared ticket.
+                body = row.body or ""
+                found = [
+                    item
+                    for item in found
+                    if not (item.rule == "R3" and not ticketlint.r3_has_undeclared(body))
+                ]
+                if found:
+                    flagged.append((row.repo, row.number))
+    except Exception as err:
+        return [
+            Check(
+                "ticket-lint",
+                "warn",
+                f"cannot assess the open tickets: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    flagged.sort()
+    if not flagged:
+        return [Check("ticket-lint", "ok", "no open tickets fail the ticket lint (R2/R3/R5)", "")]
+    shown = "; ".join(f"{repo}#{number}" for repo, number in flagged[:_SHOWN_TICKET_LINT])
+    rest = len(flagged) - _SHOWN_TICKET_LINT
+    tail = f" and {rest} more" if rest > 0 else ""
+    tickets = "ticket" if len(flagged) == 1 else "tickets"
+    return [
+        Check(
+            "ticket-lint",
+            "warn",
+            f"{len(flagged)} open {tickets} fail the ticket lint (R2/R3/R5): {shown}{tail}",
+            "run `korapy ticket lint --repo REPO N` for each listed ticket",
+        )
+    ]
+
+
+#: The `outbox` row warns when the queued writes reach this count: a
+#: burst that large never drains in one mirror pass, so the mirror is
+#: stalled or the tracker is refusing writes.
+OUTBOX_WARN_COUNT = 10
+
+#: The `outbox` row warns when the oldest queued write is older than
+#: this many seconds: the mirror drains every pass, so anything older
+#: survived several passes and the backlog is the early signal of a
+#: stuck mirror (the variant flip refuses only once it is unavoidable).
+OUTBOX_WARN_AGE_S = 3600
+
+#: How many backed-up repos one `outbox` row names before counting the rest.
+_SHOWN_OUTBOX = 5
+
+
+def check_outbox(open_store, *, now) -> list[Check]:
+    """The `outbox` attention row from the store's queued writes.
+
+    No row without a store seam. A store read that fails fails the
+    row, like the board rows. A drained outbox reads ok, and so do a
+    few fresh writes: one pass may simply not have mirrored yet. A
+    backlog warns naming the repos: the count reached
+    `OUTBOX_WARN_COUNT`, or the oldest write is older than
+    `OUTBOX_WARN_AGE_S` and survived several mirror passes. Warn-only,
+    so the row never flips the exit code on its own: it surfaces the
+    stall before a variant flip refuses with a fail.
+    """
+    if open_store is None:
+        return []
+    try:
+        with open_store() as handle:
+            rows = handle.queued_writes()
+    except Exception as err:
+        return [
+            Check(
+                "outbox",
+                "fail",
+                f"cannot read the board store: {err}",
+                "make the state dir usable, then run `korapy doctor` again",
+            )
+        ]
+    if not rows:
+        return [Check("outbox", "ok", "the outbox is drained", "")]
+    count = len(rows)
+    oldest = max(now - row.created_at for row in rows)
+    if count < OUTBOX_WARN_COUNT and oldest <= OUTBOX_WARN_AGE_S:
+        writes = "write" if count == 1 else "writes"
+        return [
+            Check(
+                "outbox",
+                "ok",
+                f"the outbox holds {count} queued {writes}, oldest {quotacli.format_age(oldest)}",
+                "",
+            )
+        ]
+    repos = sorted({row.repo for row in rows})
+    shown = ", ".join(repos[:_SHOWN_OUTBOX])
+    rest = len(repos) - _SHOWN_OUTBOX
+    tail = f" and {rest} more" if rest > 0 else ""
+    writes = "write" if count == 1 else "writes"
+    reasons = []
+    if count >= OUTBOX_WARN_COUNT:
+        reasons.append(f"{count} queued writes reach the {OUTBOX_WARN_COUNT}-write warning mark")
+    if oldest > OUTBOX_WARN_AGE_S:
+        reasons.append(
+            f"the oldest write is {quotacli.format_age(oldest)} old"
+            f" (past the {quotacli.format_age(OUTBOX_WARN_AGE_S)} warning window)"
+        )
+    return [
+        Check(
+            "outbox",
+            "warn",
+            f"the outbox holds {count} queued {writes} ({shown}{tail}): " + "; ".join(reasons),
+            "run `korapy sync --push` to drain the outbox, then run `korapy doctor` again",
         )
     ]
 
@@ -1397,38 +2882,74 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         _check_accounts(env.account_problems),
         _check_settings(env.settings_error),
         _check_state_dirs(env.state_error),
+        _check_tui_saved_copy(env.tui_saved_copy_error),
         _check_linger(env.user, env.run),
         _check_manager(env.unit_prefix, env.list_fn),
-        *_check_drive_timer(env.timer_state),
+        *_check_drive_timer(env.timer_state, env.drive_unit_stale),
         *_check_drive_projects(env.project_problems, env.project_policies),
         *_check_drive_operators(env.operator_problems),
+        *_check_drive_hold_labels(env.hold_label_problems),
         *check_drive_pass(
             env.pass_view,
             now=moment,
             timeout_s=drivestate.SERVICE_TIMEOUT_START_SEC,
         ),
+        *check_branch_unknown(env.pass_view),
+        *check_day_cap(env.day_cap_view),
+        *check_starvation(env.starvation_view),
+        *check_read_starvation(env.read_starvation_view),
+        *check_pacer_starvation(env.pacer_starvation_view),
         *_check_area_sites(env.area_sites),
         *_check_merge_auto(env.merge_auto_sites),
         *check_freeze(env.freeze_view, env.freeze_max_age_s),
+        *check_pause(env.pause_view, env.pause_max_age_s),
         *check_held_tickets(
             env.held_label,
             max_age_s=env.held_max_age_s,
             open_store=env.board_open_store,
             now=moment,
         ),
+        *check_held_transient(
+            env.held_label,
+            env.board_open_store,
+            env.journal_tail,
+        ),
+        *check_worker_stalled(
+            env.board_open_store,
+            env.registry_rows,
+            max_age_s=env.worker_stalled_max_age_s,
+            now=moment,
+            repo_maps=env.repo_maps,
+        ),
+        *check_backfill_duplicates(
+            env.board_open_store,
+            hold_label=env.held_label,
+        ),
+        *check_priority_labels(env.board_open_store),
+        *check_backfill(env.backfill_view, env.journal_tail),
+        *check_ticket_lint(env.board_open_store),
         *_check_readers(env.reader_errors),
         *check_quota(env.quota_view),
         _check_registry(env.registry_rows, env.registry_error),
         *check_max_time(env.max_time_s, env.registry_rows, env.reviewer_max_time_s),
         _check_prompts(env.prompts_invalid, env.prompts_stale, env.prompts_error),
         *_check_boards(env),
+        *check_outbox(env.board_open_store, now=moment),
         *_check_github_transport(env.github_transport),
         *_check_repos(env.repo_sites),
         *_check_merge_setup(env.merge_setup),
         *_check_disk(env.disk),
+        *check_hygiene(
+            env.hygiene_error,
+            env.hygiene_uncovered,
+            env.hygiene_shadowed,
+            env.hygiene_root_owned or (),
+        ),
+        *_check_lane(env),
         *_check_resources(env),
         *_check_hub_auth(env.hub_url, env.hub_auth),
         *_check_hub(env.hub_url, env.hub_probe),
+        *check_serve_snapshot(env.serve_snapshot_view),
         *(
             check_profiles(env.profile_state, env.dep_results)
             if env.profile_state is not None
@@ -1600,6 +3121,29 @@ def load_freeze_view(resolved: settings.Resolved | None):
         return err
 
 
+def load_pause_view(resolved: settings.Resolved | None):
+    """The pause reading, or the exception reading it raised.
+
+    Only production builds it; tests inject the view into `Env`
+    directly. No pause file and no freeze is None (no row); a corrupt
+    freeze or an unreadable state dir is the exception the
+    `drive-pause` row fails on. Reading never lists units or reaches
+    the tracker.
+    """
+    try:
+        pause_file = drivestate.pause_path()
+        hard_pause_file = drivestate.hard_pause_path()
+        freeze_file = freeze.freeze_path()
+    except paths.PathError as err:
+        return err
+    try:
+        return pause.pause_view(pause_file, hard_pause_file, freeze_file, now=time.time())
+    except freeze.FreezeError as err:
+        return err
+    except OSError as err:
+        return err
+
+
 def load_dep_results() -> tuple[list[deps.Result], str | None]:
     """(results, error): the dep probes and their load failure, gathered once."""
     try:
@@ -1675,10 +3219,10 @@ def production_git(args: Sequence[str], cwd: str):
     `remote get-url` stays local; `ls-remote --symref` reaches the
     remote the same way the labels read does. Anything git cannot run
     reads as None so the caller degrades to a warn row, never a
-    traceback. Tests inject a fake. Kept separate from `syncli._git`
+    traceback. Tests inject a fake. Kept separate from `syncli.git`
     on purpose: this one runner feeds every git read in the report
     (board sites, repo sites, default-branch lookups), while
-    `syncli._git` feeds sync, mirror and launch; sharing one would
+    `syncli.git` feeds sync, mirror and launch; sharing one would
     couple the report seam to the sync seam.
     """
     from korapy.gitenv import clean_env
@@ -1732,6 +3276,27 @@ def production_board_issue_refs(board_config: settings.BoardConfig) -> object:
     from korapy.github import gh
 
     return trackers.board_issue_refs_for(board_config, run=gh.run)
+
+
+def load_repo_maps(*, git) -> dict | None:
+    """Per-project short-to-tracker maps for the live report, or None.
+
+    Resolves every registered project through the shared short-map
+    resolver, so the `worker-stalled` row joins registry tickets to
+    store rows exactly like the pass. A registry that does not load,
+    or a project whose repos do not resolve, is None (the check falls
+    back to the raw spelling join), never a guess and never a
+    traceback. `git` is the required origin seam (tests pass a fake).
+    Only the CLI calls this; tests inject `repo_maps` directly.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    try:
+        return dict(repomaps.production_repo_maps(registered, git=git))
+    except (settings.SettingsError, OSError):
+        return None
 
 
 def load_board_sites(settings_error: str | None, *, git) -> tuple[tuple, str | None]:
@@ -1826,7 +3391,7 @@ def _repo_site(
     if not clone:
         repo, problem = syncli.tracker_repo(root, name, resolved, git)
         return repodoctor.RepoSite(name, None, cause=problem, tracker_repo=repo)
-    path = clone if os.path.isabs(clone) else os.path.join(root, clone)
+    path = settings.abs_clone(root, clone)
     try:
         proc = git(["remote", "get-url", "origin"], path)
     except Exception as err:  # noqa: BLE001 - a failed git read is report data
@@ -1866,7 +3431,7 @@ def _repo_site(
     except Exception as err:  # noqa: BLE001 - a failed factory is report data
         return repodoctor.RepoSite(name, origin, push=push, cause=str(err))
     try:
-        missing = repo_tracker.missing_labels(tracker_repo)
+        missing = repo_tracker.missing_labels(tracker_repo, hold_label=resolved["board.hold_label"])
     except Exception as err:  # noqa: BLE001 - a failed read is report data
         return repodoctor.RepoSite(name, origin, push=push, cause=str(err))
     try:
@@ -1994,6 +3559,164 @@ def _read_pressure(reader) -> tuple[float | None, float | None]:
     return (reading.load_per_cpu, reading.mem_available_pct)
 
 
+def _token_hit(name, tokens):
+    """Whether `name` carries a worktree token on a non-alphanumeric boundary.
+
+    Substring matching alone fires on generic main-clone tokens (`main`
+    matches `domain`); the boundary keeps those quiet while ticket
+    tokens (`1102-slug` in `build-1102-slug`) still hit.
+    """
+    return any(
+        re.search(r"(?<![A-Za-z0-9])" + re.escape(token) + r"(?![A-Za-z0-9])", name)
+        for token in tokens
+    )
+
+
+def _uncovered_under(base, tokens, grounds, ticket_grounds, rules):
+    """`(uncovered, shadowed)` token-carrying paths at the top two levels.
+
+    Per-ticket artifacts nest one level down (`<base>/<project>/build-<ticket>`),
+    so both the top entries and their immediate children are checked; anything
+    deeper stays out (a full walk is too heavy for a health report). Symlinked
+    dirs are not descended. `uncovered` holds paths outside every declared
+    root that need a rule: entries with a ticket-template shape, or every
+    token-carrier when no ticket-keyed rule exists yet. `shadowed` holds
+    paths under a ticket-keyed root that match no rule's template: planning
+    drops those with a note, so they are reported separately instead of
+    reading as covered.
+    """
+    uncovered: list[str] = []
+    shadowed: list[str] = []
+
+    def consider(entry_name, full):
+        if not _token_hit(entry_name, tokens):
+            return
+        real = os.path.realpath(full)
+        if disk._inside(real, grounds):
+            if disk._inside(real, ticket_grounds) and not hygiene.matches_ticket_template(
+                rules, entry_name
+            ):
+                shadowed.append(full)
+            return
+        if ticket_grounds and not hygiene.matches_ticket_template(rules, entry_name):
+            return
+        uncovered.append(full)
+
+    try:
+        top = sorted(os.listdir(base))
+    except OSError:
+        return uncovered, shadowed
+    for entry_name in top:
+        full = os.path.join(base, entry_name)
+        consider(entry_name, full)
+        try:
+            if os.path.islink(full) or not os.path.isdir(full):
+                continue
+            children = sorted(os.listdir(full))
+        except OSError:
+            continue
+        for child in children:
+            consider(child, os.path.join(full, child))
+    return uncovered, shadowed
+
+
+def load_hygiene_view(settings_error, *, root=None, env=None, run=None):
+    """`(error, uncovered, shadowed)` for the hygiene row, `(None, None, None)` with no reading.
+
+    `error` names rules that cannot run (a bad rule): the row fails
+    loudly, never silently doing nothing. `uncovered` lists per-ticket artifact paths under the
+    cache or state base that no declared rule root covers: the row
+    warns naming them. `shadowed` lists token-carrying paths under a
+    ticket-keyed root that match no rule's template (planning drops
+    them with a note): the row names them separately instead of
+    reading them as covered. Anything unreadable on the way there
+    reads as no reading, never a failure here: the settings row
+    already covers broken ground. Only production calls this; tests
+    inject the triple into `Env` directly, or pass a temp root with
+    fakes.
+    """
+    if settings_error is not None:
+        return (None, None, None)
+    if root is None:
+        try:
+            root = settings.find_root(os.getcwd())
+        except (OSError, settings.SettingsError):
+            return (None, None, None)
+    if not root:
+        return (None, None, None)
+    try:
+        hrules = hygiene.rules(root)
+    except settings.SettingsError as err:
+        return (str(err), None, None)
+    try:
+        resolved = settings.load(root=root, env=env)
+        wt_setting = resolved["git.worktrees"]
+    except (settings.SettingsError, KeyError):
+        wt_setting = None
+    try:
+        hroots = hygiene.declared_roots(hrules, root=root, env=env, worktrees_setting=wt_setting)
+    except settings.SettingsError as err:
+        return (str(err), None, None)
+    listing = diskcli.ticket_worktrees(root, wt_setting, run=run)
+    if listing.failed:
+        # A listing that cannot prove which worktrees are gone proves
+        # nothing: no reading beats a half-blind warning.
+        return (None, None, None)
+    tokens = {hygiene.worktree_token(path) for path, _repo in listing.pairs}
+    tokens.update(hygiene.worktree_token(main) for main in listing.mains)
+    if not tokens:
+        return (None, [], [])
+    grounds = [os.path.realpath(value) for value in hroots.values()]
+    ticket_grounds = [
+        os.path.realpath(hroots[name])
+        for name, rule in hrules.items()
+        if rule.kind == "dir" and rule.selector == "worktree" and name in hroots
+    ]
+    uncovered: list[str] = []
+    shadowed: list[str] = []
+    for base in (paths.cache_dir(env), paths.state_dir(env)):
+        found, hid = _uncovered_under(base, tokens, grounds, ticket_grounds, hrules)
+        uncovered.extend(found)
+        shadowed.extend(hid)
+    return (None, sorted(set(uncovered)), sorted(set(shadowed)))
+
+
+def load_root_owned_view(settings_error, *, root=None, env=None):
+    """`["rule <name> (project <repo>): <path>", ...]`, `[]` or None.
+
+    The declared-root entries the sweep cannot delete, each naming its
+    rule and project. None when there is no reading (a settings error,
+    no root, bad rules or unreadable roots): the hygiene row already
+    covers broken ground. Only production calls this; tests inject the
+    list into `Env` directly.
+    """
+    if settings_error is not None:
+        return None
+    if root is None:
+        try:
+            root = settings.find_root(os.getcwd())
+        except (OSError, settings.SettingsError):
+            return None
+    if not root:
+        return None
+    try:
+        hrules = hygiene.rules(root)
+    except settings.SettingsError:
+        return None
+    if not hrules:
+        return []
+    try:
+        resolved = settings.load(root=root, env=env)
+        wt_setting = resolved["git.worktrees"]
+    except (settings.SettingsError, KeyError):
+        wt_setting = None
+    try:
+        hroots = hygiene.declared_roots(hrules, root=root, env=env, worktrees_setting=wt_setting)
+    except settings.SettingsError:
+        return None
+    return sorted(hygiene.find_root_owned(hrules, hroots))
+
+
 def _load_heavy_lane():
     """(lane, error, path, size, mtime) for the heavy rows, never raising.
 
@@ -2112,14 +3835,17 @@ def load_resource_readings(
     slices = resourcedoctor.load_slice_actual(names, run=run)
     prefixes = {entry.unit_prefix for entry in registered}
     try:
-        prefixes.add(str(resolved["agents.unit_prefix"]))
+        own_prefix = str(resolved["agents.unit_prefix"])
     except KeyError:
-        pass
+        own_prefix = ""
+    if own_prefix:
+        prefixes.add(own_prefix)
     try:
         registry_cfg = registry.config(resolved)
     except (settings.SettingsError, paths.PathError):
         registry_cfg = None
     entries: dict = {}
+    listed: list = []
     if registry_cfg is not None:
         try:
             listed = registry.visible(moment, registry_cfg)
@@ -2131,7 +3857,7 @@ def load_resource_readings(
     tables = resolved.resources
     priced = frozenset(tables.roles) if tables is not None else frozenset()
     try:
-        where = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)
+        where = settings.host_config_path()
     except paths.PathError:
         where = "the host config"
     try:
@@ -2160,6 +3886,20 @@ def load_resource_readings(
             pressure.DEFAULT_MIN_MEM_AVAILABLE_PCT,
         )
     heavy_lane, heavy_error, heavy_path, heavy_bytes, heavy_mtime = _load_heavy_lane()
+    charged = resourcedoctor.charged_by_project(
+        registered,
+        listed,
+        list_fn,
+        limits.roles if limits is not None else {},
+        own_prefix,
+    )
+    loaded = resourcedoctor.load_unit_samples(
+        prefixes, entries, list_fn=list_fn, run=run, now=moment
+    )
+    if loaded is None:
+        unit_samples, units_excluded = None, 0
+    else:
+        unit_samples, units_excluded = loaded.samples, loaded.excluded
     return resourcedoctor.ResourceReadings(
         host=limits.host if limits is not None else None,
         shares=dict(limits.projects) if limits is not None else {},
@@ -2192,6 +3932,10 @@ def load_resource_readings(
         heavy_now=moment,
         heavy_estimates=_load_heavy_estimates(),
         heavy_wait_factor=_load_heavy_wait_factor(resolved),
+        role_charges=dict(tables.roles) if tables is not None else {},
+        unit_samples=unit_samples,
+        units_excluded=units_excluded,
+        charged_by_project=charged,
     )
 
 
@@ -2238,9 +3982,11 @@ def load_area_report() -> list[AreaSite] | None:
     A project opted in (non-empty `drive.area_prefix`) reports whether
     any of its repos maps the board `area` column, plus its
     `(pulls unreadable)` area skip count from the live journal (0 when
-    the journal is missing or unreadable). Every fallible gathering
-    degrades to report data, never a traceback. Only the CLI calls
-    this; tests inject AreaSite data instead.
+    the journal is missing or unreadable). A project whose area
+    configuration fails to resolve reports with the message, so the
+    check names it instead of reading it as opted out. Every fallible
+    gathering degrades to report data, never a traceback. Only the
+    CLI calls this; tests inject AreaSite data instead.
     """
     try:
         registered = projects.load_all()
@@ -2260,13 +4006,22 @@ def load_area_report() -> list[AreaSite] | None:
         except ValueError:
             continue
     counts = unreadable_area_counts(entries)
+    try:
+        from korapy import repomaps
+
+        area_configs, area_errors = repomaps.area_configs_for(registered)
+    except Exception:  # noqa: BLE001 - without prefixes no row holds an area
+        area_configs = {}
+        area_errors = {}
     sites = []
     for project in registered:
-        try:
-            resolved = settings.load(root=project.root)
-        except settings.SettingsError:
+        if project.name not in area_configs and project.name not in area_errors:
             continue
-        prefix = resolved["drive.area_prefix"]
+        message = area_errors.get(project.name, "")
+        if message:
+            sites.append(AreaSite(project.name, "", False, counts.get(project.name, 0), message))
+            continue
+        prefix = area_configs[project.name][0]
         column = False
         try:
             names = settings.repo_names(project.root)
@@ -2313,15 +4068,20 @@ def load_merge_auto_report() -> list[MergeAutoSite] | None:
 def load_pass_view() -> dict | None:
     """The drive pass reading for the live report, or None.
 
-    `{"pending_since": at}` names the last `pass_start` with no
-    `pass_end` after it; `{"pending_since": None}` when every pass
-    finished. A missing or unreadable journal is None (no row: with no
-    reading the row cannot judge). Blank and corrupt lines are
-    skipped, the way the area report reads the same journal. Only the
-    live journal is read: a `pass_start` rotated into an archive with
-    no later `pass_end` in range goes quiet, so the row judges the
-    recent window, not the whole history. Only the
-    CLI calls this; tests inject the view directly.
+    `{"pending_since": at, "unknown_branches": [...],
+    "running_branches": [...]}` names the last `pass_start` with no
+    `pass_end` after it (`{"pending_since": None}` when every pass
+    finished) plus the repositories the last pass found with no
+    default-branch signal at all (the last `branch_unknown` event's
+    repo list) and the repositories found still running (the last
+    `branch_running` event's repo list). A missing or unreadable
+    journal is None (no row: with no reading the row cannot judge).
+    Blank and corrupt lines are skipped, the way the area report
+    reads the same journal. Only the live journal is read: a
+    `pass_start` rotated into an archive with no later `pass_end` in
+    range goes quiet, so the row judges the recent window, not the
+    whole history. Only the CLI calls this; tests inject the view
+    directly.
     """
     try:
         with open(drivestate.journal_path(), encoding="utf-8") as handle:
@@ -2329,6 +4089,8 @@ def load_pass_view() -> dict | None:
     except OSError:
         return None
     pending: float | None = None
+    unknown: list = []
+    running: list = []
     for line in raw:
         if not line.strip():
             continue
@@ -2346,7 +4108,209 @@ def load_pass_view() -> dict | None:
             pending = float(at)
         elif event == "pass_end":
             pending = None
-    return {"pending_since": pending}
+        elif event == "branch_unknown":
+            repos = entry.get("repos")
+            if isinstance(repos, list) and all(isinstance(repo, str) and repo for repo in repos):
+                unknown = list(repos)
+        elif event == "branch_running":
+            repos = entry.get("repos")
+            if isinstance(repos, list) and all(isinstance(repo, str) and repo for repo in repos):
+                running = list(repos)
+    return {"pending_since": pending, "unknown_branches": unknown, "running_branches": running}
+
+
+#: How many live journal lines the `held-transient` row reads: the
+#: recent window its stranded verdict judges, like the pass view.
+JOURNAL_TAIL_LINES = 500
+
+
+def load_journal_tail(limit=JOURNAL_TAIL_LINES) -> list | None:
+    """The recent drive journal tail as parsed dict rows, or None.
+
+    Oldest first, at most `limit` rows. A missing journal reads None
+    (no row: with no reading the row cannot judge). Blank and corrupt
+    lines are skipped, the way the pass view reads the same journal.
+    Only the live journal is read, so the row judges the recent
+    window, not the whole history. Only the CLI calls this; tests
+    inject the tail directly.
+    """
+    try:
+        with open(drivestate.journal_path(), encoding="utf-8") as handle:
+            raw = handle.read().splitlines()
+    except OSError:
+        return None
+    found = []
+    for line in raw:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            found.append(entry)
+    return found[-limit:] if limit else []
+
+
+def load_day_cap_view(resolved=None) -> dict | None:
+    """The daily start cap reading for the live report, or None.
+
+    `{"used", "cap", "held"}` from the raw
+    `drive.max_starts_per_day` setting, the day counter and the last
+    pass's cap skips; None with no reading, no journal yet, or the
+    cap off (0). A bad setting reads as `{"error": ...}` so the row
+    fails naming it. Only the CLI calls this; tests inject the view
+    directly.
+    """
+    try:
+        cfg = resolved if resolved is not None else settings.load(root=None)
+    except settings.SettingsError:
+        return None
+    try:
+        raw = cfg["drive.max_starts_per_day"]
+    except KeyError:
+        return None
+    try:
+        cap = drivestate.resolve_max_starts(raw)
+    except ValueError:
+        return {"error": "must not be negative"}
+    if cap is None:
+        return None
+    moment = time.time()
+    try:
+        used = drivestate.read_day_count(drivestate.day_path(), drivestate._day_string(moment))
+    except (OSError, drivestate.JournalError):
+        return None
+    held = 0
+    try:
+        status = drivestate.drive_status(
+            now=moment,
+            max_starts=raw,
+            journal_path=drivestate.journal_path(),
+            pause_path=drivestate.pause_path(),
+            hard_pause_path=drivestate.hard_pause_path(),
+            freeze_path=freeze.freeze_path(),
+            day_path=drivestate.day_path(),
+            lock_path=drivestate.lock_path(),
+        )
+    except (OSError, ValueError, drivestate.JournalError):
+        status = None
+    if isinstance(status, dict):
+        skipped = status.get("skipped_by_reason")
+        if isinstance(skipped, dict):
+            count = skipped.get(drivestate.DAY_CAP_CODE, 0)
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                held = count
+    return {"used": used, "cap": cap, "held": held}
+
+
+def load_starvation_view(log_path=None, state_path=None) -> dict | None:
+    """The starvation reading for the live report, or None.
+
+    `{"episode": ...}` carries the recorded episode (None when the
+    fleet is quiet); `{"error": ...}` carries the exact message when
+    the pass log or the notify state is unreadable or corrupt, so the
+    row fails closed. Missing files read as no reading (a fleet with
+    no passes yet), and an empty state file reads as a cleared
+    episode. Only the CLI calls this with the defaults; tests inject
+    the view directly or pass temporary paths.
+    """
+    log = log_path if log_path is not None else drivestate.starve_path()
+    state_file = state_path if state_path is not None else drivestate.starve_state_path()
+    log_missing = not os.path.exists(log)
+    try:
+        starve.read_pass_lines(log)
+    except OSError:
+        return {"error": f"starvation pass log {log} is unreadable"}
+    except starve.StarveError as problem:
+        return {"error": str(problem)}
+    try:
+        episode = starve.load_state(state_file)
+    except starve.StarveError as problem:
+        return {"error": str(problem)}
+    if log_missing and episode is None:
+        return None
+    return {"episode": episode}
+
+
+def load_read_starvation_view(path=None) -> dict | None:
+    """The per-project read-starvation reading for the live report, or None.
+
+    `{"passes": ..., "starved": ...}` carries the consecutive counts
+    the pass recorded ({} when every project syncs within its share);
+    `{"error": ...}` carries the exact message when the record is
+    unreadable or corrupt, so the row fails closed. A missing file
+    reads as no reading (no pass has recorded any starvation yet).
+    Only the CLI calls this with the default; tests inject the view
+    directly or pass temporary paths.
+    """
+    target = path if path is not None else drivestate.read_starvation_path()
+    try:
+        with open(target, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"error": f"read-starvation record {target} is unreadable"}
+    except ValueError:
+        return {"error": f"read-starvation record {target} is corrupt"}
+    if not isinstance(raw, dict):
+        return {"error": f"read-starvation record {target} is corrupt"}
+    passes = raw.get("passes")
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return {"error": f"read-starvation record {target} is corrupt"}
+    starved = raw.get("starved")
+    if not isinstance(starved, dict):
+        return {"error": f"read-starvation record {target} is corrupt"}
+    for entry in starved.values():
+        if not isinstance(entry, dict):
+            return {"error": f"read-starvation record {target} is corrupt"}
+        consecutive = entry.get("consecutive")
+        if isinstance(consecutive, bool) or not isinstance(consecutive, int) or consecutive < 1:
+            return {"error": f"read-starvation record {target} is corrupt"}
+        repos = entry.get("repos")
+        if isinstance(repos, bool) or not isinstance(repos, int) or repos < 0:
+            return {"error": f"read-starvation record {target} is corrupt"}
+    return {"passes": passes, "starved": dict(starved)}
+
+
+def load_pacer_starvation_view(path=None) -> dict | None:
+    """The machine-wide pacer-starvation reading for the live report, or None.
+
+    `{"passes": ..., "starved": {"pacer": ...}}` carries the
+    consecutive stalled-pass count the pass recorded ({} when every
+    pass syncs within the bucket); `{"error": ...}` carries the
+    exact message when the record is unreadable or corrupt, so the
+    row fails closed. A missing file reads as no reading (no pass
+    has stalled at the bucket yet). Only the CLI calls this with the
+    default; tests inject the view directly or pass temporary paths.
+    """
+    target = path if path is not None else drivestate.pacer_starvation_path()
+    try:
+        with open(target, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"error": f"pacer-starvation record {target} is unreadable"}
+    except ValueError:
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    if not isinstance(raw, dict):
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    passes = raw.get("passes")
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    starved = raw.get("starved")
+    if not isinstance(starved, dict):
+        return {"error": f"pacer-starvation record {target} is corrupt"}
+    entry = starved.get("pacer")
+    if entry is not None:
+        if not isinstance(entry, dict):
+            return {"error": f"pacer-starvation record {target} is corrupt"}
+        consecutive = entry.get("consecutive")
+        if isinstance(consecutive, bool) or not isinstance(consecutive, int) or consecutive < 1:
+            return {"error": f"pacer-starvation record {target} is corrupt"}
+    return {"passes": passes, "starved": dict(starved)}
 
 
 def load_project_problems() -> list[str]:
@@ -2396,9 +4360,48 @@ def load_operator_problems(*, git) -> list[str] | None:
         entries, problem = syncli.repo_operators(project.root, names, git)
         if problem is not None or entries is None:
             return None
-        for _name, (tracker_repo, ops) in entries.items():
-            claims.append((project.name, tracker_repo, ops))
+        for entry_name, (tracker_repo, ops) in entries.items():
+            claims.append((project.name, entry_name, tracker_repo, ops))
     problem = syncli.operator_disagreement(claims)
+    return [problem] if problem is not None else []
+
+
+def load_hold_label_problems(*, git) -> list[str] | None:
+    """Hold-label disagreements on shared tracker repos, or None without a reading.
+
+    Resolves every registered project's hold label per `[[repo]]`
+    entry through the REPO layer (the same layer `hold_labels_for`,
+    setup and `new` read) and judges the claims through
+    `syncli.hold_label_disagreement`, the same judge the dispatch
+    pass reads, so the report and the pass never disagree. A registry
+    that does not load, entries that do not resolve, or a label that
+    does not load is None (no row: the projects, repo, quota or held
+    rows already carry the failure), never a guess and never a
+    traceback. `git` is the required origin seam (tests pass a fake);
+    an entry that needs the origin spawns through it, but an explicit
+    `tracker.repo` never does. Only the CLI calls this; tests inject
+    `hold_label_problems` directly or call this with a fake git.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    claims = []
+    for project in registered:
+        try:
+            names = settings.repo_names(project.root)
+        except settings.SettingsError:
+            return None
+        entries, problem = syncli.repo_operators(project.root, names, git)
+        if problem is not None or entries is None:
+            return None
+        for name, (tracker_repo, _ops) in entries.items():
+            try:
+                label = settings.load(root=project.root, repo=name)["board.hold_label"]
+            except settings.SettingsError:
+                continue
+            claims.append((project.name, tracker_repo, label))
+    problem = syncli.hold_label_disagreement(claims)
     return [problem] if problem is not None else []
 
 
@@ -2473,6 +4476,19 @@ def load_timer_state() -> str:
         return drivestate.timer_state()
     except units.Unreachable as err:
         return f"unreachable: {err}"
+
+
+def load_drive_unit_stale():
+    """Why the installed pass units cannot report a dying loop, or None.
+
+    Only the CLI calls this; tests inject the reading. The verdict
+    lives in `drivestate` beside the unit names, never through the
+    module that launches agents.
+    """
+    try:
+        return drivestate.failure_hook_problem()
+    except (OSError, ValueError):
+        return None
 
 
 def read_hub_token() -> str | None:
@@ -2575,6 +4591,73 @@ def _typed_version_refusal(err: urllib.error.HTTPError) -> HubProbe | None:
     return None
 
 
+def _serve_health_reader(addr, timeout):
+    """The local `/v1/health` document from a loopback serve.
+
+    The production health read behind `load_serve_snapshot_view`;
+    tests inject `fetch` instead. Raises `OSError` when no server
+    listens (or the read times out) and `ValueError` when the route
+    answers wrongly, so the loader maps silence to no row and a wrong
+    answer to a failing one, never a traceback.
+    """
+    import http.client
+    import json as json_mod
+
+    host, port = addr
+    if ":" in str(host) and not str(host).startswith("["):
+        host = f"[{host}]"
+    conn = http.client.HTTPConnection(str(host), int(port), timeout=timeout)
+    try:
+        conn.request("GET", "/v1/health", headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        status, raw = resp.status, resp.read(65536)
+    finally:
+        conn.close()
+    if status != 200:
+        raise ValueError(f"serve health answered HTTP {status}")
+    try:
+        payload = json_mod.loads(raw.decode("utf-8"))
+    except ValueError as err:
+        raise ValueError(f"serve health is not JSON: {err}") from err
+    if not isinstance(payload, dict):
+        raise ValueError("serve health is not a JSON object")
+    return payload
+
+
+def load_serve_snapshot_view(resolved, fetch=None):
+    """The serve-snapshot reading, or None without a local server.
+
+    Probes the loopback `/v1/health` the resolved `serve.bind` and
+    `serve.port` name: refusal or timeout reads None (no row, like an
+    unconfigured hub), a wrong answer returns the exception (a failing
+    row). Only the CLI calls this with the default reader; tests pass
+    `fetch` or inject the view directly.
+    """
+    if resolved is None:
+        return None
+    try:
+        addr = (resolved["serve.bind"], resolved["serve.port"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    reader = fetch if fetch is not None else _serve_health_reader
+    try:
+        payload = reader(addr, SERVE_SNAPSHOT_TIMEOUT_S)
+    except OSError:
+        return None
+    except Exception as err:  # noqa: BLE001 - a wrong answer is report data, never a traceback
+        return err
+    if isinstance(payload, Exception):
+        return payload
+    if not isinstance(payload, dict):
+        return ValueError("serve health is not a JSON object")
+    error = payload.get("snapshot_error")
+    return ServeSnapshot(
+        build_s=_as_float(payload.get("snapshot_build_s")),
+        age_s=_as_float(payload.get("snapshot_age_s")),
+        error=error if error is None or isinstance(error, str) else str(error),
+    )
+
+
 def load_hub_probe(url: str | None, token: str | None) -> HubProbe | None:
     """Probe the hub's version route once, or None without a hub.
 
@@ -2644,6 +4727,75 @@ def _production_hub_url(resolved: settings.Resolved | None) -> str:
         return ""
 
 
+def load_lane_unmarked(*, list_fn, run) -> tuple[str, ...] | None:
+    """Live agent units whose launch env lacks the lane switch, None when unreadable.
+
+    Best effort over the registered projects' live units: an unreadable
+    registry, listing or show reads as no reading (no extra row), never
+    a traceback. Only the CLI calls this; tests inject names instead.
+    """
+    try:
+        registered = projects.load_all()
+    except (projects.ProjectsError, paths.PathError, settings.SettingsError, OSError):
+        return None
+    names: list[str] = []
+    for prefix in sorted({entry.unit_prefix for entry in registered}):
+        try:
+            listed = list_fn(prefix)
+        except units.Unreachable:
+            continue
+        for unit, active, _sub in listed:
+            if active in units.LIVE_STATES:
+                names.append(unit)
+    if not names:
+        return ()
+
+    # The units seam takes a timeout the doctor's run seam does not
+    # carry (it caps itself): adapt at this boundary only.
+    def adapted(argv, timeout):
+        return run(argv)
+
+    try:
+        envs = units.unit_environments(names, run=adapted)
+    except units.Unreachable:
+        return None
+    return tuple(lane.unmarked_units(envs))
+
+
+def load_lane_readiness(resolved, registry_rows, *, env=None, now=None):
+    """The test-lane readiness reading, or None when it cannot be built.
+
+    The slot count and caps come from the resolved host settings, the
+    live count from the registry rows, the load live, and the waits
+    from the last day of lane journal rows. A broken setting reads as
+    no row, never a traceback; an empty journal reads as a quiet lane.
+    Only the CLI calls this; tests inject `lane.Capacity` data instead.
+    """
+    if resolved is None:
+        return None
+    try:
+        slots, _ = lane.resolve_lane("tests", resolved)
+        total_cap = resolved["admission.total_cap"]
+        max_load_factor = admission.check_load_factor(resolved["admission.max_load_factor"])
+    except (settings.SettingsError, lane.LaneError, admission.LimitsError):
+        return None
+    if isinstance(total_cap, bool) or not isinstance(total_cap, int) or total_cap < 0:
+        return None
+    live = sum(1 for _, state in (registry_rows or ()) if state == registry.LIVE)
+    moment = time.time() if now is None else now
+    stats = lane.day_stats(lane.read_journal(env), now=moment)
+    return lane.Capacity(
+        slots=slots,
+        runs=stats["runs"],
+        max_wait_s=stats["max_wait_s"],
+        max_concurrent=stats["max_concurrent"],
+        load_per_cpu=pressure.production_read().load_per_cpu,
+        max_load_factor=max_load_factor,
+        total_cap=total_cap,
+        live=live,
+    )
+
+
 def production_env() -> Env:
     """The live environment. Only the CLI calls this; tests never call this.
 
@@ -2651,6 +4803,10 @@ def production_env() -> Env:
     or an unusable state dir is a failing row, never a traceback.
     """
     resolved, settings_error = _production_settings()
+    try:
+        registered_roots = [project.root for project in projects.load_all()]
+    except projects.ProjectsError:
+        registered_roots = None
     if resolved is not None:
         prefix = str(resolved["agents.unit_prefix"])
         try:
@@ -2693,6 +4849,8 @@ def production_env() -> Env:
     resource_readings = load_resource_readings(
         resolved, list_fn=production_list_fn, run=production_run
     )
+    lane_readiness = load_lane_readiness(resolved, registry_rows)
+    lane_unmarked = load_lane_unmarked(list_fn=production_list_fn, run=production_run)
     board_sites, board_error = load_board_sites(settings_error, git=production_git)
     # The push readings, gathered once per report: one SSH probe and one
     # `gh` login check feed every site, so neither runs per repo. Both
@@ -2706,7 +4864,9 @@ def production_env() -> Env:
         push_probe=push_probe,
     )
     project_problems, project_policies = load_project_report()
+    repo_maps = load_repo_maps(git=production_git)
     operator_problems = load_operator_problems(git=production_git)
+    hold_label_problems = load_hold_label_problems(git=production_git)
     area_sites = load_area_report()
     merge_auto_sites = load_merge_auto_report()
     timer_state = load_timer_state()
@@ -2716,6 +4876,12 @@ def production_env() -> Env:
         )
     except KeyError:
         freeze_max_age_s = freeze.DEFAULT_MAX_AGE_S
+    try:
+        pause_max_age_s = (
+            resolved["pause.max_age_s"] if resolved is not None else pause.DEFAULT_MAX_AGE_S
+        )
+    except KeyError:
+        pause_max_age_s = pause.DEFAULT_MAX_AGE_S
     try:
         held_label = resolved["board.hold_label"] if resolved is not None else hold.HOLD_LABEL
     except KeyError:
@@ -2730,10 +4896,21 @@ def production_env() -> Env:
         )
     except KeyError:
         held_max_age_s = hold.DEFAULT_HOLD_MAX_AGE_S
+    try:
+        worker_stalled_max_age_s = (
+            resolved["doctor.worker_stalled_after_s"]
+            if resolved is not None
+            else DEFAULT_WORKER_STALLED_AFTER_S
+        )
+    except KeyError:
+        worker_stalled_max_age_s = DEFAULT_WORKER_STALLED_AFTER_S
     hub_url = _production_hub_url(resolved)
     hub_token = read_hub_token() if hub_url else None
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
+    serve_snapshot_view = load_serve_snapshot_view(resolved)
+    hygiene_error, hygiene_uncovered, hygiene_shadowed = load_hygiene_view(settings_error)
+    hygiene_root_owned = load_root_owned_view(settings_error)
     profile_state = load_profile_state(resolved, settings_error)
     try:
         from korapy.github import transport as ghtransport
@@ -2747,6 +4924,7 @@ def production_env() -> Env:
         account_problems=account_problems,
         settings_error=settings_error,
         state_error=check_state_dirs(),
+        tui_saved_copy_error=check_tui_saved_copy(),
         user=user,
         unit_prefix=prefix,
         run=production_run,
@@ -2760,6 +4938,8 @@ def production_env() -> Env:
         prompts_stale=prompts_stale,
         prompts_error=prompts_error,
         disk=disk_pressure,
+        lane_readiness=lane_readiness,
+        lane_unmarked=lane_unmarked,
         resource_readings=resource_readings,
         board_sites=board_sites,
         board_fetch=production_board_fetch,
@@ -2770,21 +4950,38 @@ def production_env() -> Env:
         project_problems=project_problems,
         project_policies=project_policies,
         operator_problems=operator_problems,
+        hold_label_problems=hold_label_problems,
         area_sites=area_sites,
         merge_auto_sites=merge_auto_sites,
         timer_state=timer_state,
+        drive_unit_stale=load_drive_unit_stale(),
         pass_view=load_pass_view(),
+        day_cap_view=load_day_cap_view(resolved),
+        starvation_view=load_starvation_view(),
+        read_starvation_view=load_read_starvation_view(),
+        pacer_starvation_view=load_pacer_starvation_view(),
         freeze_view=load_freeze_view(resolved),
         freeze_max_age_s=freeze_max_age_s,
+        pause_view=load_pause_view(resolved),
+        pause_max_age_s=pause_max_age_s,
         held_label=held_label,
         held_max_age_s=held_max_age_s,
+        worker_stalled_max_age_s=worker_stalled_max_age_s,
+        journal_tail=load_journal_tail(),
+        repo_maps=repo_maps,
+        backfill_view=load_backfill_view(roots=registered_roots),
         hub_url=hub_url or None,
         hub_auth=hub_auth,
         hub_probe=hub_probe,
+        serve_snapshot_view=serve_snapshot_view,
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
         github_transport=github_transport,
         merge_setup=load_merge_setup(),
+        hygiene_error=hygiene_error,
+        hygiene_uncovered=hygiene_uncovered,
+        hygiene_shadowed=hygiene_shadowed,
+        hygiene_root_owned=hygiene_root_owned,
     )
 
 

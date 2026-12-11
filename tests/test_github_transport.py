@@ -189,6 +189,57 @@ class TranslationTest(unittest.TestCase):
             self.assertEqual(runner(["api", "repos/o/r"], paced=True), "{}")
 
 
+class AssignTest(unittest.TestCase):
+    """`_assign` mirrors `gh._variable_flags`: flags parse back to variables."""
+
+    def test_three_level_brackets_nest(self):
+        target = {}
+        transport._assign(target, "a[b][c]", "v")
+        self.assertEqual(target, {"a": {"b": {"c": "v"}}})
+
+    def test_four_level_brackets_nest(self):
+        target = {}
+        transport._assign(target, "a[b][c][d]", "v")
+        self.assertEqual(target, {"a": {"b": {"c": {"d": "v"}}}})
+
+    def test_bracket_list_of_objects_fills_one_dict(self):
+        target = {}
+        transport._assign(target, "items[][x]", "1")
+        transport._assign(target, "items[][y]", "2")
+        self.assertEqual(target, {"items": [{"x": "1", "y": "2"}]})
+
+    def test_bracket_list_of_objects_starts_a_new_dict(self):
+        target = {}
+        transport._assign(target, "items[][x]", "1")
+        transport._assign(target, "items[][x]", "2")
+        self.assertEqual(target, {"items": [{"x": "1"}, {"x": "2"}]})
+
+    def test_nested_list_shape(self):
+        target = {}
+        transport._assign(target, "a[b][]", "1")
+        transport._assign(target, "a[b][]", "2")
+        self.assertEqual(target, {"a": {"b": ["1", "2"]}})
+
+    def test_graphql_flags_round_trip(self):
+        variables = {
+            "owner": "o",
+            "nested": {"b": {"c": "v"}},
+            "labels": ["x", "y"],
+            "items": [{"x": "1", "y": "2"}],
+        }
+        args = gh.graphql_args("{ viewer { login } }", variables)
+        method, path, body, jq = transport._parse_args(args)
+        self.assertEqual(method, "POST")
+        self.assertEqual(path, "graphql")
+        self.assertIsNone(jq)
+        rebuilt = json.loads(body)
+        rebuilt.pop("query")
+        self.assertEqual(rebuilt["owner"], "o")
+        self.assertEqual(rebuilt["nested"], {"b": {"c": "v"}})
+        self.assertEqual(rebuilt["labels"], ["x", "y"])
+        self.assertEqual(rebuilt["items"], [{"x": "1", "y": "2"}])
+
+
 class ConditionalTest(unittest.TestCase):
     def test_second_read_revalidates_and_serves_the_body(self):
         conn = FakeConnection()
@@ -264,15 +315,49 @@ class ConditionalTest(unittest.TestCase):
         )
         full_url = "repos/o/r/issues?state=all&sort=updated&direction=asc&per_page=100"
         conn.queue("GET", "/" + since_url, FakeResponse(200, '["a"]', {"ETag": '"e"'}))
-        conn.queue("GET", "/" + full_url, FakeResponse(304))
         conn.queue("GET", "/" + full_url, FakeResponse(200, '["a","b"]', {"ETag": '"e2"'}))
         runner = make_transport(conn)
         self.assertEqual(runner(["api", since_url]), '["a"]')
-        # Same normalized key, different exact URL: the 304 refetches
-        # instead of serving the subset, so a resync marks nothing absent.
+        # Same normalized key, different exact URL: a plain GET serves
+        # the full listing, so a resync marks nothing absent.
         self.assertEqual(runner(["api", full_url]), '["a","b"]')
-        self.assertNotIn("If-None-Match", conn.requests[2]["headers"])
+        self.assertEqual(len(conn.requests), 2)
+        self.assertNotIn("If-None-Match", conn.requests[1]["headers"])
         self.assertEqual(runner.spent, 2)
+        self.assertEqual(runner.revalidated, 0)
+
+    def test_cursor_advance_sends_no_condition(self):
+        conn = FakeConnection()
+        since_url = (
+            "repos/o/r/issues?state=all&sort=updated&direction=asc"
+            "&per_page=100&since=2024-01-01T00:00:00Z"
+        )
+        full_url = "repos/o/r/issues?state=all&sort=updated&direction=asc&per_page=100"
+        conn.queue("GET", "/" + since_url, FakeResponse(200, '["a"]', {"ETag": '"e"'}))
+        conn.queue("GET", "/" + full_url, FakeResponse(200, '["a","b"]', {"ETag": '"e2"'}))
+        runner = make_transport(conn)
+        self.assertEqual(runner(["api", since_url]), '["a"]')
+        # Same normalized key but a different exact URL (the cursor
+        # moved): a conditional read would 304 and refetch for two
+        # calls where a plain GET costs one, so send none.
+        self.assertEqual(runner(["api", full_url]), '["a","b"]')
+        self.assertEqual(len(conn.requests), 2)
+        self.assertNotIn("If-None-Match", conn.requests[1]["headers"])
+        self.assertEqual(runner.spent, 2)
+        self.assertEqual(runner.revalidated, 0)
+
+    def test_unsolicited_304_refetches_once(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(304))
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, '{"t": 1}', {"ETag": '"a"'}))
+        runner = make_transport(conn)
+        # No condition was sent, so the 304 is unsolicited: refetch
+        # once without a condition instead of serving blind.
+        self.assertEqual(runner(["api", "repos/o/r/issues/7"]), '{"t": 1}')
+        self.assertEqual(len(conn.requests), 2)
+        self.assertNotIn("If-None-Match", conn.requests[0]["headers"])
+        self.assertNotIn("If-None-Match", conn.requests[1]["headers"])
+        self.assertEqual(runner.spent, 1)
         self.assertEqual(runner.revalidated, 1)
 
     def test_graphql_post_revalidates_when_the_server_tags_it(self):
@@ -353,6 +438,174 @@ class RateLimitNotingTest(unittest.TestCase):
             with self.assertRaises(gh.GhError):
                 runner(["api", "repos/o/r/issues"], paced=True)
         self.assertEqual(note.call_args[0][1], "core")
+
+
+class ThreadedPacerTest(unittest.TestCase):
+    """A threaded pacer learns from paced answers; the shared bucket rests.
+
+    The transport returns bare bodies, so `paced_run`/`graphql` cannot
+    parse headers out of them the way they do for the `gh` subprocess
+    (`-i` text). The transport therefore notes the response headers on
+    the pacer it was built with; None keeps the shared bucket.
+    """
+
+    HEADERS = {
+        "ETag": '"a"',
+        "X-RateLimit-Remaining": "4999",
+        "X-RateLimit-Reset": "1700",
+        "X-RateLimit-Resource": "core",
+    }
+
+    class FakePacer:
+        """The bucket the test threads in: records reports, never waits."""
+
+        def __init__(self):
+            self.notes = []
+
+        def acquire(self, *args, **kwargs):
+            return None
+
+        def charge(self, *args, **kwargs):
+            return None
+
+        def cooldown(self, *args, **kwargs):
+            return None
+
+        def note_reported(self, resource, remaining, reset_epoch):
+            self.notes.append((resource, remaining, reset_epoch))
+
+    def test_paced_success_notes_on_the_threaded_pacer(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            self.assertEqual(runner(["api", "repos/o/r/issues/7"], paced=True), "[]")
+        self.assertEqual(pacer.notes, [("core", 4999.0, 1700.0)])
+        self.assertEqual(shared.notes, [])
+
+    def test_paced_graphql_notes_the_graphql_resource(self):
+        conn = FakeConnection()
+        headers = dict(self.HEADERS, **{"X-RateLimit-Resource": "graphql"})
+        conn.queue("POST", "/graphql", FakeResponse(200, '{"data": {}}', headers))
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            runner(["api", "graphql", "-f", "query={ a }"], paced=True)
+        self.assertEqual(pacer.notes, [("graphql", 4999.0, 1700.0)])
+        self.assertEqual(shared.notes, [])
+
+    def test_paced_failure_notes_on_the_threaded_pacer(self):
+        conn = FakeConnection()
+        conn.queue(
+            "GET",
+            "/repos/o/r/issues",
+            FakeResponse(
+                403,
+                '{"message": "You have exceeded a secondary rate limit"}',
+                {**self.HEADERS, "Retry-After": "62"},
+            ),
+        )
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            with self.assertRaises(gh.GhError):
+                runner(["api", "repos/o/r/issues"], paced=True)
+        self.assertEqual(pacer.notes, [("core", 4999.0, 1700.0)])
+        self.assertEqual(shared.notes, [])
+
+    def test_paced_resync_notes_both_answers_on_the_threaded_pacer(self):
+        since_url = (
+            "repos/o/r/issues?state=all&sort=updated&direction=asc"
+            "&per_page=100&since=2024-01-01T00:00:00Z"
+        )
+        full_url = "repos/o/r/issues?state=all&sort=updated&direction=asc&per_page=100"
+        first_headers = dict(self.HEADERS, **{"ETag": '"e"'})
+        stale_headers = dict(self.HEADERS, **{"X-RateLimit-Remaining": "4995"})
+        fresh_headers = dict(
+            self.HEADERS,
+            **{"ETag": '"e2"', "X-RateLimit-Remaining": "4990", "X-RateLimit-Reset": "1800"},
+        )
+        conn = FakeConnection()
+        conn.queue("GET", "/" + since_url, FakeResponse(200, '["a"]', first_headers))
+        conn.queue("GET", "/" + full_url, FakeResponse(304, "", stale_headers))
+        conn.queue("GET", "/" + full_url, FakeResponse(200, '["a","b"]', fresh_headers))
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            self.assertEqual(runner(["api", since_url], paced=True), '["a"]')
+            # Same normalized key, different exact URL: the 304 refetches,
+            # and both the stale answer and the fresh one note the pacer.
+            self.assertEqual(runner(["api", full_url], paced=True), '["a","b"]')
+        self.assertEqual(
+            pacer.notes,
+            [
+                ("core", 4999.0, 1700.0),
+                ("core", 4995.0, 1700.0),
+                ("core", 4990.0, 1800.0),
+            ],
+        )
+        self.assertEqual(shared.notes, [])
+
+    def test_unpaced_read_notes_nothing_anywhere(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        pacer = self.FakePacer()
+        shared = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        with mock.patch.object(gh, "_pacer", return_value=shared):
+            runner(["api", "repos/o/r/issues/7"])
+        self.assertEqual(pacer.notes, [])
+        self.assertEqual(shared.notes, [])
+
+    def test_pacer_without_a_note_method_is_tolerated(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        runner = make_transport(conn, pacer=object())
+        self.assertEqual(runner(["api", "repos/o/r/issues/7"], paced=True), "[]")
+
+    def test_exploding_pacer_never_breaks_a_call(self):
+        class Exploding:
+            def note_reported(self, resource, remaining, reset_epoch):
+                raise RuntimeError("no bucket")
+
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        runner = make_transport(conn, pacer=Exploding())
+        self.assertEqual(runner(["api", "repos/o/r/issues/7"], paced=True), "[]")
+
+    def test_unknown_resource_falls_back_to_the_default(self):
+        class StrictPacer:
+            """A fake with the real pacer's unknown-resource refusal."""
+
+            def __init__(self):
+                self.notes = []
+
+            def note_reported(self, resource, remaining, reset_epoch):
+                if resource not in ("core", "rest", "graphql"):
+                    raise ValueError(f"unknown rate limit resource {resource!r}")
+                self.notes.append((resource, remaining, reset_epoch))
+
+        conn = FakeConnection()
+        headers = dict(self.HEADERS, **{"X-RateLimit-Resource": "search"})
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", headers))
+        pacer = StrictPacer()
+        runner = make_transport(conn, pacer=pacer)
+        runner(["api", "repos/o/r/issues/7"], paced=True)
+        self.assertEqual(pacer.notes, [("core", 4999.0, 1700.0)])
+
+    def test_paced_run_feeds_the_threaded_pacer_end_to_end(self):
+        conn = FakeConnection()
+        conn.queue("GET", "/repos/o/r/issues/7", FakeResponse(200, "[]", self.HEADERS))
+        pacer = self.FakePacer()
+        runner = make_transport(conn, pacer=pacer)
+        out = gh.paced_run(["api", "repos/o/r/issues/7"], run=runner, pacer=pacer)
+        self.assertEqual(out, "[]")
+        self.assertEqual(pacer.notes, [("core", 4999.0, 1700.0)])
 
 
 class ErrorTest(unittest.TestCase):
@@ -463,14 +716,24 @@ class TokenTest(unittest.TestCase):
         self.assertNotIn("super-secret-value", caught.exception.output)
 
     def test_default_source_runs_gh_auth_token_once(self):
-        with mock.patch.object(gh, "run", return_value="tok\n") as fake:
+        # The default source runs past the shim: `auth token` is refused
+        # for every shim role, so resolving `gh` by name would fail
+        # wherever the shim sits on PATH with a session. (872)
+        with (
+            mock.patch.object(gh, "run_past_shim", return_value="tok\n") as fake,
+            mock.patch.object(
+                gh, "run", side_effect=AssertionError("token fetch runs past the shim")
+            ),
+        ):
             source = transport.gh_auth_token_source()
             self.assertEqual(source(), "tok")
             self.assertEqual(source(), "tok")
             self.assertEqual(fake.call_args_list, [mock.call(["auth", "token"])])
 
     def test_unusable_login_fails_closed(self):
-        with mock.patch.object(gh, "run", side_effect=gh.GhError("other", "no such command")):
+        with mock.patch.object(
+            gh, "run_past_shim", side_effect=gh.GhError("other", "no such command")
+        ):
             with self.assertRaises(gh.GhError):
                 transport.gh_auth_token_source()()
 
@@ -483,7 +746,7 @@ class CloseTest(unittest.TestCase):
         runner.close()
         self.assertEqual(conn.closed, 1)
         runner(["api", "repos/o/r"])
-        self.assertEqual(len([r for r in conn.requests]), 2)
+        self.assertEqual(len(list(conn.requests)), 2)
 
 
 class SettingsTest(unittest.TestCase):
@@ -534,7 +797,7 @@ class LoopbackTest(unittest.TestCase):
                 body = self.bodies.get(self.path, b"{}")
                 self._send(200, body, {"ETag": self.etag})
 
-            def log_message(self, format, *args):  # noqa: A002
+            def log_message(self, format, *args):  # noqa: A002 - stdlib override keeps the name
                 pass
 
         cls.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)

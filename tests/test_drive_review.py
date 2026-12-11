@@ -13,11 +13,14 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from korapy import board, drive, registry
+from types import SimpleNamespace
+
+from korapy import board, drive, drivestate, registry
 from korapy.tracker import NEEDS_DECISION
 from tests.test_drive import stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
@@ -68,6 +71,61 @@ class FinishedHoldersTest(unittest.TestCase):
         claimed(store, "app", 7)
         holders = drive.finished_holders(store, agent_states={WORKER: (FINISHED, NOW)})
         self.assertEqual(holders, {("app", 7): WORKER})
+
+    def test_an_unverified_repo_is_refused_from_the_capture(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 9)
+        holders = drive.finished_holders(
+            store,
+            agent_states={WORKER: (FINISHED, NOW)},
+            sync_failed_repos=frozenset({"other"}),
+        )
+        self.assertEqual(holders, {("app", 7): WORKER})
+
+    def test_a_failed_repo_with_rows_but_no_claims_stays_silent(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        err = io.StringIO()
+        captured = drive._capture_finished_holders(
+            store,
+            agent_states={WORKER: (FINISHED, NOW)},
+            err=err,
+            sync_failed_repos=frozenset({"app"}),
+        )
+        self.assertEqual(captured, {})
+        self.assertEqual(err.getvalue(), "")
+
+    def test_a_failed_repo_holding_a_claim_still_names_the_refusal(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        err = io.StringIO()
+        captured = drive._capture_finished_holders(
+            store,
+            agent_states={WORKER: (FINISHED, NOW)},
+            err=err,
+            sync_failed_repos=frozenset({"app"}),
+        )
+        self.assertEqual(captured, {})
+        self.assertIn("finished holder capture refused app: sync failed", err.getvalue())
+
+    def test_a_budget_skipped_repo_names_the_spent_budget(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        err = io.StringIO()
+        captured = drive._capture_finished_holders(
+            store,
+            agent_states={WORKER: (FINISHED, NOW)},
+            err=err,
+            sync_failed_repos=frozenset({"app"}),
+            budget_skipped_repos=frozenset({"app"}),
+        )
+        self.assertEqual(captured, {})
+        self.assertIn("finished holder capture refused app: rest budget spent", err.getvalue())
+        self.assertNotIn("sync failed", err.getvalue())
 
     def test_live_stale_gone_foreign_and_unknown_holders_are_ignored(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 8, "open"), ("app", 9, "open")])
@@ -468,6 +526,40 @@ class ReviewPassTest(unittest.TestCase):
         assert found is not None
         self.assertEqual(found.agent, agent)
         self.assertEqual(found.epoch, made.epoch + 1)
+
+    def test_the_takeover_release_event_carries_the_takeover_cause(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        journal_path = os.path.join(self.tmp.name, "journal.jsonl")
+        code, _, _ = self.run_review(
+            store,
+            [("blue", [("app", 7, "review")])],
+            fake,
+            launcher,
+            agent_states={WORKER: (FINISHED, NOW - 10.0)},
+            journal_path=journal_path,
+            now=NOW,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        with open(journal_path, encoding="utf-8") as handle:
+            entries = [json.loads(line) for line in handle.read().splitlines() if line.strip()]
+        releases = [entry for entry in entries if entry.get("event") == "release"]
+        self.assertEqual(
+            releases,
+            [
+                {
+                    "event": "release",
+                    "at": NOW,
+                    "ticket": "app#7",
+                    "agent": made.agent,
+                    "cause": "takeover",
+                }
+            ],
+        )
 
     def test_a_reviewer_takes_over_a_finished_drive_id_claim(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -1237,7 +1329,7 @@ class ReviewFixDayCapTest(unittest.TestCase):
         self.day = os.path.join(self.tmp.name, "starts.json")
 
     def run_capped(self, store, found, fake_tracker, launcher, *, day_used, max_starts, **fields):
-        drive.write_day_count(self.day, drive._day_string(NOW), day_used)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), day_used)
         out, err = io.StringIO(), io.StringIO()
         fields.setdefault("now", NOW)
         code = review_pass(
@@ -1259,7 +1351,7 @@ class ReviewFixDayCapTest(unittest.TestCase):
         with open(self.day, encoding="utf-8") as handle:
             return json.load(handle)["starts"]
 
-    def test_a_reviewer_is_skipped_at_the_cap(self):
+    def test_a_reviewer_is_exempt_at_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -1274,12 +1366,13 @@ class ReviewFixDayCapTest(unittest.TestCase):
             max_starts=1,
             agent_states={WORKER: (FINISHED, NOW - 10.0)},
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(launcher.calls, [])
-        self.assertIn("day cap", out)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][3], "review")
+        self.assertNotIn("day cap", out)
         self.assertEqual(self.day_starts(), 1)
 
-    def test_a_reviewer_launch_spends_one_from_the_cap(self):
+    def test_a_reviewer_launch_spends_nothing_from_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -1297,12 +1390,12 @@ class ReviewFixDayCapTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(launcher.calls), 1)
         self.assertEqual(launcher.calls[0][3], "review")
-        self.assertEqual(self.day_starts(), 1)
+        self.assertEqual(self.day_starts(), 0)
 
-    def test_a_fresh_fix_is_skipped_at_the_cap_and_keeps_the_claim(self):
+    def test_a_fresh_fix_is_exempt_at_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
-        before = claimed(store, "app", 7)
+        claimed(store, "app", 7)
         fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
         launcher = FakeLauncher()
         code, out, _ = self.run_capped(
@@ -1314,15 +1407,13 @@ class ReviewFixDayCapTest(unittest.TestCase):
             max_starts=1,
             agent_states={},
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(launcher.calls, [])
-        self.assertIn("day cap", out)
-        after = store.claim_of("app", 7)
-        assert after is not None
-        self.assertEqual((after.agent, after.epoch), (before.agent, before.epoch))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][3], "fix")
+        self.assertNotIn("day cap", out)
         self.assertEqual(self.day_starts(), 1)
 
-    def test_a_fresh_fix_launch_spends_one_from_the_cap(self):
+    def test_a_fresh_fix_launch_spends_nothing_from_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -1340,7 +1431,7 @@ class ReviewFixDayCapTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(launcher.calls), 1)
         self.assertEqual(launcher.calls[0][3], "fix")
-        self.assertEqual(self.day_starts(), 1)
+        self.assertEqual(self.day_starts(), 0)
 
     def test_a_resume_reusing_the_live_unit_stays_exempt_at_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -1740,6 +1831,468 @@ class ClaimRaceTest(unittest.TestCase):
         self.assertIsNotNone(found)
         assert found is not None
         self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
+
+
+class FailedWorkerResumePassTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-failed-resume-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+        self.policies = os.path.join(self.tmp.name, "policies")
+        os.makedirs(self.policies)
+
+    def run_failed(self, store, fake_tracker, launcher, **fields):
+        out, err = io.StringIO(), io.StringIO()
+        code = review_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake_tracker,
+            launcher=launcher,
+            now=NOW,
+            **fields,
+        )
+        return code, out.getvalue(), err.getvalue()
+
+    def finished_failed(self):
+        return {
+            "agent_states": {WORKER: (registry.FINISHED, NOW - 10.0)},
+            "finished_for": {("app", 7): (WORKER, "worker", "failed")},
+        }
+
+    def test_a_failed_worker_resumes_with_the_failure_note(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        resumes = os.path.join(self.tmp.name, "worker-resumes.json")
+        journal_path = os.path.join(self.tmp.name, "journal.jsonl")
+        seen_worktrees = []
+
+        def worktree_of(repo, number, title):
+            seen_worktrees.append((repo, number, title))
+            return "/wt/app-7"
+
+        def git_run(argv):
+            if "status" in argv:
+                return subprocess.CompletedProcess(argv, 0, " M a.py\n?? b.py\n", "")
+            return subprocess.CompletedProcess(argv, 0, "3\t1\ta.py\n", "")
+
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            worker_resume_state_path=resumes,
+            resume_worktree_of=worktree_of,
+            resume_git_run=git_run,
+            journal_path=journal_path,
+            **self.finished_failed(),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        project, repo, number, kind, agent, title, author = launcher.calls[0]
+        self.assertEqual((project, repo, number, kind), ("blue", "app", 7, "resume"))
+        self.assertEqual(agent, WORKER)
+        self.assertIsNone(author)
+        ((key, message),) = launcher.messages
+        self.assertEqual(key, ("app", 7))
+        self.assertIn("failed", message)
+        self.assertIn("Commit", message)
+        self.assertIn("app#7", message)
+        self.assertIn("resume 1 of 3", out)
+        self.assertNotIn("takes over", out)
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found.agent, WORKER)
+        self.assertEqual(found.epoch, made.epoch)
+        self.assertEqual(
+            drive.load_worker_resumes(resumes),
+            {("app", 7): {"agent": WORKER, "count": 1, "at": NOW}},
+        )
+        with open(journal_path, encoding="utf-8") as handle:
+            entries = [json.loads(line) for line in handle.read().splitlines() if line.strip()]
+        worker_resumes = [entry for entry in entries if entry.get("event") == "worker-resume"]
+        self.assertEqual(len(worker_resumes), 1)
+        self.assertEqual(
+            worker_resumes[0],
+            {
+                "event": "worker-resume",
+                "at": NOW,
+                "ticket": "app#7",
+                "agent": WORKER,
+                "outcome": "failed",
+                "files": 2,
+                "lines": 4,
+            },
+        )
+        self.assertEqual(seen_worktrees, [("app", 7, "Title")])
+
+    def test_a_refused_launch_spends_no_retry_and_journals_nothing(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        launcher.errors[("app", 7)] = Exception("quota exhausted")
+        resumes = os.path.join(self.tmp.name, "worker-resumes.json")
+        journal_path = os.path.join(self.tmp.name, "journal.jsonl")
+
+        def git_run(argv):
+            if "status" in argv:
+                return subprocess.CompletedProcess(argv, 0, " M a.py\n", "")
+            return subprocess.CompletedProcess(argv, 0, "3\t1\ta.py\n", "")
+
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            worker_resume_state_path=resumes,
+            resume_worktree_of=lambda repo, number, title: "/wt/app-7",
+            resume_git_run=git_run,
+            journal_path=journal_path,
+            **self.finished_failed(),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertIn("not started: quota exhausted", out)
+        self.assertFalse(os.path.exists(resumes))
+        if os.path.exists(journal_path):
+            with open(journal_path, encoding="utf-8") as handle:
+                entries = [json.loads(line) for line in handle.read().splitlines() if line.strip()]
+        else:
+            entries = []
+        self.assertEqual([entry for entry in entries if entry.get("event") == "worker-resume"], [])
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
+        launcher = FakeLauncher()
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            worker_resume_state_path=resumes,
+            resume_worktree_of=lambda repo, number, title: "/wt/app-7",
+            resume_git_run=git_run,
+            journal_path=journal_path,
+            **self.finished_failed(),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertIn("resume 1 of 3", out)
+
+    def test_a_failed_worker_in_backoff_is_not_relaunched(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            worker_resumes={("app", 7): {"agent": WORKER, "count": 1, "at": NOW - 100.0}},
+            **self.finished_failed(),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("next try in", out)
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
+
+    def test_an_exhausted_failed_worker_is_held_for_the_maintainer_once(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            worker_resumes={("app", 7): {"agent": WORKER, "count": 3, "at": 1000.0}},
+            **self.finished_failed(),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("gave up and released the claim", out)
+        self.assertIsNone(store.claim_of("app", 7))
+        labels = [call for call in fake.calls if call[0] == "add_label"]
+        self.assertEqual(labels, [("add_label", "app", 7, NEEDS_DECISION)])
+        comments = [call for call in fake.calls if call[0] == "comment"]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("failed", comments[0][3])
+        self.assertIn("3", comments[0][3])
+        item = fake.by_key[("app", 7)]
+        fake.by_key[("app", 7)] = item._replace(labels=(NEEDS_DECISION,), updated_at=NOW)
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            worker_resumes={("app", 7): {"agent": WORKER, "count": 3, "at": 1000.0}},
+            **self.finished_failed(),
+        )
+        self.assertEqual(code, 0)
+        comments = [call for call in fake.calls if call[0] == "comment"]
+        self.assertEqual(len(comments), 1)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("waiting on the maintainer", out)
+
+    def test_a_reviewer_never_starts_without_a_commit(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, WORKER, HOST, now=NOW - 1500.0)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        tips = [("abc", "abc")]
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            agent_states={WORKER: (registry.FINISHED, NOW - 10.0)},
+            finished_for={("app", 7): (WORKER, "worker", "ok")},
+            review_tip_of=lambda repo, number, title: tips[0],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("waiting: worker has not committed (the branch has no commit)", out)
+        self.assertIn("claimed 25 min ago", out)
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found.agent, WORKER)
+
+    def test_a_reviewer_never_starts_on_an_unreadable_tip(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, WORKER, HOST, now=NOW - 1500.0)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            agent_states={WORKER: (registry.FINISHED, NOW - 10.0)},
+            finished_for={("app", 7): (WORKER, "worker", "ok")},
+            review_tip_of=lambda repo, number, title: ("", ""),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("waiting: worker has not committed (the branch tip is unreadable)", out)
+        self.assertIsNotNone(store.claim_of("app", 7))
+
+    def test_a_reviewer_starts_once_the_branch_moves(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        launcher = FakeLauncher()
+        seen = []
+
+        def tip_of(repo, number, title):
+            seen.append((repo, number, title))
+            return ("abc", "def")
+
+        code, out, _ = self.run_failed(
+            store,
+            fake,
+            launcher,
+            agent_states={WORKER: (registry.FINISHED, NOW - 10.0)},
+            finished_for={("app", 7): (WORKER, "worker", "ok")},
+            review_tip_of=tip_of,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][3], "review")
+        self.assertEqual(seen, [("app", 7, "Title")])
+        self.assertIn("takes over", out)
+
+
+def _git_proc(code, out):
+    return subprocess.CompletedProcess(["git"], code, out, "")
+
+
+class ResolveTicketBranchTest(unittest.TestCase):
+    def test_the_rendered_branch_wins_when_known(self):
+        self.assertEqual(
+            drive.resolve_ticket_branch(
+                7, "feat/7-brand-new-title", ["feat/7-brand-new-title", "feat/7-old-slug"]
+            ),
+            "feat/7-brand-new-title",
+        )
+
+    def test_one_renamed_branch_wins_alone(self):
+        self.assertEqual(
+            drive.resolve_ticket_branch(7, "feat/7-brand-new-title", ["feat/7-old-slug"]),
+            "feat/7-old-slug",
+        )
+
+    def test_no_candidate_reads_as_no_branch(self):
+        self.assertIsNone(drive.resolve_ticket_branch(7, "feat/7-brand-new-title", []))
+        self.assertIsNone(drive.resolve_ticket_branch(7, "feat/7-brand-new-title", None))
+
+    def test_several_unrelated_branches_fail_closed(self):
+        self.assertIsNone(
+            drive.resolve_ticket_branch(
+                7, "feat/7-brand-new-title", ["feat/7-old-slug", "fix/7-other-thing"]
+            )
+        )
+
+    def test_other_tickets_and_plain_branches_are_not_candidates(self):
+        self.assertIsNone(
+            drive.resolve_ticket_branch(
+                7, "feat/7-brand-new-title", ["feat/8-other", "main", "not-a-branch"]
+            )
+        )
+
+
+class FakeOrigin:
+    """A push-seam `run` double serving single refs and full listings."""
+
+    def __init__(self, refs):
+        self.refs = dict(refs)
+        self.calls = []
+
+    def __call__(self, argv, timeout=None, env=None):
+        self.calls.append(argv)
+        args = argv[3:] if argv[1:2] == ["-C"] else argv[1:]
+        assert args[:2] == ["ls-remote", "origin"], args
+        if len(args) == 2:
+            body = "".join(f"{sha}\trefs/heads/{name}\n" for name, sha in sorted(self.refs.items()))
+            return _git_proc(0, body)
+        ref = args[2]
+        sha = self.refs.get(ref.removeprefix("refs/heads/"))
+        return _git_proc(0, f"{sha}\t{ref}\n" if sha else "")
+
+    def listed(self):
+        return any(argv[3:] == ["ls-remote", "origin"] for argv in self.calls)
+
+
+class ProductionReviewTipTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-review-tip-")
+        self.addCleanup(self.tmp.cleanup)
+        self.target = SimpleNamespace(
+            clone=os.path.join(self.tmp.name, "clone"),
+            default_branch="main",
+            branch_template="{type}/{issue}-{slug}",
+        )
+
+    def tip_of(self, run):
+        registered = [SimpleNamespace(name="blue", root=self.tmp.name)]
+        with mock.patch.object(drive.launch, "target", return_value=self.target):
+            tip_of = drive.production_review_tip_of(
+                registered, {"blue": ["app"]}, {"app": "app"}, run=run
+            )
+            return tip_of("app", 7, "Brand new title")
+
+    def test_a_readable_rendered_tip_needs_no_scan(self):
+        run = FakeOrigin({"feat/7-brand-new-title": "aaa", "main": "base"})
+        self.assertEqual(self.tip_of(run), ("aaa", "base"))
+        self.assertFalse(run.listed())
+
+    def test_a_retitled_branch_resolves_by_number(self):
+        run = FakeOrigin({"feat/7-old-slug": "old", "main": "base"})
+        self.assertEqual(self.tip_of(run), ("old", "base"))
+
+    def test_no_ticket_branch_stays_unreadable(self):
+        run = FakeOrigin({"main": "base"})
+        self.assertEqual(self.tip_of(run), ("", "base"))
+
+    def test_several_unrelated_branches_fail_closed(self):
+        run = FakeOrigin({"feat/7-old-slug": "a", "fix/7-other-thing": "b", "main": "base"})
+        self.assertEqual(self.tip_of(run), ("", "base"))
+
+
+def fake_worktree_listing(trees):
+    def run(args, cwd):
+        assert args[:3] == ["worktree", "list", "--porcelain"], args
+        body = "".join(f"worktree {path}\nbranch refs/heads/{name}\n\n" for path, name in trees)
+        return _git_proc(0, body)
+
+    return run
+
+
+class ProductionResumeWorktreeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-resume-worktree-")
+        self.addCleanup(self.tmp.cleanup)
+        self.target = SimpleNamespace(
+            clone=os.path.join(self.tmp.name, "clone"),
+            default_branch="main",
+            branch_template="{type}/{issue}-{slug}",
+        )
+
+    def worktree_of(self, run):
+        registered = [SimpleNamespace(name="blue", root=self.tmp.name)]
+        with mock.patch.object(drive.launch, "target", return_value=self.target):
+            worktree_of = drive.production_resume_worktree_of(
+                registered, {"blue": ["app"]}, {"app": "app"}, run=run
+            )
+            return worktree_of("app", 7, "Brand new title")
+
+    def test_the_rendered_worktree_still_matches(self):
+        self.assertEqual(
+            self.worktree_of(fake_worktree_listing([("/wt/7", "feat/7-brand-new-title")])),
+            "/wt/7",
+        )
+
+    def test_a_retitled_worktree_matches_by_number(self):
+        self.assertEqual(
+            self.worktree_of(fake_worktree_listing([("/wt/7", "feat/7-old-slug")])),
+            "/wt/7",
+        )
+
+    def test_no_ticket_worktree_reads_as_none(self):
+        self.assertIsNone(self.worktree_of(fake_worktree_listing([])))
+        self.assertIsNone(self.worktree_of(fake_worktree_listing([("/wt/8", "feat/8-other")])))
+
+    def test_several_unrelated_worktrees_fail_closed(self):
+        self.assertIsNone(
+            self.worktree_of(
+                fake_worktree_listing(
+                    [("/wt/a", "feat/7-old-slug"), ("/wt/b", "fix/7-other-thing")]
+                )
+            )
+        )
+
+
+class WorktreeStatusCountsTest(unittest.TestCase):
+    def test_staged_changes_count_through_head(self):
+        seen = []
+
+        def run(argv):
+            seen.append(argv)
+            if "status" in argv:
+                return subprocess.CompletedProcess(argv, 0, "A  staged.py\n", "")
+            return subprocess.CompletedProcess(argv, 0, "10\t2\tstaged.py\n", "")
+
+        self.assertEqual(drive.worktree_status_counts("/wt/x", run=run), (1, 12))
+        diff_argv = [argv for argv in seen if "diff" in argv]
+        self.assertEqual(len(diff_argv), 1)
+        self.assertIn("HEAD", diff_argv[0])
+
+    def test_binary_rows_do_not_break_the_count(self):
+        def run(argv):
+            if "status" in argv:
+                return subprocess.CompletedProcess(argv, 0, " M a.py\n M img.png\n", "")
+            return subprocess.CompletedProcess(argv, 0, "1\t1\ta.py\n-\t-\timg.png\n", "")
+
+        self.assertEqual(drive.worktree_status_counts("/wt/x", run=run), (2, 2))
+
+    def test_an_unreadable_tree_reads_as_nulls(self):
+        def run(argv):
+            raise OSError("no git")
+
+        self.assertEqual(drive.worktree_status_counts("/wt/x", run=run), (None, None))
 
 
 if __name__ == "__main__":

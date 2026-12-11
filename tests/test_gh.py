@@ -16,14 +16,51 @@ def _popen(returncode=0, stdout="", stderr=""):
 
 
 class RunTest(unittest.TestCase):
-    def test_paced_marker_only_on_opt_in(self):
-        with mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn:
-            gh.run(["issue", "list"])
-        env = spawn.call_args[1].get("env")
-        self.assertTrue(env is None or env.get(gh.PACED_MARKER) != "1")
-        with mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn:
+    def test_paced_run_execs_the_resolved_real_gh(self):
+        # Korapy's own paced calls never enter the agent-unit shim: the
+        # runner resolves the real gh past every wrapper and execs it
+        # directly, so no exported variable can exempt a call. (872)
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
             gh.run(["issue", "list"], paced=True)
-        self.assertEqual(spawn.call_args[1]["env"][gh.PACED_MARKER], "1")
+        self.assertEqual(spawn.call_args[0][0], ["/real/gh", "issue", "list"])
+        self.assertIsNone(spawn.call_args[1].get("env"))
+
+    def test_paced_run_without_a_real_gh_is_unavailable(self):
+        # Falling back to `gh` by name could re-enter the shim itself,
+        # so a miss surfaces instead of running.
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value=None),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run(["issue", "list"], paced=True)
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+
+    def test_paced_run_with_a_broken_lookup_is_unavailable(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", side_effect=OSError("broken PATH")),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run(["issue", "list"], paced=True)
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+
+    def test_unpaced_run_uses_path_gh_with_no_env(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch(
+                "korapy.github.ghshim.real_gh_path",
+                side_effect=AssertionError("unpaced runs resolve nothing"),
+            ),
+        ):
+            gh.run(["issue", "list"])
+        self.assertEqual(spawn.call_args[0][0], ["gh", "issue", "list"])
+        self.assertIsNone(spawn.call_args[1].get("env"))
 
     def test_returns_stdout_on_success(self):
         with mock.patch("subprocess.Popen", return_value=_popen(stdout="hello")):
@@ -91,6 +128,210 @@ class RunTest(unittest.TestCase):
             with self.assertRaises(gh.GhError) as caught:
                 gh.run(["api", "x"])
         self.assertEqual(caught.exception.kind, "unavailable")
+
+
+class RunPastShimTest(unittest.TestCase):
+    def test_auth_token_runs_the_resolved_real_gh(self):
+        # `auth token` is refused for every shim role, so korapy's own
+        # token fetch must run past the shim; the paced runner's `-i`
+        # headers would corrupt this non-`api` answer. (872)
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="tok\n")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+            mock.patch.object(
+                gh, "run", side_effect=AssertionError("token fetch resolves nothing by name")
+            ),
+        ):
+            self.assertEqual(gh.run_past_shim(["auth", "token"]), "tok\n")
+        self.assertEqual(spawn.call_args[0][0], ["/real/gh", "auth", "token"])
+        self.assertIsNone(spawn.call_args[1].get("env"))
+
+    def test_without_a_real_gh_is_unavailable(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value=None),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+
+    def test_with_a_broken_lookup_is_unavailable(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", side_effect=OSError("broken PATH")),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+
+    def test_failed_fetch_is_classified(self):
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(1, stderr="boom")),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "other")
+
+    def _record_count(self):
+        try:
+            with open(ghshim.log_path(), encoding="utf-8") as handle:
+                return sum(1 for line in handle.read().splitlines() if line.strip())
+        except FileNotFoundError:
+            return 0
+
+    def _new_records(self, before):
+        path = ghshim.log_path()
+        self.assertTrue(os.path.exists(path), "expected the shared call log to exist")
+        with open(path, encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+        return [json.loads(line) for line in lines[before:]]
+
+    def test_auth_token_logs_one_unpaced_line(self):
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="tok\n")),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
+            self.assertEqual(gh.run_past_shim(["auth", "token"]), "tok\n")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["argv"], ["auth", "token"])
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertFalse(rec["paced"])
+
+    def test_failed_fetch_logs_one_unpaced_line(self):
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(1, stderr="boom")),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
+            with self.assertRaises(gh.GhError):
+                gh.run_past_shim(["auth", "token"])
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertFalse(rec["paced"])
+
+    def test_rate_limited_fetch_marks_throttled(self):
+        before = self._record_count()
+        with (
+            mock.patch(
+                "subprocess.Popen",
+                return_value=_popen(1, stderr="API rate limit exceeded for user ID 1."),
+            ),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
+            with self.assertRaises(gh.GhError):
+                gh.run_past_shim(["auth", "token"])
+        (rec,) = self._new_records(before)
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertTrue(rec["throttled"])
+        self.assertFalse(rec["paced"])
+
+    def test_without_a_real_gh_logs_one_unpaced_line(self):
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value=None),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertFalse(rec["paced"])
+
+    def test_broken_lookup_logs_one_unpaced_line(self):
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch("korapy.github.ghshim.real_gh_path", side_effect=OSError("broken PATH")),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"])
+        self.assertEqual(caught.exception.kind, "unavailable")
+        spawn.assert_not_called()
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertFalse(rec["paced"])
+
+    def test_resolution_crash_logs_one_unpaced_line(self):
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="x")) as spawn,
+            mock.patch.object(gh, "_real_gh", side_effect=RuntimeError("boom")),
+        ):
+            with self.assertRaises(RuntimeError):
+                gh.run_past_shim(["auth", "token"])
+        spawn.assert_not_called()
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertFalse(rec["paced"])
+
+    def test_stalled_fetch_logs_one_unpaced_line(self):
+        stalled = mock.Mock()
+        stalled.communicate.side_effect = subprocess.TimeoutExpired("gh", 30)
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", return_value=stalled),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
+            with self.assertRaises(gh.GhError) as caught:
+                gh.run_past_shim(["auth", "token"], timeout=0.05)
+        self.assertEqual(caught.exception.kind, "unavailable")
+        (rec,) = self._new_records(before)
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertFalse(rec["paced"])
+
+    def test_spawn_failure_logs_one_unpaced_line(self):
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", side_effect=OSError("boom")),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
+            with self.assertRaises(OSError):
+                gh.run_past_shim(["auth", "token"])
+        (rec,) = self._new_records(before)
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+        self.assertFalse(rec["paced"])
+
+    def test_leading_globals_shape_the_line(self):
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="ok")),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
+            self.assertEqual(gh.run_past_shim(["--repo", "acme/app", "auth", "status"]), "ok")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["shape"], "auth status")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["paced"])
+
+    def test_custom_caller_tags_the_line(self):
+        before = self._record_count()
+        with (
+            mock.patch("subprocess.Popen", return_value=_popen(stdout="tok\n")),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
+        ):
+            self.assertEqual(gh.run_past_shim(["auth", "token"], caller="loop"), "tok\n")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "loop")
+        self.assertEqual(rec["exit"], 0)
+        self.assertFalse(rec["paced"])
 
 
 class RateLimitKindTest(unittest.TestCase):
@@ -317,6 +558,10 @@ class NormalizePrBodyTest(unittest.TestCase):
         self.assertTrue(gh.contains_literal_escapes("a\\r b"))
         self.assertFalse(gh.contains_literal_escapes("a\n b"))
         self.assertFalse(gh.contains_literal_escapes(""))
+
+    def test_contains_literal_escapes_reads_through_the_neutral_home(self):
+        self.assertFalse(gh.contains_literal_escapes("~~~\nliteral \\n stays in the fence\n~~~\n"))
+        self.assertFalse(gh.contains_literal_escapes("Run ``a\\n b`` today.\n"))
 
     def test_a_multi_paragraph_body(self):
         literal = "Split per #9 option B.\\n\\n- a is now x\\n- b is y"
@@ -689,12 +934,62 @@ class PacerChargeTest(unittest.TestCase):
             pacer = gh.GraphqlPacer(
                 os.path.join(tmp, "pacing.json"), capacity=2.0, max_wait_s=0.0, now=lambda: 1000.0
             )
-            pacer.charge(5.0)
+            pacer.charge(cost=5.0)
             # The debt is floored at -capacity: 2 - 5 becomes -2, not -3.
             with open(os.path.join(tmp, "pacing.json")) as handle:
                 self.assertEqual(json.load(handle)["tokens"], -2.0)
             with self.assertRaises(gh.GhError):
                 pacer.acquire(cost=1.0)
+
+    def test_take_floors_the_shared_tally_at_minus_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = gh.GraphqlPacer(
+                os.path.join(tmp, "pacing.json"), capacity=2.0, max_wait_s=0.0, now=lambda: 1000.0
+            )
+            # Debt on one resource (floored at -capacity by charge)
+            # must not let a take on the other push the shared tally
+            # below the floor.
+            pacer.charge(cost=4.0)
+            pacer.acquire(cost=2.0, resource="core", priority=gh.AGENT_PRIORITY)
+            with open(os.path.join(tmp, "pacing.json")) as handle:
+                state = json.load(handle)
+            self.assertEqual(state["tokens"], -2.0)
+            self.assertEqual(state["core_tokens"], 0.0)
+            self.assertEqual(state["graphql_tokens"], -2.0)
+
+
+class PacerKeywordOnlyTest(unittest.TestCase):
+    """Cost and resource never bind positionally: one spelling only.
+
+    `acquire(cost, resource, ...)` puts the resource second while the
+    take it delegates to puts a different parameter second, so a
+    positional second argument would silently change pacing behavior.
+    Both spell cost and resource keyword-only; a positional pass
+    fails fast instead of pacing the wrong bucket.
+    """
+
+    def make_pacer(self, tmp, **kwargs) -> gh.GraphqlPacer:
+        return gh.GraphqlPacer(
+            os.path.join(tmp, "pacing.json"), now=lambda: 1000.0, sleep=lambda s: None, **kwargs
+        )
+
+    def test_acquire_rejects_a_positional_cost_and_resource(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp)
+            with self.assertRaises(TypeError):
+                pacer.acquire(1.0, "core")  # ty: ignore[too-many-positional-arguments]
+
+    def test_charge_rejects_a_positional_cost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp)
+            with self.assertRaises(TypeError):
+                pacer.charge(5.0)  # ty: ignore[missing-argument, too-many-positional-arguments]
+
+    def test_charge_rejects_a_positional_resource(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pacer = self.make_pacer(tmp)
+            with self.assertRaises(TypeError):
+                pacer.charge(5.0, "core")  # ty: ignore[missing-argument, too-many-positional-arguments]
 
 
 class NoteReportedTest(unittest.TestCase):
@@ -713,7 +1008,7 @@ class NoteReportedTest(unittest.TestCase):
             pacer.note_reported("core", 2500, 2000.0)
             state = self.read_state(tmp)
             # 2500 of 5000 reported points maps to half the bucket.
-            self.assertEqual(state["core_tokens"], 60.0)
+            self.assertEqual(state["core_tokens"], gh.GRAPHQL_CAPACITY / 2)
             self.assertEqual(state["graphql_tokens"], gh.GRAPHQL_CAPACITY)
             self.assertEqual(state["cooldown_until"], 0.0)
 
@@ -722,7 +1017,7 @@ class NoteReportedTest(unittest.TestCase):
             pacer = self.make_pacer(tmp)
             pacer.note_reported("graphql", 2500, 2000.0)
             pacer.note_reported("graphql", 5000, 2000.0)
-            self.assertEqual(self.read_state(tmp)["graphql_tokens"], 60.0)
+            self.assertEqual(self.read_state(tmp)["graphql_tokens"], gh.GRAPHQL_CAPACITY / 2)
 
     def test_zero_remaining_pushes_the_cooldown_to_the_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -810,10 +1105,11 @@ class HeaderCaptureTest(unittest.TestCase):
                 "subprocess.Popen", return_value=_popen(stdout=self.HEADERS + '{"ok": true}')
             ) as spawn,
             mock.patch.object(gh, "_pacer", return_value=Pacer()),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
         ):
             out = gh.run(["api", "repos/acme/lib"], paced=True)
         self.assertEqual(out, '{"ok": true}')
-        self.assertEqual(spawn.call_args[0][0], ["gh", "api", "-i", "repos/acme/lib"])
+        self.assertEqual(spawn.call_args[0][0], ["/real/gh", "api", "-i", "repos/acme/lib"])
         self.assertEqual(notes, [("core", 2500, 2000.0)])
         # An unpaced call asks for no headers and notes nothing.
         with mock.patch("subprocess.Popen", return_value=_popen(stdout="plain")) as spawn:
@@ -868,7 +1164,7 @@ class HeaderCaptureTest(unittest.TestCase):
                 state = json.load(handle)
             # A resource the bucket never heard of folds into the
             # default instead of raising out of a successful call.
-            self.assertEqual(state["core_tokens"], 60.0)
+            self.assertEqual(state["core_tokens"], gh.GRAPHQL_CAPACITY / 2)
             self.assertEqual(state["graphql_tokens"], gh.GRAPHQL_CAPACITY)
 
     def test_the_subprocess_seam_shares_the_same_unknown_resource_fallback(self):
@@ -888,6 +1184,7 @@ class HeaderCaptureTest(unittest.TestCase):
         with (
             mock.patch("subprocess.Popen", return_value=_popen(stdout=headers + '{"ok": true}')),
             mock.patch.object(gh, "_pacer", return_value=Pacer()),
+            mock.patch("korapy.github.ghshim.real_gh_path", return_value="/real/gh"),
         ):
             self.assertEqual(gh.run(["api", "repos/acme/lib"], paced=True), '{"ok": true}')
         # One parser serves every paced caller, so the report lands on
@@ -926,6 +1223,30 @@ class HeaderCaptureTest(unittest.TestCase):
             gh.note_transport_headers(
                 {"x-ratelimit-remaining": "1", "x-ratelimit-reset": "2"}, "core"
             )
+
+    def test_note_transport_headers_threads_a_pacer(self):
+        pacer = self.RecordingPacer()
+        gh.note_transport_headers(
+            {
+                "X-RateLimit-Remaining": "2500",
+                "X-RateLimit-Reset": "2000",
+                "X-RateLimit-Resource": "graphql",
+            },
+            "graphql",
+            pacer=pacer,
+        )
+        self.assertEqual(pacer.notes, [("graphql", 2500, 2000.0)])
+
+    def test_note_transport_headers_never_breaks_a_threaded_pacer(self):
+        class Exploding:
+            def note_reported(self, resource, remaining, reset_epoch):
+                raise RuntimeError("no bucket")
+
+        gh.note_transport_headers(
+            {"x-ratelimit-remaining": "1", "x-ratelimit-reset": "2"},
+            "core",
+            pacer=Exploding(),
+        )
 
 
 class DefaultBudgetTest(unittest.TestCase):
@@ -970,6 +1291,15 @@ class DependsOnTest(unittest.TestCase):
     def test_bare_and_qualified_refs_combine_in_first_seen_order(self):
         body = "Depends on #3 and example/demo#5\nDepends on other/repo#7 and #3"
         self.assertEqual(gh.depends_on(body), ("#3", "example/demo#5", "other/repo#7"))
+
+    def test_over_qualified_refs_are_emitted_as_written(self):
+        self.assertEqual(gh.depends_on("Depends on a/b/c#5"), ("a/b/c#5",))
+
+    def test_over_qualified_refs_block_as_another_repository(self):
+        self.assertEqual(
+            gh.depends_blocked_by("acme/app", "Depends on a/b/c#5"),
+            ["a/b/c#5"],
+        )
 
     def test_qualified_tail_does_not_double_count_as_a_bare_ref(self):
         self.assertEqual(
@@ -1064,6 +1394,120 @@ class DriveCallLogTest(unittest.TestCase):
         self.assertEqual(rec["caller"], "drive")
         self.assertTrue(rec["throttled"])
         self.assertNotEqual(rec["exit"], 0)
+
+    def test_graphql_gh_error_logs_one_unthrottled_line(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            raise gh.GhError("other", "boom")
+
+        with self.assertRaises(gh.GhError):
+            gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertEqual(rec["shape"], "viewer")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+
+    def test_graphql_generic_error_logs_one_unthrottled_line(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+
+    def test_graphql_errors_payload_rate_limit_logs_throttled(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+        payload = json.dumps(
+            {
+                "data": None,
+                "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}],
+            }
+        )
+
+        def run(args, **kwargs):
+            return payload
+
+        with self.assertRaises(gh.GhError) as caught:
+            gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        self.assertEqual(caught.exception.kind, "unavailable")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertTrue(rec["throttled"])
+
+    def test_graphql_errors_payload_logs_unthrottled(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+        payload = json.dumps({"data": None, "errors": [{"message": "bad field"}]})
+
+        def run(args, **kwargs):
+            return payload
+
+        with self.assertRaises(gh.GhError) as caught:
+            gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        self.assertEqual(caught.exception.kind, "other")
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+
+    def test_graphql_missing_data_logs_failure(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            return "{}"
+
+        with self.assertRaises(gh.GhError):
+            gh.graphql("query { viewer { login } }", run=run, pacer=pacer)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+
+    def test_paced_run_generic_error_logs_one_unthrottled_line(self):
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+
+        def run(args, **kwargs):
+            raise RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            gh.paced_run(["api", "x"], run=run, pacer=pacer)
+        (rec,) = self._new_records(before)
+        self.assertEqual(rec["caller"], "drive")
+        self.assertNotEqual(rec["exit"], 0)
+        self.assertFalse(rec["throttled"])
+
+    def test_two_callers_share_one_log(self):
+        from korapy import drivehub, trackers
+
+        before = self._record_count()
+        pacer = HeaderCaptureTest.RecordingPacer()
+        out = drivehub.in_pass_gh_run(
+            ["api", "repos/acme/app/merges"],
+            run=lambda args, **kwargs: "{}",
+            pacer=pacer,
+        )
+        self.assertEqual(out, "{}")
+        labels = trackers._paced_over(lambda args, **kwargs: "{}")
+        with mock.patch.object(gh, "_pacer", return_value=HeaderCaptureTest.RecordingPacer()):
+            with mock.patch.object(gh, "_default_budget_s", return_value=1800):
+                self.assertEqual(labels(["api", "repos/acme/app"]), "{}")
+        first, second = self._new_records(before)
+        self.assertEqual(first["caller"], "drive-merge")
+        self.assertEqual(second["caller"], "drive")
+        self.assertEqual((first["exit"], second["exit"]), (0, 0))
 
 
 class PacerPriorityTest(unittest.TestCase):

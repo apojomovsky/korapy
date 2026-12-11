@@ -146,10 +146,21 @@ Unknown record types land under that provider's reserved
 `_unattributed` model key, exactly like records naming a
 model the run's recorded chain never named: a runtime upgrade
 that adds a record type can only over-count toward the
-ceiling, never spend dark. The snapshot shows the
-`_unattributed` key, the ceiling counts it, and the doctor
-warns on tickets whose spend is missing or `_unattributed`
-only, so silent runs stay visible instead of looking frugal.
+ceiling, never spend dark. `_unattributed` is a reserved
+model and family name, never a real one: `family_of` never
+returns it (a mapping that would yield it returns `None` and
+reads the bare provider state instead), `spend_of` refuses a
+chain entry whose model part is literally `_unattributed`,
+and refuses a stream record whose model field is literally
+`_unattributed` even when no chain entry names it (a
+configuration error either way, never merged into the
+unattributed bucket), and `usage_ledger.session_key` refuses
+a field equal to it, the way it refuses a field containing
+`/`. The
+snapshot shows the `_unattributed` key, the ceiling counts
+it, and the doctor warns on tickets whose spend is missing
+or `_unattributed` only, so silent runs stay visible
+instead of looking frugal.
 
 ## 3. Quota that knows families (AR-20)
 
@@ -222,7 +233,9 @@ reader, view or gate builds either string by hand.
 
 The key is one string of five fields in a fixed order, joined
 so that no field's own characters collide (fields never
-contain `/` unescaped; the helper refuses a field that does).
+contain `/` unescaped and are never literally
+`_unattributed`; the helper refuses a field that does
+either).
 The launch path records the key at session setup, where it
 already knows all five: the project from its own
 registration, repo and ticket and role and generation from the
@@ -268,10 +281,17 @@ code; the proposal is `1` (a gate said no), not `75`: a blown
 ceiling never clears by waiting, so "try later" would lie. Raw
 tokens stay the unit: cost weighting across models is a later
 step, and a coarse ceiling now beats a priced one never.
-Operator relief is symmetric with marks: `korapy usage release
-<session-key> [--reason]` (PROPOSED) drops one ticket key the
-way `korapy quota unmark` drops one provider mark, and T5
-covers its acceptance.
+The ceiling gate reads the ledger through the same helper,
+so an unreadable spend ledger at launch refuses with the D1
+exit instead of skipping the ceiling row: corruption fails
+closed, never as missing spend that would silently lift the
+ceiling. Operator relief is symmetric with marks:
+`korapy usage release <session-key> [--reason]` (PROPOSED)
+drops one ticket key the way `korapy quota unmark` drops one
+provider mark, and T5 covers its acceptance. Release on an
+unknown key fails closed with exit 1 (nothing to do) and
+changes nothing, so a mistyped key during a ceiling outage
+cannot report success while the next launch still refuses.
 
 ## 5. First tool: muse
 
@@ -457,8 +477,10 @@ so no hand copy can drift).
 - Doctor: one row per unreadable spend ledger (corrupt file
   reads as an error, never as empty spend that would silently
   lift every ceiling), reusing the ledger's `LedgerError`
-  shape; plus one row per live ticket whose spend is missing
-  or `_unattributed` only, so silent runs stay visible.
+  shape; the launch gate refuses on the same error instead
+  of skipping the ceiling row (section 4). Plus one row per
+  live ticket whose spend is missing or `_unattributed`
+  only, so silent runs stay visible.
 
 ## 9. Test plan: fakes only, at the single seam
 
@@ -471,13 +493,16 @@ spend parse behind the runtime adapter's `spend_of` (tests feed
 canned stream lines, as `test_tail.py` does today).
 
 New `tests/test_usage.py` (spend ledger and key: key rejects a
-field with `/`; recording adds per-model tokens under the
-ticket key and leaves other keys alone; off-chain models and
-unknown record types land under `_unattributed` and count
-toward the total; a replayed run uuid writes once; concurrent
+field with `/` or equal to `_unattributed`; recording adds
+per-model tokens under the ticket key and leaves other keys
+alone; off-chain models and unknown record types land under
+`_unattributed` and count toward the total, while a literal
+`_unattributed` model or family never merges into that
+bucket; a replayed run uuid writes once; concurrent
 `update()` calls serialize and every contribution lands;
 corrupt file raises, never reads empty; release drops one
-key); extended `tests/test_quota.py` (family filtering:
+key and fails closed with exit 1 on an unknown key);
+extended `tests/test_quota.py` (family filtering:
 tagged windows decide only their family, untagged decide all;
 per-entry gate: one exhausted family blocks only its entries;
 fallback: unknown family reads the bare provider; marks: a
@@ -493,7 +518,8 @@ key with `source`, `--json` keys); extended
 `tests/test_snapshot.py` (per-ticket totals with age and no
 `stale` flag, missing data shown as missing);
 `tests/test_drive.py` (ceiling row refuses at the bound, passes
-below, unset passes all); doctor tests (corrupt spend ledger
+below, unset passes all; an unreadable spend ledger at launch
+refuses with the D1 exit); doctor tests (corrupt spend ledger
 errors, missing/`_unattributed`-only tickets warn). Golden
 ledger shapes sit in fixtures, cut from the doc's examples.
 
@@ -526,7 +552,9 @@ public surface beyond sections 7 and 8.
   `_unattributed`. Acceptance: canned `run.usage` lines
   attribute per model; echo runs write nothing; a replayed
   uuid writes once; two concurrent writers both land; a
-  corrupt file raises.
+  corrupt file raises; a literal `_unattributed` model or
+  family never merges into the unattributed bucket, in a
+  chain entry or in a stream record.
 - T4: spend surface. `korapy usage` verb, snapshot
   `usage_by_ticket` panel, doctor rows, `commands.md` and
   generated settings rows. Acceptance: `test_docs` green
@@ -535,9 +563,12 @@ public surface beyond sections 7 and 8.
   `quota.per_ticket_ceiling` setting, launch and drive
   refusal, `korapy usage release` for operator relief.
   Acceptance: at-bound refuses, below passes, unset passes;
-  release drops one key and reads back empty; exit code per
-  D1. Plus D2/D3 policy: `quota.head_low_blocks` and
-  `models.require_explicit_model` each land with their
+  an unreadable spend ledger at launch refuses with the D1
+  exit; release drops one key and reads back empty, and
+  release on an unknown key fails with exit 1 and changes
+  nothing; exit code per D1. Plus D2/D3 policy:
+  `quota.head_low_blocks` and `models.require_explicit_model`
+  each land with their
   setting, gate row and tests, or stay out on a no.
 - T6: provider-b quota read (ops side, after T1 lands).
   Reader against Appendix A's allowance surface

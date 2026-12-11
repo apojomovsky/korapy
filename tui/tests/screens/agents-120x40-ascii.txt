@@ -1,0 +1,40 @@
+host-1  data as of 19:42:16, 3 s ago
+3 of 6 slots | 2 workers, 1 reviewer | proj-a 1, proj-b 1
++- Agents (4) ----------+----------+-------------+---------+-----------------------+-----------------------------------+
+| TICKET   | PROJECT    | ROLE     | STARTED BY  | RUNNING | DOING                 | TITLE                             |
++==========+============+==========+=============+=========+=======================+===================================+
+| * running (2)                                                                                                        |
+| ~po-a#42   proj-a       reviewer   coordinator       30m   reviewing the dashbo~   Rework the overview cards         |
+| repo-b#7   proj-b       worker     hand              20m   running the board sy~   Run the board sync                |
+| x lost (1)                                                                                                           |
+| ~po-a#41   proj-a       worker     loop              50m   waiting on checks       x lost Sync the board twice       |
+| x failed (1)                                                                                                         |
+| ~po-a#40   proj-a       worker     loop             1h06   running the checks      x failed Land the dashboard fix   |
++- sort: RUNNING -------------------------------------------------------------------- - 1 ended, za to unfold ---------+
+doing running the board sync   model m1   id agent-b2
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+q home j/k move Enter open s/S sort za fold p y yank / search : command ? help

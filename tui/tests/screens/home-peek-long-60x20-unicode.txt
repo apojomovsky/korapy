@@ -1,0 +1,20 @@
+host-1  data as of 19:42:16, 3 s ago  ● Loop running, next …
+◆ 7 things need you (2 running, 1 waiting, 1 held).
+▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust …
+pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ …
+┌─ Needs you (7) ─┬────────────┬───────────────────┬───────┐
+│ KIND            │ REF        │ TITLE             │   AGE │
+├─────────────────┴────────────┴───────────────────┴───────┤
+│ ◆ Decision        repo-a#38    Choose a cache l…       · │
+│ ✕ Agent lost      repo-a#41    Sync the board t…     16m │
+└─ +5 more ────────────────────────────────────────────────┘
+┏━ Running now (4) ━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━┓
+│ STATUS        │ REF           │ ROLE         │       AGE │
+┝━━━━━━━━━━━━━━━┷━━━━━━━━━━━━━━━┷━━━━━━━━━━━━━━┷━━━━━━━━━━━┥
+│ ● running       repo-b#7        worker               20m │
+┗━ ○ 1 ended, za to unfold  +4 more ━━━━━━━━━━━━━━━━━━━━━━━┛
+┌─ Limits ─────┬───────────────────────────────────────────┐
+│ NAME         │ READING                                   │
+├──────────────┴───────────────────────────────────────────┤
+└─ 7 more below ───────────────────────────────────────────┘
+q Tab a j/k Enter za / : r ?

@@ -96,7 +96,7 @@ depend on the exact figures; the gaps are an order of magnitude.
 | Framework bytes to a tablet (gzip, UNVERIFIED) | 0 | about 4 to 5 KB | about 5 to 7 KB | about 45 KB (React) or 16 to 20 KB (Vue runtime) |
 | App bytes (estimate, all views) | 60 to 100 KB uncompressed JS+CSS+HTML | similar, slightly less rendering code | similar | similar app code, shipped as a bundle |
 | Moving parts a contributor must learn | HTML, CSS, DOM APIs they likely know | components, hooks subset, htm tagged templates | web components, reactive properties, shadow DOM styling | the framework, JSX or SFCs, the bundler, npm |
-| Build step or package manager | none: files are served as written | none at runtime; a human copies two pinned files and reviews them | none at runtime; several pinned module files | node, npm, a lockfile with hundreds of transitive deps, a bundler config |
+| Build step or package manager | none: files are served as written | none at runtime; the maintainer copies two pinned files and reviews them | none at runtime; several pinned module files | node, npm, a lockfile with hundreds of transitive deps, a bundler config |
 | Cost to the standard-library-only rule | none: Python stays stdlib, repo gains no toolchain | none for Python; the repo gains vendored third-party JS that must be reviewed, licensed and updated by hand | same as B, more files | breaks the spirit: a second ecosystem in the repo, `system_deps.toml` gains node, `make check` would need it, and `uv_build` cannot run npm, so the built bundle must be committed as generated code or the package build breaks |
 | How an update reaches devices | edit file, upgrade korapy, restart the server, reload (section 7) | same, plus re-vendoring on library updates (security fixes are manual forever) | same as B | rebuild, commit the bundle (unreviewable diffs), upgrade, reload |
 | Tested under our rules | Python tests cover serving, headers, contracts and source discipline (section 8); JS logic kept tiny and pure | same Python side; library behavior is trusted, not tested | same | same Python side, plus a JS test runner becomes tempting, which needs node (absent from `system_deps.toml` today) |
@@ -152,6 +152,11 @@ values only, and inventing client-side history retention to draw
 a line is scope the data does not support (section 11).
 
 ## 2. Users, screens and navigation
+
+**Superseded by `27-web-ui-redesign.md`.** The switch ticket replaced
+this screen design with doc 27's four views (Home, Tickets, Limits,
+Log) and the agent pane. What stands: the operator user class, the
+read-only rule, and every control either navigating or filtering.
 
 One user class: the operator glancing at the fleet, usually to
 answer "is anything stuck, starving or broken, and what is that
@@ -453,8 +458,10 @@ Routes, added identically to both processes, GET only:
 
 - `GET /` returns `index.html`
   (`text/html; charset=utf-8`, `Cache-Control: no-cache`, ETag).
-- `GET /ui/<file>` returns the named asset for the five other
-  files (exact content types, `Cache-Control: no-cache`, ETag).
+- `GET /ui/<file>` returns the named asset for the nine other
+  files: the shared `api.js` and `fmt.js` modules plus the seven
+  `next/` assets under `/ui/next/<name>` (exact content types,
+  `Cache-Control: no-cache`, ETag).
   `no-cache` means revalidate-on-load: an upgrade reaches a
   device on its next reload with only 304s when nothing changed,
   and no hashed filenames or manifest are needed. Anything under
@@ -818,16 +825,26 @@ legible text instead of NaN ages.
 and `Last-Modified` but no `Cache-Control`, so a browser's
 heuristic cache could otherwise serve a fresh-looking stale
 body (UNVERIFIED per browser; `no-store` is correct either
-way); and the generation ETag only yields 304s within the
-server's 2s snapshot TTL anyway (each rebuild past the TTL
-bumps the generation in `serve._cached_doc`), so a JS-side
-conditional-request dance would buy almost nothing. Change
+way). Snapshot polls are conditional: the client sends the
+last served `ETag` as `If-None-Match` and an unchanged
+snapshot answers `304` with no body, keeping the current
+screen. The server builds the snapshot in the background on
+its own interval (the `serve.snapshot_ttl_s` setting, 2 s
+default) and every snapshot answer serves the last good
+build instantly with its age in the `Age` header, so a poll
+past the interval reads stale data at once while the
+rebuild runs, never a blocked request (each successful
+rebuild bumps the generation served as the `ETag` in
+`serve._serve_doc`); the very first poll before a build
+lands answers `503` warming with a `Retry-After`, which the
+poll loop treats as waiting rather than failure, exactly
+like the TUI does. Change
 detection compares canonical JSON with the volatile stamps
 removed: every rebuild restamps `now` and per-reading
 `read_at`, so raw response bytes nearly always differ and
 byte comparison would re-render on every idle poll. The UI
 strips exactly the server's own volatile set
-(`serve.VOLATILE_KEYS`, today `now` and `read_at`) at every
+(`serve.VOLATILE_KEYS`, today `now`, `now_iso`, and `read_at`) at every
 depth, mirroring `serve._stable`, and a source-discipline test
 asserts the JS copy names the same set so the two cannot drift
 silently. Equal canonical forms skip render entirely, which
@@ -1063,6 +1080,12 @@ checklist on the maintainer's own devices, which is the only
 place they can be settled truthfully.
 
 ## 9. Accessibility and look
+
+**Superseded by `27-web-ui-redesign.md` section 4.** The visual system
+(tokens, components, themes, status glyphs) and the accessibility
+rules (landmarks, focus rings, tap targets, reduced motion) now live
+in doc 27. What stands: platform-led styling with no downloads, WCAG
+AA contrast, and status never carried by color alone.
 
 Modest, platform-led: the system font stack (no downloads),
 `rem` sizing so device text scaling works, a viewport meta for

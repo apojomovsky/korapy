@@ -43,7 +43,7 @@ Two cheap wins also stand out: moving the suite's temp root to tmpfs (AR-14, a m
 
 ## 2. All findings
 
-Bands: **NOW** before more projects or hosts are added; **SOON** within the next few weeks; **LATER** when convenient or when its trigger arrives. Effort: h (hours), d (days). Overlap names an open ticket that touches the same ground; "covered" means that ticket owns the fix.
+Bands: **NOW** before more projects or hosts are added; **SOON** within the next few weeks; **LATER** when convenient or when its trigger arrives. Effort: h (hours), d (days). Overlap names an open ticket that touches the same ground; "covered" means that ticket owns the fix, "joint" means one ticket owns the fix for two findings.
 
 | ID | Source | Dimension | Severity | Effort | Band | Depends on | Overlap |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -53,7 +53,7 @@ Bands: **NOW** before more projects or hosts are added; **SOON** within the next
 | AR-4 | A2 | performance, operability | high | h | NOW | none | #796, docs/19 |
 | AR-5 | A4 | performance, scalability | high | 1-2 d | NOW | AR-4 (to prove) | #796, #738 |
 | AR-6 | A3 | performance, cost | high | d | NOW | AR-4, AR-5 | docs/19, #796 |
-| AR-7 | A1 | performance, scalability | high | h | NOW | AR-4, AR-5 | none |
+| AR-7 | A1 | performance, scalability | high | h | NOW | AR-4, AR-5 | #807 (joint) |
 | AR-8 | A6, C4 (`hub.heartbeat_s`) | reliability, multi-host | high | h-1 d | NOW | AR-7 (pass length) | none |
 | AR-9 | A8 | reliability | normal | h | NOW | AR-6 (audit budget) | #796 |
 | AR-10 | C1, A14, C6 | maintainability | high | 3-5 d staged | NOW (stages 1-2) | none | #790, #795 |
@@ -63,7 +63,7 @@ Bands: **NOW** before more projects or hosts are added; **SOON** within the next
 | AR-14 | C8 | tests, workflow | high | h | NOW | none | docs/21 |
 | AR-15 | C11 | tests | normal | h | NOW | none | none |
 | AR-16 | C19 | product, correctness | normal | h | NOW | none | none |
-| AR-17 | A5 | performance, reliability | normal | h | SOON | none | #739 |
+| AR-17 | A5 | performance, reliability | normal | h | SOON | none | #807 (joint) |
 | AR-18 | A7 | reliability | normal | h | SOON | none | none |
 | AR-19 | A9 | reliability | normal | h | SOON | AR-5 (removes most lookups) | #796 |
 | AR-20 | A10 | reliability, cost | normal | 1-2 d | SOON | none | #791 (covered) |
@@ -323,7 +323,7 @@ Smallest fix: a disagreement is a configuration error (exit 4, naming both proje
 
 ##### AR-17. The auto-merge step can hold the pass for 30 minutes
 
-Source: A5. Evidence: VERIFIED `github/retry.py`: `DEFAULT_RETRY_MAX_WAIT_S = 1800`. READ: the pass's forge uses `paced_run_with_reset_wait`, and the merge step runs inside the locked pass. VERIFIED: `drive.service_text` sets no `TimeoutStartSec` (MEASURED: `TimeoutStartUSec=infinity`). Scenario: on a core rate limit the merge sleeps to reset while holding the drive lock; no claims, sweeps or mirror for up to 30 minutes, and a future hang in any seam freezes dispatch silently. Smallest fix: a short (or zero) reset-wait bound for the in-pass forge, leaving the merge for the next pass; `TimeoutStartSec=` in `service_text` (for example three times the period); a `doctor` row for a `pass_start` with no `pass_end` past that bound.
+Source: A5. Evidence: VERIFIED `github/retry.py`: `DEFAULT_RETRY_MAX_WAIT_S = 1800`. READ: the pass's forge uses `paced_run_with_reset_wait` (#739 added that reset-wait retry for the GraphQL and board paths), and the merge step runs inside the locked pass. VERIFIED: `drive.service_text` sets no `TimeoutStartSec` (MEASURED: `TimeoutStartUSec=infinity`). Scenario: on a core rate limit the merge sleeps to reset while holding the drive lock; no claims, sweeps or mirror for up to 30 minutes, and a future hang in any seam freezes dispatch silently. Smallest fix: a short (or zero) reset-wait bound for the in-pass forge, leaving the merge for the next pass; `TimeoutStartSec=` in `service_text` (for example three times the period); a `doctor` row for a `pass_start` with no `pass_end` past that bound.
 
 ##### AR-18. A crash mid-pass loses the start accounting
 
@@ -331,7 +331,7 @@ Source: A7. Evidence: VERIFIED `drive.py:finish`: decision events are buffered a
 
 ##### AR-19. A transient fork-lookup failure makes a pull request permanently external
 
-Source: A9. Evidence: VERIFIED `github/tracker.py:_from_fork`: any `TrackerError` or `ValueError` on `pulls/{n}` reads as a fork. VERIFIED `board.py`: external is "once set" and every writer refuses external rows. MEASURED: 0 such rows today. Scenario: a rate-limited feed (likely under AR-6) flags an operator's PR external for good; writes are refused until a human edits the database. Smallest fix: on an unreadable fork status, raise and keep the cursor so the item is re-read next pass; never persist a guess.
+Source: A9. Evidence: VERIFIED `github/tracker.py:_from_fork`: any `TrackerError` or `ValueError` on `pulls/{n}` reads as a fork. VERIFIED `board.py`: external is "once set" and every writer refuses external rows. MEASURED: 0 such rows today. Scenario: a rate-limited feed (likely under AR-6) flags an operator's PR external for good; writes are refused until the maintainer edits the database. Smallest fix: on an unreadable fork status, raise and keep the cursor so the item is re-read next pass; never persist a guess.
 
 ##### AR-20. Quota is gated per provider, but providers meter per model family
 

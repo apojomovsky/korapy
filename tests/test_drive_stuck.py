@@ -17,7 +17,7 @@ import unittest
 from dataclasses import replace
 from unittest import mock
 
-from korapy import board, drive, registry, reviewrecord
+from korapy import board, drive, drivestate, registry, reviewrecord
 from korapy import tracker as iface
 from korapy import projects as projects_mod
 from korapy.tracker import NEEDS_DECISION
@@ -270,6 +270,79 @@ class ReleaseReviewedTest(unittest.TestCase):
         self.assertIsNone(store.claim_of("app", 7))
         following = store.claim("app", 7, "drive-host-1-20000-acme--app-7", HOST, now=NOW)
         self.assertEqual(following.epoch, made.epoch + 1)
+
+    def test_an_unverified_repo_is_skipped_with_the_claim_kept(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        out = io.StringIO()
+        released = drive.release_reviewed(
+            store,
+            claims={("app", 7): AGENT},
+            live_units=frozenset(),
+            now=NOW,
+            out=out,
+            sync_failed_repos=frozenset({"app"}),
+        )
+        self.assertEqual(released, {})
+        self.assertIn("app#7: sync failed, reviewer release skipped, claim kept", out.getvalue())
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
+
+    def test_a_budget_skipped_repo_names_the_spent_budget(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        out = io.StringIO()
+        released = drive.release_reviewed(
+            store,
+            claims={("app", 7): AGENT},
+            live_units=frozenset(),
+            now=NOW,
+            out=out,
+            sync_failed_repos=frozenset({"app"}),
+            budget_skipped_repos=frozenset({"app"}),
+        )
+        self.assertEqual(released, {})
+        self.assertIn(
+            "app#7: rest budget spent, reviewer release skipped, claim kept",
+            out.getvalue(),
+        )
+        self.assertNotIn("sync failed", out.getvalue())
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
+
+    def test_the_release_event_carries_the_reviewed_cause(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        events: list = []
+        out = io.StringIO()
+        released = drive.release_reviewed(
+            store,
+            claims={("app", 7): AGENT},
+            live_units=frozenset(),
+            now=NOW,
+            out=out,
+            events=events,
+        )
+        self.assertEqual(released, {("app", 7): AGENT})
+        self.assertEqual(
+            events,
+            [
+                {
+                    "event": "release",
+                    "at": NOW,
+                    "ticket": "app#7",
+                    "agent": made.agent,
+                    "cause": "reviewed",
+                }
+            ],
+        )
 
     def test_a_finished_reviewer_with_a_live_unit_is_kept(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -542,6 +615,88 @@ class RestartPassTest(unittest.TestCase):
         self.assertIn("app#7", out.getvalue())
         self.assertIn("restart", out.getvalue())
         self.assertEqual(drive.load_restarts(self.budget), {"app#7": [NOW]})
+
+    def test_a_repo_whose_sync_failed_is_refused_while_the_other_restarts(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 7)
+        up = FakeTracker([reading(repo="app", number=7, updated_at=NOW)])
+        down = FakeTracker([reading(repo="other", number=7, updated_at=OLD)])
+        down.changes_error = "connection refused"
+        by_repo = {"app": up, "other": down}
+        stop, launcher = FakeStop(), FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = stuck_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            **wants(self.policies, ("app", 7), ("other", 7)),
+            agent_states={},
+            stop_unit=stop,
+            restarter=launcher,
+            restarts_path=self.budget,
+            tracker_factory=lambda repo: by_repo[repo],
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(stop.calls, [("app", 7)])
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertEqual(launcher.calls[0][1:4], ("app", 7, "start"))
+        self.assertIn("other: sync failed, stuck handling refused, claim kept", out.getvalue())
+        held = store.claim_of("other", 7)
+        self.assertIsNotNone(held)
+        assert held is not None
+        self.assertEqual(held.agent, AGENT)
+
+    def test_a_spent_budget_names_the_budget_in_every_refusal_line(self):
+        from korapy import trackers
+
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 9)
+        budget = trackers.RestBudget(1)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app"])
+        fake = FakeTracker(
+            [
+                reading(repo="app", number=7, updated_at=NOW),
+                reading(repo="other", number=9, updated_at=NOW),
+            ]
+        )
+        stop, launcher = FakeStop(), FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = stuck_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            **wants(self.policies, ("app", 7), ("other", 9)),
+            stop_unit=stop,
+            restarter=launcher,
+            restarts_path=self.budget,
+            fake_tracker=fake,
+            rest_budget=budget,
+        )
+        # The budget ran out before any sync, so nothing synced and the
+        # pass reads as stalled, with every claim kept: no release, no
+        # restart, no launch, only refusal lines naming the spent budget.
+        self.assertEqual(code, 1)
+        self.assertEqual(stop.calls, [])
+        self.assertEqual(launcher.calls, [])
+        logged = out.getvalue()
+        self.assertIn("orphan recovery refused app: rest budget spent, claims kept", logged)
+        self.assertIn("orphan recovery refused other: rest budget spent, claims kept", logged)
+        self.assertIn("app: rest budget spent, stuck handling refused, claim kept", logged)
+        self.assertIn("other: rest budget spent, stuck handling refused, claim kept", logged)
+        self.assertIn("rest budget spent, row unverified", logged)
+        refused = err.getvalue()
+        self.assertIn("finished holder capture refused app: rest budget spent", refused)
+        self.assertIn("finished holder capture refused other: rest budget spent", refused)
+        self.assertNotIn("sync failed", logged)
+        self.assertNotIn("sync failed", refused)
+        self.assertIsNotNone(store.claim_of("app", 7))
+        self.assertIsNotNone(store.claim_of("other", 9))
 
     def test_a_stuck_research_worker_restarts_with_the_research_kind(self):
         store = board.open_store(self.db)
@@ -2048,7 +2203,7 @@ class GiveUpOrderTest(unittest.TestCase):
         self.assertEqual(comments[0][3], comments[1][3])
         self.assertIsNone(store.claim_of("app", 7))
 
-    def test_a_repo_the_factory_does_not_know_defers_give_up_and_keeps_the_claim(self):
+    def test_a_repo_the_factory_does_not_know_is_refused_and_keeps_the_claim(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -2073,8 +2228,8 @@ class GiveUpOrderTest(unittest.TestCase):
         )
         self.assertEqual(code, 3)
         self.assertIn("no tracker for this repo", err.getvalue())
-        self.assertIn("no tracker for this repo", out.getvalue())
-        self.assertIn("claim kept", out.getvalue())
+        self.assertIn("orphan recovery refused app: sync failed, claims kept", out.getvalue())
+        self.assertIn("app: sync failed, stuck handling refused, claim kept", out.getvalue())
         row, _ = store.item("app", 7, now=NOW)
         self.assertEqual(row.agent, AGENT)
 
@@ -2402,11 +2557,11 @@ class StuckDayCapTest(unittest.TestCase):
         with open(self.day, encoding="utf-8") as handle:
             return json.load(handle)["starts"]
 
-    def test_a_stuck_restart_spends_one_from_the_day_cap(self):
+    def test_a_stuck_restart_spends_nothing_from_the_day_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
-        drive.write_day_count(self.day, drive._day_string(NOW), 0)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), 0)
         stop, launcher = FakeStop(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
         code = stuck_pass(
@@ -2425,13 +2580,13 @@ class StuckDayCapTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stop.calls, [("app", 7)])
         self.assertEqual(len(launcher.calls), 1)
-        self.assertEqual(self.day_starts(), 1)
+        self.assertEqual(self.day_starts(), 0)
 
-    def test_a_stuck_restart_at_the_cap_is_left_held(self):
+    def test_a_stuck_restart_is_exempt_at_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
-        made = claimed(store, "app", 7)
-        drive.write_day_count(self.day, drive._day_string(NOW), 1)
+        claimed(store, "app", 7)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), 1)
         stop, launcher = FakeStop(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
         code = stuck_pass(
@@ -2447,22 +2602,18 @@ class StuckDayCapTest(unittest.TestCase):
             day_path=self.day,
             max_starts=1,
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(stop.calls, [])
-        self.assertEqual(launcher.calls, [])
-        self.assertIn("day cap", out.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(stop.calls, [("app", 7)])
+        self.assertEqual(len(launcher.calls), 1)
+        self.assertIn("restarted", out.getvalue())
+        self.assertNotIn("day cap", out.getvalue())
         self.assertEqual(self.day_starts(), 1)
-        self.assertEqual(drive.load_restarts(self.budget), {})
-        found = store.claim_of("app", 7)
-        self.assertIsNotNone(found)
-        assert found is not None
-        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
 
-    def test_a_fresh_start_fills_the_cap_so_the_stuck_row_is_left_held(self):
+    def test_a_fresh_start_fills_the_cap_while_the_stuck_row_restarts(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 9, "open")])
         self.addCleanup(store.close)
-        made = claimed(store, "app", 9, agent="drive-host-1-16000-acme--app-9")
-        drive.write_day_count(self.day, drive._day_string(NOW), 0)
+        claimed(store, "app", 9, agent="drive-host-1-16000-acme--app-9")
+        drive.write_day_count(self.day, drivestate._day_string(NOW), 0)
         fake = FakeTracker([reading(repo="app", number=7, updated_at=19000.0)])
         stop, launcher, restarter = FakeStop(), FakeLauncher(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
@@ -2482,24 +2633,20 @@ class StuckDayCapTest(unittest.TestCase):
             day_path=self.day,
             max_starts=1,
         )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertEqual(len(launcher.calls), 1)
         self.assertEqual(launcher.calls[0][1:4], ("app", 7, "start"))
-        self.assertEqual(restarter.calls, [])
-        self.assertEqual(stop.calls, [])
-        self.assertIn("day cap", out.getvalue())
+        self.assertEqual(len(restarter.calls), 1)
+        self.assertEqual(stop.calls, [("app", 9)])
+        self.assertNotIn("day cap", out.getvalue())
         self.assertEqual(self.day_starts(), 1)
-        found = store.claim_of("app", 9)
-        self.assertIsNotNone(found)
-        assert found is not None
-        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
 
     def test_a_give_up_past_the_restart_budget_still_releases_at_the_cap(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
         drive.save_restarts(self.budget, {"app#7": [NOW - 100.0, NOW - 200.0, NOW - 300.0]})
-        drive.write_day_count(self.day, drive._day_string(NOW), 1)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), 1)
         fake = FakeTracker([reading(repo="app", number=7, updated_at=19000.0)])
         stop, restarter = FakeStop(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
@@ -2527,12 +2674,12 @@ class StuckDayCapTest(unittest.TestCase):
         self.assertIsNone(store.claim_of("app", 7))
         self.assertEqual(self.day_starts(), 1)
 
-    def test_one_free_slot_restarts_the_first_row_and_caps_the_second(self):
+    def test_two_stuck_rows_restart_without_spending_the_cap(self):
         store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
         claimed(store, "app", 8, agent="drive-host-1-16000-acme--app-8")
-        drive.write_day_count(self.day, drive._day_string(NOW), 0)
+        drive.write_day_count(self.day, drivestate._day_string(NOW), 0)
         stop, restarter = FakeStop(), FakeLauncher()
         out, err = io.StringIO(), io.StringIO()
         code = stuck_pass(
@@ -2548,12 +2695,11 @@ class StuckDayCapTest(unittest.TestCase):
             day_path=self.day,
             max_starts=1,
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(stop.calls, [("app", 7)])
-        self.assertEqual(len(restarter.calls), 1)
-        self.assertEqual(restarter.calls[0][1:4], ("app", 7, "start"))
-        self.assertIn("day cap", out.getvalue())
-        self.assertEqual(self.day_starts(), 1)
+        self.assertEqual(code, 0)
+        self.assertEqual(stop.calls, [("app", 7), ("app", 8)])
+        self.assertEqual(len(restarter.calls), 2)
+        self.assertNotIn("day cap", out.getvalue())
+        self.assertEqual(self.day_starts(), 0)
 
 
 class HubEpochStuckTest(unittest.TestCase):
@@ -2836,11 +2982,71 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertEqual(stop.calls, [])
         self.assertEqual(launcher.calls, [])
         self.assertIn("app#7", text)
-        self.assertIn("held for a human", text)
+        self.assertIn("held for the maintainer", text)
         self.assertIn("not restarted", text)
         self.assertIn("claim released", text)
         self.assertIsNone(store.claim_of("app", 7))
         self.assertEqual(drive.load_restarts(self.budget), {})
+
+    def test_the_stuck_eligibility_release_carries_the_stuck_cause(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        events: list = []
+        (restarted, capped), text, _, stop, launcher = self.sweep(
+            store,
+            read_labels=lambda kind, repo, number: ["hold"],
+            events=events,
+        )
+        self.assertEqual((restarted, capped), (0, False))
+        self.assertIn("claim released", text)
+        self.assertIsNone(store.claim_of("app", 7))
+        self.assertEqual(
+            events,
+            [
+                {
+                    "event": "release",
+                    "at": NOW,
+                    "ticket": "app#7",
+                    "agent": made.agent,
+                    "cause": "stuck",
+                }
+            ],
+        )
+
+    def test_a_project_hold_label_is_released_never_restarted(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        (restarted, capped), text, _, stop, launcher = self.sweep(
+            store,
+            read_labels=lambda kind, repo, number: ["paused"],
+            hold_labels={"blue": "paused"},
+        )
+        self.assertEqual((restarted, capped), (0, False))
+        self.assertEqual(stop.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("app#7 carries paused", text)
+        self.assertIn("not restarted", text)
+        self.assertIn("claim released", text)
+        self.assertIsNone(store.claim_of("app", 7))
+
+    def test_a_disagreeing_project_keeps_its_claim_never_restarted(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        (restarted, capped), text, _, stop, launcher = self.sweep(
+            store,
+            read_labels=lambda kind, repo, number: [],
+            hold_disagreements={"blue": ["paused", "stopped"]},
+        )
+        self.assertEqual((restarted, capped), (0, False))
+        self.assertEqual(stop.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("app#7", text)
+        self.assertIn("conflicting", text)
+        self.assertIn("left held", text)
+        self.assertIsNotNone(store.claim_of("app", 7))
 
     def test_every_refusal_branch_is_greppable_as_not_restarted(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -2980,7 +3186,7 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertIsNone(store.claim_of("app", 7))
         self.assertEqual(drive.load_restarts(self.budget), {})
 
-    def test_a_ticket_waiting_on_a_human_is_released_never_restarted(self):
+    def test_a_ticket_waiting_on_the_maintainer_is_released_never_restarted(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         claimed(store, "app", 7)
@@ -2991,7 +3197,7 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertEqual(stop.calls, [])
         self.assertEqual(launcher.calls, [])
         self.assertIn("app#7", text)
-        self.assertIn("waiting on a human", text)
+        self.assertIn("waiting on the maintainer", text)
         self.assertIn("not restarted", text)
         self.assertIn("claim released", text)
         self.assertIsNone(store.claim_of("app", 7))
@@ -3014,6 +3220,31 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertIn("app#7", text)
         self.assertIn("restarted", text)
         self.assertIn("korapy stop", text)
+
+    def test_an_unverified_repo_is_refused_with_the_claim_kept(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        (restarted, _capped), text, _, stop, launcher = self.sweep(
+            store, sync_failed_repos=frozenset({"app"})
+        )
+        self.assertEqual(restarted, 0)
+        self.assertEqual(stop.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("app: sync failed, stuck handling refused, claim kept", text)
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual((found.agent, found.epoch), (made.agent, made.epoch))
+
+    def test_a_failed_repo_with_rows_but_no_claims_stays_silent(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        (restarted, capped), text, _err, _stop, _launcher = self.sweep(
+            store, sync_failed_repos=frozenset({"app"})
+        )
+        self.assertEqual((restarted, capped), (0, False))
+        self.assertNotIn("sync failed", text)
 
     def test_unreadable_labels_keep_the_claim_without_a_restart(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -3075,7 +3306,7 @@ class RestartEligibilityTest(unittest.TestCase):
         reason, keep = refusal
         self.assertFalse(keep)
         self.assertIn("app#7", reason)
-        self.assertIn("held for a human", reason)
+        self.assertIn("held for the maintainer", reason)
         self.assertIn("not restarted", reason)
 
     def test_an_externally_owned_row_is_released_never_restarted(self):
@@ -3167,7 +3398,7 @@ class RestartEligibilityTest(unittest.TestCase):
         self.assertEqual(stop.calls, [])
         self.assertEqual(launcher.calls, [])
         self.assertIn("app#7", text)
-        self.assertIn("held for a human", text)
+        self.assertIn("held for the maintainer", text)
         self.assertIn("claim released", text)
         self.assertNotIn("gave up", text)
         self.assertNotIn(NEEDS_DECISION, text)
@@ -3349,7 +3580,7 @@ class BasicInFlightTest(unittest.TestCase):
             restarts_path=self.budget,
         )
         self.assertEqual(code, 0)
-        self.assertIn("held for a human", out.getvalue())
+        self.assertIn("held for the maintainer", out.getvalue())
         self.assertIn("not restarted", out.getvalue())
         self.assertIn("live unit", out.getvalue())
         self.assertIn("claim kept", out.getvalue())
@@ -3381,7 +3612,7 @@ class BasicInFlightTest(unittest.TestCase):
             restarts_path=self.budget,
         )
         self.assertEqual(code, 0)
-        self.assertIn("held for a human", out.getvalue())
+        self.assertIn("held for the maintainer", out.getvalue())
         self.assertIn("not restarted", out.getvalue())
         self.assertIn("claim released", out.getvalue())
         self.assertEqual(stop.calls, [])

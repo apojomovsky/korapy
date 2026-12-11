@@ -1,0 +1,40 @@
+host-1  data as of 19:42:16, 3 s ago                                                  ● Loop running, next pass in 3 min
+◆ 7 things need you (2 running, 1 waiting, 1 held).
+▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
+pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1 │ merged 1 │ 4 of 50 starts today
+┌─ Needs you (7) ─┬────────────┬───────────────────────────────────────────────┬───────┬───────────────────────────────┐
+│ KIND            │ REF        │ TITLE                                         │   AGE │ NEXT STEP                     │
+├─────────────────┴────────────┴───────────────────────────────────────────────┴───────┴───────────────────────────────┤
+│ ◆ Decision        repo-a#38    Choose a cache layout                               ·   Answer on the ticket.         │
+│ ✕ Agent lost      repo-a#41    Sync the board twice                              16m   Resume it, or release the cl… │
+│ ✕ Agent failed    repo-a#40    Land the dashboard fix                             5m   Fix the cause and resume, or… │
+│ ▲ Stuck           repo-a#44    Board says review, no pull open                   30h   Open the ticket's timeline f… │
+│ ✕ CI failed       repo-b#5     Ship the quota tile                               50m   Fix the failing checks, then… │
+│ ‖ Limit blocked   repo-a#41    Sync the board twice                                ·   Free the limit or wait for t… │
+│ ▲ Doctor          deps:exam…   deps:example-tool                                   ·   install example-tool, then r… │
+│ why In 'queued' for 30 h; tickets usually leave 'queued' in under 24 h.  do Open the ticket's timeline for the caus… │
+├─ Running now (4) ─────┬──────────┬─────────────────────┬───────┬─ Limits ─────┬───────────────────────────┬──────────┤
+│ STATUS    ┏ ▲ Stuck repo-a#44  [Summary] Log Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓│ NOTE     │
+├───────────┃Stuck repo-a#44                                                                               ┃┴──────────┤
+│ ✕ lost    ┃Why: In 'queued' for 30 h; tickets usually leave 'queued' in under 24 h.                      ┃  weekly   │
+│ ● running ┃Do: Open the ticket's timeline for the cause.                                                 ┃  daily    │
+│ ● running ┃Ticket URL: https://example.com/repo-a/44                                                     ┃ The tick… │
+│ ✕ failed  ┃Dashboard: http://127.0.0.1:8420/#/t/repo-a/44                                                ┃           │
+│           ┃                                                                                              ┃           │
+│           ┗ Enter choose  y yank  Esc back  q close  ? help━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛.          │
+└─ ○ 1 ended, za to unfold  +1 more ─────────────────────────────┴─────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+q quit Tab panes a agents j/k move Enter details y yank / search : command ? help

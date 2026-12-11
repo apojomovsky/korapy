@@ -26,7 +26,7 @@ def _coord_snapshot():
 
 
 def _coord_human_prs():
-    """PRs waiting on a human, for `brief`; none until a project supplies them."""
+    """PRs waiting on the maintainer, for `brief`; none until a project supplies them."""
     return []
 
 
@@ -322,6 +322,31 @@ def cmd_coord(args: argparse.Namespace) -> int:
             return NO
         print(f"acked {row['id']}")
         return OK
+    if verb == "wake":
+        from korapy import settings, wake
+
+        if not args.check:
+            _err("coord wake needs --check")
+            return USAGE
+        try:
+            resolved = settings.load()
+        except settings.SettingsError as err:
+            _err(str(err))
+            return USAGE
+        try:
+            code, verdict, _ = wake.run_check(root, resolved=resolved, launch_fn=None)
+        except settings.SettingsError as err:
+            _err(str(err))
+            return USAGE
+        if verdict["state"] == wake.AWAKE:
+            details = "; ".join(
+                trigger.get("detail") or trigger.get("kind")
+                for trigger in verdict.get("triggers", [])
+            )
+            print(f"wake: {details}")
+            return OK
+        print(f"nothing to judge ({verdict.get('reason')})")
+        return NO
     _err(f"unknown coord verb {verb!r}")
     return USAGE
 
@@ -351,7 +376,7 @@ def add_parser(sub) -> None:
     )
     p.add_argument("--generation", type=int, required=True, help="generation from acquire/takeover")
     p = verbs.add_parser(
-        "takeover", parents=[project], help="take a live lease (a human confirms first)"
+        "takeover", parents=[project], help="take a live lease (the maintainer confirms first)"
     )
     p.add_argument("--force", action="store_true", help="required confirmation flag")
     p.add_argument("--holder", default=None, help="holder id (default <runtime>:<pid>)")
@@ -392,4 +417,6 @@ def add_parser(sub) -> None:
     p.add_argument("--timeout", default=None, help="rejected: timeouts belong to coord wait")
     p = verbs.add_parser("ack", parents=[project], help="resolve one coordinator event")
     p.add_argument("event_id", help="event id from wait")
+    p = verbs.add_parser("wake", parents=[project], help="the cheap periodic check")
+    p.add_argument("--check", action="store_true", help="read local state and decide")
     coord.set_defaults(func=cmd_coord)

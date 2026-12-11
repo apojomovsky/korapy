@@ -38,7 +38,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from korapy import accounts, board
+from korapy import accounts, board, tracker
 
 #: The request kinds a policy may return (section 2 of `04-dispatch-loop.md`).
 #: `research` starts a research ticket with the research worker prompt;
@@ -94,8 +94,10 @@ class TicketRow:
 
     repo: str
     number: int
-    title: str = ""
-    labels: tuple = ()
+    # Odd tracker data reads as empty (tested in `OddDataTest`): readers
+    # normalize both with an `isinstance` check, never a guess.
+    title: str | None = ""
+    labels: tuple | None = ()
     priority: str = ""
     state: str = "open"
     agent: str = ""
@@ -223,6 +225,72 @@ def area_hold(candidate: TicketRow, rows, *, prefix: str, hold_until_merged: boo
     return None
 
 
+def area_limit(area: tuple, *, cap: int = 1, caps=None, prefix: str = "") -> int:
+    """The worker limit for one candidate area path. Pure.
+
+    `area` is one path from `area_paths` (for example `("ci", "suite")`);
+    `cap` is the project default and `caps` maps full area labels (for
+    example `"area:ci"`) to per-area overrides. The longest override
+    that equals or prefixes the area wins, so a parent override covers
+    its children unless a child overrides it; with no match the
+    default wins. An empty prefix reads the default: without the lock
+    there are no limits to resolve.
+    """
+    if not prefix:
+        return cap
+    best = None
+    for label, limit in (caps or {}).items():
+        paths = area_paths([label], prefix=prefix)
+        if not paths:
+            continue
+        override = paths[0]
+        if len(override) <= len(area) and tuple(area[: len(override)]) == override:
+            if best is None or len(override) > len(best[0]):
+                best = (override, limit)
+    if best is None:
+        return cap
+    return best[1]
+
+
+def drain_block(candidate_areas, candidate_priority, waiters):
+    """The drain hit for a start candidate, else None. Pure.
+
+    `candidate_areas` are the candidate's paths from `area_paths` and
+    `waiters` are `(areas, priority, ref)` triples for the tickets
+    already refused on their area limit this pass. A waiter with a
+    strictly higher priority rank drains a candidate whose area
+    overlaps the waiter's: the loop starts no lower-priority ticket
+    while the higher one waits. `priority:urgent` never participates
+    on either side: urgent tickets stay the maintainers' own. Equal
+    ranks never drain. Returns `(area, waiter ref, waiter priority)`
+    for the highest-ranked overlapping waiter, naming the candidate's
+    overlapping area; ties keep the earliest waiter.
+    """
+    if candidate_priority == "urgent":
+        return None
+    rank = tracker.priority_rank(candidate_priority)
+    best = None
+    for waiter_areas, waiter_priority, waiter_ref in waiters or ():
+        if waiter_priority == "urgent":
+            continue
+        waiter_rank = tracker.priority_rank(waiter_priority)
+        if waiter_rank <= rank:
+            continue
+        for candidate_area in candidate_areas or ():
+            for waiter_area in waiter_areas or ():
+                if _areas_overlap(candidate_area, waiter_area):
+                    if best is None or waiter_rank > best[0]:
+                        best = (
+                            waiter_rank,
+                            ":".join(candidate_area),
+                            waiter_ref,
+                            waiter_priority,
+                        )
+    if best is None:
+        return None
+    return (best[1], best[2], best[3])
+
+
 @dataclass(frozen=True)
 class StartRequest:
     """One ticket the policy wants worked on, with its dispatch kind.
@@ -266,7 +334,7 @@ def row_from_item(
         number=item.number,
         title=item.title,
         labels=tuple(item.labels or ()),
-        priority=board.effective_priority(item.priority, item.extra),
+        priority=tracker.priority_class(list(item.labels or ()), item.priority, item.extra),
         state=item.state,
         agent=item.agent,
         status=item.status,
@@ -501,21 +569,21 @@ def _load_file(path: str, *, entry: str, project: str, base: str | None = None) 
     return module, os.path.abspath(path)
 
 
-def _accepts_ready(func: Callable[..., Any]) -> bool:
-    """Whether the policy entry declares a `ready` keyword. Pure.
+def _accepts(func: Callable[..., Any], name: str) -> bool:
+    """Whether the policy entry declares the `name` keyword. Pure.
 
     Policies keep the `(rows, *, now)` contract: only an entry that
-    declares `ready` (like `korapy.policies:basic`) receives the
-    project's resolved `board.ready` label, so existing custom policies
-    keep working and never see the value. An entry declaring `**kwargs`
-    accepts it the same way. An unsignaturable entry reads as not
-    accepting, so it is called as before.
+    declares the keyword (like `korapy.policies:basic` declares `ready`
+    and `hold_label`) receives the resolved value, so existing custom
+    policies keep working and never see it. An entry declaring
+    `**kwargs` accepts it the same way. An unsignaturable entry reads
+    as not accepting, so it is called as before.
     """
     try:
         params = inspect.signature(func).parameters
     except (TypeError, ValueError):
         return False
-    if "ready" in params and params["ready"].kind in (
+    if name in params and params[name].kind in (
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
         inspect.Parameter.VAR_KEYWORD,
@@ -535,6 +603,9 @@ class LoadedPolicy:
     module reports none), so a shadowed name shows which copy won.
     `ready` carries the project's resolved `board.ready` label and
     reaches only entries that declare it; the rest run as before.
+    `hold_label` carries the resolved `board.hold_label`, or None when
+    the caller resolved nothing: it reaches only entries that declare
+    it, and None never reaches an entry (the policy default applies).
     """
 
     project: str
@@ -543,13 +614,20 @@ class LoadedPolicy:
     source: str | None = None
 
     def eligible(
-        self, rows: Sequence[TicketRow], *, now: float, ready: str = ""
+        self,
+        rows: Sequence[TicketRow],
+        *,
+        now: float,
+        ready: str = "",
+        hold_label: str | None = None,
     ) -> list[StartRequest]:
         try:
-            if _accepts_ready(self.func):
-                found = self.func(list(rows), now=now, ready=ready)
-            else:
-                found = self.func(list(rows), now=now)
+            kwargs: dict[str, Any] = {}
+            if _accepts(self.func, "ready"):
+                kwargs["ready"] = ready
+            if hold_label is not None and _accepts(self.func, "hold_label"):
+                kwargs["hold_label"] = hold_label
+            found = self.func(list(rows), now=now, **kwargs)
         except EligibilityError as err:
             raise EligibilityError(
                 f"project {self.project}: eligibility {self.entry!r} failed: {err}"
@@ -659,6 +737,7 @@ def for_project(
     pulls_by_key: Mapping[tuple[str, int], tuple | None] | None = None,
     pulls_errors: Mapping[tuple[str, int], str] | None = None,
     ready: str = "",
+    hold_label: str | None = None,
 ) -> Outcome:
     """One project's ordered requests over these store items.
 
@@ -668,9 +747,11 @@ def for_project(
     maps (repo, number) to the first error that read reported, so the
     rows carry the cause with them. `ready` is the project's resolved
     `board.ready` label, forwarded only to entries that declare it.
-    Raises EligibilityError (exit 4, naming the project and the entry)
-    when the entry does not load or the answer is invalid. Blocks only
-    this project: the caller moves on to the next one.
+    `hold_label` is the resolved `board.hold_label`, or None when the
+    caller resolved nothing, forwarded only to entries that declare
+    it. Raises EligibilityError (exit 4, naming the project and the
+    entry) when the entry does not load or the answer is invalid.
+    Blocks only this project: the caller moves on to the next one.
     """
     if not project.eligibility:
         return Outcome([], no_entry_line(project.name))
@@ -680,6 +761,7 @@ def for_project(
             rows_from_items(items, pulls_by_key=pulls_by_key, pulls_errors=pulls_errors),
             now=now,
             ready=ready,
+            hold_label=hold_label,
         ),
         None,
     )

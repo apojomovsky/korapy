@@ -1,10 +1,10 @@
 """Built-in role prompts, their overrides, and ejection.
 
-Each role (worker, reviewer, triage, research) has a built-in template
-packaged under ``korapy/prompts/``. Placeholders are ``{name}``; the
-allowed set is fixed, and a literal brace is written ``{{`` / ``}}``.
-Rendering is strict: an unknown placeholder, or a known one with no
-value, is a ``PromptsError``.
+Each role (worker, reviewer, triage, research, coordinator) has a
+built-in template packaged under ``korapy/prompts/``. Placeholders
+are ``{name}``; the allowed set is fixed, and a literal brace is
+written ``{{`` / ``}}``. Rendering is strict: an unknown
+placeholder, or a known one with no value, is a ``PromptsError``.
 
 An override replaces the built-in for one role. The first that exists
 wins: the ``prompts.<role>`` setting (a path, relative to the ops root),
@@ -26,7 +26,7 @@ from typing import NamedTuple
 from korapy import paths, settings
 
 #: The roles with a built-in template. Anything else is a PromptsError.
-ROLES = ("worker", "reviewer", "triage", "research")
+ROLES = ("worker", "reviewer", "triage", "research", "coordinator")
 
 #: The role a launch without `--role` runs as, and the role resume and
 #: tail assume unless told otherwise. One name, one place: session
@@ -40,6 +40,7 @@ ALLOWED = frozenset(
         "title",
         "branch",
         "worktree",
+        "scratch",
         "checks.test",
         "overlay",
         "project_agents_md",
@@ -113,6 +114,12 @@ settings.register(
     str,
     "",
     "override file for the research prompt (relative to the ops root)",
+)
+settings.register(
+    "prompts.coordinator",
+    str,
+    "",
+    "override file for the coordinator prompt (relative to the ops root)",
 )
 
 
@@ -421,6 +428,17 @@ def _legacy_role(ticket, *, on_error="strict"):
     return role
 
 
+def legacy_role_strict(ticket):
+    """The role a legacy ticket root was launched with, or raise.
+
+    The strict read of the one role record: a missing record reads as
+    worker, while a damaged record raises a usage error. The peek's
+    live-session pick uses this, so it agrees with `newest_session`
+    on which legacy dir belongs to which role.
+    """
+    return _legacy_role(ticket, on_error="strict")
+
+
 def _role_leaves(ticket):
     """`[Session]` for each generation dir holding a session, oldest first."""
     try:
@@ -466,7 +484,10 @@ def newest_session(repo, number, role=None, env=None, root=None):
     recorded role, checked strictly, but only when the legacy dir is
     the selected leaf: an unreadable or unknown role record next to a
     healthy role leaf does not block that leaf. On the legacy dir the
-    record is a usage error.
+    record is a usage error. The peek intentionally does not use this:
+    it follows the most recently written activity file instead (see
+    `peek._live_session`), so a resumed run writing outside the newest
+    generation still reads live.
     """
     want = str(role or "") or DEFAULT_ROLE
     ticket = paths.ticket_session_dir(repo, number, env=env, root=root)
@@ -482,6 +503,6 @@ def newest_session(repo, number, role=None, env=None, root=None):
         return best.path
     if not legacy:
         return None
-    if _legacy_role(ticket, on_error="strict") != want:
+    if legacy_role_strict(ticket) != want:
         return None
     return ticket

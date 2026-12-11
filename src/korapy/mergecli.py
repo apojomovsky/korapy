@@ -68,7 +68,9 @@ def _production_forge(budget_s=None):
     """The live forge over the production `gh` runner, waiting out resets.
 
     Merges are forge actions: they draw the agent class, spending the
-    reserve the loop's own reads stop at.
+    reserve the loop's own reads stop at. The call log tag is `merge`,
+    apart from the drive loop's own `drive`, so `gh-calls` attributes
+    the verb's merges on their own.
     """
     from korapy.github import forge as ghforge
     from korapy.github import gh
@@ -76,13 +78,17 @@ def _production_forge(budget_s=None):
     if budget_s is None:
         return ghforge.GithubForge(
             lambda args, **kwargs: gh.paced_run_with_reset_wait(
-                args, priority=gh.AGENT_PRIORITY, **kwargs
-            )
+                args, caller="merge", priority=gh.AGENT_PRIORITY, **kwargs
+            ),
+            caller="merge",
+            priority=gh.AGENT_PRIORITY,
         )
     return ghforge.GithubForge(
         lambda args, **kwargs: gh.paced_run_with_reset_wait(
-            args, budget_s=budget_s, priority=gh.AGENT_PRIORITY, **kwargs
-        )
+            args, budget_s=budget_s, caller="merge", priority=gh.AGENT_PRIORITY, **kwargs
+        ),
+        caller="merge",
+        priority=gh.AGENT_PRIORITY,
     )
 
 

@@ -183,7 +183,8 @@ def check_row(setup: MergeSetup) -> MergeRow:
 
     Never fails: a missing driver only falls back to the line merge,
     and a missing rerere or routing only loses automatic resolutions,
-    so every gap warns naming `make setup-hooks`.
+    so every gap warns; routing gaps name the version-control restore
+    first, every fix runs `make setup-hooks`.
     """
     gaps = problems(setup)
     if not gaps:
@@ -196,7 +197,10 @@ def check_row(setup: MergeSetup) -> MergeRow:
     missing = missing_routes(setup.attributes_text)
     misordered = misordered_routes(setup.attributes_text)
     if setup.attributes_text is None:
-        fix = "restore .gitattributes from version control, then run `make setup-hooks`"
+        fix = (
+            "run `git checkout -- :/.gitattributes` to restore the routing,"
+            " then run `make setup-hooks`"
+        )
     elif missing or misordered:
         fix = (
             "restore the .gitattributes routing lines from version control"

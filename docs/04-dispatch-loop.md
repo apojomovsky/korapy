@@ -125,7 +125,11 @@ arguments, including `now`. That keeps project policy testable with
 plain rows and keeps every side effect behind korapy's seams. A policy
 that declares a `ready` keyword additionally receives the project's
 resolved `board.ready` label; one that does not keeps the
-`(rows, *, now)` contract and never sees it.
+`(rows, *, now)` contract and never sees it. A policy that declares a
+`hold_label` keyword additionally receives the project's resolved
+`board.hold_label`, so the policy holds the same label the gate
+refuses; one that does not keeps selecting on the default hold label
+and never sees the setting.
 
 Keep requesting the in-flight tickets the project still wants,
 claimed or not. The stuck sweep restarts only tickets some project
@@ -158,11 +162,12 @@ pass exits 4. `korapy doctor` reports the import failures in its
 `drive-projects` row.
 
 Ready-made policy: most projects need no policy code. The
-`korapy.policies` module ships `basic(rows, *, now, ready="")`, which a
+`korapy.policies` module ships
+`basic(rows, *, now, ready="", hold_label="hold")`, which a
 registration names as `eligibility = "korapy.policies:basic"`. It
 returns one `start` request per ticket that is open, not external,
-unheld (no `hold`, `needs-decision`, `needs-hardware`, or
-`needs-triage` label, and no standalone `HOLD` word in the title),
+unheld (no resolved hold-label, `needs-decision`, `needs-hardware`,
+or `needs-triage` label, and no standalone `HOLD` word in the title),
 carrying no `blocked` label, not already `researched`, and with no
 linked pull merged since the claim
 start (by merge time, falling back to the last-update time when the
@@ -172,7 +177,11 @@ ticket whose work landed during its claim stays withdrawn so no new
 round starts on landed work. When `ready` is non-empty (the drive
 passes the project's resolved `board.ready`), only rows carrying that
 label select, so a project that opts into `board.ready` dispatches
-only labelled tickets; an empty `ready` selects as before. An open linked pull never withdraws a
+only labelled tickets; an empty `ready` selects as before. The drive
+passes each project's resolved `board.hold_label` as `hold_label`, so
+the policy holds the same label the gate refuses for that project; a
+project without its own label reads the shared hold label fact. An
+open linked pull never withdraws a
 row here: the gate already refuses the fresh start while the pull is
 open, routes a finished worker's claim to a reviewer takeover, and
 grades an approving record as merge-ready, so selecting keeps the row
@@ -247,11 +256,15 @@ tickets some project wants and the gate could still decide trigger a
 listing (open, unheld or managed-held rows in a repository the pass
 drives; anything else never fetches, and with none to check the
 tracker is never contacted). The closed-pull listing only covers
-pulls updated since the oldest live claim start on the repository,
-stopping at the first older page, so a long pull history costs a
-bounded number of calls; a repository with no live claim lists no
-closed pulls at all, and an unclaimed ticket's merged link stays
-invisible there until something on the repository is claimed again.
+pulls updated since the older of the oldest live claim start on the
+repository and the horizon behind the pass (30 days, never more
+than 365 days back), or since that horizon when nothing on the
+repository is claimed, stopping at the first older page, so a long
+pull history costs a bounded number of calls while a merge newer
+than a live claim lists, except merges older than the hard maximum;
+an unclaimed ticket whose pull
+merged recently still lists that merge instead of starting a fresh
+round on landed work.
 Each row also carries its pull times from that one listing (the merge
 time, falling back to the last-update time when the listing carries
 no merge time) and its claim start from the store, so the policy and
@@ -280,9 +293,10 @@ Each pass builds one candidate list: every project's requests
 annotated with board facts (priority, `tracker_updated_at` for wait
 time, current agent and unit liveness). Global order is:
 
-1. Required-kind first: `resume` and `fix` for already-claimed tickets
-   before new `start` claims, so in-flight work is not starved by new
-   tickets.
+1. Required-kind first: `resume`, `fix` and `review` for already-claimed
+   tickets before new `start` (and `research`) claims, so in-flight work
+   is not starved by new tickets. A review gates on the finished worker
+   behind it, so it carries in-flight work like a resume does.
 2. Then priority rank from the board `priority` field, higher first.
 3. Then longest waiting (`tracker_updated_at` oldest first).
 4. Then `(project, repo, number)` for determinism.
@@ -292,6 +306,15 @@ total full, a project below its floor is still admitted (`admission`
 section: the floor rule), which is the whole fairness mechanism. No
 second balancer is added. One pass starts at most one agent per ticket
 and re-reads live state before every start, never a cached count.
+Before any fresh start, the pass holds back the
+`admission.reserve_for_resumes` (default in [`configuration.md`](configuration.md))
+slots, plus their matching memory, for in-flight work: a fresh start
+that would otherwise proceed is refused while a resume, fix or review
+is skipped only on capacity, and the refusal names the waiting ticket,
+so the coordinator reads it as waiting, not failure. Merges need no
+agent slot and run even when admission is full: the auto-merge step
+attempts its one candidate after the launches, whatever the gates
+decided.
 
 Per-candidate gate order, cheapest first:
 
@@ -315,8 +338,9 @@ Per-candidate gate order, cheapest first:
    never stopped by this verdict. A pull merged before the claim
    start reads as landed-before-this-round, so a reopened ticket
    picked up again keeps its round; a ticket with no claim withdraws
-   on any listed merged link (a repository with no live claim lists
-   no closed pulls, so the link stays invisible there). A pull closed
+   on any listed merged link (only a merge older than the hard
+   maximum, 365 days, stays unlisted to bound the listing cost).
+   A pull closed
    without merging is not merged: the ticket still needs its round.
 2. Claim routing by request kind against the row's live holder.
    `resume`, `fix`, `review` and stuck restarts are classified here,
@@ -333,7 +357,17 @@ Per-candidate gate order, cheapest first:
      (section 5). The finished worker keeps its claim until the
      reviewer takes it over, so there is never a window where the
      row is unclaimed and a fresh worker could start on finished
-     work. Foreign holders never take over.
+     work. Foreign holders never take over. A finished worker whose
+     newest entry ended `failed` or `timed-out` never takes over:
+     the row diverts to a worker `resume` with the failure named,
+     bounded by `drive.worker_resume_max` resumes (default in [`configuration.md`](configuration.md)) spaced
+     `drive.worker_resume_backoff_s` (default in [`configuration.md`](configuration.md)) apart; a resume inside the
+     backoff window skips with code `worker-retry` naming its next
+     try, and a spent budget still gates as `resume` so the claiming
+     pass holds the row for the maintainer. The resume journals the ticket
+     worktree's uncommitted state (file and line counts) first, never
+     resets or cleans the tree, and tells the worker to commit what
+     is there before any new work.
    - Claimed row plus `resume`, `fix` or restart: proceed only when
      the holder is a managed agent, meaning an id this loop minted
      (recognized by its `drive-` prefix; every other reader still
@@ -393,49 +427,79 @@ Per-candidate gate order, cheapest first:
    "unreadable"), and so does a repository past the
    `drive.pulls_max_calls` setting (default in [`configuration.md`](configuration.md))
    cap (skip, record "pulls lookup limited").
+   A candidate whose worktree a live unit of another launcher
+   already holds skips as held by a foreign launcher, naming the
+   unit, instead of a fresh start: the pass reads every user service
+   unit's working directory once, so a launcher no registry knows still
+   blocks a conflicting start, while our own live units keep their
+   existing verdicts. The same check runs inside the launch and
+   resume paths, so a held worktree refuses with exit 2 even when
+   the pass did not see it.
    A `fix`, `resume`, or takeover `review` on a claimed row reads the same row pulls:
    unreadable pulls refuse it with the cause named, and a hold label
    on a linked pull hold-skips it. `--plan` builds rows with no pulls
    and reads the board's recorded Status verdict instead: a card the
    sync shows in review at last sync still refuses the fresh start,
-   with no new GitHub calls. The summary line counts the listing calls
+   with no new GitHub calls. The other way round, an unclaimed ticket
+   with an open linked pull still prints `start` in plan output: the
+   plan never lists pulls, so only the claiming pass refuses it. The
+   summary line counts the listing calls
    (`pulls calls`), so a regression is visible at once.
-4. Area lock: one lane per label path. A project opts in with the
+4. Area limit: a per-area worker cap with priority drain. A project opts in with the
    `drive.area_prefix` setting (default in [`configuration.md`](configuration.md)).
    Empty means off: a label with the prefix names an area path split
    on `:`, so `area:ci:suite` is the child of `area:ci`. Two areas
    overlap when their paths are equal or one is a strict prefix of
    the other, never siblings. The check refuses `start` only (a
    `fix` or `resume` reclassified as a fresh start counts as one)
-   when another ticket in the same project's driven set holds an
-   overlapping area: a live claim (managed or foreign) holds, as
-   does an open linked pull while `drive.area_hold_until_merged`
-   (default in [`configuration.md`](configuration.md)) keeps the lock
+   when the overlapping holders in the same project's driven set
+   reach the area's limit. `drive.area_cap`
+   (default in [`configuration.md`](configuration.md)) sets the
+   default workers per area, and `drive.area_caps`
+   (default in [`configuration.md`](configuration.md)) overrides it
+   for named areas (for example `"area:ci" = 1` while the default is
+   2, so the crowded lane stays serial while roomier areas run two);
+   the longest override that equals or prefixes the area wins.
+   A live claim (managed or foreign) holds, as does an open linked
+   pull while `drive.area_hold_until_merged`
+   (default in [`configuration.md`](configuration.md)) keeps the limit
    held through review, and unreadable pulls hold too, failing
    closed, unless `drive.area_fail_open`
    (default in [`configuration.md`](configuration.md)) reads
    claim-held areas only during a known outage. `resume`, `fix` and `review` on a
    claimed row bypass it, as does `research`, and an empty prefix
-   disables it. A ticket with no area label always passes. The
-   reason names the ticket, the area and the holder, and every
-   refusal lands one `area` count in the journal's
-   skipped-by-reason, so the `snapshot` drive section measures the
-   serialization cost. The claiming loop re-runs the lock for each
-   proceeding start immediately before its fresh claim (before any
-   hub grant), with the tickets this pass already claimed added as
-   synthetic holders: two tickets in overlapping areas never both
-   start in one pass, and a refused second start burns no hub
-   grant. A claim-held area releases when the claim releases; a
-   pull-held area releases when no open linked pull on another
-   ticket holds it anymore (merged or closed). A ticket that is
-   both area-blocked and held reports the area reason.
+   disables it. A ticket with no area label always passes. While a
+   ticket of a higher priority rank (`priority:high` over
+   `priority:normal` over `priority:low`) waits on a full area, the
+   loop starts no lower-priority ticket in an overlapping area;
+   `priority:urgent` neither waits nor drains on the drain, staying
+   the maintainers' own. The limit reason names the ticket, the
+   area and the limit with its holders, and the drain reason names
+   the ticket, the area and the waiting ticket; every refusal lands
+   one `area` count in the journal's skipped-by-reason, so the
+   `snapshot` drive section measures the serialization cost. The
+   claiming loop re-runs the limit for each proceeding start
+   immediately before its fresh claim (before any hub grant), with
+   the tickets this pass already claimed added as synthetic holders:
+   two tickets past the limit never both start in one pass, and a
+   refused second start burns no hub grant. A claim-held area
+   releases when the claim releases; a pull-held area releases when
+   no open linked pull on another ticket holds it anymore (merged or
+   closed). A ticket that is both area-blocked and held reports the
+   area reason.
 5. Hold: `hold.reason` over the ticket and linked PR labels.
    Unreadable labels fail closed (skip, record "unreadable").
-   `needs-decision` label also skips: a ticket waiting on a human is
+   `needs-decision` label also skips: a ticket waiting on the maintainer is
    not started, resumed or reviewed by the loop.
 6. Admission (`admission.admit` against live state from
    `launch.admission_state`): project ceiling and repo cap first, then
-   the host total with the floor rule.
+   the host total with the floor rule, then the reserve. The
+   `admission.reserve_for_resumes` (default in [`configuration.md`](configuration.md))
+   slots are never fresh slots: a fresh `start` or `research` is
+   refused with code `reserve` once the used count reaches the total
+   minus the reserve, while a resume, fix or review at the same point
+   is still admitted. With the reserve at `0` this step admits exactly
+   as before.
 7. Quota gate over the project's chains against the shared ledger. A
    refused role is a skip for that candidate only; another project's
    chains may route around the exhausted provider.
@@ -446,10 +510,17 @@ verdict), so 75 stays a per-candidate refusal for one blocked
 action, never the pass verdict for a full fleet:
 
 - `TOTAL_FULL` with the project at or above its floor: stop scanning
-  new starts entirely, but keep scanning `resume`/`fix` and
+  new starts entirely, but keep scanning `resume`/`fix`/`review` and
   below-floor candidates, which admission may still allow. When none
   remain, end the pass with exit 0 and record "host full". A full
-  host with zero starts still exits 0.
+  host with zero starts still exits 0. A below-floor fresh start that
+  would otherwise proceed is still refused while a resume, fix or
+  review waits only on capacity, naming the waiting ticket.
+- `RESERVE`: the fresh share of the host is spent down to the
+  `admission.reserve_for_resumes` (default in [`configuration.md`](configuration.md))
+  holdback. Stop scanning new starts the same way, but keep scanning
+  `resume`/`fix`/`review`, which may use the reserve. With the reserve
+  at `0` this code never fires.
 - `PROJECT_CEILING` or `REPO_CAP`: skip the candidate, keep scanning
   other projects and repos.
 - Quota refusal (exit 75 from the launch path): skip the candidate and
@@ -543,6 +614,23 @@ rule is triggered. Anything less certain (a stale-but-present agent, a
 live unit with no heartbeat) is left for the stuck handling in
 section 5.
 
+Board write budget: a board repo's sync step adopts missing open
+(and recently closed) issues onto the board, up to
+`board.add_per_pass` per repo per pass, and syncs the Status column
+for a mapped project, up to `board.status_per_pass` per repo per
+pass. An item the board cannot take (closed, unknown to the board,
+or refused) counts once against that pass's budget, then cools for
+`sync.BOARD_ADD_COOLDOWN_S` (one hour): while cooling the step skips
+it without attempting or counting it, so new issues stop queueing
+behind stuck items. A later success clears the set-aside, and
+`korapy board sweep` runs uncapped and ignores it. Every complete
+poll also records which open rows are still off the board and for
+how many passes; the pass summary prints the adds and the oldest
+issue number still off the board (`board kept: N added, ...,
+oldest off-board: repo#N`), and `korapy doctor` warns with a
+`board-offboard:repo` row when an issue has been off the board for
+more than `boarddoctor.OFFBOARD_STALL_PASSES` (3) passes.
+
 ## 5. The ticket lifecycle the loop drives
 
 States and who moves them:
@@ -560,12 +648,40 @@ States and who moves them:
   design: eligibility returns `StartRequest`s, never a reviewer
   pool, and each reviewer id is minted fresh at start time, so there
   is nothing to compare a row against. No `author` field is added to
-  `TicketRow` because scheduling never needs it.
+  `TicketRow` because scheduling never needs it. A reviewer never
+  starts while the branch tip equals the base or is unreadable: the
+  row reads `waiting: worker has not committed` with the claim age,
+  and the worker claim is kept, so an empty branch never reaches a
+  reviewer. The tip read needs the remote, so the read-only plan and
+  the `why` plan row do not run it: they still show the takeover
+  verdict the launching pass would refuse.
 - Changes requested: the review record's findings decide. A finding
   at or above the `drive.fix_round_threshold` setting (default in [`configuration.md`](configuration.md)), or a `block` verdict, schedules a fix round as `resume`
   when the worker's unit or registry entry is still usable, else a
   fresh `fix` start on the same ticket and branch. Fix rounds count
   against the restart budget below.
+- Pull request with no checks: GitHub runs no workflows on a pull it
+  cannot merge cleanly, so the pull shows no check runs at all and the
+  loop would otherwise wait on pending CI forever. When the open pull
+  has had zero checks for the `drive.no_checks_grace_s` grace period
+  (default in [`configuration.md`](configuration.md)) and its merge
+  state is `dirty`, `behind` or `unknown`, the loop resumes the
+  ticket's live worker through the existing resume seam with a merge
+  note: merge the base branch (never rebase a pushed branch), resolve
+  conflicts keeping both sides' intent, run the checks, push, finish.
+  The age reads from the head's last update, so a new head resets the
+  grace period, and `0` disables the repair. The repair shares the
+  worker-resume budget and backoff (`drive.worker_resume_max`,
+  `drive.worker_resume_backoff_s`): a ticket inside the backoff window
+  or past its budget is refused without launching, a refused resume
+  (capacity, share, backoff, budget) is never recorded, and a ticket
+  the pass already launched is never resumed twice. The repair's
+  forge reads (one pull read plus one check-total read per stale
+  ticket) share the pass's `drive.pulls_max_calls` budget
+  (default in [`configuration.md`](configuration.md)): the repair
+  spends only what the pulls listing left, stops capped with the
+  leftover tickets unchecked, and its calls fold into the pass's
+  `pulls calls` accounting, so the cap and the report stay honest.
 - Approved with only lows: the ticket is merge-ready and the loop
   launches nothing. The lows stay in the review record for the
   coordinator (or a future merge verb) to file as issues; no fix
@@ -585,7 +701,7 @@ States and who moves them:
 - Merge-ready: the loop does nothing. A maintainer merges. The loop
   never merges, never closes, never assigns.
 
-The decision protocol stays human: when a ticket needs a maintainer
+The decision protocol stays with the maintainer: when a ticket needs a maintainer
 (a design question, a takeoff failure needing judgment, repeated fix
 failures), the loop posts the question as a comment, adds the
 `needs-decision` label, releases its claim, and walks away. Tickets
@@ -605,7 +721,7 @@ labels or assignments; the mirror treats those two writes as
 korapy-originated, never as conflicts to drop. The writes go direct,
 not through the outbox, and on `TrackerError` the loop keeps the
 claim, logs, and retries on a later pass: it never releases a ticket
-it failed to flag for a human.
+it failed to flag for the maintainer.
 
 Finished workers are reconciled before stuck ones. When the row's
 ticket has a `finished` registry entry (a `done` file, kept for
@@ -676,7 +792,7 @@ re-check below.
   not heartbeated yet.
 - Eligibility of restarts: a restart re-checks the row-state subset
   of the section 3 gate before spending any budget. A non-open or
-  externally owned row, a held row, a row waiting on a human, or a
+  externally owned row, a held row, a row waiting on the maintainer, or a
   row no project requested this pass is not restarted: the loop
   releases its claim (the epoch is kept, so the next claim fences
   correctly) and logs why, except when the ticket has a live unit:
@@ -709,6 +825,14 @@ re-check below.
   ticket with a live unit keeps its claim instead, whatever the
   eligibility says. A failed decision write keeps the claim for a
   later pass.
+- Transient refusals never hold: a restart refused for a transient
+  admission reason (repo cap, host cap, cpu or memory share,
+  the GitHub pacer, the quota gate) keeps its claim and is
+  retried on the next pass, journaling a `waiting` event the way
+  `korapy why` and the `held-transient` doctor row read it. Only a
+  permanent reason holds a ticket for the maintainer, through the give-up
+  above, whose comment names what was observed and that removing the
+  `needs-decision` label retries the ticket.
 
 Research tickets: some tickets are questions, not changes, and finish
 as a written finding with no pull request. A ticket carrying the
@@ -787,17 +911,32 @@ never takes the drive lock.
 
 ## 7. Safety: kill switch, start caps, never-start rules, no deletion
 
-- Kill switch: a pause file, `<state>/drive.pause`. When present the
-  loop does nothing except report paused (exit 1, "nothing to do"),
-  with the file's first line as the reason. `snapshot` shows it. No
-  setting roundtrip: an operator creates or deletes one file. A
-  `drive.enabled` setting is deliberately not added: two switches would
-  disagree, and one fact lives in one place.
+- Kill switch: two pause files in the state dir, `<state>/drive.pause`
+  (soft) and `<state>/drive.pause.hard` (hard). `korapy pause` writes
+  one of them (the other is replaced, so a mode switch never stacks)
+  and `korapy resume` clears either, never a pause the freeze still
+  owns. A soft pause holds dispatch only: the pass still syncs, polls
+  and runs its other steps, then reports paused (exit 1, "nothing to
+  do") with the file's first line as the reason. A hard pause stops
+  the pass before it touches GitHub or agent state: no sync, no
+  freshness re-read, no mirror, no freeze release, no claim, no
+  launch, no lock, exit 0 with one line naming the reason.
+  `korapy pause --status` names which pause stands (hard wins over
+  soft, an operator pause wins over a freeze), since when, and why;
+  `snapshot` and the dashboard show the standing pause the same way.
+  A pause past `pause.max_age_s` (default in [`configuration.md`](configuration.md))
+  warns in `korapy doctor`, so a forgotten pause never blocks dispatch
+  silently. A corrupt freeze file fails closed: `pause --status` may
+  still name the operator pause while `korapy resume` refuses.
+  Recover by hand then: inspect the freeze file, and when no sweep is
+  actually running, remove or repair it and run resume again. No setting
+  roundtrip: an operator holds or clears the loop with the verbs
+  above. A `drive.enabled` setting is deliberately not added: two
+  switches would disagree, and one fact lives in one place.
 - Per-day start cap: `drive.max_starts_per_day` (default in [`configuration.md`](configuration.md)) with a
-  date-keyed counter in the state dir, incremented only by real starts
-  (`--plan` excluded, restarts included). At the cap the pass ends
-  with exit 1 and a logbook line; resumes of already-running agents
-  are not starts and are unaffected.
+  date-keyed counter in the state dir, incremented only by fresh `start`/`research` launches
+  (`--plan` excluded; resume, fix, review and restart launches are exempt; `0` disables the cap).
+  At the cap the pass ends with exit 1 and a logbook line; exempt launches proceed at the cap.
 - Never started: external items, non-open tickets, held tickets
   (including unreadable labels, fail closed), tickets or linked PRs
   carrying the hold label, tickets carrying `needs-decision`,
@@ -858,7 +997,7 @@ is tested through the seam its production code already injects:
 | Decision comment and `needs-decision` label through the new seam; a failed write keeps the claim | fake `Tracker` recording `comment`/`add_label` calls, scripted `TrackerError` |
 | Reviewer start carries the pre-takeover worker id as `--author` | temp `Store`, fake registry with a `done` entry, author==reviewer refusal case |
 | Finished reviewer (outcome `ok`) with no record on an unheld row: no start, no fix round, `review-missing` skip and one `reviewer finished without a review record` line per pass for the unheld row; a held row skips as `claim` and logs nothing | temp `Store`, finished reviewer triple with outcome `ok`, review reader returning no record, recording launcher |
-| Day cap stops starts, not resumes; pause file stops all | temp state dir with counter and pause files |
+| Day cap stops starts, not resumes; soft pause file exits 1 with its reason and starts nothing, hard pause file exits 0 with one line before touching the tracker, the freeze, the lock or any agent state | temp state dir with counter and pause files |
 | `--plan` writes nothing | read-only assertion: store and outbox hashes unchanged |
 | Snapshot `drive` section on missing or corrupt journal | temp state dir, section-error shape |
 
@@ -928,8 +1067,9 @@ the modules named.
    appends well-formed lines; snapshot shows the section 6 fields;
    corrupt journal yields a section error, not a crash.
 10. Safety: pause file and day cap. Criteria: pause file exits 1 with
-    the file's reason and starts nothing; cap counts starts not
-    resumes or plans and resets on date change; the pause file and
+    the file's reason and starts nothing; cap counts only fresh
+    `start`/`research` launches, never resume, fix, review or restart
+    launches, and resets on date change; the pause file and
     the day counter live in the state dir, and the cap resolves
     `drive.max_starts_per_day` (default in [`configuration.md`](configuration.md))
     through the single settings resolver.

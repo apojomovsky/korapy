@@ -6,8 +6,11 @@ source is missing. No subprocess, no network, no file reads here; the
 snapshot layer owns collecting, this module owns deriving.
 """
 
+import math as _math
 import re as _re
 import time as _time
+
+from korapy import reviewrecord
 
 #: Derived agent states, most urgent first. The order is the panel's
 #: sort: blocked work beats questions, questions beat stalls, and
@@ -46,8 +49,10 @@ def _has(signal, text):
     return _SIGNAL[signal].search(text) is not None
 
 
-#: Seconds between drive passes (the `korapy-drive.timer` gap): the one
-#: source for the plan band's "next pass in N".
+#: Fallback seconds between drive passes (the shipped
+#: `korapy-drive.timer` gap): the plan band counts down
+#: `pass_gap_s` from the drive section when it carries the resolved
+#: `drive.period`, and this when it does not.
 PLAN_PASS_S = 300
 
 
@@ -76,16 +81,39 @@ def _idle_s(entry, now):
         return "unknown"
 
 
-def agent_state(entry, state, now):
+def _command_doing(command):
+    """The busy command as doing text (`"make check, 14 min"`), or None.
+
+    `command` is `registry.busy_command`'s fact; anything else shaped
+    reads as no command, never a guess.
+    """
+    from korapy import needsyou
+
+    if not isinstance(command, dict):
+        return None
+    name = command.get("name")
+    age = command.get("age_s")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    if isinstance(age, bool) or not isinstance(age, (int, float)):
+        return None
+    return f"{name}, {needsyou.format_span(age)}"
+
+
+def agent_state(entry, state, now, command=None):
     """One agent's derived panel fact: `{derived, idle_s, doing}` (pure).
 
     `state` is the registry status (`live`, `stale`, `finished`).
     Finished rows read their outcome (`failed` stays `failed`,
     `timed-out` stays `timed-out`, anything else reads `finished`).
-    Stale rows read `stalled`. Live rows read
+    Stale rows read `stalled`: only a live unit is ever busy, so a
+    command fact never overrides it. Live rows read
     their note's first signal word (blocked, asking, testing, building,
     review), else `working` while recently seen and `idle` when the
-    note is empty and the row is old. `doing` is the note's first line,
+    note is empty and the row is old; a live row with a `command` fact
+    (`registry.busy_command`, threaded by the snapshot) reads its
+    command and its age as `doing`, and `working` when the note would
+    otherwise read `idle`. `doing` is the note's first line,
     trimmed, or `"unknown"` when there is none. `idle_s` is seconds
     since `last_seen`, or `"unknown"` when unreadable.
     """
@@ -113,7 +141,7 @@ def agent_state(entry, state, now):
         derived = "building"
     elif _has("review", lowered):
         derived = "review"
-    elif isinstance(entry, dict) and entry.get("role") == "reviewer":
+    elif isinstance(entry, dict) and entry.get("role") == reviewrecord.REVIEWER_ROLE:
         derived = "review"
     elif not text.strip() and (idle == "unknown" or idle >= 300):
         derived = "idle"
@@ -121,7 +149,71 @@ def agent_state(entry, state, now):
         derived = "working"
     first = text.strip().splitlines()[0].strip() if text.strip() else ""
     doing = first[:160] if first else "unknown"
+    if state == "live":
+        command_doing = _command_doing(command)
+        if command_doing is not None:
+            doing = command_doing
+            if derived == "idle":
+                derived = "working"
     return {"derived": derived, "idle_s": idle, "doing": doing}
+
+
+#: Status words, one per agent row, decided here for every client.
+#: The web words table (`web/next/words.js`, `AGENT_STATUSES`) labels
+#: exactly these words: a new word fails the web suite until the table
+#: learns its meaning, like the stages and the needs-you kinds.
+STATUSES = ("running", "quiet", "lost", "failed", "ended")
+
+
+def _finite_number(value):
+    """Whether `value` is a finite int or float (bools are never numbers)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return _math.isfinite(value)
+
+
+def agent_status(row, quiet_after_s, unit_live=None):
+    """One agent's status word from its snapshot row (pure).
+
+    The one classifier every client reads: the web pane, Home and
+    Tickets views render the row's `status` verbatim, and the TUI reads
+    the same word. Finished rows read their outcome (`failed` stays
+    `failed`, like `timed-out`, anything else reads `ended`). A stale
+    row with a live unit reads `quiet`: the agent runs without a fresh
+    heartbeat, so the fleet shows it silent instead of dropping it. A
+    stale row without one reads `lost`: the unit reading never proved
+    it live (a proven-dead unit drops out as `gone` before it lists).
+    Only a live unit is ever busy, so a
+    command fact never overrides a stale row. A live row carrying the
+    snapshot's command reads `running` past the quiet bound: the agent
+    is silent because the command holds it, not because it went quiet.
+    A silent row past the bound reads `quiet`, everything else reads
+    `running`. Anything but a row reads `unknown`, never a guess; an
+    unusable bound reads as no bound, so the row reads `running`
+    instead of `quiet`. `unit_live` is the snapshot's unit reading for
+    the row (True only when the manager lists the unit live); None
+    reads as unproven, never as live.
+    """
+    word = "unknown"
+    if isinstance(row, dict):
+        state = row.get("state")
+        if state == "finished":
+            word = "failed" if row.get("derived") in ("failed", "timed-out") else "ended"
+        elif state == "stale":
+            # `False` is defensive: the collector drops proven-dead
+            # entries as `gone` before they reach this classifier.
+            word = "quiet" if unit_live is True else "lost"
+        elif state == "live" and isinstance(row.get("command"), str) and row.get("command") != "":
+            word = "running"
+        elif (
+            _finite_number(row.get("idle_s"))
+            and _finite_number(quiet_after_s)
+            and row.get("idle_s") >= quiet_after_s
+        ):
+            word = "quiet"
+        else:
+            word = "running"
+    return word if word in STATUSES else "unknown"
 
 
 def sort_key(row):
@@ -133,6 +225,228 @@ def sort_key(row):
     number = row.get("number") if isinstance(row, dict) else None
     ident = row.get("id") or "" if isinstance(row, dict) else ""
     return (rank, project, repo, number is None, number or 0, ident)
+
+
+#: The longest screen-safe activity phrase an agent row carries: a tool
+#: plus a file name always fits a narrow terminal column.
+ACTIVITY_MAX = 40
+
+#: Words that name a credential and swallow the next token too: the
+#: value after `Authorization:` or `Bearer` never reaches a screen.
+_SECRET_WORDS = frozenset({"authorization", "bearer", "token", "password", "secret"})
+
+#: `key=value` fragments that mark a credential (`?token=`, an
+#: `api-key=` header value, a bare `KEY=` assignment, a pasted secret
+#: assignment): the whole token is dropped, wherever it hides,
+#: including inside a URL. The bare `key` needs a non-word boundary
+#: before it, so `monkey=` stays a word while `KEY=` never reaches
+#: a screen.
+_SECRET_KV = _re.compile(
+    r"(?i)(token|secret|passwd|password|api[_-]?key|auth[_-]?token|(?<![\w-])key)\s*="
+)
+
+#: A Windows drive path (`C:\...`, `C:/...`): an absolute path that
+#: never reaches a screen, like any POSIX one.
+_WINDOWS_PATH = _re.compile(r"^[A-Za-z]:[\\/]")
+
+#: A long opaque blob: 32 or more base64-ish characters holding both
+#: letters and digits, the shape of a pasted credential, never of a
+#: tool or file name. Shorter hex (a commit SHA suffix) survives:
+#: capping at 32 keeps the check from eating file stems while
+#: dropping a 40-character deploy key whole, wherever it hides. A
+#: letters-only token still reads like a word and survives,
+#: truncated to `ACTIVITY_MAX`: the screen favors keeping SHAs over
+#: dropping them, and the digit mix is what marks a blob a secret.
+_BLOB_CHARS = _re.compile(r"[A-Za-z0-9+/=_-]+\Z")
+
+#: Provider-issued tokens too short for the blob floor: the short
+#: `gh` family and the long `github_pat_` form, dropped whole
+#: wherever they hide. Spelled as a class plus a prefix, never as a
+#: token: no staged line may carry anything token-shaped, even fake.
+_GH_TOKEN = _re.compile(r"github_pat_[A-Za-z0-9]+|gh[phousr]_[A-Za-z0-9]+")
+_BLOB_MIN = 32
+
+
+def _is_blob(word):
+    """Whether `word` looks like a pasted credential (pure)."""
+    if len(word) < _BLOB_MIN or _BLOB_CHARS.match(word) is None:
+        return False
+    return any(char.isdigit() for char in word) and any(char.isalpha() for char in word)
+
+
+def _is_home_dir(word):
+    """Whether `word` is a home directory itself, not a file under one (pure).
+
+    The basename of a home directory is a user name, so it is dropped
+    whole; anything deeper keeps its basename, which names no one.
+    The `home`/`Users` segment matches case-insensitively, so a
+    non-canonical spelling still reads as a home directory and its
+    user name never survives as a basename.
+    """
+    if word in ("~",):
+        return True
+    if word.startswith("~") and "/" not in word and "\\" not in word:
+        return True
+    segments = [seg for seg in _re.split(r"[\\/]", word) if seg]
+    if len(segments) == 2 and segments[0].lower() in ("home", "users"):
+        return True
+    if len(segments) == 3 and not segments[0] and segments[1].lower() in ("home", "users"):
+        return True
+    if len(segments) == 3 and _WINDOWS_PATH.match(word) and segments[1].lower() == "users":
+        return True
+    return False
+
+
+def _screen_token(word):
+    """One doing token made screen-safe, or None to drop it (pure).
+
+    Path tokens keep only their basename (never an absolute path, never
+    a home directory); credential tokens (a secret word, a `key=value`
+    fragment, a credentialed URL, a long blob) are dropped whole.
+    """
+    if _SECRET_KV.search(word):
+        return None
+    if _GH_TOKEN.search(word):
+        return None
+    if "://" in word and "@" in word:
+        return None
+    if _is_blob(word):
+        return None
+    if "/" in word or "\\" in word or word.startswith("~") or _WINDOWS_PATH.match(word):
+        if _is_home_dir(word):
+            return None
+        segments = [seg for seg in _re.split(r"[\\/]", word) if seg]
+        if not segments:
+            return None
+        base = segments[-1].split("?")[0].split("#")[0].split("::")[0]
+        if _SECRET_KV.search(base) or _is_blob(base):
+            return None
+        return base or None
+    return word
+
+
+def activity(doing):
+    """One short screen-safe phrase for a `doing` line (pure).
+
+    The tool or verb plus a basename, at most `ACTIVITY_MAX`
+    characters, never an absolute path, never a home directory, never
+    an argument that looks like a token or a URL with credentials. A
+    missing or empty line reads `unknown`, like the panel it derives
+    from; a line whose every token is dropped reads `unknown` too,
+    never a guess.
+    """
+    if not isinstance(doing, str):
+        return "unknown"
+    lines = doing.strip().splitlines()
+    text = lines[0].strip() if lines else ""
+    if not text:
+        return "unknown"
+    kept = []
+    swallow = False
+    for raw in text.split():
+        word = raw.strip("\"'`()[],;:")
+        if not word:
+            continue
+        if word.lower() in _SECRET_WORDS:
+            swallow = True
+            continue
+        if swallow:
+            swallow = False
+            continue
+        safe = _screen_token(word)
+        if safe:
+            kept.append(safe)
+    phrase = ""
+    for word in kept:
+        if not phrase:
+            phrase = word[:ACTIVITY_MAX]
+            continue
+        if len(phrase) + 1 + len(word) > ACTIVITY_MAX:
+            break
+        phrase += " " + word
+    return phrase if phrase else "unknown"
+
+
+#: Ended runs of history the long-runner verdict trusts for one project
+#: and role: below this the role's runs across all projects decide.
+LONG_RUN_MIN_HISTORY = 10
+
+#: The verdict only ever looks this far back per group: old regimes
+#: never judge today's run.
+LONG_RUN_HISTORY = 50
+
+#: The floor under every typical time: half an hour, so a fast role's
+#: first slow run never reads long on noise.
+LONG_RUN_FLOOR_S = 30 * 60
+
+
+def _percentile_ninetieth(sorted_values):
+    """The 90th percentile by nearest rank (pure, non-empty input)."""
+    rank = _math.ceil(0.9 * len(sorted_values)) - 1
+    return sorted_values[max(0, min(rank, len(sorted_values) - 1))]
+
+
+def long_running(running_s, own, wide, max_time_s):
+    """`(typical_s, long)`: whether this run has run unusually long (pure).
+
+    `running_s` is how long the agent has run; `own` holds the ended
+    durations of the same project and role, `wide` the role's across
+    all projects (both oldest first, over-long lists read last-first).
+    With at least `LONG_RUN_MIN_HISTORY` own runs the verdict trusts
+    them, else the wide ones; the typical time is the largest of twice
+    the median, the 90th percentile and `LONG_RUN_FLOOR_S`, and `long`
+    is true when the running time exceeds it. With no runs at all,
+    `typical_s` is None and `long` is true only past 80 percent of the
+    unit's maximum run time (`max_time_s`), false when that is missing
+    or the running time is unreadable.
+    """
+    own_runs = [run for run in list(own or ())[-LONG_RUN_HISTORY:] if _finite_number(run)]
+    wide_runs = [run for run in list(wide or ())[-LONG_RUN_HISTORY:] if _finite_number(run)]
+    history = own_runs if len(own_runs) >= LONG_RUN_MIN_HISTORY else wide_runs
+    typical_s = None
+    if history:
+        ordered = sorted(history)
+        median = (
+            ordered[len(ordered) // 2]
+            if len(ordered) % 2
+            else (ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]) / 2
+        )
+        typical_s = max(2 * median, _percentile_ninetieth(ordered), LONG_RUN_FLOOR_S)
+    if not _finite_number(running_s):
+        return typical_s, False
+    if history:
+        assert typical_s is not None  # a non-empty history always sets it
+        return typical_s, bool(running_s > typical_s)
+    if not _finite_number(max_time_s) or max_time_s < 1:
+        return None, False
+    return None, bool(running_s > 0.8 * max_time_s)
+
+
+def agents_summary(rows):
+    """`{"by_role", "by_status", "long"}` counts over the present agents (pure).
+
+    Counts every row whose state is not `finished`: the live and stale
+    agents both dashboards list, so neither client counts rows itself,
+    except the old-schema backstops, which count rows when the snapshot
+    carries no tally.
+    A missing role or status counts as `unknown`, never dropped: the
+    two tallies always sum to the listed rows. `long` counts only the
+    running or quiet rows the server marked long, so the header's
+    running-long clause never tallies an ended, failed or lost row.
+    """
+    by_role: dict = {}
+    by_status: dict = {}
+    long = 0
+    for row in rows or ():
+        if not isinstance(row, dict) or row.get("state") == "finished":
+            continue
+        role = row.get("role") or "unknown"
+        status = row.get("status") or "unknown"
+        by_role[role] = by_role.get(role, 0) + 1
+        by_status[status] = by_status.get(status, 0) + 1
+        if row.get("long") and status in ("running", "quiet"):
+            long += 1
+    return {"by_role": by_role, "by_status": by_status, "long": long}
 
 
 def quota_honesty(provider):
@@ -369,8 +683,10 @@ def plan_projection(drive_view, now):
     pass, else the skip codes, else `slot free`). Identical waits
     collapse into one row with a count and the ticket list (every
     waited ticket, in journal order); free slots collapse into one
-    `slot free` row with a count. The remaining count is an int;
-    anything else reads `error`, never a coerced ready list. With no starts left the list is
+    `slot free` row with a count. The remaining count is an int, or
+    None when the daily cap is off (then every waited ticket lists,
+    with no `slot free` filler); anything else reads `error`, never
+    a coerced ready list. With no starts left the list is
     empty, so the panel reads the empty state instead of naming starts
     that can never start. `next_pass_in_s` counts down from the last
     pass end on the timer gap, falling back to the last pass start
@@ -415,9 +731,14 @@ def plan_projection(drive_view, now):
     if not isinstance(drive_view, dict):
         return _shape_error(f"is {type(drive_view).__name__}")
     raw_remaining = drive_view.get("starts_remaining", 0)
-    if isinstance(raw_remaining, bool) or not isinstance(raw_remaining, int):
-        return _shape_error(f"starts_remaining is {type(raw_remaining).__name__}")
-    remaining = max(0, raw_remaining)
+    if raw_remaining is None:
+        # No daily cap: every waited ticket may start, with no free-slot
+        # filler (free slots are unbounded, so the row would mislead).
+        remaining: int | None = None
+    else:
+        if isinstance(raw_remaining, bool) or not isinstance(raw_remaining, int):
+            return _shape_error(f"starts_remaining is {type(raw_remaining).__name__}")
+        remaining = max(0, raw_remaining)
     skipped = drive_view.get("skipped_by_reason")
     if skipped is None:
         skipped = {}
@@ -459,7 +780,11 @@ def plan_projection(drive_view, now):
                 groups.append(row)
     waits = sorted({str(row["waits"]) for row in groups})
     groups = groups[:3]
-    if not remaining:
+    if remaining is None:
+        # No daily cap: every waited ticket may start, with no free-slot
+        # filler (free slots are unbounded, so the row would mislead).
+        nxt = [dict({"what": "start"}, **row) for row in groups]
+    elif not remaining:
         nxt = []
     else:
         nxt = [dict({"what": "start"}, **row) for row in groups]
@@ -475,20 +800,35 @@ def plan_projection(drive_view, now):
         ended = None
     last = drive_view.get("last_pass_at")
     base = ended if ended is not None else last
+    raw_gap = drive_view.get("pass_gap_s")
+    if (
+        isinstance(raw_gap, bool)
+        or not isinstance(raw_gap, (int, float))
+        or not _math.isfinite(raw_gap)
+        or raw_gap < 0
+    ):
+        # No (or no usable) resolved gap: the section predates the
+        # configured `drive.period`, so the band assumes the shipped
+        # gap instead of pinning or over-reporting the wait. A zero
+        # gap stays usable: a sub-second cadence has an imminent next
+        # pass, so the band pins it at 0 instead of the fallback.
+        gap = PLAN_PASS_S
+    else:
+        gap = raw_gap
     if isinstance(base, bool) or not isinstance(base, (int, float)):
         countdown = None
     else:
         try:
-            remaining = base + PLAN_PASS_S - float(now)
+            gap_left = base + gap - float(now)
         except (TypeError, ValueError, OverflowError):
             countdown = None
         else:
             # A pass still running past the gap has no knowable next
             # start: the timer waits for this run to end first.
-            if ended is None and remaining < 0:
+            if ended is None and gap_left < 0:
                 countdown = None
             else:
-                countdown = max(0, int(remaining))
+                countdown = max(0, int(gap_left))
     return {
         "state": "ready",
         "next": nxt,
@@ -500,7 +840,13 @@ def plan_projection(drive_view, now):
 
 #: The holds loop when the drive section is missing or broken: every
 #: field reads unknown, never a guessed unpaused loop.
-UNKNOWN_LOOP = {"paused": "unknown", "frozen": "unknown", "reason": "unknown", "since": "unknown"}
+UNKNOWN_LOOP = {
+    "paused": "unknown",
+    "frozen": "unknown",
+    "reason": "unknown",
+    "since": "unknown",
+    "pause_kind": "unknown",
+}
 
 
 def _holds_loop(drive_view, holds_view):
@@ -508,8 +854,11 @@ def _holds_loop(drive_view, holds_view):
 
     `since` is the freeze record's creation time while frozen (the
     pause file the freeze holds as fallback), the pause file's
-    modification time while paused, else None. Anything but a bool
-    `paused`/`frozen` pair reads the unknown loop, never a guess.
+    modification time while paused, else None. `pause_kind` names the
+    standing operator pause file (`"hard"` or `"soft"`, None when
+    neither stands), so a hard pause never reads like a soft one.
+    Anything but a bool `paused`/`frozen` pair reads the unknown
+    loop, never a guess.
     """
     if not isinstance(drive_view, dict) or "error" in drive_view:
         return dict(UNKNOWN_LOOP)
@@ -520,6 +869,9 @@ def _holds_loop(drive_view, holds_view):
     reason = drive_view.get("pause_reason")
     if reason is not None and not isinstance(reason, str):
         return dict(UNKNOWN_LOOP)
+    kind = drive_view.get("pause_kind")
+    if kind is not None and kind not in ("hard", "soft"):
+        return dict(UNKNOWN_LOOP)
     since = None
     if isinstance(holds_view, dict):
         freeze_created = holds_view.get("freeze_created")
@@ -528,7 +880,13 @@ def _holds_loop(drive_view, holds_view):
             since = freeze_created
         elif paused and _is_time(pause_since):
             since = pause_since
-    return {"paused": paused, "frozen": frozen, "reason": reason, "since": since}
+    return {
+        "paused": paused,
+        "frozen": frozen,
+        "reason": reason,
+        "since": since,
+        "pause_kind": kind,
+    }
 
 
 def _is_time(value):

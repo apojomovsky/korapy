@@ -9,6 +9,7 @@ launch path. No `gh`, no systemd, no network, no real state dir.
 
 import hashlib
 import io
+import json
 import os
 import sqlite3
 import subprocess
@@ -32,13 +33,20 @@ class FakeLauncher:
 
     def __init__(self):
         self.calls = []
+        self.idle_sets = []
+        self.messages = []
         self.errors = {}
+        self.notes = {}
 
-    def __call__(self, project, repo, number, kind, agent, title, *, now, author=None):
+    def __call__(
+        self, project, repo, number, kind, agent, title, *, now, author=None, idle=(), message=None
+    ):
         self.calls.append((project, repo, number, kind, agent, title, author))
+        self.idle_sets.append(frozenset(idle))
+        self.messages.append(((repo, number), message))
         if (repo, number) in self.errors:
             raise self.errors[(repo, number)]
-        return f"{agent}-unit"
+        return (f"{agent}-unit", self.notes.get((repo, number), ""))
 
 
 def drive_pass(
@@ -106,6 +114,50 @@ def drive_pass(
     return drive.run_pass(**values)
 
 
+def assert_quiet_except_bucket(testcase, err_text):
+    """stderr holds only the pass-summary bucket lines (start and end)."""
+    lines = err_text.splitlines()
+    testcase.assertTrue(
+        all(line.startswith("korapy drive: bucket ") for line in lines),
+        err_text,
+    )
+
+
+class IdleProjectsTest(unittest.TestCase):
+    """The pass's idle set: projects with no startable candidate.
+
+    The budget gate lends an idle project's unused share, so the pass
+    computes this after gating and hands it to every launch.
+    """
+
+    def gated(self, project, verdict="start", number=7):
+        return drive.Gated(
+            project=project,
+            repo="app",
+            number=number,
+            kind="start",
+            verdict=verdict,
+            reason=f"app#{number} test row",
+            code="",
+        )
+
+    def test_a_project_with_no_proceeding_row_is_idle(self):
+        rows = [self.gated("blue"), self.gated("green", verdict="skip")]
+        self.assertEqual(drive.idle_projects(rows, ["blue", "green"]), frozenset({"green"}))
+
+    def test_a_project_with_no_row_at_all_is_idle(self):
+        rows = [self.gated("blue")]
+        self.assertEqual(drive.idle_projects(rows, ["blue", "green"]), frozenset({"green"}))
+
+    def test_two_busy_projects_leave_nothing_idle(self):
+        rows = [self.gated("blue"), self.gated("green", number=8)]
+        self.assertEqual(drive.idle_projects(rows, ["blue", "green"]), frozenset())
+
+    def test_no_rows_and_no_projects_is_empty(self):
+        self.assertEqual(drive.idle_projects([], []), frozenset())
+        self.assertEqual(drive.idle_projects(None, None), frozenset())
+
+
 class MintTest(unittest.TestCase):
     def test_minted_id_is_a_short_hash_plus_the_ticket_number(self):
         minted = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
@@ -171,7 +223,7 @@ class ClaimLaunchTest(unittest.TestCase):
         launcher = FakeLauncher()
         code, out, err = self.run_claims(store, [("blue", [("app", 7, "start")])], fake, launcher)
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertEqual(len(launcher.calls), 1)
         project, repo, number, kind, agent, title, _author = launcher.calls[0]
         self.assertEqual((project, repo, number, kind), ("blue", "app", 7, "start"))
@@ -183,6 +235,74 @@ class ClaimLaunchTest(unittest.TestCase):
         self.assertIn("started", out)
         self.assertTrue(out.splitlines()[-1].startswith("pass:"))
         self.assertIn("started 1", out.splitlines()[-1])
+
+    def test_a_started_row_names_the_default_price_from_the_launcher_note(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        launcher.notes[("app", 7)] = (
+            "; role 'triage' has no price: default (500 cpu_m, 1024 MB, 50 pids) applied"
+        )
+        journal = os.path.join(self.tmp.name, "journal.jsonl")
+        code, out, err = self.run_claims(
+            store, [("blue", [("app", 7, "start")])], fake, launcher, journal_path=journal
+        )
+        self.assertEqual(code, 0)
+        assert_quiet_except_bucket(self, err)
+        self.assertIn("started", out)
+        self.assertIn("default (500 cpu_m, 1024 MB, 50 pids) applied", out)
+        with open(journal, encoding="utf-8") as handle:
+            entries = [json.loads(line) for line in handle if line.strip()]
+        starts = [entry for entry in entries if entry.get("event") == "start"]
+        self.assertEqual(len(starts), 1)
+        self.assertIn("default", starts[0].get("reason", ""))
+
+    def test_a_started_row_without_a_default_price_carries_no_note(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        code, out, err = self.run_claims(store, [("blue", [("app", 7, "start")])], fake, launcher)
+        self.assertEqual(code, 0)
+        assert_quiet_except_bucket(self, err)
+        self.assertIn("started", out)
+        self.assertNotIn("default", out)
+
+    def test_the_pass_hands_idle_projects_to_every_launch(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker([reading(repo="app", number=7, title="Title 7", updated_at=1900.0)])
+        launcher = FakeLauncher()
+        code, out, err = self.run_claims(
+            store, [("blue", [("app", 7, "start")]), ("green", [])], fake, launcher
+        )
+        self.assertEqual(code, 0)
+        assert_quiet_except_bucket(self, err)
+        self.assertEqual(len(launcher.calls), 1)
+        # Green has no startable candidate, so the pass lends its share.
+        self.assertEqual(launcher.idle_sets, [frozenset({"green"})])
+
+    def test_two_busy_projects_hand_an_empty_idle_set(self):
+        store = stored(self.db, [("app", 7, "open"), ("app", 8, "open")])
+        self.addCleanup(store.close)
+        fake = FakeTracker(
+            [
+                reading(repo="app", number=7, title="Title 7", updated_at=1900.0),
+                reading(repo="app", number=8, title="Title 8", updated_at=1900.0),
+            ]
+        )
+        launcher = FakeLauncher()
+        code, out, err = self.run_claims(
+            store,
+            [("blue", [("app", 7, "start")]), ("green", [("app", 8, "start")])],
+            fake,
+            launcher,
+        )
+        self.assertEqual(code, 0)
+        assert_quiet_except_bucket(self, err)
+        self.assertEqual(len(launcher.calls), 2)
+        self.assertEqual(launcher.idle_sets, [frozenset(), frozenset()])
 
     def test_a_fresh_research_row_launches_with_the_research_kind(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -199,7 +319,7 @@ class ClaimLaunchTest(unittest.TestCase):
             store, [("blue", [("app", 7, "research")])], fake, launcher
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertEqual(len(launcher.calls), 1)
         project, repo, number, kind, agent, title, _author = launcher.calls[0]
         self.assertEqual((project, repo, number, kind), ("blue", "app", 7, "research"))
@@ -374,6 +494,27 @@ class OperatorsAgreementTest(unittest.TestCase):
         self.assertIsNone(problem)
         self.assertEqual(mapping, {"acme/app": ["Bot", "alice"]})
 
+    def test_one_project_with_two_entries_on_one_tracker_names_both_entries(self):
+        root = os.path.join(self.tmp.name, "ops-blue-two")
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\n'
+                'tracker.operators = ["bot"]\n'
+                '[[repo]]\nname = "other"\ntracker.repo = "acme/app"\n'
+                'tracker.operators = ["other"]\n'
+            )
+        project = projects_mod.Project(name="blue", unit_prefix="blue-agent", root=root)
+        mapping, problem = drive.production_operators([project], git_ok())
+        self.assertIsNone(mapping)
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("app", problem)
+        self.assertIn("other", problem)
+        self.assertIn("acme/app", problem)
+        self.assertNotIn('"blue" and "blue"', problem)
+
 
 class RaceTest(unittest.TestCase):
     def setUp(self):
@@ -416,10 +557,77 @@ class RaceTest(unittest.TestCase):
             launcher=launcher,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertIn("race lost to `drive-rival-1`", out.getvalue())
         started = {(repo, number) for _, repo, number, _, _, _, _ in launcher.calls}
         self.assertEqual(started, {("app", 9)})
+
+
+class StartUnitRefusalTest(unittest.TestCase):
+    """`_start_unit` maps launcher failures to refusals: cause named, once per row."""
+
+    def start(self, error=None):
+        def launcher(
+            project, repo, number, kind, agent, title, *, now, author=None, idle=(), message=None
+        ):
+            if error is not None:
+                raise error
+            return (f"{agent}-unit", "")
+
+        return drive._start_unit(
+            launcher,
+            project="blue",
+            repo="app",
+            number=7,
+            kind="start",
+            agent="drive-a1",
+            title="Title 7",
+            now=2000.0,
+        )
+
+    def test_an_unreachable_holder_read_names_the_cause_and_blocks(self):
+        from korapy import units
+
+        unit, note, code, blocked, race = self.start(
+            units.Unreachable("cannot read unit directories: D-Bus boom")
+        )
+        self.assertIsNone(unit)
+        self.assertEqual(code, "launch")
+        self.assertTrue(blocked)
+        self.assertFalse(race)
+        self.assertIn("not started", note)
+        self.assertIn("cannot read unit directories", note)
+        self.assertIn("boom", note)
+
+    def test_a_held_worktree_race_keeps_its_holder_and_race(self):
+        from korapy import units
+
+        unit, note, code, blocked, race = self.start(
+            units.UnitExists("worktree held by live unit foreign-u")
+        )
+        self.assertIsNone(unit)
+        self.assertFalse(blocked)
+        self.assertTrue(race)
+        self.assertIn("foreign-u", note)
+
+    def test_a_launch_error_is_a_plain_refusal(self):
+        from korapy import launch
+
+        unit, note, code, blocked, race = self.start(launch.LaunchError("boom"))
+        self.assertIsNone(unit)
+        self.assertEqual(code, "launch")
+        self.assertFalse(blocked)
+        self.assertFalse(race)
+        self.assertIn("not started", note)
+        self.assertIn("boom", note)
+
+    def test_a_success_names_the_unit(self):
+        unit, note, code, blocked, race = self.start()
+        self.assertEqual(unit, "drive-a1-unit")
+        self.assertIn("started", note)
+        self.assertEqual(code, "")
+        self.assertFalse(blocked)
+        self.assertFalse(race)
 
 
 class LaunchFailureTest(unittest.TestCase):
@@ -567,6 +775,19 @@ class ProductionLauncherTest(unittest.TestCase):
             launcher("blue", "app", 7, "resume", "drive-x", "Title", now=2000.0)
         self.assertIn("hold check", str(ctx.exception))
 
+    def test_a_resume_for_a_disagreeing_project_is_refused(self):
+        from korapy import launch
+
+        launcher = drive.production_launcher(
+            [],
+            store=object(),
+            hold_label="hold",
+            hold_disagreements={"blue": ["paused", "stopped"]},
+        )
+        with self.assertRaises(launch.LaunchError) as ctx:
+            launcher("blue", "app", 7, "resume", "drive-x", "Title", now=2000.0)
+        self.assertIn("conflicting", str(ctx.exception))
+
     def test_unknown_project_is_a_launch_error(self):
         from korapy import launch
 
@@ -669,23 +890,43 @@ class ProductionLauncherStartTest(unittest.TestCase):
         project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.root)
         launcher = drive.production_launcher([project])
         agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
-        unit = launcher("blue", "acme/app", 7, "start", agent, "Title 7", now=2000.0)
+        unit, note = launcher("blue", "acme/app", 7, "start", agent, "Title 7", now=2000.0)
         self.assertEqual(unit, "blue-agent-app-7")
-        self.assertEqual(len(self.started), 1)
-        self.assertIn(f"--unit={unit}", self.started[0])
+        self.assertEqual(note, "")
+        starts = [argv for argv in self.started if argv[:1] == ["systemd-run"]]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(f"--unit={unit}", starts[0])
         entries = registry.load_all()
         self.assertEqual([entry["id"] for entry in entries], [unit])
         ticket = entries[0]["ticket"]
         self.assertEqual((ticket["repo"], ticket["number"], ticket["project"]), ("app", 7, "blue"))
 
+    def test_loop_starts_record_the_loop_starter(self):
+        from korapy import launch
+
+        project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.root)
+        launcher = drive.production_launcher([project])
+        agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
+        unit, _ = launcher("blue", "acme/app", 7, "start", agent, "Title 7", now=2000.0)
+        (entry,) = [item for item in registry.load_all() if item["id"] == unit]
+        self.assertEqual(entry["started_by"], "loop")
+        env = {}
+        for item in self.started[-1]:
+            if item.startswith("--setenv="):
+                key, _, value = item[len("--setenv=") :].partition("=")
+                env[key] = value
+        self.assertEqual(env[launch.STARTED_BY_VAR], "loop")
+
     def test_research_runs_a_unit_with_the_research_role(self):
         project = projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.root)
         launcher = drive.production_launcher([project])
         agent = drive.mint_agent("acme/app", 7, host="host-1", now=2000.0)
-        unit = launcher("blue", "acme/app", 7, "research", agent, "Title 7", now=2000.0)
+        unit, note = launcher("blue", "acme/app", 7, "research", agent, "Title 7", now=2000.0)
         self.assertEqual(unit, "blue-agent-app-7")
-        self.assertEqual(len(self.started), 1)
-        self.assertIn(f"--unit={unit}", self.started[0])
+        self.assertEqual(note, "")
+        starts = [argv for argv in self.started if argv[:1] == ["systemd-run"]]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(f"--unit={unit}", starts[0])
         entries = registry.load_all()
         self.assertEqual([entry["id"] for entry in entries], [unit])
         self.assertEqual(entries[0]["role"], "research")
@@ -777,12 +1018,94 @@ class OutageTest(unittest.TestCase):
         self.assertEqual(code, 0)
         # The rolling audit reports the same failing re-read on stderr
         # without failing the pass.
-        self.assertEqual(err.getvalue(), "korapy drive: app#7: gone from the tracker\n")
+        kept = [
+            line
+            for line in err.getvalue().splitlines()
+            if not line.startswith("korapy drive: bucket ")
+        ]
+        self.assertEqual(kept, ["korapy drive: app#7: gone from the tracker"])
         self.assertEqual(launcher.calls, [])
         self.assertIn("tracker unreachable", out.getvalue())
         self.assertIn("stale", out.getvalue())
         row, _ = store.item("app", 7, now=2000.0)
         self.assertEqual(row.agent, "")
+
+    def test_failed_sync_refuses_a_stale_row_for_a_fix_round(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-deadbeef-7", "host-1", now=1990.0)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        fake.changes_error = "connection refused"
+        fake.item_errors[("app", 7)] = "gone from the tracker"
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "fix")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            stale_after=300.0,
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("row stale, claim refused", out.getvalue())
+
+    def test_failed_sync_defers_a_reviewer_takeover_to_a_later_pass(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-a1b2c3d4-7", "host-1", now=1990.0)
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        fake.changes_error = "connection refused"
+        fake.item_errors[("app", 7)] = "gone from the tracker"
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "review")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            agent_states={"blue-agent-app-7": (registry.FINISHED, 1995.0)},
+            agent_tickets={"blue-agent-app-7": ("app", 7)},
+            finished_for={("app", 7): ("blue-agent-app-7", "worker", "ok")},
+            stale_after=300.0,
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("review waits for release", out.getvalue())
+        self.assertIn("finished holder capture refused app: sync failed", err.getvalue())
+
+    def test_healthy_sync_keeps_the_freshness_bound_for_a_fix_round(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        store.claim("app", 7, "drive-deadbeef-7", "host-1", now=1990.0)
+        store.set_cursor("app", sync.CURSOR_NAME, tracker.format_cursor(1950.0))
+        fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
+        fake.item_errors[("app", 7)] = "gone from the tracker"
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "fix")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+            stale_after=300.0,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        self.assertIn("tracker unreachable", out.getvalue())
+        self.assertIn("stale", out.getvalue())
 
     def test_rejected_freshness_reread_says_rejected_not_unreachable(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -810,9 +1133,14 @@ class OutageTest(unittest.TestCase):
         self.assertEqual(code, 0)
         # The rolling audit reports the same rejected re-read on stderr
         # without failing the pass.
+        kept = [
+            line
+            for line in err.getvalue().splitlines()
+            if not line.startswith("korapy drive: bucket ")
+        ]
         self.assertEqual(
-            err.getvalue(),
-            "korapy drive: app#7: tracker rejected: gh: Validation Failed (HTTP 422)\n",
+            kept,
+            ["korapy drive: app#7: tracker rejected: gh: Validation Failed (HTTP 422)"],
         )
         self.assertEqual(launcher.calls, [])
         self.assertIn("rejected", out.getvalue())
@@ -885,6 +1213,41 @@ class OutageTest(unittest.TestCase):
         self.assertEqual(started, {("app", 7), ("other", 9)})
         self.assertIsNone(store.get_cursor("other", sync.CURSOR_NAME))
 
+    def test_a_failed_repo_marks_the_skip_for_its_stale_row_unverified(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        store.claim("other", 9, "drive-deadbeef-9", "host-1", now=1000.0)
+
+        class OneRepoDownTracker(FakeTracker):
+            def changes(self, repo, cursor):
+                if repo == "other":
+                    raise tracker.TrackerError("connection refused")
+                return super().changes(repo, cursor)
+
+        fake = OneRepoDownTracker(
+            [
+                reading(repo="app", number=7, updated_at=1900.0),
+                reading(repo="other", number=9, updated_at=1900.0),
+            ]
+        )
+        launcher = FakeLauncher()
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "start"), ("other", 9, "start")])],
+            policy_dir=self.policies,
+            fake_tracker=fake,
+            launcher=launcher,
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("connection refused", err.getvalue())
+        self.assertIn("orphan recovery refused other: sync failed, claims kept", out.getvalue())
+        self.assertIn("other#9: skip", out.getvalue())
+        self.assertIn("sync failed, row unverified", out.getvalue())
+
     def test_stale_row_with_a_healthy_reread_claims_and_starts(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
@@ -904,7 +1267,7 @@ class OutageTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertEqual(len(launcher.calls), 1)
         self.assertEqual(launcher.calls[0][5], "Fresh Title")
 
@@ -1028,7 +1391,7 @@ class BoardExtraRefreshTest(unittest.TestCase):
             stale_after=300.0,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertEqual(len(launcher.calls), 1)
         self.assertIn(("item", "app", 7), fake.calls)
         row, _ = store.item("app", 7, now=2000.0)
@@ -1055,7 +1418,12 @@ class BoardExtraRefreshTest(unittest.TestCase):
         self.assertEqual(code, 0)
         # The rolling audit reports the same failing re-read on stderr
         # without failing the pass.
-        self.assertEqual(err.getvalue(), "korapy drive: app#7: board unreachable\n")
+        kept = [
+            line
+            for line in err.getvalue().splitlines()
+            if not line.startswith("korapy drive: bucket ")
+        ]
+        self.assertEqual(kept, ["korapy drive: app#7: board unreachable"])
         self.assertEqual(launcher.calls, [])
         self.assertIn("tracker unreachable", out.getvalue())
         self.assertIn("stale", out.getvalue())
@@ -1114,7 +1482,7 @@ class ClaimSqliteTest(unittest.TestCase):
         finally:
             store.claim = original_claim
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertIn("claim refused", out.getvalue())
         self.assertIn("database is locked", out.getvalue())
         started = {(repo, number) for _, repo, number, _, _, _, _ in launcher.calls}
@@ -1156,7 +1524,7 @@ class ClaimSqliteTest(unittest.TestCase):
         finally:
             store.item = original_item
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertEqual(launcher.calls, [])
         self.assertIn("claim refused", out.getvalue())
         self.assertIn("database is locked", out.getvalue())
@@ -1352,7 +1720,13 @@ class AgentHostTest(unittest.TestCase):
                 host=None,
             )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        # The only stderr is the bucket summary (start and end levels).
+        lines = err.getvalue().splitlines()
+        self.assertTrue(lines)
+        self.assertTrue(
+            all(line.startswith("korapy drive: bucket ") for line in lines),
+            err.getvalue(),
+        )
         self.assertEqual(len(launcher.calls), 1)
         return launcher.calls[0][4]
 

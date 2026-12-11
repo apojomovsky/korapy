@@ -1,6 +1,6 @@
 # 15: project-declared hygiene rules for gc and disk
 
-Status: partly built (approved option 1: ticket 1, config and validation, ships; the remaining work follows the tickets in section 9). This doc decides how a project declares its own host
+Status: partly built (tickets 1 through 5 shipped: planning for dir age, count and size selectors, the ticket-keyed `worktree` dir selector, image `unreferenced` planning with the multi-tag `rmi` proof and the live-tag keep through each rule's tag script, and session rules; the `disk` plan and `--apply` wiring with re-verification for every rule kind, the `drive reclaim` verb running the same bounded sweep on demand, the loop automation, and the `hygiene` doctor row, with the `gc` plan skipping hygiene-managed roots so the two plans agree. Ticket 1353 adds the ordered reclaim sweep: merged tickets' worktrees first with the `gc` proof, then ticket-keyed directories, then images, plus the per-ticket scratch directory and the root-owned reporting. The section 8 scratch-host probes, including the multi-tag `rmi` probe, and the builder-cache decision (ticket 6) remain). This doc decides how a project declares its own host
 hygiene rules for things korapy does not know about, so `korapy
 gc` and `korapy disk` can clean them safely. The remaining work
 follows the tickets in section 9.
@@ -89,6 +89,7 @@ repo = "acme"
 kind = "image"
 prefix = "acme-dev"
 selector = "unreferenced"
+tag_script = "bin/acme-tags"
 older_than_days = 3
 
 [hygiene.acme-sessions]
@@ -102,13 +103,19 @@ retention_days = 30
 Kinds and their keys:
 
 - `dir`: `base` plus `path` (section 3.1), `selector` one of
-  `age`, `count`, `size`. `age` takes `days`; `count` takes
-  `keep` (newest entries to keep by mtime); `size` takes
-  `max_bytes` (budget for the whole root).
+  `age`, `count`, `size`, `worktree`. `age` takes `days`; `count`
+  takes `keep` (newest entries to keep by mtime); `size` takes
+  `max_bytes` (budget for the whole root); `worktree` is
+  ticket-keyed and takes `owner = "worktree"`, a `template`
+  with exactly one `{worktree}` placeholder naming one entry
+  (for example `build-{worktree}`), and an optional
+  `grace_hours` floor (default 1). Section 4.1 plans the
+  ticket-keyed proof.
 - `image`: `prefix` (a repository name prefix, section 3.2),
-  `selector` is always `unreferenced`, optional
-  `older_than_days` as a floor so a fresh build is never a
-  candidate.
+  `selector` is always `unreferenced`, a required `tag_script`
+  naming the project's tag script whose live tags are always
+  kept, and an optional `older_than_days` floor so a fresh
+  build is never a candidate.
 - `session`: `base` plus `path`, `retention_days`. The proof
   mirrors the existing `disk.py` session proof, never a weaker
   one (section 4.3).
@@ -158,6 +165,10 @@ reason. Refused roots:
 - a root that is, or contains, the heavy-lane ledger dir
   (`heavy.ledger_path`), the host ledger file
   (`host_ledger.ledger_path`), or any `reviews/` record dir;
+- a dir-rule root that overlaps another dir-rule root (equal,
+  or one below the other): two rules must never race `apply`
+  over one tree, since ticket identity is only the leading
+  number parsed from the entry name;
 - an image `prefix` that is empty, that does not start
   with the rule's `repo` followed by `-` or `/` (repo
   scoping, so `acme-dev` is fine for repo `acme` but
@@ -166,6 +177,9 @@ reason. Refused roots:
   Repo scoping makes cross-project races impossible by
   construction; the overlap refusal covers two rules in
   the same repo racing `docker rmi` over the same image.
+  An image rule with no `tag_script` is refused: without
+  the one resolver nothing can prove the current image
+  is not live.
 
 Validation failure refuses the command before anything is
 planned: no partial plan from a half-valid file. Doubt at
@@ -202,25 +216,53 @@ kept sessions.
   `max_bytes`. Apply re-measures and stops the moment the
   root is under budget; the rest is kept with the reason
   "under budget now".
+- `worktree`: the `{worktree}` placeholder renders the dashed
+  worktree basename (`worktree_token`, the one resolver), so a
+  live worktree renders exactly the entry name it owns. A
+  matching entry is safe when its worktree no longer exists, or
+  its ticket is done by the existing proof (done registry
+  entries, no live unit holds it: the `disk.py` session proof
+  unchanged), and nothing wrote to it within `grace_hours`.
+  Open tickets and the main clone's rendered entry are never
+  candidates; entries matching no template are dropped with a
+  note (shared caches stay out). A token with no leading ticket
+  number, a live worktree with no registry entry, and a live
+  worktree owned by another repo are kept with the reason;
+  unreadable live or worktree listings keep everything with a
+  note. Apply re-plans from a fresh scan and removes only rows
+  safe in both runs.
 
 ### 4.2 Image rules
 
 The lister runs `docker images --filter reference=<prefix>:*`
 and parses repository, tag, image ID and creation time; the
 container side runs `docker ps` and resolves each container to
-its image digest. An image is safe when no running container
-uses its ID and, when the rule sets `older_than_days`, its
-creation time is older than the floor. The plan carries one
-row per image ID, listing all its tags, so several tags
-sharing one ID never plan twice. Kept images say why:
-"used by container `<name>`" or "built `<n>`d ago, floor is
-`<m>`d".
+its image digest. Every image rule also declares `tag_script`,
+the project's tag script (the one resolver): the caller runs
+`tag_script <checkout>` once per live checkout (the main clones
+plus the rule repo's live worktrees), passing the checkout path
+as the script's first argument, and the first stdout line is that
+checkout's live tag in `repository:tag` form (for example
+`acme-dev:aa00001`, never the bare tag). The script must not read
+its working directory instead of its argument: a tag line in any
+other form, or a script that cannot run, keeps every image row
+with the note "live tags unreadable". An image is safe when
+no running container uses its ID, none of its tags is live,
+and, when the rule sets `older_than_days`, its creation time
+is older than the floor. The plan carries one row per image
+ID, listing all its tags, so several tags sharing one ID never
+plan twice. Kept images say why: "used by container
+`<name>`", "tag `<repo:tag>` is live", or "built `<n>`d ago,
+floor is `<m>`d". An unreadable tag script, or a tag line that
+is not `repository:tag`, keeps every image row with a note: an
+unknown live set proves nothing.
 
-Apply re-lists both sides just before `docker rmi <id>` and
-keeps anything that became referenced or cannot be resolved
-to a digest anymore. Removal names the ID, never the tag: a
-tag can move to a new image between plan and apply, an ID
-cannot.
+Apply re-resolves both listings and the live tags once per
+apply run and keeps anything that became referenced or cannot
+be resolved to a digest anymore. Removal names the ID, never
+the tag, and never passes `--force`: a tag can move to a new
+image between plan and apply, an ID cannot, and the daemon
+still refuses an image a container started using.
 
 ### 4.3 Session rules
 
@@ -241,7 +283,43 @@ for `<repo>"), never candidates under this rule. A
 `reviews/` subtree is never a candidate; when a leaf holds
 one, apply removes everything except it.
 
-### 4.4 Build caches
+### 4.4 Per-ticket scratch
+
+Every launch gets a per-ticket scratch directory, resolved by the
+one helper `paths.ticket_scratch_dir`: `<cache>/<repo>/scratch/<number>`
+(for example `<cache>/acme/scratch/1102`). The launch creates it,
+exports it as the unit's `TMPDIR`, `TEMP` and `TMP`, and names it in
+the launch overlay, so probe and coverage scratch lands under one
+ticket-keyed root instead of beside the worktree or the shared
+caches. A `worktree` rule reclaims it by template: the rule names
+`base = "cache"`, `path = "<repo>/scratch"` and
+`template = "{worktree}"`, and a bare ticket number parses as its
+ticket through the leading-number rule. Shared toolchain caches
+never sit under this root (an age rule there would hit them), and
+nothing else writes there: the root holds exactly one entry per
+ticket that ran.
+
+### 4.5 Sweep order
+
+One reclaim sweep removes in order: merged tickets' worktrees
+first with the `gc` proof (the branch stays, never deleted; a
+dirty or unpushed worktree is kept with its reason, reported once),
+then ticket-keyed directories, then images, all bounded by
+`reclaim.max_paths` and `reclaim.every_s`. Worktrees go first so
+one sweep reaches the images a just-removed worktree was pinning:
+after the worktree removals the sweep re-resolves the live tags
+without the removed worktrees before planning the images.
+
+### 4.6 Unremovable entries
+
+Container builds that ran as root leave files the invoking user
+cannot delete (observed: a `LastTest.log` in a build directory).
+A failed removal keeps the row with the reason "root-owned files
+(N bytes), run the build container as the invoking user" and the
+sweep continues; the `hygiene` doctor row warns naming the rule
+and the project.
+
+### 4.7 Build caches
 
 Build caches under a user cache directory are `dir` rules
 under the `cache` base (age, count or size to taste). The
@@ -251,7 +329,7 @@ per-project proof exists for it. A later ticket may revisit
 this with an `until=` filter once the section 8 probes
 settle; until then the doc records the refusal, not a guess.
 
-### 4.5 What a refusal looks like
+### 4.8 What a refusal looks like
 
 Config errors refuse on stderr with exit 4 and plan nothing:
 
@@ -279,7 +357,11 @@ now"), the `disk.ApplyResult.kept` precedent.
   and every branch category keep their meaning. `korapy gc`
   stays clone-scoped and never lists hygiene rows; hygiene
   never deletes a branch or a worktree. Worktree reclaim
-  stays with `gc --apply`, the `disk.py` precedent.
+  stays with `gc --apply`, the `disk.py` precedent. Registered
+  and dangling paths at or below a hygiene-managed root are
+  kept with a hygiene reason instead of planned, so the `gc`
+  plan never disagrees with `korapy disk` about what is
+  reclaimable.
 - `disk` pressure is untouched: `read`, `pressure` and the
   `min_free_pct` / `min_free_gb` thresholds keep their
   meaning, and hygiene inputs never change a reading. Hygiene
@@ -345,6 +427,7 @@ repo = "acme"
 kind = "image"
 prefix = "acme-dev"
 selector = "unreferenced"
+tag_script = "bin/acme-tags"
 older_than_days = 3
 
 [hygiene.acme-build-cache]
@@ -360,8 +443,30 @@ repo = "acme"
 kind = "dir"
 base = "cache"
 path = "acme/scratch"
-selector = "age"
-days = 7
+selector = "worktree"
+owner = "worktree"
+template = "{worktree}"
+grace_hours = 1
+
+[hygiene.acme-builds]
+repo = "acme"
+kind = "dir"
+base = "cache"
+path = "acme/builds"
+selector = "worktree"
+owner = "worktree"
+template = "build-{worktree}"
+grace_hours = 1
+```
+
+Every launch writes its probe scratch to
+`<cache>/acme/scratch/<number>` (the per-ticket scratch dir,
+exported as `TMPDIR`), so the bare number reads as its ticket
+through the leading-number rule. The tag script takes the
+checkout path as its first argument and prints `repository:tag`:
+
+```sh
+bin/acme-tags ~/clones/acme   # prints: acme-dev:aa00001
 ```
 
 `korapy disk` without `--apply` then reports, alongside the
@@ -369,18 +474,23 @@ existing rows:
 
 ```text
 pressure: low
-  /home/someone/state/korapy: 6.00 GB free (12%)
+  ~/.local/state/korapy: 6.00 GB free (12%)
   [safe] hygiene-image deadbee (tags acme-dev:aa00001, acme-dev:aa00002; 2.00 GB): rule acme-images; no container uses it; built 8d ago, floor 3d
   [keep] hygiene-image facefeed (tags acme-dev:aa00003; 2.00 GB): kept: built 21h ago, floor is 3d
-  [safe] hygiene-dir /home/someone/cache/acme/scratch/run-4 (1.50 GB): rule acme-scratch; untouched for 9d, a regular entry inside the cache dir
-  [keep] hygiene-dir /home/someone/cache/acme/scratch/run-9 (5.00 MB): kept: touched 2d ago, rule keeps 7d
+  [safe] hygiene-dir ~/.cache/acme/scratch/1102 (1.50 GB): rule acme-scratch; ticket acme-1102 done; worktree gone; untouched for 9h, grace 1h
+  [keep] hygiene-dir ~/.cache/acme/scratch/1103 (5.00 MB): kept: ticket acme-1103 is still open (rule acme-scratch)
+  [safe] hygiene-dir ~/.cache/acme/builds/build-1102-slug (3.00 GB): rule acme-builds; ticket acme-1102 done; worktree gone; untouched for 9h, grace 1h
+  [keep] hygiene-dir ~/.cache/acme/builds/build-1103-other (2.00 GB): kept: ticket acme-1103 is still open (rule acme-builds)
 ```
 
 With `--apply`, each safe row is re-verified just before
-deletion (image still unreferenced, scratch still old, cache
-still over budget) and anything that changed is kept with
-its reason. The heavy ledger, the host ledger and every
-`reviews/` dir never appear, even under a declared root.
+deletion (worktree still merged and clean, scratch still old,
+cache still over budget, image still unreferenced) and anything
+that changed is kept with its reason. A sweep removes in order
+(worktrees, then directories, then images), so one sweep reaches
+the images a just-removed worktree was pinning. The heavy
+ledger, the host ledger and every `reviews/` dir never appear,
+even under a declared root.
 
 ## 8. Verified versus UNVERIFIED
 
@@ -447,18 +557,27 @@ real filesystem in tests.
    code over injected scans, with adversarial fakes
    (symlink, unreadable mtime, escape, an mtime tie under
    `count` proving the documented name order).
-3. Image planning: prefix filtering and the unreferenced
+3. Image planning (shipped): prefix filtering and the unreferenced
    proof over injected image and container listings, one row
    per image ID listing all its tags, including a tag that
-   moves between plan and apply; starts after the section 8
-   multi-tag `rmi` probe settles.
+   moves between plan and apply, plus the live-tag keep through
+   each rule's declared tag script. The section 8 multi-tag
+   `rmi` probe still settles on a scratch host; removal names
+   the ID, so a moved tag is still removed. Until probe 5
+   settles, a daemon that refuses `rmi <id>` for multi-tagged
+   images keeps those rows with the daemon reason: fail-closed,
+   and the image half does not shrink (follow-up #1680).
 4. Session planning: the `disk.py` proof reused, non-ticket
    names kept as unproven, `reviews/` never a candidate.
 5. Disk wiring: plan section, `--apply` with re-verification,
    human and `--json` output, the ledger and review
    exclusions, the big-dir skip for managed roots, the
    README `--apply` sentence and the `diskcli.py` help
-   text once hygiene rows become apply-eligible.
+   text once hygiene rows become apply-eligible. Shipped for
+   every rule kind (including the ticket-keyed `worktree` dir
+   selector and image `unreferenced` rows), plus the `gc`
+   managed-root exclusion and the `drive reclaim` verb running
+   the same bounded sweep on demand.
 6. Probe follow-ups: settle section 8 on a scratch host and
    file the builder-cache decision (adopt or refuse) with
    evidence.

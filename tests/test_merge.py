@@ -131,6 +131,24 @@ class SequenceForge(FakeForge):
         return MERGE_SHA
 
 
+class NoPendingChecksForge:
+    """A forge without the optional `pending_checks` read.
+
+    Wraps another forge and hides `pending_checks`, the way a forge
+    written before the count read joined the protocol looks to the
+    merge verb. Attribute access delegates to the wrapped forge;
+    only `pending_checks` raises `AttributeError`.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        if name == "pending_checks":
+            raise AttributeError(f"{type(self).__name__} has no pending_checks")
+        return getattr(self._inner, name)
+
+
 class MergeCase(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ)
@@ -262,6 +280,13 @@ class CoreTest(MergeCase):
     def test_lock_path_is_the_one_place_for_the_per_repo_lock(self):
         self.assertEqual(
             merge.lock_path(FORGE_REPO),
+            os.path.join(os.environ["KORAPY_STATE"], "merges", "acme+lib.lock"),
+        )
+
+    def test_lock_path_folds_case_so_variants_share_one_lock(self):
+        self.assertEqual(merge.lock_path("Acme/Lib"), merge.lock_path("acme/lib"))
+        self.assertEqual(
+            merge.lock_path("ACME/LIB"),
             os.path.join(os.environ["KORAPY_STATE"], "merges", "acme+lib.lock"),
         )
 
@@ -509,6 +534,38 @@ class CoreTest(MergeCase):
         self.assertFalse(result.merged)
         self.assertEqual(self.row(result, "open").status, "fail")
         self.assertEqual(len(fake.calls), 1)
+
+
+class BodyReadsTest(unittest.TestCase):
+    """The body link and review record live on the forge interface.
+
+    Merge reads both through its forge object, never through a
+    provider helper; the reference syntax stays in ``gh`` behind the
+    adapter, so the gates can never disagree on a link.
+    """
+
+    def test_objectives_reads_the_link_through_the_forge(self):
+        source = inspect.getsource(merge)
+        self.assertIn("forge.linked_issues", source)
+        self.assertNotIn("body_linked_issue_numbers", source)
+        self.assertNotIn("from korapy.github import gh", source)
+
+    def test_adapter_and_fake_agree_on_links(self):
+        from korapy.github import forge as ghforge
+
+        run = lambda args: (_ for _ in ()).throw(AssertionError("no network reads here"))
+        adapter = ghforge.GithubForge(run)
+        fake = FakeForge()
+        bodies = [
+            "Fix.\n\nCloses #7\n\n## Review\n\nNo findings\n",
+            "Partial.\n\nRefs #8\n",
+            "No link here.\n",
+            "",
+        ]
+        for body in bodies:
+            with self.subTest(body=body):
+                self.assertEqual(adapter.linked_issues(body), fake.linked_issues(body))
+                self.assertEqual(adapter.has_review_section(body), fake.has_review_section(body))
 
 
 class MethodSettingTest(unittest.TestCase):
@@ -901,6 +958,18 @@ class PendingWaitTest(MergeCase):
         self.assertIn("waiting for the forge to report check results", row.detail)
         self.assertNotIn("fix the branch", row.detail)
         self.assertFalse(result.merged)
+
+    def test_forge_without_pending_checks_degrades_to_a_count_less_pending(self):
+        inner = self.fake(checks_state="pending", checks_pending=2)
+        result = self.do_merge(NoPendingChecksForge(inner), plan=True)
+        self.assertEqual(result.exit_code, 1)
+        row = self.row(result, "checks")
+        self.assertEqual(row.status, "pending")
+        self.assertNotIn("still running", row.detail)
+        self.assertIn("waiting for the forge to report check results", row.detail)
+        self.assertNotIn("fix the branch", row.detail)
+        self.assertFalse(result.merged)
+        self.assertEqual(inner.pending_requested, [])
 
     def test_plan_with_wait_settles_without_merging_or_locking(self):
         fake = SequenceForge([self.pr("pending", 2), self.pr("passing")])

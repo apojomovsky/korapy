@@ -22,7 +22,7 @@ class StoreCase(unittest.TestCase):
         self.store = board.open_store(self.path)
         self.addCleanup(self.store.close)
 
-    def stored(self, number, **over: Any):
+    def stored(self, number, now=T0 - 100, **over: Any):
         params: dict[str, Any] = {"repo": REPO, "number": number}
         params.update(over)
         self.store.upsert_item(
@@ -42,7 +42,7 @@ class StoreCase(unittest.TestCase):
                 from_fork=params.get("from_fork", False),
             ),
             operators=["alice"],
-            now=T0 - 100,
+            now=now,
         )
 
 
@@ -99,6 +99,118 @@ class SyncRepoTest(StoreCase):
         self.assertEqual((after.title, after.confidence), (before.title, before.confidence))
         self.assertIsNone(self.store.item(REPO, 2, now=T0)[0])
 
+    def test_fork_lookup_failure_keeps_cursor_and_stores_nothing(self):
+        from tests.test_tracker import FakeRun, item_payload
+
+        from korapy.github import tracker as ghtracker
+
+        gh = FakeRun()
+        cursor = tracker.format_cursor(T0 - 100)
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100&since={cursor}",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        gh.fail(f"repos/{REPO}/pulls/9")
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=cursor,
+        )
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(result.cursor, cursor)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIsNone(self.store.item(REPO, 9, now=T0)[0])
+
+    def test_deleted_fork_repo_syncs_as_external_and_advances_cursor(self):
+        from tests.test_tracker import FakeRun, item_payload
+
+        from korapy.github import tracker as ghtracker
+
+        gh = FakeRun()
+        cursor = tracker.format_cursor(T0 - 100)
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100&since={cursor}",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        gh.add(f"repos/{REPO}/pulls/9", {"head": {"repo": None}})
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=cursor,
+        )
+        self.assertEqual(result.items_seen, 1)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.cursor, tracker.format_cursor(T0))
+        self.assertIsNone(self.store.item(REPO, 9, now=T0)[0])
+        snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(snapshot[(REPO, 9)].from_fork)
+        self.assertTrue(snapshot[(REPO, 9)].external)
+
+    def test_successful_pr_reading_heals_a_guessed_flag(self):
+        self.stored(9, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(rows[(REPO, 9)].external)
+        feed = FakeTracker(
+            [reading(repo=REPO, number=9, kind="pr", from_fork=False, updated_at=T0)]
+        )
+        result = sync.sync_repo(self.store, feed, REPO, operators=["alice"], now=T0, cursor=None)
+        self.assertEqual(result.items_seen, 1)
+        self.assertEqual(result.errors, ())
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertFalse(rows[(REPO, 9)].from_fork)
+        self.assertFalse(rows[(REPO, 9)].external)
+
+    def test_failed_lookup_keeps_a_correct_row_and_cursor(self):
+        from tests.test_tracker import FakeRun, item_payload
+
+        from korapy.github import tracker as ghtracker
+
+        self.stored(9, kind="pr", from_fork=False, tracker_updated_at=T0 - 100)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertFalse(rows[(REPO, 9)].external)
+        gh = FakeRun()
+        cursor = tracker.format_cursor(T0 - 100)
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100&since={cursor}",
+            [item_payload(10, pull_request={}, updated_at=tracker.format_cursor(T0))],
+        )
+        gh.fail(f"repos/{REPO}/pulls/10")
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=cursor,
+        )
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(result.cursor, cursor)
+        self.assertEqual(len(result.errors), 1)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertEqual(
+            (rows[(REPO, 9)].title, rows[(REPO, 9)].from_fork, rows[(REPO, 9)].external),
+            ("Title", False, False),
+        )
+        self.assertNotIn((REPO, 10), rows)
+
     def test_rejected_feed_is_refused_not_an_error(self):
         class RejectingTracker(FakeTracker):
             def changes(self, repo, cursor):
@@ -113,6 +225,30 @@ class SyncRepoTest(StoreCase):
         self.assertEqual(result.errors, ())
         self.assertEqual(len(result.refused), 1)
         self.assertIn(REPO, result.refused[0])
+        self.assertTrue(result.read_refused)
+
+    def test_rejected_board_poll_verifies_nothing(self):
+        from tests.test_board_wiring import FakeBoardTracker
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeBoardTracker(
+            board_items=[],
+            poll_error=tracker.TrackerRejected("tracker rejected: Validation Failed (HTTP 422)"),
+        )
+        result = sync.sync_board_repo(
+            self.store,
+            fake,
+            fake.board_schema(),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            max_pages=5,
+        )
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(len(result.refused), 1)
+        self.assertIn(REPO, result.refused[0])
+        self.assertTrue(result.read_refused)
 
     def test_priority_flows_from_tracker_reading(self):
         fake = FakeTracker([reading(number=1, priority="urgent", updated_at=T0)])
@@ -278,18 +414,21 @@ class PullRequestSyncTest(StoreCase):
 
 
 class SeedForksSyncTest(StoreCase):
-    """The sync primes a tracker's fork cache from the stored PR rows.
+    """The sync primes a tracker's fork cache from the stored non-fork rows.
 
-    A fork origin never changes, so a known pull request costs no
-    ``pulls/{n}`` read even on a cold tracker with an empty cache.
+    A stored non-fork flag always came from a successful read, so a
+    known same-repo pull request costs no ``pulls/{n}`` read even on
+    a cold tracker with an empty cache. A stored fork flag may be a
+    guess an old failed lookup stored, so the feed re-reads it live
+    when the item is delivered again.
     """
 
-    def test_sync_repo_seeds_known_forks_before_the_feed(self):
+    def test_sync_repo_seeds_known_non_forks_before_the_feed(self):
         from tests.test_tracker import FakeRun, item_payload
 
         from korapy.github import tracker as ghtracker
 
-        self.stored(9, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        self.stored(9, kind="pr", from_fork=False, tracker_updated_at=T0 - 100)
         gh = FakeRun()
         gh.add(
             f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100",
@@ -311,6 +450,78 @@ class SeedForksSyncTest(StoreCase):
         )
         self.assertEqual(result.errors, ())
         self.assertEqual([path for path in gh.paths() if path == f"repos/{REPO}/pulls/9"], [])
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertFalse(rows[(REPO, 9)].from_fork)
+
+    def test_sync_repo_rereads_a_stored_fork_flag_live(self):
+        from tests.test_tracker import FakeRun, item_payload, pull_payload
+
+        from korapy.github import tracker as ghtracker
+
+        self.stored(9, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        gh = FakeRun()
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        gh.add(f"repos/{REPO}/pulls/9", pull_payload(9, fork=True))
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=None,
+        )
+        self.assertEqual(result.errors, ())
+        self.assertEqual(
+            [path for path in gh.paths() if path == f"repos/{REPO}/pulls/9"],
+            [f"repos/{REPO}/pulls/9"],
+        )
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(rows[(REPO, 9)].from_fork)
+        self.assertTrue(rows[(REPO, 9)].external)
+
+    def test_poisoned_flag_heals_on_the_next_successful_lookup(self):
+        from tests.test_tracker import FakeRun, item_payload, pull_payload
+
+        from korapy.github import tracker as ghtracker
+
+        self.stored(9, kind="pr", from_fork=True, tracker_updated_at=T0 - 100)
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertTrue(rows[(REPO, 9)].external)
+        gh = FakeRun()
+        gh.add(
+            f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page=100",
+            [
+                item_payload(
+                    9,
+                    pull_request={},
+                    updated_at=tracker.format_cursor(T0),
+                )
+            ],
+        )
+        gh.add(f"repos/{REPO}/pulls/9", pull_payload(9, fork=False))
+        result = sync.sync_repo(
+            self.store,
+            ghtracker.GithubTracker(gh),
+            REPO,
+            operators=["alice"],
+            now=T0,
+            cursor=None,
+        )
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.items_seen, 1)
+        self.assertEqual(result.cursor, tracker.format_cursor(T0))
+        rows = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
+        self.assertFalse(rows[(REPO, 9)].from_fork)
+        self.assertFalse(rows[(REPO, 9)].external)
 
 
 class ResyncTest(StoreCase):
@@ -350,13 +561,48 @@ class ResyncTest(StoreCase):
         fake.items_break_after = 1
         result = sync.resync_repo(self.store, fake, REPO, operators=["alice"], now=T0)
         self.assertEqual(len(result.errors), 1)
-        self.assertEqual(result.cursor, tracker.format_cursor(T0 - 50))
-        self.assertEqual(self.store.get_cursor(REPO, sync.CURSOR_NAME), result.cursor)
+        self.assertIsNone(result.cursor)
+        self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
         row, _ = self.store.item(REPO, 2, now=T0)
         self.assertEqual(row.title, "New")
         for number in (1, 3):
             row, _ = self.store.item(REPO, number, now=T0)
             self.assertEqual(row.confidence, board.CONFIRMED)
+
+    def test_resync_error_keeps_old_cursor_and_next_pass_delivers_rest(self):
+        # A cut-short listing (a pacer refusal mid-walk reads the same
+        # way: the listing raises halfway) never advances the cursor
+        # past the unread items, so they arrive on the next pass
+        # instead of sitting below an advanced cursor for good (#809).
+        self.stored(1, title="Old", tracker_updated_at=T0 - 200)
+        self.store.set_cursor(REPO, sync.CURSOR_NAME, tracker.format_cursor(T0 - 200))
+        failing = FakeTracker(
+            [
+                reading(number=1, title="Old", updated_at=T0 - 200),
+                reading(number=2, title="New", updated_at=T0 - 50),
+                reading(number=3, title="Fresh", updated_at=T0),
+            ]
+        )
+        failing.items_break_after = 2
+        result = sync.resync_repo(self.store, failing, REPO, operators=["alice"], now=T0)
+        self.assertEqual(len(result.errors), 1)
+        self.assertEqual(result.cursor, tracker.format_cursor(T0 - 200))
+        self.assertEqual(
+            self.store.get_cursor(REPO, sync.CURSOR_NAME), tracker.format_cursor(T0 - 200)
+        )
+        whole = FakeTracker(
+            [
+                reading(number=1, title="Old", updated_at=T0 - 200),
+                reading(number=2, title="New", updated_at=T0 - 50),
+                reading(number=3, title="Fresh", updated_at=T0),
+            ]
+        )
+        result = sync.resync_repo(self.store, whole, REPO, operators=["alice"], now=T0)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.items_seen, 3)
+        self.assertEqual(result.cursor, tracker.format_cursor(T0))
+        row, _ = self.store.item(REPO, 3, now=T0)
+        self.assertEqual(row.title, "Fresh")
 
     def test_resync_empty_listing_marks_everything_absent(self):
         self.stored(1)
@@ -379,10 +625,79 @@ class ResyncTest(StoreCase):
         self.assertEqual(row.confidence, board.CONFIRMED)
 
 
+class PacerCutSyncTest(StoreCase):
+    """A pacer refusal mid-feed keeps the cursor; the next pass delivers.
+
+    The feed's first page lists on the agent class (a first sync
+    takes what it needs); when the bucket refuses the second page,
+    the sync keeps its cursor and the unread items arrive next pass
+    instead of sitting below an advanced cursor for good (#809).
+    """
+
+    def test_pacer_refusal_keeps_cursor_and_next_pass_delivers(self):
+        import json as jsonlib
+
+        from korapy.github import gh as ghmod
+        from korapy.github import tracker as ghtracker
+        from tests.test_tracker import item_payload
+
+        per_page = ghtracker.PER_PAGE
+        base = f"repos/{REPO}/issues?state=all&sort=updated&direction=asc&per_page={per_page}"
+        first = [
+            item_payload(number, updated_at=tracker.format_cursor(T0 + number))
+            for number in range(1, per_page + 1)
+        ]
+        tail = [
+            item_payload(
+                per_page + 1,
+                updated_at=tracker.format_cursor(T0 + per_page + 1),
+            )
+        ]
+        refusal = (
+            "loop share exhausted (1 points would dip into the "
+            "30-point reserve kept for agent calls; shortfall 1 "
+            "points, refill needs 1s); retry next pass"
+        )
+        priorities: list = []
+        pages: dict = {base: first, base + "&page=2": ghmod.GhError("unavailable", refusal)}
+
+        def run(args, priority="loop"):
+            priorities.append(priority)
+            answer = pages[args[1]]
+            if isinstance(answer, Exception):
+                raise answer
+            return jsonlib.dumps(answer)
+
+        adapter = ghtracker.GithubTracker(run)
+        result = sync.sync_repo(self.store, adapter, REPO, operators=["alice"], now=T0, cursor=None)
+        self.assertEqual(result.items_seen, 0)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("loop share exhausted", result.errors[0])
+        self.assertIsNone(result.cursor)
+        self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
+        self.assertEqual(self.store.items(repo=REPO), [])
+        # The cut happened on the agent class: the first sync takes
+        # what it needs instead of failing at the loop reserve (both
+        # the full first page and the refused second page).
+        self.assertEqual(priorities, ["agent", "agent"])
+
+        pages[base + "&page=2"] = tail
+        result = sync.sync_repo(self.store, adapter, REPO, operators=["alice"], now=T0, cursor=None)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.items_seen, per_page + 1)
+        self.assertEqual(result.cursor, tracker.format_cursor(T0 + per_page + 1))
+        self.assertEqual(self.store.get_cursor(REPO, sync.CURSOR_NAME), result.cursor)
+        rows = self.store.items(repo=REPO)
+        self.assertEqual(len(rows), per_page + 1)
+
+
 class AuditTest(StoreCase):
     def test_audit_rereads_oldest_first(self):
         self.stored(1)
-        self.stored(2)
+        # Row 2 verified most recently, so the limit-2 slice must skip
+        # it for row 3: identical stamps would pass on the number
+        # tiebreak without proving oldest-first order.
+        self.stored(2, now=T0 - 50)
         self.stored(3)
         fake = FakeTracker(
             [
@@ -394,9 +709,12 @@ class AuditTest(StoreCase):
         result = sync.audit_repo(self.store, fake, REPO, operators=["alice"], now=T0, limit=2)
         self.assertEqual(result.items_seen, 2)
         self.assertEqual(result.errors, ())
-        self.assertEqual([call[1:] for call in fake.calls], [(REPO, 1), (REPO, 2)])
-        row, _ = self.store.item(REPO, 1, now=T0)
-        self.assertEqual(row.title, "One")
+        self.assertEqual([call[1:] for call in fake.calls], [(REPO, 1), (REPO, 3)])
+        for number, title in ((1, "One"), (3, "Three")):
+            row, _ = self.store.item(REPO, number, now=T0)
+            self.assertEqual(row.title, title)
+        row, _ = self.store.item(REPO, 2, now=T0)
+        self.assertEqual(row.title, "Title")
 
     def test_audit_isolates_a_failing_item(self):
         self.stored(1)
@@ -595,6 +913,9 @@ class UnreadableListingStore:
     def items(self, *args, **kwargs):
         raise self.problem
 
+    def claims_all(self):
+        raise self.problem
+
     def drift_flags(self):
         raise self.problem
 
@@ -630,6 +951,7 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(
             self.store,
             self.factory(
@@ -655,8 +977,9 @@ class SyncAllTest(StoreCase):
                 adopted,
                 written,
                 audit_errors,
+                failed,
             ),
-            (2, [], [], [], [], [], (), (), ()),
+            (2, [], [], [], [], [], (), (), (), ()),
         )
         self.assertEqual(self.store.get_cursor(REPO, sync.CURSOR_NAME), tracker.format_cursor(T0))
         self.assertEqual(
@@ -677,6 +1000,7 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(
             self.store,
             self.factory(
@@ -696,6 +1020,7 @@ class SyncAllTest(StoreCase):
         self.assertEqual(errors, [])
         self.assertEqual(refused, [])
         self.assertEqual(adopt_errors, [])
+        self.assertEqual(failed, ())
         self.assertEqual(len(store_errors), 1)
         self.assertIn(f"{REPO}#1", store_errors[0])
         self.assertEqual(
@@ -715,7 +1040,9 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(self.store, self.factory({}), operators=["alice"], now=T0)
+        self.assertEqual(failed, (REPO,))
         self.assertEqual(seen, 0)
         self.assertEqual(len(errors), 1)
         self.assertIn(REPO, errors[0])
@@ -735,7 +1062,9 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(self.store, self.factory({}), operators=["alice"], now=T0)
+        self.assertEqual(failed, ())
         # A repo holding only a pull-request row (a board PR card from a
         # repo with no tracked issues) holds no ticket, so the pass
         # neither spends a feed listing on it nor logs a no-tracker
@@ -751,8 +1080,9 @@ class SyncAllTest(StoreCase):
                 adopted,
                 written,
                 audit_errors,
+                failed,
             ),
-            (0, [], [], [], [], [], (), (), ()),
+            (0, [], [], [], [], [], (), (), (), ()),
         )
         snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
         self.assertEqual(snapshot[(self.OTHER, 9)].kind, "pr")
@@ -760,7 +1090,7 @@ class SyncAllTest(StoreCase):
     def test_no_factory_syncs_nothing(self):
         self.assertEqual(
             drive.sync_all(self.store, None, operators=["alice"], now=T0),
-            (0, [], [], [], [], [], (), (), ()),
+            (0, [], [], [], [], [], (), (), (), ()),
         )
 
     def test_pass_audits_the_rows_the_feed_skipped(self):
@@ -776,7 +1106,7 @@ class SyncAllTest(StoreCase):
                 return [], cursor
 
         fake = SkippingFeedTracker([reading(number=1, state="closed", updated_at=T0)])
-        seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+        seen, errors, store_errors, refused, _, _, _, _, audit_errors, _ = drive.sync_all(
             self.store,
             lambda repo: fake,
             operators=["alice"],
@@ -830,23 +1160,110 @@ class SyncAllTest(StoreCase):
                 return [], cursor
 
         fake = SkippingFeedTracker([reading(number=1, updated_at=T0)])
-        seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+        seen, errors, store_errors, refused, _, _, _, _, audit_errors, _ = drive.sync_all(
             self.store, lambda repo: fake, operators=["alice"], now=T0, audit_per_pass=0
         )
         self.assertEqual((seen, errors, store_errors, refused, audit_errors), (0, [], [], [], ()))
         self.assertFalse([call for call in fake.calls if call[0] == "item"])
 
+    def test_broken_schema_age_setting_is_a_store_line_not_an_outage(self):
+        from tests.test_board_wiring import FakeBoardTracker
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeBoardTracker(
+            [reading(number=1, updated_at=T0)],
+            board_items=[reading(number=1, updated_at=T0)],
+        )
+        with mock.patch.object(
+            sync,
+            "schema_max_age_limit",
+            side_effect=settings.SettingsError("board.schema_max_age_s is broken"),
+        ):
+            seen, errors, store_errors, refused, _, _, _, _, audit_errors, _ = drive.sync_all(
+                self.store, lambda repo: fake, operators=["alice"], now=T0
+            )
+        # The drive pass has no ops root, so the host setting stays
+        # broken for every repo: the board step reports it as a store
+        # line (exit 4 with nothing synced), never an outage line, and
+        # the schema is never read live.
+        self.assertEqual(errors, [])
+        self.assertEqual(len(store_errors), 1)
+        self.assertIn("board.schema_max_age_s", store_errors[0])
+        self.assertEqual(fake.board_calls, [])
+
+    def test_broken_audit_setting_is_a_store_line(self):
+        # The ticket's scenario: KORAPY_SYNC_AUDIT_PER_PASS=many. The
+        # audit default fails before any repo runs, so the pass reports
+        # the line instead of raising past the caller: no repo syncs,
+        # nothing is refused, and the audit never runs.
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeTracker([reading(number=1, updated_at=T0)])
+        with mock.patch.dict(os.environ, {"KORAPY_SYNC_AUDIT_PER_PASS": "many"}):
+            seen, errors, store_errors, refused, _, _, _, _, audit_errors, failed = drive.sync_all(
+                self.store, lambda repo: fake, operators=["alice"], now=T0
+            )
+        self.assertEqual((seen, errors, refused, audit_errors, failed), (0, [], [], (), ()))
+        self.assertEqual(len(store_errors), 1)
+        self.assertIn("KORAPY_SYNC_AUDIT_PER_PASS", store_errors[0])
+        self.assertEqual(fake.calls, [])
+
+    def test_broken_env_audit_default_is_a_store_line(self):
+        # One broken env value poisons every settings load, so the
+        # audit default itself fails before any repo runs: the pass
+        # reports the line instead of raising past the caller.
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeTracker([reading(number=1, updated_at=T0)])
+        with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
+            result = drive.sync_all(self.store, lambda repo: fake, operators=["alice"], now=T0)
+        seen, errors, store_errors, refused, _, _, _, _, _, _ = result
+        self.assertEqual((seen, errors, refused), (0, [], []))
+        self.assertEqual(len(store_errors), 1)
+        self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", store_errors[0])
+
     def test_pass_skips_audit_when_the_feed_failed(self):
         self.stored(1, tracker_updated_at=T0 - 100)
         fake = FakeTracker([reading(number=1, updated_at=T0)])
         fake.changes_error = "connection refused"
-        seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+        seen, errors, store_errors, refused, _, _, _, _, audit_errors, failed = drive.sync_all(
             self.store, lambda repo: fake, operators=["alice"], now=T0
         )
         self.assertEqual(seen, 0)
         self.assertEqual(len(errors), 1)
+        self.assertEqual(failed, (REPO,))
         self.assertEqual(audit_errors, ())
         self.assertFalse([call for call in fake.calls if call[0] == "item"])
+
+    def test_failed_repo_is_reported_while_the_other_repo_syncs(self):
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        down = FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)])
+        down.changes_error = "connection refused"
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: down,
+        }
+        seen, errors, _, _, _, _, _, _, _, failed = drive.sync_all(
+            self.store, table.__getitem__, operators=["alice"], now=T0
+        )
+        self.assertEqual(seen, 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(self.OTHER, errors[0])
+        self.assertEqual(failed, (self.OTHER,))
+
+    def test_failed_board_poll_marks_the_repo_failed(self):
+        from tests.test_board_wiring import FakeBoardTracker
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeBoardTracker(
+            [reading(number=1, updated_at=T0)],
+            board_items=[],
+            poll_error=tracker.TrackerError("connection refused"),
+        )
+        seen, errors, _, _, _, _, _, _, _, failed = drive.sync_all(
+            self.store, lambda repo: fake, operators=["alice"], now=T0
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(failed, (REPO,))
 
     def test_failing_audit_is_reported_without_failing_the_pass(self):
         # The rolling audit is best-effort: a row the tracker no longer
@@ -855,9 +1272,10 @@ class SyncAllTest(StoreCase):
         self.stored(1, tracker_updated_at=T0 - 100)
         fake = FakeTracker()
         fake.item_errors[(REPO, 1)] = tracker.TrackerError("tracker unreachable: gone")
-        seen, errors, store_errors, refused, _, _, _, _, audit_errors = drive.sync_all(
+        seen, errors, store_errors, refused, _, _, _, _, audit_errors, failed = drive.sync_all(
             self.store, lambda repo: fake, operators=["alice"], now=T0
         )
+        self.assertEqual(failed, ())
         self.assertEqual(seen, 0)
         self.assertEqual(errors, [])
         self.assertEqual(store_errors, [])
@@ -865,7 +1283,7 @@ class SyncAllTest(StoreCase):
         self.assertEqual(len(audit_errors), 1)
         self.assertIn(f"{REPO}#1", audit_errors[0])
 
-    def test_rejected_feed_is_refused_not_an_error(self):
+    def test_rejected_feed_is_refused_and_unverified(self):
         class RejectingTracker(FakeTracker):
             def changes(self, repo, cursor):
                 raise tracker.TrackerRejected("tracker rejected: Validation Failed (HTTP 422)")
@@ -881,14 +1299,73 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(self.store, lambda repo: RejectingTracker(), operators=["alice"], now=T0)
         self.assertEqual(seen, 0)
         self.assertEqual(errors, [])
         self.assertEqual(len(refused), 1)
         self.assertIn("tracker rejected", refused[0])
+        self.assertEqual(failed, (REPO,))
         self.assertEqual(store_errors, [])
         self.assertEqual(adopt_errors, [])
         self.assertEqual(audit_errors, ())
+
+    def test_rejected_board_poll_is_refused_and_unverified(self):
+        from tests.test_board_wiring import FakeBoardTracker
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeBoardTracker(
+            [reading(number=1, updated_at=T0)],
+            board_items=[],
+            poll_error=tracker.TrackerRejected("tracker rejected: Validation Failed (HTTP 422)"),
+        )
+        (
+            seen,
+            errors,
+            store_errors,
+            refused,
+            adopt_errors,
+            status_errors,
+            adopted,
+            written,
+            audit_errors,
+            failed,
+        ) = drive.sync_all(self.store, lambda repo: fake, operators=["alice"], now=T0)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(refused), 1)
+        self.assertIn("tracker rejected", refused[0])
+        self.assertEqual(failed, (REPO,))
+
+    def test_adopt_refused_after_a_fresh_poll_stays_verified(self):
+        from tests.test_board_wiring import FakeBoardTracker
+
+        class AdoptRejectingBoardTracker(FakeBoardTracker):
+            board_adopt_limit = 10
+
+            def adopt_missing(self, project_id, repo, present, *, limit, now):
+                raise tracker.TrackerRejected("tracker rejected: Validation Failed (HTTP 422)")
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = AdoptRejectingBoardTracker(
+            [reading(number=1, updated_at=T0)],
+            board_items=[reading(number=1, updated_at=T0)],
+        )
+        (
+            seen,
+            errors,
+            store_errors,
+            refused,
+            adopt_errors,
+            status_errors,
+            adopted,
+            written,
+            audit_errors,
+            failed,
+        ) = drive.sync_all(self.store, lambda repo: fake, operators=["alice"], now=T0)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(refused), 1)
+        self.assertIn("tracker rejected", refused[0])
+        self.assertEqual(failed, ())
 
     def test_unreadable_repo_listing_is_one_store_line(self):
         for problem in (
@@ -906,6 +1383,7 @@ class SyncAllTest(StoreCase):
                         [],
                         [],
                         [],
+                        (),
                         (),
                         (),
                         (),
@@ -937,6 +1415,7 @@ class SyncAllTest(StoreCase):
             adopted,
             written,
             audit_errors,
+            failed,
         ) = drive.sync_all(
             self.store,
             lambda repo: RejectingBoardTracker([reading(number=1, updated_at=T0)]),
@@ -949,6 +1428,7 @@ class SyncAllTest(StoreCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(refused), 1)
         self.assertIn("tracker rejected", refused[0])
+        self.assertEqual(failed, ())
         self.assertEqual(store_errors, [])
         self.assertEqual(adopt_errors, [])
         self.assertEqual(audit_errors, ())
@@ -972,11 +1452,195 @@ class SyncAllTest(StoreCase):
 
         self.assertEqual(
             drive.sync_all(self.store, factory, operators=["alice"], now=T0, rest_budget=budget),
-            (0, [], [], [], [], [], (), (), ()),
+            (0, [], [], [], [], [], (), (), (), ("acme/api", "acme/app")),
         )
         self.assertEqual(consulted, [])
         self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
         self.assertIsNone(self.store.get_cursor(self.OTHER, sync.CURSOR_NAME))
+
+    def test_partially_spent_budget_marks_the_skipped_repo_failed(self):
+        from korapy import trackers
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        budget = trackers.RestBudget(2)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app/issues"])
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)]),
+        }
+
+        def factory(repo):
+            if repo == self.OTHER:
+                budget.wrap(lambda args: "{}")(["api", "repos/acme/api/issues"])
+            return table[repo]
+
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(self.store, factory, operators=["alice"], now=T0, rest_budget=budget)
+        self.assertEqual(errors, [])
+        self.assertEqual(seen, 1)
+        self.assertEqual(failed, (REPO,))
+        self.assertIsNotNone(self.store.get_cursor(self.OTHER, sync.CURSOR_NAME))
+        self.assertIsNone(self.store.get_cursor(REPO, sync.CURSOR_NAME))
+
+    def test_spent_budget_records_skipped_repos_separately(self):
+        from korapy import trackers
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        budget = trackers.RestBudget(1)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app"])
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)]),
+        }
+        budget_skipped: set = set()
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(
+            self.store,
+            table.__getitem__,
+            operators=["alice"],
+            now=T0,
+            rest_budget=budget,
+            budget_skipped=budget_skipped,
+        )
+        self.assertEqual((seen, errors), (0, []))
+        self.assertEqual(failed, (self.OTHER, REPO))
+        self.assertEqual(budget_skipped, {REPO, self.OTHER})
+
+    def test_genuinely_failed_repo_is_not_budget_skipped(self):
+        self.stored(1, tracker_updated_at=T0 - 100)
+        fake = FakeTracker([reading(number=1, updated_at=T0)])
+        fake.changes_error = "connection refused"
+        budget_skipped: set = set()
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(
+            self.store,
+            lambda repo: fake,
+            operators=["alice"],
+            now=T0,
+            budget_skipped=budget_skipped,
+        )
+        self.assertEqual(seen, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(failed, (REPO,))
+        self.assertEqual(budget_skipped, set())
+
+    def test_partially_spent_budget_records_only_the_unrun_repo(self):
+        from korapy import trackers
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        budget = trackers.RestBudget(2)
+        budget.wrap(lambda args: "{}")(["api", "repos/acme/app/issues"])
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)]),
+        }
+
+        def factory(repo):
+            if repo == self.OTHER:
+                budget.wrap(lambda args: "{}")(["api", "repos/acme/api/issues"])
+            return table[repo]
+
+        budget_skipped: set = set()
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(
+            self.store,
+            factory,
+            operators=["alice"],
+            now=T0,
+            rest_budget=budget,
+            budget_skipped=budget_skipped,
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(seen, 1)
+        self.assertEqual(failed, (REPO,))
+        self.assertEqual(budget_skipped, {REPO})
+
+    def test_genuine_failure_and_budget_skip_coexist(self):
+        from korapy import trackers
+
+        self.stored(1, tracker_updated_at=T0 - 100)
+        self.stored(2, repo=self.OTHER, tracker_updated_at=T0 - 100)
+        budget = trackers.RestBudget(1)
+        down = FakeTracker([reading(repo=self.OTHER, number=2, updated_at=T0)])
+        down.changes_error = "connection refused"
+        table = {
+            REPO: FakeTracker([reading(number=1, updated_at=T0)]),
+            self.OTHER: down,
+        }
+
+        def factory(repo):
+            if repo == self.OTHER:
+                budget.wrap(lambda args: "{}")(["api", "repos/acme/api/issues"])
+            return table[repo]
+
+        budget_skipped: set = set()
+        (
+            seen,
+            errors,
+            _store_errors,
+            _refused,
+            _adopt_errors,
+            _status_errors,
+            _adopted,
+            _written,
+            _audit_errors,
+            failed,
+        ) = drive.sync_all(
+            self.store,
+            factory,
+            operators=["alice"],
+            now=T0,
+            rest_budget=budget,
+            budget_skipped=budget_skipped,
+        )
+        self.assertEqual(seen, 0)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(self.OTHER, errors[0])
+        self.assertEqual(failed, (self.OTHER, REPO))
+        self.assertEqual(budget_skipped, {REPO})
 
 
 class StoreErrorKindTest(StoreCase):

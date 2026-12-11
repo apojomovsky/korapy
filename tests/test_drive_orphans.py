@@ -136,6 +136,88 @@ class IsOrphanTest(unittest.TestCase):
         )
 
 
+class StatusLiveKeysTest(unittest.TestCase):
+    def check(self, tickets, **over):
+        values = {
+            "live_units": frozenset(),
+            "agent_states": None,
+            "agent_tickets": None,
+        }
+        values.update(over)
+        return drive.status_live_keys(tickets, **values)
+
+    def test_no_inputs_read_as_nobody_live(self):
+        self.assertEqual(self.check([("app", 7)]), set())
+
+    def test_every_input_unknown_reads_liveness_as_unknown(self):
+        self.assertIsNone(self.check([("app", 7)], live_units=None))
+
+    def test_a_live_unit_counts(self):
+        self.assertEqual(
+            self.check([("app", 7)], live_units=frozenset({("app", 7)})),
+            {("app", 7)},
+        )
+
+    def test_a_live_unit_for_another_ticket_does_not_cover(self):
+        self.assertEqual(
+            self.check([("app", 7)], live_units=frozenset({("app", 9)})),
+            set(),
+        )
+
+    def test_a_live_entry_for_the_ticket_counts(self):
+        self.assertEqual(
+            self.check(
+                [("app", 7)],
+                agent_states={"unit-1": (registry.LIVE, NOW - 10.0)},
+                agent_tickets={"unit-1": ("app", 7)},
+            ),
+            {("app", 7)},
+        )
+
+    def test_a_stale_entry_for_the_ticket_counts(self):
+        self.assertEqual(
+            self.check(
+                [("app", 7)],
+                agent_states={"unit-1": (registry.STALE, NOW - 10.0)},
+                agent_tickets={"unit-1": ("app", 7)},
+            ),
+            {("app", 7)},
+        )
+
+    def test_a_finished_entry_for_the_ticket_does_not_count(self):
+        self.assertEqual(
+            self.check(
+                [("app", 7)],
+                agent_states={"unit-1": (registry.FINISHED, NOW - 10.0)},
+                agent_tickets={"unit-1": ("app", 7)},
+            ),
+            set(),
+        )
+
+    def test_the_newest_entry_for_the_ticket_wins(self):
+        self.assertEqual(
+            self.check(
+                [("app", 7)],
+                agent_states={
+                    "unit-1": (registry.LIVE, NOW - 100.0),
+                    "unit-2": (registry.FINISHED, NOW - 10.0),
+                },
+                agent_tickets={"unit-1": ("app", 7), "unit-2": ("app", 7)},
+            ),
+            set(),
+        )
+
+    def test_an_entry_for_another_ticket_does_not_cover(self):
+        self.assertEqual(
+            self.check(
+                [("app", 7)],
+                agent_states={"unit-1": (registry.LIVE, NOW - 10.0)},
+                agent_tickets={"unit-1": ("app", 9)},
+            ),
+            set(),
+        )
+
+
 class ReleaseOrphansTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="korapy-orphans-")
@@ -158,6 +240,107 @@ class ReleaseOrphansTest(unittest.TestCase):
         self.assertIn("app#7", logged)
         self.assertIn("released dead claim", logged)
         self.assertIsNone(store.claim_of("app", 7))
+
+    def test_an_unverified_repo_is_refused_with_the_claim_kept(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        released, logged = self.recover(store, sync_failed_repos=frozenset({"app"}))
+        self.assertEqual(released, 0)
+        self.assertIn("orphan recovery refused app: sync failed, claims kept", logged)
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found.agent, made.agent)
+
+    def test_a_failed_repo_with_rows_but_no_claims_stays_silent(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        released, logged = self.recover(store, sync_failed_repos=frozenset({"app"}))
+        self.assertEqual(released, 0)
+        self.assertEqual(logged, "")
+
+    def test_two_failed_repos_holding_claims_name_both_refusals(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 9)
+        released, logged = self.recover(store, sync_failed_repos=frozenset({"app", "other"}))
+        self.assertEqual(released, 0)
+        app_line = "orphan recovery refused app: sync failed, claims kept"
+        other_line = "orphan recovery refused other: sync failed, claims kept"
+        self.assertIn(app_line, logged)
+        self.assertIn(other_line, logged)
+        self.assertLess(logged.index(app_line), logged.index(other_line))
+
+    def test_a_budget_skipped_repo_names_the_spent_budget(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        released, logged = self.recover(
+            store,
+            sync_failed_repos=frozenset({"app"}),
+            budget_skipped_repos=frozenset({"app"}),
+        )
+        self.assertEqual(released, 0)
+        self.assertIn("orphan recovery refused app: rest budget spent, claims kept", logged)
+        self.assertNotIn("sync failed", logged)
+        found = store.claim_of("app", 7)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(found.agent, made.agent)
+
+    def test_two_failed_repos_split_genuine_and_budget_wording(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 9)
+        released, logged = self.recover(
+            store,
+            sync_failed_repos=frozenset({"app", "other"}),
+            budget_skipped_repos=frozenset({"other"}),
+        )
+        self.assertEqual(released, 0)
+        app_line = "orphan recovery refused app: sync failed, claims kept"
+        other_line = "orphan recovery refused other: rest budget spent, claims kept"
+        self.assertIn(app_line, logged)
+        self.assertIn(other_line, logged)
+        self.assertLess(logged.index(app_line), logged.index(other_line))
+
+    def test_a_verified_repo_still_releases_while_another_repo_is_refused(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 9, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 9)
+        released, logged = self.recover(store, sync_failed_repos=frozenset({"other"}))
+        self.assertEqual(released, 1)
+        self.assertIsNone(store.claim_of("app", 7))
+        self.assertIn("orphan recovery refused other: sync failed, claims kept", logged)
+        held = store.claim_of("other", 9)
+        self.assertIsNotNone(held)
+        assert held is not None
+        self.assertEqual(held.agent, AGENT)
+
+    def test_the_release_event_carries_the_orphan_cause(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        made = claimed(store, "app", 7)
+        events: list = []
+        out = io.StringIO()
+        released = drive.release_orphans(store, now=NOW, out=out, events=events, **orphan_kwargs())
+        self.assertEqual(released, 1)
+        self.assertEqual(
+            events,
+            [
+                {
+                    "event": "release",
+                    "at": NOW,
+                    "ticket": "app#7",
+                    "agent": made.agent,
+                    "cause": "orphan",
+                }
+            ],
+        )
 
     def test_release_keeps_the_epoch_for_the_next_claim(self):
         store = stored(self.db, [("app", 7, "open")])
@@ -352,6 +535,36 @@ class OrphanPassTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("released dead claim", out.getvalue())
         self.assertIsNone(store.claim_of("app", 7))
+
+    def test_the_pass_refuses_the_orphan_for_the_repo_whose_sync_failed(self):
+        store = stored(self.db, [("app", 7, "open"), ("other", 7, "open")])
+        self.addCleanup(store.close)
+        claimed(store, "app", 7)
+        claimed(store, "other", 7)
+        up = FakeTracker([reading(repo="app", number=7, updated_at=NOW)])
+        down = FakeTracker([reading(repo="other", number=7, updated_at=OLD)])
+        down.changes_error = "connection refused"
+        by_repo = {"app": up, "other": down}
+        out, err = io.StringIO(), io.StringIO()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            found=[("blue", [("app", 7, "start"), ("other", 7, "start")])],
+            policy_dir=self.policies,
+            tracker_factory=lambda repo: by_repo[repo],
+            now=NOW,
+            **orphan_kwargs(),
+        )
+        self.assertEqual(code, 0)
+        self.assertIsNone(store.claim_of("app", 7))
+        self.assertIn("released dead claim", out.getvalue())
+        held = store.claim_of("other", 7)
+        self.assertIsNotNone(held)
+        assert held is not None
+        self.assertEqual(held.agent, AGENT)
+        self.assertIn("orphan recovery refused other: sync failed, claims kept", out.getvalue())
 
     def test_the_pass_leaves_a_present_holder_claimed(self):
         store = stored(self.db, [("app", 7, "open")])

@@ -11,10 +11,12 @@ import io
 import os
 import tempfile
 import unittest
+from collections.abc import Iterable
 from unittest import mock
 
-from korapy import board, boardcli, boardstatus, sync
+from korapy import board, boardcli, boardstatus, registry, repomaps, settings, sync, units
 from korapy import tracker as iface
+from korapy import projects as projects_mod
 from korapy.github.board import BoardSchema, FieldDef
 from korapy.trackers import SetupEntry
 from tests.test_tracker import reading
@@ -61,7 +63,7 @@ class FakeBoardTracker:
         adopt_limit=20,
         ids=None,
         pulls=None,
-        added=(),
+        added: Iterable[str] = (),
         refused=(),
         stopped=None,
         write_errors=None,
@@ -76,7 +78,7 @@ class FakeBoardTracker:
         self.board_adopt_limit = adopt_limit
         self.board_status_ids = dict(ids) if ids is not None else dict(IDS)
         self.pulls = dict(pulls or {})
-        self.added = list(added)
+        self.added: list[str] = list(added)
         self.refused = list(refused)
         self.stopped = stopped
         self.write_errors = dict(write_errors or {})
@@ -126,7 +128,8 @@ class FakeBoardTracker:
         # NOTE: BoardAdopt is (added, kept, refused, stopped): refused
         # lines ride third, kept stays empty in this fake.
         if not hasattr(self, "_adopted_done"):
-            self._adopted_done = set()
+            # Typed: `name in <untyped set>` reads as always true.
+            self._adopted_done: set[str] = set()
         present_numbers = {number for key_repo, number in present if key_repo == repo}
         added = []
         for name in self.added:
@@ -243,6 +246,13 @@ class SweepCase(unittest.TestCase):
         finally:
             store.close()
 
+    def claim(self, number, agent="agent-1"):
+        store = board.open_store(self.path)
+        try:
+            store.claim(REPO, number, agent, "host-1", now=T0)
+        finally:
+            store.close()
+
     def sweep(
         self,
         entries,
@@ -250,8 +260,10 @@ class SweepCase(unittest.TestCase):
         *,
         plan=True,
         names=None,
+        live=None,
         lock=_DEFAULT_LOCK,
         lock_path="/state/drive.lock",
+        production_live=False,
     ):
         table = {candidate.name: tracker for candidate, tracker in zip(entries, trackers)}
 
@@ -273,8 +285,10 @@ class SweepCase(unittest.TestCase):
             err=self.err,
             now=T0,
             plan=plan,
+            live=live,
             lock=lock,
             lock_path=lock_path,
+            production_live=production_live,
         )
 
 
@@ -321,6 +335,24 @@ class PlanTest(SweepCase):
         )
         self.assertEqual(code, 3)
         self.assertIn("boom", self.err.getvalue())
+
+    def test_broken_schema_age_setting_exits_four(self):
+        with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
+            code = self.sweep([entry()], [FakeBoardTracker([])], plan=True)
+        self.assertEqual(code, 4)
+        self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", self.err.getvalue())
+
+    def test_schema_age_failure_in_plan_exits_four(self):
+        # The schema-age read itself fails (the entry resolved fine):
+        # the plan reports a usage line, never an outage line.
+        with mock.patch.object(
+            sync,
+            "cached_board_schema",
+            side_effect=settings.SettingsError("board.schema_max_age_s is broken"),
+        ):
+            code = self.sweep([entry()], [FakeBoardTracker([])], plan=True)
+        self.assertEqual(code, 4)
+        self.assertIn("board.schema_max_age_s", self.err.getvalue())
 
     def test_rejected_poll_exits_one(self):
         code = self.sweep(
@@ -405,6 +437,24 @@ class ApplyTest(SweepCase):
             plan=False,
         )
         self.assertEqual(code, 3)
+
+    def test_apply_broken_schema_age_setting_exits_four(self):
+        with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
+            code = self.sweep([entry()], [FakeBoardTracker([])], plan=False)
+        self.assertEqual(code, 4)
+        self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", self.err.getvalue())
+
+    def test_schema_age_failure_in_apply_exits_four(self):
+        # The schema-age read itself fails (the entry resolved fine):
+        # the apply reports a usage line, never an outage line.
+        with mock.patch.object(
+            sync,
+            "cached_board_schema",
+            side_effect=settings.SettingsError("board.schema_max_age_s is broken"),
+        ):
+            code = self.sweep([entry()], [FakeBoardTracker([])], plan=False)
+        self.assertEqual(code, 4)
+        self.assertIn("board.schema_max_age_s", self.err.getvalue())
 
     def test_apply_refused_with_nothing_applied_exits_one(self):
         code = self.sweep(
@@ -544,6 +594,33 @@ class SharedPullsAccessorTest(SweepCase):
         self.assertIn(f"{REPO}#7: state open, set Status to 'In review'", self.out.getvalue())
         self.assertEqual(len(tracker.pulls_calls), 1)
 
+    def test_plan_stale_claimed_card_lists_available_with_no_live_agent(self):
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Claimed")])
+        code = self.sweep([entry()], [tracker], plan=True, live=set())
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
+
+    def test_plan_live_claim_with_an_open_pull_lists_claimed(self):
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker(
+            [card(7, status="In review")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr")]},
+        )
+        code = self.sweep([entry()], [tracker], plan=True, live={(REPO, 7)})
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
+
+    def test_plan_unknown_liveness_reads_claims_as_live(self):
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Available")])
+        code = self.sweep([entry()], [tracker], plan=True)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
+
     def test_plan_with_rate_limited_pulls_notes_and_lists_no_moves(self):
         self.seed(7)
         tracker = FakeBoardTracker(
@@ -582,6 +659,262 @@ class SweepCapTest(SweepCase):
 
     def test_the_round_cap_is_generous(self):
         self.assertGreaterEqual(boardcli.MAX_APPLY_ROUNDS, 20)
+
+
+class LiveAgreementCase(SweepCase):
+    """The sweep and the loop pass read liveness through one resolver. Fakes only.
+
+    The project names its repo short (``app``) while the board store
+    claims the tracker spelling (``example/demo``); the registry and
+    the unit names carry the short spelling too. A recording fake
+    stands in for the unit listing, real registry files in a scratch
+    dir for the registry, and a real scratch board store for the
+    claims. No ``gh``, no network, no real state dir.
+    """
+
+    SHORT = "app"
+    UNIT = "blue-agent-app-7"
+
+    def setUp(self):
+        super().setUp()
+        self.regdir = os.path.join(self.tmp.name, "agents")
+        os.makedirs(self.regdir)
+        self.registered = [
+            projects_mod.Project(name="blue", unit_prefix="blue-agent-", root=self.tmp.name)
+        ]
+        self.cfg = registry.default_config()
+        self.listed = []
+        for patcher in (
+            mock.patch("korapy.projects.load_all", return_value=self.registered),
+            mock.patch.object(repomaps.registry, "config", return_value=dict(self.cfg)),
+            mock.patch.object(
+                repomaps.units, "list_units", side_effect=lambda *a, **k: list(self.listed)
+            ),
+            mock.patch.object(
+                repomaps.syncli, "git", side_effect=AssertionError("the map is explicit")
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def register_at(self, agent_id, at):
+        registry.register(
+            agent_id,
+            "muse",
+            ticket=registry.make_ticket(self.SHORT, 7, "blue"),
+            role="worker",
+            now=at,
+            path=self.regdir,
+        )
+
+    def loop_live(self, store, now):
+        """The pass's own live set over the store's claims."""
+        live_units, agent_states, agent_tickets = repomaps.production_status_inputs(
+            self.registered, now=now, path=self.regdir
+        )
+        return repomaps.status_live_keys(
+            store.claims_all(),
+            live_units=live_units,
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+        )
+
+    def loop_live_without_units(self, store, now):
+        """The pass's live set when the unit listing is down: registry only.
+
+        Mirrors the pass's per-source degradation (a dead unit listing
+        reads as no live units while the registry inputs survive), so
+        the sweep's agreement with it pins the shared resolver instead
+        of the outage.
+        """
+        agent_states, _, agent_tickets = repomaps.production_stuck_inputs(
+            self.registered, now=now, path=self.regdir
+        )
+        return repomaps.status_live_keys(
+            store.claims_all(),
+            live_units=frozenset(),
+            agent_states=agent_states,
+            agent_tickets=agent_tickets,
+        )
+
+    def break_units(self):
+        """The systemd listing reads as down for the rest of the test."""
+        broken = mock.patch.object(
+            repomaps.units, "list_units", side_effect=units.Unreachable("boom")
+        )
+        broken.start()
+        self.addCleanup(broken.stop)
+
+    def sweep_live(self, store, now):
+        return boardcli._production_live(store, now=now, path=self.regdir)
+
+    def test_short_spelled_live_unit_agrees_with_the_loop(self):
+        self.listed.append((self.UNIT, "active", "running"))
+        self.seed(7)
+        self.claim(7)
+        with self.open_store() as store:
+            self.assertEqual(self.sweep_live(store, T0), {(REPO, 7)})
+            self.assertEqual(self.loop_live(store, T0), {(REPO, 7)})
+
+    def test_stale_registry_entry_counts_for_both(self):
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        self.seed(7)
+        self.claim(7)
+        with self.open_store() as store:
+            self.assertEqual(self.sweep_live(store, T0), {(REPO, 7)})
+            self.assertEqual(self.loop_live(store, T0), {(REPO, 7)})
+
+    def test_finished_registry_entry_counts_for_neither(self):
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        registry.done(self.UNIT, now=T0 - 1.0, path=self.regdir)
+        self.seed(7)
+        self.claim(7)
+        with self.open_store() as store:
+            self.assertEqual(self.sweep_live(store, T0), set())
+            self.assertEqual(self.loop_live(store, T0), set())
+
+    def test_empty_claims_read_as_no_live_keys(self):
+        self.listed.append((self.UNIT, "active", "running"))
+        with self.open_store() as store:
+            self.assertEqual(self.sweep_live(store, T0), set())
+
+    def test_unit_outage_keeps_a_registry_live_claim_for_both(self):
+        self.break_units()
+        self.register_at(self.UNIT, T0)
+        self.seed(7)
+        self.claim(7)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.open_store() as store:
+            live = self.sweep_live(store, T0)
+            self.assertEqual(live, {(REPO, 7)})
+            self.assertEqual(live, self.loop_live_without_units(store, T0))
+        self.assertIn("cannot read live units", err.getvalue())
+
+    def test_unit_outage_keeps_a_stale_registry_claim_for_both(self):
+        self.break_units()
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        self.seed(7)
+        self.claim(7)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.open_store() as store:
+            live = self.sweep_live(store, T0)
+            self.assertEqual(live, {(REPO, 7)})
+            self.assertEqual(live, self.loop_live_without_units(store, T0))
+        self.assertIn("cannot read live units", err.getvalue())
+
+    def test_unit_outage_newest_registry_entry_wins_for_both(self):
+        self.break_units()
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        other = "blue-agent-app-8"
+        registry.register(
+            other,
+            "muse",
+            ticket=registry.make_ticket(self.SHORT, 7, "blue"),
+            role="worker",
+            now=T0,
+            path=self.regdir,
+        )
+        registry.done(other, now=T0 - 0.5, path=self.regdir)
+        self.seed(7)
+        self.claim(7)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.open_store() as store:
+            live = self.sweep_live(store, T0)
+            self.assertEqual(live, set())
+            self.assertEqual(live, self.loop_live_without_units(store, T0))
+        tracker = FakeBoardTracker([card(7, status="Claimed")])
+        code = self.sweep([entry()], [tracker], plan=True, live=live)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
+
+    def test_unit_outage_demotes_a_dead_claim_like_the_loop(self):
+        self.break_units()
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        registry.done(self.UNIT, now=T0 - 1.0, path=self.regdir)
+        self.seed(7)
+        self.claim(7)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), self.open_store() as store:
+            live = self.sweep_live(store, T0)
+            self.assertEqual(live, set())
+            self.assertEqual(live, self.loop_live_without_units(store, T0))
+        tracker = FakeBoardTracker([card(7, status="Claimed")])
+        code = self.sweep([entry()], [tracker], plan=True, live=live)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Available'", self.out.getvalue())
+
+    def test_unreadable_host_state_reads_as_unknown(self):
+        err = io.StringIO()
+        self.seed(7)
+        self.claim(7)
+        with (
+            mock.patch("korapy.projects.load_all", side_effect=ValueError("nope")),
+            mock.patch("sys.stderr", err),
+            self.open_store() as store,
+        ):
+            self.assertIsNone(self.sweep_live(store, T0))
+        self.assertIn("live state unreadable", err.getvalue())
+
+    def test_sweep_plan_with_production_live_keeps_a_working_claim(self):
+        self.listed.append((self.UNIT, "active", "running"))
+        self.seed(7)
+        self.claim(7)
+        with self.open_store() as store:
+            live = self.sweep_live(store, T0)
+        self.assertEqual(live, {(REPO, 7)})
+        tracker = FakeBoardTracker(
+            [card(7, status="Available")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr")]},
+        )
+        code = self.sweep([entry()], [tracker], plan=True, live=live)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
+
+    def test_sweep_plan_with_production_live_demotes_a_finished_claim(self):
+        self.register_at(self.UNIT, T0 - self.cfg["stale_s"] - 1.0)
+        registry.done(self.UNIT, now=T0 - 1.0, path=self.regdir)
+        self.seed(7)
+        self.claim(7)
+        with self.open_store() as store:
+            live = self.sweep_live(store, T0)
+        self.assertEqual(live, set())
+        tracker = FakeBoardTracker(
+            [card(7, status="Claimed")],
+            pulls={(REPO, 7): [reading(repo=REPO, number=9, kind="pr")]},
+        )
+        code = self.sweep([entry()], [tracker], plan=True, live=live)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{REPO}#7: state open, set Status to 'In review'", self.out.getvalue())
+
+    def test_production_live_flag_computes_only_when_uninjected(self):
+        err = io.StringIO()
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Available")])
+        with (
+            mock.patch("korapy.projects.load_all", side_effect=ValueError("nope")),
+            mock.patch("sys.stderr", err),
+        ):
+            code = self.sweep(
+                [entry()], [tracker], plan=True, live={(REPO, 7)}, production_live=True
+            )
+        self.assertEqual(code, 1)
+        self.assertNotIn("live state unreadable", err.getvalue())
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
+
+    def test_production_live_flag_degrades_to_unknown_on_host_failure(self):
+        err = io.StringIO()
+        self.seed(7)
+        self.claim(7)
+        tracker = FakeBoardTracker([card(7, status="Available")])
+        with (
+            mock.patch("korapy.projects.load_all", side_effect=ValueError("nope")),
+            mock.patch("sys.stderr", err),
+        ):
+            code = self.sweep([entry()], [tracker], plan=True, production_live=True)
+        self.assertEqual(code, 1)
+        self.assertIn("live state unreadable", err.getvalue())
+        self.assertIn(f"{REPO}#7: state open, set Status to 'Claimed'", self.out.getvalue())
 
 
 if __name__ == "__main__":

@@ -53,6 +53,9 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
+                "board_add_cooldown": 0,
+                "board_missing": 0,
             },
         )
 
@@ -69,6 +72,9 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 1,
+                "board_schemas": 0,
+                "board_add_cooldown": 0,
+                "board_missing": 0,
             },
         )
 
@@ -84,6 +90,9 @@ class RenameCountsTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
+                "board_add_cooldown": 0,
+                "board_missing": 0,
             },
         )
 
@@ -103,6 +112,9 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 1,
+                "board_schemas": 0,
+                "board_add_cooldown": 0,
+                "board_missing": 0,
             },
         )
         self.assertEqual(
@@ -115,6 +127,9 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
+                "board_add_cooldown": 0,
+                "board_missing": 0,
             },
         )
         self.assertEqual(store.rename_counts(NEW), counts)
@@ -132,6 +147,18 @@ class RenameRepoTest(TempStoreTest):
         self.assertEqual(
             [(repo, number) for repo, number, _since in store.drift_flags()], [(NEW, 2)]
         )
+
+    def test_cool_down_and_missing_rows_move_with_their_repo(self):
+        store = populated(self.open())
+        store.note_add_skip(OLD, 2, now=NOW, cooldown_s=3600.0, error="boom")
+        store.note_missing(OLD, 2, now=NOW)
+        counts = store.rename_repo(OLD, NEW)
+        self.assertEqual(counts["board_add_cooldown"], 1)
+        self.assertEqual(counts["board_missing"], 1)
+        self.assertTrue(store.add_skip_cooling(NEW, 2, now=NOW + 10.0))
+        self.assertFalse(store.add_skip_cooling(OLD, 2, now=NOW + 10.0))
+        self.assertEqual(store.missing_for(NEW), [(NEW, 2, 1, NOW)])
+        self.assertEqual(store.missing_for(OLD), [])
 
     def test_claim_keeps_agent_and_epoch(self):
         store = populated(self.open())
@@ -169,6 +196,9 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 0,
                 "drift": 0,
                 "etags": 0,
+                "board_schemas": 0,
+                "board_add_cooldown": 0,
+                "board_missing": 0,
             },
         )
         self.assertEqual(
@@ -181,6 +211,9 @@ class RenameRepoTest(TempStoreTest):
                 "status_sets": 1,
                 "drift": 1,
                 "etags": 0,
+                "board_schemas": 0,
+                "board_add_cooldown": 0,
+                "board_missing": 0,
             },
         )
 

@@ -40,7 +40,9 @@ def cmd_start(args, *, live_total, sleep, now, out, err, freeze_file, pause_file
         directory = os.path.dirname(freeze_file)
         if directory:
             paths.ensure_dir(directory)
-        created = os.open(freeze_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, paths.FILE_MODE)
+        # The placeholder only reserves the name: write_freeze replaces it
+        # through the atomic writer, which sets the final mode.
+        created = os.open(freeze_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(created)
     except FileExistsError:
         print("korapy freeze: a freeze is already active", file=err)
@@ -74,7 +76,19 @@ def cmd_start(args, *, live_total, sleep, now, out, err, freeze_file, pause_file
                 )
             else:
                 try:
-                    with os.fdopen(created_pause, "w", encoding="utf-8") as handle:
+                    handle = os.fdopen(created_pause, "w", encoding="utf-8")
+                except OSError:
+                    try:
+                        os.close(created_pause)
+                    except OSError:
+                        pass
+                    try:
+                        os.remove(pause_file)
+                    except OSError:
+                        pass
+                    raise
+                try:
+                    with handle:
                         handle.write(freeze.pause_text(reason) + "\n")
                 except OSError:
                     try:
@@ -123,7 +137,10 @@ def _rollback(freeze_file, pause_file, pause_text, owned, err):
     except OSError as problem:
         print(f"korapy freeze: cannot roll back {pause_file}: {problem}", file=err)
         return
-    if current in (pause_text + "\n", pause_text) or (pause_text + "\n").startswith(current):
+    # Only our own content goes: the full line, the line without its
+    # newline, or the empty file a failed write leaves behind. Anything
+    # else, even a prefix of our line, may be an operator file.
+    if current in (pause_text + "\n", pause_text, ""):
         try:
             os.remove(pause_file)
         except FileNotFoundError:
@@ -159,6 +176,10 @@ def cmd_end(*, out, err, freeze_file, pause_file):
                 current = handle.read()
         except FileNotFoundError:
             current = None
+        # Unlike _rollback, the empty file a failed write leaves behind is
+        # not owned here: it only exists on the failed-start path, whose
+        # rollback removes the freeze record, so no surviving record
+        # coexists with that empty file and `end` never sees it.
         if current is None or current in (record["pause_text"] + "\n", record["pause_text"]):
             try:
                 os.remove(pause_file)

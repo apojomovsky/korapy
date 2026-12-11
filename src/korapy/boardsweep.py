@@ -101,8 +101,9 @@ def status_moves(cards, *, names, ids, claims, records, pulls, pulls_error="", n
     Open cards rest with one note each when the pulls listing is
     unknown, the way the pass rests them; closed cards derive Done
     with no pulls. ``names`` maps live display names to option ids,
-    ``ids`` derived keys to option ids, ``claims`` holds claimed
-    ``(repo, number)`` keys, ``records`` the last-set records.
+    ``ids`` derived keys to option ids, ``claims`` holds live-claimed
+    ``(repo, number)`` keys (dead claims read as unclaimed, so the
+    caller filters them out), ``records`` the last-set records.
     """
     moves: list = []
     notes: list = []
@@ -162,6 +163,20 @@ def missing_moves(cards, *, present, now) -> tuple:
     return tuple(moves)
 
 
+def live_claims(claims, live) -> set:
+    """The live claims among ``claims``. Pure.
+
+    ``live`` holds the ``(repo, number)`` keys with a live agent, or
+    None when liveness is unknown: unknown reads every claim as live,
+    so a caller without live state keeps today's behavior instead of
+    demoting claims it cannot prove dead.
+    """
+    if live is None:
+        return set(claims)
+    live_keys = set(live)
+    return {key for key in claims if key in live_keys}
+
+
 def reconcile(
     store,
     repo,
@@ -177,6 +192,7 @@ def reconcile(
     complete,
     status_active,
     adopt_active,
+    live=None,
 ):
     """Record this poll's drift verdicts, returning ``(moves, notes)``.
 
@@ -187,10 +203,14 @@ def reconcile(
     complete poll also clears verdicts for rows that are neither on
     the board nor open in the store (history or gone), and for present
     cards when the status step is inactive (an unmapped project cannot
-    drift). A failed poll never reaches here, so nothing is recorded
-    on partial knowledge. The first sighting wins: a card that stays
-    drifted keeps its original ``since``, seeded from the card's last
-    change, so the recorded age agrees with the plan's drift age.
+    drift). Only live claims derive Claimed: ``live`` holds the
+    ``(repo, number)`` keys with a live agent (None reads every
+    claim as live), so a stale Claimed card drifts back to Available
+    or In review. A failed poll never reaches here, so nothing is
+    recorded on partial knowledge. The first sighting wins: a card
+    that stays drifted keeps its original ``since``, seeded from the
+    card's last change, so the recorded age agrees with the plan's
+    drift age.
     """
     claims = set()
     records = {}
@@ -198,6 +218,7 @@ def reconcile(
         if store.claim_of(card.repo, card.number) is not None:
             claims.add((card.repo, card.number))
         records[(card.repo, card.number)] = store.status_set_of(card.repo, card.number)
+    claims = live_claims(claims, live)
     moves: list = []
     notes: list = []
     if status_active:
@@ -249,11 +270,14 @@ def format_move(move) -> str:
     )
 
 
-def board_line(added: int, written: int, remaining: int) -> str | None:
-    """One pass line when the board step changed or found drift, else None.
+def board_line(added: int, written: int, remaining: int, *, oldest=None) -> str | None:
+    """One pass line when the board step changed, found drift, or still has
+    issues off the board, else None.
 
     The dispatch pass prints the line, so the journal shows the board
-    being kept; a quiet pass prints nothing. Pure.
+    being kept; a quiet pass prints nothing. ``oldest`` names the
+    oldest issue number still off the board (``repo#N``), so a stall
+    is visible in the pass summary. Pure.
     """
     parts = []
     if added:
@@ -262,6 +286,8 @@ def board_line(added: int, written: int, remaining: int) -> str | None:
         parts.append(f"{written} status set")
     if remaining:
         parts.append(f"drift remaining: {remaining}")
+    if oldest is not None:
+        parts.append(f"oldest off-board: {oldest}")
     if not parts:
         return None
     return "board kept: " + ", ".join(parts)

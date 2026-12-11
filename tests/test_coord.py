@@ -259,6 +259,21 @@ class CoordApiTest(unittest.TestCase):
         self.assertIsNone(coord._runtime_of("x", "muse-bin-"))
         self.assertEqual(coord._runtime_of("muse-bin-1", None), "muse")
 
+    def test_process_names_live_on_the_adapters(self):
+        from korapy import runtimes
+        from korapy.runtimes import muse as muse_adapter
+        from korapy.runtimes import omp as omp_adapter
+
+        self.assertFalse(hasattr(coord, "_RUNTIME_NAMES"))
+        self.assertEqual(muse_adapter.RUNTIME.process_names, ("claude", "muse"))
+        self.assertEqual(omp_adapter.RUNTIME.process_names, ("omp",))
+        self.assertEqual({adapter.name for adapter in coord._ADAPTERS}, set(runtimes.NAMES))
+        for name in runtimes.NAMES:
+            self.assertEqual(
+                runtimes.get(name).process_names,
+                {adapter.name: adapter.process_names for adapter in coord._ADAPTERS}[name],
+            )
+
 
 class CoordCliTest(unittest.TestCase):
     def setUp(self):

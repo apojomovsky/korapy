@@ -1,7 +1,7 @@
 """`korapy launch|resume|stop|tail`: the agent verbs over `korapy.launch`.
 
 Exit codes: 0 ok; 1 nothing to stop (no live agent of the ticket at all),
-or a resume refused while the ticket carries the hold label (a human
+or a resume refused while the ticket carries the hold label (the maintainer
 removes the label); 2 already live or race lost, or, for stop, a live
 unit this ticket's log does not prove ours was left running (it is named
 on stderr and never stopped); 3 systemd or a host unreachable; 4 usage
@@ -91,12 +91,28 @@ class Seams(NamedTuple):
     controllers_read: Callable | None = None
 
 
+def _production_tracker():
+    """The live tracker over the production `gh` runner.
+
+    The call log tag is `launch`, apart from the drive loop's own
+    `drive`, so `gh-calls` attributes the re-reads on their own.
+    The re-reads are productive, so they draw the agent class,
+    spending the reserve the loop's own reads stop at.
+    Tests drive this helper directly; only the CLI builds the seams.
+    """
+    from korapy.github import tracker as ghtracker
+    from korapy.github import gh
+
+    return ghtracker.GithubTracker(
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(
+            args, caller="launch", priority=gh.AGENT_PRIORITY, **kwargs
+        )
+    )
+
+
 def production_seams() -> Seams:
     """The real seams. Only the CLI builds them; tests never call this."""
-    from korapy.github import tracker as ghtracker
-    from korapy.github.gh import paced_run_with_reset_wait
-
-    live = ghtracker.GithubTracker(paced_run_with_reset_wait)
+    live = _production_tracker()
 
     def labels_fn(kind, repo, number):
         # A PR is an item in the same issues feed, so both kinds read one way.
@@ -226,8 +242,14 @@ def _profile_tracker(seams, args, tgt):
     if not tgt.resolved.profiles and not args.profile:
         return None
     from korapy import trackers
+    from korapy.github import gh
 
-    mapping, problem = trackers.production_trackers(tgt.root, [tgt.repo], git=worktrees.git)
+    # The re-read is productive (it backs an operator launch), so it
+    # draws the agent class like the direct launch reads do, spending
+    # the reserve the loop's own reads stop at.
+    mapping, problem = trackers.production_trackers(
+        tgt.root, [tgt.repo], git=worktrees.git, caller="launch", priority=gh.AGENT_PRIORITY
+    )
     if problem is not None:
         raise launch.LaunchError(problem)
     return mapping[tgt.repo].tracker
@@ -291,7 +313,7 @@ def cmd_launch(args, seams: Seams) -> int:
         prompt, title = _role_prompt(args, tgt, seams)
     else:
         prompt, title = _read_prompt(args.prompt_file), args.title
-    unit, workdir = launch.launch(
+    unit, workdir, note = launch.launch(
         tgt,
         args.number,
         prompt,
@@ -309,13 +331,38 @@ def cmd_launch(args, seams: Seams) -> int:
         store=seams.store,
         tracker=tracker,
         controllers_read=seams.controllers_read,
+        started_by=args.started_by,
     )
-    print(f"launched {unit} in {workdir}")
+    print(f"launched {unit} in {workdir}{note}")
     return OK
 
 
-def cmd_resume(args, seams: Seams) -> int:
+def cmd_resume(
+    args, seams: Seams, *, pause_file=None, hard_pause_file=None, freeze_file=None
+) -> int:
+    """Run the `resume` verb: a bare call clears a hand-held pause.
+
+    With `REPO N` this resumes the ticket's newest session, as before;
+    without them it clears either pause kind (never a pause the freeze
+    still owns) through `pausecli`, without touching the launch seams.
+    A half ticket or a session resume without `--message` fails closed;
+    so does a bare call carrying session flags, instead of silently
+    ignoring them. The pause files default to the live host; tests
+    pass fakes.
+    """
     from korapy import syncli
+
+    if args.repo is None and args.number is None:
+        return _cmd_resume_pause(
+            args,
+            pause_file=pause_file,
+            hard_pause_file=hard_pause_file,
+            freeze_file=freeze_file,
+        )
+    if args.repo is None or args.number is None:
+        raise launch.LaunchError("korapy resume: REPO and N go together to resume a session")
+    if not args.message:
+        raise launch.LaunchError("korapy resume: --message is required to resume a session")
 
     tgt = _target(args)
     tracker_repo, problem = syncli.tracker_repo(tgt.root, tgt.repo, tgt.resolved, worktrees.git)
@@ -334,7 +381,7 @@ def cmd_resume(args, seams: Seams) -> int:
         # Linked PRs are not looked up in this ticket.
         return hold.reason(read, (tracker_repo, n), (), hold_label=hold_label)
 
-    unit, workdir = launch.resume(
+    unit, workdir, note = launch.resume(
         tgt,
         args.number,
         args.message,
@@ -351,9 +398,35 @@ def cmd_resume(args, seams: Seams) -> int:
         store=seams.store,
         tracker=_profile_tracker(seams, args, tgt),
         controllers_read=seams.controllers_read,
+        started_by=args.started_by,
     )
-    print(f"resumed as {unit} in {workdir}")
+    print(f"resumed as {unit} in {workdir}{note}")
     return OK
+
+
+def _cmd_resume_pause(args, *, pause_file, hard_pause_file, freeze_file) -> int:
+    """Clear a hand-held pause: the bare-`resume` half of `cmd_resume`."""
+    from korapy import pausecli
+
+    for flag in ("message", "model", "runtime", "profile", "root"):
+        if getattr(args, flag, None) is not None:
+            raise launch.LaunchError(
+                f"korapy resume: --{flag} needs REPO N; bare `korapy resume` clears a pause"
+            )
+    if getattr(args, "role", prompts.DEFAULT_ROLE) != prompts.DEFAULT_ROLE:
+        raise launch.LaunchError(
+            "korapy resume: --role needs REPO N; bare `korapy resume` clears a pause"
+        )
+    if getattr(args, "started_by", None) is not None:
+        raise launch.LaunchError(
+            "korapy resume: --started-by needs REPO N; bare `korapy resume` clears a pause"
+        )
+    return pausecli.cmd_resume(
+        args,
+        pause_file=pause_file,
+        hard_pause_file=hard_pause_file,
+        freeze_file=freeze_file,
+    )
 
 
 def cmd_stop(args, seams: Seams) -> int:
@@ -421,11 +494,27 @@ def add_parser(sub, seams: Seams) -> None:
     )
     p.add_argument("--profile", default=None, help="the agent profile for this launch only")
     p.add_argument("--runtime-config", default=None, help="a JSON object file, the runtime config")
+    p.add_argument(
+        "--started-by",
+        default=None,
+        help="who starts this agent: loop, coordinator or hand (default: hand)",
+    )
     p.set_defaults(func=_verb(cmd_launch, seams))
 
-    p = sub.add_parser("resume", help="resume the ticket's newest session in a new unit")
-    _common(p)
-    p.add_argument("--message", required=True, help="what the resumed agent is told")
+    p = sub.add_parser(
+        "resume",
+        help="resume the ticket's newest session in a new unit, or clear a hand-held pause",
+    )
+    p.add_argument("repo", nargs="?", default=None, help="the repository's name in korapy.toml")
+    p.add_argument("number", nargs="?", type=int, default=None, help="the ticket number")
+    p.add_argument(
+        "--root", default=None, help="the ops root (default: nearest korapy.toml upward)"
+    )
+    p.add_argument(
+        "--message",
+        default=None,
+        help="what the resumed agent is told (required with REPO N)",
+    )
     p.add_argument("--model", default=None, help="the model the runtime should use")
     p.add_argument("--runtime", default=None, help="the runtime for this resume only")
     p.add_argument("--profile", default=None, help="the agent profile for this resume only")
@@ -434,6 +523,11 @@ def add_parser(sub, seams: Seams) -> None:
         default=prompts.DEFAULT_ROLE,
         choices=list(prompts.ROLES),
         help="which role's newest session to resume (default: %(default)s)",
+    )
+    p.add_argument(
+        "--started-by",
+        default=None,
+        help="who resumes this agent: loop, coordinator or hand (default: hand)",
     )
     p.set_defaults(func=_verb(cmd_resume, seams))
 

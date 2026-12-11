@@ -20,7 +20,7 @@ korapy is public. Nothing in it identifies a person, a host or an account, and t
 
 Use generic stand-ins: `example.com`, `suite@korapy.invalid`, `~/.config/korapy/`, "a project", `host-1`. The only named person in the repository is the copyright holder in `LICENSE`; everything else stays generic. A commit that slips is not fixed by a later commit; tell the maintainer before you push.
 
-One exception: the repository's own owner and name may appear in the README's CI status badge and clone URL, and nowhere else. An account that is not the repository owner never appears.
+One exception: the repository's own owner and name may appear in the README's CI status badge and clone URL, and nowhere else. An account that is not the repository owner never appears. Lint ticket bodies against [`docs/ticketing.md`](docs/ticketing.md) before filing.
 
 ## Layout
 
@@ -36,7 +36,7 @@ One exception: the repository's own owner and name may appear in the README's CI
 
 ## Code
 
-Python 3.11+, standard library only, at runtime and in tests. uv runs everything: it provides the Python (`.python-version`), the locked environment (`uv.lock`), ruff (`uv format`) and ty (`uv check`). Never call a system `python3` or `pip`. Use `unittest`, never pytest.
+Python 3.11+, standard library only, at runtime and in tests. uv runs everything: it provides the Python (`.python-version`), the locked environment (`uv.lock`), ruff (format through `uv format`, the pinned `ruff check` in `make lint`) and ty (`uv check`). Never call a system `python3` or `pip`. Use `unittest`, never pytest.
 
 ```bash
 make bootstrap     # first run; needs only uv
@@ -129,7 +129,7 @@ Dispatched agents run headless. When the turn ends, the process exits, and any b
 ## Boundaries
 
 - **Third-party repositories.** Never write to a repository korapy's maintainers do not own: no issue, PR, comment, review or fork, and no contact with an upstream maintainer, unless a maintainer explicitly tells you to in your own session, naming the specific post. A bug in a third-party tool (omp, muse) gets a workaround here.
-- **External contributions are for maintainers.** An agent never merges, reviews, comments on, labels, closes or works on a PR or issue from outside the maintainers, or any fork PR. Tell a maintainer and stop. An outside contribution is worked on only when a maintainer names that PR or issue in your own session. Naming one PR does not cover another. Then: comment first, saying plainly what you will do and why, then act, then report the result in a comment if it differs from what you said. Change a fork PR only through ordinary commits on its head branch (a merge of the default branch, never a rebase or force push), and only when the PR allows maintainer edits. Never merge it yourself: `korapy merge` refuses fork PRs, and a maintainer performs the final merge. Label and triage its issue only with the same explicit naming. A push to someone else's branch must be explained before it happens: the comment gives the author a chance to object, and the merge stays a human act.
+- **External contributions are for maintainers.** An agent never merges, reviews, comments on, labels, closes or works on a PR or issue from outside the maintainers, or any fork PR. Tell a maintainer and stop. An outside contribution is worked on only when a maintainer names that PR or issue in your own session. Naming one PR does not cover another. Then: comment first, saying plainly what you will do and why, then act, then report the result in a comment if it differs from what you said. Change a fork PR only through ordinary commits on its head branch (a merge of the default branch, never a rebase or force push), and only when the PR allows maintainer edits. Never merge it yourself: `korapy merge` refuses fork PRs, and a maintainer performs the final merge. Label and triage its issue only with the same explicit naming. A push to someone else's branch must be explained before it happens: the comment gives the author a chance to object, and the merge stays a human act. A merged outside contribution keeps its author: the squash commit is authored by the contributor's GitHub identity (the no-reply address), the one exception to 'an account that is not the repository owner never appears', for authorship of merged contributions only.
 - **Secrets.** Tokens and account metadata (runtime logins, the GitHub token, provider API keys, korapy's API token) are read at call time and never stored or logged. The same goes for quota payloads beyond their usage numbers.
 - **Report only what you ran.** Every claim about a command's result comes from a command you actually ran. Never invent output.
 

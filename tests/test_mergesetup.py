@@ -71,7 +71,7 @@ class PureCheck(unittest.TestCase):
     def test_an_unreadable_attributes_file_names_the_restore(self):
         row = mergesetup.check_row(full_setup(attributes_text=None))
         self.assertEqual(row.status, "warn")
-        self.assertIn("version control", row.fix)
+        self.assertIn("git checkout -- :/.gitattributes", row.fix)
 
     def test_comments_and_blanks_do_not_count_as_routes(self):
         text = "# a comment\n\n" + "\n".join(mergesetup.ATTRIBUTE_LINES) + "\n"
@@ -133,12 +133,12 @@ class Load(unittest.TestCase):
         return git
 
     def test_outside_a_clone_reads_as_no_reading(self):
-        git = lambda args, cwd: proc("", 1)  # noqa: E731
+        git = lambda args, cwd: proc("", 1)  # noqa: E731 - one-line test fake
         self.assertIsNone(mergesetup.load(git, self.tmp.name, available_fn=lambda: True))
 
     def test_a_rev_parse_failure_with_clone_markers_warns_instead_of_vanishing(self):
         self.write_attributes("*.py merge=mergiraf\n")
-        git = lambda args, cwd: proc("", 1)  # noqa: E731
+        git = lambda args, cwd: proc("", 1)  # noqa: E731 - one-line test fake
         setup = mergesetup.load(git, self.tmp.name, available_fn=lambda: True)
         assert setup is not None
         self.assertIsNone(setup.driver_value)
@@ -344,6 +344,25 @@ class Main(unittest.TestCase):
     def test_an_argument_is_a_usage_error(self):
         with mock.patch("sys.stderr"):
             self.assertEqual(mergesetup.main(["--help"]), 4)
+
+    def test_a_setup_error_exits_4(self):
+        with (
+            mock.patch.object(mergesetup, "setup_repo", side_effect=mergesetup.SetupError("nope")),
+            mock.patch("sys.stderr"),
+            mock.patch("sys.stdout"),
+        ):
+            self.assertEqual(mergesetup.main([]), 4)
+
+    def test_a_successful_setup_exits_0(self):
+        for skipped in (False, True):
+            with self.subTest(skipped=skipped):
+                with (
+                    mock.patch.object(
+                        mergesetup, "setup_repo", return_value=("/root", ("a",), skipped)
+                    ),
+                    mock.patch("sys.stdout"),
+                ):
+                    self.assertEqual(mergesetup.main([]), 0)
 
 
 class Availability(unittest.TestCase):

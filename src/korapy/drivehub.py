@@ -1,13 +1,14 @@
 """The drive side of the hub: composition the read paths never reach.
 
-`korapy.serve` (through `snapshot`) imports `korapy.drive`, so `drive`
-itself never names `korapy.hub`: the suite asserts the hub client is
-unreachable from the host read paths. Everything that touches the hub
-module therefore lives here, behind a facade the pass only
-duck-types. `drive` catches the facade's drive-local signals
+The host read paths take state through `korapy.drivestate` (the
+`serve` read through `snapshot` reaches `drivestate`, never `drive`),
+so `drive` itself never names `korapy.hub`: the suite asserts the hub
+client is unreachable from the host read paths. Everything that
+touches the hub module therefore lives here, behind a facade the pass
+only duck-types. `drive` catches the facade's drive-local signals
 (`drive.HubGone`, `drive.HubConflict`, `drive.HubConfigError`) and
-never the hub's own errors. Only CLI-side code (`cli`, this module's
-`cmd_drive`) imports this module.
+never the hub's own errors. Only CLI-side code imports `drivehub`
+and `drive` (`cli`, `hubcli`, `why`).
 """
 
 import argparse
@@ -15,9 +16,9 @@ import sqlite3
 import sys
 import time
 
-from korapy import accounts, board, drive
+from korapy import accounts, board, diskcli, drive, drivestate, gc
 from korapy import forge as forgeiface
-from korapy import freeze
+from korapy import freeze, pause
 from korapy import hub as hubmod
 from korapy import merge
 from korapy import paths, projects, quota, settings, syncli, trackers
@@ -31,25 +32,44 @@ from korapy.github.gh import paced_run_with_reset_wait
 DRIVE_MERGE_BUDGET_S = 0
 
 
-def in_pass_gh_run(args, *, run=None, pacer=None, now=None, sleep=None, stop=None):
+def in_pass_gh_run(
+    args,
+    *,
+    caller="drive-merge",
+    run=None,
+    pacer=None,
+    now=None,
+    sleep=None,
+    stop=None,
+    **kwargs,
+):
     """One `gh` call for the pass's own forge, with no reset wait.
 
     The same `paced_run_with_reset_wait` the other callers use, but
     with `DRIVE_MERGE_BUDGET_S`: a rate-limited merge is left for the
     next pass. Merges are forge actions, so they draw the agent class,
-    spending the reserve the loop's own reads stop at. `run`, `pacer`,
-    `now`, `sleep` and `stop` are injected for tests and default to
-    the real ones.
+    spending the reserve the loop's own reads stop at. The call log
+    tag is `drive-merge`, apart from the loop reads' `drive`, so
+    `gh-calls` attributes pass merges on their own. `caller` is the
+    call-log tag the runner logs (the pass's own forge merges as
+    `drive-merge`; the pass's linked-pull label reads as `drive`).
+    `run`, `pacer`, `now`, `sleep` and `stop` are injected for tests
+    and default to the real ones. Any other keyword passes through to
+    the paced runner, defaulting to the merge bound and class, so a
+    caller that names one (a `priority=` or `budget_s=` override)
+    paces instead of failing on the seam.
     """
+    kwargs.setdefault("budget_s", DRIVE_MERGE_BUDGET_S)
+    kwargs.setdefault("priority", gh.AGENT_PRIORITY)
     return paced_run_with_reset_wait(
         args,
         run=run,
         pacer=pacer,
-        budget_s=DRIVE_MERGE_BUDGET_S,
         now=now,
         sleep=sleep,
         stop=stop,
-        priority=gh.AGENT_PRIORITY,
+        caller=caller,
+        **kwargs,
     )
 
 
@@ -63,6 +83,8 @@ def in_pass_forge(resolved=None, carried=None):
     never costs the pass a second settings load. `carried` is the
     pass's shared transport; with one, the forge shares the entries'
     token subprocess and keep-alive set instead of building its own.
+    Each gate read costs its own repo-object read: the pass reads
+    each repository once, so no branch-name cache is kept.
     """
     from korapy.github import transport as ghtransport
 
@@ -70,10 +92,16 @@ def in_pass_forge(resolved=None, carried=None):
         if carried is None:
             carried = ghtransport.HttpTransport()
         return ghforge.GithubForge(
-            lambda args: in_pass_gh_run(args, run=carried),
+            lambda args, **kwargs: in_pass_gh_run(args, run=carried, **kwargs),
             graphql_run=carried,
+            caller="drive-merge",
+            priority=gh.AGENT_PRIORITY,
         )
-    return ghforge.GithubForge(in_pass_gh_run)
+    return ghforge.GithubForge(
+        in_pass_gh_run,
+        caller="drive-merge",
+        priority=gh.AGENT_PRIORITY,
+    )
 
 
 class HubMode:
@@ -432,8 +460,56 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
     return drive.MergeOutcome(merged=False, merge_sha=None, blocked=blocked)
 
 
+def cmd_drive_reclaim(args: argparse.Namespace) -> int:
+    """Run the loop's bounded hygiene sweep on demand (the `drive reclaim` verb)."""
+    try:
+        host_settings = settings.load(root=None)
+    except settings.SettingsError as problem:
+        print(f"korapy drive reclaim: {problem}", file=sys.stderr)
+        return drive.USAGE
+    try:
+        registered = projects.load_all()
+    except projects.ProjectsError as problem:
+        print(f"korapy drive reclaim: {problem}", file=sys.stderr)
+        return drive.USAGE
+    moment = time.time()
+    max_paths = getattr(args, "max_paths", None)
+    if max_paths is None:
+        max_paths = host_settings["reclaim.max_paths"]
+    return drive.manual_reclaim(
+        [project.root for project in registered],
+        now=moment,
+        out=sys.stdout,
+        err=sys.stderr,
+        max_paths=max_paths,
+        make_remove=diskcli.production_remove,
+        remove_image=diskcli.production_remove_image,
+        scan=diskcli.production_scan,
+        list_images=diskcli.production_list_images,
+        list_containers=diskcli.production_list_containers,
+        resolve_tags=diskcli.production_live_tags,
+        entries=drive.production_registry_entries(),
+        live=diskcli.production_live(),
+        list_worktrees=lambda root, setting: diskcli.ticket_worktrees(root, setting, run=gc.git),
+        worktrees_setting=host_settings["git.worktrees"],
+        state_path=drive.reclaim_stamp_path(),
+        as_json=bool(getattr(args, "json", False)),
+        gc_plan=gc.plan,
+        pr_index_fn=diskcli.production_pr_index,
+        git_run=gc.git,
+    )
+
+
 def cmd_drive(args: argparse.Namespace) -> int:
     """Run one dispatch pass over the board store (the `drive` verb)."""
+    if getattr(args, "drive_verb", None) == "reclaim":
+        if getattr(args, "plan", False):
+            print(
+                "korapy drive: --plan changes nothing, reclaim reclaims; pick one",
+                file=sys.stderr,
+            )
+            return drive.USAGE
+        return cmd_drive_reclaim(args)
     if getattr(args, "json", False) and not getattr(args, "plan", False):
         print("korapy drive: --json prints the plan as JSON; use it with --plan", file=sys.stderr)
         return drive.USAGE
@@ -445,6 +521,25 @@ def cmd_drive(args: argparse.Namespace) -> int:
             )
             return drive.USAGE
         return drive.cmd_install_timer(args)
+    if getattr(args, "drive_verb", None) == "note-failure":
+        if getattr(args, "plan", False):
+            print(
+                "korapy drive: --plan changes nothing, note-failure records; pick one",
+                file=sys.stderr,
+            )
+            return drive.USAGE
+        return drive.cmd_note_failure(args)
+    try:
+        held = pause.hard_holds(drivestate.hard_pause_path())
+    except paths.PathError as problem:
+        print(f"korapy drive: {problem}", file=sys.stderr)
+        return drive.USAGE
+    except OSError as problem:
+        print(f"korapy drive: cannot read the hard pause file: {problem}", file=sys.stderr)
+        return drive.USAGE
+    if held is not None:
+        print(f"korapy drive: hard paused: {held}", file=sys.stderr)
+        return drive.OK
     try:
         store = board.open_store()
     except board.StoreError as problem:
@@ -460,6 +555,14 @@ def cmd_drive(args: argparse.Namespace) -> int:
         except settings.SettingsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
+        try:
+            load_per_cpu, max_load_factor, max_unknown_passes = drive.production_load_inputs(
+                host_settings
+            )
+        except drive.admission.LimitsError as problem:
+            print(f"korapy drive: {problem}", file=sys.stderr)
+            return drive.USAGE
+        streak_path = drive.unknown_streak_path()
         hub = None
         if not args.plan and str(hub_url or "").strip():
             try:
@@ -469,13 +572,19 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 return drive.USAGE
         if args.plan:
             moment = time.time()
-            inputs, note, problem = drive.production_plan_inputs(now=moment, git=syncli._git)
+            inputs, note, problem = drive.production_plan_inputs(now=moment, git=syncli.git)
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
                 return drive.USAGE
             if note is not None:
                 print(f"korapy drive: {note}", file=sys.stderr)
             registered = inputs["registered"]
+            backfill_config, backfill_problem = drive.backfill_config_for_pass(
+                registered, inputs["driven"], host_settings
+            )
+            if backfill_problem is not None:
+                print(f"korapy drive: {backfill_problem}", file=sys.stderr)
+                return drive.USAGE
             return drive.run_pass(
                 plan=True,
                 store=store,
@@ -484,6 +593,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 err=sys.stderr,
                 hold_label=hold_label,
                 pause_path=drive.pause_path(),
+                hard_pause_path=drive.hard_pause_path(),
                 freeze_path=freeze.freeze_path(),
                 projects_fn=lambda: registered,
                 agent_states=inputs["agent_states"],
@@ -495,6 +605,24 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 review_reader=inputs["review_reader"],
                 driven=inputs["driven"],
                 as_json=getattr(args, "json", False),
+                forge=in_pass_forge(resolved=host_settings),
+                held_worktrees=inputs["held_worktrees"],
+                load_per_cpu=load_per_cpu,
+                max_load_factor=max_load_factor,
+                max_unknown_passes=max_unknown_passes,
+                unknown_streak_path=streak_path,
+                worker_resumes=inputs.get("worker_resumes"),
+                worker_resume_max=host_settings["drive.worker_resume_max"],
+                worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
+                project_order=drive.ordered_projects(
+                    [project.name for project in registered],
+                    orders=drive.sync_order_for(registered),
+                ),
+                read_starvation_path=drive.read_starvation_path(),
+                pacer_starvation_path=drive.pacer_starvation_path(),
+                backfill_config=backfill_config,
+                backfill_day_path=drive.backfill_day_path(),
+                backfill_today=drivestate._day_string(moment),
             )
         try:
             registered = projects.load_all()
@@ -508,12 +636,16 @@ def cmd_drive(args: argparse.Namespace) -> int:
             except settings.SettingsError as err:
                 print(f"korapy drive: {err}", file=sys.stderr)
                 return drive.USAGE
-            entries, problem = syncli.repo_operators(project.root, names, syncli._git)
+            entries, problem = syncli.repo_operators(project.root, names, syncli.git)
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
                 return drive.USAGE
             resolved[project.root] = entries
-        operators, problem = drive.production_operators(registered, syncli._git, resolved=resolved)
+        operators, problem = drive.production_operators(registered, syncli.git, resolved=resolved)
+        if problem is not None:
+            print(f"korapy drive: {problem}", file=sys.stderr)
+            return drive.USAGE
+        problem = drive.shared_hold_label_problem(registered, syncli.git, resolved=resolved)
         if problem is not None:
             print(f"korapy drive: {problem}", file=sys.stderr)
             return drive.USAGE
@@ -530,22 +662,45 @@ def cmd_drive(args: argparse.Namespace) -> int:
             if ghtransport.http_selected(host_settings)
             else None
         )
-        # One REST budget for the whole pass: every entry's runner
-        # spends it, so loop reads stop early once the pass spent
-        # `drive.rest_max_calls` calls. The pass's own forge stays
-        # outside it: merges are forge actions on the reserved share.
-        rest_budget = trackers.RestBudget(host_settings["drive.rest_max_calls"])
+        # The pass's REST allowance, divided between the registered
+        # projects by [resources] weight: each project's entries spend
+        # their own slice, so the first project can no longer starve
+        # the second. Idle projects (no driven repos) lend their share
+        # to the active ones. The pass's own forge stays outside it:
+        # merges are forge actions on the reserved share.
+        driven = {
+            project.name: drive.driven_repos(project, resolved=resolved) for project in registered
+        }
+        backfill_config, backfill_problem = drive.backfill_config_for_pass(
+            registered, driven, host_settings
+        )
+        if backfill_problem is not None:
+            print(f"korapy drive: {backfill_problem}", file=sys.stderr)
+            return drive.USAGE
+        by_name = {project.name: project for project in registered}
+        active = {name for name, repos in driven.items() if repos}
+        shares = drive.read_allowance_shares(
+            {name: projects.weight_of(by_name[name]) for name in active if name in by_name},
+            host_settings["drive.rest_max_calls"],
+        )
+        project_budgets = {
+            name: trackers.RestBudget(share, project=name) for name, share in shares.items()
+        }
+        project_order = drive.ordered_projects(
+            [project.name for project in registered],
+            orders=drive.sync_order_for(registered),
+        )
         by_repo: dict = {}
         for project in registered:
             root_entries = resolved[project.root]
             mapping, problem = trackers.production_trackers(
                 project.root,
                 list(root_entries),
-                git=syncli._git,
+                git=syncli.git,
                 entries=root_entries,
                 etags=store,
                 carried=pass_transport,
-                rest_budget=rest_budget,
+                rest_budget=project_budgets.get(project.name),
             )
             if problem is not None:
                 print(f"korapy drive: {problem}", file=sys.stderr)
@@ -556,9 +711,6 @@ def cmd_drive(args: argparse.Namespace) -> int:
         def tracker_factory(repo, _by_repo=by_repo):
             return _by_repo[repo]
 
-        driven = {
-            project.name: drive.driven_repos(project, resolved=resolved) for project in registered
-        }
         moment = time.time()
         try:
             repo_map = drive.production_repo_maps(registered, resolved=resolved)
@@ -568,7 +720,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             finished_for = drive.production_finished_for(registered, now=moment, mapping=repo_map)
             agent_roles = drive.production_agent_roles(now=moment)
             review_reader = drive.production_review_reader(
-                registered, git=syncli._git, mapping=repo_map
+                registered, git=syncli.git, mapping=repo_map
             )
         except settings.SettingsError as problem:
             print(f"korapy drive: {problem}", file=sys.stderr)
@@ -584,6 +736,26 @@ def cmd_drive(args: argparse.Namespace) -> int:
             override=quota_refresh_override,
         )
         forge = in_pass_forge(resolved=host_settings, carried=pass_transport)
+        hold_labels, hold_disagreements = drive.hold_labels_for(registered)
+
+        # Board-backed item reads target issues. PR labels always live on the repository.
+        # Each pull runner spends its own project's slice like every
+        # entry runner, so linked-pull reads count toward
+        # `drive.rest_max_calls` and stop early once the slice is spent.
+        def pull_run(args, run=pass_transport, **kwargs):
+            kwargs.setdefault("caller", "drive")
+            return in_pass_gh_run(args, run=run, **kwargs)
+
+        pull_trackers = {
+            name: trackers.production_tracker(run=budget.wrap(pull_run))
+            for name, budget in project_budgets.items()
+        }
+        pull_fallback = trackers.production_tracker(run=pull_run)
+
+        def pull_labels(repo, number):
+            name = drive.driving_project(driven, repo)
+            tracker = pull_trackers.get(name, pull_fallback)
+            return list(tracker.item(repo, number).labels)
 
         def record_research_event(project, repo, number, findings_body):
             from korapy import coordevents
@@ -610,10 +782,17 @@ def cmd_drive(args: argparse.Namespace) -> int:
             out=sys.stdout,
             err=sys.stderr,
             hold_label=hold_label,
+            read_labels=drive.store_labels(store, moment, pull_labels=pull_labels),
             projects_fn=lambda: registered,
             tracker_factory=tracker_factory,
             operators=operators,
-            launcher=drive.production_launcher(registered, store=store, hold_label=hold_label),
+            launcher=drive.production_launcher(
+                registered,
+                store=store,
+                hold_label=hold_label,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
+            ),
             agent_states=stuck_states,
             stale_s=stuck_stale,
             stop_unit=drive.production_stopper(registered, mapping=repo_map),
@@ -626,6 +805,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             finished_for=finished_for,
             journal_path=drive.journal_path(),
             pause_path=drive.pause_path(),
+            hard_pause_path=drive.hard_pause_path(),
             freeze_path=freeze.freeze_path(),
             day_path=drive.day_path(),
             max_starts=max_starts,
@@ -637,17 +817,65 @@ def cmd_drive(args: argparse.Namespace) -> int:
             pool=quota_pool,
             quota_refresh_after_s=quota_refresh_after_s,
             merge_run=lambda candidate: merge_candidate_run(candidate, forge),
+            forge=forge,
             reprompt_resume=drive.production_reprompt_resume(
-                registered, store=store, hold_label=hold_label, now=moment
+                registered,
+                store=store,
+                hold_label=hold_label,
+                now=moment,
+                hold_labels=hold_labels,
+                hold_disagreements=hold_disagreements,
             ),
             comments_for=drive.research_comments_for(tracker_factory),
             record_event=record_research_event,
-            rest_budget=rest_budget,
+            project_order=project_order,
+            project_budgets=project_budgets,
+            read_starvation_path=drive.read_starvation_path(),
+            pacer_starvation_path=drive.pacer_starvation_path(),
+            backfill_config=backfill_config,
+            reclaim_make_remove=diskcli.production_remove,
+            reclaim_remove_image=diskcli.production_remove_image,
+            reclaim_scan=diskcli.production_scan,
+            reclaim_list_images=diskcli.production_list_images,
+            reclaim_list_containers=diskcli.production_list_containers,
+            reclaim_resolve_tags=diskcli.production_live_tags,
+            reclaim_entries_fn=drive.production_registry_entries,
+            reclaim_live_fn=diskcli.production_live,
+            reclaim_list_worktrees=lambda root, setting: diskcli.ticket_worktrees(
+                root, setting, run=gc.git
+            ),
+            reclaim_worktrees_setting=host_settings["git.worktrees"],
+            reclaim_max_paths=host_settings["reclaim.max_paths"],
+            reclaim_every_s=host_settings["reclaim.every_s"],
+            reclaim_state_path=drive.reclaim_stamp_path(),
+            reclaim_gc_plan=gc.plan,
+            reclaim_pr_index_fn=diskcli.production_pr_index,
+            reclaim_git_run=gc.git,
+            load_per_cpu=load_per_cpu,
+            max_load_factor=max_load_factor,
+            max_unknown_passes=max_unknown_passes,
+            unknown_streak_path=streak_path,
+            starve_log=drive.starve_path(),
+            starve_state=drive.starve_state_path(),
+            starve_passes=host_settings["starvation.passes"],
+            starve_renotify_s=host_settings["starvation.renotify"],
+            worker_resume_max=host_settings["drive.worker_resume_max"],
+            worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
+            no_checks_grace_s=host_settings["drive.no_checks_grace_s"],
+            worker_resume_state_path=drive.worker_resume_path(),
+            resume_worktree_of=drive.production_resume_worktree_of(registered, driven, repo_map),
+            review_tip_of=drive.production_review_tip_of(registered, driven, repo_map),
         )
         if pass_transport is not None:
             # The pass owned its keep-alive set; drop it now rather
             # than leaving the sockets for the collector. The
-            # spent/revalidated split stays readable on the instance.
+            # spent/revalidated split prints with the pass summary,
+            # so the 304 saving stays visible beside the REST spend.
+            print(
+                f"korapy drive: revalidated {pass_transport.revalidated} call(s) "
+                "(304, served from cache)",
+                file=sys.stderr,
+            )
             pass_transport.close()
         return code
 
@@ -677,5 +905,39 @@ def add_parser(sub) -> None:
         action="store_true",
         default=argparse.SUPPRESS,
         help="refused: installing changes the host, so there is no dry run",
+    )
+    note = verbs.add_parser(
+        "note-failure",
+        help="record one failed pass (the failure hook's verb, not a pass)",
+    )
+    # SUPPRESS keeps a verb-last `--plan` intact, like install-timer above.
+    note.add_argument(
+        "--plan",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="refused: noting a failure changes state, so there is no dry run",
+    )
+    reclaim = verbs.add_parser(
+        "reclaim",
+        help="run the loop's bounded hygiene sweep now (same bound and stamp as the pass)",
+    )
+    # SUPPRESS keeps a verb-last `--plan` intact, like install-timer above.
+    reclaim.add_argument(
+        "--plan",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="refused: reclaiming changes the host, so there is no dry run",
+    )
+    reclaim.add_argument(
+        "--json",
+        action="store_true",
+        help="print the sweep outcome as JSON",
+    )
+    reclaim.add_argument(
+        "--max-paths",
+        type=int,
+        default=None,
+        metavar="N",
+        help="reclaim at most N paths (default: reclaim.max_paths; 0 disables)",
     )
     p.set_defaults(func=cmd_drive)

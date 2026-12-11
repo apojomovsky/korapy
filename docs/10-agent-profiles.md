@@ -123,7 +123,11 @@ Relation to the existing pieces:
   a resume with `--profile` or `--runtime` rebuilds the session config
   from the new profile the same way, re-applying the recorded
   `--runtime-config` under the chains (still winning over the new
-  profile's options); any other resume keeps the recorded setup. The
+  profile's options); any other resume keeps the recorded setup. A
+  resume onto another runtime re-validates the recorded extras against
+  the new adapter's schema first, so one runtime's keys never land in
+  another's config either: an unknown key is a configuration error
+  (exit 4) naming the key and the runtime. The
   new adapter's resume handle is checked before anything is rewritten,
   so a refused flagged resume leaves the session untouched.
 - `korapy launch --model`: kept, narrowed in meaning. It overrides the
@@ -384,7 +388,7 @@ the tests pin this with a case per row.
 | `--profile` names an undeclared profile | 4 | launch refused before anything is made |
 | profile declares an unknown runtime | 4 | refused at validation; doctor fails the declaration too |
 | runtime binary missing at launch | 4 | refused with the doctor's install hint; nothing started |
-| ticket assignment names an undeclared profile | 4 | launch refused; the claim stands, the ticket waits for a human |
+| ticket assignment names an undeclared profile | 4 | launch refused; the claim stands, the ticket waits for the maintainer |
 | tracker assignment and local pin disagree | 4 | launch refused naming both sources |
 | no layer selects a profile | 4 | launch refused naming `[profiles.default]` and the two default selections; doctor fails the same way |
 | `profile set --ticket` with `--temp` / `--until` | 4 | refused: layer 3 can never beat the layer-2 ticket assignment; names the shadowing layer and the fix (clear the ticket assignment or pin first) |

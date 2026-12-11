@@ -20,7 +20,7 @@ example uses `example.com`, `suite@korapy.invalid`, `host-1`,
 
 ## 0. Scope and non-goals
 
-The problem: korapy has 144 `tests/test_*.py` modules and about 6,925
+The problem: korapy has 194 `tests/test_*.py` modules and about 9,889
 `def test` methods (counted with `grep -c` at design time),
 stdlib `unittest` only, run by `make check` (lint, type check,
 then the suite on 3.11 and 3.14 in parallel via `test-matrix`).
@@ -53,15 +53,15 @@ the outer seam:
 
 | Area (modules) | Boundary crossed | Seam faked | What it proves |
 | --- | --- | --- | --- |
-| CLI in-process (`test_takeoff.py` 107 tests, `test_heavycli.py`, `test_freezecli.py`, `test_quotacli.py`, `test_syncli.py`, `test_profilecli.py`, `test_reviewcli.py`, `test_githubcli.py`) | argv parsing in `cli.py` and the `*cli.py` modules, settings resolution, exit-code mapping | `gh` runner, `git` runner, unit listing, clock | one verb end to end, in isolation |
-| Drive (`test_drive*.py`, 17 modules, the largest `test_drive_gates.py` 168 and `test_drive_stuck.py` 150 tests) | `drive.run_pass` over a real `board.Store` on a temp file, eligibility, claims, mirror outbox | `FakeTracker` from `test_tracker.py`, fake launcher, fake live-unit listing, injected `now` | one pass: sync, claim, launch decision, mirror drain |
-| Board (`test_board*.py`, 18 modules, `test_board_status.py` 1,070 lines) | store transactions, feed and board steps, sweep, settlement | `FakeTracker`, `FakeBoardTracker`, scripted board reader | store stays in step with a scripted tracker |
-| Launch (`test_launch.py` 170 tests, 3,560 lines) | `launchcli.Seams`, admission, quota gate, worktree creation on a local git repo, registry | unit `run` and `list_fn`, `host_ledger_fn`, `labels_fn`, disk `usage`, `pressure_fn` | launch, resume, stop, tail with no systemd |
-| Dashboard (`test_serve.py` 192 tests, 3,011 lines; `test_dashboard.py`, `test_snapshot.py`, `test_webui.py` and the `test_web_*.py` polish modules) | `serve.py` `ThreadingHTTPServer` on loopback read back with `http.client`, `snapshot.build` document | snapshot builders, tail and journal readers | the API contract and the page, over real loopback HTTP |
-| Forge and tracker (`test_forge.py` 138, `test_tracker.py` 92, `test_gh.py` 112 tests) | `github/tracker.py` and `github/forge.py` payload parsing, `GraphqlPacer` | `FakeRun` (path to JSON text or exception, calls recorded) | the adapters match scripted `gh` shapes |
-| Heavy lane (`test_heavy*.py`, 6 modules) | queue, estimator, rollup, scope seam | scope runner, clock, PSI reader | admission and learned costs; golden JSON in `tests/golden/heavy-*.json` |
-| Init and new (`test_init.py` 110, `test_new.py` 101 tests) | scaffold writers, registration, hooks on a real local git repo | `gh` runner for the remote step | a project onboards; golden plan text |
-| Hub (`test_hub.py` 143 tests) | hub claim service over loopback HTTP, epochs, host add and remove | clock, token store on temp dirs | multi-host claims without a network |
+| CLI in-process (`test_takeoff.py` 116 tests, `test_heavycli.py`, `test_freezecli.py`, `test_quotacli.py`, `test_syncli.py`, `test_profilecli.py`, `test_reviewcli.py`, `test_githubcli.py`) | argv parsing in `cli.py` and the `*cli.py` modules, settings resolution, exit-code mapping | `gh` runner, `git` runner, unit listing, clock | one verb end to end, in isolation |
+| Drive (`test_drive*.py`, 24 modules, the largest `test_drive_gates.py` 206 and `test_drive_stuck.py` 157 tests) | `drive.run_pass` over a real `board.Store` on a temp file, eligibility, claims, mirror outbox | `FakeTracker` from `test_tracker.py`, fake launcher, fake live-unit listing, injected `now` | one pass: sync, claim, launch decision, mirror drain |
+| Board (`test_board*.py`, 22 modules, `test_board_status.py` 1,114 lines) | store transactions, feed and board steps, sweep, settlement | `FakeTracker`, `FakeBoardTracker`, scripted board reader | store stays in step with a scripted tracker |
+| Launch (`test_launch.py` 198 tests, 4,212 lines) | `launchcli.Seams`, admission, quota gate, worktree creation on a local git repo, registry | unit `run` and `list_fn`, `host_ledger_fn`, `labels_fn`, disk `usage`, `pressure_fn` | launch, resume, stop, tail with no systemd |
+| Dashboard (`test_serve.py` 205 tests, 3,199 lines; `test_dashboard.py`, `test_snapshot.py`, `test_webui.py` and the `test_web_*.py` polish modules) | `serve.py` `ThreadingHTTPServer` on loopback read back with `http.client`, `snapshot.build` document | snapshot builders, tail and journal readers | the API contract and the page, over real loopback HTTP |
+| Forge and tracker (`test_forge.py` 173, `test_tracker.py` 132, `test_gh.py` 171 tests) | `github/tracker.py` and `github/forge.py` payload parsing, `GraphqlPacer` | `FakeRun` (path to JSON text or exception, calls recorded) | the adapters match scripted `gh` shapes |
+| Heavy lane (`test_heavy*.py`, 7 modules) | queue, estimator, rollup, scope seam | scope runner, clock, PSI reader | admission and learned costs; golden JSON in `tests/golden/heavy-*.json` |
+| Init and new (`test_init.py` 120, `test_new.py` 116 tests) | scaffold writers, registration, hooks on a real local git repo | `gh` runner for the remote step | a project onboards; golden plan text |
+| Hub (`test_hub.py` 166 tests) | hub claim service over loopback HTTP, epochs, host add and remove | clock, token store on temp dirs | multi-host claims without a network |
 
 The reusable fakes already exist and a scenario harness should
 compose them, not replace them: `FakeTracker` and `FakeRun` in
@@ -127,15 +127,15 @@ interpreter start each:
 
 | Module | Tests | Measured |
 | --- | --- | --- |
-| `test_launch.py` | 170 | 149.9s |
-| `test_hub.py` | 143 | 93.7s |
-| `test_drive.py` (one of 17 drive modules) | 63 | 34.5s |
-| `test_takeoff.py` | 107 | 25.1s |
-| `test_serve.py` | 192 | 23.3s |
-| `test_init.py` | 110 | 11.7s |
-| `test_merge.py` | 128 | 5.0s |
-| `test_board_writes.py` (one of 18 board modules) | 43 | 4.6s |
-| `test_forge.py`, `test_tracker.py` | 138, 92 | under 1s each |
+| `test_launch.py` | 198 | 149.9s |
+| `test_hub.py` | 166 | 93.7s |
+| `test_drive.py` (one of 24 drive modules) | 110 | 34.5s |
+| `test_takeoff.py` | 116 | 25.1s |
+| `test_serve.py` | 205 | 23.3s |
+| `test_init.py` | 120 | 11.7s |
+| `test_merge.py` | 138 | 5.0s |
+| `test_board_writes.py` (one of 22 board modules) | 45 | 4.6s |
+| `test_forge.py`, `test_tracker.py` | 173, 132 | under 1s each |
 
 So the cost is not spread evenly: launch and hub alone account
 for roughly 240s of the spot total, ahead of any single drive,
@@ -143,8 +143,8 @@ board or serve module. The pattern behind the ranking is
 per-test real work the fake cannot remove: local git worktrees
 and unit argv construction in launch, loopback hub servers and
 claim rounds in hub, SQLite stores in drive and board, and
-loopback HTTP in serve. The roughly 95 remaining modules (quota,
-admission, hygiene, gc, settings, prose, guards; about 3,400
+loopback HTTP in serve. The roughly 184 remaining modules (quota,
+admission, hygiene, gc, settings, prose, guards; about 8,500
 tests) are mostly pure functions and are slow only in aggregate.
 Extrapolating the spot runs is not a substitute for a full-suite
 profile; ticket S0 in section 6 adds a per-module timing report
@@ -215,15 +215,15 @@ never blocks tier A debugging).
 | B1 | Null ids to board writes (#735, #742) | `github setup` provisions a board whose create step answers without ids | tracker factory, board provisioner, mapping writer | `gh` runner returning id-less payloads | setup exits 1 (or 3 per repo failure), never sends a null id in a later mutation; recorded calls contain no `null` argument | 0.5s |
 | B2 | Rate limit ends a ship (#732; guide: merge retry) | merge a PR whose forge call is rate limited, then succeeds after reset | forge seam, retry-after-reset helper when built, merge gate | `gh` runner scripted limit then success, fake clock and sleep | first attempt carries the limit to the caller as exit 3 shape, never a bare 1; after the clock passes reset, merge exit 0; sleep called with the reset delta, never a real sleep | 1.0s |
 | B3 | Area holder survives a failed launch (#711, #746) | two tickets share an area; the holder's launch fails; the second ticket still refuses, and a released claim frees the lane | `run_pass`, area gate, claim store, launcher | tracker, launcher that raises, clock | failed launch leaves no synthetic holder; released claim lets the next pass start the waiter; refusal names area, holder and cause | 1.0s |
-| B4 | Install during a pass (`drive install-timer`; #185 shape) | `install-timer --plan` is a usage error; installing while a pass holds the lock changes no cadence mid-pass | CLI parser routing, unit writer, drive lock | unit writer, manager reload | `--plan` after the verb exits 4; the pass that follows uses the cadence baked at install, and a reinstall is the only way it changes | 0.5s |
-| B5 | Policy ignores dependencies (#685, #699 shape: merged work re-selected) | a ticket whose linked pull merged after its claim is never re-selected, even when the policy would pick it | eligibility policy loader from the ops root, pulls listing, `run_pass` | tracker, forge pulls, clock | pass exit 0 starts nothing for the merged ticket; a bad policy module in one project skips only that project (the #580 shape) | 1.0s |
+| B4 | Install during a pass (guide: The loop; commands: `drive` row) | `install-timer --plan` is a usage error; installing while a pass holds the lock changes no cadence mid-pass | CLI parser routing, unit writer, drive lock | unit writer, manager reload | `--plan` after the verb exits 4; the pass that follows uses the cadence baked at install, and a reinstall is the only way it changes | 0.5s |
+| B5 | Policy ignores dependencies (dispatch loop design, section 2; commands: `drive` row) | a ticket whose linked pull merged after its claim is never re-selected, even when the policy would pick it | eligibility policy loader from the ops root, pulls listing, `run_pass` | tracker, forge pulls, clock | pass exit 0 starts nothing for the merged ticket; a bad policy module in one project skips only that project | 1.0s |
 | B6 | Foreign rows in a shared store (#553, #561) | a store holding another project's rows drives only its own | project registration, `run_pass` driven-repo guard, claim transaction | tracker factory per repo | foreign rows never claimed; a foreign row reaching the launch path refuses the pass with exit 4 naming the repo | 0.5s |
 | B7 | Unreadable pulls fail closed (#529, #559) | the pulls listing fails; every start kind refuses and names the cause, with the listing capped per pass | `run_pass` pulls check, settings cap | forge pulls raising, tracker | no launch call; exit carries the cause; listing call count stays under the configured cap | 0.5s |
 | B8 | Malformed stored status (#582, #619) | a store row with a malformed status meets a sync and a pass | store, board step, `run_pass` | tracker | neither crashes; the row is reported, the pass completes for healthy rows | 0.5s |
 | B9 | Reviewer leaves no record (#639, #701) | a reviewer finishes with prose and no record; the loop resumes it once to leave one, then the merge gate can read it | finished-entry scan, resume path, review record, merge gate | tracker, unit run, session files | exactly one resume for the record; a second recordless finish is not resumed again; `review show` exit 0 after the record | 1.0s |
 | B10 | Ceiling-0 project reserves nothing (#594, #600) | a paused project beside an active one launches nothing and takes no budget share | registration, admission, host ledger, slice seam | unit run, ledger on temp dirs | active project's split is computed as if the paused one were absent; no slice created for the paused project | 0.5s |
 | B11 | Quota refresh goes stale (#641, #644) | readings age past the refresh bound during a long pass sequence | quota ledger, `run_pass` refresh step, dashboard snapshot | readers, clock advanced between passes | the pass refreshes at half the stale bound; the snapshot never shows a reading the gate would call stale without saying why | 1.0s |
-| B12 | Claim released on a refused start (#354 shape) | admission refuses a launch the pass already claimed; the claim does not leak | `run_pass`, admission, claim store | launcher refusing with exit 75 shape | claim released with epoch kept; the next pass can claim the same ticket; journal names the refusal | 0.5s |
+| B12 | Claim released on a refused start (dispatch loop design, sections 3 and 4) | admission refuses a launch the pass already claimed; the claim does not leak | `run_pass`, admission, claim store | launcher refusing with exit 75 shape | claim released with epoch kept; the next pass can claim the same ticket; journal names the refusal | 0.5s |
 | B13 | Board variant flip with queued writes (commands: `doctor`, `sync`) | queue a mirror write, flip the tracker variant, then sync and mirror | store outbox, tracker factory, doctor board row | two tracker fakes, labels and board | doctor fails the repo row naming the flip; no write is sent through the wrong variant; the outbox row survives for the correct one | 1.0s |
 
 ### Tier C: contracts (golden and transcript)

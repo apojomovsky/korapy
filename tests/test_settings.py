@@ -1,15 +1,17 @@
 """The layered settings resolver and `korapy config show`."""
 
 import ast
+import inspect
 import io
 import os
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from korapy import cli, settings
+from korapy import cli, init, profiles, projects, settings
 
 S = settings
 
@@ -33,12 +35,18 @@ class Layers(unittest.TestCase):
         project = {"agents": {"cap": 3}, "repo": [{"name": "app", "agents": {"cap": 4}}]}
         env = {"KORAPY_AGENTS_CAP": "5"}
         cases = [
-            (dict(host=host), 2, S.HOST),
-            (dict(host=host, project=project), 3, S.PROJECT),
-            (dict(host=host, project=project, repo="app"), 4, S.REPO),
-            (dict(host=host, project=project, repo="app", env=env), 5, S.ENV),
+            ({"host": host}, 2, S.HOST),
+            ({"host": host, "project": project}, 3, S.PROJECT),
+            ({"host": host, "project": project, "repo": "app"}, 4, S.REPO),
+            ({"host": host, "project": project, "repo": "app", "env": env}, 5, S.ENV),
             (
-                dict(host=host, project=project, repo="app", env=env, flags={"agents.cap": 6}),
+                {
+                    "host": host,
+                    "project": project,
+                    "repo": "app",
+                    "env": env,
+                    "flags": {"agents.cap": 6},
+                },
                 6,
                 S.FLAG,
             ),
@@ -369,24 +377,124 @@ class CoveringRepo(unittest.TestCase):
         self.assertEqual(S.covering_repo(self.ops, self.clone), "app")
 
 
-def _register_spans(tree):
-    """Line spans of every `settings.register(...)` call in `tree`.
+class AbsClone(unittest.TestCase):
+    """`settings.abs_clone`: the one relative clone-path resolver."""
+
+    def test_relative_resolves_against_the_root(self):
+        self.assertEqual(S.abs_clone("/ops", "main"), "/ops/main")
+
+    def test_relative_dotdot_is_normalized(self):
+        self.assertEqual(S.abs_clone("/ops", "sub/../main"), os.path.normpath("/ops/main"))
+
+    def test_absolute_paths_are_normalized(self):
+        self.assertEqual(S.abs_clone("/ops", "/abs/main"), "/abs/main")
+        self.assertEqual(S.abs_clone("/ops", "/x/../y"), os.path.normpath("/y"))
+
+
+class TomlScalar(unittest.TestCase):
+    """The TOML scalar writer lives in one place: `settings.toml_scalar`.
+
+    `init`, `profiles` and `projects` render through it, keeping no
+    writer of their own, so the three files can never disagree on an
+    escape.
+    """
+
+    def test_scalars_render_as_toml(self):
+        self.assertEqual(settings.toml_scalar(True), "true")
+        self.assertEqual(settings.toml_scalar(False), "false")
+        self.assertEqual(settings.toml_scalar(3), "3")
+        self.assertEqual(settings.toml_scalar("ready"), '"ready"')
+
+    def test_strings_escape_like_basic_strings(self):
+        self.assertEqual(settings.toml_scalar('say "hi"'), '"say \\"hi\\""')
+        self.assertEqual(settings.toml_scalar("a\nb\tc\rd\\e"), '"a\\nb\\tc\\rd\\\\e"')
+
+    def test_rendered_strings_parse_back(self):
+        for value in ("plain", 'quoted "x"', "line\nbreak", "tab\there", "back\\slash", "héllo"):
+            with self.subTest(value=value):
+                self.assertEqual(tomllib.loads(f"k = {settings.toml_scalar(value)}")["k"], value)
+
+    def test_non_scalars_raise(self):
+        for value in (None, [], {}, (), 1.5):
+            with self.subTest(value=value):
+                with self.assertRaises(TypeError):
+                    settings.toml_scalar(value)
+
+    def test_all_renderers_use_the_shared_writer(self):
+        self.assertFalse(hasattr(init, "_toml"))
+        self.assertFalse(hasattr(profiles, "_toml_str"))
+        self.assertFalse(hasattr(projects, "_toml_text"))
+        self.assertIn("settings.toml_scalar", inspect.getsource(init))
+        self.assertIn("settings.toml_scalar", inspect.getsource(profiles))
+        self.assertIn("settings.toml_scalar", inspect.getsource(projects))
+
+
+def _register_spans(tree, keys):
+    """Line spans of every settings `register(...)` call in `tree`.
 
     One fact, one place: the register call declares a setting; it never
     counts as reading it, even across the multi-line calls the provider
-    modules use.
+    modules use. Both spellings count: `settings.register(...)` in the
+    provider modules and bare `register(...)` in `settings.py` itself,
+    where the name is already in scope. A bare call only counts when its
+    key argument, positional or `key=`, names a registered key, so an
+    unrelated `register(` never hides a reader.
     """
     spans = []
     for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
         if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "register"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "settings"
+            isinstance(func, ast.Attribute)
+            and func.attr == "register"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "settings"
         ):
             spans.append((node.lineno, node.end_lineno))
+        elif isinstance(func, ast.Name) and func.id == "register" and _declares_key(node, keys):
+            spans.append((node.lineno, node.end_lineno))
     return spans
+
+
+def _declares_key(node, keys):
+    """Whether a bare `register(...)` call declares a registered key.
+
+    The key arrives positionally today; the `key=` spelling counts too,
+    so a keyword-form declaration never reads itself.
+    """
+    candidates = list(node.args[:1])
+    candidates.extend(kw.value for kw in node.keywords if kw.arg == "key")
+    return any(
+        isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in keys
+        for arg in candidates
+    )
+
+
+def _read_parents(tree):
+    """Map from node id to parent for every node in `tree`."""
+    parents = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    return parents
+
+
+def _is_reader_literal(node, parents):
+    """Whether a key literal or alias name `node` sits in a read position.
+
+    Only a literal consumed as a lookup key (`resolved["a.key"]`), a
+    call argument (`settings.get("a.key", ...)`), or a return value
+    counts: a key named in a `==`/`in` check or parked in a
+    tuple/list/dict/set container names the setting without reading
+    its resolved value. The same test covers an alias load (`A_KEY`
+    bound to the key): any other load position names the setting
+    without reading it.
+    """
+    parent = parents.get(id(node))
+    if isinstance(parent, ast.keyword):
+        parent = parents.get(id(parent))
+    return isinstance(parent, (ast.Subscript, ast.Call, ast.Return))
 
 
 def _subscript_templates(tree):
@@ -416,22 +524,25 @@ def find_unread_keys(keys, root):
     """Registered keys with no reader under `root`, as a set.
 
     A key counts as read when its quoted literal appears in `src/korapy`
-    outside its `settings.register` call in a read position (a direct
-    subscript, a call argument, a return, a default lookup), or when an
-    alias name bound to the key (`KEY = "a.key"`) is loaded there, or
-    when a subscript f-string template covers its namespace. A bare
-    alias assignment with no load of the name does not count. Comments
-    and docstrings never match: only string constants, name loads, and
-    subscript shapes are walked. The walk is a cheap gate, not a
-    dataflow proof: a name reused for another value in the same file
-    still counts for every key it was bound to there.
+    outside its register call consumed as a lookup key (a subscript
+    slice), a call argument, or a return value, or when an alias name
+    bound to the key (`KEY = "a.key"`) is loaded there in the same
+    read positions, or when a subscript f-string template covers its
+    namespace. A literal or alias parked in a tuple/list/dict/set
+    container or named in a `==`/`in` check does not count, and
+    neither does a bare alias assignment with no load of the name.
+    Comments and docstrings never match: only string constants, name
+    loads, and subscript shapes are walked. The walk is a cheap gate,
+    not a dataflow proof: a name reused for another value in the same
+    file still counts for every key it was bound to there.
     """
     wanted = set(keys)
     read = set()
     templates = set()
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        spans = _register_spans(tree)
+        spans = _register_spans(tree, wanted)
+        parents = _read_parents(tree)
 
         def inside_register(node):
             return any(start <= node.lineno <= end for start, end in spans)
@@ -471,14 +582,16 @@ def find_unread_keys(keys, root):
                 and not inside_register(node)
             ):
                 if (node.lineno, node.col_offset) not in alias_values:
-                    read.add(node.value)
+                    if _is_reader_literal(node, parents):
+                        read.add(node.value)
             elif (
                 isinstance(node, ast.Name)
                 and isinstance(node.ctx, ast.Load)
                 and not inside_register(node)
                 and node.id in aliases
             ):
-                read.update(aliases[node.id])
+                if _is_reader_literal(node, parents):
+                    read.update(aliases[node.id])
         templates.update(_subscript_templates(tree))
     for key in wanted - read:
         for template in templates:
@@ -505,10 +618,7 @@ class SettingReaders(unittest.TestCase):
     #: it: wiring a reader or removing the setting deletes the entry.
     #: Entries whose keys gain readers are deleted, not kept: a stale
     #: entry would silently excuse the key if its reader were ever removed.
-    ALLOWLIST = {
-        # No reader in src/korapy; wire a TTL reader or remove the setting.
-        "board.schema_max_age_s": "#947",
-    }
+    ALLOWLIST = {}
 
     def test_every_registered_setting_has_a_reader_or_an_entry(self):
         settings._load_providers()
@@ -586,6 +696,27 @@ class SettingReaderWalk(unittest.TestCase):
         }
         self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
 
+    def test_an_alias_in_an_equality_check_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'A_KEY = "a.key"\nif key == A_KEY:\n    pass\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_an_alias_in_a_tuple_container_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'A_KEY = "a.key"\nKNOWN = (A_KEY,)\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_an_alias_with_a_read_and_a_non_read_load_counts(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'A_KEY = "a.key"\nKNOWN = (A_KEY,)\nvalue = resolved[A_KEY]\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
+
     def test_a_dynamic_namespace_read_covers_its_keys(self):
         files = {
             "a.py": 'settings.register("a.one", str, "", "help")\n',
@@ -599,6 +730,265 @@ class SettingReaderWalk(unittest.TestCase):
             "b.py": 'if f"a.{key}" in REGISTRY:\n    pass\n',
         }
         self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_key_in_a_tuple_container_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'KNOWN_KEYS = ("a.key",)\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_key_in_a_dict_container_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'KNOWN_DEFAULTS = {"a.key": 1}\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_key_in_an_equality_check_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'if key == "a.key":\n    pass\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_key_in_a_membership_check_is_unread(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'if "a.key" in resolved:\n    pass\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_bare_register_call_never_counts(self):
+        files = {
+            "a.py": ('register(\n    "a.key",\n    str,\n    "",\n    "help",\n)\n'),
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_a_keyword_register_call_never_counts(self):
+        files = {
+            "a.py": ('register(key="a.key", type=str, default="", help="help")\n'),
+        }
+        self.assertEqual(self.find(files, ["a.key"]), {"a.key"})
+
+    def test_an_unrelated_bare_register_call_hides_nothing(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'register("other", str, "", "help")\nvalue = resolved["a.key"]\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
+
+    def test_a_call_argument_read_counts(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'value = settings.get("a.key")\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
+
+    def test_a_keyword_argument_read_counts(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'value = render(key="a.key")\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
+
+    def test_a_returned_literal_counts(self):
+        files = {
+            "a.py": 'settings.register("a.key", str, "", "help")\n',
+            "b.py": 'def key():\n    return "a.key"\n',
+        }
+        self.assertEqual(self.find(files, ["a.key"]), set())
+
+
+#: The path facts with one resolver each: the host config file and the
+#: ops root's file. Every reader goes through `host_config_path` /
+#: `project_path`, so a later change to either derivation updates every
+#: namer at once instead of leaving a stale copy behind.
+PATH_FACT_CONSTS = ("PROJECT_FILE", "HOST_CONFIG_NAME")
+PATH_FACT_HELPERS = ("host_config_path", "project_path")
+
+
+def _join_const_lines(tree):
+    """Linenos of `os.path.join` calls naming a path-fact constant."""
+    lines = []
+    for node in ast.walk(tree):
+        func = getattr(node, "func", None)
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(func, ast.Attribute)
+            and func.attr == "join"
+            and isinstance(func.value, ast.Attribute)
+            and func.value.attr == "path"
+        ):
+            continue
+        if any(
+            isinstance(child, ast.Attribute) and child.attr in PATH_FACT_CONSTS
+            for child in ast.walk(node)
+        ):
+            lines.append(node.lineno)
+    return lines
+
+
+def path_fact_offenders(root):
+    """Files re-deriving the path facts with inline joins.
+
+    `{name: [lineno]}` for every `os.path.join` naming
+    `PROJECT_FILE`/`HOST_CONFIG_NAME` outside the helpers that own
+    those facts, where `name` is the path relative to `root`
+    (subpackages included). A bare constant (a default name, a
+    message word) is not a join and never counts. Files under the
+    top-level `templates/` fixture tree are project scaffolding,
+    not korapy's own readers, and never count.
+    """
+    offenders = {}
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root)
+        if rel.parts[0] == "templates":
+            continue
+        name = rel.as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owned = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name in PATH_FACT_HELPERS:
+                    owned.update(
+                        child.lineno for child in ast.walk(node) if isinstance(child, ast.Call)
+                    )
+        lines = [line for line in _join_const_lines(tree) if line not in owned]
+        if lines:
+            offenders[name] = lines
+    return offenders
+
+
+class PathFactResolvers(unittest.TestCase):
+    """Both path facts resolve through one helper each, nowhere else.
+
+    The review of the backfill snapshot fix found the helpers'
+    docstrings claiming what the tree did not yet hold: inline joins
+    across other modules re-derived the same two paths with nothing
+    pinning the copies together. This fails naming every stale copy.
+    """
+
+    def test_no_inline_join_rederives_the_path_facts(self):
+        self.assertEqual(path_fact_offenders(SRC_ROOT), {})
+
+
+class PathFactWalk(unittest.TestCase):
+    """The walk itself, over fixture trees: what counts as a copy."""
+
+    def find(self, files):
+        with tempfile.TemporaryDirectory(prefix="korapy-path-facts-") as tmp:
+            root = Path(tmp)
+            for name, text in files.items():
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            return path_fact_offenders(root)
+
+    def test_a_helper_definition_is_owned(self):
+        files = {
+            "settings.py": (
+                "def project_path(root):\n    return os.path.join(root, PROJECT_FILE)\n"
+            ),
+        }
+        self.assertEqual(self.find(files), {})
+
+    def test_an_inline_project_join_is_an_offender(self):
+        files = {
+            "a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
+        }
+        self.assertEqual(self.find(files), {"a.py": [1]})
+
+    def test_an_inline_host_join_is_an_offender(self):
+        files = {
+            "a.py": ("where = os.path.join(paths.config_dir(), settings.HOST_CONFIG_NAME)\n"),
+        }
+        self.assertEqual(self.find(files), {"a.py": [1]})
+
+    def test_a_bare_constant_is_not_a_join(self):
+        files = {
+            "a.py": (
+                "project_name = settings.PROJECT_FILE\n"
+                'print(f"no {settings.PROJECT_FILE} in --root")\n'
+            ),
+        }
+        self.assertEqual(self.find(files), {})
+
+    def test_a_nested_subpackage_join_is_an_offender(self):
+        files = {
+            "pkg/a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
+        }
+        self.assertEqual(self.find(files), {"pkg/a.py": [1]})
+
+    def test_a_nested_helper_definition_is_owned(self):
+        files = {
+            "pkg/settings.py": (
+                "def project_path(root):\n    return os.path.join(root, PROJECT_FILE)\n"
+            ),
+        }
+        self.assertEqual(self.find(files), {})
+
+    def test_a_templates_fixture_join_is_not_an_offender(self):
+        files = {
+            "templates/scaffold/a.py": ("where = os.path.join(root, settings.PROJECT_FILE)\n"),
+        }
+        self.assertEqual(self.find(files), {})
+
+    def test_a_nested_templates_join_is_an_offender(self):
+        files = {
+            "pkg/templates/a.py": ("where = os.path.join(root, settings.PROJECT_FILE)\n"),
+        }
+        self.assertEqual(self.find(files), {"pkg/templates/a.py": [1]})
+
+    def test_same_basename_offenders_in_two_dirs_both_count(self):
+        files = {
+            "a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
+            "pkg/a.py": "where = os.path.join(root, settings.PROJECT_FILE)\n",
+        }
+        self.assertEqual(self.find(files), {"a.py": [1], "pkg/a.py": [1]})
+
+
+class ResolveRoot(unittest.TestCase):
+    """One helper for the `--root` flag both CLIs share.
+
+    The review of the toast-ops-root fix found the validation plus
+    upward-search pair copied across `answercli` and `cli`, each able
+    to drift on its own. This pins the single copy.
+    """
+
+    def make_root(self, tmp):
+        root = os.path.join(tmp, "ops")
+        os.mkdir(root)
+        with open(os.path.join(root, settings.PROJECT_FILE), "w", encoding="utf-8"):
+            pass
+        return root
+
+    def test_an_explicit_root_with_a_project_file_wins(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            root = self.make_root(tmp)
+            self.assertEqual(settings.resolve_root(root), root)
+
+    def test_an_explicit_root_without_a_project_file_is_usage(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            with self.assertRaises(settings.SettingsError) as ctx:
+                settings.resolve_root(tmp)
+            self.assertIn("--root", str(ctx.exception))
+            self.assertIn(settings.PROJECT_FILE, str(ctx.exception))
+
+    def test_no_flag_searches_upward_from_the_working_directory(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            root = self.make_root(tmp)
+            here = os.getcwd()
+            os.chdir(root)
+            self.addCleanup(os.chdir, here)
+            self.assertEqual(settings.resolve_root(None), root)
+
+    def test_no_flag_and_no_project_file_upward_is_none(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-resolve-root-") as tmp:
+            here = os.getcwd()
+            os.chdir(tmp)
+            self.addCleanup(os.chdir, here)
+            self.assertIsNone(settings.resolve_root(None))
 
 
 if __name__ == "__main__":

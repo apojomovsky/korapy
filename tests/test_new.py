@@ -805,9 +805,20 @@ class ProviderLoading(unittest.TestCase):
         self.addCleanup(self._restore_launch, saved_module, saved)
 
     def _restore_launch(self, saved_module, saved):
+        # The import inside the window rebinds the `launch` attribute
+        # on the `korapy` package, which `from korapy import launch`
+        # reads before `sys.modules`: restoring the modules entry
+        # alone leaves two copies of the module behind, and a
+        # `LaunchError` raised from one no longer matches
+        # `assertRaises` against the other.
         sys.modules.pop("korapy.launch", None)
+        package = sys.modules.get("korapy")
         if saved_module is not None:
             sys.modules["korapy.launch"] = saved_module
+            if package is not None:
+                package.__dict__["launch"] = saved_module
+        elif package is not None:
+            package.__dict__.pop("launch", None)
         settings.REGISTRY.update(saved)
 
     def test_new_run_registers_the_branch_setting_without_launch(self):
@@ -818,6 +829,32 @@ class ProviderLoading(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertIn("clone.default_branch", settings.REGISTRY)
         self.assertIn((["init", "-b", "main"], os.path.join(self.parent, FIXTURE)), fake.calls)
+
+
+class LaunchEvictionLeavesOneCopy(unittest.TestCase):
+    """The launch eviction restores the exact module object.
+
+    `_evict_launch` pops `korapy.launch` so the run proves `init`
+    loads its own providers; the import inside the window rebinds the
+    `launch` attribute on the `korapy` package, which `from korapy
+    import launch` reads before `sys.modules`. Restoring the modules
+    entry alone leaves two copies behind, and a `LaunchError` raised
+    from one copy no longer matches `assertRaises` against the other:
+    every later test mixing the two errors fails by order.
+    """
+
+    def test_a_full_evict_cycle_keeps_a_single_launch_module(self):
+        case = ProviderLoading("test_new_run_registers_the_branch_setting_without_launch")
+        result = unittest.TestResult()
+        case.run(result)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.failures, [])
+        # Bound after the cycle: `from` reads the package attribute,
+        # which is the copy a later test would catch against.
+        from korapy import drive, launch
+
+        self.assertIs(sys.modules["korapy.launch"], launch)
+        self.assertIs(drive.launch, launch)
 
 
 class ConvergedOutput(unittest.TestCase):
@@ -1200,12 +1237,128 @@ class LabelBootstrap(unittest.TestCase):
             path=self.parent, git=git, forge=forge, tracker=tracker, create_remote=True
         )
         self.assertEqual((code, err), (0, ""))
-        self.assertIn(("ensure_labels", f"operator/{FIXTURE}"), tracker.calls)
+        self.assertIn(("ensure_labels", f"operator/{FIXTURE}", "hold"), tracker.calls)
         self.assertIn(f"created label ready on operator/{FIXTURE}\n", out)
         self.assertIn(f"created label priority:backlog on operator/{FIXTURE}\n", out)
         self.assertLess(out.index("created remote"), out.index("created label ready"))
         self.assertLess(out.index("set origin to"), out.index("created label ready"))
         self.assertIn("next: korapy doctor", out)
+
+    def test_bootstrap_labels_reads_the_configured_hold_label(self):
+        with open(os.path.join(self.parent, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "demo"\ntracker.repo = "acme/demo"\n'
+                '\n[repo.board]\nhold_label = "paused"\n'
+            )
+        label, problem = new._resolved_hold_label(self.parent, "demo")
+        self.assertEqual((label, problem), ("paused", None))
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()) as out:
+            changed, refused = new._bootstrap_labels("acme/demo", tracker, hold_label=label)
+        self.assertTrue(changed)
+        self.assertFalse(refused)
+        self.assertIn(("ensure_labels", "acme/demo", "paused"), tracker.calls)
+        self.assertIn("created label paused on acme/demo\n", out.getvalue())
+        self.assertNotIn("created label hold on acme/demo\n", out.getvalue())
+
+    def test_bootstrap_labels_without_a_setting_reads_the_default_hold(self):
+        label, problem = new._resolved_hold_label(self.parent, "missing")
+        self.assertIsNone(label)
+        self.assertIn("missing", problem)
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()):
+            new._bootstrap_labels("acme/demo", tracker, hold_label=None)
+        self.assertIn(("ensure_labels", "acme/demo", None), tracker.calls)
+
+    def test_resolver_retries_a_transient_read_failure(self):
+        with open(os.path.join(self.parent, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "demo"\ntracker.repo = "acme/demo"\n'
+                '\n[repo.board]\nhold_label = "paused"\n'
+            )
+        real = settings.load
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("momentary read failure")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(settings, "load", side_effect=flaky):
+            self.assertEqual(new._resolved_hold_label(self.parent, "demo"), ("paused", None))
+        self.assertEqual(len(calls), 2)
+
+    def test_resolver_reports_a_persistent_read_failure(self):
+        with mock.patch.object(settings, "load", side_effect=OSError("down")):
+            label, problem = new._resolved_hold_label(self.parent, "demo")
+        self.assertIsNone(label)
+        self.assertIn("down", problem)
+
+    def test_resolver_fails_fast_on_a_settings_error(self):
+        with mock.patch.object(
+            settings, "load", side_effect=settings.SettingsError("bad toml")
+        ) as loader:
+            label, problem = new._resolved_hold_label(self.parent, "demo")
+        self.assertIsNone(label)
+        self.assertIn("bad toml", problem)
+        self.assertEqual(loader.call_count, 1)
+
+    def test_resolver_fails_fast_on_a_path_error(self):
+        with mock.patch.object(
+            settings, "load", side_effect=new.paths.PathError("no root")
+        ) as loader:
+            label, problem = new._resolved_hold_label(self.parent, "demo")
+        self.assertIsNone(label)
+        self.assertIn("no root", problem)
+        self.assertEqual(loader.call_count, 1)
+
+    def test_bootstrap_reports_an_unreadable_hold_label(self):
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()) as out:
+            changed, refused = new._bootstrap_labels(
+                "acme/demo", tracker, hold_label=None, hold_problem="down"
+            )
+        self.assertTrue(changed)
+        self.assertFalse(refused)
+        self.assertIn(("ensure_labels", "acme/demo", None), tracker.calls)
+        text = out.getvalue()
+        self.assertIn("unreadable", text)
+        self.assertIn("down", text)
+        self.assertIn("korapy github setup", text)
+        self.assertIn("created label hold on acme/demo\n", text)
+
+    def test_create_remote_warns_when_the_hold_label_is_unreadable(self):
+        git = FakeGit(root=self.parent, status="?? README.md\n")
+        forge = FakeForge(user="operator")
+        tracker = FakeTracker()
+        with mock.patch.object(new, "_resolved_hold_label", return_value=(None, "down")):
+            code, out, err = run_new(
+                path=self.parent, git=git, forge=forge, tracker=tracker, create_remote=True
+            )
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("unreadable", out)
+        self.assertIn("down", out)
+        self.assertIn("korapy github setup", out)
+        self.assertIn(("ensure_labels", f"operator/{FIXTURE}", None), tracker.calls)
+
+    def test_a_colliding_hold_label_is_a_usage_error(self):
+        tracker = FakeTracker()
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(new.NewError) as ctx:
+                new._bootstrap_labels("acme/demo", tracker, hold_label="ready")
+        self.assertIn("collides", str(ctx.exception))
+
+    def test_a_colliding_hold_label_exits_4(self):
+        git = FakeGit(root=self.parent, status="?? README.md\n")
+        forge = FakeForge(user="operator")
+        tracker = FakeTracker(ensure_error=ValueError("board.hold_label collides"))
+        code, out, err = run_new(
+            path=self.parent, git=git, forge=forge, tracker=tracker, create_remote=True
+        )
+        self.assertEqual(code, 4)
+        self.assertIn("collides", err)
+        self.assertEqual(len(forge.created), 1)
 
     def test_refused_labels_are_exit_1_with_fix_lines(self):
         git = FakeGit(root=self.parent, status="?? README.md\n")
@@ -1278,7 +1431,7 @@ class LabelBootstrap(unittest.TestCase):
             resume=True,
         )
         self.assertEqual((code, err), (0, ""))
-        self.assertIn(("ensure_labels", f"operator/{FIXTURE}"), tracker.calls)
+        self.assertIn(("ensure_labels", f"operator/{FIXTURE}", "hold"), tracker.calls)
         self.assertIn(f"created label ready on operator/{FIXTURE}\n", out)
 
     def test_conflicting_origin_never_reaches_the_labels(self):
@@ -1836,6 +1989,107 @@ class TemplateDir(unittest.TestCase):
         self.assertEqual((code, err.getvalue()), (0, ""))
         with open(os.path.join(self.target(), "README.md"), encoding="utf-8") as handle:
             self.assertIn("# demo", handle.read())
+
+
+class ProductionPriorityTest(unittest.TestCase):
+    """The setup forge and tracker draw the agent share.
+
+    Setup writes and reads are productive calls, so one public call
+    on each into a recording bucket asserts ``AGENT_PRIORITY``
+    reaches ``acquire``.
+    """
+
+    def drive(self, make_call):
+        from korapy.github import gh
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append(priority)
+
+            def cooldown(self, seconds):
+                return None
+
+        pacer = RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            with mock.patch.object(gh, "run", return_value="{}"):
+                with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                    make_call()
+        return priorities
+
+    def test_production_forge_draws_the_agent_share(self):
+        from korapy import new
+        from korapy.github import gh
+
+        self.assertEqual(
+            self.drive(lambda: new._production_forge().repo_exists("acme/app")),
+            [gh.AGENT_PRIORITY],
+        )
+
+    def test_production_tracker_draws_the_agent_share(self):
+        import json
+
+        from korapy import new
+        from korapy.github import gh
+        from tests.test_tracker import item_payload
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append(priority)
+
+            def cooldown(self, seconds):
+                return None
+
+        pacer = RecordingPacer()
+        with mock.patch.object(gh, "_pacer", return_value=pacer):
+            with mock.patch.object(gh, "run", return_value=json.dumps(item_payload(7))):
+                with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                    new._production_tracker().item("acme/app", 7)
+        self.assertEqual(priorities, [gh.AGENT_PRIORITY])
+
+
+class ProductionCallerTagTest(unittest.TestCase):
+    """The setup forge and tracker tag their calls `new`.
+
+    The `korapy new` verbs' traffic must read apart from the drive
+    loop's own reads in `gh-calls`, so both production runners thread
+    the setup caller tag through the reset-wait retry.
+    """
+
+    def test_production_forge_tags_new(self):
+        from korapy.github import gh
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return "{}"
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                self.assertTrue(new._production_forge().repo_exists("acme/app"))
+        self.assertEqual(seen.get("caller"), "new")
+
+    def test_production_tracker_tags_new(self):
+        import json
+
+        from korapy.github import gh
+        from tests.test_tracker import item_payload
+
+        seen = {}
+
+        def recording(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(item_payload(7))
+
+        with mock.patch.object(gh, "paced_run_with_reset_wait", side_effect=recording):
+            with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                item = new._production_tracker().item("acme/app", 7)
+        self.assertEqual(sorted(item.labels), ["priority:high", "ready"])
+        self.assertEqual(seen.get("caller"), "new")
 
 
 if __name__ == "__main__":

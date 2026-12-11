@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import cli, drive, drivehub, paths, units
+from korapy import cli, drive, drivehub, drivestate, paths, units
 
 
 def proc(stdout="", stderr="", returncode=0):
@@ -57,6 +57,44 @@ class UnitText(unittest.TestCase):
         # pairing, pinned here.
         self.assertEqual(drive.SERVICE_NAME, drive.TIMER_NAME.replace(".timer", ".service"))
         self.assertNotIn("Unit=", drive.timer_text())
+
+
+class FailureHookProblem(unittest.TestCase):
+    def test_a_fresh_install_has_a_complete_hook(self):
+        env = home_env()
+
+        def run(argv, timeout):
+            return proc("")
+
+        drive.install_timer(env=env, run=run)
+        self.assertIsNone(drive.failure_hook_problem(env=env))
+
+    def test_a_service_predating_the_reporter_warns(self):
+        env = home_env()
+        service_path, _timer_path = drive.unit_paths(env=env)
+        os.makedirs(os.path.dirname(service_path), exist_ok=True)
+        with open(service_path, "w", encoding="utf-8") as handle:
+            handle.write(
+                "[Unit]\nDescription=run the korapy dispatch pass on its schedule\n"
+                "\n[Service]\nType=oneshot\nExecStart=/bin/true\n"
+            )
+        problem = drive.failure_hook_problem(env=env)
+        assert problem is not None
+        self.assertIn(drive.FAIL_SERVICE_NAME, problem)
+        self.assertIn("predates", problem)
+
+    def test_a_hook_without_its_reporter_unit_warns(self):
+        env = home_env()
+        service_path, _timer_path = drive.unit_paths(env=env)
+        os.makedirs(os.path.dirname(service_path), exist_ok=True)
+        with open(service_path, "w", encoding="utf-8") as handle:
+            handle.write(drive.service_text())
+        problem = drive.failure_hook_problem(env=env)
+        assert problem is not None
+        self.assertIn(drive.FAIL_SERVICE_NAME, problem)
+
+    def test_no_installed_service_warns_nothing(self):
+        self.assertIsNone(drive.failure_hook_problem(env=home_env()))
 
 
 class TimerDir(unittest.TestCase):
@@ -254,6 +292,40 @@ class PeriodSetting(unittest.TestCase):
                 self.assertEqual(ctx.exception.exit_code, 4)
                 with self.assertRaises(drive.settings.SettingsError):
                     drive.settings.resolve(host={"drive.period": period}, project={}, env={})
+
+
+class PeriodSeconds(unittest.TestCase):
+    def test_the_shipped_gap_is_five_minutes_in_seconds(self):
+        self.assertEqual(drivestate.period_s(drive.TIMER_GAP), 300)
+
+    def test_plain_timespans_convert_to_seconds(self):
+        cases = {
+            "5min": 300,
+            "30min": 1800,
+            "1min": 60,
+            "90s": 90,
+            "300": 300,
+            "1h": 3600,
+            "1h 30min": 5400,
+            "1.5h": 5400,
+            "1min 30s": 90,
+            "500ms": 0,
+        }
+        for period, seconds in cases.items():
+            with self.subTest(period=period):
+                self.assertEqual(drivestate.period_s(period), seconds)
+
+    def test_nonsense_periods_raise_before_anything_is_written(self):
+        for period in ("", "   ", "5 bananas", "-5min", "5min-", "min", "*:0/5"):
+            with self.subTest(period=period):
+                with self.assertRaises(ValueError):
+                    drivestate.period_s(period)
+
+    def test_every_accepted_gap_converts(self):
+        for period in ("5min", "90s", "1h 30min", "300", "1.5h", "30min", "1min"):
+            with self.subTest(period=period):
+                drive.timer_text(period)
+                self.assertGreater(drivestate.period_s(period), 0)
 
 
 class InstallTimer(unittest.TestCase):

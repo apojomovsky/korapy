@@ -4,8 +4,11 @@ Prints the plan (branches by verdict with `git branch -d` commands for
 the safe ones, worktree targets, refused escapes, stale prune state)
 and, only with `--apply`, performs the safe bookkeeping: `git worktree
 prune` plus removing a planned worktree or unregistered directory.
-Branch deletion is never performed. Exit codes: 0 plan printed (or
-applied), 1 nothing to do, 3 git unreachable, 4 usage error.
+Branch deletion is never performed. Paths under hygiene-managed roots
+are kept with a hygiene reason instead of planned, so the plan agrees
+with `korapy disk` (a bad hygiene rule refuses with exit 4). Exit
+codes: 0 plan printed (or applied), 1 nothing to do, 3 git
+unreachable, 4 usage error.
 """
 
 import argparse
@@ -15,7 +18,7 @@ import shutil
 import sys
 from collections.abc import Callable
 
-from korapy import gc, settings, worktrees
+from korapy import gc, hygiene, settings, worktrees
 
 OK, NOTHING, UNREACHABLE, USAGE = 0, 1, 3, 4
 
@@ -30,11 +33,23 @@ def empty_pr_index():
 
 
 def _production_forge():
-    """The live forge over the production `gh` runner."""
-    from korapy.github import forge as ghforge
-    from korapy.github.gh import paced_run_with_reset_wait
+    """The live forge over the production `gh` runner.
 
-    return ghforge.GithubForge(paced_run_with_reset_wait)
+    The call log tag is `gc`, apart from the drive loop's own
+    `drive`, so `gh-calls` attributes the verb's reads on their own.
+    The reads are productive, so they draw the agent class, spending
+    the reserve the loop's own reads stop at.
+    """
+    from korapy.github import forge as ghforge
+    from korapy.github import gh
+
+    return ghforge.GithubForge(
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(
+            args, caller="gc", priority=gh.AGENT_PRIORITY, **kwargs
+        ),
+        caller="gc",
+        priority=gh.AGENT_PRIORITY,
+    )
 
 
 def live_pr_index(repo, _forge=None):
@@ -107,12 +122,24 @@ def cmd_gc(args: argparse.Namespace) -> int:
         _err(f"not a git clone: {repo}")
         return UNREACHABLE
     repo = os.path.realpath(top.stdout.strip())
+    ops_root = settings.find_root(repo)
     try:
-        cfg = settings.load(root=settings.find_root(repo))
+        cfg = settings.load(root=ops_root)
         root_setting = cfg["git.worktrees"]
     except settings.SettingsError as err:
         _err(str(err))
         return USAGE
+    try:
+        hroots = hygiene.declared_roots(
+            hygiene.rules(ops_root),
+            root=ops_root,
+            env=None,
+            worktrees_setting=root_setting,
+        )
+    except settings.SettingsError as err:
+        _err(str(err))
+        return USAGE
+    managed = tuple(hroots.values())
     index, note = live_pr_index(repo)
     try:
         if args.apply:
@@ -122,6 +149,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 root=root_setting,
                 remove=production_remove(repo, worktrees.root(repo, root_setting)),
                 forge_note=note,
+                managed=managed,
             )
         else:
             plan = gc.plan(
@@ -129,6 +157,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 pr_index=index,
                 root=root_setting,
                 forge_note=note,
+                managed=managed,
             )
             result = None
     except worktrees.WorktreeError as err:

@@ -14,14 +14,8 @@ import signal
 import subprocess
 import threading
 import time
-from typing import cast
 
-#: Marker the pacing shim (the `gh` on agents' PATH) honors: `run` already
-#: charges the shared bucket (and sets the shared cooldown on errors)
-#: through `graphql`/`paced_run`, so a `gh` it spawns inside an agent
-#: unit must not be charged or cooled down a second time by the shim.
-#: The shim still logs the call.
-PACED_MARKER = "KORAPY_GH_PACED"
+from korapy import prose, settings
 
 _active_lock = threading.Lock()
 _active_procs = set()
@@ -184,30 +178,36 @@ def clear_stop():
         _active_procs.clear()
 
 
-def run(args: list[str], timeout: float | None = GH_TIMEOUT_S, paced: bool = False) -> str:
-    """Run `gh` with `args`. Raises GhError on a non-zero exit or a stall.
+def _real_gh() -> str:
+    """Absolute path of the real `gh` past every korapy wrapper, or raise `unavailable`.
 
-    `paced` marks the child for the agent-unit shim (the `gh` on agents' PATH):
-    only `graphql` and `paced_run` set it, since they already charged the
-    shared bucket (and cool down on errors) upstream. Every other caller
-    leaves it unset so the shim paces the call as usual.
+    Falling back to `gh` on PATH could re-enter the shim itself, so a
+    miss surfaces instead of running. (872)
     """
-    # Session leader: stop signals reach the whole group, and an
-    # interactive Ctrl-C no longer lands on `gh` directly (it exits on
-    # the closing pipe instead).
-    env = dict(os.environ, **{PACED_MARKER: "1"}) if paced else None
-    # A paced call asks for the rate-limit headers (`gh api -i`): this
-    # subprocess seam is the one place they are captured, split off
-    # the body, and noted on the shared bucket, so every paced caller
-    # (REST and GraphQL alike) learns what the provider reported.
-    child_args = _include_args(args) if paced else list(args)
+    # Function-local import: ghshim imports this module, and the
+    # `_log_call` precedent keeps the edge out of module scope.
+    from korapy.github import ghshim
+
+    try:
+        resolved = ghshim.real_gh_path()
+    except Exception:
+        resolved = None
+    if resolved is None:
+        raise GhError("unavailable", "no real gh on PATH (only korapy wrappers resolve)")
+    return resolved
+
+
+def _exec(
+    binary: str, child_args: list[str], timeout: float | None
+) -> "tuple[str, str, int | None]":
+    """Run `binary` with `child_args`, stop-aware; return `(stdout, stderr, returncode)`."""
     proc = subprocess.Popen(
-        ["gh", *child_args],
+        [binary, *child_args],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
-        env=env,
+        env=None,
     )
     with _active_lock:
         _active_procs.add(proc)
@@ -220,13 +220,129 @@ def run(args: list[str], timeout: float | None = GH_TIMEOUT_S, paced: bool = Fal
     finally:
         with _active_lock:
             _active_procs.discard(proc)
+    return stdout, stderr, proc.returncode
+
+
+def run_past_shim(
+    args: list[str], timeout: float | None = GH_TIMEOUT_S, caller: str = "drive"
+) -> str:
+    """Run `args` against the real `gh` past every korapy wrapper.
+
+    For korapy's own calls that must survive an agent session on PATH:
+    `auth token` is refused for every shim role, so `run` by name would
+    fail wherever the shim sits on PATH with a session, while the paced
+    runner's `-i` headers would corrupt a non-`api` answer. Raises
+    `unavailable` when no real binary resolves, the same as the paced
+    runner, instead of falling back to `gh` on PATH. Every attempt
+    appends one redacted line to the shared call log with `paced=False`,
+    the way the shim would have logged it, so the bypass never hides
+    volume from `gh-calls`. (872)
+    """
+    argv = list(args)
+    shape = _rest_shape(argv)
+    start = time.monotonic()
+    try:
+        binary = _real_gh()
+    except GhError as err:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=is_rate_limited(str(err)),
+            paced=False,
+        )
+        raise
+    except Exception:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+            paced=False,
+        )
+        raise
+    try:
+        stdout, stderr, returncode = _exec(binary, argv, timeout)
+    except GhError as err:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=is_rate_limited(str(err)),
+            paced=False,
+        )
+        raise
+    except Exception:
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+            paced=False,
+        )
+        raise
+    if returncode != 0:
+        err = (stderr or "").strip()
+        _log_call(
+            argv,
+            caller=caller,
+            shape=shape,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=is_rate_limited(err),
+            paced=False,
+        )
+        raise GhError(classify_error(err), err or f"gh exited {returncode}", output=stdout or "")
+    _log_call(
+        argv,
+        caller=caller,
+        shape=shape,
+        exit_code=0,
+        duration_s=time.monotonic() - start,
+        throttled=False,
+        paced=False,
+    )
+    return stdout
+
+
+def run(args: list[str], timeout: float | None = GH_TIMEOUT_S, paced: bool = False) -> str:
+    """Run `gh` with `args`. Raises GhError on a non-zero exit or a stall.
+
+    `paced` runs the real `gh` directly, never the agent-unit shim: only
+    `graphql` and `paced_run` set it, since they already charged the
+    shared bucket (and cool down on errors) upstream. The runner resolves
+    the real binary past every korapy wrapper, so no exported variable
+    can exempt a call from the shim's role allow list (872); when no
+    real binary resolves it raises `unavailable` instead of falling back
+    to `gh` on PATH, which could be the shim itself. Korapy's own
+    non-`api` calls that must survive the shim (the token fetch) use
+    `run_past_shim` instead, which resolves the same way without the
+    `-i` headers. Every other caller leaves `paced` unset and runs `gh`
+    on PATH as usual.
+    """
+    # Session leader: stop signals reach the whole group, and an
+    # interactive Ctrl-C no longer lands on `gh` directly (it exits on
+    # the closing pipe instead).
+    # A paced call asks for the rate-limit headers (`gh api -i`): this
+    # subprocess seam is the one place they are captured, split off
+    # the body, and noted on the shared bucket, so every paced caller
+    # (REST and GraphQL alike) learns what the provider reported.
+    child_args = _include_args(args) if paced else list(args)
+    binary = _real_gh() if paced else "gh"
+    stdout, stderr, returncode = _exec(binary, child_args, timeout)
     if paced:
         stdout = _note_run_headers(child_args, stdout or "")
-    if proc.returncode != 0:
+    if returncode != 0:
         err = (stderr or "").strip()
-        raise GhError(
-            classify_error(err), err or f"gh exited {proc.returncode}", output=stdout or ""
-        )
+        raise GhError(classify_error(err), err or f"gh exited {returncode}", output=stdout or "")
     return stdout
 
 
@@ -276,12 +392,13 @@ GRAPHQL_CALL_COST = 3.0
 #: conservative on both scales).
 GRAPHQL_MUTATION_COST = 5.0
 #: Sustained use caps at 3600 points per hour (72% of the primary
-#: budget), leaving the rest for traffic outside the bucket. Capacity
-#: 120 covers the largest measured single-pass burst (a cold pass at 74
-#: points plus a full archived-inclusive read at 36) with headroom,
-#: while bounding the machine-wide burst to a small fraction of the
-#: secondary cap even when every call is a mutation.
-GRAPHQL_CAPACITY = 120.0
+#: budget), leaving the rest for traffic outside the bucket. The one
+#: capacity literal lives here: `DEFAULT_BUCKET_CAPACITY` below names
+#: the same points for the settings layer (a test pins the two
+#: together with the pass allowance), so a pass that spent its whole
+#: allowance still fits the bucket, while a smaller bucket fails loop
+#: reads at the reserve and starves the later steps.
+GRAPHQL_CAPACITY = 330.0
 GRAPHQL_REFILL_PER_MIN = 60.0
 GRAPHQL_MAX_WAIT_S = 120.0
 GRAPHQL_COOLDOWN_S = 60.0
@@ -308,6 +425,189 @@ REST_WRITE_COST = 5.0
 REPORTED_LIMIT = 5000.0
 #: The pacer state key per reported resource ("rest" is the REST word).
 _RESOURCE_KEYS = {"core": "core_tokens", "rest": "core_tokens", "graphql": "graphql_tokens"}
+#: The bucket-capacity setting: points the shared bucket holds. The
+#: default fits one full pass's read allowance plus the reserve, so a
+#: normal pass never fails at the reserve on a full bucket; the
+#: drive pass refuses to start (exit 4) when the configured capacity
+#: cannot hold the pass allowance plus the reserve.
+BUCKET_CAPACITY_SETTING = "github.bucket_capacity"
+#: The default capacity: the default pass allowance (300) plus the
+#: loop reserve (30), naming `GRAPHQL_CAPACITY` above instead of
+#: repeating its literal. It duplicates `drive.DEFAULT_REST_MAX_CALLS`
+#: because the settings layer owns each default beside its check and
+#: `gh` cannot import the drive; `tests/test_github_bucket.py` pins
+#: all three together, so change them at once.
+DEFAULT_BUCKET_CAPACITY = int(GRAPHQL_CAPACITY)
+#: The refill-rate setting: points a minute the shared bucket refills.
+#: The pass's read allowance spends against this bucket rate, so a
+#: refill slower than a pass spends reads starves the later projects.
+REFILL_SETTING = "github.refill_per_min"
+#: The default refill: unchanged from the hard-coded bucket rate.
+DEFAULT_REFILL_PER_MIN = 60
+
+
+def _check_refill_per_min(value):
+    """One configured refill rate for the settings layer.
+
+    A positive integer, and no faster than the account's hourly
+    budget sustains over an hour: refilling past the reported limit
+    within one hour only spends a budget the provider never granted.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"must be an integer, not {value!r}")
+    if value < 1:
+        raise ValueError(f"must refill at least 1 point a minute, not {value!r}")
+    if value * 60 > REPORTED_LIMIT:
+        most = int(REPORTED_LIMIT // 60)
+        raise ValueError(
+            "must not exceed the hourly budget over an hour "
+            f"({REPORTED_LIMIT:g} points an hour allows at most {most}/min)"
+        )
+    return value
+
+
+def _check_bucket_capacity(value) -> int:
+    """One configured bucket capacity for the settings layer.
+
+    A positive integer, and larger than the reserve kept for agent
+    and forge-action calls: a bucket at or below the reserve could
+    never serve a loop read, so it is a configuration error, not a
+    bucket. The drive pass additionally refuses a capacity below its
+    own allowance plus the reserve, where both settings meet.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"must be an integer, not {value!r}")
+    if value <= int(LOOP_RESERVE_POINTS):
+        raise ValueError(
+            f"must hold more than the {LOOP_RESERVE_POINTS:g}-point reserve "
+            f"kept for agent calls, not {value!r} "
+            f"(one normal pass needs {DEFAULT_BUCKET_CAPACITY})"
+        )
+    return value
+
+
+settings.register(
+    BUCKET_CAPACITY_SETTING,
+    int,
+    DEFAULT_BUCKET_CAPACITY,
+    "points the shared GitHub bucket holds (at least one pass's "
+    "drive.rest_max_calls plus the agent reserve; smaller fails the "
+    "pass at the reserve, so the pass refuses to start instead)",
+    check=_check_bucket_capacity,
+)
+
+
+settings.register(
+    REFILL_SETTING,
+    int,
+    DEFAULT_REFILL_PER_MIN,
+    "points a minute the shared GitHub bucket refills (the bucket rate "
+    "the pass's read allowance spends against; more than the hourly "
+    "budget sustains over an hour is a configuration error)",
+    check=_check_refill_per_min,
+)
+
+
+def refill_per_min(resolved=None) -> int:
+    """The effective refill rate: the one reader of `github.refill_per_min`.
+
+    `resolved` is a settings `Resolved` when the caller already has
+    one. Without one the value is resolved live through the settings
+    layers (host config, the ops root above the working directory,
+    the environment), like every other setting, so a configured rate
+    reaches every paced caller. A settings file that cannot be read
+    falls back to the built-in default: the seam must never break a
+    `gh` call over a settings read, and the caller's own settings
+    load reports the same file's error at its own gate.
+    """
+    if resolved is None:
+        return _default_refill_per_min()
+    return int(resolved[REFILL_SETTING])
+
+
+#: The refill rate resolved once per process: every paced call
+#: otherwise pays a live settings load (a root walk plus full
+#: registry resolution). Callers that already hold a `Resolved`
+#: keep passing it to `refill_per_min` instead. Tests reset the
+#: cache through `reset_default_refill_per_min`.
+_process_refill_per_min: int | None = None
+
+
+def _default_refill_per_min() -> int:
+    """The refill rate when the caller threads none: resolved once."""
+    global _process_refill_per_min
+    if _process_refill_per_min is None:
+        try:
+            resolved = settings.load(root=settings.find_root(os.getcwd()))
+        except settings.SettingsError:
+            return DEFAULT_REFILL_PER_MIN
+        _process_refill_per_min = int(resolved[REFILL_SETTING])
+    return _process_refill_per_min
+
+
+def reset_default_refill_per_min() -> None:
+    """Forget the cached refill rate (tests only)."""
+    global _process_refill_per_min
+    _process_refill_per_min = None
+
+
+def bucket_capacity(resolved=None) -> int:
+    """The effective bucket capacity: the one reader of `github.bucket_capacity`.
+
+    `resolved` is a settings `Resolved` when the caller already has
+    one. Without one the value is resolved live through the settings
+    layers, like the refill rate, so a configured capacity reaches
+    every paced caller. A settings file that cannot be read falls
+    back to the built-in default, the way the refill rate does: the
+    seam must never break a `gh` call over a settings read, and the
+    caller's own settings load reports the same file's error at its
+    own gate. A configured value at or below the reserve is a
+    configuration error, so it raises instead of handing back a
+    bucket that could never serve a loop read.
+    """
+    if resolved is None:
+        return _default_bucket_capacity()
+    return _check_bucket_capacity(int(resolved[BUCKET_CAPACITY_SETTING]))
+
+
+#: The capacity resolved once per process, beside the refill rate:
+#: every paced call otherwise pays a live settings load. Callers
+#: that already hold a `Resolved` keep passing it to
+#: `bucket_capacity` instead. Tests reset the cache through
+#: `reset_default_bucket_capacity`.
+_process_bucket_capacity: int | None = None
+
+
+def _default_bucket_capacity() -> int:
+    """The bucket capacity when the caller threads none: resolved once."""
+    global _process_bucket_capacity
+    if _process_bucket_capacity is None:
+        try:
+            resolved = settings.load(root=settings.find_root(os.getcwd()))
+        except settings.SettingsError:
+            return DEFAULT_BUCKET_CAPACITY
+        try:
+            _process_bucket_capacity = _check_bucket_capacity(
+                int(resolved[BUCKET_CAPACITY_SETTING])
+            )
+        except (KeyError, TypeError, ValueError):
+            # No usable reading (a sparse test double, a hand-made
+            # mapping): the seam must never break a `gh` call over a
+            # settings read, so it falls back to the default, the way
+            # an unreadable file does. A genuinely misconfigured value
+            # still fails where settings load: the check runs in the
+            # settings layer, and the drive pass gates the cross-key
+            # fit before syncing.
+            return DEFAULT_BUCKET_CAPACITY
+    return _process_bucket_capacity
+
+
+def reset_default_bucket_capacity() -> None:
+    """Forget the cached bucket capacity (tests only)."""
+    global _process_bucket_capacity
+    _process_bucket_capacity = None
+
+
 #: A paced wait naps in slices this long, so a stop request ends it within
 #: one slice; systemd's stop timeout is 90 s.
 _PACING_NAP_S = 5.0
@@ -358,13 +658,25 @@ class GraphqlPacer:
 
     def acquire(
         self,
+        *,
         cost: float = GRAPHQL_CALL_COST,
         resource: str = "graphql",
         priority: str = LOOP_PRIORITY,
     ) -> None:
+        """Take `cost` points for `resource`, waiting while the bucket is short.
+
+        Cost and resource are keyword-only: the take this delegates to
+        orders its own parameters differently, so a positional second
+        argument would bind to the wrong parameter and silently pace
+        the wrong bucket. A positional pass fails fast instead.
+        """
         waited = 0.0
         while True:
-            wait = self._update(lambda state, now: self._take(state, now, cost, resource, priority))
+            wait = self._update(
+                lambda state, now: self._take(
+                    state, now, cost=cost, resource=resource, priority=priority
+                )
+            )
             if wait <= 0.0:
                 return
             if stop_requested():
@@ -374,23 +686,34 @@ class GraphqlPacer:
                     f"{cost:g} points; retry later",
                 )
             if waited + wait > self.max_wait_s:
+                # Only an agent-class wait reads as share starvation:
+                # a loop-class wait is genuine bucket emptiness, so it
+                # stays a genuine failure instead of collapsing into
+                # the starved share.
+                suffix = (
+                    " (loop share exhausted, shared bucket empty)"
+                    if priority == AGENT_PRIORITY
+                    else ""
+                )
                 raise GhError(
                     "unavailable",
                     f"GraphQL pacing: {cost:g} points unavailable for "
-                    f"{waited + wait:.0f}s; retry later",
+                    f"{waited + wait:.0f}s; retry later{suffix}",
                 )
             nap = min(wait, _PACING_NAP_S)
             self.sleep(nap)
             waited += nap
 
-    def charge(self, cost: float, resource: str = "graphql") -> None:
+    def charge(self, *, cost: float, resource: str = "graphql") -> None:
         """Deduct `cost` without waiting, for a call that goes through anyway.
 
         A call whose wait exceeded the cap still hit the API, so it must still
         draw on the bucket. The balance may go negative, down to -capacity, so
         the debt stays bounded and later callers wait it off. The debt lands
         on the caller's resource sub-balance (and the legacy shared tally),
-        so later callers of the same resource wait it off.
+        so later callers of the same resource wait it off. Cost and
+        resource are keyword-only, like `acquire`: one spelling, so a
+        positional second argument cannot bind to the wrong parameter.
         """
         key = _RESOURCE_KEYS.get(resource, "graphql_tokens")
 
@@ -455,7 +778,7 @@ class GraphqlPacer:
 
         return self._update(peek)
 
-    def _take(self, state, now, cost, resource="graphql", priority=LOOP_PRIORITY):
+    def _take(self, state, now, *, cost, resource="graphql", priority=LOOP_PRIORITY):
         if state["cooldown_until"] > now:
             return state["cooldown_until"] - now
         # Spending is isolated per resource: only the resource's own
@@ -467,18 +790,26 @@ class GraphqlPacer:
             # The loop's share is spent: fail fast instead of napping,
             # so the step stops early and the reserved remainder stays
             # for agent and forge-action calls. An agent-class acquire
-            # of the same points succeeds below.
+            # of the same points succeeds below. The message names the
+            # shortfall and the refill wait, so the pass summary can
+            # say how long the next pass must wait.
+            shortfall = cost - (state[key] - LOOP_RESERVE_POINTS)
+            refill_s = max(0.0, shortfall) * 60.0 / self.refill_per_min
             raise GhError(
                 "unavailable",
                 f"loop share exhausted ({cost:g} points would dip into the "
-                f"{LOOP_RESERVE_POINTS:g}-point reserve kept for agent calls); "
-                "retry next pass",
+                f"{LOOP_RESERVE_POINTS:g}-point reserve kept for agent calls; "
+                f"shortfall {max(0.0, shortfall):g} points, "
+                f"refill needs {refill_s:.0f}s); retry next pass",
             )
         short = max(cost - state[key], 0.0)
         if short > 0.0:
             return short * 60.0 / self.refill_per_min
-        state["tokens"] -= cost
-        state[key] -= cost
+        # The debt stays bounded, like `charge`: debt another resource
+        # left (a charge floors the shared tally too) must not let a
+        # take here push it below the floor.
+        state["tokens"] = max(-self.capacity, state["tokens"] - cost)
+        state[key] = max(-self.capacity, state[key] - cost)
         return 0.0
 
     def _update(self, change) -> float:
@@ -559,8 +890,12 @@ def pacing_path() -> str:
 
 
 def _pacer() -> GraphqlPacer:
-    """The machine-wide pacer, in korapy's state dir."""
-    return GraphqlPacer(pacing_path())
+    """The machine-wide pacer, in korapy's state dir, at the configured capacity and refill."""
+    return GraphqlPacer(
+        pacing_path(),
+        capacity=float(bucket_capacity()),
+        refill_per_min=refill_per_min(),
+    )
 
 
 def _variable_flags(key: str, value) -> list[str]:
@@ -736,28 +1071,30 @@ def _note_rate_limit_headers(pacer, text: str, default_resource: str) -> str:
     return body
 
 
-def note_transport_headers(headers: dict, default_resource: str) -> None:
-    """Fold one transport answer's reported limits into the shared bucket.
+def note_transport_headers(headers: dict, default_resource: str, pacer=None) -> None:
+    """Fold one transport answer's reported limits into a bucket.
 
     `headers` is the stdlib transport's response header mapping (any
     case); `default_resource` is "core" for REST and "graphql" for the
-    GraphQL read. Only an answer carrying both reported headers moves
-    the pacer, downward only, the way the subprocess path does through
-    the `-i` text. The same answer is recorded in the budget cache file
-    for the snapshot's `github` section, so a host serving only through
-    the transport still reports a reading instead of "no reading yet".
-    Best-effort and never raising: a bucket that cannot be written never
-    breaks a call that already answered. The transport calls this for
-    its paced answers (success and failure alike); the subprocess path
-    notes through the `-i` text instead, so both selections learn the
-    same signal (docs/19, section 5).
+    GraphQL read. `pacer` is the bucket the caller meters (tests inject
+    a fake); None keeps the shared bucket. Only an answer carrying both
+    reported headers moves the pacer, downward only, the way the
+    subprocess path does through the `-i` text. The same answer is
+    recorded in the budget cache file for the snapshot's `github`
+    section, so a host serving only through the transport still reports
+    a reading instead of "no reading yet". Best-effort and never
+    raising: a bucket that cannot be written never breaks a call that
+    already answered. The transport calls this for its paced answers
+    (success and failure alike); the subprocess path notes through the
+    `-i` text instead, so both selections learn the same signal
+    (docs/19, section 5).
     """
     try:
         lowered = {str(key).lower(): value for key, value in dict(headers or {}).items()}
     except Exception:
         return
     try:
-        _note_headers_on(_pacer(), lowered, default_resource)
+        _note_headers_on(pacer if pacer is not None else _pacer(), lowered, default_resource)
     except Exception:
         pass
     try:
@@ -773,13 +1110,15 @@ def _include_args(args: list[str]) -> list[str]:
     return list(args)
 
 
-def _log_call(argv, *, caller, shape, exit_code, duration_s, throttled) -> None:
+def _log_call(argv, *, caller, shape, exit_code, duration_s, throttled, paced: bool = True) -> None:
     """Append one redacted line for an in-process call to the shared log.
 
     Best-effort: a log that cannot be written never breaks a call that
     already answered. The log, its redaction and its path live in
     `korapy.github.ghshim`; the import stays local so the shim's own
-    top-level `gh` import never cycles.
+    top-level `gh` import never cycles. `paced` flags calls the bucket
+    already charged upstream; the bypass runner logs with it unset the
+    way the shim would have.
     """
     try:
         from korapy.github import ghshim
@@ -790,7 +1129,7 @@ def _log_call(argv, *, caller, shape, exit_code, duration_s, throttled) -> None:
             exit_code=exit_code,
             duration_s=duration_s,
             throttled=throttled,
-            paced=True,
+            paced=paced,
             shape=shape,
         )
     except Exception:
@@ -876,7 +1215,7 @@ def graphql(
             throttled=False,
         )
         raise
-    if payload.get("errors"):
+    if isinstance(payload, dict) and payload.get("errors"):
         errors = payload["errors"]
         text = json.dumps(errors)
         # Structured first: a RATE_LIMITED entry is rate limited even
@@ -902,6 +1241,19 @@ def graphql(
             throttled=False,
         )
         raise GhError("other", text)
+    if not isinstance(payload, dict) or "data" not in payload:
+        # A valid-JSON body with neither `data` nor `errors` is a
+        # failure, and it must log as one instead of crashing after
+        # a success line.
+        _log_call(
+            args,
+            caller=caller,
+            shape=None,
+            exit_code=1,
+            duration_s=time.monotonic() - start,
+            throttled=False,
+        )
+        raise GhError("other", json.dumps(payload))
     _log_call(
         args,
         caller=caller,
@@ -1061,7 +1413,9 @@ def paced_run_with_reset_wait(
     `priority` is the bucket class (loop reads stop at the reserve,
     agent and forge-action calls spend it). A loop-share stop is not
     a rate-limit answer, so the retry re-raises it at once instead of
-    sleeping out a reset. Tests inject a fake clock, sleep, and stop.
+    sleeping out a reset. A caller-supplied `stop` governs the reset
+    naps only; naps inside the retried paced calls still consult the
+    global seam flag. Tests inject a fake clock, sleep, and stop.
     """
     from korapy.github.retry import run_with_reset_wait
 
@@ -1092,6 +1446,8 @@ def graphql_with_reset_wait(
     now=None,
     sleep=None,
     stop=None,
+    caller="drive",
+    priority: str = LOOP_PRIORITY,
     **variables,
 ) -> dict:
     """`graphql` under the reset-wait retry (docs/19, section 1).
@@ -1101,11 +1457,19 @@ def graphql_with_reset_wait(
     is the runner the forge merge gate and the board adapters are wired
     with, so an in-process caller waits the way a script would.
     `budget_s` defaults to the bound resolved once per process;
-    tests inject a fake clock, sleep, and stop. Like
-    `paced_run_with_reset_wait`, the guessed cooldown never lands
-    while a retry manages the call: the reported reset is the
-    authority, while the bucket still charges and still learns
-    reported counts.
+    `caller` names the call-log tag (default `"drive"`), shared by
+    every retried line including the reset read; `priority` is the
+    bucket class (loop reads stop at the reserve, agent and
+    forge-action calls spend it), threaded through the GraphQL read
+    and the reset read alike; a caller-supplied `stop` governs the
+    reset naps only, while naps inside the retried paced calls still
+    consult the global seam flag; tests inject a fake clock, sleep,
+    and stop. Like `paced_run_with_reset_wait`, the guessed cooldown never
+    lands while a retry manages the call: the reported reset is the
+    authority, while the bucket still charges and still learns reported
+    counts. `caller` and `priority` are reserved for the seams and are
+    never sent as variables, the way `graphql` reserves `run`,
+    `pacer`, `caller` and `priority`.
     """
     from korapy.github.retry import run_with_reset_wait
 
@@ -1115,22 +1479,29 @@ def graphql_with_reset_wait(
 
     def attempt(call_args):
         if list(call_args) == ["api", "rate_limit"]:
-            return paced_run(list(call_args), run=raw, pacer=inner_pacer)
-        return graphql(query, run=raw, pacer=inner_pacer, **variables)
+            return paced_run(
+                list(call_args), run=raw, pacer=inner_pacer, caller=caller, priority=priority
+            )
+        return graphql(
+            query, run=raw, pacer=inner_pacer, caller=caller, priority=priority, **variables
+        )
 
     # The reset read answers `str` for the helper; the GraphQL attempt
-    # answers the `data` dict, which is what the caller gets back.
-    return cast(
-        dict,
-        run_with_reset_wait(
-            attempt,
-            args,
-            budget_s=_default_budget_s() if budget_s is None else budget_s,
-            now=time.time if now is None else now,
-            sleep=time.sleep if sleep is None else sleep,
-            stop=stop,
-        ),
+    # answers the `data` dict, which is what the caller gets back. The
+    # helper's declared return is the reset read's `str`, so the answer
+    # is narrowed at runtime instead of cast (a `str` to `dict` cast is
+    # disjoint): only the attempt's answer ever reaches the caller.
+    out = run_with_reset_wait(
+        attempt,
+        args,
+        budget_s=_default_budget_s() if budget_s is None else budget_s,
+        now=time.time if now is None else now,
+        sleep=time.sleep if sleep is None else sleep,
+        stop=stop,
     )
+    if not isinstance(out, dict):
+        raise GhError("other", f"unusable graphql answer: {out!r}")
+    return out
 
 
 def pacer_cooldown_remaining() -> float:
@@ -1147,22 +1518,18 @@ def pacer_cooldown_remaining() -> float:
         return 0.0
 
 
-def default_branch(owner: str, repo: str, gh_run=None, cache=None) -> str:
+def default_branch(owner: str, repo: str, gh_run=None) -> str:
     """Default branch of ``owner/repo`` from the REST repo object.
 
     The REST field is ``default_branch`` (snake case). ``""`` when the
     answer is empty; a failed read raises, and the caller picks the
-    fallback. ``cache`` is a per-pass dict keyed by ``owner/repo``:
-    a hit costs no call, and only non-empty answers are stored.
+    fallback. The default-branch gate is the only caller: one
+    repo-object read per repository per pass, and the pass reads each
+    repository once, so no cache is kept.
     """
     key = f"{owner}/{repo}"
-    if cache is not None and cache.get(key):
-        return cache[key]
     out = (gh_run or run)(["api", f"repos/{key}", "--jq", ".default_branch"])
-    branch = (out or "").strip()
-    if branch and cache is not None:
-        cache[key] = branch
-    return branch
+    return (out or "").strip()
 
 
 def normalize_pr_body(body: str) -> str:
@@ -1183,49 +1550,21 @@ def normalize_pr_body(body: str) -> str:
 def contains_literal_escapes(body: str) -> bool:
     """Whether body contains literal ``\\n`` / ``\\r`` escapes instead of newlines.
 
-    Code fences (```...```) and inline code (`...`) are stripped before
-    checking so documenting the bug (e.g. ``--body "a\\nb"``) does not
-    trip the gate. Mirrors the CI workflow stripping in
-    .github/workflows/pr-body.yml.
+    Code fences and inline code spans are stripped before checking
+    so documenting the bug (e.g. ``--body "a\\nb"``) does not trip
+    the gate. Reads through `prose.body_text_outside_code` (one
+    fact, one place), the same reader takeoff scans, so both agree
+    on what counts as outside code.
     """
     if not body:
         return False
-    import re as _re
-
-    stripped = _re.sub(r"```[\s\S]*?```", "", body)
-    stripped = _re.sub(r"`[^`]*`", "", stripped)
-    return "\\n" in stripped or "\\r" in stripped
+    visible = prose.body_text_outside_code(body)
+    return "\\n" in visible or "\\r" in visible
 
 
-def _split_outside_fences(body: str) -> list[tuple[str, bool]]:
-    """Split body into (line, outside_fence) pairs, tracking fenced blocks.
-
-    A fence opens on a line whose leading run is three or more backticks or
-    tildes. It closes only on a bare run of the same character at least as
-    long as the opener, so a ``~~~`` block is not ended by a ```` ``` ````
-    line and vice versa. Fence lines are returned with outside=False.
-    """
-    import re as _re
-
-    rows = []
-    fence: tuple[str, int] | None = None
-    for line in body.split("\n"):
-        stripped = line.strip()
-        if fence is None:
-            m = _re.match(r"(`{3,}|~{3,})", line.lstrip())
-            if m:
-                fence = (m.group(1)[0], len(m.group(1)))
-                rows.append((line, False))
-                continue
-        else:
-            char, length = fence
-            m = _re.fullmatch(r"(`+|~+)", stripped)
-            if m and m.group(1)[0] == char and len(m.group(1)) >= length:
-                fence = None
-            rows.append((line, False))
-            continue
-        rows.append((line, True))
-    return rows
+#: The neutral home for fence-aware scans (`korapy.prose`): this alias
+#: keeps existing import sites working while the one fact lives there.
+split_outside_fences = prose.split_outside_fences
 
 
 def extract_review_section(body: str) -> str | None:
@@ -1242,7 +1581,7 @@ def extract_review_section(body: str) -> str | None:
 
     if not body:
         return None
-    rows = _split_outside_fences(body)
+    rows = split_outside_fences(body)
     start = None
     for i, (line, outside) in enumerate(rows):
         if outside and _re.match(r"#{1,6}\s+review\s*$", line, _re.IGNORECASE):
@@ -1283,7 +1622,7 @@ def has_readme_na_note(body: str) -> bool:
 
     if not body:
         return False
-    text = "\n".join(line for line, outside in _split_outside_fences(body) if outside)
+    text = "\n".join(line for line, outside in split_outside_fences(body) if outside)
     return _re.search(r"readme\s*:\s*n/?a\b", text, _re.IGNORECASE) is not None
 
 
@@ -1323,13 +1662,9 @@ _REF_TOKEN = r"(?:%s#\d+|#\d+)" % _REPO_TOKEN
 _REF_LIST = r"(?:%s(?:[ \t]*(?:,|and|&)?[ \t]*%s)*)" % (_REF_TOKEN, _REF_TOKEN)
 
 
-def body_text_outside_code(body: str) -> str:
-    """Body lines outside fenced blocks with inline code spans stripped."""
-    import re as _re
-
-    return "\n".join(
-        _re.sub(r"(`+).*?\1", "", line) for line, outside in _split_outside_fences(body) if outside
-    )
+#: The neutral home for body prose (`korapy.prose`): this alias keeps
+#: existing import sites working while the one fact lives there.
+body_text_outside_code = prose.body_text_outside_code
 
 
 #: The pre-public name, kept working for the callers inside this module.
@@ -1435,9 +1770,7 @@ def closes_issue_numbers_from_body(body: str) -> list[int]:
 
     if not body:
         return []
-    text = "\n".join(
-        _re.sub(r"(`+).*?\1", "", line) for line, outside in _split_outside_fences(body) if outside
-    )
+    text = body_text_outside_code(body)
     numbers: list[int] = []
     keyword = _re.compile(
         r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?[ \t]*"
@@ -1482,10 +1815,13 @@ def body_linked_issue_refs(
 _DEPENDS_LINE_RE = re.compile(r"^.*\bdepends on\b.*$", re.IGNORECASE | re.MULTILINE)
 
 #: A dependency ref on a `Depends on` line: a bare `#N` or a qualified
-#: `repo#N` / `owner/repo#N`, as written. The lookbehind keeps the tail
-#: of a word from reading as a ref; a qualified match consumes its
-#: qualifier, so its `#N` tail never double-counts as a bare ref.
-_DEPENDS_REF_RE = re.compile(r"(?<![\w/])([\w.-]+(?:/[\w.-]+)?#\d+|#\d+)\b")
+#: `repo#N` / `owner/repo#N`, as written. Over-qualified shapes such as
+#: `a/b/c#N` ride through as written too, so the gate fails closed on
+#: them as another repository instead of starting the ticket. The
+#: lookbehind keeps the tail of a word from reading as a ref; a
+#: qualified match consumes its qualifier, so its `#N` tail never
+#: double-counts as a bare ref.
+_DEPENDS_REF_RE = re.compile(r"(?<![\w/])([\w.-]+(?:/[\w.-]+)*#\d+|#\d+)\b")
 
 
 def depends_on(body: str | None) -> tuple[str, ...]:
@@ -1494,7 +1830,9 @@ def depends_on(body: str | None) -> tuple[str, ...]:
     Only lines containing "depends on" (case-insensitive) contribute:
     bare `#N` refs plus qualified `repo#N` and `owner/repo#N` refs,
     each as written. A qualified ref stays qualified so the gate fails
-    closed on another repository; `depends_blocked_by` resolves the
+    closed on another repository; an over-qualified ref such as
+    `a/b/c#N` stays as written too, so it blocks the same way instead
+    of reading as no dependency. `depends_blocked_by` resolves the
     bare ones against the tracker's own repo. Duplicates collapse to
     their first appearance; a missing or empty body reads as no
     dependencies.

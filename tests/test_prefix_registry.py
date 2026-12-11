@@ -37,7 +37,7 @@ class PrefixOps(OpsCase):
             h.write(f'name = "ops"\nunit_prefix = "ops-agent"\nroot = "{self.root}"\nfloor = 0\n')
 
     def start(self, number=5, runtime="omp", repo="lib"):
-        return launch.launch(
+        unit, workdir, _ = launch.launch(
             launch.target(self.root, repo),
             number,
             "do the thing",
@@ -48,6 +48,7 @@ class PrefixOps(OpsCase):
             usage=roomy,
             host_ledger_fn=self.system.host_ledger_fn,
         )
+        return unit, workdir
 
 
 class PrefixTest(PrefixOps):
@@ -125,7 +126,7 @@ class LaunchRegistersTest(PrefixOps):
         self.system.finish(unit)
         with open(os.path.join(self.leaf("lib", 5), "chat.jsonl"), "w") as h:
             h.write("{}\n")
-        resumed, _ = launch.resume(
+        resumed, _, _ = launch.resume(
             launch.target(self.root, "lib"),
             5,
             "keep going",
@@ -180,6 +181,7 @@ class SnapshotCapTest(PrefixOps):
                 mock.patch("korapy.accounts.providers", return_value=[]),
                 mock.patch("korapy.quota_ledger.load", return_value={"readings": {}, "marks": {}}),
                 mock.patch("korapy.units.list_units", side_effect=self.units_for),
+                mock.patch("korapy.units.tree_table", return_value={}),
                 mock.patch(
                     "korapy.resources.read_pressure",
                     return_value=(resources.Pressure(), []),
@@ -207,7 +209,8 @@ class SnapshotCapTest(PrefixOps):
         self.assertEqual(doc["capacity"]["by_project"], {"ops": 1})
         self.assertIn(unit, [row["id"] for row in doc["agents"]])
         self.assertEqual(
-            doc["resources"]["by_project"], {"ops": {"cpu_m": 0, "memory_mb": 0, "pids": 0}}
+            doc["resources"]["by_project"],
+            {"ops": {"cpu_m": 1000, "memory_mb": 2048, "pids": 100}},
         )
 
 
@@ -218,7 +221,7 @@ class RegisterBeforeStartTest(PrefixOps):
         return registry.visible(time.time(), cfg=registry.config())
 
     def resume(self, number=5):
-        return launch.resume(
+        unit, workdir, _ = launch.resume(
             launch.target(self.root, "lib"),
             number,
             "keep going",
@@ -228,6 +231,7 @@ class RegisterBeforeStartTest(PrefixOps):
             usage=roomy,
             host_ledger_fn=self.system.host_ledger_fn,
         )
+        return unit, workdir
 
     def finish_and_seed_session(self, unit, number=5):
         self.system.finish(unit)
@@ -402,6 +406,7 @@ class SnapshotOutsideTreeTest(PrefixOps):
                 mock.patch("korapy.accounts.providers", return_value=[]),
                 mock.patch("korapy.quota_ledger.load", return_value={"readings": {}, "marks": {}}),
                 mock.patch("korapy.units.list_units", side_effect=self.units_for),
+                mock.patch("korapy.units.tree_table", return_value={}),
                 mock.patch(
                     "korapy.resources.read_pressure",
                     return_value=(resources.Pressure(), []),

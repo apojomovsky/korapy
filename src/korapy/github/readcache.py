@@ -51,7 +51,12 @@ RATE_LIMIT_TTL_S = 60
 #: call, and two accounts still never share an entry.
 SELF_TTL_S = 300
 
-_SAFE_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+#: Cache-key parts share the name grammar: same alphabet as
+#: `paths.REPO_NAME`, aliased so the two can never drift. Anything
+#: outside it hashes instead of escaping, so a future tightening only
+#: misses the cache (the caller reads live) and a loosening only
+#: names a file the old code would have hashed.
+_SAFE_PART = paths.REPO_NAME
 _HEX = re.compile(r"[0-9a-f]+")
 
 
@@ -150,6 +155,37 @@ def self_path(root, token_hash_value):
     if _HEX.fullmatch(token_hash_value) is None:
         return None
     return os.path.join(root, f"self-{token_hash_value}", "self.json")
+
+
+def _rate_limit_ok(payload) -> bool:
+    """Whether ``payload`` is a live-shaped rate-limit reading.
+
+    Anything short of the shape is a miss, never a guess: the caller
+    then reads live and overwrites the entry. A resource the provider
+    does not name may be absent, but a named one with a mistyped entry
+    (a hand edit, bit rot) reads as a miss instead of rendering as
+    unknown until TTL expiry.
+    """
+    if not isinstance(payload, dict):
+        return False
+    known = ("core", "graphql")
+    if not any(name in payload for name in known):
+        return False
+    for name in known:
+        if name not in payload:
+            continue
+        entry = payload[name]
+        if not isinstance(entry, dict):
+            return False
+        remaining = entry.get("remaining")
+        reset = entry.get("reset")
+        if remaining is not None and (
+            isinstance(remaining, bool) or not isinstance(remaining, int)
+        ):
+            return False
+        if reset is not None and (isinstance(reset, bool) or not isinstance(reset, (int, float))):
+            return False
+    return True
 
 
 def _read_entry(path, now):
@@ -271,11 +307,18 @@ class ReadCache:
         _write_entry(path, {"labels": list(names)}, ISSUE_LABELS_TTL_S, self._now())
 
     def get_rate_limit(self, login):
-        """The cached rate-limit reading, else None (read live)."""
+        """The cached rate-limit reading, else None (read live).
+
+        A misshaped entry reads as a miss, the way ``get_labels``
+        rejects a bad labels payload: the caller then reads live.
+        """
         path = rate_limit_path(self.root, login)
         if path is None:
             return None
-        return _read_entry(path, self._now())
+        payload = _read_entry(path, self._now())
+        if not _rate_limit_ok(payload):
+            return None
+        return payload
 
     def put_rate_limit(self, login, payload):
         """Cache one rate-limit reading. Best-effort, never raises."""
@@ -290,14 +333,16 @@ class ReadCache:
         Login-free on purpose: invalidation costs no call (section 6),
         and deleting another tenant's entry for the same key only
         forces a fresh live read there, never a stale one. A delete
-        that finds no file succeeds. A symlinked login, owner, or repo
-        directory is never descended into, so deletion stays inside
-        the declared root. Never raises.
+        that finds no file succeeds. Targets are normalized against
+        the root and must stay under it, and a symlinked login, owner,
+        or repo directory is never descended into, so deletion stays
+        inside the declared root. Never raises.
         """
         parts = repo.split("/") if isinstance(repo, str) else []
         if len(parts) != 2 or not all(parts):
             return
         wanted = os.path.normpath(os.path.join(_safe(parts[0]), _safe(parts[1])))
+        root_norm = os.path.normpath(self.root)
         try:
             logins = os.listdir(self.root)
         except OSError:
@@ -305,8 +350,8 @@ class ReadCache:
         for login in logins:
             if not isinstance(login, str) or login in (".", ".."):
                 continue
-            target = os.path.normpath(os.path.join(self.root, login, wanted))
-            if target != os.path.join(self.root, login, wanted):
+            target = os.path.normpath(os.path.join(root_norm, login, wanted))
+            if target != root_norm and not target.startswith(root_norm + os.sep):
                 continue
             login_dir = os.path.join(self.root, login)
             owner_dir = os.path.join(login_dir, _safe(parts[0]))

@@ -194,6 +194,32 @@ class UpsertTest(TempStoreTest):
         item, _ = store.item("app", 7, now=1000.0)
         self.assertTrue(item.external)
 
+    def test_pr_reading_clears_a_guessed_external_flag(self):
+        store = self.stored(kind="pr", from_fork=True)
+        rows = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertTrue(rows[("app", 7)].external)
+        store.upsert_item(
+            reading(kind="pr", from_fork=False, tracker_updated_at=2000.0),
+            operators=["alice"],
+            now=2000.0,
+        )
+        rows = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertFalse(rows[("app", 7)].from_fork)
+        self.assertFalse(rows[("app", 7)].external)
+
+    def test_pr_reading_sets_external_on_a_new_fork(self):
+        store = self.stored(kind="pr", from_fork=False)
+        rows = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertFalse(rows[("app", 7)].external)
+        store.upsert_item(
+            reading(kind="pr", from_fork=True, tracker_updated_at=2000.0),
+            operators=["alice"],
+            now=2000.0,
+        )
+        rows = {(row.repo, row.number): row for row in store.poll_snapshot()}
+        self.assertTrue(rows[("app", 7)].from_fork)
+        self.assertTrue(rows[("app", 7)].external)
+
     def test_extra_round_trips(self):
         store = self.open()
         extra = {"pool": "dispatch", "phase": "ready", "nested": {"a": [1, 2]}}
@@ -256,6 +282,36 @@ class UpsertTest(TempStoreTest):
             {"milestone": "M2"},
         )
         self.assertEqual(merged, {"milestone": "M2"})
+
+    def test_orphan_due_and_flag_cannot_land_without_a_title(self):
+        # A reading that omits the milestone key entirely must not
+        # store a due date or a closed flag: those keys describe the
+        # titled milestone, never the ticket on their own.
+        for reading in (
+            {"milestone_due": "2026-12-31T00:00:00Z"},
+            {"milestone_closed": True},
+            {"milestone_due": "2026-12-31T00:00:00Z", "milestone_closed": True},
+        ):
+            with self.subTest(reading=reading):
+                self.assertEqual(board.merge_extra({}, reading), {})
+
+    def test_merge_heals_a_stored_orphan_due_and_flag(self):
+        # Stored residue from before the invariant held (due and flag
+        # with a missing or blank title) does not survive any merge,
+        # even one that names no milestone key at all.
+        for stored in (
+            {"milestone_due": "2026-11-30T00:00:00Z", "milestone_closed": True},
+            {
+                "milestone": "  ",
+                "milestone_due": "2026-11-30T00:00:00Z",
+                "milestone_closed": True,
+            },
+        ):
+            with self.subTest(stored=stored):
+                self.assertEqual(
+                    board.merge_extra(stored, {"pool": "dispatch"}),
+                    {"pool": "dispatch"},
+                )
 
     def test_items_filters(self):
         store = self.open()
@@ -733,7 +789,7 @@ class OpenTest(unittest.TestCase):
             conn.commit()
             conn.close()
             with board.open_store(path) as store:
-                self.assertEqual(board.SCHEMA_VERSION, 6)
+                self.assertEqual(board.SCHEMA_VERSION, 8)
                 row, _ = store.item("app", 7, now=1000.0)
                 self.assertEqual(row.title, "Kept")
                 self.assertIsNone(store.get_cursor("app", "tracker"))
@@ -771,7 +827,7 @@ class OpenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
             path = os.path.join(tmp, "board.sqlite")
             conn = sqlite3.connect(path)
-            conn.execute("PRAGMA user_version=7")
+            conn.execute("PRAGMA user_version=9")
             conn.commit()
             conn.close()
             with self.assertRaises(board.StoreError):
@@ -799,6 +855,12 @@ class OpenTest(unittest.TestCase):
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 self.assertEqual(version, 5)
                 board._migrate_5_to_6(conn)
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(version, 6)
+                board._migrate_6_to_7(conn)
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(version, 7)
+                board._migrate_7_to_8(conn)
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 self.assertEqual(version, board.SCHEMA_VERSION)
             finally:
@@ -846,7 +908,7 @@ class OpenTest(unittest.TestCase):
             conn.commit()
             conn.close()
             with board.open_store(path) as store:
-                self.assertEqual(board.SCHEMA_VERSION, 6)
+                self.assertEqual(board.SCHEMA_VERSION, 8)
                 store.upsert_item(
                     reading(kind="pr", from_fork=True),
                     operators=["alice"],
@@ -1085,6 +1147,92 @@ class OpenTest(unittest.TestCase):
                     board.Store(_RacingConn()).backup_into(candidate)
             with open(candidate, "rb") as handle:
                 self.assertEqual(handle.read(), b"winner")
+
+    def test_backup_into_keeps_the_winners_backup_on_a_reworded_conflict(self):
+        class _RacingConn:
+            def execute(self, *args):
+                err = sqlite3.OperationalError("target file is taken")
+                err.sqlite_errorcode = 1
+                raise err
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-racy.sqlite")
+            winner = sqlite3.connect(candidate)
+            winner.execute("CREATE TABLE winner(id INTEGER PRIMARY KEY)")
+            winner.commit()
+            winner.close()
+            with mock.patch("os.path.exists", return_value=False):
+                with self.assertRaises(board.StoreError):
+                    board.Store(_RacingConn()).backup_into(candidate)
+            check = sqlite3.connect(f"file:{candidate}?mode=ro", uri=True)
+            try:
+                name = check.execute(
+                    "SELECT name FROM sqlite_master WHERE name='winner'"
+                ).fetchone()
+            finally:
+                check.close()
+            self.assertIsNotNone(name)
+
+    def test_backup_into_keeps_the_winners_backup_on_a_reworded_cantopen(self):
+        class _RacingConn:
+            def execute(self, *args):
+                err = sqlite3.OperationalError("unable to open target file")
+                err.sqlite_errorcode = 14
+                raise err
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-racy.sqlite")
+            winner = sqlite3.connect(candidate)
+            winner.execute("CREATE TABLE winner(id INTEGER PRIMARY KEY)")
+            winner.commit()
+            winner.close()
+            with mock.patch("os.path.exists", return_value=False):
+                with self.assertRaises(board.StoreError):
+                    board.Store(_RacingConn()).backup_into(candidate)
+            check = sqlite3.connect(f"file:{candidate}?mode=ro", uri=True)
+            try:
+                name = check.execute(
+                    "SELECT name FROM sqlite_master WHERE name='winner'"
+                ).fetchone()
+            finally:
+                check.close()
+            self.assertIsNotNone(name)
+
+    def test_backup_into_removes_a_partial_copy_on_a_code_only_generic_error(self):
+        class _FailingConn:
+            def __init__(self, candidate):
+                self._candidate = candidate
+
+            def execute(self, *args):
+                with open(self._candidate, "wb") as handle:
+                    handle.write(b"partial")
+                err = sqlite3.OperationalError("disk I/O error")
+                err.sqlite_errorcode = 1
+                raise err
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-partial.sqlite")
+            with self.assertRaises(board.StoreError):
+                board.Store(_FailingConn(candidate)).backup_into(candidate)
+            self.assertFalse(os.path.exists(candidate))
+
+    def test_backup_into_removes_a_partial_copy_on_a_non_conflict_code(self):
+        class _FailingConn:
+            def __init__(self, candidate):
+                self._candidate = candidate
+
+            def execute(self, *args):
+                with open(self._candidate, "wb") as handle:
+                    handle.write(b"partial")
+                err = sqlite3.OperationalError("database or disk is full")
+                err.sqlite_errorcode = 13
+                raise err
+
+        with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
+            candidate = os.path.join(tmp, "board-backup-partial.sqlite")
+            with self.assertRaises(board.StoreError):
+                board.Store(_FailingConn(candidate)).backup_into(candidate)
+            self.assertFalse(os.path.exists(candidate))
 
     def test_failed_migration_backup_leaves_the_old_version(self):
         with tempfile.TemporaryDirectory(prefix="korapy-board-") as tmp:
@@ -1399,6 +1547,88 @@ class PullRequestRowTest(TempStoreTest):
         with self.assertRaises(board.StoreError):
             store.mark_absent("app", 9, now=2000.0)
         self.assertFalse(store.adopt_claim("app", 9, "agent-1", epoch=2000, now=2000.0))
+
+
+class BulkReadsTest(TempStoreTest):
+    """Bulk store reads: one listing costs a fixed few statements.
+
+    The snapshot and the board route used to pay four statements per
+    ticket (row, claim, two queued reads) plus a second full listing
+    for titles, so a 1,400-ticket board blocked every request on
+    ~10,000 statements. `items`, `claims_all` and `titles` each cost
+    a fixed few statements whatever the board holds.
+    """
+
+    N = 60
+
+    def seed(self, store):
+        for number in range(1, self.N + 1):
+            store.upsert_item(
+                reading("app", number, title=f"Ticket {number}"),
+                operators=["alice"],
+                now=1000.0,
+            )
+        store.claim("app", 1, "agent-1", "host-1", now=1100.0)
+        store.enqueue("app", 2, "agent", "agent-2", now=1100.0)
+        store.enqueue("app", 2, "status", "Working", now=1100.0)
+
+    def count_selects(self, store, fn, *args, **kwargs):
+        seen = []
+        store._conn.set_trace_callback(seen.append)
+        try:
+            out = fn(*args, **kwargs)
+        finally:
+            store._conn.set_trace_callback(None)
+        selects = [text for text in seen if text.lstrip().upper().startswith("SELECT")]
+        return out, selects
+
+    def test_items_matches_single_reads_with_a_fixed_statement_count(self):
+        store = self.open()
+        self.seed(store)
+        listed, selects = self.count_selects(store, store.items)
+        self.assertEqual(len(listed), self.N)
+        self.assertLessEqual(len(selects), 6)
+        for number in range(1, self.N + 1):
+            single, _ = store.item("app", number, now=1200.0)
+            self.assertIsNotNone(single)
+            row = next(item for item in listed if item.number == number)
+            self.assertEqual(row, single)
+        claimed = next(item for item in listed if item.number == 1)
+        self.assertEqual(claimed.agent, "agent-1")
+        queued = next(item for item in listed if item.number == 2)
+        self.assertEqual(queued.agent, "agent-2")
+        self.assertEqual(queued.status, "Working")
+
+    def test_items_still_filters_and_orders(self):
+        store = self.open()
+        self.seed(store)
+        store.upsert_item(
+            reading("app", self.N + 1, state="closed"),
+            operators=["alice"],
+            now=1000.0,
+        )
+        listed, _ = self.count_selects(store, store.items, state="open")
+        self.assertEqual(len(listed), self.N)
+        self.assertEqual(
+            [(item.repo, item.number) for item in listed],
+            [("app", number) for number in range(1, self.N + 1)],
+        )
+
+    def test_claims_all_matches_claim_of(self):
+        store = self.open()
+        self.seed(store)
+        found, selects = self.count_selects(store, store.claims_all)
+        self.assertLessEqual(len(selects), 2)
+        self.assertEqual(set(found), {("app", 1)})
+        self.assertEqual(found[("app", 1)], store.claim_of("app", 1))
+
+    def test_titles_needs_no_row_json(self):
+        store = self.open()
+        self.seed(store)
+        found, selects = self.count_selects(store, store.titles)
+        self.assertLessEqual(len(selects), 2)
+        self.assertEqual(len(found), self.N)
+        self.assertEqual(found[("app", 3)], "Ticket 3")
 
 
 if __name__ == "__main__":

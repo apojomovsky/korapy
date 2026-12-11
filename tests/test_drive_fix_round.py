@@ -19,7 +19,7 @@ import tempfile
 import unittest
 
 from korapy import drive, registry
-from tests.test_drive import stored
+from tests.test_drive import assert_quiet_except_bucket, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_tracker import FakeTracker, reading
 
@@ -86,7 +86,7 @@ class FixRoundThresholdPassTest(unittest.TestCase):
         store = self.reviewed_store()
         code, out, err, launcher = self.run_fix(store, lows_record())
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertEqual(launcher.calls, [])
         self.assertIsNone(store.claim_of("app", 7))
         self.assertIn("released finished reviewer", out)
@@ -96,7 +96,7 @@ class FixRoundThresholdPassTest(unittest.TestCase):
         store = self.reviewed_store()
         code, out, err, launcher = self.run_fix(store, normal_record())
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertEqual(len(launcher.calls), 1)
         project, repo, number, kind, agent, title, author = launcher.calls[0]
         self.assertEqual((project, repo, number), ("blue", "app", 7))
@@ -166,7 +166,7 @@ class OpenPullPassTest(unittest.TestCase):
             ),
         )
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertEqual(launcher.calls, [])
         self.assertIn("pull #9 is open, not a fresh start", out)
         self.assertIsNone(store.claim_of("app", 7))
@@ -327,7 +327,7 @@ class MissingReviewRecordPassTest(unittest.TestCase):
         store = self.reviewed_store()
         code, out, err, launcher, _ = self.run_missing(store, lows_record())
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertEqual(launcher.calls, [])
         self.assertNotIn("reviewer finished without a review record", out)
         self.assertIn("merge-ready, skipped", out)

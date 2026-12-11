@@ -4,12 +4,12 @@ Runs the incremental feed for the ops root's repositories (each
 ``[[repo]]`` entry; ``tracker.repo`` when set, else the clone's
 origin), with ``--resync`` for a full rebuild and ``--audit N`` for
 the rolling re-read of the N rows verified least recently. After a
-clean feed step each pass also runs a bounded rolling audit of the
-least-recently-verified rows (up to `sync.audit_per_pass` per repo),
-so an item the feed skipped still heals; a failing audit re-read is
-reported but never fails the pass, like a failed board add, and audit
-re-reads never count as synced, so a pass that only re-read healthy
-rows still exits 1. Exit codes:
+clean feed or resync step each pass also runs a bounded rolling audit
+of the least-recently-verified rows (up to `sync.audit_per_pass` per
+repo), so an item the feed or the resync listing skipped still heals;
+a failing audit re-read is reported but never fails the pass, like a
+failed board add, and audit re-reads never count as synced, so a pass
+that only re-read healthy rows still exits 1. Exit codes:
 0 synced, 1 nothing changed, 2 a rename or a drive pass holds the
 drive lock, 3 tracker unreachable, 4 usage or configuration error.
 A read the tracker answers with a validation
@@ -34,7 +34,7 @@ import sys
 import time
 from typing import Any
 
-from korapy import board, paths, settings, sync
+from korapy import board, settings, sync
 from korapy import tracker as iface
 from korapy.gitenv import clean_env
 from korapy.github import forge as ghforge
@@ -46,8 +46,13 @@ def _err(text, err):
     print(f"korapy sync: {text}", file=err)
 
 
-def _git(args, cwd):
-    """A local git seam for the origin lookup. None when git cannot run."""
+def git(args, cwd):
+    """The origin-lookup runner. None when git cannot run.
+
+    The one seam for the origin lookup: modules outside `syncli`
+    read it as `syncli.git`. Tests inject a fake through the
+    `git` parameter instead.
+    """
     try:
         return subprocess.run(
             ["git", *args],
@@ -93,26 +98,72 @@ def _operators_key(ops) -> tuple:
 def operator_disagreement(claims) -> str | None:
     """The first operator disagreement across projects, or None. Pure.
 
-    `claims` is `[(project name, tracker repo, operators)]` in load
-    order: two entries naming one tracker repo with different operator
-    sets disagree, and the problem names both projects and the repo, so
-    the second registration never silently loses. Order, case and
-    repeats never count (see `_operators_key`). None when every shared
-    repo agrees. The one judge for shared-tracker operators: the
-    dispatch pass and the doctor report both read through here.
+    `claims` is `[(project name, entry name, tracker repo, operators)]`
+    in load order: two entries naming one tracker repo with different
+    operator sets disagree. Entries across projects name both projects
+    and the repo, so the second registration never silently loses; two
+    entries inside one project name both entry names and the project,
+    so the message points at the two `[[repo]]` entries instead of
+    naming the project twice. Order, case and repeats never count (see
+    `_operators_key`). None when every shared repo agrees. The one
+    judge for shared-tracker operators: the dispatch pass and the
+    doctor report both read through here.
     """
     seen: dict = {}
-    for project_name, tracker_repo, ops in claims:
+    for claim in claims:
+        if len(claim) == 4:
+            project_name, entry_name, tracker_repo, ops = claim
+        else:
+            project_name, tracker_repo, ops = claim  # type: ignore[misc]
+            entry_name = None
         if tracker_repo in seen:
-            first_name, first_ops = seen[tracker_repo]
+            first_name, first_entry, first_ops = seen[tracker_repo]
             if _operators_key(first_ops) != _operators_key(ops):
+                if (
+                    project_name == first_name
+                    and entry_name is not None
+                    and first_entry is not None
+                ):
+                    return (
+                        f"tracker repo {tracker_repo!r} lists different operators "
+                        f"in entries {first_entry!r} and {entry_name!r} "
+                        f"of project {project_name!r}: "
+                        "make tracker.operators agree"
+                    )
                 return (
                     f"tracker repo {tracker_repo!r} lists different operators "
                     f"in projects {first_name!r} and {project_name!r}: "
                     "make tracker.operators agree"
                 )
         else:
-            seen[tracker_repo] = (project_name, ops)
+            seen[tracker_repo] = (project_name, entry_name, ops)
+    return None
+
+
+def hold_label_disagreement(claims) -> str | None:
+    """The first hold-label disagreement across projects, or None. Pure.
+
+    `claims` is `[(project name, tracker repo, hold label)]` in load
+    order: two entries naming one tracker repo with different hold
+    labels disagree, and the problem names both projects, the repo and
+    both values, so the second registration never silently drives held
+    tickets under the wrong label. None when every shared repo agrees.
+    The one judge for shared-tracker hold labels: the dispatch pass
+    and the doctor report both read through here.
+    """
+    seen: dict = {}
+    for project_name, tracker_repo, label in claims:
+        if tracker_repo in seen:
+            first_name, first_label = seen[tracker_repo]
+            if first_label != label:
+                return (
+                    f"tracker repo {tracker_repo!r} uses different board.hold_label values "
+                    f"in projects {first_name!r} ({first_label!r}) "
+                    f"and {project_name!r} ({label!r}): "
+                    "make board.hold_label agree"
+                )
+        else:
+            seen[tracker_repo] = (project_name, label)
     return None
 
 
@@ -153,7 +204,7 @@ def tracker_repo(root, name, resolved, git, *, origin=_UNSET):
     clone = resolved["clone.path"]
     if not clone:
         return None, f"[[repo]] {name} sets neither tracker.repo nor clone.path"
-    path = clone if os.path.isabs(clone) else os.path.join(root, clone)
+    path = settings.abs_clone(root, clone)
     if origin is not _UNSET:
         return _parse_origin(origin, name=name, path=path)
     repo = ghforge.origin_repo(path, git)
@@ -188,10 +239,8 @@ def repo_operators(root, names, git, *, project=None, host=None, env=None):
                     project=project,
                     repo=name,
                     env=env,
-                    host_name=os.path.join(paths.config_dir(env), settings.HOST_CONFIG_NAME),
-                    project_name=os.path.join(root, settings.PROJECT_FILE)
-                    if root
-                    else settings.PROJECT_FILE,
+                    host_name=settings.host_config_path(env),
+                    project_name=settings.project_path(root) if root else settings.PROJECT_FILE,
                 )
         except settings.SettingsError as problem:
             return None, str(problem)
@@ -250,7 +299,7 @@ def _has_board_reader(tracker) -> bool:
     return trackers.is_board_tracker(tracker)
 
 
-def _board_step(store, tracker, tracker_repo, *, operators, now):
+def _board_step(store, tracker, tracker_repo, *, operators, now, root=None):
     """The board poll for one board repo, merged into the pass report.
 
     Only the board's own failures are caught here (a live check the
@@ -261,15 +310,20 @@ def _board_step(store, tracker, tracker_repo, *, operators, now):
     through the same reader; failed adds ride along as adopt lines
     without failing the sync. The same step also syncs the Status
     column every pass, at most `board.status_per_pass` writes per repo.
-    Anything else (a programming error, any other store failure)
-    propagates.
+    `root` adds the ops root's project file to the schema-age setting,
+    so a project-file override is honored on the sync path. A broken
+    schema-age setting propagates as `settings.SettingsError`, and the
+    caller fails the pass as a configuration error. Anything else (a
+    programming error, any other store failure) propagates.
     """
     try:
-        schema = tracker.board_schema()
+        schema = sync.cached_board_schema(store, tracker, tracker_repo, now=now, root=root)
     except iface.TrackerRejected as err:
         old = store.get_cursor(tracker_repo, sync.BOARD_CURSOR_NAME)
         return sync.SyncResult(0, old, (), refused=(f"{tracker_repo}: {err}",))
-    except (iface.TrackerError, settings.SettingsError) as err:
+    except settings.SettingsError:
+        raise
+    except iface.TrackerError as err:
         old = store.get_cursor(tracker_repo, sync.BOARD_CURSOR_NAME)
         return sync.SyncResult(0, old, (f"{tracker_repo}: {err}",))
     return sync.sync_board_repo(
@@ -415,10 +469,12 @@ def _sync_body(
         try:
             rolling_seen = 0
             rolling_audit_errors: list = []
+            run_rolling = False
             if resync:
                 result = sync.resync_repo(
                     store, repo_tracker, tracker_repo, operators=operators, now=now
                 )
+                run_rolling = True
             elif audit is not None:
                 result = sync.audit_repo(
                     store,
@@ -437,25 +493,34 @@ def _sync_body(
                     now=now,
                     cursor=store.get_cursor(tracker_repo, sync.CURSOR_NAME),
                 )
-                if not result.errors and not result.refused and not result.store_errors:
-                    rolling = sync.audit_repo(
-                        store,
-                        repo_tracker,
-                        tracker_repo,
-                        operators=operators,
-                        now=now,
-                        limit=audit_limit,
-                    )
-                    rolling_seen = rolling.items_seen
-                    rolling_audit_errors = (
-                        list(rolling.errors) + list(rolling.refused) + list(rolling.store_errors)
-                    )
+                run_rolling = True
+            if run_rolling and not result.errors and not result.refused and not result.store_errors:
+                rolling = sync.audit_repo(
+                    store,
+                    repo_tracker,
+                    tracker_repo,
+                    operators=operators,
+                    now=now,
+                    limit=audit_limit,
+                )
+                rolling_seen = rolling.items_seen
+                rolling_audit_errors = (
+                    list(rolling.errors) + list(rolling.refused) + list(rolling.store_errors)
+                )
             board_result = None
             if variants[name] == "board":
                 board_result = _board_step(
-                    store, repo_tracker, tracker_repo, operators=operators, now=now
+                    store,
+                    repo_tracker,
+                    tracker_repo,
+                    operators=operators,
+                    now=now,
+                    root=root,
                 )
         except board.StoreError as problem:
+            _err(str(problem), err)
+            return USAGE
+        except settings.SettingsError as problem:
             _err(str(problem), err)
             return USAGE
         board_seen = board_result.items_seen if board_result is not None else 0
@@ -566,6 +631,7 @@ def _sync_body(
 
 def cmd_sync(args: argparse.Namespace) -> int:
     from korapy import drivestate, trackers
+    from korapy.github import gh
 
     root = settings.find_root(os.getcwd())
     if root is None:
@@ -584,8 +650,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
     except settings.SettingsError as problem:
         _err(str(problem), sys.stderr)
         return USAGE
+    # The sync reads are productive operator calls, so they draw the
+    # agent class, spending the reserve the loop's own reads stop at.
     mapping, problem = trackers.production_trackers(
-        root, args.repo or wanted, git=_git, etags=store
+        root, args.repo or wanted, git=git, etags=store, priority=gh.AGENT_PRIORITY
     )
     if problem is not None:
         _err(problem, sys.stderr)
@@ -602,7 +670,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             as_json=args.json,
             tracker=None,
             store=store,
-            git=_git,
+            git=git,
             now=time.time(),
             out=sys.stdout,
             err=sys.stderr,

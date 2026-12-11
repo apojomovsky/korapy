@@ -17,6 +17,7 @@ Fakes only: canned GraphQL pages and REST payloads at the injected
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace as dc_replace
@@ -358,6 +359,27 @@ class UnchangedSkipTest(unittest.TestCase):
         with self.assertRaises(iface.TrackerError):
             poll_with(run, [item_node(1, repo=REPO, updated=ISSUE_T)], stored)
 
+    def test_missing_issue_time_without_covering_row_reads_live(self):
+        # No covering snapshot row means the gate never validates the
+        # node's issue time: the item reads live instead of failing.
+        for stored in ({}, None):
+            run = BoardFakeRun()
+            rest_issue(run, 1, updated_at=ISSUE_T)
+            found, _ = poll_with(run, [item_node(1, repo=REPO, updated=ISSUE_T)], stored)
+            self.assertEqual(single_issue_numbers(run), ["1"])
+            self.assertEqual(found[0].title, "Title 1")
+
+    def test_missing_issue_time_with_kind_mismatched_row_reads_live(self):
+        # A row of the other kind never covers the node: the kind check
+        # returns before the issue-time check, so the gate is skipped
+        # and the item reads live instead of failing closed.
+        run = BoardFakeRun()
+        rest_issue(run, 1, updated_at=ISSUE_T)
+        stored = {(REPO, 1): stored_row(1, kind="pr")}
+        found, _ = poll_with(run, [item_node(1, repo=REPO, updated=ISSUE_T)], stored)
+        self.assertEqual(single_issue_numbers(run), ["1"])
+        self.assertEqual(found[0].title, "Title 1")
+
 
 class QuietPassBudgetTest(unittest.TestCase):
     """A quiet 400-item board pass costs a constant number of REST calls.
@@ -528,6 +550,22 @@ class QuietPassBudgetTest(unittest.TestCase):
         self.assertEqual(row.title, "Edited title")
 
 
+class _FailingSnapshotStore(store.Store):
+    """A store whose snapshot read fails like a low-level I/O error.
+
+    It shares the wrapped store's connection, so only the bulk
+    snapshot read is broken: exactly what a failing disk read looks
+    like to the sync step.
+    """
+
+    def __init__(self, inner, error):
+        super().__init__(inner._conn)
+        self._error = error
+
+    def poll_snapshot(self):
+        raise self._error
+
+
 class SnapshotWiringTest(unittest.TestCase):
     """The sync step hands the poll its stored snapshot, or nothing usable."""
 
@@ -597,7 +635,37 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(result.errors, ())
         self.assertEqual(len(result.store_errors), 1)
 
-    def test_stale_pr_on_cold_reader_costs_no_pulls_read(self):
+    def test_store_read_failure_falls_back_to_live_reads(self):
+        # A snapshot read that fails below StoreError (a low-level
+        # sqlite failure) is no snapshot at all: the poll reads live
+        # instead of crashing the step with a traceback.
+        self.seed(1, T0)
+        broken = _FailingSnapshotStore(self.store, sqlite3.DatabaseError("disk I/O error"))
+        reader = FakeBoardReader([reading(repo=SYNC_REPO, number=1, updated_at=T0)])
+        result = sync.sync_board_repo(
+            broken, reader, sync_schema(), SYNC_REPO, operators=["alice"], now=T0, max_pages=5
+        )
+        self.assertEqual(reader.calls[0]["stored"], None)
+        self.assertEqual(result.errors, ())
+        self.assertEqual(result.items_seen, 1)
+
+    def test_seed_forks_ignores_low_level_snapshot_read_failure(self):
+        # The fork seeding reads the same snapshot: a low-level sqlite
+        # failure seeds nothing instead of crashing the step with a
+        # traceback. The tracker double exposes the seam, so the
+        # widened except in _seed_forks itself is what returns quietly.
+        self.seed(1, T0)
+        broken = _FailingSnapshotStore(self.store, sqlite3.DatabaseError("disk I/O error"))
+        seeded = {}
+
+        class SeedingTracker:
+            def seed_forks(self, known):
+                seeded.update(known)
+
+        sync._seed_forks(broken, SeedingTracker(), SYNC_REPO)
+        self.assertEqual(seeded, {})
+
+    def test_stale_pr_on_cold_reader_rereads_the_fork_flag_live(self):
         other = "example/other"
         self.store.upsert_item(
             store.Item(
@@ -632,9 +700,12 @@ class SnapshotWiringTest(unittest.TestCase):
             ],
         )
         # The stale card's issue facts are re-read live (necessary),
-        # but no pulls route is scripted: any fork re-read fails the
-        # run instead of reaching the network.
+        # and so is its fork flag: a stored fork flag may be a guess
+        # an old failed lookup stored, so it is never primed into the
+        # fork cache. A fresh card still reuses the snapshot with no
+        # per-item read.
         rest_issue(run, 9, repo=other, pull_request={}, updated_at=NEW_T)
+        run.add_rest(f"repos/{other}/pulls/9", pull_payload(9, fork=True))
         reader = boardreader.BoardReader(config(), run, pacer=FakePacer())
         result = sync.sync_board_repo(
             self.store,
@@ -649,8 +720,82 @@ class SnapshotWiringTest(unittest.TestCase):
         self.assertEqual(result.items_seen, 1)
         rest = [args for args, _ in run.calls if args[1] != "graphql"]
         self.assertIn(f"repos/{other}/issues/9", [args[1] for args in rest])
-        self.assertEqual([args[1] for args in rest if "/pulls/" in args[1]], [])
+        self.assertEqual(
+            [args[1] for args in rest if "/pulls/" in args[1]], [f"repos/{other}/pulls/9"]
+        )
         snapshot = {(row.repo, row.number): row for row in self.store.poll_snapshot()}
         self.assertEqual(
             [(snapshot[(other, 9)].kind, snapshot[(other, 9)].from_fork)], [("pr", True)]
         )
+
+
+class PerItemPacingTest(unittest.TestCase):
+    """Per-item REST reads pace, spend the pass budget, and log.
+
+    The poll's GraphQL pages already pace through the shared bucket
+    and log one redacted line each. The per-item issue reads the poll
+    spends on changed and first-seen cards must do the same, and must
+    spend the pass's REST budget like every other loop read, so a
+    large board cannot blow past the per-pass cap silently. Fakes
+    only: canned GraphQL pages and REST payloads at the injected
+    ``run`` seam, plus the suite's hermetic state dir for the call
+    log; no network, no subprocess.
+    """
+
+    def poll_changed(self, run, numbers, changed, pacer):
+        """One poll where only the ``changed`` cards read live."""
+        run.script("BoardSchemaByNumber", [schema_payload(*full_schema_fields())])
+        run.script(
+            "BoardItems",
+            [
+                items_payload(
+                    [node(n, issue_time=NEW_T) if n in changed else node(n) for n in numbers],
+                    end=None,
+                    more=False,
+                )
+            ],
+        )
+        stored = {(REPO, number): stored_row(number) for number in numbers}
+        reader = boardreader.BoardReader(config(), run, pacer=pacer)
+        return reader.poll(reader.schema(), max_pages=10, stored=stored)
+
+    def test_per_item_rest_read_acquires_the_shared_bucket(self):
+        from korapy.github import gh
+
+        run = BoardFakeRun()
+        rest_issue(run, 2, title="New title", updated_at=NEW_T)
+        pacer = FakePacer()
+        found, _ = self.poll_changed(run, (1, 2), (2,), pacer)
+        self.assertEqual([item.number for item in found], [1, 2])
+        self.assertEqual(single_issue_numbers(run), ["2"])
+        self.assertIn(gh.REST_READ_COST, pacer.acquired)
+
+    def test_per_item_rest_read_appends_a_call_log_line(self):
+        from korapy.github import ghshim
+
+        try:
+            with open(ghshim.log_path(), encoding="utf-8") as handle:
+                before = sum(1 for line in handle if line.strip())
+        except FileNotFoundError:
+            before = 0
+        run = BoardFakeRun()
+        rest_issue(run, 2, title="New title", updated_at=NEW_T)
+        stored = {(REPO, number): stored_row(number) for number in (1, 2)}
+        found, _ = poll_with(run, [node(1), node(2, issue_time=NEW_T)], stored)
+        self.assertEqual([item.number for item in found], [1, 2])
+        self.assertEqual(single_issue_numbers(run), ["2"])
+        with open(ghshim.log_path(), encoding="utf-8") as handle:
+            records = [
+                json.loads(line) for line in handle.read().splitlines()[before:] if line.strip()
+            ]
+        matches = [
+            rec
+            for rec in records
+            if rec.get("shape") == "api <arg>" and rec.get("caller") == "board"
+        ]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["exit"], 0)
+        self.assertFalse(matches[0]["throttled"])
+        line = json.dumps(matches[0])
+        self.assertNotIn(REPO, line)
+        self.assertNotIn("issues/2", line)

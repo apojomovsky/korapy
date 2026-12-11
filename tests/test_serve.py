@@ -35,6 +35,7 @@ from korapy import (
     netbind,
     paths,
     projects,
+    registry,
     serve,
     settings,
     snapshot,
@@ -91,6 +92,7 @@ def healthy_doc():
         DRIVE,
         resources_view=resources_view,
         tickets_view=[],
+        projects_view=[],
     )
 
 
@@ -106,14 +108,31 @@ class FakeBuilder:
         return copy.deepcopy(self.doc)
 
 
+class FakeServerState:
+    """Stand-in for the background-build state `cmd_serve` drives."""
+
+    def start_background(self):
+        pass
+
+    def stop_background(self):
+        pass
+
+
 class ServeCase(unittest.TestCase):
     """A live loopback server per test, shut down on cleanup."""
 
-    def start_server(self, build, **kwargs):
+    def start_server(self, build, warm=True, **kwargs):
         now = [T0]
         kwargs.setdefault("clock", lambda: now[0])
         kwargs.setdefault("quiet", True)
         server = serve.make_server(build=build, **kwargs)
+        # Every route serves the last good build: warm the cache the
+        # way `cmd_serve` does before listening, so tests read the
+        # serving path instead of the warming one. Tests driving the
+        # first build themselves pass warm=False. A failing warm logs
+        # like a failing request used to, never silently.
+        if warm:
+            server.state.rebuild()
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.daemon = True
         thread.start()
@@ -246,6 +265,9 @@ class HealthRoute(ServeCase):
                 "requests_total": 1,
                 "requests_304": 0,
                 "degraded": [],
+                "snapshot_age_s": 0,
+                "snapshot_build_s": 0.0,
+                "snapshot_error": None,
             },
         )
 
@@ -306,24 +328,25 @@ class HealthRoute(ServeCase):
         def boom():
             raise ValueError()
 
-        server, _ = self.start_server(boom)
         err = io.StringIO()
         with redirect_stderr(err):
-            status, _, body = self.fetch(server, "GET", "/v1/snapshot")
+            server, _ = self.start_server(boom)
+        status, _, body = self.fetch(server, "GET", "/v1/snapshot")
         self.assertEqual(status, 500)
         self.assertEqual(json.loads(body), {"error": "snapshot unavailable"})
         self.assertIn("ValueError()", err.getvalue())
 
 
 class ErrorShapes(ServeCase):
-    def test_unknown_path_is_404_without_building(self):
+    def test_unknown_path_is_404_without_rebuilding(self):
         builder = FakeBuilder(healthy_doc())
         server, _ = self.start_server(builder)
         status, headers, body = self.fetch(server, "GET", "/v9/nope")
         self.assertEqual(status, 404)
         self.assertEqual(headers.get("Content-Type"), "application/json")
         self.assertEqual(json.loads(body), {"error": "not found"})
-        self.assertEqual(builder.calls, 0)
+        # The one startup warm only: routing never builds.
+        self.assertEqual(builder.calls, 1)
 
     def test_other_methods_are_405_without_building(self):
         builder = FakeBuilder(healthy_doc())
@@ -334,7 +357,8 @@ class ErrorShapes(ServeCase):
             self.assertIn("error", json.loads(body))
         status, _, _ = self.fetch(server, "HEAD", "/v1/snapshot")
         self.assertEqual(status, 405)
-        self.assertEqual(builder.calls, 0)
+        # The one startup warm only: refused methods never rebuild.
+        self.assertEqual(builder.calls, 1)
 
 
 class ServerBinding(ServeCase):
@@ -439,7 +463,7 @@ class CollectDivergence(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.registry.config", return_value={"count_toward_cap": True}),
+            mock.patch("korapy.registry.config", return_value=registry.default_config()),
             mock.patch("korapy.registry.visible", return_value=registry_view),
             mock.patch("korapy.accounts.providers", return_value=["prov-a"]),
             mock.patch("korapy.quota_ledger.load", return_value={"ledger": True}),
@@ -539,6 +563,13 @@ class BindCheckTest(unittest.TestCase):
                 self.assertIsNone(
                     serve.check_bind("127.0.0.1", port, allow_remote=False, has_token=False)
                 )
+
+    def test_mistyped_port_is_refused_not_a_bare_type_error(self):
+        for port in ("80", None, 80.5, [80], True, False):
+            with self.subTest(port=port):
+                problem = serve.check_bind("127.0.0.1", port, allow_remote=False, has_token=False)
+                self.assertIsNotNone(problem)
+                self.assertIn("must be 0-65535", str(problem))
 
     def test_remote_bind_needs_flag_and_token(self):
         problem = serve.check_bind("8.8.8.8", 0, allow_remote=False, has_token=True)
@@ -779,6 +810,17 @@ class MisdirectedTest(ServeCase):
                 self.assertEqual(status, 421, target)
                 self.assertEqual(json.loads(body), {"error": "misdirected"})
 
+    def test_foreign_host_is_421_on_post_put_delete_patch_head(self):
+        server, _ = self.start_peek_server()
+        for method in ("POST", "PUT", "DELETE", "PATCH", "HEAD"):
+            for target in ("/v1/peek?repo=demo&number=1", "/v1/snapshot"):
+                with self.subTest(method=method, target=target):
+                    status, body = self.fetch_raw(
+                        server, method, target, host="attacker.example:8420"
+                    )
+                    self.assertEqual(status, 421, target)
+                    self.assertEqual(json.loads(body), {"error": "misdirected"})
+
     def test_missing_host_is_421_on_get_and_options(self):
         server, _ = self.start_peek_server()
         for method in ("GET", "OPTIONS"):
@@ -927,6 +969,7 @@ class ServeCommandTest(unittest.TestCase):
 
     def test_loopback_without_token_serves(self):
         class FakeServer:
+            state = FakeServerState()
             server_address = ("127.0.0.1", 4321)
 
             def serve_forever(self):
@@ -940,6 +983,7 @@ class ServeCommandTest(unittest.TestCase):
 
     def test_remote_bind_with_flag_and_token_serves(self):
         class FakeServer:
+            state = FakeServerState()
             server_address = ("8.8.8.8", 4321)
 
             def __init__(self):
@@ -970,6 +1014,7 @@ class ServeCommandTest(unittest.TestCase):
 
     def test_world_readable_token_warns_on_loopback_and_serves(self):
         class FakeServer:
+            state = FakeServerState()
             server_address = ("127.0.0.1", 4321)
 
             def serve_forever(self):
@@ -1050,6 +1095,7 @@ class ServeCommandTest(unittest.TestCase):
 
     def test_new_token_mints_then_serves(self):
         class FakeServer:
+            state = FakeServerState()
             server_address = ("127.0.0.1", 4321)
 
             def serve_forever(self):
@@ -1106,7 +1152,7 @@ class CollectWiring(unittest.TestCase):
             mock.patch("korapy.settings.load", return_value=resolved),
             mock.patch("korapy.projects.load_all", return_value=[]),
             mock.patch("korapy.units.list_units", return_value=[]),
-            mock.patch("korapy.registry.config", return_value={"count_toward_cap": True}),
+            mock.patch("korapy.registry.config", return_value=registry.default_config()),
             mock.patch("korapy.registry.visible", return_value=registry_view),
             mock.patch("korapy.accounts.providers", return_value=["prov-a"]),
             mock.patch("korapy.quota_ledger.load", return_value={"ledger": True}),
@@ -1127,6 +1173,7 @@ class CollectWiring(unittest.TestCase):
             {
                 "admission.total_cap": 4,
                 "admission.repo_cap": 1,
+                "admission.reserve_for_resumes": 1,
                 "registry.count_toward_cap": True,
             },
         )
@@ -1227,6 +1274,9 @@ class BoardView(ServeCase):
             def drift_flags(self):
                 return []
 
+            def claims_all(self):
+                return {}
+
             def __enter__(self):
                 return self
 
@@ -1261,12 +1311,12 @@ class BoardView(ServeCase):
 
     def test_board_captures_one_now_per_request(self):
         ticks = [T0]
+        reads = []
 
         def clock():
             ticks[0] += 1
+            reads.append(float(ticks[0]))
             return float(ticks[0])
-
-        nows = []
 
         with tempfile.TemporaryDirectory(prefix="korapy-serve-board-") as tmp:
             stored_board(
@@ -1280,15 +1330,11 @@ class BoardView(ServeCase):
                 def items(self, repo=None, state=None, label=None):
                     return self.real.items(repo=repo, state=state, label=label)
 
-                def item(self, repo, number, *, now, max_age=None):
-                    nows.append(now)
-                    return self.real.item(repo, number, now=now, max_age=max_age)
-
-                def claim_of(self, repo, number):
-                    return self.real.claim_of(repo, number)
-
                 def drift_flags(self):
                     return self.real.drift_flags()
+
+                def claims_all(self):
+                    return self.real.claims_all()
 
                 def __enter__(self):
                     self.real = board.open_store(path)
@@ -1303,10 +1349,11 @@ class BoardView(ServeCase):
                 board_open=RecordingStore,
                 clock=clock,
             )
+            server.state.rebuild()
+            reads.clear()
             payload = self.get_json(server, "/v1/board?max_age=30")
-            self.assertEqual(len(nows), 2)
-            self.assertEqual(nows[0], nows[1])
-            self.assertEqual(payload["now"], nows[0])
+            self.assertEqual(len(reads), 1)
+            self.assertEqual(payload["now"], reads[0])
 
     def test_board_without_a_store_is_a_json_error(self):
         def boom():
@@ -1399,7 +1446,12 @@ class FilteredViews(ServeCase):
         status, _, body = self.fetch(server, "GET", "/v1/agents")
         self.assertEqual(status, 200)
         self.assertEqual(
-            json.loads(body), {"fleet_header": doc["fleet_header"], "agents": doc["agents"]}
+            json.loads(body),
+            {
+                "fleet_header": doc["fleet_header"],
+                "agents": doc["agents"],
+                "agents_summary": doc.get("agents_summary"),
+            },
         )
 
     def test_quota_capacity_and_disks_carry_now(self):
@@ -1415,12 +1467,12 @@ class FilteredViews(ServeCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(body), {"now": T0, section: doc[section]})
 
-    def test_filtered_views_do_not_rebuild_per_section(self):
+    def test_filtered_views_share_the_served_build(self):
         builder = FakeBuilder(healthy_doc())
-        server, _ = self.start_server(builder, snapshot_ttl_s=0)
+        server, _ = self.start_server(builder)
         self.fetch(server, "GET", "/v1/agents")
         self.fetch(server, "GET", "/v1/quota")
-        self.assertEqual(builder.calls, 2)
+        self.assertEqual(builder.calls, 1)
 
 
 class FakeTail:
@@ -1515,6 +1567,11 @@ class TailView(ServeCase):
 class ProductionTailWiring(unittest.TestCase):
     def test_production_tail_reads_through_launch_without_the_ledger(self):
         with (
+            mock.patch.object(
+                serve.timeline,
+                "resolve_route_repo",
+                return_value=("/ops/demo", "app", "acme/app"),
+            ) as resolve,
             mock.patch.object(launch, "target") as target,
             mock.patch.object(launch, "tail") as tail,
         ):
@@ -1528,7 +1585,85 @@ class ProductionTailWiring(unittest.TestCase):
 
             tail.side_effect = fake
             self.assertEqual(serve.read_tail("app", 7, 3), "line one\n")
-        target.assert_called_once()
+        resolve.assert_called_once_with("app")
+        target.assert_called_once_with("/ops/demo", "app")
+
+    def test_production_tail_resolves_the_tracker_spelling_in_the_owning_root(self):
+        with (
+            mock.patch.object(
+                serve.timeline,
+                "resolve_route_repo",
+                return_value=("/ops/demo", "app", "acme/app"),
+            ) as resolve,
+            mock.patch.object(launch, "target") as target,
+            mock.patch.object(launch, "tail") as tail,
+        ):
+            target.return_value = mock.sentinel.tgt
+
+            def fake(tgt, number, **kwargs):
+                self.assertIs(tgt, mock.sentinel.tgt)
+                kwargs["out"].write("line one\n")
+
+            tail.side_effect = fake
+            self.assertEqual(serve.read_tail("acme/app", 7, 3), "line one\n")
+        resolve.assert_called_once_with("acme/app")
+        target.assert_called_once_with("/ops/demo", "app")
+
+    def test_production_tail_unknown_spelling_is_404(self):
+        with (
+            mock.patch.object(
+                serve.timeline,
+                "resolve_route_repo",
+                side_effect=serve.timeline.RepoUnknown("nope"),
+            ) as resolve,
+            mock.patch.object(launch, "target") as target,
+            mock.patch.object(launch, "tail") as tail,
+        ):
+            target.return_value = mock.sentinel.tgt
+
+            def fake(tgt, number, **kwargs):
+                self.assertIs(tgt, mock.sentinel.tgt)
+                kwargs["out"].write("line one\n")
+
+            tail.side_effect = fake
+            self.assertRaises(serve.timeline.RepoUnknown, serve.read_tail, "app", 7, 3)
+        resolve.assert_called_once_with("app")
+        target.assert_not_called()
+        tail.assert_not_called()
+
+
+class ProductionPeekWiring(unittest.TestCase):
+    def test_production_peek_resolves_the_tracker_spelling_to_the_short_entry(self):
+        from korapy import peek as peek_module
+
+        doc = {"state": "ready", "lines": [], "truncated": False}
+        with (
+            mock.patch.object(
+                serve.timeline,
+                "resolve_route_repo",
+                return_value=("/ops/demo", "app", "acme/app"),
+            ) as resolve,
+            mock.patch.object(peek_module, "peek_for_ticket", return_value=doc) as reader,
+        ):
+            self.assertIs(serve.read_peek("acme/app", 7, 5, role=None), doc)
+        resolve.assert_called_once_with("acme/app")
+        reader.assert_called_once_with("app", 7, None, last=5)
+
+    def test_production_peek_reads_unknown_spellings_as_given(self):
+        from korapy import peek as peek_module
+
+        doc = {"state": "not-available", "lines": [], "truncated": False}
+        with (
+            mock.patch.object(
+                serve.timeline,
+                "resolve_route_repo",
+                side_effect=serve.timeline.RepoUnknown("nope"),
+            ) as resolve,
+            mock.patch.object(peek_module, "peek_for_ticket", return_value=doc) as reader,
+        ):
+            self.assertIs(serve.read_peek("acme/app", 7, 5, role=None), doc)
+        resolve.assert_called_once_with("acme/app")
+        reader.assert_called_once_with("acme/app", 7, None, last=5)
 
 
 class TailCapSingleSource(unittest.TestCase):
@@ -2023,6 +2158,9 @@ class StreamCase(ServeCase):
         kwargs.setdefault("stream_poll_s", 0.02)
         kwargs.setdefault("stream_heartbeat_s", 60.0)
         server = serve.make_server(build=build or FakeBuilder(healthy_doc()), **kwargs)
+        # Streams serve the cached digest: warm it the way `cmd_serve`
+        # does, so the handshake reads the serving path.
+        server.state.rebuild()
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.daemon = True
         thread.start()
@@ -2172,6 +2310,9 @@ class StreamLiveUpdates(StreamCase):
         stream = self.open_stream(server, "/v1/stream?topics=snapshot")
         first = self.frame_fields(self.read_frame(stream))
         builder.doc = dict(healthy_doc(), drive={"error": "changed"})
+        # The stream follows served builds: nothing moves until the
+        # background rebuild lands the changed document.
+        server.state.rebuild()
         second = self.frame_fields(self.read_frame(stream))
         self.assertEqual(first["event"], "snapshot")
         self.assertEqual(second["event"], "snapshot")
@@ -2367,6 +2508,7 @@ class StreamSettings(unittest.TestCase):
             seen = {}
 
             class FakeServer:
+                state = FakeServerState()
                 server_address = ("127.0.0.1", 4321)
 
                 def serve_forever(self):
@@ -2391,7 +2533,7 @@ class StreamSettings(unittest.TestCase):
 
 class DigestVolatility(unittest.TestCase):
     def test_volatile_keys_constant_names_now_and_read_at(self):
-        self.assertEqual(serve.VOLATILE_KEYS, frozenset({"now", "read_at"}))
+        self.assertEqual(serve.VOLATILE_KEYS, frozenset({"now", "now_iso", "read_at"}))
 
     def test_digest_ignores_top_level_volatile_keys(self):
         self.assertEqual(
@@ -2402,6 +2544,11 @@ class DigestVolatility(unittest.TestCase):
     def test_digest_ignores_nested_read_at(self):
         before = {"quota": {"prov": {"read_at": 1.0, "stale": False}}}
         after = {"quota": {"prov": {"read_at": 2.0, "stale": False}}}
+        self.assertEqual(serve._digest(before), serve._digest(after))
+
+    def test_digest_ignores_restamped_header_now_iso(self):
+        before = {"fleet_header": {"host": "host-1", "now_iso": "2026-01-01T00:00:00.000001+00:00"}}
+        after = {"fleet_header": {"host": "host-1", "now_iso": "2026-01-01T00:00:01.000002+00:00"}}
         self.assertEqual(serve._digest(before), serve._digest(after))
 
     def test_digest_moves_on_real_change(self):
@@ -2415,11 +2562,17 @@ class TickingBuilder:
 
     def __init__(self):
         self.n = 0
+        self.tick = 0
 
     def __call__(self):
+        self.tick += 1
         return {
             "schema_version": 1,
-            "fleet_header": {"host": "host-1", "now": time.time()},
+            "fleet_header": {
+                "host": "host-1",
+                "now": time.time(),
+                "now_iso": f"2026-01-01T00:00:00.{self.tick:06d}+00:00",
+            },
             "quota": {"prov": {"read_at": time.time(), "stale": False}},
             "n": self.n,
         }
@@ -2444,7 +2597,10 @@ class StreamDigestStability(StreamCase):
         self.assertNotIn("event", ticking)
         self.assertIn(": heartbeat", ticking.get("comments", []))
         # Real content changes: a snapshot frame with a new digest.
+        # The stream follows served builds, so land the rebuild
+        # explicitly instead of waiting out the refresh interval.
         builder.n = 1
+        server.state.rebuild()
         changed = self.frame_fields(self.read_frame(stream, timeout=5))
         self.assertEqual(changed["event"], "snapshot")
         self.assertNotEqual(first["id"], changed["id"])
@@ -2581,10 +2737,18 @@ class TransitiveSeamClosure(unittest.TestCase):
                 "subprocess",
             ): "the gh seam other verbs call; reads inject fakes instead",
             (
+                "korapy.lane",
+                "subprocess",
+            ): "the lane runner other verbs call; reads inject fakes instead",
+            (
                 "korapy.launch",
                 "socket",
             ): "socket.gethostname names launch records; the tail read never shells out",
             ("korapy.netbind", "socket"): "address-family constants for the loopback bind",
+            (
+                "korapy.prose",
+                "subprocess",
+            ): "shared body-prose readers; the git seam takes fakes in tests",
             (
                 "korapy.pushenv",
                 "subprocess",
@@ -2641,7 +2805,7 @@ class TransitiveSeamClosure(unittest.TestCase):
 
 
 class SnapshotCache(ServeCase):
-    """S5: the snapshot TTL cache, the generation ETag, and 304s.
+    """S5: the background snapshot build, the generation ETag, and 304s.
 
     Offline: a live loopback server with a counting builder fake and a
     controllable clock. No `gh`, no network beyond loopback.
@@ -2670,25 +2834,41 @@ class SnapshotCache(ServeCase):
             self.assertEqual(json.loads(body), healthy_doc())
         self.assertEqual(builder.calls, 1)
 
-    def test_poll_past_ttl_rebuilds_with_a_new_etag(self):
+    def test_poll_past_ttl_serves_stale_then_lands_the_rebuild(self):
         builder = FakeBuilder(healthy_doc())
         server, now = self.start_cached(builder)
         _, headers, _ = self.get(server, "/v1/snapshot")
         first = headers.get("ETag")
         self.assertTrue(first)
         now[0] = T0 + 11
-        status, headers, _ = self.get(server, "/v1/snapshot")
+        start = time.time()
+        status, headers, body = self.get(server, "/v1/snapshot")
+        elapsed = time.time() - start
+        # Stale-while-revalidate: the request answers the last good
+        # build at once (same ETag, with its age) while the rebuild
+        # runs behind it.
         self.assertEqual(status, 200)
-        self.assertEqual(builder.calls, 2)
+        self.assertLess(elapsed, 5.0)
+        self.assertEqual(headers.get("ETag"), first)
+        self.assertEqual(json.loads(body), healthy_doc())
+        deadline = time.time() + 10.0
+        while server.state.generation < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(server.state.generation, 2)
+        _, headers, _ = self.get(server, "/v1/snapshot")
         self.assertIsNotNone(headers.get("ETag"))
         self.assertNotEqual(headers.get("ETag"), first)
 
-    def test_zero_ttl_rebuilds_every_time(self):
+    def test_zero_ttl_serves_instantly_while_every_request_revalidates(self):
         builder = FakeBuilder(healthy_doc())
         server, _ = self.start_cached(builder, ttl=0)
-        self.get(server, "/v1/snapshot")
-        self.get(server, "/v1/snapshot")
-        self.assertEqual(builder.calls, 2)
+        for _ in range(2):
+            start = time.time()
+            status, _, body = self.get(server, "/v1/snapshot")
+            elapsed = time.time() - start
+            self.assertEqual(status, 200)
+            self.assertLess(elapsed, 5.0)
+            self.assertEqual(json.loads(body), healthy_doc())
 
     def test_views_share_the_cached_build(self):
         builder = FakeBuilder(healthy_doc())
@@ -2699,17 +2879,28 @@ class SnapshotCache(ServeCase):
         self.assertEqual(builder.calls, 1)
 
     def test_failed_build_never_populates_the_cache(self):
+        release = threading.Event()
         calls = []
 
         def flaky():
             calls.append(1)
             if len(calls) == 1:
                 raise OSError("gone")
+            release.wait(timeout=15)
             return healthy_doc()
 
-        server, _ = self.start_cached(flaky)
+        server, _ = self.start_server(flaky)
+        # The startup warm took the failing call: nothing to serve.
         status, _, _ = self.get(server, "/v1/snapshot")
         self.assertEqual(status, 500)
+        # The retry triggered above blocks until released, so the
+        # cache is still empty here: still a 500, never a partial doc.
+        status, _, _ = self.get(server, "/v1/snapshot")
+        self.assertEqual(status, 500)
+        release.set()
+        deadline = time.time() + 10.0
+        while server.state.cached_doc is None and time.time() < deadline:
+            time.sleep(0.01)
         status, _, body = self.get(server, "/v1/snapshot")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), healthy_doc())
@@ -2721,18 +2912,26 @@ class SnapshotCache(ServeCase):
         # read as a 500 followed by a 200, proving the bad result was not
         # cached (a cached list would answer the second request from one
         # build, and with the wrong body).
+        release = threading.Event()
         calls = []
 
         def flaky():
             calls.append(1)
             if len(calls) == 1:
                 return ["agents"]
+            release.wait(timeout=15)
             return healthy_doc()
 
-        server, _ = self.start_cached(flaky)
+        server, _ = self.start_server(flaky)
         status, _, body = self.get(server, "/v1/snapshot")
         self.assertEqual(status, 500)
         self.assertEqual(json.loads(body), {"error": "snapshot unavailable"})
+        status, _, body = self.get(server, "/v1/snapshot")
+        self.assertEqual(status, 500)
+        release.set()
+        deadline = time.time() + 10.0
+        while server.state.cached_doc is None and time.time() < deadline:
+            time.sleep(0.01)
         status, _, body = self.get(server, "/v1/snapshot")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), healthy_doc())
@@ -2766,6 +2965,13 @@ class SnapshotCache(ServeCase):
         _, headers, _ = self.get(server, "/v1/snapshot")
         old = headers.get("ETag")
         now[0] = T0 + 11
+        # Nudge the background rebuild, then read past it: the old
+        # ETag no longer matches the new generation.
+        self.get(server, "/v1/snapshot")
+        deadline = time.time() + 10.0
+        while server.state.generation < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(server.state.generation, 2)
         status, headers, _ = self.get(server, "/v1/snapshot", etag=old)
         self.assertEqual(status, 200)
         self.assertNotEqual(headers.get("ETag"), old)
@@ -2895,6 +3101,7 @@ class SnapshotCache(ServeCase):
 class SnapshotTtlWiring(ServeCommandTest):
     def test_snapshot_ttl_defaults_to_two_seconds(self):
         class FakeServer:
+            state = FakeServerState()
             server_address = ("127.0.0.1", 4321)
 
             def serve_forever(self):
@@ -2930,6 +3137,7 @@ class SnapshotTtlWiring(ServeCommandTest):
 
     def test_snapshot_ttl_setting_reaches_make_server(self):
         class FakeServer:
+            state = FakeServerState()
             server_address = ("127.0.0.1", 4321)
 
             def serve_forever(self):
@@ -3049,6 +3257,8 @@ class ConfigurableServer:
     """A `make_server` stand-in with a chosen bound address."""
 
     address = ("127.0.0.1", 4321)
+
+    state = FakeServerState()
 
     def serve_forever(self):
         pass
@@ -3172,6 +3382,210 @@ class ServeStartupTest(ServeCommandTest):
                         self.assertEqual(args.func(args), 0)
         self.assertIn("0.0.0.0:8420", out.getvalue())
         self.assertIn("LAN address", out.getvalue())
+
+
+class SnapshotBackgroundRefresh(ServeCase):
+    """SWR: the snapshot builds in the background, requests serve instantly.
+
+    Offline: a live loopback server with controllable builders and
+    clock. The first request before any build lands answers 503
+    warming; every later request answers the last good build at once,
+    however slow the builder is, and says how old the build is.
+    """
+
+    def warm(self, server, now):
+        server.state.rebuild()
+        self.assertIsNotNone(server.state.cached_doc)
+
+    def get(self, server, target, etag=None):
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            headers = {} if etag is None else {"If-None-Match": etag}
+            conn.request("GET", target, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read()
+        finally:
+            conn.close()
+
+    def wait_for_build(self, state, calls, timeout=10.0):
+        """Block until the background rebuild finishes, or fail."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with state.lock:
+                building = state.building
+            if not building and len(calls) > 0:
+                return
+            time.sleep(0.01)
+        self.fail("background rebuild did not finish")
+
+    def test_first_request_before_any_build_is_503_warming(self):
+        release = threading.Event()
+        calls = []
+
+        def slow():
+            calls.append(1)
+            release.wait(timeout=15)
+            return healthy_doc()
+
+        server, _ = self.start_server(slow, warm=False)
+        status, headers, body = self.get(server, "/v1/snapshot")
+        self.assertEqual(status, 503)
+        self.assertIn("Retry-After", headers)
+        self.assertEqual(json.loads(body), {"error": "warming"})
+        release.set()
+        self.wait_for_build(server.state, calls)
+        status, _, body = self.get(server, "/v1/snapshot")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), healthy_doc())
+
+    def test_stale_request_serves_instantly_while_a_slow_build_runs(self):
+        release = threading.Event()
+        first = healthy_doc()
+        second = healthy_doc()
+        second["fleet_header"] = dict(second["fleet_header"], host="host-2")
+        calls = []
+
+        def slow():
+            calls.append(1)
+            if len(calls) == 1:
+                return first
+            release.wait(timeout=15)
+            return second
+
+        server, now = self.start_server(slow, snapshot_ttl_s=10, warm=False)
+        self.warm(server, now)
+        now[0] = T0 + 60
+        start = time.time()
+        status, headers, body = self.get(server, "/v1/snapshot")
+        elapsed = time.time() - start
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["fleet_header"]["host"], "host-1")
+        self.assertLess(elapsed, 5.0)
+        self.assertIn("Age", headers)
+        release.set()
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            _, _, probe = self.get(server, "/v1/snapshot")
+            if json.loads(probe)["fleet_header"]["host"] == "host-2":
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("background rebuild never landed")
+
+    def test_every_response_says_how_old_the_build_is(self):
+        server, now = self.start_server(FakeBuilder(healthy_doc()))
+        self.warm(server, now)
+        now[0] = T0 + 10
+        status, headers, _ = self.get(server, "/v1/snapshot")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Age"), "10")
+
+    def test_failed_rebuild_keeps_serving_the_last_good_build(self):
+        good = healthy_doc()
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError("disk gone")
+            return copy.deepcopy(good)
+
+        server, now = self.start_server(flaky, snapshot_ttl_s=10)
+        self.warm(server, now)
+        now[0] = T0 + 60
+        with redirect_stderr(io.StringIO()):
+            server.state.rebuild()
+        status, headers, body = self.get(server, "/v1/snapshot")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), good)
+        self.assertIn("X-Snapshot-Error", headers)
+        self.assertIn("disk gone", headers["X-Snapshot-Error"])
+
+    def test_background_interval_rebuilds_without_requests(self):
+        builder = FakeBuilder(healthy_doc())
+        server, _ = self.start_server(builder, snapshot_ttl_s=3600)
+        try:
+            server.state.start_background(interval_s=0.02)
+            deadline = time.time() + 10.0
+            while builder.calls < 2 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertGreaterEqual(builder.calls, 2)
+        finally:
+            server.state.stop_background()
+        seen = builder.calls
+        time.sleep(0.1)
+        self.assertEqual(builder.calls, seen)
+
+    def test_not_modified_carries_the_build_age(self):
+        server, now = self.start_server(FakeBuilder(healthy_doc()), warm=False, snapshot_ttl_s=3600)
+        self.warm(server, now)
+        now[0] = T0 + 10
+        _, headers, _ = self.get(server, "/v1/snapshot")
+        etag = headers.get("ETag")
+        status, again, body = self.get(server, "/v1/snapshot", etag=etag)
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+        self.assertEqual(again.get("ETag"), etag)
+        # A client that keeps its copy still reads how old it is.
+        self.assertEqual(again.get("Age"), "10")
+
+    def test_not_modified_carries_the_rebuild_error(self):
+        good = healthy_doc()
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError("disk gone")
+            return copy.deepcopy(good)
+
+        server, now = self.start_server(flaky, warm=False, snapshot_ttl_s=3600)
+        self.warm(server, now)
+        _, headers, _ = self.get(server, "/v1/snapshot")
+        etag = headers.get("ETag")
+        with redirect_stderr(io.StringIO()):
+            server.state.rebuild()
+        # A polling client holding the ETag keeps getting 304s, and
+        # each one still says the served build is stale.
+        status, again, body = self.get(server, "/v1/snapshot", etag=etag)
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+        self.assertEqual(again.get("ETag"), etag)
+        self.assertIn("disk gone", again.get("X-Snapshot-Error", ""))
+
+    def test_health_carries_snapshot_age_and_build_time(self):
+        server, now = self.start_server(FakeBuilder(healthy_doc()))
+        self.warm(server, now)
+        now[0] = T0 + 10
+        _, _, body = self.get(server, "/v1/health")
+        payload = json.loads(body)
+        self.assertEqual(payload["snapshot_age_s"], 10)
+        self.assertGreaterEqual(payload["snapshot_build_s"], 0)
+
+    def test_stream_serves_the_cached_digest_without_rebuilding(self):
+        builder = FakeBuilder(healthy_doc())
+        server, _ = self.start_server(builder, snapshot_ttl_s=3600)
+        self.warm(server, now=None)
+        builder.calls = 0
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request("GET", "/v1/stream?topics=snapshot")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            lines = []
+            while True:
+                raw = resp.fp.readline()
+                self.assertTrue(raw, "stream closed before a full frame")
+                text = raw.decode("utf-8").strip()
+                if not text:
+                    break
+                lines.append(text)
+            self.assertTrue(any(line.startswith("data:") for line in lines))
+        finally:
+            conn.close()
+        self.assertEqual(builder.calls, 0)
 
 
 if __name__ == "__main__":

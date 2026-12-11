@@ -161,6 +161,53 @@ class ExitCodeTest(SyncRootCase):
         self.assertIn("tracker rejected", self.err.getvalue())
         self.assertEqual(self.store.get_cursor(REPO, sync.BOARD_CURSOR_NAME), old)
 
+    def test_broken_schema_age_setting_exits_4_not_3(self):
+        with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\ntracker.variant = "board"\n'
+            )
+
+        class BoardTracker(FakeTracker):
+            board_poll_pages = 5
+
+            def board_schema(self):
+                raise AssertionError("the broken setting fails before any schema read")
+
+            def poll(self, schema, *, after=None, max_pages=5, stored=None):
+                raise AssertionError("the broken setting fails before any poll")
+
+        with mock.patch.dict(os.environ, {"KORAPY_BOARD_SCHEMA_MAX_AGE_S": "many"}):
+            code = self.run_sync(BoardTracker())
+        self.assertEqual(code, 4)
+        self.assertIn("KORAPY_BOARD_SCHEMA_MAX_AGE_S", self.err.getvalue())
+
+    def test_board_step_schema_age_failure_exits_4_not_3(self):
+        # The schema-age read itself fails (the earlier settings reads
+        # passed): the board step propagates the configuration error
+        # and the pass refuses instead of logging an outage line.
+        with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                '[[repo]]\nname = "app"\ntracker.repo = "acme/app"\ntracker.variant = "board"\n'
+            )
+
+        class BoardTracker(FakeTracker):
+            board_poll_pages = 5
+
+            def board_schema(self):
+                raise AssertionError("the patched limit fails before any schema read")
+
+            def poll(self, schema, *, after=None, max_pages=5, stored=None):
+                return [], None
+
+        with mock.patch.object(
+            sync,
+            "schema_max_age_limit",
+            side_effect=settings.SettingsError("board.schema_max_age_s is broken"),
+        ):
+            code = self.run_sync(BoardTracker())
+        self.assertEqual(code, 4)
+        self.assertIn("board.schema_max_age_s", self.err.getvalue())
+
     def test_partial_errors_still_exit_0(self):
         fake = FakeTracker(
             [
@@ -428,6 +475,26 @@ class WiringTest(SyncRootCase):
             [f"{REPO}#1: store=agent-1 tracker=agent-2"],
         )
 
+    def test_resync_runs_the_rolling_audit(self):
+        # An update landing inside the resync listing window is missed
+        # by the listing, so the same bounded rolling audit re-reads
+        # the row in the same pass instead of waiting for the next one.
+        self.store.upsert_item(
+            board.Item(repo=REPO, number=1, tracker_updated_at=T0 - 200, author="acme"),
+            operators=["acme"],
+            now=T0 - 200,
+        )
+
+        class ListingLagsTracker(FakeTracker):
+            def items(self, repo):
+                yield reading(number=1, author="acme", updated_at=T0 - 100)
+
+        fake = ListingLagsTracker([reading(number=1, author="acme", title="Healed", updated_at=T0)])
+        self.assertEqual(self.run_sync(fake, resync=True), 0)
+        self.assertIn(("item", REPO, 1), fake.calls)
+        row, _ = self.store.item(REPO, 1, now=T0)
+        self.assertEqual(row.title, "Healed")
+
     def test_audit_rereads_only_limit(self):
         for number in (1, 2, 3):
             self.store.upsert_item(
@@ -465,6 +532,96 @@ class WiringTest(SyncRootCase):
         doc = json.loads(self.out.getvalue())
         self.assertEqual(doc["seen"], 0)
         self.assertTrue(doc["repos"]["app"]["errors"])
+
+
+class OperatorDisagreementTest(unittest.TestCase):
+    """The shared-tracker operator judge names both sides.
+
+    Pure over plain claims: two entries mapping one tracker repo
+    with different operator sets disagree, and the problem names
+    the repo and both sides. Order, case and repeats never count.
+    Two entries in one project name the entries, not the project
+    twice; entries across projects name both projects.
+    """
+
+    def test_no_claims_agree(self):
+        self.assertIsNone(syncli.operator_disagreement([]))
+
+    def test_a_single_claim_is_unaffected(self):
+        self.assertIsNone(syncli.operator_disagreement([("blue", "app", REPO, ["bot"])]))
+
+    def test_matching_operators_on_one_tracker_agree(self):
+        claims = [("blue", "app", REPO, ["bot"]), ("green", "app", REPO, ["bot"])]
+        self.assertIsNone(syncli.operator_disagreement(claims))
+
+    def test_order_case_and_repeats_do_not_count_as_a_disagreement(self):
+        claims = [
+            ("blue", "app", REPO, ["Bot", "alice"]),
+            ("green", "app", REPO, ["alice", "bot", "bot"]),
+        ]
+        self.assertIsNone(syncli.operator_disagreement(claims))
+
+    def test_different_repos_never_share_operators(self):
+        claims = [("blue", "app", REPO, ["bot"]), ("green", "app", "acme/other", ["bot"])]
+        self.assertIsNone(syncli.operator_disagreement(claims))
+
+    def test_clashing_operators_across_projects_name_both_projects(self):
+        problem = syncli.operator_disagreement(
+            [("blue", "app", REPO, ["bot"]), ("green", "app", REPO, ["other"])]
+        )
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("green", problem)
+        self.assertIn(REPO, problem)
+
+    def test_clashing_operators_inside_one_project_name_both_entries(self):
+        problem = syncli.operator_disagreement(
+            [("blue", "app", REPO, ["bot"]), ("blue", "other", REPO, ["other"])]
+        )
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("app", problem)
+        self.assertIn("other", problem)
+        self.assertIn(REPO, problem)
+        self.assertNotIn('"blue" and "blue"', problem)
+
+
+class HoldLabelDisagreementTest(unittest.TestCase):
+    """The shared-tracker hold-label judge names both sides.
+
+    Pure over plain claims: two projects mapping one tracker repo
+    with different `board.hold_label` values disagree, and the
+    problem names both projects, the repo and both values. Anything
+    else agrees.
+    """
+
+    def test_no_claims_agree(self):
+        self.assertIsNone(syncli.hold_label_disagreement([]))
+
+    def test_a_single_project_is_unaffected(self):
+        self.assertIsNone(syncli.hold_label_disagreement([("blue", REPO, "paused")]))
+
+    def test_matching_labels_on_one_tracker_agree(self):
+        claims = [("blue", REPO, "paused"), ("green", REPO, "paused")]
+        self.assertIsNone(syncli.hold_label_disagreement(claims))
+
+    def test_different_repos_never_share_a_label(self):
+        claims = [("blue", REPO, "paused"), ("green", "acme/other", "hold")]
+        self.assertIsNone(syncli.hold_label_disagreement(claims))
+
+    def test_clashing_labels_name_both_projects_and_both_values(self):
+        problem = syncli.hold_label_disagreement(
+            [("blue", REPO, "paused"), ("green", REPO, "hold")]
+        )
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn("blue", problem)
+        self.assertIn("green", problem)
+        self.assertIn(REPO, problem)
+        self.assertIn("paused", problem)
+        self.assertIn("hold", problem)
 
 
 class ParserTest(unittest.TestCase):
@@ -581,6 +738,49 @@ class SyncLockTest(SyncRootCase):
         self.assertIn("boom", self.err.getvalue())
         found, _ = self.store.item(REPO, 1, now=T0)
         self.assertIsNone(found)
+
+
+class CmdSyncVerbShareTest(unittest.TestCase):
+    """`korapy sync` builds its trackers on the agent share.
+
+    The sync reads are productive operator calls, so one `cmd_sync`
+    run into a recording factory asserts ``AGENT_PRIORITY`` reaches
+    ``production_trackers`` instead of the drive default.
+    """
+
+    def test_cmd_sync_builds_verb_trackers_on_the_agent_share(self):
+        import argparse
+
+        from korapy import trackers
+        from korapy.github import gh
+
+        seen = {}
+        entry = trackers.RepoTracker(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["alice"],
+            variant="labels",
+            tracker=FakeTracker([]),
+        )
+
+        def fake_trackers(root, names, **kwargs):
+            seen.update(kwargs)
+            return ({"app": entry}, None)
+
+        args = argparse.Namespace(repo=[], resync=False, audit=None, json=False, push=False)
+        store = mock.MagicMock()
+        with mock.patch("korapy.settings.find_root", return_value="/ops"):
+            with mock.patch("korapy.board.open_store", return_value=store):
+                with mock.patch("korapy.settings.repo_names", return_value=["app"]):
+                    with mock.patch(
+                        "korapy.trackers.production_trackers", side_effect=fake_trackers
+                    ):
+                        with mock.patch.object(syncli, "sync_root", return_value=0):
+                            with mock.patch(
+                                "korapy.drivestate.lock_path", return_value="/tmp/test.lock"
+                            ):
+                                self.assertEqual(syncli.cmd_sync(args), 0)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
 
 
 if __name__ == "__main__":

@@ -86,9 +86,200 @@ class AgentState(unittest.TestCase):
         got = dashboard.agent_state(entry(note=None), "live", T0)
         self.assertEqual(got["doing"], "unknown")
 
+    def test_busy_command_reads_working_with_command_and_age(self):
+        got = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "make check", "age_s": 840},
+        )
+        self.assertEqual(got["derived"], "working")
+        self.assertEqual(got["doing"], "make check, 14 min")
+
+    def test_busy_command_keeps_the_note_signal(self):
+        got = dashboard.agent_state(
+            entry(note="running tests", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "make check", "age_s": 840},
+        )
+        self.assertEqual(got["derived"], "testing")
+        self.assertEqual(got["doing"], "make check, 14 min")
+
+    def test_busy_command_is_ignored_off_live_rows(self):
+        command = {"name": "make check", "age_s": 840}
+        stale = dashboard.agent_state(entry(), "stale", T0, command=command)
+        self.assertEqual(stale["derived"], "stalled")
+        finished = dashboard.agent_state(
+            entry(ended_at=T0 - 5, outcome="ok"), "finished", T0, command=command
+        )
+        self.assertEqual(finished["derived"], "finished")
+
+    def test_broken_command_reads_as_no_command(self):
+        for bad in (None, {}, {"name": "", "age_s": 1}, {"name": "x", "age_s": "soon"}):
+            got = dashboard.agent_state(entry(note="", last_seen=T0 - 900), "live", T0, command=bad)
+            self.assertEqual(got["derived"], "idle", repr(bad))
+            self.assertEqual(got["doing"], "unknown", repr(bad))
+
     def test_unreadable_time_reads_unknown(self):
         got = dashboard.agent_state(entry(last_seen="soon"), "live", T0)
         self.assertEqual(got["idle_s"], "unknown")
+
+    def test_agent_status_words_are_the_five_server_words(self):
+        words = set()
+        for state in ("live", "stale", "finished"):
+            for derived in ("working", "failed", "timed-out", "finished"):
+                for idle in (0, 10_000, "unknown"):
+                    for command in (None, "make check"):
+                        words.add(
+                            dashboard.agent_status(
+                                {
+                                    "state": state,
+                                    "derived": derived,
+                                    "idle_s": idle,
+                                    "command": command,
+                                },
+                                600,
+                            )
+                        )
+        self.assertEqual(words, {"running", "quiet", "lost", "failed", "ended"})
+
+    def test_agent_status_finished_failed_and_timed_out(self):
+        for derived in ("failed", "timed-out"):
+            self.assertEqual(
+                dashboard.agent_status({"state": "finished", "derived": derived}, 600),
+                "failed",
+                derived,
+            )
+
+    def test_agent_status_finished_other_outcomes_end(self):
+        for derived in ("finished", "working", None, "unknown"):
+            self.assertEqual(
+                dashboard.agent_status({"state": "finished", "derived": derived}, 600),
+                "ended",
+                repr(derived),
+            )
+
+    def test_agent_status_finished_ignores_command(self):
+        for derived, word in (("failed", "failed"), ("timed-out", "failed"), ("finished", "ended")):
+            self.assertEqual(
+                dashboard.agent_status(
+                    {
+                        "state": "finished",
+                        "derived": derived,
+                        "idle_s": 10_000,
+                        "command": "make check",
+                    },
+                    600,
+                ),
+                word,
+                derived,
+            )
+
+    def test_agent_status_stale_is_lost(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": "make check"},
+                600,
+            ),
+            "lost",
+        )
+
+    def test_agent_status_stale_with_a_live_unit_is_quiet(self):
+        """Ticket 1977: a running unit with no fresh heartbeat reads quiet, not lost."""
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                600,
+                True,
+            ),
+            "quiet",
+        )
+
+    def test_agent_status_stale_with_a_dead_unit_is_lost(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "stale", "derived": "stalled", "idle_s": 10_000, "command": None},
+                600,
+                False,
+            ),
+            "lost",
+        )
+
+    def test_agent_status_stale_with_unknown_liveness_stays_lost(self):
+        for unknown in (None, 0, "yes"):
+            self.assertEqual(
+                dashboard.agent_status(
+                    {
+                        "state": "stale",
+                        "derived": "stalled",
+                        "idle_s": 10_000,
+                        "command": None,
+                    },
+                    600,
+                    unknown,
+                ),
+                "lost",
+                repr(unknown),
+            )
+
+    def test_agent_status_live_command_runs_past_the_quiet_bound(self):
+        self.assertEqual(
+            dashboard.agent_status(
+                {"state": "live", "derived": "working", "idle_s": 10_000, "command": "make check"},
+                600,
+            ),
+            "running",
+        )
+
+    def test_agent_status_live_empty_command_falls_back_to_idle(self):
+        for command in (None, ""):
+            quiet = dashboard.agent_status(
+                {"state": "live", "derived": "working", "idle_s": 900, "command": command},
+                600,
+            )
+            self.assertEqual(quiet, "quiet", repr(command))
+            running = dashboard.agent_status(
+                {"state": "live", "derived": "working", "idle_s": 10, "command": command},
+                600,
+            )
+            self.assertEqual(running, "running", repr(command))
+
+    def test_agent_status_quiet_bound_is_inclusive(self):
+        row = {"state": "live", "derived": "working", "idle_s": 600, "command": None}
+        self.assertEqual(dashboard.agent_status(row, 600), "quiet")
+        row = {"state": "live", "derived": "working", "idle_s": 599, "command": None}
+        self.assertEqual(dashboard.agent_status(row, 600), "running")
+
+    def test_agent_status_unreadable_idle_runs(self):
+        for idle in ("unknown", None, True):
+            self.assertEqual(
+                dashboard.agent_status(
+                    {"state": "live", "derived": "working", "idle_s": idle, "command": None},
+                    600,
+                ),
+                "running",
+                repr(idle),
+            )
+
+    def test_agent_status_non_rows_read_unknown(self):
+        for row in (None, [], "agent-a1"):
+            self.assertEqual(dashboard.agent_status(row, 600), "unknown", repr(row))
+
+    def test_agent_status_unexpected_state_falls_back_to_idle(self):
+        quiet = dashboard.agent_status(
+            {"state": "gone", "derived": "working", "idle_s": 900, "command": None}, 600
+        )
+        self.assertEqual(quiet, "quiet")
+        running = dashboard.agent_status(
+            {"state": "gone", "derived": "working", "idle_s": 1, "command": None}, 600
+        )
+        self.assertEqual(running, "running")
+
+    def test_agent_status_unusable_bound_runs(self):
+        row = {"state": "live", "derived": "working", "idle_s": 10_000, "command": None}
+        for bound in (None, "soon", float("nan")):
+            self.assertEqual(dashboard.agent_status(row, bound), "running", repr(bound))
 
     def test_urgency_orders_blocked_before_finished(self):
         rows = [
@@ -424,6 +615,52 @@ class PlanBand(unittest.TestCase):
         got = dashboard.plan_projection(drive, T0)
         self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
 
+    def test_a_configured_gap_moves_the_countdown(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "last_pass_end_at": T0 - 100,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+            "pass_gap_s": 1800,
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], 1700)
+
+    def test_a_running_pass_past_a_configured_gap_reads_unknown(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "last_pass_end_at": None,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+            "pass_gap_s": 60,
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertIsNone(got["next_pass_in_s"])
+
+    def test_a_broken_gap_falls_back_to_the_shipped_gap(self):
+        for gap in ("soon", True, None, -5, float("nan")):
+            with self.subTest(gap=gap):
+                drive = {
+                    "last_pass_at": T0 - 100,
+                    "last_pass_end_at": T0 - 100,
+                    "starts_remaining": 2,
+                    "skipped_by_reason": {},
+                    "pass_gap_s": gap,
+                }
+                got = dashboard.plan_projection(drive, T0)
+                self.assertEqual(got["next_pass_in_s"], dashboard.PLAN_PASS_S - 100)
+
+    def test_a_zero_gap_pins_the_countdown_at_zero(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "last_pass_end_at": T0 - 100,
+            "starts_remaining": 2,
+            "skipped_by_reason": {},
+            "pass_gap_s": 0,
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["next_pass_in_s"], 0)
+
     def test_waits_name_skip_reasons(self):
         drive = {
             "last_pass_at": T0 - 100,
@@ -634,7 +871,7 @@ class PlanBand(unittest.TestCase):
             self.assertEqual(got["state"], "error", repr(bad))
 
     def test_bool_or_non_int_starts_remaining_reads_error(self):
-        for bad in (True, False, "3", 2.5, None):
+        for bad in (True, False, "3", 2.5):
             drive = {
                 "last_pass_at": T0 - 100,
                 "starts_remaining": bad,
@@ -642,6 +879,26 @@ class PlanBand(unittest.TestCase):
             }
             got = dashboard.plan_projection(drive, T0)
             self.assertEqual(got["state"], "error", repr(bad))
+
+    def test_no_cap_lists_every_wait_with_no_filler(self):
+        drive = {
+            "last_pass_at": T0 - 100,
+            "starts_remaining": None,
+            "skipped_by_reason": {"cap": 1},
+            "waits": [
+                {
+                    "ticket": "app#7",
+                    "code": "cap",
+                    "reason": "app#7: day cap reached (1 of 1 today), not started",
+                },
+            ],
+        }
+        got = dashboard.plan_projection(drive, T0)
+        self.assertEqual(got["state"], "ready")
+        self.assertIsNone(got["starts_remaining"])
+        self.assertEqual(len(got["next"]), 1)
+        self.assertEqual(got["next"][0]["ticket"], "app#7")
+        self.assertFalse(any(row["ticket"] is None for row in got["next"]))
 
     def test_wrong_shaped_counts_read_error_not_empty(self):
         drive = {
@@ -675,8 +932,9 @@ class LocalTime(unittest.TestCase):
 class CadenceAgreement(unittest.TestCase):
     """The plan countdown repeats the drive timer's gap: one fact, one place.
 
-    `drive.TIMER_GAP` owns the installed gap; `PLAN_PASS_S`
-    restates it in seconds, so this test pins the copies to agree.
+    `drive.TIMER_GAP` owns the installed gap; `drivestate.period_s`
+    converts a configured `drive.period` and `PLAN_PASS_S` is the
+    fallback, so these tests pin them to agree.
     """
 
     def test_plan_pass_matches_the_drive_timer(self):
@@ -684,6 +942,13 @@ class CadenceAgreement(unittest.TestCase):
 
         self.assertEqual(drive.TIMER_GAP, "5min")
         self.assertEqual(dashboard.PLAN_PASS_S, 300)
+
+    def test_a_non_default_gap_converts_to_seconds(self):
+        from korapy import drive, drivestate
+
+        self.assertEqual(drivestate.period_s(drive.TIMER_GAP), dashboard.PLAN_PASS_S)
+        self.assertEqual(drivestate.period_s("30min"), 1800)
+        self.assertEqual(drivestate.period_s("1min"), 60)
 
 
 class BuildPanels(unittest.TestCase):
@@ -785,6 +1050,262 @@ class BuildPanels(unittest.TestCase):
         header = self.build()["fleet_header"]
         self.assertIsInstance(header["tz_offset_s"], int)
         self.assertIsInstance(header["now_iso"], str)
+
+
+class ActivityPhrase(unittest.TestCase):
+    """The Agents screen's safe phrase: a tool plus a basename, never a secret."""
+
+    def test_plain_words_pass_through(self):
+        self.assertEqual(dashboard.activity("waiting on checks"), "waiting on checks")
+        self.assertEqual(dashboard.activity("working"), "working")
+
+    def test_missing_or_empty_reads_unknown(self):
+        self.assertEqual(dashboard.activity(None), "unknown")
+        self.assertEqual(dashboard.activity(""), "unknown")
+        self.assertEqual(dashboard.activity("   \n  "), "unknown")
+        self.assertEqual(dashboard.activity("unknown"), "unknown")
+
+    def test_only_the_first_line_counts(self):
+        self.assertEqual(dashboard.activity("testing things\nsecond line"), "testing things")
+
+    def test_absolute_home_paths_keep_only_the_basename(self):
+        # Lowercase /users keeps the staged-line scan quiet; the
+        # cleaning treats every absolute path alike, home or not.
+        got = dashboard.activity("pytest /users/someone/work/proj/tests/test_x.py -x")
+        self.assertEqual(got, "pytest test_x.py -x")
+        self.assertNotIn("/users/", got)
+        self.assertNotIn("someone", got)
+
+    def test_home_directories_never_name_the_user(self):
+        sep = "/"
+        # Built, never literal: the staged-line scan refuses a home-dir
+        # line with a user name in it, even a generic one.
+        home = sep + "home" + sep + "someone"
+        users = sep + "Users" + sep + "someone"
+        for doing in (home, users, "~", "~someone"):
+            with self.subTest(doing=doing):
+                got = dashboard.activity(f"ls {doing}")
+                self.assertNotIn("someone", got)
+                self.assertNotIn("~", got)
+
+    def test_home_directories_match_case_insensitively(self):
+        sep = "/"
+        # Built, never literal, like the canonical spellings above: a
+        # non-canonical case must still read as a home directory, so
+        # the user name never survives as a basename.
+        upper = sep + "HOME" + sep + "someone"
+        got = dashboard.activity(f"ls {upper}")
+        self.assertEqual(got, "ls")
+        self.assertNotIn("someone", got)
+
+    def test_authorization_headers_are_dropped_with_their_value(self):
+        got = dashboard.activity('gh api --header "Authorization: Bearer hunter2" repos')
+        self.assertNotIn("Authorization", got)
+        self.assertNotIn("Bearer", got)
+        self.assertNotIn("REDACTED", got)
+        self.assertEqual(got, "gh api --header repos")
+
+    def test_credentialed_urls_and_query_tokens_are_dropped(self):
+        got = dashboard.activity("curl https://user:pass@example.com/api?token=abc repos")
+        self.assertNotIn("pass", got)
+        self.assertNotIn("token", got)
+        self.assertIn("curl", got)
+        self.assertIn("repos", got)
+
+    def test_bare_key_assignments_are_dropped(self):
+        for doing in ("migrate key=7f3a9c live", "migrate KEY=7f3a9c live"):
+            with self.subTest(doing=doing):
+                got = dashboard.activity(doing)
+                self.assertEqual(got, "migrate live")
+                self.assertNotIn("key", got.lower())
+                self.assertNotIn("7f3a9c", got)
+
+    def test_key_like_words_without_a_secret_keep_their_value(self):
+        self.assertEqual(dashboard.activity("run monkey=x"), "run monkey=x")
+
+    def test_long_base64_blobs_are_dropped(self):
+        blob = "dGhpcyBpcyBhIHZlcnkgbG9uZyBiYXNlNjQgZW5jb2RlZCBzdHJpbmcgdGhhdDEyMw"
+        got = dashboard.activity(f"run {blob} dothing")
+        self.assertNotIn(blob, got)
+        self.assertIn("run", got)
+        self.assertIn("dothing", got)
+
+    def test_a_short_hex_suffix_survives(self):
+        got = dashboard.activity("review deadbeef0123")
+        self.assertIn("deadbeef0123", got)
+
+    def test_a_forty_char_hex_token_is_dropped(self):
+        token = "abcdef1234" * 4
+        self.assertEqual(len(token), 40)
+        self.assertEqual(dashboard.activity(token), "unknown")
+        got = dashboard.activity(f"run {token} dothing")
+        self.assertNotIn(token, got)
+        self.assertEqual(got, "run dothing")
+
+    def test_a_thirty_two_char_mixed_token_is_dropped(self):
+        token = "abcdef1234" * 3 + "ab"
+        self.assertEqual(len(token), 32)
+        self.assertEqual(dashboard.activity(token), "unknown")
+
+    def test_short_provider_tokens_are_dropped(self):
+        # Built, never literal: the staged-line scan refuses anything
+        # token-shaped, even a fake one. Each piece alone is clean.
+        short = "".join(["gh", "p_", "abcDEF1234567890"])
+        sibling = "".join(["gh", "o_", "xyz987"])
+        long = "".join(["github_pat_", "ExampleBody99"])
+        for token in (short, sibling, long):
+            with self.subTest(token=token[:8]):
+                self.assertEqual(dashboard.activity(token), "unknown")
+                self.assertEqual(dashboard.activity(f"run {token} deploy"), "run deploy")
+                self.assertNotIn(token, dashboard.activity(f"run {token} deploy"))
+
+    def test_windows_paths_keep_only_the_basename(self):
+        got = dashboard.activity("python -m pytest C:\\Users\\someone\\proj\\test_x.py")
+        self.assertEqual(got, "python -m pytest test_x.py")
+        self.assertNotIn("someone", got)
+        self.assertNotIn("\\", got)
+
+    def test_test_node_ids_keep_the_file(self):
+        got = dashboard.activity("pytest tests/test_x.py::TestX::test_y -x")
+        self.assertEqual(got, "pytest test_x.py -x")
+
+    def test_everything_dropped_reads_unknown(self):
+        self.assertEqual(dashboard.activity("Authorization: hunter2"), "unknown")
+
+    def test_the_phrase_never_passes_forty_characters(self):
+        got = dashboard.activity(
+            "pytest tests/test_snapshot_long_named_fixture.py -x --tb=short -q"
+        )
+        self.assertLessEqual(len(got), dashboard.ACTIVITY_MAX)
+        self.assertTrue(got.startswith("pytest"))
+        self.assertNotIn("/", got)
+
+    def test_no_absolute_path_survives(self):
+        for doing in (
+            "pytest /tmp/x.py",
+            "run ~/work/run.sh now",
+            "edit C:/proj/main.py please",
+        ):
+            with self.subTest(doing=doing):
+                got = dashboard.activity(doing)
+                self.assertNotIn("/", got.replace(" ", ""))
+                self.assertNotIn("\\", got)
+                self.assertLessEqual(len(got), dashboard.ACTIVITY_MAX)
+
+
+class LongRunning(unittest.TestCase):
+    """The long-runner verdict over fake run histories."""
+
+    def test_short_run_under_typical_is_not_long(self):
+        typical, long = dashboard.long_running(100, [3600.0] * 12, [3600.0] * 12, 10800)
+        self.assertEqual(typical, 7200.0)
+        self.assertFalse(long)
+
+    def test_run_past_typical_is_long(self):
+        typical, long = dashboard.long_running(8000, [3600.0] * 12, [3600.0] * 12, 10800)
+        self.assertEqual(typical, 7200.0)
+        self.assertTrue(long)
+
+    def test_run_exactly_at_typical_is_not_long(self):
+        _, long = dashboard.long_running(7200.0, [3600.0] * 12, [], 10800)
+        self.assertFalse(long)
+
+    def test_the_verdict_is_the_largest_of_twice_median_p90_and_floor(self):
+        typical, _ = dashboard.long_running(10, [100.0] * 12, [], 10800)
+        self.assertEqual(typical, 1800)
+        typical, _ = dashboard.long_running(10, [2000.0] * 12, [], 10800)
+        self.assertEqual(typical, 4000.0)
+
+    def test_the_verdict_trusts_the_role_across_projects_below_ten_runs(self):
+        _, own_long = dashboard.long_running(3700, [100.0] * 5, [], 10800)
+        self.assertFalse(own_long)
+        _, wide_long = dashboard.long_running(3700, [100.0] * 5, [100.0] * 20, 10800)
+        self.assertTrue(wide_long)
+
+    def test_a_thin_project_history_still_counts_when_the_role_is_wide(self):
+        _, long = dashboard.long_running(3700, [100.0] * 5, [3600.0] * 20, 10800)
+        self.assertFalse(long)
+
+    def test_ten_runs_stay_on_the_project_and_role(self):
+        _, long = dashboard.long_running(3700, [100.0] * 10, [3600.0] * 20, 10800)
+        self.assertTrue(long)
+
+    def test_only_the_last_fifty_runs_count(self):
+        history = [100.0] * 60 + [3600.0] * 50
+        typical, _ = dashboard.long_running(10, history, [], 10800)
+        self.assertEqual(typical, 7200.0)
+
+    def test_unreadable_running_time_is_never_long_but_keeps_typical(self):
+        typical, long = dashboard.long_running(None, [100.0] * 12, [], 10800)
+        self.assertEqual(typical, 1800)
+        self.assertFalse(long)
+
+    def test_no_history_falls_back_to_eighty_percent_of_the_limit(self):
+        typical, past = dashboard.long_running(9000, [], [], 10800)
+        self.assertIsNone(typical)
+        self.assertTrue(past)
+        _, under = dashboard.long_running(8000, [], [], 10800)
+        self.assertFalse(under)
+        _, exact = dashboard.long_running(8640, [], [], 10800)
+        self.assertFalse(exact)
+
+    def test_no_history_and_no_limit_is_never_long(self):
+        for limit in (None, 0, -5, "3h"):
+            with self.subTest(limit=limit):
+                self.assertEqual(dashboard.long_running(10**9, [], [], limit), (None, False))
+
+
+class AgentsSummary(unittest.TestCase):
+    """The header counts, computed once on the server."""
+
+    def test_counts_group_live_and_stale_rows_but_skip_finished(self):
+        summary = dashboard.agents_summary(
+            [
+                {"state": "live", "role": "worker", "status": "running"},
+                {"state": "live", "role": "worker", "status": "quiet"},
+                {"state": "stale", "role": "reviewer", "status": "lost"},
+                {"state": "live", "role": "reviewer", "status": "failed"},
+                {"state": "finished", "role": "worker", "status": "ended"},
+            ]
+        )
+        self.assertEqual(
+            summary,
+            {
+                "by_role": {"worker": 2, "reviewer": 2},
+                "by_status": {"running": 1, "quiet": 1, "lost": 1, "failed": 1},
+                "long": 0,
+            },
+        )
+
+    def test_missing_roles_and_statuses_count_as_unknown(self):
+        summary = dashboard.agents_summary([{"state": "live"}])
+        self.assertEqual(
+            summary, {"by_role": {"unknown": 1}, "by_status": {"unknown": 1}, "long": 0}
+        )
+
+    def test_non_rows_and_empty_inputs_count_nothing(self):
+        self.assertEqual(dashboard.agents_summary([]), {"by_role": {}, "by_status": {}, "long": 0})
+        self.assertEqual(
+            dashboard.agents_summary(None), {"by_role": {}, "by_status": {}, "long": 0}
+        )
+        self.assertEqual(
+            dashboard.agents_summary([None, {"state": "finished"}]),
+            {"by_role": {}, "by_status": {}, "long": 0},
+        )
+
+    def test_long_counts_only_running_and_quiet_rows(self):
+        summary = dashboard.agents_summary(
+            [
+                {"state": "live", "role": "worker", "status": "running", "long": True},
+                {"state": "live", "role": "worker", "status": "quiet", "long": True},
+                {"state": "live", "role": "worker", "status": "running", "long": False},
+                {"state": "stale", "role": "worker", "status": "lost", "long": True},
+                {"state": "live", "role": "worker", "status": "failed", "long": True},
+                {"state": "finished", "role": "worker", "status": "ended", "long": True},
+                {"state": "live", "role": "worker", "long": True},
+            ]
+        )
+        self.assertEqual(summary["long"], 2)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 import inspect
 import io
+import json
 import os
 import shutil
 import stat
@@ -279,7 +280,10 @@ class ExistingCase(unittest.TestCase):
 TAIL = """# Defaults: uncomment to override.
 #
 # [admission]
+# admission.max_load_factor = 1.2  # one-minute load per cpu above this refuses fresh starts
+# admission.max_unknown_passes = 3  # consecutive passes with unreadable host load before fresh starts refuse
 # admission.repo_cap = 0  # live plus pending agents per repo (0 means none)
+# admission.reserve_for_resumes = 1  # agent slots (plus their matching resource share) never given to fresh starts: resumes and reviews may use them (0 admits like before)
 # admission.total_cap = 4  # live plus pending agents the host admits in total
 #
 # [agents]
@@ -291,7 +295,7 @@ TAIL = """# Defaults: uncomment to override.
 # [board]
 # board.add_per_pass = 20  # missing board issues added per repo per pass (default: 20; 0 or less adopts nothing)
 # board.drift_max_age_s = 600  # seconds a card may stay out of step with its issue before the doctor fails the repo
-# board.hold_label = "hold"  # label that holds a ticket for a human
+# board.hold_label = "hold"  # label that holds a ticket for the maintainer
 # board.hold_max_age_s = 1209600  # seconds a held ticket may sit unchanged before the attention rows name it
 # board.item_max_age_s = 300  # seconds before a freshness-gated read re-reads a board row live
 # board.poll_pages = 5  # board poll page cap per pass (default: small)
@@ -303,21 +307,41 @@ TAIL = """# Defaults: uncomment to override.
 # checks.takeoff = []  # takeoff gate commands, run in order in the worktree
 # checks.timeout_s = 1800  # seconds before a takeoff command is killed
 #
+# [coord]
+# coord.block_age_s = 3600  # seconds a quota or budget block may refuse starts before the wake fires
+# coord.digest_every = 21600  # seconds between coordinator digests when quiet (a wake even with no triggers)
+#
 # [disk]
 # disk.min_free_gb = 5  # free gigabytes under which the disk reads low
 # disk.min_free_pct = 10  # free-space percent under which the disk reads low
 # disk.session_retention_days = 14  # days before a finished ticket's session dir is a reclaim candidate
 #
+# [doctor]
+# doctor.worker_stalled_after_s = 1800  # seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it
+#
 # [drive]
 # drive.agent_host = ""  # display name for the host segment of minted agent ids (empty hashes the hostname)
+# drive.area_cap = 1  # workers that may run at once in one label area (1 keeps the single lane)
+# drive.area_caps = {}  # per-area worker limits by full area label, winning over drive.area_cap (for example "area:ci" = 1 while the default is 2)
 # drive.area_fail_open = false  # area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets
 # drive.area_hold_until_merged = true  # area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
+# drive.backfill.classes = "low"  # comma-separated priority classes the backfill releases (default only the low class)
+# drive.backfill.enabled = false  # release held low tickets into the release room left after the pass's proceeding rows take their slots
+# drive.backfill.max_per_day = 20  # held tickets one UTC day releases at most (0 means no daily cap)
+# drive.backfill.max_per_pass = 3  # held tickets one pass releases at most (0 releases nothing)
+# drive.backfill.min_free_slots = 1  # release room a project needs under its ceiling and the host cap before the backfill releases (free slots minus the pass's proceeding rows)
+# drive.backfill.require_green_default_branch = true  # release only when the ticket's default branch reads green
 # drive.fix_round_threshold = "normal"  # lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready
-# drive.max_starts_per_day = 50  # real starts one dispatch pass may launch per calendar day (plans never count)
+# drive.max_starts_per_day = 50  # fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes)
+# drive.no_checks_grace_s = 1200  # seconds a pull request with no check runs at all waits before the loop resumes its worker to merge the base branch (0 disables the repair)
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
-# drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
+# drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed; the no-checks repair shares what the listing leaves)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
+# drive.stage_age_s = 86400  # seconds a ticket may sit in a waiting stage with no advance before it counts as stalled
+# drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
+# drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
+# drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer
 #
 # [eligibility]
 # eligibility.milestone_first = false  # order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone
@@ -331,6 +355,8 @@ TAIL = """# Defaults: uncomment to override.
 # git.worktrees = ".worktrees/"  # worktree root, relative to the clone
 #
 # [github]
+# github.bucket_capacity = 330  # points the shared GitHub bucket holds (at least one pass's drive.rest_max_calls plus the agent reserve; smaller fails the pass at the reserve, so the pass refuses to start instead)
+# github.refill_per_min = 60  # points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error)
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
 # github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess
 #
@@ -341,11 +367,19 @@ TAIL = """# Defaults: uncomment to override.
 # hub.stale_after_s = 90  # seconds after the last heartbeat a host reads stale on the merged dashboard
 # hub.url = ""  # address of the hub, for example http://host-1:8000 (empty means single-host)
 #
+# [lanes]
+# lanes.tests = 3  # test-lane slots: commands queued per lane lock under the state dir
+# lanes.wait_s = 1800.0  # seconds a lane wait holds before the waiter exits 75
+#
 # [merge]
 # merge.auto = false  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true)
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
 #
+# [pause]
+# pause.max_age_s = 86400  # age in seconds after which a standing pause warns in doctor instead of silently blocking dispatch
+#
 # [prompts]
+# prompts.coordinator = ""  # override file for the coordinator prompt (relative to the ops root)
 # prompts.research = ""  # override file for the research prompt (relative to the ops root)
 # prompts.reviewer = ""  # override file for the reviewer prompt (relative to the ops root)
 # prompts.triage = ""  # override file for the triage prompt (relative to the ops root)
@@ -356,10 +390,14 @@ TAIL = """# Defaults: uncomment to override.
 # quota.refresh_after_s = 900  # explicit refresh age for quota readings; when unset the pass refreshes at half the strictest stale bound
 # quota.unknown_blocks = false  # an unknown provider blocks its roles instead of passing them
 #
+# [reclaim]
+# reclaim.every_s = 21600  # seconds between automatic hygiene reclaim sweeps (0 sweeps every pass; a pass still reclaims right after a ticket ends)
+# reclaim.max_paths = 25  # hygiene paths one pass reclaims at most (0 disables the sweep)
+#
 # [registry]
 # registry.count_toward_cap = true  # live registered ticket workers take cap slots
 # registry.gone_s = 3600  # seconds without a heartbeat before an agent is dropped
-# registry.stale_s = 600  # seconds without a heartbeat before an agent reads stale
+# registry.stale_s = 600  # seconds without a heartbeat before an idle agent reads stale (a live unit busy with a command reads live)
 #
 # [resources]
 # resources.gone_s = 600  # seconds a foreign claim counts against the pool
@@ -377,8 +415,12 @@ TAIL = """# Defaults: uncomment to override.
 # serve.max_streams = 20  # concurrent stream connections before the server sheds with 503
 # serve.origins = []  # dashboard origins allowed cross-origin (exact match, never *)
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
-# serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
+# serve.snapshot_ttl_s = 2  # seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is
 # serve.tail_max = 200  # maximum activity lines one tail read returns
+#
+# [starvation]
+# starvation.passes = 3  # consecutive pressuring passes before the watchdog calls the fleet starved (a pass pressures while startable work waits and the live count stays below the smaller of the cap and the waiting count)
+# starvation.renotify = 7200  # seconds between starvation notifications while one episode stays active
 #
 # [sync]
 # sync.audit_per_pass = 5  # rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)
@@ -477,7 +519,10 @@ commits.conventional = false
 # Defaults: uncomment to override.
 #
 # [admission]
+# admission.max_load_factor = 1.2  # one-minute load per cpu above this refuses fresh starts
+# admission.max_unknown_passes = 3  # consecutive passes with unreadable host load before fresh starts refuse
 # admission.repo_cap = 0  # live plus pending agents per repo (0 means none)
+# admission.reserve_for_resumes = 1  # agent slots (plus their matching resource share) never given to fresh starts: resumes and reviews may use them (0 admits like before)
 # admission.total_cap = 4  # live plus pending agents the host admits in total
 #
 # [agents]
@@ -488,7 +533,7 @@ commits.conventional = false
 # [board]
 # board.add_per_pass = 20  # missing board issues added per repo per pass (default: 20; 0 or less adopts nothing)
 # board.drift_max_age_s = 600  # seconds a card may stay out of step with its issue before the doctor fails the repo
-# board.hold_label = "hold"  # label that holds a ticket for a human
+# board.hold_label = "hold"  # label that holds a ticket for the maintainer
 # board.hold_max_age_s = 1209600  # seconds a held ticket may sit unchanged before the attention rows name it
 # board.item_max_age_s = 300  # seconds before a freshness-gated read re-reads a board row live
 # board.poll_pages = 5  # board poll page cap per pass (default: small)
@@ -500,21 +545,41 @@ commits.conventional = false
 # checks.takeoff = []  # takeoff gate commands, run in order in the worktree
 # checks.timeout_s = 1800  # seconds before a takeoff command is killed
 #
+# [coord]
+# coord.block_age_s = 3600  # seconds a quota or budget block may refuse starts before the wake fires
+# coord.digest_every = 21600  # seconds between coordinator digests when quiet (a wake even with no triggers)
+#
 # [disk]
 # disk.min_free_gb = 5  # free gigabytes under which the disk reads low
 # disk.min_free_pct = 10  # free-space percent under which the disk reads low
 # disk.session_retention_days = 14  # days before a finished ticket's session dir is a reclaim candidate
 #
+# [doctor]
+# doctor.worker_stalled_after_s = 1800  # seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it
+#
 # [drive]
 # drive.agent_host = ""  # display name for the host segment of minted agent ids (empty hashes the hostname)
+# drive.area_cap = 1  # workers that may run at once in one label area (1 keeps the single lane)
+# drive.area_caps = {}  # per-area worker limits by full area label, winning over drive.area_cap (for example "area:ci" = 1 while the default is 2)
 # drive.area_fail_open = false  # area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets
 # drive.area_hold_until_merged = true  # area lock holds through the merge window: an open linked pull on another ticket keeps overlapping areas locked
 # drive.area_prefix = ""  # label prefix naming ticket areas for the area lock (empty means off; for example "area:")
+# drive.backfill.classes = "low"  # comma-separated priority classes the backfill releases (default only the low class)
+# drive.backfill.enabled = false  # release held low tickets into the release room left after the pass's proceeding rows take their slots
+# drive.backfill.max_per_day = 20  # held tickets one UTC day releases at most (0 means no daily cap)
+# drive.backfill.max_per_pass = 3  # held tickets one pass releases at most (0 releases nothing)
+# drive.backfill.min_free_slots = 1  # release room a project needs under its ceiling and the host cap before the backfill releases (free slots minus the pass's proceeding rows)
+# drive.backfill.require_green_default_branch = true  # release only when the ticket's default branch reads green
 # drive.fix_round_threshold = "normal"  # lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready
-# drive.max_starts_per_day = 50  # real starts one dispatch pass may launch per calendar day (plans never count)
+# drive.max_starts_per_day = 50  # fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes)
+# drive.no_checks_grace_s = 1200  # seconds a pull request with no check runs at all waits before the loop resumes its worker to merge the base branch (0 disables the repair)
 # drive.period = "5min"  # systemd timespan the installed timer waits after one pass ends before it starts the next
-# drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed)
+# drive.pulls_max_calls = 20  # max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed; the no-checks repair shares what the listing leaves)
 # drive.rest_max_calls = 300  # max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass)
+# drive.stage_age_s = 86400  # seconds a ticket may sit in a waiting stage with no advance before it counts as stalled
+# drive.sync_order = 0  # this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order)
+# drive.worker_resume_backoff_s = 600  # seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead)
+# drive.worker_resume_max = 3  # max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer
 #
 # [eligibility]
 # eligibility.milestone_first = false  # order one project's start requests by milestone first (earliest due date, then version title, unmilestoned and closed-milestone last) instead of by priority alone
@@ -527,6 +592,8 @@ commits.conventional = false
 # git.worktrees = ".worktrees/"  # worktree root, relative to the clone
 #
 # [github]
+# github.bucket_capacity = 330  # points the shared GitHub bucket holds (at least one pass's drive.rest_max_calls plus the agent reserve; smaller fails the pass at the reserve, so the pass refuses to start instead)
+# github.refill_per_min = 60  # points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error)
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
 # github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess
 #
@@ -537,11 +604,19 @@ commits.conventional = false
 # hub.stale_after_s = 90  # seconds after the last heartbeat a host reads stale on the merged dashboard
 # hub.url = ""  # address of the hub, for example http://host-1:8000 (empty means single-host)
 #
+# [lanes]
+# lanes.tests = 3  # test-lane slots: commands queued per lane lock under the state dir
+# lanes.wait_s = 1800.0  # seconds a lane wait holds before the waiter exits 75
+#
 # [merge]
 # merge.auto = false  # the drive pass merges a pull request that meets every readiness criterion; false only reports readiness, never merges (opt in per project by setting merge.auto = true)
 # merge.method = "squash"  # how korapy merge lands a PR: a squash, or a merge commit
 #
+# [pause]
+# pause.max_age_s = 86400  # age in seconds after which a standing pause warns in doctor instead of silently blocking dispatch
+#
 # [prompts]
+# prompts.coordinator = ""  # override file for the coordinator prompt (relative to the ops root)
 # prompts.research = ""  # override file for the research prompt (relative to the ops root)
 # prompts.reviewer = ""  # override file for the reviewer prompt (relative to the ops root)
 # prompts.triage = ""  # override file for the triage prompt (relative to the ops root)
@@ -552,10 +627,14 @@ commits.conventional = false
 # quota.refresh_after_s = 900  # explicit refresh age for quota readings; when unset the pass refreshes at half the strictest stale bound
 # quota.unknown_blocks = false  # an unknown provider blocks its roles instead of passing them
 #
+# [reclaim]
+# reclaim.every_s = 21600  # seconds between automatic hygiene reclaim sweeps (0 sweeps every pass; a pass still reclaims right after a ticket ends)
+# reclaim.max_paths = 25  # hygiene paths one pass reclaims at most (0 disables the sweep)
+#
 # [registry]
 # registry.count_toward_cap = true  # live registered ticket workers take cap slots
 # registry.gone_s = 3600  # seconds without a heartbeat before an agent is dropped
-# registry.stale_s = 600  # seconds without a heartbeat before an agent reads stale
+# registry.stale_s = 600  # seconds without a heartbeat before an idle agent reads stale (a live unit busy with a command reads live)
 #
 # [resources]
 # resources.gone_s = 600  # seconds a foreign claim counts against the pool
@@ -573,8 +652,12 @@ commits.conventional = false
 # serve.max_streams = 20  # concurrent stream connections before the server sheds with 503
 # serve.origins = []  # dashboard origins allowed cross-origin (exact match, never *)
 # serve.port = 8420  # port to bind (default 8420, a fixed unprivileged port with no common clash; 0 picks a free port for a second or throwaway instance)
-# serve.snapshot_ttl_s = 2  # seconds one built snapshot is shared between requests
+# serve.snapshot_ttl_s = 2  # seconds between background snapshot rebuilds; every request serves the last good build instantly and says how old it is
 # serve.tail_max = 200  # maximum activity lines one tail read returns
+#
+# [starvation]
+# starvation.passes = 3  # consecutive pressuring passes before the watchdog calls the fleet starved (a pass pressures while startable work waits and the live count stays below the smaller of the cap and the waiting count)
+# starvation.renotify = 7200  # seconds between starvation notifications while one episode stays active
 #
 # [sync]
 # sync.audit_per_pass = 5  # rolling audit rows re-read per repo per pass (default: 5; 0 or less disables the rolling audit)
@@ -917,7 +1000,7 @@ class FlagsCase(Fixture):
                     self.assertIn(f"{leaf} = ", rendered)
                 else:
                     setting = settings.REGISTRY[key]
-                    self.assertIn(f"# {key} = {init._toml(setting.default)}", rendered)
+                    self.assertIn(f"# {key} = {json.dumps(setting.default)}", rendered)
 
 
 class ErrorsCase(Fixture):

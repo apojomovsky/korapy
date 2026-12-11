@@ -295,9 +295,11 @@ def add_host(conn: sqlite3.Connection, host_id: str) -> str:
     return token
 
 
-def verify_token(conn: sqlite3.Connection, presented: str | None) -> str | None:
+def verify_token(conn: sqlite3.Connection, presented: object) -> str | None:
     """The host id for a presented token, or None. Constant-time compare."""
-    if not presented or not isinstance(presented, str):
+    # `object` on purpose: misuse reads as no token (fail closed), never a
+    # bare `TypeError`, and the guard below stays a live check, not a dead one.
+    if not isinstance(presented, str) or not presented:
         return None
     rows = conn.execute("SELECT host_id, token_salt, token_hash FROM hosts").fetchall()
     for host_id, salt, digest in rows:
@@ -842,8 +844,8 @@ def register_host(
     an implicit mint. Returns the current membership epoch so the
     host learns it on every contact. One transaction.
     """
-    name = _check_address(host_id) if isinstance(host_id, str) else host_id
-    if not isinstance(name, str) or not name:
+    name = _check_address(host_id)
+    if not name:
         raise HubError(f"hub host_id {host_id!r} must be a non-empty string")
     updates = ["last_seen=?"]
     values: list[Any] = [now]
@@ -1664,7 +1666,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def do_PUT(self) -> None:
+    def _method_not_allowed(self) -> None:
         if self._denied_host():
             return
         if self._refuse_old_major():
@@ -1672,37 +1674,18 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self._close_on_unread_body()
         self._send(405, {"error": "hub v1 takes GET and POST only"})
 
-    def do_DELETE(self) -> None:
-        if self._denied_host():
-            return
-        if self._refuse_old_major():
-            return
-        self._close_on_unread_body()
-        self._send(405, {"error": "hub v1 takes GET and POST only"})
+    do_PUT = _method_not_allowed
+    do_DELETE = _method_not_allowed
+    do_PATCH = _method_not_allowed
+    do_HEAD = _method_not_allowed
+    do_OPTIONS = _method_not_allowed
 
-    def do_PATCH(self) -> None:
-        if self._denied_host():
-            return
-        if self._refuse_old_major():
-            return
-        self._close_on_unread_body()
-        self._send(405, {"error": "hub v1 takes GET and POST only"})
-
-    def do_HEAD(self) -> None:
-        if self._denied_host():
-            return
-        if self._refuse_old_major():
-            return
-        self._close_on_unread_body()
-        self._send(405, {"error": "hub v1 takes GET and POST only"})
-
-    def do_OPTIONS(self) -> None:
-        if self._denied_host():
-            return
-        if self._refuse_old_major():
-            return
-        self._close_on_unread_body()
-        self._send(405, {"error": "hub v1 takes GET and POST only"})
+    def __getattr__(self, name: str):
+        # Any other `do_*` method answers 405: v1 registers GET and POST only.
+        # Scoped to `do_` so only method handlers resolve this way.
+        if name.startswith("do_"):
+            return self._method_not_allowed
+        raise AttributeError(name)
 
 
 class HubClient:
@@ -1805,7 +1788,8 @@ class HubClient:
             raise HubUnreachable(f"hub at {self.url} answered 500: store unavailable")
         decoded = self._decode(payload)
         if status == 409:
-            holder = decoded.get("holder") if isinstance(decoded, dict) else None
+            # `_decode` raises on a non-object answer, so this is a dict.
+            holder = decoded.get("holder")
             if (
                 not isinstance(holder, dict)
                 or not isinstance(holder.get("agent"), str)
@@ -1895,21 +1879,40 @@ class HubClient:
         rows, _ = self.claims_with_now()
         return rows
 
-    def heartbeat(self, renewals: list[dict[str, Any]]) -> dict[str, Any]:
+    def heartbeat(
+        self,
+        renewals: list[dict[str, Any]],
+        *,
+        snapshot: dict[str, Any] | None = None,
+        address: str | None = None,
+        capacity: dict[str, Any] | None = None,
+        constraints: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """One beat: renew every held claim beside an optional snapshot.
 
         Posts ``renewals`` (one ``renewal_entry`` per held claim) and
         returns the decoded hub reply: the membership epoch, the hub
         clock under ``now``, and one granted-or-refused answer per
-        entry. A refused entry never raises here: the caller fences
-        only a refusal naming a live other holder and keeps the rest
-        for the pass, exactly like the reconnect rule. A 500 or a
-        dropped connection is ``HubUnreachable`` (exit 3, retry
-        later), like every other ``HubClient`` call.
+        entry. Only keys the caller passes travel: omitted address,
+        capacity and constraints leave the hub's stored columns
+        untouched, so a renewals-only beat never wipes them. A refused
+        entry never raises here: the caller fences only a refusal
+        naming a live other holder and keeps the rest for the pass,
+        exactly like the reconnect rule. A 500 or a dropped connection
+        is ``HubUnreachable`` (exit 3, retry later), like every other
+        ``HubClient`` call. The one heartbeat seam: no other client
+        posts this route.
         """
-        status, payload = self._request(
-            "POST", HEARTBEAT_PATH, {"host_id": self.host_id, "renewals": list(renewals)}
-        )
+        body: dict[str, Any] = {"host_id": self.host_id, "renewals": list(renewals)}
+        if snapshot is not None:
+            body["snapshot"] = snapshot
+        if address is not None:
+            body["address"] = address
+        if capacity is not None:
+            body["capacity"] = capacity
+        if constraints is not None:
+            body["constraints"] = constraints
+        status, payload = self._request("POST", HEARTBEAT_PATH, body)
         decoded = self._checked("the heartbeat", "", 0, status, payload)
         if not isinstance(decoded.get("renewals"), list):
             raise HubError(f"hub at {self.url} answered the heartbeat without renewals")
@@ -1952,9 +1955,10 @@ def _post_json(
 ) -> dict[str, Any]:
     """POST one JSON body to the hub and return the decoded reply.
 
-    Only the register and heartbeat clients (``push_register``,
-    ``push_heartbeat``) use this helper: claim proposals handle
-    their own 409 answers, so the mapping here is not for them. A
+    Only the register client (``push_register``) uses this helper:
+    claim proposals handle their own 409 answers, and heartbeats go
+    through ``HubClient.heartbeat``, so the mapping here is not for
+    them. A
     ``200`` with a JSON object body is returned decoded, after its
     version exchange passes ``check_version``: an older hub major,
     or a reply with no versions at all, is ``HubVersionError``
@@ -2024,37 +2028,3 @@ def push_register(
         },
         timeout=timeout,
     )
-
-
-def push_heartbeat(
-    url: str,
-    token: str,
-    host_id: str,
-    *,
-    renewals: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
-    snapshot: dict[str, Any] | None = None,
-    address: str | None = None,
-    capacity: dict[str, Any] | None = None,
-    constraints: dict[str, Any] | None = None,
-    timeout: float = 10,
-) -> dict[str, Any]:
-    """One call per heartbeat interval: renewals beside the snapshot.
-
-    Only keys the caller passes travel: omitted address, capacity
-    and constraints leave the hub's stored columns untouched, so a
-    renewals-only heartbeat never wipes them. Returns the hub reply:
-    the membership epoch plus one granted-or-refused answer per
-    renewal entry. A refused renewal (``ok`` false) never raises
-    here: the caller stops the ticket's units and drops its local
-    claim, exactly like the reconnect rule.
-    """
-    payload: dict[str, Any] = {"host_id": host_id, "renewals": list(renewals)}
-    if snapshot is not None:
-        payload["snapshot"] = snapshot
-    if address is not None:
-        payload["address"] = address
-    if capacity is not None:
-        payload["capacity"] = capacity
-    if constraints is not None:
-        payload["constraints"] = constraints
-    return _post_json(url, HEARTBEAT_PATH, token, payload, timeout=timeout)

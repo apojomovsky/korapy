@@ -29,7 +29,7 @@ why a person misreads it.
 
 | # | Screen | What it shows | Why it misleads |
 | --- | --- | --- | --- |
-| C1 | Overview, "Needs you" band | On the live host the band, in its loudest yellow, holds one line: "the attention state could not be read". The cause is a configuration error (the attention section is built for one project and the server has none). | The loudest box on the screen carries a server fault, not a human task. A person reads "something needs me" and finds nothing to do. Errors and needs-you items share one channel. |
+| C1 | Overview, "Needs you" band | On the live host the band, in its loudest yellow, holds one line: "the attention state could not be read". The cause is a configuration error (the attention section is built for one project and the server has none). | The loudest box on the screen carries a server fault, not a maintainer task. A person reads "something needs me" and finds nothing to do. Errors and needs-you items share one channel. |
 | C2 | Overview, strip versus cards | The strip says "Loop running, last pass 4m ago"; the Dispatch loop card says "running: a pass holds the lock" and "Last result: not recorded yet"; the Plan card says "3 slots free, start next pass"; Capacity says "Agents running 1 of 8 allowed". Four places, four phrasings of one fact. | Each panel tells a fragment; none tells the story ("the loop is fine, it will start 3 more in 31 s"). The reader has to join them. |
 | C3 | Overview, CPU and Disk cards | CPU: "0.89 per core", bar at 89% labelled "89%, low" in amber. Disk: "29.9 GB free", bar at 82% labelled "82%, low". | "low" means "low headroom" but reads as "low usage". 89% of what? The bar is load per core, not CPU busy. The amber colour says warning while the word says low. |
 | C4 | Overview, agents table, state column | One column mixes liveness ("stalled", "stale") with work kind ("review", "working", "testing"). The agent detail heading reads "repo-a#41 stale" and the body "stale/stalled". | Two state machines in one pill. "review" in green looks like a ticket stage; it is a guess from the activity text. "stale" and "stalled" differ by two letters and mean different things. |
@@ -55,9 +55,9 @@ asserts that the UI's word table and the server's enums match.
 | **stage** | Where a ticket is in the pipeline, one of the seven stages below. Derived by the server from evidence, never copied from the board's Status column. | new `tickets[].stage` (gap G1) |
 | **agent** | One runtime process working on one ticket in one role. "worker" and "reviewer" are roles of an agent, never synonyms for it. "claimed" is not shown as a word: a claim is evidence behind a stage. | `agents[]` |
 | **role** | `worker` (writes the change, or the fixes of a round) or `reviewer` (reviews a round). Never blank: a missing role is a data gap, shown as "role not recorded". | `agents[].role` (gap G4) |
-| **status** (of an agent) | `running` (output within the quiet threshold), `quiet` (running, no output for N min), `lost` (process gone, no exit recorded), `failed` (exited with an error or timed out), `ended` (exited cleanly). Five words, each with its own glyph. | `agents[].state` plus `derived` |
+| **status** (of an agent) | `running` (output within the quiet threshold), `quiet` (running, no output for N min), `lost` (process gone, no exit recorded), `failed` (exited with an error or timed out), `ended` (exited cleanly). Five words, each with its own glyph. | `agents[].status`, decided on the server |
 | **activity** | The one-line "what it is doing now" text of an agent. | `agents[].doing` |
-| **needs you** | Something only the human can resolve, with one sentence of what to do. Never a server error, never information. | new `needs_you` section (gap G2) |
+| **needs you** | Something only the maintainer can resolve, with one sentence of what to do. Never a server error, never information. | new `needs_you` section (gap G2) |
 | **blocked** | A ticket that waits on another ticket (`blocked by #N`). Only tickets are blocked. | `Depends on` lines (gap G1) |
 | **waiting** | A ticket the loop would start but a limit said no (slots, allowance, GitHub budget, day starts, area lock). Always names the limit. | `plan.waits`, `drive.waits` |
 | **held** | Stopped on purpose by a person: a hold label on a ticket, a pause or freeze of the loop. Always names who set it, when and why if recorded. | `drive.paused`, `drive.frozen`, hold labels (gap G6) |
@@ -151,7 +151,9 @@ and silent most of the time. Running now lists agents that are
 running, quiet, lost or failed; ended agents fold into one line.
 Server errors (a section that failed to build) never enter Needs you;
 they show as a thin grey "data problem" line under the verdict naming
-the section and the fix, and in Limits.
+the section and the fix, and in Limits. When any input section errored,
+the verdict says so: it names the errored sections and reads as
+partial ("verdict partial"), never "fine" over partial data.
 
 ### Home, phone (390 px)
 
@@ -188,9 +190,10 @@ over the current view, with a back button, the facts block (doing,
 stage, running for and last output, model, runtime and profile,
 project), three buttons (pause peek, open ticket, copy link) and the
 peek pane filling the rest of the screen. Peek is `GET /v1/peek`
-(50 lines, 32 KiB, already bounded) polled every 3 s while the pane
-is open and visible, never otherwise; a missing session says so in
-words. Deep link: `#/a/<agent-id>`; on a cold load an unknown id says
+(the newest 40 entries, an entry-reaching read bounded at 1 MiB)
+polled every 3 s while the pane is open and visible, never
+otherwise; a missing session says so in words. Deep link: `#/a/<agent-id>`; on a cold
+load an unknown id says
 "this agent is no longer listed" and links its ticket if known.
 
 ```
@@ -292,7 +295,8 @@ of the time).
 - **Deep links** (hash routes, as doc 12): `#/`, `#/tickets`,
   `#/tickets?project=proj-a`, `#/t/42`, `#/t/repo-a/42`,
   `#/a/<agent-id>`, `#/limits`, `#/log`. Unknown routes land on Home
-  with a notice.
+  with a notice. An unqualified `#/t/<n>` that matches tickets in
+  several repos lists them instead of guessing, as the palette does.
 - **Freshness.** The top bar shows "data as of HH:MM:SS, N s old",
   computed from the snapshot's own `now`, never the browser clock; all
   ages on the page use the same `now`. When a poll fails the line
@@ -308,15 +312,18 @@ rest all at one weight, status as small coloured text, and no depth.
 This section is the visual pass over the approved structure. Nothing
 in sections 2 and 3 changed except the presentation.
 
-The system ships as three production files under
+The system ships as three production style and theme files under
 `docs/assets/ui-redesign/`, which ticket T1 copies into
-`src/korapy/web/next/` unchanged:
+`src/korapy/web/next/` unchanged, plus the word table `words.js`,
+which T1 authors in `src/korapy/web/next/` from section 2 (it is not
+a docs copy, so no mockup loads it):
 
 | File | What it holds |
 | --- | --- |
 | `tokens.css` | Every colour, size, space, radius, shadow and duration, as custom properties, once per theme, with a comment per group. |
 | `components.css` | Every component, reading only the tokens. State comes from attributes set as data (`data-status`, `data-tone`, `aria-selected`, `aria-pressed`, `aria-current`, `aria-busy`), never from style attributes. |
 | `theme.js` | The three-state theme toggle and the early, flash-free application of the stored theme. |
+| `words.js` | The one table of UI words from section 2 (stages, agent statuses, needs-you kinds); the section 7 source-discipline test parses it against the Python enums. |
 
 `contrast.py` (standard library) checks the colour pairs of
 `tokens.css` against WCAG AA; `sheet.css` lays out the component
@@ -549,6 +556,10 @@ data the redesign proposes; section 6):
 | `agent.html` | the agent pane at full width with the running list beside it; on phones the full-screen sheet | `agent-desktop-*.png`, `agent-phone-*.png` |
 | `components.html` | every component, light and dark side by side | `components-desktop.png` |
 
+Log has no dedicated page mockup: its filters, entries and shipped
+card are all catalogued components, so `components.html` plus the
+`qa-log-*.png` screenshots are its baseline.
+
 To open them, serve the folder (some browsers restrict `file://`
 pages under hidden directories):
 `uv run python -m http.server 8000 --bind 127.0.0.1 --directory docs/assets/ui-redesign`,
@@ -558,6 +569,12 @@ then open `http://127.0.0.1:8000/home.html`. Use the toggle, or add
 --screenshot=home-desktop-dark.png "http://127.0.0.1:8000/home.html?theme=dark"`
 (390x844 for the phone). Check colours with
 `uv run python docs/assets/ui-redesign/contrast.py`.
+
+Chromium is not a korapy host dependency (it is in neither
+`src/korapy/system_deps.toml` nor the install guide): the committed
+screenshots are one-off baselines, and redoing one needs a locally
+installed chromium on a best-effort basis (for example the distro
+package).
 
 ## 6. Data gaps
 
@@ -571,12 +588,14 @@ tickets can test against it.
 | Gap | Needed for | Today | Smallest addition |
 | --- | --- | --- | --- |
 | G1 stage per ticket | Tickets view, pipeline summary, the stage line in the agent pane | Board rows carry `state`, `status` (the board column) and `claim`; agents carry `derived`, a guess from activity text. No stage, no round, no blocker. | A `tickets` snapshot section per project: `{repo, number, title, project, stage, round, blocked_by[], pull, since, wait, board_status, board_matches}` for open tickets plus merged-today, derived by one pure function over board rows, claims, review records and `Depends on` lines. |
-| G2 needs-you list and verdict | Home Needs you block, verdict line | `attention` is built for one project (live: `"error": "no project"`), mixes doctor rows in, and has no stuck, lost-agent or failed-CI kinds. | A `needs_you` section across every registered project: `{kind, ref, title, why, do, since, link}` with kinds `decision`, `agent-lost`, `agent-failed`, `stuck`, `ci-failed`, `limit-blocked`, `doctor`; plus `verdict` (counts and the one sentence). Server errors stay in their section's `{"error"}` body, never here. |
+| G2 needs-you list and verdict | Home Needs you block, verdict line | `attention` is built for one project (live: `"error": "no project"`), mixes doctor rows in, and has no stuck, lost-agent or failed-CI kinds. | A `needs_you` section across every registered project: `{kind, ref, title, why, do, since, link}` with kinds `decision`, `agent-lost`, `agent-failed`, `stuck`, `ci-failed`, `limit-blocked`, `doctor`; plus `verdict` (counts and the one sentence; the partial-data rule is in section 3). Server errors stay in their section's `{"error"}` body, never here. |
 | G3 GitHub request budget | Limits view, home limits line | No section: the pacer's knowledge of the budget is not exported. | A `github` section from the last recorded rate-limit reading of the one `gh` seam: `{buckets: {rest, graphql}: {remaining, limit, resets_at}, read_at, pacing}`. No new GitHub call; the reading is recorded where the seam already sees the headers. |
 | G4 agent facts | Running now model column, role, ticket title | `model` is null on most live rows; `role` is null for reviewers launched by some paths; no ticket title. | Fill `model` and `role` at launch in the registry entry (the launcher knows both), and add `title` to agent rows from the board store. |
 | G5 focus | Focus band | Does not exist; the focus feature is being designed. | A `focus` section per project: `{ticket, chain: [{number, stage}], merged, total}`. The UI hides the band until the section exists. |
 | G6 holds | Held and paused card | `drive.paused` and `drive.frozen` exist; hold labels and area locks are not in the snapshot. | A `holds` section: `{loop: {paused, frozen, reason, since}, tickets: [{ref, by, since, reason}], area_locks: [{area, holder}]}`. |
 | G7 recent activity across projects | Shipped recently, Log view | `GET /v1/journal` and `/v1/events` need one `?project=`; there is no merged feed. | `GET /v1/activity?since=&limit=`: journal and resolved events of every registered project, newest first, each tagged with its project, plus a `shipped` list (merged tickets with rounds). |
+
+During the `/next` coexistence `agents[].derived` stays for its existing snapshot readers and no ticket here removes it; the new UI reads `tickets[].stage` for stage and `agents[].status` for liveness, never `derived` for stage.
 
 Not a data gap but a client fix: ages must use the snapshot `now`
 (C8). Stuck thresholds ("usual under 2 h") start as one constant per
@@ -610,8 +629,13 @@ today. The JavaScript formats and places text; it holds no decision.
   Python enums for stages, statuses and needs-you kinds (one fact, one
   place).
 - **Smoke checklist** per view ticket: render over the fixture with
-  `korapy serve --snapshot-file`, screenshot desktop, phone and dark,
-  attach to the PR. No live GitHub, no live host.
+  `korapy serve --snapshot-file`, screenshot desktop, phone and dark
+  against its section 5 baseline, attach to the PR. No live GitHub,
+  no live host.
+- **Contrast test** (`tests/test_web_next.py`):
+  `test_contrast_over_shipped_tokens_meets_wcag_aa` asserts every
+  colour pair in `contrast.py` `PAIRS` meets WCAG AA in both themes;
+  `contrast.py` computes, the test gates.
 
 ## 8. Migration plan
 
@@ -629,8 +653,8 @@ One UI at a time, per the cutover rule.
 3. **Delete the old code in the same PR as the switch.** The old
    `index.html`, `app.js`, `views.js`, `app.css` and their tests go;
    `/next` stays one release as a redirect-free alias (it simply
-   serves the same files) and is removed by the next ticket that
-   touches the asset table. No two UIs after the switch.
+   serves the same files); the alias-removal follow-up (#1383)
+   owns removing it. No two UIs after the switch.
 
 Doc 12 stays as the record of the stack, serving and auth decisions;
 its sections 2 and 9 are marked superseded by this doc in the switch
@@ -657,8 +681,12 @@ and are useful to the TUI and the CLI as well.
 | T11 (#853) | `feat(web): limits view with so-what sentences` | T1, T4, T6 | 3 Limits |
 | T12 (#854) | `feat(web): log view across projects` | T1, T7 | 3 Log |
 | T13 (#855) | `feat(web): keys, go-to palette and phone polish` | T8, T9, T10, T11 | 3 Interaction, 4 |
-| T15 (#861) | `feat(web): visual QA pass against the mockups` | T8 to T12 | 4, 5 |
-| T14 (#856) | `feat(web): switch to the new UI and delete the old one` | T8 to T13, T15 | 8 |
+| T14 (#861) | `feat(web): visual QA pass against the mockups` | T8 to T12 | 4, 5 |
+| T15 (#856) | `feat(web): switch to the new UI and delete the old one` | T8 to T14 | 8 |
+
+T14 is the visual QA pass (#861) and T15 is the switch (#856): #875
+renumbered the two rows into dependency order, so the switch depends
+on the QA pass.
 
 The focus band (G5) has no ticket here: it waits for the focus
 feature's own design, and T10 leaves the band hidden until a `focus`

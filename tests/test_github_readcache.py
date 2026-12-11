@@ -494,6 +494,8 @@ class PrStateCache(CacheBase):
             "non-string checks_state": {"checks_state": 123},
             "missing checks_pending": {"checks_pending": None},
             "missing body": {"body": None},
+            "missing opened_at": {"opened_at": None},
+            "non-number opened_at": {"opened_at": "yesterday"},
         }
         for name, mutation in mutations.items():
             with self.subTest(entry=name):
@@ -509,6 +511,14 @@ class PrStateCache(CacheBase):
                 code, out, _ = run_pr_state(REPO, NUMBER, forge=forge, cache=cache)
                 self.assertEqual((code, out), (0, "open\n"))
                 self.assertIn(("pull_request", REPO, NUMBER), forge.calls)
+
+    def test_opened_at_round_trips_through_the_cache(self):
+        payload = githubcli._pr_to_payload(make_pr()._replace(opened_at=1700000000.0))
+        self.assertEqual(payload["opened_at"], 1700000000.0)
+        back = githubcli._pr_from_payload(REPO, NUMBER, payload)
+        self.assertIsNotNone(back)
+        assert back is not None
+        self.assertEqual(back.opened_at, 1700000000.0)
 
 
 class LabelsCache(CacheBase):
@@ -683,6 +693,38 @@ class PrMergeInvalidation(CacheBase):
         self.assertIsNotNone(self.cache.get_pr(LOGIN, REPO, OTHER_NUMBER))
         self.assertIsNotNone(self.cache.get_labels(LOGIN, REPO, NUMBER))
 
+    def test_a_merge_drops_other_login_tenants_too(self):
+        """One merge clears the key under every login tenant: two
+        accounts never share an entry, but one write clears both so
+        no tenant reads stale."""
+        forge = FakeForge(make_pr())
+        code, _, _ = run_pr_state(REPO, NUMBER, forge=forge, cache=self.cache)
+        self.assertEqual(code, 0)
+        other_path = readcache.pr_path(self.tmp, OTHER_LOGIN, REPO, NUMBER)
+        os.makedirs(os.path.dirname(other_path), exist_ok=True)
+        with open(other_path, "w", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "fetched_at": self.clock.now(),
+                        "ttl_s": 60,
+                        "payload": {"number": NUMBER},
+                    }
+                )
+            )
+        code, _, _ = run_pr_merge(
+            REPO,
+            NUMBER,
+            head=HEAD,
+            method="squash",
+            forge=forge,
+            locker=FakeLock(),
+            cache=self.cache,
+        )
+        self.assertEqual(code, 0)
+        self.assertIsNone(self.cache.get_pr(LOGIN, REPO, NUMBER))
+        self.assertIsNone(self.cache.get_pr(OTHER_LOGIN, REPO, NUMBER))
+
     def test_a_refused_merge_keeps_its_key(self):
         forge = FakeForge(make_pr())
         code, _, _ = run_pr_state(REPO, NUMBER, forge=forge, cache=self.cache)
@@ -727,6 +769,20 @@ class SymlinkContainment(CacheBase):
         os.symlink(os.path.join(outside), link)
         self.cache.invalidate_labels(REPO, NUMBER)
         self.assertTrue(os.path.exists(os.path.join(outside, "acme", "app", "labels-7.json")))
+
+    def test_invalidation_survives_a_non_normal_root(self):
+        """A root with a trailing dot still invalidates: the containment
+        check normalizes before comparing, so it proves containment
+        instead of tripping on the root's own spelling."""
+        cache = readcache.ReadCache(
+            self.tmp + os.sep + ".", now=self.clock.now, token_hash=TOKEN_HASH
+        )
+        forge = FakeForge(make_pr())
+        code, _, _ = run_pr_state(REPO, NUMBER, forge=forge, cache=cache)
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(cache.get_pr(LOGIN, REPO, NUMBER))
+        cache.invalidate_pr(REPO, NUMBER)
+        self.assertIsNone(cache.get_pr(LOGIN, REPO, NUMBER))
 
 
 class RateLimitCache(CacheBase):
@@ -815,6 +871,74 @@ class RateLimitCache(CacheBase):
                 self.assertIn("unusable login", err)
         self.assertEqual(calls, [])
 
+    def test_a_misshaped_entry_reads_as_a_miss(self):
+        """A hand-edited or bit-rotted rate-limit entry is a miss, never
+        an unknown rendering: the caller then reads live."""
+        path = readcache.rate_limit_path(self.tmp, LOGIN)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        for payload in (
+            {"core": "garbage"},
+            {"core": {"remaining": "lots", "reset": "soon"}},
+            {"core": {"remaining": True, "reset": 1700000600.0}},
+            {"graphql": {"remaining": 99, "reset": True}},
+            {},
+            {"bogus": 1},
+        ):
+            with self.subTest(payload=payload):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps(
+                            {
+                                "fetched_at": self.clock.now(),
+                                "ttl_s": readcache.RATE_LIMIT_TTL_S,
+                                "payload": payload,
+                            }
+                        )
+                    )
+                self.assertIsNone(self.cache.get_rate_limit(LOGIN))
+
+    def test_a_well_shaped_entry_still_hits(self):
+        """A live-shaped entry, including provider unknowns read as None,
+        stays a hit: validation rejects rot, never fresh readings."""
+        for payload in (
+            self.payload(),
+            {
+                "core": {"remaining": None, "reset": None},
+                "graphql": {"remaining": 99, "reset": 1700000900.0},
+            },
+            {"graphql": {"remaining": 99, "reset": 1700000900.0}},
+        ):
+            with self.subTest(payload=payload):
+                self.cache.put_rate_limit(LOGIN, payload)
+                self.assertEqual(self.cache.get_rate_limit(LOGIN), payload)
+
+    def test_a_bit_rotted_entry_costs_one_live_re_read(self):
+        """The failing scenario: a bit-rotted rate_limit.json costs one
+        live re-read, never an unknown rendering until TTL expiry."""
+        path = readcache.rate_limit_path(self.tmp, LOGIN)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "fetched_at": self.clock.now(),
+                        "ttl_s": readcache.RATE_LIMIT_TTL_S,
+                        "payload": {"core": "garbage"},
+                    }
+                )
+            )
+        calls = []
+        forge = FakeForge()
+
+        def reader():
+            calls.append(1)
+            return self.payload()
+
+        code, out, _ = self.read(reader, self.cache, forge.current_user)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [1])
+        self.assertIn("core: 4999 remaining", out)
+
 
 class SetupInvalidation(CacheBase):
     def test_ensure_labels_drops_the_repos_label_entries_only(self):
@@ -839,7 +963,7 @@ class SetupInvalidation(CacheBase):
             )
 
         class Tracker:
-            def ensure_labels(self, repo):
+            def ensure_labels(self, repo, *, hold_label=None):
                 return iface.LabelReport((), ("ready",), ())
 
         out, err = io.StringIO(), io.StringIO()
@@ -863,7 +987,7 @@ class SetupInvalidation(CacheBase):
             )
 
         class Tracker:
-            def missing_labels(self, repo):
+            def missing_labels(self, repo, *, hold_label=None):
                 return ("ready",)
 
         out, err = io.StringIO(), io.StringIO()
@@ -874,10 +998,11 @@ class SetupInvalidation(CacheBase):
 
 
 class _Entry:
-    """The two fields `_setup_labels` reads off a resolved setup entry."""
+    """The fields `_setup_labels` reads off a resolved setup entry."""
 
-    def __init__(self, tracker_repo):
+    def __init__(self, tracker_repo, hold_label=None):
         self.tracker_repo = tracker_repo
+        self.hold_label = hold_label
 
 
 class ReadcacheSeams(unittest.TestCase):

@@ -55,8 +55,8 @@ place):
    ceiling, mirroring the count floors and ceilings in `admission.py` so the
    two compose without a second mental model.
 3. **Per-agent charge.** Each launch is charged by role (worker, reviewer,
-   triage, research): a fixed CPU and memory cost, like a price tag, decided before
-   anything is measured.
+   triage, research, coordinator): a fixed CPU and memory cost, like a price tag,
+   decided before anything is measured.
 
 Enforcement maps to nested slices under the user manager:
 
@@ -215,7 +215,9 @@ to 100. Saying "80% project-a, 20% project-b" means: after every floor,
 project-b.
 The share binds when the host is busy and not when it is idle: an
 idle neighbor's unused remainder stays usable, and a project's agent
-count follows from its share divided by its roles' charges. A
+count follows from its share divided by its roles' charges. Idle
+means no startable candidate in the pass: a project with something to
+start never lends, so borrowing cannot take a slot under a floor. A
 ceiling still caps a project even when its share would allow more.
 
 Priorities: project weights plus role costs only. No per-ticket priority in
@@ -262,7 +264,7 @@ from the pool exactly like a project share and expire under the same
 `gone_s` bound; an expired foreign claim is ignored with a doctor warn row,
 never held against the pool. The claim is advisory and self-reported:
 korapy cannot verify it, so it trusts the declarer and shows the numbers in
-the doctor row for a human to audit. The write channel is an open decision
+the doctor row for the maintainer to audit. The write channel is an open decision
 (section 10, O5).
 
 ## 5. Settings
@@ -293,18 +295,24 @@ cpu_m = 500
 memory_mb = 1024
 ```
 
-Every role that launches on the host needs its own
+Every role that launches on the host should have its own
 `[resources.role.<name>]` table: while a host budget is set, a launch
-in an unpriced role is refused with exit 4, so a host that runs
-research tickets prices the `research` role above, or those tickets
-never start.
+in an unpriced role runs at a built-in default (worker 1000 cpu_m,
+2048 MB, 100 pids; reviewer, research, triage and coordinator
+500 cpu_m, 1024 MB, 50 pids), named in the verdict reason and warned
+in the doctor rows.
+A host that runs research tickets prices the `research` role above
+from the measured usage report, or those tickets keep running at the
+default.
 
 There is no `[resources.instance]` table and no instance weight: with one
 korapy per machine the host budget divides directly between projects.
 
 Defaults: no host budget configured means no enforcement. The budget gate
-passes everything and the doctor warns that host limits are unset. This is
-the one place the design does not fail closed, deliberately: every existing
+passes everything and the doctor warns that host limits are unset while
+more than one project is registered (with one or no project registered
+it stays ok). This is the one place the design does not fail closed,
+deliberately: every existing
 single-instance host runs today with no budget configured, and inventing a
 cap from machine totals would either throttle working hosts or pretend to
 protect them. Enforcement starts the moment the operator sets

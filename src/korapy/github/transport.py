@@ -140,14 +140,17 @@ def gh_auth_token_source():
     The subprocess runs lazily on the first request, not at build
     time, so building a transport never shells out. The token is
     never written, logged, or placed in an argument list: it only
-    rides the `Authorization` header the transport sets itself.
+    rides the `Authorization` header the transport sets itself. The
+    fetch runs past the agent-`gh` shim (`gh.run_past_shim`): `auth
+    token` is refused for every shim role, so resolving `gh` by name
+    would fail wherever the shim sits on PATH with a session. (872)
     """
     cache = {}
 
     def source():
         if "token" not in cache:
             try:
-                out = gh.run(["auth", "token"])
+                out = gh.run_past_shim(["auth", "token"])
             except gh.GhError as err:
                 raise gh.GhError(
                     "other",
@@ -188,29 +191,86 @@ def _assign(target, name, value):
 
     Mirrors ``gh._variable_flags`` in reverse: ``a`` sets a scalar,
     ``a[]`` appends to a list, ``a[b]`` sets a nested key, and
-    ``a[][b]`` appends to (or fills) a list of objects.
+    ``a[][b]`` appends to (or fills) a list of objects, at any
+    depth (``a[b][c]``, ``a[][b][c]``, ``a[b][]``).
     """
-    if name.endswith("[]"):
-        key = name[:-2]
-        if "[" in key:
-            outer, _, inner = key.partition("[")
-            inner = inner.rstrip("]")
-            items = target.setdefault(outer, [])
-            if items and isinstance(items[-1], dict) and inner not in items[-1]:
-                items[-1][inner] = value
-            else:
-                items.append({inner: value})
+    segments: list = []
+    bracket = name.find("[")
+    if bracket == -1:
+        target[name] = value
+        return
+    segments.append(name[:bracket])
+    rest = name[bracket:]
+    while rest:
+        if not rest.startswith("[") or "]" not in rest:
+            target[name] = value
+            return
+        inner, _, rest = rest[1:].partition("]")
+        segments.append(None if inner == "" else inner)
+    _assign_path(target, segments, value)
+
+
+def _assign_path(target, segments, value):
+    """Walk ``segments`` (a base key plus bracket groups) setting ``value``.
+
+    ``None`` is a ``[]`` group: with nothing after it, append to the
+    list; followed by more groups, fill the last object in the list
+    (or start a new one) and recurse into it. Anything else is a
+    ``[key]`` group: descend into the nested object. Shapes that no
+    longer match their container (a list group on a scalar, a key
+    group on a list) fail closed instead of reshaping stored data.
+    """
+    if isinstance(target, list):
+        if not segments or segments[0] is not None:
+            return
+        if len(segments) == 1:
+            target.append(value)
+            return
+        after = segments[1]
+        if (
+            after is not None
+            and target
+            and isinstance(target[-1], dict)
+            and after not in target[-1]
+        ):
+            _assign_path(target[-1], segments[1:], value)
+        elif after is not None:
+            fresh: dict = {}
+            target.append(fresh)
+            _assign_path(fresh, segments[1:], value)
         else:
-            target.setdefault(key, []).append(value)
+            fresh_list: list = []
+            target.append(fresh_list)
+            _assign_path(fresh_list, segments[1:], value)
         return
-    if name.endswith("]") and "[" in name:
-        outer, _, inner = name.partition("[")
-        inner = inner.rstrip("]")
-        nested = target.setdefault(outer, {})
-        if isinstance(nested, dict):
-            nested[inner] = value
+    key = segments[0]
+    if len(segments) == 1:
+        if isinstance(target, dict):
+            target[key] = value
         return
-    target[name] = value
+    coming = segments[1]
+    if coming is None:
+        items = target.setdefault(key, []) if isinstance(target, dict) else None
+        if not isinstance(items, list):
+            return
+        if len(segments) == 2:
+            items.append(value)
+            return
+        after = segments[2]
+        if after is not None and items and isinstance(items[-1], dict) and after not in items[-1]:
+            _assign_path(items[-1], segments[2:], value)
+        elif after is not None:
+            fresh: dict = {}
+            items.append(fresh)
+            _assign_path(fresh, segments[2:], value)
+        else:
+            fresh_list: list = []
+            items.append(fresh_list)
+            _assign_path(fresh_list, segments[2:], value)
+        return
+    nested = target.setdefault(key, {}) if isinstance(target, dict) else None
+    if isinstance(nested, dict):
+        _assign_path(nested, segments[1:], value)
 
 
 def _parse_args(args):
@@ -388,11 +448,17 @@ class HttpTransport:
     `connection_factory` builds the connection per host (tests inject
     a fake or point at loopback). `spent` counts fresh reads and
     `revalidated` counts 304s, so the pass's savings are counted
-    separately from the requests it still spends; the pass owner reads
-    the split off its one shared instance.
+    separately from the requests it still spends; the pass owner prints
+    the split with the pass summary. `pacer` is the bucket the
+    pass meters (tests inject a fake): paced answers note their
+    reported rate-limit headers on it, the way `paced_run` notes the
+    subprocess path's `-i` headers on its own pacer. None keeps the
+    shared bucket, so callers that meter that bucket thread nothing.
     """
 
-    def __init__(self, *, token=None, token_source=None, etags=None, connection_factory=None):
+    def __init__(
+        self, *, token=None, token_source=None, etags=None, connection_factory=None, pacer=None
+    ):
         if token is not None:
             inner = lambda: token
         elif token_source is not None:
@@ -421,6 +487,7 @@ class HttpTransport:
         self._conns = {}
         self.spent = 0
         self.revalidated = 0
+        self._pacer = pacer
 
     def _conn(self, timeout):
         """The shared connection, with the call's timeout applied.
@@ -491,15 +558,18 @@ class HttpTransport:
         fingerprint = payload if path == "graphql" else path
         stored = self._etags.get_etag(*key) if key is not None else (None, None, "")
         etag, cached, stored_url = stored
-        if etag and cached is not None:
-            # No servable body (an oversize one was declined for size):
-            # a conditional read would 304 and then refetch, costing
-            # two calls where a plain GET costs one, so send none.
+        if etag and cached is not None and stored_url == fingerprint:
+            # Only when the stored row holds a servable body fetched
+            # from this exact URL (an oversize body stores none, and a
+            # new cursor or resync changes the URL): otherwise a
+            # conditional read would 304 and then refetch, costing two
+            # calls where a plain GET costs one. The 304-refetch path
+            # below stays as the unsolicited-304 safety net.
             headers["If-None-Match"] = etag
         resource = "graphql" if path == "graphql" else "core"
         status, response_headers, raw = self._exchange(method, request_path, data, headers, timeout)
         if paced:
-            gh.note_transport_headers(response_headers, resource)
+            gh.note_transport_headers(response_headers, resource, pacer=self._pacer)
         if status == 304:
             self.revalidated += 1
             # Serve the stored body only when the request repeats the
@@ -514,7 +584,7 @@ class HttpTransport:
                 method, request_path, data, headers, timeout, fresh=True
             )
             if paced:
-                gh.note_transport_headers(response_headers, resource)
+                gh.note_transport_headers(response_headers, resource, pacer=self._pacer)
             if status == 304:
                 raise gh.GhError(
                     "other", f"github api {method} {path} answered 304 with no condition"

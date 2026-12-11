@@ -446,3 +446,51 @@ def render_violations(found):
     lines.append("")
     lines.append(f"== {len(found)} blocking; fix each and re-run ==")
     return "\n".join(lines)
+
+
+def split_outside_fences(body: str) -> list[tuple[str, bool]]:
+    """Split body into (line, outside_fence) pairs, tracking fenced blocks.
+
+    A fence opens on a line whose leading run is three or more backticks or
+    tildes. It closes only on a bare run of the same character at least as
+    long as the opener, so a ``~~~`` block is not ended by a ```` ``` ````
+    line and vice versa. Fence lines are returned with outside=False.
+    The one home for fence-aware scans: the GitHub helpers delegate here,
+    so every reader agrees on what counts as outside.
+    """
+    rows = []
+    fence: tuple[str, int] | None = None
+    for line in body.split("\n"):
+        stripped = line.strip()
+        if fence is None:
+            lstripped = line.lstrip()
+            m = re.match(r"(`{3,}|~{3,})", lstripped)
+            if m:
+                # The opener's first character, not `group(1)[0]`
+                # (`Match.group` types as `str | Any`): the match
+                # anchors at the start, so it is `lstripped[0]`.
+                fence = (lstripped[0], len(m.group(1)))
+                rows.append((line, False))
+                continue
+        else:
+            char, length = fence
+            m = re.fullmatch(r"(`+|~+)", stripped)
+            if m and m.group(1)[0] == char and len(m.group(1)) >= length:
+                fence = None
+            rows.append((line, False))
+            continue
+        rows.append((line, True))
+    return rows
+
+
+def body_text_outside_code(body: str) -> str:
+    """Body lines outside fenced blocks with inline code spans stripped.
+
+    Generic markdown, not a provider syntax: fenced blocks and inline
+    spans never carry the literal escape or reference text a gate scans
+    for. The one home for the reader: gates read prose here, never
+    through a provider helper.
+    """
+    return "\n".join(
+        re.sub(r"(`+).*?\1", "", line) for line, outside in split_outside_fences(body) if outside
+    )

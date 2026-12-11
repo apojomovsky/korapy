@@ -1,4 +1,4 @@
-"""The paced gh shim: costs, redaction, shapes, the log, its summary and passthrough.
+"""The paced gh shim: costs, redaction, shapes, the role allow list, the log and passthrough.
 
 No test runs a real `gh`. The in-process tests fake the pacer at
 `gh._pacer`; the end-to-end shim tests put stub `gh` executables on a
@@ -75,14 +75,14 @@ class FakePacer:
         self.charged_resources = []
         self.cooldowns = []
 
-    def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+    def acquire(self, *, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
         if self.error is not None:
             raise self.error
         self.acquired.append(cost)
         self.resources.append(resource)
         self.priorities.append(priority)
 
-    def charge(self, cost, resource="graphql", priority=None):
+    def charge(self, *, cost, resource="graphql", priority=None):
         self.charged.append(cost)
         self.charged_resources.append(resource)
 
@@ -206,6 +206,17 @@ class CostTest(unittest.TestCase):
     def test_plain_api_read_costs_one(self):
         self.assertEqual(ghshim.cost_for(["api", "repos/x"]), 1.0)
 
+    def test_flags_before_the_subcommand_do_not_change_the_cost(self):
+        # The cost follows the dispatched command, not the raw positions:
+        # a flagged write still costs a write, a flagged read a read.
+        self.assertEqual(ghshim.cost_for(["pr", "--repo", "o/r", "merge", "12"]), 5.0)
+        self.assertEqual(ghshim.cost_for(["--repo", "o/r", "pr", "merge", "12"]), 5.0)
+        self.assertEqual(ghshim.cost_for(["pr", "--repo", "o/r", "view", "12"]), 1.0)
+        self.assertIsNone(ghshim.cost_for(["auth", "--hostname", "x", "status"]))
+        self.assertEqual(ghshim.cost_for(["--repo", "o/r", "api", "repos/x", "-X", "DELETE"]), 5.0)
+        self.assertEqual(ghshim.cost_for(["-Ro/r", "api", "repos/x"]), 1.0)
+        self.assertEqual(ghshim.cost_for(["-Ro/r", "api", "repos/x", "-X", "DELETE"]), 5.0)
+
     def test_local_commands_are_not_paced(self):
         self.assertIsNone(ghshim.cost_for([]))
         self.assertIsNone(ghshim.cost_for(["--version"]))
@@ -258,6 +269,21 @@ class RedactionTest(unittest.TestCase):
 
     def test_first_word_is_verbatim_and_plain_second_word_kept(self):
         self.assertEqual(ghshim.short_argv(["pr", "list", "--state", "open"]), ["pr", "list"])
+
+    def test_leading_globals_are_stripped_before_logging(self):
+        for argv, want in (
+            (["--repo", "o/r", "pr", "merge", "12"], ["pr", "merge"]),
+            (["-R", "o/r", "pr", "merge", "12"], ["pr", "merge"]),
+            (["--repo=o/r", "pr", "merge", "12"], ["pr", "merge"]),
+            (["-Ro/r", "pr", "merge", "12"], ["pr", "merge"]),
+            (["--hostname", "example.com", "pr", "view", "12"], ["pr", "view"]),
+            (["--repo", "o/r", "auth", "status"], ["auth", "status"]),
+            (["--repo", "o/r", "api", "graphql"], ["api", "graphql"]),
+            (["--repo", "o/r", "-R", "p/q", "pr", "merge", "12"], ["pr", "merge"]),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(ghshim.short_argv(argv), want)
+        self.assertEqual(ghshim.short_argv(["--repo", "o/r"]), [])
 
     def test_appended_line_carries_no_tokens_or_bodies(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -360,6 +386,17 @@ class ShapeTest(unittest.TestCase):
         self.assertEqual(ghshim.shape_for(argv), "node")
         argv = ["api", "graphql", "-fquery={ node(id:$i){ id } }"]
         self.assertEqual(ghshim.shape_for(argv), "node")
+
+    def test_graphql_behind_a_leading_global_keeps_its_shape(self):
+        for argv in (
+            ["--repo", "o/r", "api", "graphql", "-f", "query={ viewer { login } }"],
+            ["-Ro/r", "api", "graphql", "-f", "query={ viewer { login } }"],
+            ["--repo=o/r", "api", "graphql", "-f", "query={ viewer { login } }"],
+            ["--hostname", "example.com", "api", "graphql", "-f", "query={ viewer { login } }"],
+            ["--repo", "o/r", "-R", "p/q", "api", "graphql", "-f", "query={ viewer { login } }"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(ghshim.shape_for(argv), "viewer")
 
     def test_appended_line_carries_shape_but_no_query_text(self):
         query = "query($o:String!){ user(login:$o){ projectV2(number:1) { id } } }"
@@ -519,15 +556,21 @@ class PacingCapTest(unittest.TestCase):
     def test_before_charges_the_cost_without_a_cap(self):
         pacer = FakePacer()
         with mock.patch.object(gh, "_pacer", return_value=pacer):
-            _, capped = ghshim.pace_before(3.0)
+            _, capped = ghshim.pace_before(cost=3.0)
         self.assertFalse(capped)
         self.assertEqual(pacer.acquired, [3.0])
         self.assertEqual(pacer.charged, [])
 
+    def test_before_rejects_positional_cost_and_resource(self):
+        # The pacer seam spells cost and resource keyword-only, so a
+        # positional pass fails fast instead of pacing the wrong bucket.
+        with self.assertRaises(TypeError):
+            ghshim.pace_before(3.0, "core")  # ty: ignore[missing-argument, too-many-positional-arguments]
+
     def test_before_caps_and_still_charges_the_cost(self):
         pacer = FakePacer(error=gh.GhError("unavailable", "x"))
         with mock.patch.object(gh, "_pacer", return_value=pacer):
-            waited, capped = ghshim.pace_before(5.0)
+            waited, capped = ghshim.pace_before(cost=5.0)
         self.assertTrue(capped)
         self.assertEqual(pacer.charged, [5.0])
         self.assertGreaterEqual(waited, 0.0)
@@ -543,14 +586,14 @@ class PacingCapTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 pacer = FakePacer()
                 with mock.patch.object(gh, "_pacer", return_value=pacer):
-                    _, capped = ghshim.pace_before(3.0, ghshim.resource_for(argv))
+                    _, capped = ghshim.pace_before(cost=3.0, resource=ghshim.resource_for(argv))
                 self.assertFalse(capped)
                 self.assertEqual(pacer.resources, [want])
 
     def test_cap_path_charges_the_same_resource(self):
         pacer = FakePacer(error=gh.GhError("unavailable", "x"))
         with mock.patch.object(gh, "_pacer", return_value=pacer):
-            _, capped = ghshim.pace_before(5.0, "core")
+            _, capped = ghshim.pace_before(cost=5.0, resource="core")
         self.assertTrue(capped)
         self.assertEqual(pacer.charged_resources, ["core"])
 
@@ -559,7 +602,7 @@ class PacingCapTest(unittest.TestCase):
         # the loop-class loop reads stop at.
         pacer = FakePacer()
         with mock.patch.object(gh, "_pacer", return_value=pacer):
-            _, capped = ghshim.pace_before(3.0)
+            _, capped = ghshim.pace_before(cost=3.0)
         self.assertFalse(capped)
         self.assertEqual(pacer.priorities, [gh.AGENT_PRIORITY])
 
@@ -572,7 +615,7 @@ class PacingCapTest(unittest.TestCase):
                 handle.write("not a dir\n")
             pacer = gh.GraphqlPacer(os.path.join(block, "pacing.json"))
             with mock.patch.object(gh, "_pacer", return_value=pacer):
-                _, capped = ghshim.pace_before(5.0)
+                _, capped = ghshim.pace_before(cost=5.0)
         self.assertTrue(capped)
 
     def test_after_cools_down_on_a_secondary_limit(self):
@@ -746,7 +789,7 @@ class FindOnPathTest(unittest.TestCase):
         return path
 
     def test_skips_the_shim_directory(self):
-        found = gh_shim.find_on_path(
+        found = ghshim.find_on_path(
             "gh", self.shimdir, path=f"{self.shimdir}{os.pathsep}{self.bindir}"
         )
         self.assertEqual(found, os.path.join(self.bindir, "gh"))
@@ -754,7 +797,7 @@ class FindOnPathTest(unittest.TestCase):
     def test_skips_a_symlink_to_the_shim_directory(self):
         alias = os.path.join(self.root, "alias")
         os.symlink(self.shimdir, alias)
-        found = gh_shim.find_on_path("gh", self.shimdir, path=f"{alias}{os.pathsep}{self.bindir}")
+        found = ghshim.find_on_path("gh", self.shimdir, path=f"{alias}{os.pathsep}{self.bindir}")
         self.assertEqual(found, os.path.join(self.bindir, "gh"))
 
     def test_skips_a_non_executable_candidate(self):
@@ -762,7 +805,7 @@ class FindOnPathTest(unittest.TestCase):
         os.makedirs(plain)
         with open(os.path.join(plain, "gh"), "w", encoding="utf-8") as handle:
             handle.write("not run\n")
-        found = gh_shim.find_on_path(
+        found = ghshim.find_on_path(
             "gh", self.shimdir, path=f"{self.shimdir}{os.pathsep}{plain}{os.pathsep}{self.bindir}"
         )
         self.assertEqual(found, os.path.join(self.bindir, "gh"))
@@ -770,11 +813,50 @@ class FindOnPathTest(unittest.TestCase):
     def test_skips_another_korapy_wrapper_in_a_second_shim_dir(self):
         other = os.path.join(self.root, "other")
         ghshim.install_shim(other, state=self.root)
-        found = gh_shim.find_on_path("gh", self.shimdir, path=f"{other}{os.pathsep}{self.bindir}")
+        found = ghshim.find_on_path("gh", self.shimdir, path=f"{other}{os.pathsep}{self.bindir}")
         self.assertEqual(found, os.path.join(self.bindir, "gh"))
 
     def test_none_when_only_the_shim_is_on_path(self):
-        self.assertIsNone(gh_shim.find_on_path("gh", self.shimdir, path=self.shimdir))
+        self.assertIsNone(ghshim.find_on_path("gh", self.shimdir, path=self.shimdir))
+
+
+class RealGhPathTest(unittest.TestCase):
+    """Korapy's own runner resolves the real gh past every wrapper. (872)"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        self.shimdir = os.path.join(self.root, "shim")
+        self.bindir = os.path.join(self.root, "bin")
+        os.makedirs(self.shimdir)
+        os.makedirs(self.bindir)
+        install = ghshim.install_shim(self.shimdir, state=self.root)
+        self.assertTrue(install.startswith(self.shimdir))
+        real = os.path.join(self.bindir, "gh")
+        with open(real, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        os.chmod(real, os.stat(real).st_mode | stat.S_IXUSR)
+
+    def _env(self, extra=""):
+        path = (
+            os.pathsep.join([self.shimdir, extra, self.bindir])
+            if extra
+            else (os.pathsep.join([self.shimdir, self.bindir]))
+        )
+        return {ghshim.SHIM_DIR_ENV: self.shimdir, "PATH": path}
+
+    def test_resolves_the_real_gh_past_the_wrapper(self):
+        self.assertEqual(ghshim.real_gh_path(self._env()), os.path.join(self.bindir, "gh"))
+
+    def test_skips_a_second_wrapper_directory(self):
+        other = os.path.join(self.root, "other")
+        ghshim.install_shim(other, state=self.root)
+        self.assertEqual(ghshim.real_gh_path(self._env(other)), os.path.join(self.bindir, "gh"))
+
+    def test_none_when_only_wrappers_are_on_path(self):
+        env = {ghshim.SHIM_DIR_ENV: self.shimdir, "PATH": self.shimdir}
+        self.assertIsNone(ghshim.real_gh_path(env))
 
 
 class ShimScriptTest(unittest.TestCase):
@@ -794,7 +876,6 @@ class ShimScriptTest(unittest.TestCase):
             KORAPY_STATE=self.tmp.name,
             KORAPY_AGENT_ID="shim-test@h",
         )
-        self.env.pop(gh.PACED_MARKER, None)
         self.env.pop(ghshim.DEPTH_ENV, None)
 
     def _stub(self, body):
@@ -827,12 +908,12 @@ class ShimScriptTest(unittest.TestCase):
 
     def test_stdout_stderr_and_exit_pass_through(self):
         self._stub('#!/bin/sh\necho "out-$1-$2"\necho "err-$1" >&2\nexit 3\n')
-        proc = self._shim("pr", "create", "--body", "top-secret", "--token", "hunter2")
+        proc = self._shim("pr", "view", "12", "--body", "top-secret", "--token", "hunter2")
         self.assertEqual(proc.returncode, 3)
-        self.assertEqual(proc.stdout, b"out-pr-create\n")
+        self.assertEqual(proc.stdout, b"out-pr-view\n")
         self.assertEqual(proc.stderr, b"err-pr\n")
         (rec,) = self._log()
-        self.assertEqual(rec["argv"], ["pr", "create"])
+        self.assertEqual(rec["argv"], ["pr", "view"])
         self.assertEqual(rec["caller"], "shim-test@h")
         self.assertEqual(rec["exit"], 3)
         self.assertFalse(rec["throttled"])
@@ -896,22 +977,22 @@ class ShimScriptTest(unittest.TestCase):
         self.assertEqual(proc.stdout, b"ok\n")
         self.assertEqual(proc.stderr, b"oops\n")
 
-    def test_library_paced_calls_skip_charge_and_cooldown(self):
-        # `gh.run(paced=True)` children carry the marker: the shim logs
-        # them flagged but never charges the bucket or cools it down, even
-        # on a rate-limit answer (the library already did both).
+    def test_shim_call_always_charges_and_cools_down(self):
+        # Every call the shim sees is paced: no exported variable can
+        # skip the bucket charge or the cooldown. The stale marker
+        # export (which old runners set) is inert. (872)
         self._stub(
             "#!/bin/sh\necho 'HTTP 403: You have exceeded a "
             "secondary rate limit. Please wait a few minutes.' >&2\n"
             "exit 1\n"
         )
-        env = dict(self.env, **{gh.PACED_MARKER: "1"})
+        env = dict(self.env, **{"KORAPY_GH_PACED": "1"})
         proc = self._shim("pr", "list", env=env)
         self.assertEqual(proc.returncode, 1)
         (rec,) = self._log()
-        self.assertTrue(rec["paced"])
-        self.assertFalse(rec["throttled"])
-        self.assertEqual(self._cooldown(), 0.0)
+        self.assertFalse(rec["paced"])
+        self.assertTrue(rec["throttled"])
+        self.assertGreater(self._cooldown(), 0.0)
 
     def test_missing_caller_is_logged_as_unknown(self):
         self._stub("#!/bin/sh\nexit 0\n")
@@ -1258,6 +1339,872 @@ class GhCallsCommandTest(unittest.TestCase):
             code = cli.main(["gh-calls", "--since", "yesterday"])
         self.assertEqual(code, 4)
         self.assertIn("bad --since", err.getvalue())
+
+
+class RoleOfTest(unittest.TestCase):
+    """The shim reads the agent role from the session's role file.
+
+    Fail-closed: no session pointer (with or without an agent id)
+    reads as the worker role, so unsetting variables never escapes
+    the list. A session without a readable known role reads as the
+    worker role too, so every caller lands under the allow list.
+    """
+
+    def _env(self, root, role="worker", write=True):
+        session = os.path.join(root, "lib-5", "worker-0")
+        os.makedirs(session, exist_ok=True)
+        if write:
+            with open(os.path.join(session, "role"), "w", encoding="utf-8") as handle:
+                handle.write(role + "\n")
+        return {"KORAPY_SESSION": session}
+
+    def test_no_session_pointer_is_the_worker_role(self):
+        # The 872 bypass: unsetting both variables used to read as no
+        # role and skip the list. Every unset shape now reads as worker.
+        self.assertEqual(ghshim.role_of({}), "worker")
+        self.assertEqual(ghshim.role_of({"KORAPY_SESSION": "  "}), "worker")
+        self.assertEqual(ghshim.role_of({"KORAPY_AGENT_ID": "  "}), "worker")
+        self.assertEqual(ghshim.role_of({"KORAPY_AGENT_ID": "worker-0@h"}), "worker")
+        self.assertEqual(
+            ghshim.role_of({"KORAPY_AGENT_ID": "worker-0@h", "KORAPY_SESSION": "  "}),
+            "worker",
+        )
+
+    def test_session_without_a_role_file_is_the_worker_role(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(ghshim.role_of(self._env(tmp, write=False)), "worker")
+
+    def test_recorded_role_is_returned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for role in ("worker", "reviewer", "triage", "research", "coordinator"):
+                with self.subTest(role=role):
+                    self.assertEqual(ghshim.role_of(self._env(tmp, role)), role)
+
+    def test_blank_or_unknown_or_unreadable_role_is_the_worker_role(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(ghshim.role_of(self._env(tmp, "")), "worker")
+            self.assertEqual(ghshim.role_of(self._env(tmp, "auditor")), "worker")
+            session = os.path.join(tmp, "unreadable", "worker-0")
+            os.makedirs(session)
+            os.makedirs(os.path.join(session, "role"))
+            env = {"KORAPY_SESSION": session}
+            self.assertEqual(ghshim.role_of(env), "worker")
+
+    def test_role_file_constant_matches_the_launch_writer(self):
+        from korapy import launch, reviewcli
+
+        self.assertEqual(ghshim.ROLE_FILE, launch.ROLE_FILE)
+        self.assertEqual(ghshim.SESSION_ENV, launch.SESSION_VAR)
+        self.assertEqual(reviewcli.SESSION_ENV, launch.SESSION_VAR)
+        self.assertEqual(reviewcli.AGENT_ID_ENV, launch.AGENT_ID_VAR)
+
+
+class AllowListTest(unittest.TestCase):
+    """The role allow list: one test per refused verb and role.
+
+    Anything the tables do not name is refused: the ticket's scenario
+    verbs (`pr merge` skipping `korapy merge`, `issue close` on other
+    tickets, `api -X DELETE`), every other mutating shape, unknown
+    groups (a bare alias name reads as one), and subcommands a future
+    gh release adds without a list entry. Permitted shapes are the
+    reads every role needs, comments for every role, and plain reviews
+    for the reviewer role only.
+    """
+
+    ROLES = ("worker", "reviewer", "triage", "research", "coordinator")
+
+    DENIED = [
+        # The ticket's scenario.
+        ["pr", "merge"],
+        ["pr", "merge", "--repo", "o/r", "12"],
+        ["issue", "close", "12"],
+        ["api", "repos/o/r/issues/12", "-X", "DELETE"],
+        # Flags before the subcommand must not hide it: `gh` finds the
+        # subcommand past persistent and subcommand flags alike.
+        ["pr", "--repo", "o/r", "merge", "12"],
+        ["pr", "-R", "o/r", "merge", "12"],
+        ["pr", "--repo=o/r", "merge", "12"],
+        ["pr", "--body", "text", "merge", "12"],
+        ["--repo", "o/r", "pr", "merge", "12"],
+        ["issue", "--repo", "o/r", "close", "12"],
+        ["issue", "-R", "o/r", "delete", "12"],
+        ["repo", "--repo", "o/r", "delete", "o/r"],
+        ["pr", "create", "--title", "t"],
+        ["pr", "edit", "12", "--title", "t"],
+        ["pr", "close", "12"],
+        ["pr", "reopen", "12"],
+        ["pr", "lock", "12"],
+        ["pr", "ready", "12"],
+        ["pr", "revert", "12"],
+        ["pr", "update-branch", "12"],
+        ["pr", "checkout", "12"],
+        ["pr", "--repo", "o/r", "checkout", "12"],
+        ["issue", "create", "--title", "t"],
+        ["issue", "create", "--title", "t", "--label", "bug"],
+        ["issue", "edit", "12", "--add-label", "bug"],
+        ["issue", "close", "12"],
+        ["issue", "reopen", "12"],
+        ["issue", "delete", "12"],
+        ["issue", "transfer", "12", "o/r"],
+        ["issue", "lock", "12"],
+        ["issue", "unlock", "12"],
+        ["issue", "pin", "12"],
+        ["issue", "unpin", "12"],
+        ["issue", "develop", "12"],
+        ["issue", "--repo", "o/r", "close", "12"],
+        ["repo", "delete", "o/r"],
+        ["repo", "archive", "o/r"],
+        ["repo", "rename", "o/r", "new"],
+        ["repo", "transfer", "o/r", "new-owner"],
+        ["repo", "edit", "o/r", "--enable-issues=false"],
+        ["repo", "create", "newrepo"],
+        ["repo", "unarchive", "o/r"],
+        ["repo", "sync"],
+        ["repo", "--repo", "o/r", "sync"],
+        ["repo", "fork", "o/r"],
+        ["repo", "clone", "o/r"],
+        ["repo", "deploy-key", "add", "key.pub"],
+        ["repo", "deploy-key", "delete", "1"],
+        ["repo", "deploy-key", "list"],
+        ["repo", "autolink", "create", "--key-prefix", "X"],
+        ["repo", "autolink", "delete", "1"],
+        ["repo", "autolink", "list"],
+        ["release", "create", "v2"],
+        ["release", "upload", "v1", "asset.zip"],
+        ["release", "delete", "v1"],
+        ["release", "download", "v1"],
+        ["label", "create", "bug"],
+        ["label", "edit", "bug"],
+        ["label", "delete", "hold"],
+        ["label", "list"],
+        ["label", "clone", "--source", "o/r"],
+        ["secret", "set", "TOKEN"],
+        ["secret", "delete", "TOKEN"],
+        ["secret", "list"],
+        ["variable", "set", "NAME", "--body", "v"],
+        ["variable", "delete", "NAME"],
+        ["variable", "list"],
+        ["variable", "get", "NAME"],
+        ["cache", "list"],
+        ["cache", "delete", "1"],
+        ["run", "cancel", "123"],
+        ["run", "delete", "123"],
+        ["run", "rerun", "123"],
+        ["run", "download", "123"],
+        ["workflow", "run", "ci.yml"],
+        ["workflow", "disable", "ci.yml"],
+        ["workflow", "enable", "ci.yml"],
+        ["workflow", "view", "ci.yml"],
+        ["workflow", "list"],
+        ["ruleset", "create"],
+        ["ruleset", "update", "1"],
+        ["ruleset", "delete", "1"],
+        ["ruleset", "view", "1"],
+        ["ruleset", "list"],
+        ["extension", "install", "owner/gh-x"],
+        ["extension", "remove", "gh-x"],
+        ["extension", "upgrade", "--all"],
+        ["extension", "create", "--name", "gh-x"],
+        ["extension"],
+        ["ssh-key", "add", "key.pub"],
+        ["ssh-key", "delete", "key-id"],
+        ["ssh-key", "list"],
+        ["gpg-key", "add", "key.asc"],
+        ["gpg-key", "delete", "key-id"],
+        ["gpg-key", "list"],
+        ["auth", "login"],
+        ["auth", "logout"],
+        ["auth", "refresh", "-s", "project"],
+        ["auth", "setup-git"],
+        ["auth", "switch", "--hostname", "example.com"],
+        ["auth", "token"],
+        ["auth", "status", "--show-token"],
+        ["auth", "status", "--show-token=true"],
+        ["auth", "status", "-t"],
+        ["auth", "status", "-t=true"],
+        ["auth", "status", "-at"],
+        ["auth", "status", "-ta"],
+        # The token flag before the subcommand: normalization drops the
+        # flag and its neighbour together, so the shape must still refuse.
+        ["auth", "--show-token", "status"],
+        ["auth", "-t", "status"],
+        ["auth", "git-credential", "store"],
+        ["auth", "git-credential"],
+        ["alias", "set", "mg", "pr merge"],
+        ["alias", "delete", "mg"],
+        ["alias", "import", "mg"],
+        ["alias", "list"],
+        ["config", "set", "editor", "vim"],
+        ["config", "clear"],
+        ["config", "get", "editor"],
+        ["config", "list"],
+        ["codespace", "list"],
+        ["codespace", "view", "c1"],
+        ["codespace", "delete", "c1"],
+        ["project", "create", "1"],
+        ["project", "view", "1"],
+        ["project", "link", "1"],
+        ["project", "unlink", "1"],
+        ["project", "item-add", "1"],
+        ["project", "item-delete", "1"],
+        ["gist", "create", "file.txt", "--public"],
+        ["gist", "edit", "abc123", "file.txt"],
+        ["gist", "delete", "abc123"],
+        ["gist", "rename", "abc123", "new"],
+        ["gist", "list"],
+        ["gist", "view", "abc123"],
+        ["gist", "clone", "abc123"],
+        ["search", "code", "match"],
+        ["search", "commits", "match"],
+        # Review moderation is refused for every role, reviewers included:
+        # approvals are recorded with `korapy review record`.
+        ["pr", "review", "12", "--approve"],
+        ["pr", "review", "12", "-a", "--body", "LGTM"],
+        ["pr", "review", "12", "--approve=true"],
+        ["pr", "review", "12", "-a=true", "--body", "x"],
+        ["pr", "review", "12", "-abLGTM"],
+        ["pr", "review", "12", "-ca", "--body", "x"],
+        ["pr", "review", "12", "--request-changes", "--approve"],
+        ["pr", "review", "12", "--dismiss", "--body", "x"],
+        ["pr", "review", "12", "--request-changes", "--dismiss"],
+        # Comment shapes allow posting only: editing or deleting a
+        # posted comment is refused for every role.
+        ["issue", "comment", "12", "--edit-last", "--body", "x"],
+        ["issue", "comment", "12", "--delete-last", "--yes"],
+        ["issue", "comment", "12", "--edit-last", "--create-if-none"],
+        ["pr", "comment", "12", "--edit-last", "--body", "x"],
+        ["pr", "comment", "12", "--delete-last", "--yes"],
+        # Unknown groups, bare alias names, and subcommands no list
+        # entry names: a future gh release adds shapes, and the default
+        # refuses them until the list does.
+        ["frobnicate"],
+        ["frobnicate", "bar"],
+        ["pr", "frobnicate", "12"],
+        ["issue", "frobnicate", "12"],
+        ["co", "12"],
+        ["mg", "12"],
+        # Direct api writes in every method spelling.
+        ["api", "repos/o/r/pulls/12/merge", "-X", "PUT"],
+        ["api", "repos/o/r", "--method", "PATCH", "-f", "x=1"],
+        ["api", "repos/o/r", "-f", "x=1"],
+        ["--repo", "o/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
+        ["-Ro/r", "api", "repos/o/r/issues/12", "-X", "DELETE"],
+        ["-H", "github.com", "api", "repos/o/r/issues/12", "-X", "DELETE"],
+        ["api", "graphql", "-f", "query=mutation { x }"],
+        ["api", "graphql", "-F", "query=@q.graphql"],
+    ]
+
+    ALLOWED = [
+        ["pr", "--repo", "o/r", "view", "12", "--json", "number"],
+        ["repo", "view", "o/r", "--json", "name"],
+        ["pr", "view", "12"],
+        ["pr", "view", "12", "--help"],
+        ["pr", "--repo", "o/r", "view", "12"],
+        ["pr", "list"],
+        ["pr", "status"],
+        ["pr", "diff", "12"],
+        ["pr", "checks", "12"],
+        ["issue", "view", "12"],
+        ["issue", "list"],
+        ["issue", "status"],
+        ["issue", "--repo", "o/r", "list"],
+        ["issue", "comment", "12", "--body", "noted"],
+        ["pr", "comment", "12", "--body", "lgtm"],
+        ["pr", "--repo", "o/r", "comment", "12", "--body", "noted"],
+        ["issue", "--repo", "o/r", "comment", "12", "--body", "noted"],
+        ["run", "view", "123"],
+        ["run", "list"],
+        ["release", "view", "v1"],
+        ["release", "list"],
+        ["repo", "view", "o/r"],
+        ["repo", "list"],
+        ["search", "issues", "match"],
+        ["search", "prs", "match"],
+        ["search", "repos", "match"],
+        ["extension", "list"],
+        ["auth", "status"],
+        ["auth", "status", "--hostname", "example.com"],
+        ["auth", "status", "-h", "example.com"],
+        # The unit's push path: git runs `!gh auth git-credential`
+        # through the shim on HTTPS-fallback hosts, so `get` stays open
+        # while `store` (above) is refused.
+        ["auth", "git-credential", "get"],
+        ["auth", "--hostname", "example.com", "git-credential", "get"],
+        ["api", "repos/o/r/pulls/12"],
+        ["-Ro/r", "api", "repos/o/r"],
+        ["-Ro/r", "api", "repos/o/r/pulls/12", "-X", "GET"],
+        ["-H", "github.com", "api", "repos/o/r"],
+        ["-Hgithub.com", "api", "repos/o/r"],
+        ["--hostname=github.com", "api", "repos/o/r"],
+        ["api", "repos/o/r/pulls/12", "-X", "GET"],
+        ["api", "repos/o/r/pulls/12", "--method", "HEAD"],
+        ["api", "repos/o/r/pulls/12", "-X", "GET", "-f", "x=1"],
+        ["api", "graphql", "-f", "query={ viewer { login } }"],
+        # Bare `gh`, bare groups (help text, no API call), and help.
+        [],
+        ["--help"],
+        ["issue"],
+        ["pr"],
+        ["status"],
+        ["auth"],
+        ["completion"],
+    ]
+
+    def test_every_refused_verb_is_refused_for_every_agent_role(self):
+        for argv in self.DENIED:
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    message = ghshim.refusal_for(argv, role)
+                    self.assertIsNotNone(message, f"{argv} allowed for {role}")
+                    self.assertIn("gh shim: refusing", message)
+                    self.assertIn(f"for role {role}", message)
+                    self.assertIn("korapy.github.ghshim", message)
+                    self.assertTrue(
+                        "korapy" in message or "operator" in message,
+                        f"no pointer in {message!r}",
+                    )
+
+    def test_every_allowed_shape_passes_for_every_agent_role(self):
+        for argv in self.ALLOWED:
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    self.assertIsNone(ghshim.refusal_for(argv, role), f"{argv} refused for {role}")
+
+    def test_pr_merge_names_korapy_merge(self):
+        for role in self.ROLES:
+            self.assertIn("korapy merge", ghshim.refusal_for(["pr", "merge"], role))
+
+    def test_a_flagged_merge_still_names_korapy_merge(self):
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                self.assertIn(
+                    "korapy merge",
+                    ghshim.refusal_for(["pr", "--repo", "o/r", "merge", "12"], role),
+                )
+
+    def test_approving_reviews_name_the_review_record(self):
+        for role in self.ROLES:
+            self.assertIn(
+                "korapy review record",
+                ghshim.refusal_for(["pr", "review", "12", "--approve"], role),
+            )
+
+    def test_dismissing_reviews_names_the_operator(self):
+        for role in self.ROLES:
+            self.assertIn(
+                "operator",
+                ghshim.refusal_for(["pr", "review", "12", "--dismiss", "--body", "x"], role),
+            )
+
+    def test_bundle_walk_stops_at_value_taking_shorthands(self):
+        # `-baX` is body `aX`, never approve; `-ht` is hostname `t`,
+        # never show-token. The walk stops at the value letter the
+        # way `gh` stops parsing the cluster, so neither over-denies.
+        self.assertFalse(ghshim._bundle_hits("-baX", "a", ghshim._REVIEW_BOOL_LETTERS))
+        self.assertFalse(ghshim._bundle_hits("-ht", "t", ghshim._AUTH_BOOL_LETTERS))
+        self.assertTrue(ghshim._bundle_hits("-at", "t", ghshim._AUTH_BOOL_LETTERS))
+        self.assertTrue(ghshim._bundle_hits("-ca", "a", ghshim._REVIEW_BOOL_LETTERS))
+        self.assertFalse(ghshim._bundle_hits("--approve", "a", ghshim._REVIEW_BOOL_LETTERS))
+        self.assertFalse(ghshim._bundle_hits("-t", "a", ghshim._AUTH_BOOL_LETTERS))
+        self.assertFalse(ghshim._bundle_hits("-", "t", ghshim._AUTH_BOOL_LETTERS))
+
+    def test_token_display_names_the_operator(self):
+        for argv in (
+            ["auth", "status", "--show-token"],
+            ["auth", "status", "--show-token=true"],
+            ["auth", "status", "-t"],
+            ["auth", "status", "-t=true"],
+            ["auth", "status", "-at"],
+            ["auth", "status", "-ta"],
+        ):
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    self.assertIn("operator", ghshim.refusal_for(argv, role))
+
+    def test_new_subcommands_are_refused_by_default(self):
+        # Deny by default, proved on shapes no table names: a future gh
+        # release adds subcommands, and they stay refused until listed.
+        for argv in (
+            ["pr", "frobnicate", "12"],
+            ["repo", "frobnicate", "o/r"],
+            ["frobnicate", "bar"],
+        ):
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    message = ghshim.refusal_for(argv, role)
+                    self.assertIsNotNone(message, f"{argv} allowed for {role}")
+                    self.assertIn("not in the agent allow list", message)
+
+    def test_alias_invocation_is_refused(self):
+        # Alias expansion happens inside the real `gh` after the shim, so
+        # a bare alias name reads as an unknown group and is refused;
+        # `alias set` (in DENIED) cannot install new ones either.
+        for argv in (["co", "12"], ["mg", "12"]):
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    self.assertIsNotNone(ghshim.refusal_for(argv, role))
+
+    def test_no_role_reads_as_the_worker_role(self):
+        # A None role lands under the same list as a worker: denied
+        # shapes refuse, allowed shapes pass. (872)
+        for argv in self.DENIED:
+            with self.subTest(argv=argv):
+                message = ghshim.refusal_for(argv, None)
+                self.assertIsNotNone(message)
+                self.assertIn("for role worker", message)
+        for argv in self.ALLOWED:
+            with self.subTest(argv=argv):
+                self.assertIsNone(ghshim.refusal_for(argv, None))
+
+    def test_direct_api_writes_are_never_allowlisted(self):
+        for argv in (
+            ["api", "repos/o/r/issues/12", "-X", "POST", "-f", "title=t"],
+            ["api", "repos/o/r/issues/12", "-X", "DELETE"],
+            ["api", "graphql", "-f", "query=mutation { x }"],
+        ):
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    self.assertIsNotNone(ghshim.refusal_for(argv, role))
+
+    def test_merge_api_names_korapy_merge(self):
+        message = ghshim.refusal_for(["api", "repos/o/r/pulls/12/merge", "-X", "PUT"], "worker")
+        self.assertIn("korapy merge", message)
+
+    def test_non_merge_api_write_names_the_operator(self):
+        # The merge hint matches the endpoint path, not payload text: a
+        # write whose body merely contains "merge" names the operator.
+        for role in self.ROLES:
+            message = ghshim.refusal_for(
+                ["api", "repos/o/r/issues/1", "-X", "POST", "-f", "title=emergency fix"],
+                role,
+            )
+            self.assertIsNotNone(message)
+            self.assertNotIn("korapy merge", message)
+            self.assertIn("operator", message)
+
+    def test_unreadable_flags_before_api_are_refused(self):
+        # A flag the shim skips alone (`--version` drops without its
+        # neighbour) leaves `api` past a word the analysis cannot read,
+        # so the shape refuses instead of guessing. (872)
+        for argv in (
+            ["--version", "api", "repos/o/r"],
+            ["--help", "api", "repos/o/r"],
+        ):
+            with self.subTest(argv=argv):
+                for role in self.ROLES:
+                    message = ghshim.refusal_for(argv, role)
+                    self.assertIsNotNone(message, f"{argv} allowed for {role}")
+                    self.assertIn("cannot read", message)
+
+
+class CommandWordsTest(unittest.TestCase):
+    """Flag words never hide the dispatched command.
+
+    The normalization mirrors how `gh` finds the subcommand: a
+    `--flag value` pair drops together, `--flag=value` and attached
+    shorts drop whole, and only known booleans drop alone. The first
+    two command words are what `gh` dispatches.
+    """
+
+    def test_plain_argv_is_untouched(self):
+        self.assertEqual(ghshim._command_words(["pr", "merge", "12"]), ["pr", "merge", "12"])
+        self.assertEqual(ghshim._command_words([]), [])
+
+    def test_long_flag_and_value_drop_together(self):
+        self.assertEqual(
+            ghshim._command_words(["pr", "--repo", "o/r", "merge", "12"]),
+            ["pr", "merge", "12"],
+        )
+
+    def test_attached_flag_value_drops_whole(self):
+        self.assertEqual(
+            ghshim._command_words(["pr", "--repo=o/r", "merge", "12"]),
+            ["pr", "merge", "12"],
+        )
+
+    def test_short_flag_and_value_drop_together(self):
+        self.assertEqual(
+            ghshim._command_words(["pr", "-R", "o/r", "merge", "12"]),
+            ["pr", "merge", "12"],
+        )
+
+    def test_attached_short_drops_whole(self):
+        self.assertEqual(ghshim._command_words(["api", "x", "-XPOST"]), ["api", "x"])
+        self.assertEqual(
+            ghshim._command_words(["pr", "-Ro/r", "merge", "12"]), ["pr", "merge", "12"]
+        )
+
+    def test_help_drops_alone(self):
+        self.assertEqual(ghshim._command_words(["pr", "--help", "merge"]), ["pr", "merge"])
+        self.assertEqual(ghshim._command_words(["pr", "-h", "merge"]), ["pr", "merge"])
+
+    def test_version_drops_alone_like_help(self):
+        self.assertEqual(ghshim._command_words(["--version", "pr", "merge"]), ["pr", "merge"])
+        self.assertEqual(ghshim._command_words(["-V", "pr", "merge"]), ["pr", "merge"])
+        self.assertEqual(ghshim._command_words(["--version"]), [])
+        for role in ("worker", "triage", "research", "reviewer", "coordinator"):
+            with self.subTest(role=role):
+                self.assertIsNotNone(ghshim.refusal_for(["--version", "pr", "merge"], role))
+                self.assertIsNone(ghshim.refusal_for(["--version"], role))
+
+    def test_unknown_flag_consumes_its_neighbour_like_gh(self):
+        self.assertEqual(ghshim._command_words(["pr", "--bogus", "merge"]), ["pr"])
+        self.assertEqual(ghshim._command_words(["--version"]), [])
+
+    def test_double_dash_keeps_the_rest_verbatim(self):
+        self.assertEqual(
+            ghshim._command_words(["pr", "--", "merge", "12"]), ["pr", "--", "merge", "12"]
+        )
+
+
+class ReviewerAllowTest(unittest.TestCase):
+    """Reviewers may only read, comment and review; other roles comment only."""
+
+    REVIEW_WRITES = [
+        ["pr", "comment", "12", "--body", "lgtm"],
+        ["issue", "comment", "12", "--body", "noted"],
+        ["pr", "--repo", "o/r", "comment", "12", "--body", "noted"],
+        ["pr", "review", "12", "--comment", "--body", "lgtm"],
+        ["pr", "review", "12"],
+        ["pr", "review", "12", "--request-changes", "--body", "fix"],
+        ["pr", "--repo", "o/r", "review", "12", "--comment", "--body", "lgtm"],
+        # A value shorthand stops the bundle walk: `-baX` is body
+        # `aX`, never approve, so the plain review stays allowed.
+        ["pr", "review", "12", "-baX"],
+    ]
+
+    def test_reviewer_writes_beyond_comment_and_review_are_refused(self):
+        for argv in (
+            ["pr", "create", "--title", "t"],
+            ["issue", "create", "--title", "t"],
+            ["issue", "edit", "12", "--add-label", "bug"],
+            ["pr", "edit", "12", "--title", "t"],
+            ["repo", "delete", "o/r"],
+            # Local writes and local-filesystem writes are not comments.
+            ["pr", "checkout", "12"],
+            ["issue", "develop", "12"],
+            ["label", "clone", "--source", "o/r"],
+            ["repo", "clone", "o/r"],
+            ["gist", "clone", "abc"],
+            ["release", "download", "v1"],
+            ["run", "download", "123"],
+            ["auth", "login"],
+            ["config", "set", "editor", "vim"],
+            ["alias", "set", "mg", "pr merge"],
+            ["api", "repos/o/r/issues/12", "-X", "DELETE"],
+            # Flags before the subcommand must not smuggle a write past.
+            ["pr", "--repo", "o/r", "edit", "12", "--title", "t"],
+            ["pr", "--repo", "o/r", "checkout", "12"],
+            ["pr", "review", "12", "--approve"],
+            ["pr", "review", "12", "-a", "--body", "LGTM"],
+            ["pr", "review", "12", "-a=true", "--body", "x"],
+            ["pr", "review", "12", "-abLGTM"],
+            ["pr", "review", "12", "-ca", "--body", "x"],
+            ["pr", "review", "12", "--dismiss", "--body", "x"],
+            ["issue", "comment", "12", "--edit-last", "--body", "x"],
+            ["issue", "comment", "12", "--delete-last", "--yes"],
+            ["auth", "status", "--show-token"],
+            ["auth", "status", "-t=true"],
+            ["auth", "status", "-at"],
+        ):
+            with self.subTest(argv=argv):
+                message = ghshim.refusal_for(argv, "reviewer")
+                self.assertIsNotNone(message, f"{argv} allowed for reviewer")
+                self.assertIn("gh shim: refusing", message)
+                self.assertIn("for role reviewer", message)
+                self.assertIn("korapy.github.ghshim", message)
+
+    def test_reviewer_reads_comments_and_reviews_pass(self):
+        for argv in (
+            ["pr", "view", "12"],
+            ["pr", "list"],
+            ["issue", "view", "12"],
+            ["issue", "list"],
+            ["run", "view", "123"],
+            ["auth", "status"],
+            # The reviewer's push path stays open on HTTPS-fallback
+            # hosts; only `store` (refused above) is closed.
+            ["auth", "git-credential", "get"],
+            ["extension", "list"],
+            ["api", "repos/o/r/pulls/12"],
+            ["api", "graphql", "-f", "query={ viewer { login } }"],
+            ["pr", "--repo", "o/r", "view", "12"],
+            ["issue", "--repo", "o/r", "comment", "12", "--body", "noted"],
+        ) + tuple(list(row) for row in self.REVIEW_WRITES):
+            with self.subTest(argv=argv):
+                self.assertIsNone(ghshim.refusal_for(argv, "reviewer"))
+
+    def test_pr_review_is_reviewer_only(self):
+        for argv in (
+            ["pr", "review", "12", "--comment", "--body", "lgtm"],
+            ["pr", "review", "12"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIsNone(ghshim.refusal_for(argv, "reviewer"))
+                for role in ("worker", "triage", "research", "coordinator"):
+                    message = ghshim.refusal_for(argv, role)
+                    self.assertIsNotNone(message, f"{argv} allowed for {role}")
+
+    def test_reviewer_only_refusal_points_at_comment_and_review(self):
+        message = ghshim.refusal_for(["pr", "create", "--title", "t"], "reviewer")
+        self.assertIn("comment", message)
+        self.assertIn("review", message)
+
+
+class RoleConstantsAgreeTest(unittest.TestCase):
+    """Facts the shim repeats have one owner; the copies agree by test."""
+
+    def test_role_names_match_prompts(self):
+        from korapy import prompts, reviewrecord
+
+        self.assertEqual(ghshim.REVIEWER_ROLE, "reviewer")
+        self.assertEqual(ghshim.REVIEWER_ROLE, reviewrecord.REVIEWER_ROLE)
+        self.assertIn(ghshim.REVIEWER_ROLE, prompts.ROLES)
+        self.assertEqual(ghshim.DEFAULT_ROLE, prompts.DEFAULT_ROLE)
+        self.assertEqual(set(ghshim.AGENT_ROLES), set(prompts.ROLES))
+
+    def test_allow_table_keeps_the_flows_agents_need(self):
+        # The table contents are the design; pin the shapes the prompts
+        # and the push path need so a cleanup cannot drop them silently.
+        # `issue`/`pr` create and edit stay unnamed, so loop-managed
+        # labels cannot be set from outside the loop at all.
+        self.assertIn(("issue", "comment"), ghshim._AGENT_WRITES)
+        self.assertIn(("pr", "comment"), ghshim._AGENT_WRITES)
+        self.assertIn(("pr", "review"), ghshim._REVIEWER_WRITES)
+        self.assertNotIn(("pr", "review"), ghshim._AGENT_WRITES)
+        self.assertNotIn(("issue", "create"), ghshim._AGENT_WRITES)
+        self.assertNotIn(("pr", "create"), ghshim._AGENT_WRITES)
+        self.assertIsNone(ghshim.refusal_for(["auth", "git-credential", "get"], "worker"))
+
+
+class RefusalEndToEndTest(unittest.TestCase):
+    """Refused agent calls exit 4 before the real gh runs; korapy's own pass."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.shimdir = os.path.join(self.tmp.name, "shim")
+        self.bindir = os.path.join(self.tmp.name, "bin")
+        os.makedirs(self.bindir)
+        self.wrapper = ghshim.install_shim(self.shimdir, state=self.tmp.name)
+        # The base env models a shell with no agent id and no session
+        # pointer, which reads as the worker role. Agent cases add both
+        # through `_agent_env`.
+        self.env = dict(
+            os.environ,
+            PATH=os.pathsep.join([self.shimdir, self.bindir]),
+            PYTHONPATH=SRC_DIR,
+            KORAPY_STATE=self.tmp.name,
+        )
+        self.env.pop(ghshim.DEPTH_ENV, None)
+        self.env.pop(ghshim.SESSION_ENV, None)
+        self.env.pop("KORAPY_AGENT_ID", None)
+
+    def _stub(self, body):
+        path = os.path.join(self.bindir, "gh")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(body)
+        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+
+    def _shim(self, *argv, env=None):
+        return subprocess.run(
+            [self.wrapper] + list(argv),
+            capture_output=True,
+            env=self.env if env is None else env,
+            timeout=120,
+        )
+
+    def _log(self):
+        with open(os.path.join(self.tmp.name, "gh-calls.jsonl"), encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def _agent_env(self, role="worker"):
+        session = os.path.join(self.tmp.name, "sessions", "lib-5", f"{role}-0")
+        os.makedirs(session, exist_ok=True)
+        with open(os.path.join(session, "role"), "w", encoding="utf-8") as handle:
+            handle.write(role + "\n")
+        return dict(self.env, KORAPY_AGENT_ID="shim-test@h", KORAPY_SESSION=session)
+
+    def test_worker_pr_merge_is_refused_before_gh_runs(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "merge", "12", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertIn(b"korapy merge", proc.stderr)
+        (rec,) = self._log()
+        self.assertEqual(rec["exit"], 4)
+        self.assertEqual(rec["argv"], ["pr", "merge"])
+
+    def test_worker_flagged_merge_is_refused_before_gh_runs(self):
+        # A persistent flag before the subcommand dispatches the same
+        # merge inside `gh`; the shim refuses it all the same.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "--repo", "o/r", "merge", "12", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"korapy merge", proc.stderr)
+
+    def test_reviewer_pr_create_is_refused(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "create", "--title", "t", env=self._agent_env("reviewer"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"comment", proc.stderr)
+
+    def test_shell_without_a_session_is_refused(self):
+        # Fail-closed (872): no session pointer and no agent id reads
+        # as the worker role, so the merge refuses and gh never runs.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "merge", "12")
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"korapy merge", proc.stderr)
+        (rec,) = self._log()
+        self.assertEqual(rec["exit"], 4)
+        self.assertEqual(rec["argv"], ["pr", "merge"])
+
+    def test_flagged_merge_without_a_session_is_refused(self):
+        # Flags and all, the call still refuses: unsetting variables
+        # never escapes the list.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "--repo", "o/r", "merge", "12")
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"korapy merge", proc.stderr)
+
+    def test_allowed_read_without_a_session_passes_through(self):
+        # Fail-closed refuses writes; allowlisted reads still reach gh.
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._shim("pr", "view", "12")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
+
+    def test_coordinator_merge_is_refused_before_gh_runs(self):
+        # The coordinator runs under the shared tables like a worker.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "merge", "12", env=self._agent_env("coordinator"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"for role coordinator", proc.stderr)
+        self.assertIn(b"korapy merge", proc.stderr)
+
+    def test_agent_id_without_a_session_is_refused(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        env = dict(self.env, KORAPY_AGENT_ID="shim-test@h")
+        proc = self._shim("pr", "merge", "12", env=env)
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertIn(b"korapy merge", proc.stderr)
+
+    def test_worker_auth_show_token_is_refused_before_gh_runs(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("auth", "status", "--show-token", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"operator", proc.stderr)
+        (rec,) = self._log()
+        self.assertEqual(rec["exit"], 4)
+        self.assertEqual(rec["argv"], ["auth", "status"])
+
+    def test_worker_auth_show_token_short_is_refused_before_gh_runs(self):
+        # The `-t` short form prints the same token; the refusal reads
+        # the raw words, so the spelling does not matter.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("auth", "status", "-t", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"operator", proc.stderr)
+
+    def test_worker_git_credential_get_passes_through(self):
+        # The unit's push path: git's `!gh auth git-credential` helper
+        # must reach the real gh, or HTTPS-fallback pushes fail.
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._shim("auth", "git-credential", "get", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
+
+    def test_forged_marker_does_not_exempt_refusal(self):
+        # The 872 bypass: one export used to skip the whole list. The
+        # marker is deleted, so whatever the environment carries, the
+        # merge is refused and gh never runs.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        env = dict(self._agent_env("worker"), **{"KORAPY_GH_PACED": "1"})
+        proc = self._shim("pr", "merge", "12", env=env)
+        self.assertEqual(proc.returncode, 4)
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"korapy merge", proc.stderr)
+
+    def test_allowed_comment_passes_through(self):
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._shim(
+            "issue", "comment", "12", "--body", "noted", env=self._agent_env("worker")
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
+
+    def test_worker_extension_upgrade_is_refused_before_gh_runs(self):
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("extension", "upgrade", "--all", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"operator", proc.stderr)
+        (rec,) = self._log()
+        self.assertEqual(rec["exit"], 4)
+
+    def test_worker_issue_create_is_refused_before_gh_runs(self):
+        # `create` is unnamed, so loop-managed labels cannot be set from
+        # outside the loop in any flag spelling.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim(
+            "issue", "create", "--title", "t", "-l", "hold", env=self._agent_env("worker")
+        )
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"not in the agent allow list", proc.stderr)
+
+    def test_worker_pr_view_reaches_gh(self):
+        # An allowlisted read passes through to the real gh.
+        self._stub("#!/bin/sh\necho ok\nexit 0\n")
+        proc = self._shim("pr", "view", "12", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b"ok\n")
+
+    def test_worker_bare_alias_is_refused_before_gh_runs(self):
+        # A bare alias name reads as an unknown group, so the pre-existing
+        # alias bypass (`gh mg 12` for `gh pr merge 12`) never runs.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("mg", "12", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"not in the agent allow list", proc.stderr)
+
+    def test_worker_unknown_subcommand_is_refused_before_gh_runs(self):
+        # Deny by default: a subcommand no table names stays refused.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("pr", "frobnicate", "12", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"not in the agent allow list", proc.stderr)
+
+    def test_worker_codespace_list_is_refused_before_gh_runs(self):
+        # The allow list names no codespace shape, reads included, so
+        # even a read-only listing is refused: the over-deny is deliberate.
+        self._stub("#!/bin/sh\necho ran\nexit 0\n")
+        proc = self._shim("codespace", "list", env=self._agent_env("worker"))
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"ran", proc.stdout)
+        self.assertIn(b"operator", proc.stderr)
 
 
 if __name__ == "__main__":

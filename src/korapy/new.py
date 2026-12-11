@@ -410,19 +410,41 @@ def _kept_line(target, rel, template):
 
 
 def _production_forge():
-    """The live forge over the production `gh` runner."""
-    from korapy.github import forge as ghforge
-    from korapy.github.gh import paced_run_with_reset_wait
+    """The live forge over the production `gh` runner.
 
-    return ghforge.GithubForge(paced_run_with_reset_wait)
+    The call log tag is `new`, apart from the drive loop's own
+    `drive`, so `gh-calls` attributes the setup calls on their own.
+    Setup writes are productive calls, so they draw the agent class,
+    spending the reserve the loop's own reads stop at.
+    """
+    from korapy.github import forge as ghforge
+    from korapy.github import gh
+
+    return ghforge.GithubForge(
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(
+            args, caller="new", priority=gh.AGENT_PRIORITY, **kwargs
+        ),
+        caller="new",
+        priority=gh.AGENT_PRIORITY,
+    )
 
 
 def _production_tracker():
-    """The live tracker over the production `gh` runner."""
-    from korapy.github import tracker as ghtracker
-    from korapy.github.gh import paced_run_with_reset_wait
+    """The live tracker over the production `gh` runner.
 
-    return ghtracker.GithubTracker(paced_run_with_reset_wait)
+    The call log tag is `new`, apart from the drive loop's own
+    `drive`, so `gh-calls` attributes the setup calls on their own.
+    Setup calls are productive, so they draw the agent class,
+    spending the reserve the loop's own reads stop at.
+    """
+    from korapy.github import tracker as ghtracker
+    from korapy.github import gh
+
+    return ghtracker.GithubTracker(
+        lambda args, **kwargs: gh.paced_run_with_reset_wait(
+            args, caller="new", priority=gh.AGENT_PRIORITY, **kwargs
+        )
+    )
 
 
 def _production_provisioner_factory():
@@ -494,18 +516,56 @@ def _remote_created(repo, forge):
         return False
 
 
-def _bootstrap_labels(repo, tracker):
+def _resolved_hold_label(ops_root, entry_name):
+    """The new entry's resolved `board.hold_label`: `(label, problem)`.
+
+    `init.apply` just wrote the ops root, so the read normally answers
+    the entry's configured label (including a `--set
+    board.hold_label=` value). Only a transient `OSError` right after
+    the write retries once before giving up: a `SettingsError` or
+    `PathError` is deterministic and fails fast. `label` is
+    None on failure and reads as the default at ensure time; `problem`
+    is None on success, else the failure text the caller reports beside
+    the bootstrap report instead of failing silent to the default (the
+    gate and the policy resolve the same setting separately, so a quiet
+    default here would bootstrap one label while they enforce another).
+    """
+    last: Exception | None = None
+    for _ in range(2):
+        try:
+            return settings.load(root=ops_root, repo=entry_name)["board.hold_label"], None
+        except (settings.SettingsError, paths.PathError) as err:
+            return None, str(err)
+        except OSError as err:
+            last = err
+    return None, str(last)
+
+
+def _bootstrap_labels(repo, tracker, *, hold_label=None, hold_problem=None):
     """Ensure the board labels, printing the created/kept/refused report.
 
-    Returns `(changed, refused)`, or None when the tracker is
+    `hold_label` carries the new entry's resolved `board.hold_label`
+    (None reads as the default): the hold entry is created under that
+    name, the way `github setup` creates it. `hold_problem` carries
+    the resolver failure text (None on success): printed beside the
+    report, so an unreadable setting never quietly bootstraps the
+    default while the gate and the policy later enforce the configured
+    label. Returns `(changed, refused)`, or None when the tracker is
     unreachable: the manual `github setup` command is printed as the
     next step, and the caller exits 3. A validation rejection (a 422
     the tracker answered) is refused, not unreachable: only the reason
     line is printed here and `(False, True)` is returned, so the caller
     takes its refused branch with the same next step (exit 1).
     """
+    if hold_problem is not None:
+        sys.stdout.write(
+            f"hold label unreadable on {repo} ({hold_problem}): bootstrapping "
+            f"the default {tracker_iface.HOLD_LABEL!r}; next: korapy github setup\n"
+        )
     try:
-        report = tracker.ensure_labels(repo)
+        report = tracker.ensure_labels(repo, hold_label=hold_label)
+    except ValueError as err:
+        raise NewError(f"korapy: {err}") from None
     except tracker_iface.TrackerRejected as err:
         sys.stdout.write(f"labels on {repo} not bootstrapped: {err}\n")
         return False, True
@@ -584,7 +644,7 @@ def _bootstrap_board(repo, entry_name, ops_root, provisioner_factory, target, gi
     sys.stdout.write(tracker_iface.render_provision(repo, provision))
     if provision.refused:
         return bool(provision.created), True
-    toml_target = os.path.join(ops_root, settings.PROJECT_FILE)
+    toml_target = settings.project_path(ops_root)
     new_text, noop = init.board_table_change(toml_target, entry_name, spec, provision)
     if not noop:
         try:
@@ -752,7 +812,10 @@ def _apply(opts, git, forge, tracker, provisioner_factory):
             remote_changed = True
             sys.stdout.write(f"created remote {repo}\n")
         origin_changed = _ensure_origin(target, url, git)
-        bootstrapped = _bootstrap_labels(repo, tracker)
+        hold_label, hold_problem = _resolved_hold_label(ops_root, opts.name)
+        bootstrapped = _bootstrap_labels(
+            repo, tracker, hold_label=hold_label, hold_problem=hold_problem
+        )
         if bootstrapped is None:
             return UNREACHABLE
         labels_changed, refused = bootstrapped

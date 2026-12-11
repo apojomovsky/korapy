@@ -9,11 +9,21 @@ the `serve` verb. S3 adds the filtered views: `/v1/agents`,
 S4 adds `/v1/events`, `/v1/journal` (live plus archives, opaque
 cursors), and the `/v1/stream` Server-Sent Events over the snapshot
 digest, the event queue, and the logbook.
-S5 adds the snapshot TTL cache, the generation counter with `ETag`/`304`,
+S5 adds the background snapshot build, the generation counter with
+`ETag`/`304`, the `Age` and staleness headers, the 503 warming answer,
 and the request counters in `/v1/health`.
+S6 adds `/v1/timeline`: one ticket's twelve progress steps with real
+times from `timeline.build_timeline`, code-folded journal events, and
+per-round review rows; the created-time, pull-discovery and check
+reads pace through the tracker and forge and cache (created forever,
+pulls per ticket, checks per head SHA) with a background refresh, so
+a cold view answers from local files with `partial` true instead of
+blocking, and everything else reads local files.
 Every endpoint reads local files through injected readers, so the API
 can never disagree with the CLI. No `gh`, no network, no service
-control in this module.
+control in this module, except the timeline's own paced and cached
+tracker and forge reads (S6 above): `serve.py` itself still names
+neither seam.
 """
 
 import argparse
@@ -46,13 +56,14 @@ from korapy import (
     reviewrecord,
     settings,
     snapshot,
+    timeline,
     webui,
 )
 from korapy.netbind import is_loopback, is_loopback_host, server_family
 
 OK, RACE, UNREACHABLE, USAGE = 0, 2, 3, 4
 
-#: Seconds one built snapshot is shared between requests. The one owner
+#: Seconds between background snapshot rebuilds. The one owner
 #: for the default used by the setting, `_State`, and `make_server`.
 SNAPSHOT_TTL_S_DEFAULT = 2
 
@@ -82,7 +93,8 @@ settings.register(
     "serve.snapshot_ttl_s",
     int,
     SNAPSHOT_TTL_S_DEFAULT,
-    "seconds one built snapshot is shared between requests",
+    "seconds between background snapshot rebuilds; every request serves "
+    "the last good build instantly and says how old it is",
 )
 #: Default cap for one tail read. The single source for the setting
 #: default, the `_State` default, and the `make_server` default below:
@@ -129,13 +141,13 @@ JOURNAL_LIMIT_DEFAULT = 100
 JOURNAL_LIMIT_MAX = 1000
 
 #: Activity entries one listing returns unless `?limit=` says otherwise.
-#: The same bounds style as the board route: the default and the max
-#: agree with `BOARD_LIMIT_DEFAULT` and `BOARD_LIMIT_MAX` on purpose,
-#: so one rule paces every list view.
-ACTIVITY_LIMIT_DEFAULT = 100
+#: The board route's default: one rule paces every list view, so the
+#: agreement is derived, never repeated.
+ACTIVITY_LIMIT_DEFAULT = BOARD_LIMIT_DEFAULT
 
 #: Activity entries one listing never returns more than; a larger `?limit=` clamps.
-ACTIVITY_LIMIT_MAX = 1000
+#: The board route's max, derived for the same reason.
+ACTIVITY_LIMIT_MAX = BOARD_LIMIT_MAX
 
 #: Stream topics: the snapshot digest, one project's event queue, and
 #: one project's logbook. `?topics=` names a comma-separated subset.
@@ -157,6 +169,14 @@ STREAM_RETRY_AFTER_S = 1
 #: The generic 500 body: the detail goes to stderr, never the wire.
 UNAVAILABLE = "snapshot unavailable"
 
+#: The 503 body before the first build lands: the server is up but has
+#: nothing to serve yet. A request never waits for a build; the first
+#: one after start answers this with a `Retry-After` instead.
+WARMING = "warming"
+
+#: Seconds a warming client waits before retrying the snapshot.
+WARM_RETRY_AFTER_S = 1
+
 #: The generic 500 body for the dashboard routes: kept distinct from
 #: `UNAVAILABLE` so an assets failure never sends the operator to
 #: snapshot debugging. The detail goes to stderr, never the wire.
@@ -175,7 +195,7 @@ def _err(text: str) -> None:
     print(f"korapy serve: {text}", file=sys.stderr)
 
 
-def check_bind(bind: str, port: int, *, allow_remote: bool, has_token: bool) -> str | None:
+def check_bind(bind: str, port: object, *, allow_remote: bool, has_token: bool) -> str | None:
     """Why the server must refuse to start, or None when it may listen.
 
     Section 3 refusal order: a bad port, then a non-loopback bind without
@@ -183,6 +203,8 @@ def check_bind(bind: str, port: int, *, allow_remote: bool, has_token: bool) -> 
     A loopback bind needs no token file: every request must instead
     carry a loopback Host, or it answers 421 before routing or auth.
     """
+    # `object` on purpose: misuse reads as a refused port (fail closed),
+    # never a bare `TypeError`, and the guard below stays live, not dead.
     if isinstance(port, bool) or not isinstance(port, int) or port < 0 or port > 65535:
         return f"serve port {port!r} must be 0-65535"
     if not is_loopback(bind) and not allow_remote:
@@ -303,32 +325,50 @@ def token_file_warning(path: str) -> str | None:
 def read_tail(repo: str, number: int, last: int) -> str:
     """The ticket's rendered activity lines, through `launch.tail`.
 
-    The production tail reader: resolves the repo target and returns the
-    same text `korapy tail` prints. The quota pool is empty on purpose, so
-    a read never touches the quota ledger and the read-only promise holds.
-    Raises `launch.LaunchError` when the ticket has nothing to show and
-    `settings.SettingsError` when the repo names no known target. The
-    tail handler maps both to a 404.
+    The production tail reader: `?repo=` reads through
+    `timeline.resolve_route_repo`, the one route-repo resolver the
+    timeline and peek routes share, so either the short entry name
+    or the snapshot's tracker spelling reaches the owning project's
+    checkout; a spelling no project owns falls back to the
+    checkout-relative target, the `korapy tail` rule. The quota pool
+    is empty on purpose, so a read never touches the quota ledger
+    and the read-only promise holds. Raises `launch.LaunchError`
+    when the ticket has nothing to show, `settings.SettingsError`
+    when the repo names no known target, and `timeline.RepoUnknown`
+    when no checkout knows it either. The tail handler maps all three
+    to a 404.
     """
-    root = settings.find_root(os.getcwd())
-    tgt = launch.target(root, repo)
+    root, short, _tracker = timeline.resolve_route_repo(repo)
+    tgt = launch.target(root, short)
     out = io.StringIO()
     launch.tail(tgt, number, last=last, out=out, pool_fn=lambda: [])
     return out.getvalue()
 
 
-def read_peek(repo: str, number: int, last: int, role: str | None = None) -> dict:
+def read_peek(repo: str, number: int, last: int | None, role: str | None = None) -> dict:
     """The ticket's peek document, through the one peek reader.
 
-    The production peek reader: `peek.peek_for_ticket` over the
-    session files, bounded on bytes and lines, with no quota-ledger
-    touch (the peek never calls `launch.tail`). A missing or
-    unreadable session reads `not-available` inside the document,
-    never an exception, so the handler answers it as a 200.
+    The production peek reader: `?repo=` reads through
+    `timeline.resolve_route_repo`, the one route-repo resolver the
+    timeline and tail routes share, so either the short entry name
+    or the snapshot's tracker spelling reaches the ticket's session
+    files; a spelling no checkout knows reads as given, the
+    `not-available` miss. `peek.peek_for_ticket` reads the session
+    files, bounded on bytes and entries (on lines for an explicit
+    `last`), with no quota-ledger touch (the peek never calls
+    `launch.tail`). A missing or unreadable session reads
+    `not-available` inside the document, never an exception, so the
+    handler answers it as a 200.
     """
     from korapy import peek
 
-    return peek.peek_for_ticket(repo, number, role, last=last)
+    try:
+        _root, short, _tracker = timeline.resolve_route_repo(repo)
+    except timeline.RepoUnknown:
+        wanted = repo
+    else:
+        wanted = short
+    return peek.peek_for_ticket(wanted, number, role, last=last)
 
 
 def read_project_events(project: str) -> list:
@@ -416,6 +456,23 @@ def _activity_epoch(value) -> float | None:
     return coordevents.resolved_at_epoch(value)
 
 
+def _activity_kept(row, since) -> bool:
+    """Whether one activity row survives `?since=`. Pure.
+
+    The one served-filter rule, read by both the merged feed and
+    fixture mode so a boundary change can never split them: rows
+    that are not dicts never survive, timeless rows (absent or
+    unparseable `at`) always do, and dated rows stay at or after
+    the cutoff.
+    """
+    if not isinstance(row, dict):
+        return False
+    if since is None:
+        return True
+    epoch = _activity_epoch(row.get("at"))
+    return epoch is None or epoch >= since
+
+
 def _journal_activity_row(project: str, entry: dict) -> dict:
     """One logbook entry as the merged feed shows it: the entry plus its project."""
     return {
@@ -488,14 +545,7 @@ def merge_activity(
             if not row.get("resolved_at"):
                 continue
             rows.append(_event_activity_row(project, row))
-    if since is not None:
-        kept = []
-        for row in rows:
-            epoch = _activity_epoch(row.get("at"))
-            if epoch is not None and epoch < since:
-                continue
-            kept.append(row)
-        rows = kept
+    rows = [row for row in rows if _activity_kept(row, since)]
     return sorted(rows, key=_activity_sort_key)
 
 
@@ -518,11 +568,12 @@ def count_review_rounds(repo: str, number: int, sessions_root=None) -> int:
     record validity, so the shipped count and the merge gate grade the
     same files. This is the valid-record count, not the ticket attempt
     `round` (`tickets._round`: 1 plus the fix rounds the reviews asked
-    for). An unreadable or missing reviews dir reads as zero rounds.
+    for). An unreadable or missing reviews dir, or a mistyped ticket
+    identity, reads as zero rounds.
     """
     try:
         return len(reviewrecord.all_records(repo, number, sessions_root))
-    except (ValueError, OSError):
+    except (TypeError, ValueError, OSError):
         return 0
 
 
@@ -536,11 +587,9 @@ def read_shipped() -> list:
     dashboard that polls forever never touches the GitHub budget.
     """
     with board.open_store() as store:
-        items = store.items()
+        items = store.items(state="closed")
     rows = []
     for item in items or ():
-        if getattr(item, "state", None) != "closed":
-            continue
         merged_at = getattr(item, "tracker_updated_at", 0.0)
         if not isinstance(merged_at, (int, float)) or merged_at <= 0:
             merged_at = getattr(item, "fetched_at", 0.0)
@@ -584,10 +633,10 @@ def fixture_activity(path: str) -> dict:
 
 
 #: Volatile stamps the change token ignores: the serving host stamps a
-#: fresh `now` (and per-reading `read_at`) on every build, which is
-#: staleness data, not a store change. Dropping them keeps an idle
-#: stream idle until real content moves.
-VOLATILE_KEYS = frozenset({"now", "read_at"})
+#: fresh `now`, the fleet header's local-time `now_iso`, and per-reading
+#: `read_at` on every build, which is staleness data, not a store change.
+#: Dropping them keeps an idle stream idle until real content moves.
+VOLATILE_KEYS = frozenset({"now", "now_iso", "read_at"})
 
 
 def _stable(obj):
@@ -685,8 +734,8 @@ def _page_float(raw: str | None, name: str) -> tuple[float | None, str | None]:
     its filter is not what it asked, and an infinity would echo into
     the 200 body as bare `Infinity`, which strict JSON parsers reject.
     A present-but-blank value is not a number, so it errors instead of
-    folding to absent. `max_age` and `resolved_since` both read through
-    this one validator.
+    folding to absent. `max_age`, `resolved_since`, and the activity
+    `since` all read through this one validator.
     """
     if raw is None:
         return None, None
@@ -742,12 +791,39 @@ def _fresh_headers(etag: str, now: float) -> tuple:
     return (("ETag", etag), ("Last-Modified", formatdate(now, usegmt=True)))
 
 
+def _clean_header(text: str, limit: int = 200) -> str:
+    """`text` as a header value: ASCII, one line, bounded.
+
+    The stale-build detail rides the `X-Snapshot-Error` header so a
+    failed rebuild keeps serving the last good build and still says
+    so; control bytes and non-ASCII never reach the wire.
+    """
+    cleaned = "".join(char if 32 <= ord(char) < 127 else "?" for char in text)
+    return cleaned[:limit] or "?"
+
+
 class _State:
-    """One server's injected builders, readers, clock, auth, CORS, cache, stream slots, and counters."""
+    """One server's injected builders, readers, clock, auth, CORS, cache, stream slots, and counters.
+
+    The snapshot builds in the background and serves instantly
+    (stale-while-revalidate): `rebuild` runs one build inline and
+    records its duration, `refresh_soon` triggers one background
+    rebuild when the cache is missing or older than `snapshot_ttl_s`
+    (single-flight, never two builds at once), and `start_background`
+    rebuilds immediately and then on the interval so an idle server
+    stays fresh. A request never waits for a build: it answers the
+    last good build at once (with `Age` and the generation `ETag`,
+    plus `X-Snapshot-Error` while the last rebuild failed), 503
+    warming before the first build lands, and the generic 500 once a
+    build was attempted and failed with nothing to serve.
+    """
 
     def __init__(
         self,
-        build: Callable[[], dict],
+        # `object` on purpose: the handlers below answer 500 on a
+        # non-dict builder result instead of crashing (tested), so the
+        # `isinstance` guards stay live checks, not dead ones.
+        build: Callable[[], object],
         clock: Callable[[], float],
         quiet: bool,
         allowed_origins: tuple[str, ...] = (),
@@ -757,10 +833,11 @@ class _State:
         projects_fn: Callable[[], list] | None = None,
         tail_fn: Callable[[str, int, int], str] | None = None,
         tail_max: int = TAIL_MAX_DEFAULT,
-        peek_fn: Callable[[str, int, int, "str | None"], dict] | None = None,
+        peek_fn: Callable[[str, int, "int | None", "str | None"], object] | None = None,
         events_fn: Callable[[str], list] | None = None,
         journal_fn: Callable[[str], list] | None = None,
         shipped_fn: Callable[[], list] | None = None,
+        timeline_fn: Callable[[str, int], dict] | None = None,
         activity_fixture: dict | None = None,
         max_streams: int = MAX_STREAMS_DEFAULT,
         stream_poll_s: float = STREAM_POLL_S,
@@ -786,6 +863,12 @@ class _State:
         self.events_fn = events_fn
         self.journal_fn = journal_fn
         self.shipped_fn = shipped_fn
+        self.timeline_fn = timeline_fn
+        self.timeline_created: dict = {}
+        self.timeline_checks: dict = {}
+        self.timeline_pulls: dict = {}
+        self.timeline_refreshing: set = set()
+        self.timeline_threads: list = []
         self.activity_fixture = dict(activity_fixture) if activity_fixture is not None else None
         self.max_streams = max_streams
         self.live_streams = 0
@@ -795,7 +878,215 @@ class _State:
         self.cached_doc: dict | None = None
         self.cached_at: float | None = None
         self.generation = 0
+        self.last_build_s: float | None = None
+        self.last_error: str | None = None
+        self.building = False
+        self._stop = threading.Event()
+        self._bg_thread: threading.Thread | None = None
         self.web_assets = web_assets or {}
+
+    def rebuild(self) -> bool:
+        """Run one snapshot build inline; True when the cache moved.
+
+        Single-flight: a concurrent build returns False at once, so
+        request triggers and the interval loop never stack builds.
+        Success replaces the cached document, bumps the generation,
+        stamps the duration and clears the last error; failure keeps
+        the last good build and records the error for the stale
+        header, the health row and the doctor. Never raises.
+        """
+        with self.lock:
+            if self.building:
+                return False
+            self.building = True
+        try:
+            start = self.clock()
+            try:
+                doc = self.build()
+            except Exception as exc:  # noqa: BLE001 - a request never drops the connection
+                print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+                with self.lock:
+                    self.last_error = snapshot.error_text(exc)
+                return False
+            if not isinstance(doc, dict):
+                print(
+                    "korapy serve: snapshot builder returned a non-dict document",
+                    file=sys.stderr,
+                )
+                with self.lock:
+                    self.last_error = "snapshot builder returned a non-dict document"
+                return False
+            built_s = max(0.0, self.clock() - start)
+            with self.lock:
+                self.generation += 1
+                self.cached_doc = doc
+                self.cached_at = self.clock()
+                self.last_build_s = built_s
+                self.last_error = None
+            return True
+        finally:
+            with self.lock:
+                self.building = False
+
+    def refresh_soon(self) -> None:
+        """Trigger one background rebuild when the cache is missing or stale.
+
+        Returns at once: the request serves whatever the cache holds
+        (or warming when it holds nothing) while the rebuild runs.
+        """
+        with self.lock:
+            stale = (
+                self.cached_doc is None
+                or self.cached_at is None
+                or self.clock() - self.cached_at >= self.snapshot_ttl_s
+            )
+            if not stale or self.building:
+                return
+        thread = threading.Thread(target=self.rebuild, daemon=True)
+        thread.start()
+
+    def start_background(self, interval_s: float | None = None) -> None:
+        """Rebuild now and then every interval in a daemon thread.
+
+        The interval defaults to `snapshot_ttl_s`: the one cadence for
+        demand refreshes and idle refreshes. Idempotent while the loop
+        lives; `stop_background` ends it.
+        """
+        with self.lock:
+            if self._bg_thread is not None and self._bg_thread.is_alive():
+                return
+            self._stop.clear()
+            gap = interval_s if interval_s is not None else self.snapshot_ttl_s
+            thread = threading.Thread(target=self._loop, args=(gap,), daemon=True)
+            self._bg_thread = thread
+        thread.start()
+
+    def _loop(self, gap: float) -> None:
+        self.rebuild()
+        while not self._stop.wait(max(0.0, gap)):
+            self.rebuild()
+
+    def stop_background(self) -> None:
+        """End the background loop, waiting briefly for it to land."""
+        with self.lock:
+            thread = self._bg_thread
+            self._bg_thread = None
+        self._stop.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=10)
+
+    def timeline_bundle(self, repo: str, number: int) -> dict:
+        """The production timeline bundle for one ticket, caches shared.
+
+        The injected `timeline_fn` wins when set (tests); otherwise
+        the bundle assembles from local sources plus this server's
+        created-time, pull-discovery and check-rollup caches, so a
+        cold first view answers instantly with the forge-fed steps
+        unknown (`partial` true) instead of blocking on the tracker
+        and forge seams. The exception is a ticket no local source
+        knows, which costs one synchronous tracker read (never the
+        forge) to tell apart from an unknown ticket. A partial answer
+        triggers one background refresh that fills the caches for the
+        next poll.
+        """
+        if self.timeline_fn is not None:
+            return self.timeline_fn(repo, number)
+        bundle = timeline.assemble_bundle(
+            repo,
+            number,
+            now=self.clock(),
+            created_cache=self.timeline_created,
+            checks_cache=self.timeline_checks,
+            pulls_cache=self.timeline_pulls,
+            wait_for_forge=False,
+        )
+        if bundle.get("partial"):
+            self.refresh_timeline(repo, number)
+        return bundle
+
+    def refresh_timeline(self, repo: str, number: int) -> None:
+        """Fill one ticket's forge-fed caches in the background.
+
+        Single-flight per ticket: concurrent cold polls share the one
+        refresh instead of stacking GitHub reads. The key is the
+        resolved tracker spelling (the caches' own key), so polls
+        under different spellings of the same ticket share the one
+        refresh too. Returns at once; the request already answered
+        from the caches. A refresh that finds nothing (or fails)
+        leaves at most a short negative in the caches, so the next
+        poll answers from it and only a later poll retries.
+        """
+        try:
+            _root, _short, tracker_repo = timeline.resolve_route_repo(repo)
+        except timeline.RepoUnknown:
+            tracker_repo = repo
+        key = (tracker_repo, number)
+        with self.lock:
+            if key in self.timeline_refreshing:
+                return
+            self.timeline_refreshing.add(key)
+            self.timeline_threads = [t for t in self.timeline_threads if t.is_alive()]
+            thread = threading.Thread(
+                target=self._refresh_timeline, args=(repo, number, key), daemon=True
+            )
+            self.timeline_threads.append(thread)
+        thread.start()
+
+    def _refresh_timeline(self, repo: str, number: int, key) -> None:
+        """One blocking timeline assembly, for the caches only."""
+        try:
+            timeline.assemble_bundle(
+                repo,
+                number,
+                now=self.clock(),
+                created_cache=self.timeline_created,
+                checks_cache=self.timeline_checks,
+                pulls_cache=self.timeline_pulls,
+                wait_for_forge=True,
+            )
+        except (timeline.RepoUnknown, timeline.TicketUnknown):
+            pass
+        except Exception as exc:  # noqa: BLE001 - a refresh never fails a request
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+        finally:
+            with self.lock:
+                self.timeline_refreshing.discard(key)
+
+    def join_timeline_threads(self, timeout: float = 10.0) -> None:
+        """Wait for in-flight timeline refreshes, pruning the list.
+
+        Tests drain the background refresh before their seam fakes go
+        away; production never calls this (daemons die with the
+        process).
+        """
+        with self.lock:
+            threads = [t for t in self.timeline_threads if t.is_alive()]
+        for thread in threads:
+            thread.join(timeout=max(0.0, timeout))
+        with self.lock:
+            self.timeline_threads = [t for t in self.timeline_threads if t.is_alive()]
+
+    def _serve_doc(self) -> tuple:
+        """The snapshot for this request: the last good build, instantly.
+
+        Returns `(doc, generation, now, age_s, error)`: `doc` is None
+        before the first build lands (`error` None then reads warming,
+        set reads the failed-build 500), else the cached document with
+        its age in seconds and the last rebuild error (None when the
+        last rebuild succeeded). Triggers a background rebuild when
+        the cache is missing or stale, but never waits for it.
+        """
+        with self.lock:
+            now = self.clock()
+            doc = self.cached_doc
+            generation = self.generation
+            error = self.last_error
+            if doc is None or self.cached_at is None:
+                age = None
+            else:
+                age = max(0.0, now - self.cached_at)
+        self.refresh_soon()
+        return doc, generation, now, age, error
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -912,34 +1203,31 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(401, {"error": UNAUTHORIZED})
         return ok
 
-    def _cached_doc(self) -> tuple[dict | None, int | None, float, str | None]:
-        """The snapshot for this request: a TTL cache hit or a fresh build.
+    def _stale_headers(self, etag: str, now: float, age: float, error: str | None) -> tuple:
+        """The caching headers for a served build: ETag, age and staleness.
 
-        Returns the document, its generation, the request `now`, or the
-        generic 500 body when the build failed. A failed build never
-        populates the cache, so the next request retries. A TTL of zero
-        or less rebuilds on every request.
+        `Last-Modified` still carries the serve time like before; `Age`
+        carries the build's age in whole seconds, so every response says
+        how old its build is; `X-Snapshot-Error` names the last rebuild
+        failure while the server keeps serving the last good build.
         """
-        state = self.server_state
-        with state.lock:
-            now = state.clock()
-            if state.cached_at is not None and now - state.cached_at < state.snapshot_ttl_s:
-                return state.cached_doc, state.generation, now, None
-            try:
-                doc = state.build()
-            except Exception as exc:  # noqa: BLE001 - a request never drops the connection
-                print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
-                return None, None, now, UNAVAILABLE
-            if not isinstance(doc, dict):
-                print(
-                    "korapy serve: snapshot builder returned a non-dict document",
-                    file=sys.stderr,
-                )
-                return None, None, now, UNAVAILABLE
-            state.generation += 1
-            state.cached_doc = doc
-            state.cached_at = now
-            return doc, state.generation, now, None
+        headers = list(_fresh_headers(etag, now))
+        headers.append(("Age", str(int(age or 0))))
+        if error is not None:
+            headers.append(("X-Snapshot-Error", _clean_header(error)))
+        return tuple(headers)
+
+    def _serve_missing(self, error: str | None) -> None:
+        """Answer for an empty cache: 503 warming, or the generic 500.
+
+        Warming while no build landed yet (the client retries after a
+        second); the generic 500 once a build was attempted and failed,
+        with the detail on stderr like every other 500.
+        """
+        if error is None:
+            self._send_json(503, {"error": WARMING}, (("Retry-After", str(WARM_RETRY_AFTER_S)),))
+        else:
+            self._send_json(500, {"error": UNAVAILABLE})
 
     def _is_fresh(self, etag: str) -> bool:
         """Whether the client's copy (If-None-Match) is still current."""
@@ -948,21 +1236,31 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         return any(tag.strip() in (etag, "*") for tag in presented.split(","))
 
-    def _send_not_modified(self, etag: str) -> None:
+    def _send_not_modified(
+        self, etag: str, age: float | None = None, error: str | None = None
+    ) -> None:
         """Answer 304 and count it; the client reuses its cached copy.
 
         Echoes the exact-match origin like `_send_json` does, passed
         through here (not inside `_send_empty`): the 204 preflight path
         supplies its own header, and a blanket echo would emit it twice.
+        `age` stamps the served build's age like a 200 does, so a
+        client that keeps its copy on 304 still reads how old it is;
+        `error` names the last rebuild failure like a 200 does, so a
+        polling client never misses that the served build is stale.
         """
         state = self.server_state
         with state.lock:
             state.not_modified += 1
         echo = self._echo_origin()
-        if echo is None:
-            self._send_empty(304, (("ETag", etag),))
-        else:
-            self._send_empty(304, (("ETag", etag), ("Access-Control-Allow-Origin", echo)))
+        headers = [("ETag", etag)]
+        if age is not None:
+            headers.append(("Age", str(int(age))))
+        if error is not None:
+            headers.append(("X-Snapshot-Error", _clean_header(error)))
+        if echo is not None:
+            headers.append(("Access-Control-Allow-Origin", echo))
+        self._send_empty(304, tuple(headers))
 
     def _serve_ui(self) -> None:
         """The dashboard shell: the asset table, exempt from auth but not from Host.
@@ -992,26 +1290,26 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_bytes(200, asset.data, webui.asset_headers(asset))
 
     def _serve_snapshot(self) -> None:
-        doc, generation, now, error = self._cached_doc()
-        if error is not None:
-            self._send_json(500, {"error": error})
+        doc, generation, now, age, error = self.server_state._serve_doc()
+        if doc is None:
+            self._serve_missing(error)
             return
-        assert doc is not None  # _cached_doc pairs a missing doc with an error
-        assert generation is not None  # _cached_doc pairs a missing generation with an error
+        assert generation is not None  # _serve_doc pairs a missing generation with a missing doc
+        assert age is not None  # and a missing age the same way
         etag = _etag(generation)
         if self._is_fresh(etag):
-            self._send_not_modified(etag)
+            self._send_not_modified(etag, age, error)
         else:
-            self._send_json(200, doc, _fresh_headers(etag, now))
+            self._send_json(200, doc, self._stale_headers(etag, now, age, error))
 
     def _serve_health(self) -> None:
         state = self.server_state
-        doc, generation, now, error = self._cached_doc()
-        if error is not None:
-            self._send_json(500, {"error": error})
+        doc, generation, now, age, error = state._serve_doc()
+        if doc is None:
+            self._serve_missing(error)
             return
-        assert doc is not None  # _cached_doc pairs a missing doc with an error
-        assert generation is not None  # _cached_doc pairs a missing generation with an error
+        assert generation is not None  # _serve_doc pairs a missing generation with a missing doc
+        assert age is not None  # and a missing age the same way
         degraded = sorted(
             name for name in ERROR_SECTIONS if snapshot.is_error_section(doc.get(name))
         )
@@ -1020,9 +1318,10 @@ class _Handler(BaseHTTPRequestHandler):
         with state.lock:
             total = state.total
             not_modified = state.not_modified
+            build_s = state.last_build_s
         etag = _etag(generation)
         if self._is_fresh(etag):
-            self._send_not_modified(etag)
+            self._send_not_modified(etag, age, error)
             return
         self._send_json(
             200,
@@ -1034,39 +1333,50 @@ class _Handler(BaseHTTPRequestHandler):
                 "requests_total": total,
                 "requests_304": not_modified,
                 "degraded": degraded,
+                "snapshot_age_s": int(age),
+                "snapshot_build_s": build_s,
+                "snapshot_error": error,
             },
-            _fresh_headers(etag, now),
+            self._stale_headers(etag, now, age, error),
         )
 
     def _serve_agents(self) -> None:
-        doc, generation, now, error = self._cached_doc()
-        if error is not None:
-            self._send_json(500, {"error": error})
+        doc, generation, now, age, error = self.server_state._serve_doc()
+        if doc is None:
+            self._serve_missing(error)
             return
-        assert doc is not None  # _cached_doc pairs a missing doc with an error
-        assert generation is not None  # _cached_doc pairs a missing generation with an error
+        assert generation is not None  # _serve_doc pairs a missing generation with a missing doc
+        assert age is not None  # and a missing age the same way
         etag = _etag(generation)
         if self._is_fresh(etag):
-            self._send_not_modified(etag)
+            self._send_not_modified(etag, age, error)
         else:
             self._send_json(
                 200,
-                {"fleet_header": doc.get("fleet_header"), "agents": doc.get("agents")},
-                _fresh_headers(etag, now),
+                {
+                    "fleet_header": doc.get("fleet_header"),
+                    "agents": doc.get("agents"),
+                    "agents_summary": doc.get("agents_summary"),
+                },
+                self._stale_headers(etag, now, age, error),
             )
 
     def _serve_section(self, section: str) -> None:
-        doc, generation, now, error = self._cached_doc()
-        if error is not None:
-            self._send_json(500, {"error": error})
+        doc, generation, now, age, error = self.server_state._serve_doc()
+        if doc is None:
+            self._serve_missing(error)
             return
-        assert doc is not None  # _cached_doc pairs a missing doc with an error
-        assert generation is not None  # _cached_doc pairs a missing generation with an error
+        assert generation is not None  # _serve_doc pairs a missing generation with a missing doc
+        assert age is not None  # and a missing age the same way
         etag = _etag(generation)
         if self._is_fresh(etag):
-            self._send_not_modified(etag)
+            self._send_not_modified(etag, age, error)
         else:
-            self._send_json(200, {"now": now, section: doc.get(section)}, _fresh_headers(etag, now))
+            self._send_json(
+                200,
+                {"now": now, section: doc.get(section)},
+                self._stale_headers(etag, now, age, error),
+            )
 
     def _serve_board(self) -> None:
         query = self._query()
@@ -1094,21 +1404,27 @@ class _Handler(BaseHTTPRequestHandler):
         opener = self.server_state.board_open or board.open_store
         try:
             with opener() as store:
+                # One bulk listing with its claims: the listing already
+                # carries the read-your-writes overlays, so no per-row
+                # re-read; freshness follows the `item` rule from the
+                # row's own stamp.
                 listed = store.items(repo=repo, state=state, label=label)
                 flagged = {
                     (flagged_repo, flagged_number)
                     for flagged_repo, flagged_number, _since in store.drift_flags()
                 }
+                holders = store.claims_all()
                 rows = []
-                for got in listed:
-                    item, fresh = store.item(got.repo, got.number, now=now, max_age=max_age)
-                    if item is None:
-                        continue
+                for item in listed:
+                    if max_age is not None and now - item.fetched_at > max_age:
+                        fresh = False
+                    else:
+                        fresh = True
                     rows.append(
                         _board_row(
                             item,
                             fresh,
-                            store.claim_of(item.repo, item.number),
+                            holders.get((item.repo, item.number)),
                             slim=not full,
                             drift=(item.repo, item.number) in flagged,
                         )
@@ -1174,7 +1490,7 @@ class _Handler(BaseHTTPRequestHandler):
         reader = self.server_state.tail_fn or read_tail
         try:
             text = reader(repo, number, limit)
-        except (launch.LaunchError, settings.SettingsError):
+        except (launch.LaunchError, settings.SettingsError, timeline.RepoUnknown):
             self._send_json(404, {"error": "not found"})
         except Exception as exc:  # noqa: BLE001 - a request never drops the connection
             print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
@@ -1183,12 +1499,15 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_text(200, text)
 
     def _serve_peek(self) -> None:
-        """The peek pane's document: bounded lines with local stamps.
+        """The peek pane's document: bounded entries with local stamps.
 
         Validation mirrors the tail route (the caller must know its
         request is not what it asked), while a missing session is a
         200 `not-available` document, never a 404: the pane states
-        the miss in its own words instead of an error body.
+        the miss in its own words instead of an error body. With no
+        `?last=` the reader answers the newest entries; an explicit
+        `last` asks for the newest lines instead, clamped to the
+        reader's line cap.
         """
         from korapy import peek as peek_module
 
@@ -1203,7 +1522,7 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_json(400, {"error": f"number {raw_number!r} is not an integer"})
             return
-        limit = peek_module.MAX_LINES
+        limit: int | None = None
         raw_last = query.get("last")
         if raw_last is not None:
             try:
@@ -1214,7 +1533,7 @@ class _Handler(BaseHTTPRequestHandler):
             if limit < 1:
                 self._send_json(400, {"error": f"last {raw_last!r} must be 1 or more"})
                 return
-        limit = min(limit, peek_module.MAX_LINES)
+            limit = min(limit, peek_module.MAX_LINES)
         role = query.get("role") or None
         reader = self.server_state.peek_fn or read_peek
         try:
@@ -1227,27 +1546,22 @@ class _Handler(BaseHTTPRequestHandler):
             print("korapy serve: peek reader returned a non-dict document", file=sys.stderr)
             self._send_json(500, {"error": "peek unavailable"})
             return
-        # The bound holds at the seam, whichever reader answered:
-        # newest `limit` lines, each stamp and text capped.
+        # The bound holds at the seam, whichever reader answered, through
+        # `peek.normalize_line`, the one row normalizer the fixture
+        # reader shares: an explicit `last` keeps the newest lines, the
+        # entry-bounded default keeps the newest `MAX_DEFAULT_ROWS` rows
+        # (the production reader's entry cap fits inside, so its document
+        # still passes through whole), every row carries its record head,
+        # each stamp, kind and text is capped, and a bare `unknown` says
+        # why in the text. Says rows keep the wider message width through
+        # the one peek cap, so a message is never cut mid-word here
+        # after surviving the reader whole.
         raw_lines = doc.get("lines") or []
-        kept = raw_lines[-limit:] if limit else []
-        lines = []
-        for row in kept:
-            if isinstance(row, dict):
-                at = row.get("at")
-                text = row.get("text")
-                lines.append(
-                    {
-                        "at": (at if isinstance(at, str) and at else "unknown")[
-                            : peek_module.STAMP_WIDTH
-                        ],
-                        "text": (text if isinstance(text, str) and text else "unknown")[
-                            : peek_module.LINE_WIDTH
-                        ],
-                    }
-                )
-            else:
-                lines.append({"at": "unknown", "text": "unknown"})
+        if limit is None:
+            kept = raw_lines[-peek_module.MAX_DEFAULT_ROWS :]
+        else:
+            kept = raw_lines[-limit:]
+        lines = [peek_module.normalize_line(row) for row in kept]
         state = (
             doc.get("state") if doc.get("state") in ("ready", "not-available") else "not-available"
         )
@@ -1261,6 +1575,68 @@ class _Handler(BaseHTTPRequestHandler):
                 }
             },
         )
+
+    def _serve_timeline(self) -> None:
+        """One ticket's progress timeline: steps with real times, folded events.
+
+        `?repo=` names the ticket's repo (the short entry name or the
+        snapshot's tracker spelling, the tail and peek spelling too)
+        and `?number=` the ticket; both are required and the number
+        must be a positive integer, the tail route's rule, so the
+        caller knows its request is not what it asked. An unknown repo
+        answers 404 `unknown repo` and a ticket no source knows
+        answers 404 `unknown ticket`, so the caller can tell a bad
+        name from a missing ticket; a settings or launch failure
+        answers the generic 500 body with the cause on stderr, the
+        board route's pattern, never a silent 404. A source outage
+        with a local trace degrades the steps to unknown instead of
+        failing, while an outage with no local trace at all answers
+        the generic 500 body the same way. A cold cache answers from
+        local sources with the forge-fed steps `unknown` and `partial`
+        true while one background refresh fills the caches.
+        """
+        query = self._query()
+        repo = query.get("repo") or None
+        raw_number = query.get("number")
+        if repo is None or raw_number is None:
+            self._send_json(400, {"error": "timeline needs ?repo= and ?number="})
+            return
+        try:
+            number = int(raw_number)
+        except ValueError:
+            self._send_json(400, {"error": f"number {raw_number!r} is not an integer"})
+            return
+        if number < 1:
+            self._send_json(400, {"error": f"number {raw_number!r} must be 1 or more"})
+            return
+        now = self.server_state.clock()
+        try:
+            bundle = self.server_state.timeline_bundle(repo, number)
+        except timeline.RepoUnknown:
+            self._send_json(404, {"error": "unknown repo"})
+            return
+        except timeline.TicketUnknown:
+            self._send_json(404, {"error": "unknown ticket"})
+            return
+        except (launch.LaunchError, settings.SettingsError) as exc:
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+            self._send_json(500, {"error": "timeline unavailable"})
+            return
+        except Exception as exc:  # noqa: BLE001 - a request never drops the connection
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+            self._send_json(500, {"error": "timeline unavailable"})
+            return
+        try:
+            doc = timeline.build_timeline(bundle, now)
+        except Exception as exc:  # noqa: BLE001 - a bad bundle reads as unavailable, not a crash
+            print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
+            self._send_json(500, {"error": "timeline unavailable"})
+            return
+        if not isinstance(doc, dict):
+            print("korapy serve: timeline builder returned a non-dict document", file=sys.stderr)
+            self._send_json(500, {"error": "timeline unavailable"})
+            return
+        self._send_json(200, doc)
 
     def _serve_events(self) -> None:
         query = self._query()
@@ -1394,14 +1770,7 @@ class _Handler(BaseHTTPRequestHandler):
                 print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
                 self._send_json(500, {"error": "activity unavailable"})
                 return
-            rows = []
-            for row in raw_entries:
-                if not isinstance(row, dict):
-                    continue
-                epoch = _activity_epoch(row.get("at"))
-                if since is not None and epoch is not None and epoch < since:
-                    continue
-                rows.append(row)
+            rows = [row for row in raw_entries if _activity_kept(row, since)]
             merged = sorted(rows, key=_activity_sort_key)
             shipped = _sort_shipped(raw_shipped)[:limit]
             self._send_json(
@@ -1545,17 +1914,10 @@ class _Handler(BaseHTTPRequestHandler):
         events_fn = state.events_fn or read_project_events
         journal_fn = state.journal_fn or read_project_journal
         if "snapshot" in topics:
-            try:
-                doc = state.build()
-            except Exception as exc:  # noqa: BLE001 - a stillborn stream answers 500, not silence
-                print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
-                self._send_json(500, {"error": "stream unavailable"})
-                return
+            # The served digest, never a fresh build: a snapshot poll
+            # every 0.2 s must not rebuild a 6 s snapshot each time.
+            doc, _, _, _, _ = state._serve_doc()
             if not isinstance(doc, dict):
-                print(
-                    "korapy serve: snapshot builder returned a non-dict document",
-                    file=sys.stderr,
-                )
                 self._send_json(500, {"error": "stream unavailable"})
                 return
             snap_digest = _digest(doc)
@@ -1635,19 +1997,15 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 idle = True
                 if snap_digest is not None:
-                    try:
-                        doc = state.build()
-                    except Exception as exc:  # noqa: BLE001 - a failed poll heals on the next one
-                        print(f"korapy serve: {snapshot.error_text(exc)}", file=sys.stderr)
-                    else:
-                        if isinstance(doc, dict):
-                            digest = _digest(doc)
-                            if digest != snap_digest:
-                                snap_digest = digest
-                                self._emit_stream(
-                                    "snapshot", _sid("snapshot", digest), {"digest": digest}
-                                )
-                                idle = False
+                    doc, _, _, _, _ = state._serve_doc()
+                    if isinstance(doc, dict):
+                        digest = _digest(doc)
+                        if digest != snap_digest:
+                            snap_digest = digest
+                            self._emit_stream(
+                                "snapshot", _sid("snapshot", digest), {"digest": digest}
+                            )
+                            idle = False
                 if unresolved is not None:
                     try:
                         rows = events_fn(project)
@@ -1738,6 +2096,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._serve_tail()
         elif path == "/v1/peek":
             self._serve_peek()
+        elif path == "/v1/timeline":
+            self._serve_timeline()
         elif path == "/v1/events":
             self._serve_events()
         elif path == "/v1/journal":
@@ -1801,8 +2161,21 @@ class _Handler(BaseHTTPRequestHandler):
         raise AttributeError(name)
 
 
+class _Server(ThreadingHTTPServer):
+    """An HTTP server carrying its `_State`: the served snapshot cache.
+
+    The one server type `make_server` returns, so the background loop
+    (`state.start_background`) and the tests driving `rebuild` read a
+    typed attribute instead of a per-instance stamp. The bind family
+    still varies per server through the small bound subclass below.
+    """
+
+    state: _State
+
+
 def make_server(
-    build: Callable[[], dict] | None = None,
+    # `object`: junk builders answer 500 (tested); see `_State`.
+    build: Callable[[], object] | None = None,
     port: int = 0,
     clock: Callable[[], float] | None = None,
     quiet: bool = False,
@@ -1814,17 +2187,18 @@ def make_server(
     projects_fn: Callable[[], list] | None = None,
     tail_fn: Callable[[str, int, int], str] | None = None,
     tail_max: int = TAIL_MAX_DEFAULT,
-    peek_fn: Callable[[str, int, int, "str | None"], dict] | None = None,
+    peek_fn: Callable[[str, int, "int | None", "str | None"], object] | None = None,
     events_fn: Callable[[str], list] | None = None,
     journal_fn: Callable[[str], list] | None = None,
     shipped_fn: Callable[[], list] | None = None,
+    timeline_fn: Callable[[str, int], dict] | None = None,
     activity_fixture: dict | None = None,
     max_streams: int = MAX_STREAMS_DEFAULT,
     stream_poll_s: float = STREAM_POLL_S,
     stream_heartbeat_s: float = STREAM_HEARTBEAT_S,
     snapshot_ttl_s: float = SNAPSHOT_TTL_S_DEFAULT,
     web_files: dict[str, bytes] | None = None,
-) -> ThreadingHTTPServer:
+) -> _Server:
     """An HTTP server answering the v1 routes.
 
     `build` returns the snapshot document (`collect` by default, the
@@ -1845,20 +2219,26 @@ def make_server(
     (`projects.load_all` by default); `tail_fn` renders tail output
     (`read_tail` by default),
     capped at `tail_max` lines; `peek_fn` reads one ticket's peek
-    document (`read_peek` by default), bounded by the peek reader;
+    document (`read_peek` by default), bounded at the seam to the
+    peek row cap;
     `events_fn` reads one project's event
     rows (`read_project_events` by default); `journal_fn` reads one
     project's logbook (`read_project_journal` by default); `shipped_fn`
     lists merged tickets with rounds (`read_shipped` by default);
+    `timeline_fn` assembles one ticket's timeline bundle (the live
+    readers by default, sharing the server's timeline caches);
     `activity_fixture` answers `/v1/activity` from a fixture file
     (`fixture_activity` by default in fixture mode) instead of the live
     host. Past
     `max_streams` concurrent streams the next is shed with a 503; the
     stream polls the stores every `stream_poll_s` and heartbeats every
-    `stream_heartbeat_s`. Snapshot builds are shared between
-    requests inside `snapshot_ttl_s` seconds, and each rebuild bumps a
-    generation counter served as the `ETag`. `server.state` exposes
-    the `_State` for introspection (tests watch `live_streams`). `web_files`
+    `stream_heartbeat_s`. The snapshot builds in the background every
+    `snapshot_ttl_s` seconds once `state.start_background` runs
+    (`cmd_serve` starts it; tests drive `rebuild` directly), and
+    requests always serve the last good build instantly: each rebuild
+    bumps a generation counter served as the `ETag`, with the build
+    age as `Age`. `server.state` exposes the `_State` for introspection
+    (tests watch `live_streams` and drive `rebuild`). `web_files`
     injects raw dashboard bytes; without it the packaged files load once,
     and a load failure degrades the UI routes instead of refusing startup.
     The caller enforces the bind rules; `token_required` with a
@@ -1887,6 +2267,7 @@ def make_server(
         events_fn=events_fn,
         journal_fn=journal_fn,
         shipped_fn=shipped_fn,
+        timeline_fn=timeline_fn,
         activity_fixture=activity_fixture,
         max_streams=max_streams,
         stream_poll_s=stream_poll_s,
@@ -1898,9 +2279,8 @@ def make_server(
     class _BoundHandler(_Handler):
         server_state = state
 
-    class _BoundServer(ThreadingHTTPServer):
+    class _BoundServer(_Server):
         address_family = server_family(bind)
-        state: _State
 
     server = _BoundServer((bind, port), _BoundHandler)
     server.daemon_threads = True
@@ -1955,14 +2335,17 @@ def fixture_build(path: str) -> Callable[[], dict]:
     return lambda: doc
 
 
-def fixture_peek(path: str) -> Callable[[str, int, int, "str | None"], dict]:
+def fixture_peek(path: str) -> Callable[[str, int, "int | None", "str | None"], dict]:
     """A peek reader answering a fixture file's `peek` entry.
 
     Keys are `"<repo>#<number>"`; an unlisted ticket reads
     `not-available`, like a live ticket with no session, so the page
     shows the same miss offline. A fixture without a `peek` object
-    answers every ticket that way. The file loads once here (the
-    same fail-closed read as `fixture_build`), never per request.
+    answers every ticket that way. Rows normalize through
+    `peek.normalize_line`, the one row normalizer the live handler
+    shares, so fixture records fold, cap and diagnose exactly like
+    live ones. The file loads once here (the same fail-closed read
+    as `fixture_build`), never per request.
     """
     from korapy import peek as peek_module
 
@@ -1971,17 +2354,17 @@ def fixture_peek(path: str) -> Callable[[str, int, int, "str | None"], dict]:
     if not isinstance(table, dict):
         table = {}
 
-    def reader(repo: str, number: int, last: int, role: str | None = None) -> dict:
+    def reader(repo: str, number: int, last: int | None, role: str | None = None) -> dict:
         found = table.get(f"{repo}#{number}")
         if not isinstance(found, dict) or not isinstance(found.get("lines"), list):
             return peek_module._not_available()
-        lines = [
-            {"at": row.get("at"), "text": row.get("text")}
-            if isinstance(row, dict)
-            else {"at": "unknown", "text": "unknown"}
-            for row in found["lines"]
-        ]
-        kept = lines[-last:] if last else []
+        lines = [peek_module.normalize_line(row) for row in found["lines"]]
+        if last is None:
+            kept = lines
+        elif last:
+            kept = lines[-last:]
+        else:
+            kept = []
         return {
             "state": found.get("state")
             if found.get("state") in ("ready", "not-available")
@@ -2086,11 +2469,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _stop)
+    # The snapshot builds in the background from here: the first
+    # build lands behind serving, so early requests answer 503
+    # warming while later ones serve the last good build instantly.
+    server.state.start_background()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        server.state.stop_background()
         server.server_close()
     return OK
 

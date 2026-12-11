@@ -12,6 +12,7 @@ from unittest import mock
 
 from korapy import forge, paths
 from korapy.github import forge as ghforge
+from korapy.github import gh
 
 BASE_SHA = "a" * 40
 HEAD_SHA = "b" * 40
@@ -61,19 +62,24 @@ class FakeForge:
         race=(),
         threads=None,
         files=None,
+        branch_green=None,
+        commits=None,
     ):
         self.pulls = {(pr.repo, pr.number): pr for pr in pulls}
+        self.commits = {sha: tuple(parents) for sha, parents in dict(commits or {}).items()}
         self.index = dict(index or {})
         self.requested = []
         self.pending_requested = []
         self.threads_requested = []
         self.files_requested = []
+        self.branch_requested = []
         self.user = user
         self.repos = dict(repos or {})
         self.fail = set(fail)
         self.race = set(race)
         self.threads = dict(threads or {})
         self.files = {key: tuple(value) for key, value in dict(files or {}).items()}
+        self.branch_green = dict(branch_green or {})
         self.created = []
         self.calls = []
 
@@ -135,15 +141,31 @@ class FakeForge:
             raise forge.ForgeError(f"no such PR: {repo}#{number}")
         return self.files.get((repo, number), ())
 
+    def linked_issues(self, body):
+        """Ticket numbers a body links, through the shared syntax.
+
+        The fake reads the same ``gh`` helpers as the adapter, so
+        gate tests prove the gates, never a second parsing.
+        """
+        return gh.body_linked_issue_numbers(body or "")
+
+    def has_review_section(self, body):
+        """Whether a body carries a review record, through the shared syntax."""
+        return gh.has_review_record(body or "")
+
     def merge(self, repo, number, *, head_sha, method):
         """Merge a canned PR, refusing like the adapter does.
 
         A refused merge is ``ForgeRefused``; a malformed repo, head, or
         method is ``ForgeError``, raised before any lookup, as in the
         adapter. The merged PR is stamped ``merged`` with ``MERGE_SHA``
-        so tests can verify the post-merge read. The fake stamps both
-        methods; the merge commit's parent check lives in the adapter,
-        which reads the commit over the runner.
+        so tests can verify the post-merge read. For the merge-commit
+        method the fake re-verifies the merge commit's parents like the
+        adapter does (``commits`` stages ``{sha: parents}`` for
+        pre-merged PRs; a fresh merge records its own commit with the
+        PR's base and head as parents): a commit whose parents skip
+        the pinned head, or one the fake never recorded, is
+        ``ForgeError``, never a refusal.
         """
         self.calls.append(("merge", repo, number, head_sha, method))
         self._fail("merge")
@@ -161,17 +183,67 @@ class FakeForge:
                 raise forge.ForgeRefused(f"PR {number} head moved: want {head_sha}")
             if pr.merge_sha is None:
                 raise forge.ForgeRefused(f"PR {number} is merged with no recorded merge sha")
+            if method == "merge":
+                self._check_merge_parents(number, pr.merge_sha, head_sha)
             return pr.merge_sha
         if pr.state != forge.OPEN:
             raise forge.ForgeRefused(f"PR {number} is {pr.state}, nothing to merge")
         if pr.head_sha != head_sha:
             raise forge.ForgeRefused(f"PR {number} head moved: want {head_sha}")
         self.pulls[(repo, number)] = pr._replace(state=forge.MERGED, merge_sha=MERGE_SHA)
+        if method == "merge":
+            self.commits[MERGE_SHA] = (pr.base_sha, head_sha)
+            self._check_merge_parents(number, MERGE_SHA, head_sha)
         return MERGE_SHA
+
+    def _check_merge_parents(self, number, sha, head_sha):
+        """Require the recorded merge commit's parents to include the head.
+
+        The fake's analog of the adapter's commit read: an unrecorded
+        commit, or parents skipping the pinned head, is ``ForgeError``,
+        never a refusal, as in production.
+        """
+        try:
+            parents = self.commits[sha]
+        except KeyError:
+            raise forge.ForgeError(
+                f"PR {number} merge unverified: no recorded parents for {sha}"
+            ) from None
+        shas = [ghforge._sha(parent, f"PR {number} merge parent") for parent in parents]
+        if head_sha not in shas:
+            raise forge.ForgeError(
+                f"PR {number} merge unverified: {head_sha} is no parent of {sha}"
+            )
 
     def pr_index(self, repo):
         self.requested.append((repo,))
         return dict(self.index)
+
+    def default_branch_green(self, repo):
+        """The canned default-branch state, counting every read.
+
+        Staged through ``branch_green={repo: bool | None | RUNNING}``;
+        None stages no signal at all (unknown, like the adapter when
+        the status carries nothing and no check runs exist), and
+        ``forge.RUNNING`` stages checks still in flight (running,
+        like the adapter when no run completed red but some run has
+        not completed). A missing repo or
+        ``fail={"default_branch_green"}`` raises ``ForgeError`` so
+        callers fail closed, like the adapter on an unreadable read.
+        """
+        self.branch_requested.append(repo)
+        self._fail("default_branch_green")
+        if not ghforge.is_repo_name(repo):
+            raise forge.ForgeError(f"unusable forge repo {repo!r}")
+        try:
+            staged = self.branch_green[repo]
+        except KeyError:
+            raise forge.ForgeError(f"no branch status for {repo}") from None
+        if staged is None:
+            return None
+        if staged == forge.RUNNING:
+            return forge.RUNNING
+        return bool(staged)
 
     def _fail(self, name):
         if name in self.fail:
@@ -301,9 +373,28 @@ class PullRequestTest(unittest.TestCase):
                 checks_state="passing",
                 checks_pending=0,
                 merge_sha=None,
+                merge_state="clean",
             ),
         )
         self.assertEqual(run.calls, [["api", "repos/acme/lib/pulls/7"]])
+
+    def test_opened_at_parses(self):
+        import datetime
+
+        pr, run = self.fetch(pr_payload(created_at="2026-10-28T12:00:00Z"))
+        self.assertEqual(
+            pr.opened_at,
+            datetime.datetime(2026, 10, 28, 12, tzinfo=datetime.timezone.utc).timestamp(),
+        )
+        self.assertEqual(run.calls, [["api", "repos/acme/lib/pulls/7"]])
+
+    def test_missing_created_at_reads_unknown(self):
+        pr, _ = self.fetch(pr_payload())
+        self.assertEqual(pr.opened_at, 0.0)
+
+    def test_malformed_created_at_raises(self):
+        with self.assertRaises(forge.ForgeError):
+            self.fetch(pr_payload(created_at="yesterday"))
 
     def test_fork_pr_counts_as_fork(self):
         payload = pr_payload()
@@ -455,6 +546,19 @@ class ChecksPendingTest(unittest.TestCase):
         count, run = self.fetch(checks_payload("in_progress", "completed"))
         self.assertEqual(count, 1)
         self.assertIn(f"per_page={ghforge.PER_PAGE}", run.calls[0][1])
+
+    def test_known_in_flight_statuses_count_as_pending(self):
+        for status in ("queued", "in_progress", "waiting", "requested", "pending"):
+            with self.subTest(status=status):
+                count, _ = self.fetch(checks_payload(status, "completed"))
+                self.assertEqual(count, 1)
+
+    def test_unknown_run_status_is_forge_error(self):
+        for runs in (checks_payload("bogus"), checks_payload("in_progress", "bogus")):
+            with self.subTest(runs=runs):
+                run = FakeRun({checks_path(): runs})
+                with self.assertRaises(forge.ForgeError):
+                    ghforge.GithubForge(run).pending_checks("acme/lib", HEAD_SHA)
 
     def test_malformed_check_runs_are_forge_error(self):
         bad = [
@@ -837,6 +941,38 @@ class FakeForgeMergeTest(unittest.TestCase):
         pr = fake.pull_request("acme/lib", 7)
         self.assertEqual(pr.state, forge.MERGED)
         self.assertEqual(pr.merge_sha, MERGE_SHA)
+
+    def test_merge_commit_method_records_parents_covering_the_head(self):
+        fake = FakeForge(pulls=[make_pr()])
+        fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge")
+        self.assertIn(HEAD_SHA, fake.commits[MERGE_SHA])
+
+    def test_merge_commit_method_rechecks_the_parents_at_the_pin(self):
+        fake = FakeForge(pulls=[make_pr()])
+        fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge")
+        self.assertEqual(fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge"), MERGE_SHA)
+
+    def test_merged_at_the_pin_with_staged_parents_returns_the_sha(self):
+        fake = FakeForge(
+            pulls=[make_pr(state="merged", merge_sha=MERGE_SHA)],
+            commits={MERGE_SHA: (BASE_SHA, HEAD_SHA)},
+        )
+        self.assertEqual(fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge"), MERGE_SHA)
+
+    def test_merged_at_the_pin_with_no_recorded_parents_is_unverified(self):
+        fake = FakeForge(pulls=[make_pr(state="merged", merge_sha=MERGE_SHA)])
+        with self.assertRaises(forge.ForgeError) as ctx:
+            fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge")
+        self.assertNotIsInstance(ctx.exception, forge.ForgeRefused)
+
+    def test_merged_at_the_pin_without_the_head_parent_is_unverified(self):
+        fake = FakeForge(
+            pulls=[make_pr(state="merged", merge_sha=MERGE_SHA)],
+            commits={MERGE_SHA: (BASE_SHA, OTHER_SHA)},
+        )
+        with self.assertRaises(forge.ForgeError) as ctx:
+            fake.merge("acme/lib", 7, head_sha=HEAD_SHA, method="merge")
+        self.assertNotIsInstance(ctx.exception, forge.ForgeRefused)
 
     def test_merge_of_a_missing_pr_is_forge_error(self):
         fake = FakeForge(pulls=[make_pr()])
@@ -1556,6 +1692,238 @@ class ReviewThreadsTest(unittest.TestCase):
         with self.assertRaises(forge.ForgeError):
             adapter.review_threads("not-a-repo", 7)
         self.assertEqual(run.calls, [])
+
+    def test_review_threads_tags_the_forge_caller(self):
+        from tests.test_board_fields import FakePacer
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        run = GraphqlRun(threads_data(decision="APPROVED"))
+        adapter = ghforge.GithubForge(run, pacer=FakePacer(), graphql_run=run, caller="merge")
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = adapter.review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        self.assertEqual(seen.get("caller"), "merge")
+
+    def test_review_threads_defaults_to_the_drive_caller(self):
+        from tests.test_board_fields import FakePacer
+
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        run = GraphqlRun(threads_data(decision="APPROVED"))
+        adapter = ghforge.GithubForge(run, pacer=FakePacer(), graphql_run=run)
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            adapter.review_threads("acme/lib", 7)
+        self.assertEqual(seen.get("caller"), "drive")
+
+
+class VerbForgeCallerTagTest(unittest.TestCase):
+    """Every verb's production forge tags its review-threads read.
+
+    The merge gate's GraphQL read must land on the verb's own call-log
+    tag (not the drive default), so `gh-calls` attributes each verb's
+    evaluation apart from loop reads.
+    """
+
+    def threads_caller(self, forge_adapter):
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = forge_adapter.review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        return seen.get("caller")
+
+    def test_merge_forge_tags_merge(self):
+        from korapy import mergecli
+
+        self.assertEqual(self.threads_caller(mergecli._production_forge()), "merge")
+
+    def test_gc_forge_tags_gc(self):
+        from korapy import gccli
+
+        self.assertEqual(self.threads_caller(gccli._production_forge()), "gc")
+
+    def test_review_forge_tags_review(self):
+        from korapy import reviewcli
+
+        self.assertEqual(self.threads_caller(reviewcli._production_forge()), "review")
+
+    def test_new_forge_tags_new(self):
+        from korapy import new
+
+        self.assertEqual(self.threads_caller(new._production_forge()), "new")
+
+    def test_github_forge_tags_github(self):
+        from korapy import trackers
+
+        self.assertEqual(self.threads_caller(trackers.production_forge()), "github")
+
+    def test_drive_forge_tags_drive_merge(self):
+        from korapy import drivehub
+
+        self.assertEqual(self.threads_caller(drivehub.in_pass_forge()), "drive-merge")
+
+
+class ReviewThreadsPriorityTest(unittest.TestCase):
+    """The merge gate's GraphQL read draws the forge's bucket class.
+
+    Loop forges stop at the reserve; agent and forge-action forges
+    spend it, so a ready merge never defers a pass for want of a
+    review-threads read. The default stays loop; every verb and
+    in-pass forge below spends the agent share.
+    """
+
+    def threads_priority(self, forge_adapter):
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = forge_adapter.review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        return seen.get("priority")
+
+    def test_default_forge_reads_on_the_loop_share(self):
+        from tests.test_board_fields import FakePacer
+
+        run = GraphqlRun(threads_data(decision="APPROVED"))
+        adapter = ghforge.GithubForge(run, pacer=FakePacer(), graphql_run=run)
+        self.assertEqual(self.threads_priority(adapter), gh.LOOP_PRIORITY)
+
+    def test_agent_forge_read_spends_the_reserve(self):
+        from tests.test_board_fields import FakePacer
+
+        run = GraphqlRun(threads_data(decision="APPROVED"))
+        adapter = ghforge.GithubForge(
+            run, pacer=FakePacer(), graphql_run=run, priority=gh.AGENT_PRIORITY
+        )
+        self.assertEqual(self.threads_priority(adapter), gh.AGENT_PRIORITY)
+
+
+class VerbForgePriorityTest(unittest.TestCase):
+    """Every verb and in-pass forge reads review threads on the agent share.
+
+    One test per production forge with a recording fake: dropping one
+    `priority` argument silently returns merges to the loop share, so
+    each wiring pins the class its review read draws.
+    """
+
+    def threads_priority(self, forge_adapter):
+        seen = {}
+
+        def fake_graphql(query, **kwargs):
+            seen.update(kwargs)
+            return threads_data(decision="APPROVED")
+
+        with mock.patch.object(gh, "graphql_with_reset_wait", side_effect=fake_graphql):
+            threads = forge_adapter.review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        return seen.get("priority")
+
+    def test_merge_forge_reads_on_the_agent_share(self):
+        from korapy import mergecli
+
+        self.assertEqual(self.threads_priority(mergecli._production_forge()), gh.AGENT_PRIORITY)
+
+    def test_bounded_merge_forge_reads_on_the_agent_share(self):
+        from korapy import mergecli
+
+        self.assertEqual(self.threads_priority(mergecli._production_forge(0)), gh.AGENT_PRIORITY)
+
+    def test_gc_forge_reads_on_the_agent_share(self):
+        from korapy import gccli
+
+        self.assertEqual(self.threads_priority(gccli._production_forge()), gh.AGENT_PRIORITY)
+
+    def test_review_forge_reads_on_the_agent_share(self):
+        from korapy import reviewcli
+
+        self.assertEqual(self.threads_priority(reviewcli._production_forge()), gh.AGENT_PRIORITY)
+
+    def test_new_forge_reads_on_the_agent_share(self):
+        from korapy import new
+
+        self.assertEqual(self.threads_priority(new._production_forge()), gh.AGENT_PRIORITY)
+
+    def test_github_forge_reads_on_the_agent_share(self):
+        from korapy import trackers
+
+        self.assertEqual(self.threads_priority(trackers.production_forge()), gh.AGENT_PRIORITY)
+
+    def test_drive_forge_reads_on_the_agent_share(self):
+        from korapy import drivehub
+
+        self.assertEqual(self.threads_priority(drivehub.in_pass_forge()), gh.AGENT_PRIORITY)
+
+    def test_http_github_forge_reads_on_the_agent_share(self):
+        from korapy import trackers
+        from korapy.github import transport as ghtransport
+
+        class FakeTransport:
+            def __call__(self, args, **kwargs):
+                raise AssertionError("review read must go through graphql_with_reset_wait")
+
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            with mock.patch.object(ghtransport, "HttpTransport", return_value=FakeTransport()):
+                forged = trackers.production_forge()
+        self.assertEqual(self.threads_priority(forged), gh.AGENT_PRIORITY)
+
+    def test_http_drive_forge_reads_on_the_agent_share(self):
+        from korapy import drivehub
+
+        class FakeTransport:
+            def __call__(self, args, **kwargs):
+                raise AssertionError("review read must go through graphql_with_reset_wait")
+
+        forged = drivehub.in_pass_forge(
+            resolved={"github.transport": "http"}, carried=FakeTransport()
+        )
+        self.assertEqual(self.threads_priority(forged), gh.AGENT_PRIORITY)
+
+    def test_gh_drive_forge_reads_on_the_agent_share(self):
+        from korapy import drivehub
+
+        forged = drivehub.in_pass_forge(resolved={"github.transport": "gh"})
+        self.assertEqual(self.threads_priority(forged), gh.AGENT_PRIORITY)
+
+    def test_agent_review_read_reaches_the_bucket(self):
+        """End to end: the merge forge's review read acquires as agent."""
+
+        from korapy import mergecli
+
+        priorities = []
+
+        class RecordingPacer:
+            def acquire(self, cost=gh.GRAPHQL_CALL_COST, resource=None, priority=None):
+                priorities.append((resource, priority))
+
+            def cooldown(self, seconds):
+                return None
+
+            def note_reported(self, resource, remaining, reset_epoch):
+                return None
+
+        payload = json.dumps({"data": threads_data(decision="APPROVED")})
+        with mock.patch.object(gh, "_pacer", return_value=RecordingPacer()):
+            with mock.patch.object(gh, "run", return_value=payload):
+                with mock.patch.object(gh, "_default_budget_s", return_value=0):
+                    threads = mergecli._production_forge().review_threads("acme/lib", 7)
+        self.assertFalse(threads.change_requested)
+        self.assertEqual(priorities, [("graphql", gh.AGENT_PRIORITY)])
 
 
 class FakeForgeReadsTest(unittest.TestCase):

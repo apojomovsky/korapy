@@ -15,10 +15,21 @@ import tempfile
 import unittest
 from unittest import mock
 
-from korapy import accounts, admission, board, drive, eligibility, policies, projects, registry
+from korapy import (
+    accounts,
+    admission,
+    board,
+    drive,
+    eligibility,
+    ordering,
+    policies,
+    projects,
+    registry,
+)
+from korapy import tracker as iface
 from korapy.eligibility import LinkedPull, StartRequest, TicketRow
 from korapy.github import tracker as ghtracker
-from tests.test_drive import driven_for, policy_source, stored
+from tests.test_drive import assert_quiet_except_bucket, driven_for, policy_source, stored
 from tests.test_eligibility import item as board_item
 from tests.test_tracker import FakeRun, FakeTracker, pr_payload, reading
 
@@ -94,15 +105,52 @@ class ManagedAgentTest(unittest.TestCase):
 
 
 class PriorityRankTest(unittest.TestCase):
+    """The priority rank lives in one place: `tracker.priority_rank`.
+
+    The dispatch sort and the policy weights both read it, so the two
+    can never disagree; `drive` keeps no second formula.
+    """
+
     def test_higher_first_following_the_tracker_order(self):
-        ranks = [drive.priority_rank(name) for name in ("urgent", "high", "normal", "low")]
+        ranks = [iface.priority_rank(name) for name in ("urgent", "high", "normal", "low")]
         self.assertEqual(ranks, sorted(ranks, reverse=True))
         self.assertEqual(len(set(ranks)), 4)
 
     def test_unknown_priorities_sort_last(self):
-        self.assertEqual(drive.priority_rank(""), 0)
-        self.assertEqual(drive.priority_rank("someday"), 0)
-        self.assertGreater(drive.priority_rank("low"), 0)
+        self.assertEqual(iface.priority_rank(""), 0)
+        self.assertEqual(iface.priority_rank("someday"), 0)
+        self.assertGreater(iface.priority_rank("low"), 0)
+
+    def test_drive_keeps_no_second_formula(self):
+        self.assertFalse(hasattr(drive, "priority_rank"))
+        self.assertFalse(hasattr(ordering, "priority_rank"))
+        self.assertIn("tracker.priority_rank", inspect.getsource(ordering._section3_key))
+
+
+class OrderingReexportsTest(unittest.TestCase):
+    """`drive` re-exports exactly the ordering names readers still use.
+
+    `KIND_GROUP`, `row_milestone` and `milestone_sort_key` live in
+    `ordering` only; the module docstring names the three re-exported
+    names instead of promising every public name.
+    """
+
+    def test_drive_reexports_the_consumed_order_names(self):
+        self.assertIs(drive.GateInput, ordering.GateInput)
+        self.assertIs(drive.milestone_suffix, ordering.milestone_suffix)
+        self.assertIs(drive.order, ordering.order)
+
+    def test_drive_leaves_the_rest_in_ordering(self):
+        self.assertFalse(hasattr(drive, "KIND_GROUP"))
+        self.assertFalse(hasattr(drive, "row_milestone"))
+        self.assertFalse(hasattr(drive, "milestone_sort_key"))
+
+    def test_ordering_doc_names_the_reexports(self):
+        doc = ordering.__doc__ or ""
+        self.assertIn("GateInput", doc)
+        self.assertIn("milestone_suffix", doc)
+        self.assertIn("order", doc)
+        self.assertNotIn("public names", doc)
 
 
 class RouteKindTest(unittest.TestCase):
@@ -119,18 +167,18 @@ class RouteKindTest(unittest.TestCase):
 
 
 class OrderTest(unittest.TestCase):
-    def test_resume_and_fix_come_before_new_starts(self):
+    def test_resume_fix_and_review_come_before_new_starts(self):
         ordered = drive.order(
             [
-                entry(number=1, kind="start"),
-                entry(number=2, kind="review"),
-                entry(number=3, kind="fix"),
-                entry(number=4, kind="resume"),
+                entry(number=4, kind="start"),
+                entry(number=3, kind="review"),
+                entry(number=2, kind="fix"),
+                entry(number=1, kind="resume"),
             ]
         )
         self.assertEqual(
             [r.kind for r in requests_of(ordered)],
-            ["fix", "resume", "start", "review"],
+            ["resume", "fix", "review", "start"],
         )
 
     def test_higher_priority_first(self):
@@ -447,6 +495,42 @@ class ClaimRoutingTest(unittest.TestCase):
         self.assertNotIn("takes over", gated.reason)
 
 
+class HeldWorktreeGateTest(unittest.TestCase):
+    def test_an_unclaimed_start_on_a_held_worktree_skips_as_foreign_held(self):
+        gated = gate(entry(), held_worktrees={("app", 7): "other-launcher-app-7"})
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("other-launcher-app-7", gated.reason)
+        self.assertIn("foreign", gated.reason)
+
+    def test_a_held_worktree_skips_for_every_unclaimed_kind(self):
+        for kind in ("start", "research", "resume", "fix", "review"):
+            with self.subTest(kind=kind):
+                gated = gate(entry(kind=kind), held_worktrees={("app", 7): "other-launcher-app-7"})
+                self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+                self.assertIn("other-launcher-app-7", gated.reason)
+
+    def test_a_foreign_claim_still_wins_over_the_held_worktree(self):
+        gated = gate(
+            entry(kind="fix", row_=row(agent="operator-hand")),
+            held_worktrees={("app", 7): "other-launcher-app-7"},
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("foreign claim", gated.reason)
+
+    def test_a_different_repo_or_number_is_not_held(self):
+        maps = ({("app", 8): "other-launcher-app-8"}, {("lib", 7): "other-launcher-lib-7"})
+        for held in maps:
+            with self.subTest(held=held):
+                gated = gate(entry(), held_worktrees=held)
+                self.assertEqual((gated.verdict, gated.kind), ("start", "start"))
+                self.assertIn("fresh start", gated.reason)
+
+    def test_no_held_map_starts_as_before(self):
+        gated = gate(entry())
+        self.assertEqual((gated.verdict, gated.kind), ("start", "start"))
+        self.assertIn("fresh start", gated.reason)
+
+
 class HoldGateTest(unittest.TestCase):
     def test_a_hold_label_on_the_ticket_skips(self):
         gated = gate(
@@ -544,6 +628,179 @@ class AdmissionGateTest(unittest.TestCase):
         self.assertIn("floor", gated.reason)
 
 
+class ReserveGateTest(unittest.TestCase):
+    """The reserve holds fresh starts back while resumes proceed.
+
+    With `admission.reserve_for_resumes` slots held back, a fresh
+    start at one slot below the cap skips with the reserve code while
+    a resume, fix or review at the same point still proceeds. The
+    refusal names the reserve; the journal skip event carries the
+    row's code and `--plan --json` carries the reason, so the
+    coordinator reads it as waiting, not failure.
+    """
+
+    def reserve_limits(self, total=4, floor=0, ceiling=None, repo_cap=0, reserve=0, project="blue"):
+        return admission.Limits(
+            total=total,
+            projects={project: {"floor": floor, "ceiling": ceiling}},
+            repo_cap=repo_cap,
+            reserve=reserve,
+        )
+
+    def test_a_fresh_start_is_refused_one_slot_below_the_cap(self):
+        gated = gate(
+            entry(),
+            live=frozenset({("blue", "app", 1), ("blue", "app", 2), ("blue", "app", 3)}),
+            limits=self.reserve_limits(reserve=1),
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "reserve"))
+        self.assertIn("reserve", gated.reason)
+        self.assertIn("admission.reserve_for_resumes", gated.reason)
+
+    def test_a_resume_is_admitted_where_a_fresh_start_is_refused(self):
+        live = frozenset({("blue", "app", 1), ("blue", "app", 2), ("blue", "app", 3)})
+        for kind in ("resume", "fix"):
+            with self.subTest(kind=kind):
+                held = row(agent="drive-host-1-x")
+                gated = gate(
+                    entry(kind=kind, row_=held),
+                    live=live | frozenset({("blue", "app", 7)}),
+                    limits=self.reserve_limits(total=5, reserve=1),
+                )
+                self.assertEqual((gated.verdict, gated.kind), (kind, kind))
+                self.assertEqual(gated.code, "")
+
+    def test_a_review_is_admitted_where_a_fresh_start_is_refused(self):
+        live = frozenset({("blue", "app", 1), ("blue", "app", 2), ("blue", "app", 3)})
+        newest = {("app", 7): ("drive-host-1-x", "worker")}
+        gated = gate(
+            entry(kind="review"),
+            live=live,
+            limits=self.reserve_limits(reserve=1),
+            finished=newest,
+        )
+        self.assertEqual((gated.verdict, gated.kind), ("review", "review"))
+        self.assertEqual(gated.code, "")
+
+    def test_zero_reserve_reads_as_before(self):
+        gated = gate(
+            entry(),
+            live=frozenset({("blue", "app", 1), ("blue", "app", 2), ("blue", "app", 3)}),
+            limits=self.reserve_limits(reserve=0),
+        )
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+
+class LoadGateTest(unittest.TestCase):
+    """No fresh agent starts while the host load sits above the factor.
+
+    The load skip reports like any other refusal, so `drive --plan`
+    and the pass summary name it; resumes and fixes are never gated by
+    it. Unknown load never blocks below the blind-pass limit, then
+    refuses like any other load gate, so a dead sensor cannot wedge
+    the fleet open forever.
+    """
+
+    def test_a_quiet_host_starts(self):
+        gated = gate(entry(), load_per_cpu=0.4, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+    def test_a_hot_host_skips_a_fresh_start(self):
+        gated = gate(entry(), load_per_cpu=2.5, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+        self.assertIn("host load 2.5 per cpu above max 1.2", gated.reason)
+        self.assertIn("app#7", gated.reason)
+
+    def test_a_hot_host_skips_research_too(self):
+        gated = gate(entry(kind="research"), load_per_cpu=2.5, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+
+    def test_a_hot_host_still_resumes_and_fixes(self):
+        # A resume or fix with a holder keeps its kind; a holderless one
+        # routes to a fresh start (and waits like one).
+        held = row(agent="drive-host-1-x")
+        for kind in ("resume", "fix"):
+            with self.subTest(kind=kind):
+                gated = gate(
+                    entry(kind=kind, row_=held),
+                    load_per_cpu=2.5,
+                    max_load_factor=1.2,
+                    live=frozenset({("blue", "app", 7)}),
+                )
+                self.assertNotEqual(gated.code, "load")
+        for kind in ("review", "restart"):
+            with self.subTest(kind=kind):
+                gated = gate(
+                    entry(kind=kind),
+                    load_per_cpu=2.5,
+                    max_load_factor=1.2,
+                    live=frozenset({("blue", "app", 7)}),
+                )
+                self.assertNotEqual(gated.code, "load")
+
+    def test_a_holderless_resume_routes_to_a_fresh_start_and_waits(self):
+        gated = gate(entry(kind="resume"), load_per_cpu=2.5, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+
+    def test_unknown_load_never_blocks(self):
+        gated = gate(entry(), load_per_cpu=None, max_load_factor=1.2)
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+    def test_a_short_blind_run_starts(self):
+        gated = gate(entry(), load_per_cpu=None, max_load_factor=1.2, unknown_passes=2)
+        self.assertEqual((gated.verdict, gated.code), ("start", ""))
+
+    def test_a_blind_run_past_the_limit_skips_like_a_hot_host(self):
+        gated = gate(
+            entry(),
+            load_per_cpu=None,
+            max_load_factor=1.2,
+            unknown_passes=3,
+            max_unknown_passes=3,
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+        self.assertIn("app#7", gated.reason)
+        self.assertIn("unreadable for 3 consecutive passes", gated.reason)
+
+    def test_a_blind_run_past_the_limit_skips_research_too(self):
+        gated = gate(
+            entry(kind="research"),
+            load_per_cpu=None,
+            max_load_factor=1.2,
+            unknown_passes=3,
+            max_unknown_passes=3,
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+
+    def test_a_blind_run_past_the_limit_still_resumes_and_fixes(self):
+        held = row(agent="drive-host-1-x")
+        for kind in ("resume", "fix"):
+            with self.subTest(kind=kind):
+                gated = gate(
+                    entry(kind=kind, row_=held),
+                    load_per_cpu=None,
+                    max_load_factor=1.2,
+                    unknown_passes=3,
+                    max_unknown_passes=3,
+                    live=frozenset({("blue", "app", 7)}),
+                )
+                self.assertNotEqual(gated.code, "load")
+
+    def test_a_blind_holderless_resume_routes_to_a_fresh_start_and_waits(self):
+        gated = gate(
+            entry(kind="resume"),
+            load_per_cpu=None,
+            max_load_factor=1.2,
+            unknown_passes=3,
+            max_unknown_passes=3,
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "load"))
+
+    def test_an_unusable_factor_is_a_configuration_error(self):
+        with self.assertRaises(admission.LimitsError):
+            gate(entry(), load_per_cpu=0.1, max_load_factor=0)
+
+
 def exhausted_ledger(provider, now):
     return {
         "readings": {provider: {"windows": {"hour": {"used_pct": 100}}, "read_at": now}},
@@ -609,15 +866,41 @@ class StoreLabelsTest(unittest.TestCase):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         with self.assertRaises(board.StoreError):
-            drive._store_labels(store, 2000.0)("pr", "app", 12)
+            drive.store_labels(store, 2000.0)("pr", "app", 12)
 
     def test_a_row_with_a_linked_pull_skips_as_unreadable(self):
         store = stored(self.db, [("app", 7, "open")])
         self.addCleanup(store.close)
         candidate = entry(row_=drive_row_with_pulls(row(), (("app", 12),)))
-        gated = gate(candidate, read_labels=drive._store_labels(store, 2000.0))
+        gated = gate(candidate, read_labels=drive.store_labels(store, 2000.0))
         self.assertEqual((gated.verdict, gated.code), ("skip", "hold"))
         self.assertIn("unreadable", gated.reason)
+
+    def test_the_live_reader_checks_pull_holds_and_leaves_issue_reads_cached(self):
+        store = stored(self.db, [("app", 7, "open")])
+        self.addCleanup(store.close)
+        live = mock.Mock()
+        read = drive.store_labels(store, 2000.0, pull_labels=live)
+        self.assertEqual(read("issue", "app", 7), [])
+        live.assert_not_called()
+        candidate = entry(row_=drive_row_with_pulls(row(), (("app", 12), ("app", 13))))
+        for second, reason in (
+            ([], None),
+            (["hold"], "carries hold on app#13"),
+            (ValueError("unavailable"), "unreadable"),
+        ):
+            with self.subTest(second=second):
+                live.reset_mock()
+                live.side_effect = [[], second]
+                gated = gate(candidate, read_labels=read)
+                self.assertEqual(live.call_args_list, [mock.call("app", 12), mock.call("app", 13)])
+                if reason is None:
+                    self.assertEqual(
+                        (gated.verdict, gated.kind, gated.code), ("start", "start", "")
+                    )
+                else:
+                    self.assertEqual((gated.verdict, gated.code), ("skip", "hold"))
+                    self.assertIn(reason, gated.reason)
 
 
 class PassWiringTest(unittest.TestCase):
@@ -675,7 +958,7 @@ class PassWiringTest(unittest.TestCase):
         entry = self.write_policy("blue_policy", [("app", 7, "start")])
         code, out, err = self.run_pass(store, [self.project("blue", entry)])
         self.assertEqual(code, 0)
-        self.assertEqual(err, "")
+        assert_quiet_except_bucket(self, err)
         self.assertIn("app#7: start", out)
         self.assertNotIn("app#9", out)
         self.assertIn("would start 1", out)
@@ -749,7 +1032,12 @@ class PassWiringTest(unittest.TestCase):
         self.assertIn("host full", out)
         self.assertIn("app#2: skip", out)
         self.assertIn("new starts stop here", out)
-        self.assertIn("app#5: start", out)
+        # The below-floor fresh start waits while the resume waits only
+        # on capacity, naming it: in-flight work first.
+        self.assertIn("app#5: skip", out)
+        skipped = [line for line in out.splitlines() if "app#5: skip" in line]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("app#1 waits on capacity", skipped[0])
 
     def test_a_resume_without_a_store_row_skips_as_row_under_a_full_total(self):
         store = board.open_store(self.db)
@@ -871,7 +1159,7 @@ class PassWiringTest(unittest.TestCase):
                 driven={"blue": frozenset({"app"})},
             )
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
         self.assertIn("app#7: start", out.getvalue())
 
 
@@ -1061,7 +1349,9 @@ class PullsIndexMapTest(unittest.TestCase):
         fake.index["app"] = {7: [reading("app", 9, kind="pr", state="open")]}
         index_for = drive.pulls_index_for(lambda repo: fake)
         keys = [("app", 7), ("app", 8), ("app", 9)]
-        found, calls, limited = drive.linked_pulls_map(keys, index_for, max_calls=20)
+        found, calls, limited = drive.linked_pulls_map(
+            keys, index_for, max_calls=20, now=9_000_000.0
+        )
         self.assertEqual([pull.number for pull in found[("app", 7)]], [9])
         self.assertEqual([pull.state for pull in found[("app", 7)]], ["open"])
         self.assertEqual(found[("app", 8)], ())
@@ -1074,7 +1364,7 @@ class PullsIndexMapTest(unittest.TestCase):
         fake = FakeTracker()
         index_for = drive.pulls_index_for(lambda repo: fake)
         found, calls, limited = drive.linked_pulls_map(
-            [("app", 7), ("api", 2)], index_for, max_calls=20
+            [("app", 7), ("api", 2)], index_for, max_calls=20, now=9_000_000.0
         )
         self.assertEqual(found[("app", 7)], ())
         self.assertEqual(found[("api", 2)], ())
@@ -1091,7 +1381,7 @@ class PullsIndexMapTest(unittest.TestCase):
         index_for = drive.pulls_index_for(lambda repo: fake)
         errors: dict = {}
         found, calls, limited = drive.linked_pulls_map(
-            [("app", 7)], index_for, max_calls=20, errors=errors
+            [("app", 7)], index_for, max_calls=20, errors=errors, now=9_000_000.0
         )
         self.assertIsNone(found[("app", 7)])
         self.assertEqual(errors[("app", 7)], "tracker down")
@@ -1102,7 +1392,7 @@ class PullsIndexMapTest(unittest.TestCase):
         index_for = drive.pulls_index_for(lambda repo: fake)
         errors: dict = {}
         found, calls, limited = drive.linked_pulls_map(
-            [("app", 7)], index_for, max_calls=20, errors=errors
+            [("app", 7)], index_for, max_calls=20, errors=errors, now=9_000_000.0
         )
         self.assertEqual(found[("app", 7)], ())
         self.assertEqual(errors, {})
@@ -1112,7 +1402,7 @@ class PullsIndexMapTest(unittest.TestCase):
         fake = FakeTracker()
         fake.index["app"] = {7: [reading("app", 9, kind="issue", state="open")]}
         index_for = drive.pulls_index_for(lambda repo: fake)
-        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20)
+        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20, now=9_000_000.0)
         self.assertEqual(found[("app", 7)], ())
 
     def test_a_repo_without_a_tracker_reads_as_no_pulls(self):
@@ -1120,7 +1410,9 @@ class PullsIndexMapTest(unittest.TestCase):
             raise KeyError(repo)
 
         index_for = drive.pulls_index_for(missing)
-        found, calls, limited = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20)
+        found, calls, limited = drive.linked_pulls_map(
+            [("app", 7)], index_for, max_calls=20, now=9_000_000.0
+        )
         self.assertEqual(found[("app", 7)], ())
         self.assertEqual(calls, 0)
         self.assertFalse(limited)
@@ -1130,7 +1422,11 @@ class PullsIndexMapTest(unittest.TestCase):
         index_for = drive.pulls_index_for(lambda repo: fake)
         errors: dict = {}
         found, calls, limited = drive.linked_pulls_map(
-            [("app", 7), ("api", 2)], index_for, max_calls=1, errors=errors
+            [("app", 7), ("api", 2)],
+            index_for,
+            max_calls=1,
+            errors=errors,
+            now=9_000_000.0,
         )
         self.assertEqual(calls, 1)
         self.assertTrue(limited)
@@ -1146,7 +1442,7 @@ class PullsIndexMapTest(unittest.TestCase):
         index_for = drive.pulls_index_for(lambda repo: fake)
         errors: dict = {}
         found, calls, limited = drive.linked_pulls_map(
-            [("app", 7)], index_for, max_calls=20, errors=errors
+            [("app", 7)], index_for, max_calls=20, errors=errors, now=9_000_000.0
         )
         self.assertIsNone(found[("app", 7)])
         self.assertIn("pulls lookup limited", errors[("app", 7)])
@@ -1157,8 +1453,11 @@ class MergedSinceTest(unittest.TestCase):
     """Each repo's closed-pull listing is cut at its oldest live claim.
 
     The map builder derives the cutoff from the claim starts, per
-    repo: the oldest claim start bounds the listing, and a repo with
-    no live claim lists no closed pull requests at all.
+    repo: the older of the oldest claim start and the horizon behind
+    the pass bounds the listing (never past the hard maximum), and a
+    repo with no live claim falls back to the horizon, so a recently
+    merged pull still lists instead of starting a fresh round on
+    landed work.
     """
 
     def listing(self, seen):
@@ -1168,47 +1467,52 @@ class MergedSinceTest(unittest.TestCase):
 
         return index_for
 
-    def test_the_oldest_live_claim_bounds_the_repo(self):
+    def test_recent_claims_fall_back_to_the_horizon(self):
         seen: dict = {}
+        now = 9_000_000.0
         found, calls, limited = drive.linked_pulls_map(
             [("app", 7), ("app", 8)],
             self.listing(seen),
             max_calls=20,
-            claims_by_key={("app", 7): 3000.0, ("app", 8): 2000.0},
-            now=2000.0 + 86400,
+            claims_by_key={("app", 7): now - 86400, ("app", 8): now - 2 * 86400},
+            now=now,
         )
-        self.assertEqual(seen, {"app": 2000.0})
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
         self.assertEqual(found[("app", 7)], ())
         self.assertEqual(calls, 1)
         self.assertFalse(limited)
 
     def test_each_repo_reads_its_own_oldest_claim(self):
         seen: dict = {}
+        now = 9_000_000.0
         drive.linked_pulls_map(
             [("app", 7), ("api", 2)],
             self.listing(seen),
             max_calls=20,
-            claims_by_key={("app", 7): 3000.0, ("api", 2): 1000.0},
-            now=1000.0 + 86400,
+            claims_by_key={("app", 7): now - 60 * 86400, ("api", 2): now - 90 * 86400},
+            now=now,
         )
-        self.assertEqual(seen, {"app": 3000.0, "api": 1000.0})
+        self.assertEqual(seen, {"app": now - 60 * 86400, "api": now - 90 * 86400})
 
-    def test_a_repo_with_no_live_claim_lists_no_closed_pull(self):
+    def test_a_repo_with_no_live_claim_falls_back_to_the_horizon(self):
         seen: dict = {}
+        now = 9_000_000.0
         drive.linked_pulls_map(
             [("app", 7), ("app", 8)],
             self.listing(seen),
             max_calls=20,
             claims_by_key={("app", 7): None, ("app", 8): None},
+            now=now,
         )
-        self.assertEqual(seen, {"app": None})
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
 
-    def test_no_claims_map_lists_no_closed_pull(self):
+    def test_no_claims_map_falls_back_to_the_horizon(self):
         seen: dict = {}
-        drive.linked_pulls_map([("app", 7)], self.listing(seen), max_calls=20)
-        self.assertEqual(seen, {"app": None})
+        now = 9_000_000.0
+        drive.linked_pulls_map([("app", 7)], self.listing(seen), max_calls=20, now=now)
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
 
-    def test_a_claim_older_than_the_horizon_is_capped(self):
+    def test_a_claim_older_than_the_horizon_extends_the_cutoff(self):
         seen: dict = {}
         now = 9_000_000.0
         drive.linked_pulls_map(
@@ -1218,9 +1522,21 @@ class MergedSinceTest(unittest.TestCase):
             claims_by_key={("app", 7): now - 60 * 86400},
             now=now,
         )
-        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
+        self.assertEqual(seen, {"app": now - 60 * 86400})
 
-    def test_a_recent_claim_keeps_its_own_cutoff(self):
+    def test_a_claim_older_than_the_hard_maximum_is_capped(self):
+        seen: dict = {}
+        now = 9_000_000.0
+        drive.linked_pulls_map(
+            [("app", 7)],
+            self.listing(seen),
+            max_calls=20,
+            claims_by_key={("app", 7): now - 400 * 86400},
+            now=now,
+        )
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_MAX_DAYS * 86400})
+
+    def test_a_recent_claim_falls_back_to_the_horizon(self):
         seen: dict = {}
         now = 9_000_000.0
         drive.linked_pulls_map(
@@ -1230,18 +1546,57 @@ class MergedSinceTest(unittest.TestCase):
             claims_by_key={("app", 7): now - 86400},
             now=now,
         )
-        self.assertEqual(seen, {"app": now - 86400})
+        self.assertEqual(seen, {"app": now - drive.MERGED_SINCE_HORIZON_DAYS * 86400})
+
+    def test_the_gate_doc_names_the_hard_maximum_listing_exception(self):
+        doc = drive._gate_all.__doc__ or ""
+        self.assertIn("every merge the scope", doc)
+        self.assertIn("except merges older than the hard maximum", doc)
+
+    def test_the_listing_docs_name_the_hard_maximum_listing_exception(self):
+        for func in (
+            drive.pulls_index_for,
+            drive.merged_since_for,
+            ghtracker.GithubTracker.pulls_index,
+        ):
+            flat = " ".join((func.__doc__ or "").split())
+            self.assertIn("except merges older than the hard maximum", flat)
+            self.assertNotIn("always lists", flat)
+
+    def test_the_horizon_comment_names_the_hard_maximum_listing_exception(self):
+        source = inspect.getsource(drive)
+        start = source.index("#: How far back the merged-pull listing pages")
+        block = source[start : source.index("MERGED_SINCE_HORIZON_DAYS = ", start)]
+        flat = " ".join(block.replace("#:", "").split())
+        self.assertIn("except merges older than the hard maximum", flat)
+        self.assertNotIn("always lists", flat)
+
+    def test_the_pass_time_is_a_required_keyword(self):
+        for func in (drive.merged_since_for, drive.linked_pulls_map):
+            param = inspect.signature(func).parameters["now"]
+            self.assertIs(param.kind, inspect.Parameter.KEYWORD_ONLY)
+            self.assertIs(param.default, inspect.Parameter.empty)
+        with self.assertRaises(TypeError):
+            drive.merged_since_for("app", [7], {("app", 7): 2000.0}, now=None)  # ty: ignore[invalid-argument-type]
 
     def test_an_omitted_now_fails_instead_of_paging_history(self):
         seen: dict = {}
         with self.assertRaises(TypeError):
-            drive.linked_pulls_map(
+            drive.linked_pulls_map(  # ty: ignore[missing-argument]
                 [("app", 7)],
                 self.listing(seen),
                 max_calls=20,
                 claims_by_key={("app", 7): 2000.0},
             )
         # The cutoff never computed, so the listing never ran.
+        self.assertEqual(seen, {})
+        with self.assertRaises(TypeError):
+            drive.linked_pulls_map(  # ty: ignore[missing-argument]
+                [("app", 7)],
+                self.listing(seen),
+                max_calls=20,
+                claims_by_key={("app", 7): None},
+            )
         self.assertEqual(seen, {})
 
 
@@ -1264,7 +1619,7 @@ class PullsCheckNeededTest(unittest.TestCase):
     def test_a_held_ticket_needs_no_check(self):
         self.assertFalse(self.check(board_item(labels=["hold"])))
 
-    def test_a_ticket_waiting_on_a_human_needs_no_check(self):
+    def test_a_ticket_waiting_on_the_maintainer_needs_no_check(self):
         self.assertFalse(self.check(board_item(labels=["needs-decision"])))
         self.assertFalse(self.check(board_item(labels=["needs-triage"])))
 
@@ -1294,7 +1649,7 @@ class LinkedPullAgreementTest(unittest.TestCase):
         fake.index["app"] = {7: [reading("app", 9, kind="pr", state=state)]}
         index_for = drive.pulls_index_for(lambda repo: fake)
         items = [board_item()]
-        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20)
+        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20, now=9_000_000.0)
         rows = eligibility.rows_from_items(items, pulls_by_key=found)
         return fake, rows
 
@@ -1330,7 +1685,7 @@ class LinkedPullAgreementTest(unittest.TestCase):
         fake.index["app"] = {7: [reading("app", 12, kind="pr", state="closed")]}
         index_for = drive.pulls_index_for(lambda repo: fake)
         items = [board_item()]
-        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20)
+        found, _, _ = drive.linked_pulls_map([("app", 7)], index_for, max_calls=20, now=9_000_000.0)
         (built,) = eligibility.rows_from_items(items, pulls_by_key=found)
         gated = gate(
             entry(row_=built),
@@ -1388,12 +1743,34 @@ class RealPullsChainTest(unittest.TestCase):
         self.assertFalse(limited)
         self.assertEqual(gh.paths(), [self.OPEN, self.CLOSED])
 
-    def test_no_live_claim_lists_no_closed_pull(self):
+    def test_no_live_claim_still_lists_a_recently_merged_pull(self):
         gh, calls, limited, rows = self.tracked_rows(claims={})
-        self.assertEqual(calls, 1)
+        self.assertEqual(calls, 2)
         self.assertFalse(limited)
-        self.assertEqual(gh.paths(), [self.OPEN])
-        self.assertEqual(rows["seven"].pulls, ())
+        self.assertEqual(gh.paths(), [self.OPEN, self.CLOSED])
+        self.assertEqual(
+            rows["seven"].pulls,
+            (
+                LinkedPull(
+                    number=9,
+                    state="merged",
+                    updated_at=self.MERGE_AT,
+                    merged_at=self.MERGE_AT,
+                ),
+            ),
+        )
+
+    def test_an_unclaimed_merged_ticket_withdraws_instead_of_restarting(self):
+        _, _, _, rows = self.tracked_rows(claims={})
+        ordered = [rows["six"], rows["seven"], rows["eight"]]
+        self.assertEqual(
+            [(request.repo, request.number) for request in policies.basic(ordered, now=1000.0)],
+            [("app", 6), ("app", 8)],
+        )
+        gated = gate(entry(number=7, row_=rows["seven"]))
+        self.assertEqual((gated.verdict, gated.code), ("skip", "row"))
+        self.assertIn("merged", gated.reason)
+        self.assertIn("pull #9", gated.reason)
 
     def test_a_merged_pull_reaches_the_row_as_merged(self):
         _, _, _, rows = self.tracked_rows()
@@ -1503,6 +1880,44 @@ class MergedScopeTest(unittest.TestCase):
         gated = gate(entry(number=7, row_=row_))
         self.assertEqual((gated.verdict, gated.code), ("skip", "row"))
         self.assertIn("merged", gated.reason)
+
+    def test_a_merge_older_than_the_horizon_but_newer_than_the_claim_withdraws(self):
+        # The listing cutoff is the older of the oldest live claim and
+        # the horizon behind the pass, so a merge newer than an older
+        # claim lists even when the claim is older than the horizon:
+        # the row carries the pull and the gate withdraws instead of
+        # starting a fresh round on landed work. The listing double
+        # drops merged pulls older than the cutoff the way the real
+        # adapter does.
+        now = 9_000_000.0
+        claim_at = now - 60 * 86400
+        merge_at = now - 40 * 86400
+        pull = LinkedPull(number=9, state="merged", updated_at=merge_at, merged_at=merge_at)
+
+        def index_for(repo, budget, *, merged_since=None):
+            self.assertEqual(merged_since, claim_at)
+            assert merged_since is not None
+            kept = tuple(item for item in (pull,) if item.updated_at >= merged_since)
+            return {7: kept}, 2, True
+
+        found, _, _ = drive.linked_pulls_map(
+            [("app", 7)],
+            index_for,
+            max_calls=20,
+            claims_by_key={("app", 7): claim_at},
+            now=now,
+        )
+        self.assertEqual(found[("app", 7)], (pull,))
+        (row_,) = eligibility.rows_from_items(
+            [board_item(number=7, agent="drive-host-1-x")],
+            pulls_by_key=found,
+            claims_by_key={("app", 7): claim_at},
+        )
+        self.assertEqual(policies.basic([row_], now=1000.0), [])
+        gated = gate(entry(number=7, kind="fix", row_=row_))
+        self.assertEqual((gated.verdict, gated.code), ("skip", "row"))
+        self.assertIn("merged", gated.reason)
+        self.assertIn("pull #9", gated.reason)
 
     def test_the_pull_times_reach_the_row(self):
         (row_,) = self.scoped_rows(self.MERGE_AT)
@@ -1925,6 +2340,11 @@ class BlockedByGateTest(unittest.TestCase):
         self.assertEqual((gated.verdict, gated.code), ("skip", "blocked"))
         self.assertIn("other/repo#5", gated.reason)
 
+    def test_three_segment_reference_blocks_as_another_repository(self):
+        gated = self.blocked({"blocked_by": ["a/b/c#5"]}, {})
+        self.assertEqual((gated.verdict, gated.code), ("skip", "blocked"))
+        self.assertIn("a/b/c#5 (another repository)", gated.reason)
+
     def test_unknown_reference_blocks_as_not_found(self):
         gated = self.blocked({"blocked_by": ["app#9"]}, {})
         self.assertEqual((gated.verdict, gated.code), ("skip", "blocked"))
@@ -1969,6 +2389,250 @@ class BlockedByGateTest(unittest.TestCase):
         gated = self.blocked({"blocked_by": ["app#2"]}, {("app", 2): "open"})
         text = drive.render([gated], label="drive", plan=True)
         self.assertIn("blocked by #2", text)
+
+
+class FailedWorkerGateTest(unittest.TestCase):
+    def test_a_failed_worker_is_resumed_not_reviewed(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "failed")},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
+        self.assertIn("failed", gated.reason)
+        self.assertIn("resume 1 of 3", gated.reason)
+
+    def test_a_timed_out_worker_is_resumed_not_reviewed(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "timed-out")},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
+        self.assertIn("timed-out", gated.reason)
+        self.assertIn("resume 1 of 3", gated.reason)
+
+    def test_an_ok_worker_is_still_taken_over_by_a_reviewer(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "ok")},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("review", "review", ""))
+        self.assertIn("takes over", gated.reason)
+
+    def test_a_stopped_worker_keeps_todays_takeover(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "stopped")},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("review", "review", ""))
+        self.assertIn("takes over", gated.reason)
+
+    def test_a_worker_without_an_outcome_keeps_todays_takeover(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker")},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("review", "review", ""))
+        self.assertIn("takes over", gated.reason)
+
+    def test_a_failed_reviewer_is_never_a_worker_resume(self):
+        gated = gate(
+            entry(row_=row(agent="drive-r-1")),
+            finished={("app", 7): ("drive-r-1", "reviewer", "failed")},
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("already claimed", gated.reason)
+
+    def test_a_failed_entry_for_another_holder_never_resumes(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-9", "worker", "failed")},
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "claim"))
+        self.assertIn("already claimed by `drive-w-1`", gated.reason)
+
+    def test_a_failed_worker_in_backoff_waits_for_its_next_try(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "failed")},
+            worker_resumes={("app", 7): {"agent": "drive-w-1", "count": 1, "at": 1900.0}},
+            worker_resume_backoff_s=600,
+        )
+        self.assertEqual((gated.verdict, gated.code), ("skip", "worker-retry"))
+        self.assertIn("resume 2 of 3", gated.reason)
+        self.assertIn("next try in 8 min", gated.reason)
+
+    def test_a_failed_worker_past_its_backoff_resumes_again(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "failed")},
+            worker_resumes={("app", 7): {"agent": "drive-w-1", "count": 1, "at": 1000.0}},
+            worker_resume_backoff_s=600,
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
+        self.assertIn("resume 2 of 3", gated.reason)
+
+    def test_an_exhausted_failed_worker_is_held_for_the_maintainer(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "failed")},
+            worker_resumes={("app", 7): {"agent": "drive-w-1", "count": 3, "at": 1000.0}},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
+        self.assertIn("held for the maintainer", gated.reason)
+
+    def test_retries_restart_when_the_holder_changes(self):
+        gated = gate(
+            entry(row_=row(agent="drive-w-1")),
+            finished={("app", 7): ("drive-w-1", "worker", "failed")},
+            worker_resumes={("app", 7): {"agent": "drive-w-9", "count": 3, "at": 1000.0}},
+        )
+        self.assertEqual((gated.verdict, gated.kind, gated.code), ("resume", "resume", ""))
+        self.assertIn("resume 1 of 3", gated.reason)
+
+
+class WorkerResumeStateTest(unittest.TestCase):
+    def test_first_failure_plans_the_first_resume(self):
+        plan = drive.worker_resume_plan({}, "app", 7, "drive-w-1", now=2000.0)
+        self.assertEqual(plan, ("resume", 1))
+
+    def test_a_recent_resume_waits_out_the_backoff(self):
+        saved = {("app", 7): {"agent": "drive-w-1", "count": 1, "at": 1900.0}}
+        plan = drive.worker_resume_plan(saved, "app", 7, "drive-w-1", now=2000.0, backoff_s=600)
+        self.assertEqual(plan, ("wait", 500.0, 2))
+
+    def test_a_spent_budget_is_exhausted(self):
+        saved = {("app", 7): {"agent": "drive-w-1", "count": 3, "at": 1000.0}}
+        plan = drive.worker_resume_plan(saved, "app", 7, "drive-w-1", now=2000.0)
+        self.assertEqual(plan, ("exhausted", 3))
+
+    def test_a_changed_holder_restarts_the_count(self):
+        saved = {("app", 7): {"agent": "drive-w-9", "count": 3, "at": 1000.0}}
+        plan = drive.worker_resume_plan(saved, "app", 7, "drive-w-1", now=2000.0)
+        self.assertEqual(plan, ("resume", 1))
+
+    def test_recording_counts_resumes_per_holder(self):
+        saved = drive.record_worker_resume({}, "app", 7, "drive-w-1", now=2000.0)
+        self.assertEqual(saved, {("app", 7): {"agent": "drive-w-1", "count": 1, "at": 2000.0}})
+        saved = drive.record_worker_resume(saved, "app", 7, "drive-w-1", now=2100.0)
+        self.assertEqual(saved[("app", 7)]["count"], 2)
+        saved = drive.record_worker_resume(saved, "app", 7, "drive-w-9", now=2200.0)
+        self.assertEqual(saved[("app", 7)], {"agent": "drive-w-9", "count": 1, "at": 2200.0})
+
+    def test_pruning_keeps_only_failed_tickets(self):
+        saved = {
+            ("app", 7): {"agent": "drive-w-1", "count": 1, "at": 2000.0},
+            ("app", 8): {"agent": "drive-w-2", "count": 2, "at": 2000.0},
+            ("app", 9): {"agent": "drive-w-3", "count": 3, "at": 2000.0},
+        }
+        finished = {
+            ("app", 7): ("drive-w-1", "worker", "failed"),
+            ("app", 8): ("drive-w-2", "worker", "ok"),
+        }
+        pruned = drive.prune_worker_resumes(saved, finished)
+        self.assertEqual(pruned, {("app", 7): {"agent": "drive-w-1", "count": 1, "at": 2000.0}})
+
+    def test_state_round_trips_through_a_file(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-worker-resumes-") as tmp:
+            path = os.path.join(tmp, "resumes.json")
+            saved = {("app", 7): {"agent": "drive-w-1", "count": 2, "at": 2000.0}}
+            drive.save_worker_resumes(path, saved)
+            self.assertEqual(drive.load_worker_resumes(path), saved)
+
+    def test_a_missing_or_corrupt_file_reads_empty(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-worker-resumes-") as tmp:
+            missing = os.path.join(tmp, "missing.json")
+            self.assertEqual(drive.load_worker_resumes(missing), {})
+            corrupt = os.path.join(tmp, "corrupt.json")
+            with open(corrupt, "w", encoding="utf-8") as handle:
+                handle.write("not json")
+            self.assertEqual(drive.load_worker_resumes(corrupt), {})
+
+    def test_only_failed_and_timed_out_count_as_worker_failures(self):
+        self.assertTrue(drive.worker_failed_outcome("failed"))
+        self.assertTrue(drive.worker_failed_outcome("timed-out"))
+        self.assertFalse(drive.worker_failed_outcome("ok"))
+        self.assertFalse(drive.worker_failed_outcome("stopped"))
+        self.assertFalse(drive.worker_failed_outcome(None))
+
+    def test_limits_keep_ints_and_fall_back_on_anything_else(self):
+        self.assertEqual(drive.worker_limit(3, 9), 3)
+        self.assertEqual(drive.worker_limit(0, 9), 0)
+        for bad in (True, False, "3", 3.0, None):
+            self.assertEqual(drive.worker_limit(bad, 9), 9)
+
+
+class BlindStreakTest(unittest.TestCase):
+    """The consecutive-blind-load count the load gate fails closed on.
+
+    Pure step over the prior count and the fresh reading, plus the
+    once-a-pass state file beside the other drive state: a readable
+    load clears the run, a blind one extends it, and a missing or
+    broken counter reads as no run, so the count self-heals on the
+    next recorded pass.
+    """
+
+    def test_a_reading_clears_the_run(self):
+        self.assertEqual(drive.next_unknown_streak(2, 0.4), 0)
+        self.assertEqual(drive.next_unknown_streak(0, 0.4), 0)
+
+    def test_a_blind_reading_extends_the_run(self):
+        self.assertEqual(drive.next_unknown_streak(0, None), 1)
+        self.assertEqual(drive.next_unknown_streak(2, None), 3)
+
+    def test_an_unusable_prior_count_starts_a_new_run(self):
+        for bad in (True, "2", 2.0, -1, None):
+            with self.subTest(prior=bad):
+                self.assertEqual(drive.next_unknown_streak(bad, None), 1)
+
+    def test_state_round_trips_through_a_file(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-load-unknown-") as tmp:
+            path = os.path.join(tmp, "streak.json")
+            drive.save_unknown_streak(path, 2)
+            self.assertEqual(drive.load_unknown_streak(path), 2)
+
+    def test_a_missing_or_corrupt_file_reads_no_run(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-load-unknown-") as tmp:
+            missing = os.path.join(tmp, "missing.json")
+            self.assertEqual(drive.load_unknown_streak(missing), 0)
+            corrupt = os.path.join(tmp, "corrupt.json")
+            with open(corrupt, "w", encoding="utf-8") as handle:
+                handle.write("not json")
+            self.assertEqual(drive.load_unknown_streak(corrupt), 0)
+
+    def test_an_unusable_file_reads_no_run(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-load-unknown-") as tmp:
+            for bad in ('"streak"', "[1]", '{"unknown_passes": true}', '{"unknown_passes": -1}'):
+                path = os.path.join(tmp, "streak.json")
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(bad)
+                with self.subTest(doc=bad):
+                    self.assertEqual(drive.load_unknown_streak(path), 0)
+
+    def test_the_streak_path_is_the_only_join(self):
+        self.assertEqual(
+            drive.unknown_streak_path(),
+            os.path.join(drive.paths.state_dir(), drive.UNKNOWN_STREAK_NAME),
+        )
+
+
+class ReviewCommitReadyTest(unittest.TestCase):
+    def test_matching_tips_mean_no_commit(self):
+        self.assertEqual(drive.review_commit_cause("abc", "abc"), "the branch has no commit")
+
+    def test_a_missing_tip_is_unreadable(self):
+        self.assertEqual(drive.review_commit_cause("", "abc"), "the branch tip is unreadable")
+
+    def test_a_missing_base_is_unreadable(self):
+        self.assertEqual(drive.review_commit_cause("abc", ""), "the branch tip is unreadable")
+
+    def test_a_moved_tip_is_ready(self):
+        self.assertIsNone(drive.review_commit_cause("abc", "def"))
+
+    def test_the_resume_note_names_the_failure_and_committing_first(self):
+        message = drive.worker_resume_message("app", 7, "failed")
+        self.assertIn("failed", message)
+        self.assertIn("Commit", message)
+        self.assertIn("app#7", message)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 {
- "schema_version": 7,
+ "schema_version": 14,
  "fleet_header": {
   "host": "host-1",
   "now": 1794091336.6496754,
@@ -19,14 +19,21 @@
    "role": "worker",
    "profile": "default",
    "model": "m1",
-   "title": "Fix the board sync retry",
+   "title": "Sync the board twice",
    "state": "stale",
    "derived": "stalled",
    "idle_s": 1000,
    "doing": "waiting on checks",
+   "activity": "waiting on checks",
+   "command": null,
+   "command_age_s": null,
    "started_at": 1794088336.6496754,
    "last_seen": 1794090336.6496754,
-   "note": "waiting on checks"
+   "note": "waiting on checks",
+   "typical_s": null,
+   "long": false,
+   "started_by": "loop",
+   "status": "lost"
   },
   {
    "id": "agent-b2",
@@ -37,14 +44,21 @@
    "role": "worker",
    "profile": "default",
    "model": "m1",
-   "title": "Add the capacity meter",
+   "title": "Run the board sync",
    "state": "live",
    "derived": "working",
    "idle_s": 30,
    "doing": "running the board sync",
+   "activity": "running the board sync",
+   "command": null,
+   "command_age_s": null,
    "started_at": 1794090136.6496754,
    "last_seen": 1794091306.6496754,
-   "note": "running the board sync"
+   "note": "running the board sync",
+   "typical_s": null,
+   "long": false,
+   "started_by": "hand",
+   "status": "running"
   },
   {
    "id": "agent-a1",
@@ -60,9 +74,16 @@
    "derived": "review",
    "idle_s": 100,
    "doing": "reviewing the dashboard patch",
+   "activity": "reviewing the dashboard patch",
+   "command": null,
+   "command_age_s": null,
    "started_at": 1794089536.6496754,
    "last_seen": 1794091236.6496754,
-   "note": "reviewing the dashboard patch"
+   "note": "reviewing the dashboard patch",
+   "typical_s": null,
+   "long": false,
+   "started_by": "coordinator",
+   "status": "running"
   },
   {
    "id": "agent-a0",
@@ -78,9 +99,16 @@
    "derived": "finished",
    "idle_s": 500,
    "doing": "landed the fix",
+   "activity": "landed the fix",
+   "command": null,
+   "command_age_s": null,
    "started_at": 1794087336.6496754,
    "last_seen": 1794090836.6496754,
-   "note": "landed the fix"
+   "note": "landed the fix",
+   "typical_s": null,
+   "long": false,
+   "started_by": "loop",
+   "status": "ended"
   },
   {
    "id": "agent-a8",
@@ -96,11 +124,27 @@
    "derived": "failed",
    "idle_s": 500,
    "doing": "running the checks",
+   "activity": "running the checks",
+   "command": null,
+   "command_age_s": null,
    "started_at": 1794087336.6496754,
    "last_seen": 1794091036.6496754,
-   "note": "running the checks"
+   "note": "running the checks",
+   "typical_s": null,
+   "long": false,
+   "status": "failed"
   }
  ],
+ "agents_summary": {
+  "by_role": {
+   "worker": 2,
+   "reviewer": 1
+  },
+  "by_status": {
+   "lost": 1,
+   "running": 2
+  }
+ },
  "quota": {
   "now": 1800000000.0,
   "providers": {
@@ -204,12 +248,14 @@
   "paths": [
    {
     "path": "/state",
+    "label": "state",
     "total": 107374182400,
     "used": 48318382080,
     "free": 59055789056
    },
    {
     "path": "/cache",
+    "label": "cache",
     "total": 107374182400,
     "used": 9663676416,
     "free": 97710541824
@@ -373,6 +419,47 @@
    "board_matches": true
   }
  ],
+ "pipeline": {
+  "total": {
+   "queued": 2,
+   "blocked": 1,
+   "working": 2,
+   "in review": 1,
+   "fixing": 1,
+   "shipping": 1,
+   "merged": 1
+  },
+  "by_project": {
+   "proj-a": {
+    "queued": 2,
+    "blocked": 0,
+    "working": 1,
+    "in review": 1,
+    "fixing": 1,
+    "shipping": 0,
+    "merged": 1
+   },
+   "proj-b": {
+    "queued": 0,
+    "blocked": 1,
+    "working": 1,
+    "in review": 0,
+    "fixing": 0,
+    "shipping": 1,
+    "merged": 0
+   }
+  }
+ },
+ "projects": [
+  {
+   "name": "proj-a",
+   "mode": "labels"
+  },
+  {
+   "name": "proj-b",
+   "mode": "board"
+  }
+ ],
  "needs_you": {
   "items": [
   {
@@ -383,7 +470,29 @@
     "why": "An Options block asks for a decision: 3 options, one recommended.",
     "do": "Answer on the ticket.",
     "since": null,
-    "link": "#/t/repo-a/38"
+    "link": "#/t/repo-a/38",
+    "url": "https://example.com/repo-a/38",
+    "options": [
+     {
+      "number": 1,
+      "text": "cache on disk",
+      "recommended": false
+     },
+     {
+      "number": 2,
+      "text": "cache in memory",
+      "recommended": true
+     },
+     {
+      "number": 3,
+      "text": "no cache",
+      "recommended": false
+     }
+    ],
+    "options_problems": [],
+    "labels": [
+      "needs-decision"
+    ]
   },
   {
     "kind": "agent-lost",
@@ -393,7 +502,8 @@
     "why": "The process is gone and no exit was recorded.",
     "do": "Resume it, or release the claim.",
     "since": 1794090336.6496754,
-    "link": "#/a/agent-a9"
+    "link": "#/a/agent-a9",
+    "url": "https://example.com/repo-a/41"
   },
   {
     "kind": "agent-failed",
@@ -403,7 +513,8 @@
     "why": "The worker exited with an error.",
     "do": "Fix the cause and resume, or release the claim.",
     "since": 1794091036.6496754,
-    "link": "#/a/agent-a8"
+    "link": "#/a/agent-a8",
+    "url": "https://example.com/repo-a/40"
   },
   {
     "kind": "stuck",
@@ -413,7 +524,8 @@
     "why": "In 'queued' for 30 h; tickets usually leave 'queued' in under 24 h.",
     "do": "Open the ticket's timeline for the cause.",
     "since": 1793983336.6496754,
-    "link": "#/t/repo-a/44"
+    "link": "#/t/repo-a/44",
+    "url": "https://example.com/repo-a/44"
   },
   {
     "kind": "ci-failed",
@@ -423,7 +535,8 @@
     "why": "Its checks failed and no agent is on the ticket.",
     "do": "Fix the failing checks, then merge the pull request.",
     "since": 1794088336.6496754,
-    "link": "#/t/repo-b/5"
+    "link": "#/t/repo-b/5",
+    "url": "https://example.com/repo-b/5"
   },
   {
     "kind": "limit-blocked",
@@ -433,7 +546,8 @@
     "why": "A limit said no: day cap reached (4 of 50 today), not started (the daily start cap).",
     "do": "Free the limit or wait for the reset.",
     "since": null,
-    "link": "#/limits"
+    "link": "#/limits",
+    "url": "https://example.com/repo-a/41"
   },
   {
     "kind": "doctor",
@@ -443,7 +557,8 @@
     "why": "example-tool is not installed",
     "do": "install example-tool, then run `korapy doctor` again",
     "since": null,
-    "link": "#/limits"
+    "link": "#/limits",
+    "url": ""
   }
   ],
   "verdict": {
@@ -476,10 +591,12 @@
    "lines": [
     {
      "at": "2026-11-07T19:40:16-03:00",
+     "kind": "bash",
      "text": "-> Running the suite | {\"command\": \"make test\"}"
     },
     {
      "at": "2026-11-07T19:41:16-03:00",
+     "kind": "says",
      "text": "Tests pass. Opening the PR."
     }
    ],
@@ -532,7 +649,8 @@
    "paused": false,
    "frozen": false,
    "reason": null,
-   "since": null
+   "since": null,
+   "pause_kind": null
   },
   "tickets": [
    {
@@ -550,6 +668,37 @@
    }
   ]
  },
+ "limits": {
+  "verdict": [
+   {
+    "tone": "warn",
+    "text": "2 tickets wait on a limit"
+   },
+   {
+    "tone": "warn",
+    "text": "1 reading too old to trust"
+   },
+   {
+    "tone": "held",
+    "text": "1 ticket held"
+   }
+  ],
+  "provider": {
+   "so_what": "New starts use provider-a. The tick marks the 90% line where a provider reads low.",
+   "low_pct": 90
+  },
+  "github": {
+   "so_what": "Pacing is normal."
+  },
+  "slots": {
+   "so_what": "Room for 4 more agents. The tick is the share the loop reserved for its agents.",
+   "cpu_tick": 37.5,
+   "mem_tick": 39.321600000000004
+  },
+  "disk": {
+   "so_what": "The state disk is 45% full."
+  }
+ },
  "activity": {
   "entries": [
    {
@@ -561,6 +710,16 @@
     "kind": "action",
     "refs": [],
     "text": "running the board sync"
+   },
+   {
+    "project": "proj-b",
+    "source": "journal",
+    "at": "2026-11-07T19:25:00-03:00",
+    "holder": "agent-b2",
+    "generation": 1,
+    "kind": "note",
+    "refs": ["repo-b#7"],
+    "text": "waiting on the review slot"
    },
    {
     "project": "proj-a",

@@ -25,7 +25,7 @@ from unittest import mock
 
 from korapy import board, drive, registry, settings
 from korapy import projects as projects_mod
-from tests.test_drive import stored
+from tests.test_drive import assert_quiet_except_bucket, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_drive_review import review_pass
 from tests.test_drive_stuck import FakeStop
@@ -133,7 +133,7 @@ class BuilderKeyTest(RepoKeyCase):
 
     def test_entries_for_an_unmapped_name_keep_their_short_key(self):
         self.register_done(UNIT, at=OLD)
-        with mock.patch.object(drive, "production_repo_maps", return_value={}):
+        with mock.patch.object(drive.repomaps, "production_repo_maps", return_value={}):
             states, _, tickets, finished_for = self.builders()
         self.assertEqual(tickets, {UNIT: (SHORT, NUMBER)})
         self.assertEqual(finished_for, {(SHORT, NUMBER): (UNIT, "worker", "ok")})
@@ -247,7 +247,7 @@ class OneMapPerPassTest(RepoKeyCase):
                 driven={"blue": frozenset({TRACKER})},
             )
         self.assertEqual(code, 0, err.getvalue())
-        self.assertEqual(err.getvalue(), "")
+        assert_quiet_except_bucket(self, err.getvalue())
 
     def test_a_claiming_pass_threads_its_map_into_orphan_recovery(self):
         store = self.claimed_tracker_store()
@@ -260,6 +260,7 @@ class OneMapPerPassTest(RepoKeyCase):
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.object(drive, "production_orphan_inputs", side_effect=fake_orphan),
+            mock.patch.object(drive, "foreign_worktree_holders", return_value={}),
             mock.patch.object(
                 drive,
                 "production_repo_maps",
@@ -384,6 +385,31 @@ class SharedShortNameTest(RepoKeyCase):
             drive.production_review_reader(self.both, git=dead_git)
         self.assertEqual(drive.reviewrecord.local_repo(TRACKER, seen["mapping"]), SHORT)
         self.assertEqual(drive.reviewrecord.local_repo(OTHER, seen["mapping"]), SHORT)
+
+    def test_a_partial_resolved_map_refuses_naming_the_missing_root(self):
+        resolved = {self.registered[0].root: {SHORT: (TRACKER, ())}}
+        with self.assertRaises(settings.SettingsError) as caught:
+            drive.production_repo_maps(self.both, resolved=resolved)
+        self.assertIn(self.other_root, str(caught.exception))
+
+    def test_driven_repos_refuses_a_partial_resolved_map(self):
+        resolved = {self.registered[0].root: {SHORT: (TRACKER, ())}}
+        with self.assertRaises(settings.SettingsError) as caught:
+            drive.driven_repos(self.both[1], resolved=resolved)
+        self.assertIn(self.other_root, str(caught.exception))
+
+    def test_production_operators_refuses_a_partial_resolved_map(self):
+        resolved = {self.registered[0].root: {SHORT: (TRACKER, ())}}
+        mapping, problem = drive.production_operators(self.both, dead_git, resolved=resolved)
+        self.assertIsNone(mapping)
+        self.assertIn(self.other_root, problem)
+
+    def test_shared_hold_label_problem_refuses_a_partial_resolved_map(self):
+        resolved = {self.registered[0].root: {SHORT: (TRACKER, ())}}
+        problem = drive.shared_hold_label_problem(self.both, dead_git, resolved=resolved)
+        self.assertIsNotNone(problem)
+        assert problem is not None
+        self.assertIn(self.other_root, problem)
 
     def test_the_stuck_project_names_each_tracker_owner(self):
         maps = drive.production_repo_maps(self.both, git=dead_git)

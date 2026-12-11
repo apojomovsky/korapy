@@ -22,7 +22,7 @@ ship pipelines, ad hoc calls) bypasses the bucket and the shared
 cooldown. The token is also shared with other tools and fleets on
 the host, which the bucket cannot see. When the GraphQL budget
 runs out, a ship that already pushed and opened its PR fails at
-the merge step and needs a human to notice and re-run it.
+the merge step and needs the maintainer to notice and re-run it.
 
 This design adds, in order: a retry that sleeps until the reset
 time GitHub reports (section 1), forge and tracker verbs for what
@@ -67,14 +67,15 @@ every other setting and read in exactly one place. The bound is
 wall-clock around `run`, measured through the injected `now`, so
 it includes pacer `acquire` naps (each retried call runs
 `paced_run`, whose `acquire` can nap up to `GRAPHQL_MAX_WAIT_S`)
-as well as the reset sleeps and the calls themselves. Past the bound the verb gives up with
+as well as the reset sleeps and the calls themselves. An `acquire` raise inside a retried call is not a rate-limit answer, so it propagates unchanged (still exit 3) and never re-enters the retry loop: no reset is read for it and none is named, and the message stays the pacer's own. Past the bound the verb gives up with
 exit 3 (GitHub unreachable), and the message names the reset
-time, for example `rate limited until 2026-01-02T03:04:05Z;
+time (the last reset read for the tripped resource, or `an unread reset` when none was ever read),
+for example `rate limited until 2026-01-02T03:04:05Z;
 giving up after 1800s`. A give-up is never a bare exit 1: exit 1
 keeps meaning a gate said no, and scripts branch on the
 difference. Success after a wait is exit 0, with the waited
 seconds on stderr, so a ship that rode out a limit reads as a
-slow success, not a failure a human must re-run.
+slow success, not a failure the maintainer must re-run.
 
 Safe to retry, because repeating the call converges:
 
@@ -121,7 +122,22 @@ around theirs, so an in-process caller (the drive pass, `korapy
 merge`) waits the same way a script does. The shim keeps pacing
 agent calls as today and never waits until reset: it still naps
 through `acquire`, but its best-effort contract
-(a broken bucket must never break `gh`) is unchanged.
+(a broken bucket must never break `gh`) is unchanged. Beside
+pacing, the shim enforces a per-role allow list from the session's
+role file: reads, comments, and (reviewers only) plain reviews pass,
+and anything not named is refused, matching the
+dispatched command past any flags (`gh pr --repo o/r merge` reads as
+`pr merge`, refused; `gh pr --repo o/r view` reads as `pr view`,
+allowed), exit 4 naming the role, the command and the allow-list
+module. Bare alias names read as unknown groups and are refused, and
+direct `api` writes stay closed; korapy's own paced calls and
+its token fetch never enter the shim (both exec the real `gh`
+past every wrapper, so no exported variable can exempt a call),
+while any other unpaced `gh` call still goes through PATH and
+meets the allow list below (only allowlisted shapes such as
+`auth status` survive it), and a shell without a session reads
+as the worker role, so unsetting variables never escapes the
+list (operators keep the shim off their PATH).
 
 ## 2. Verbs for what the scripts do
 
@@ -308,7 +324,9 @@ cache. `docs/commands.md` updates ride with the verb PRs.
    lack them) never trip the corrupt-state backoff. Tests with
    fake `run`, clock and sleep: reset read from `rate_limit`
    not guessed, bound honored as wall-clock around `run` (reset
-   sleeps, calls, and pacer naps), give-up
+   sleeps, calls, and pacer naps), an `acquire` raise
+   propagating unchanged without re-entering the loop (no reset
+   read, none named), give-up
    exits 3 naming the reset, safe verbs retried, bare comment
    retry on rate-limit answers but `--expect` required past a
    timeout, merged-at-pinned-head returns the SHA, `merge_sha
@@ -333,6 +351,67 @@ cache. `docs/commands.md` updates ride with the verb PRs.
 4. Follow-up only: batching, if a `gh-calls --by-shape`
    measurement shows many small reads for one purpose with no
    single call answering it.
+
+## 7. Per-project read shares
+
+Two projects on one host starved the second project in every pass:
+the first project's loop reads spent the whole pass allowance
+(`drive.rest_max_calls`, 300 by default) and the shared bucket sat
+at the agent reserve, so every later read failed with a loop-share
+refusal while the reported GitHub budget stayed healthy. The pass
+now divides its read allowance between the registered projects by
+their `[resources]` weight through the one weight resolver, with a
+per-project floor, so none is starved; idle projects (no driven
+repos this pass) lend their share to the active ones. Projects sync
+in a stated order (the per-project `drive.sync_order` setting,
+lower first, default the registration order), the order shows in
+`drive --plan`, and a project starved of its share in the previous
+pass syncs first in the next; passes that starve the same set
+rotate who runs first instead of repeating the same loser by
+position. The bucket refill rate is the
+`github.refill_per_min` setting (default 60, unchanged): it must
+not exceed what the hourly budget sustains over an hour. A repo the
+shared bucket refuses (the loop-share refusal) collapses like a
+spent slice even with slice calls left, and a board poll's GraphQL
+counts against its project's slice, as does a labels project's
+spend on the `gh` fallback transport, so no spend stays invisible
+to the shares. A project starved on consecutive passes is recorded
+under the drive dir and announced by the `read-starvation` doctor
+row and one pass-summary line per project instead of one line per
+repo.
+
+## 8. A bucket that fits the pass
+
+A normal pass reads 150 to 180 calls (the pass summary prints
+`REST spend N`), more than the 120-point bucket the pacer used to
+hold with its 30-point agent reserve: a step that needed more than
+the remaining headroom failed fast with `loop share exhausted`, so
+passes were cut short, later steps starved, and a full resync could
+not complete even after a long idle refill because the bucket was
+capped at 120. Three changes, all behind the same interfaces:
+
+- Capacity is a setting: `github.bucket_capacity` (points,
+  default 330: one pass's `drive.rest_max_calls` plus the
+  reserve), resolved in `github/gh.py` beside the refill rate and
+  read there by the one `_pacer` factory. A value at or below the
+  reserve is a configuration error, and the pass refuses to start
+  (exit 4) when the capacity cannot hold its allowance plus the
+  reserve, with a fix line naming both settings.
+- A resync takes what it needs: full listings (`items`, and
+  `changes` with no cursor, which is the first sync) draw the
+  agent class, waiting for refill up to the pacing cap instead of
+  failing at the reserve; the loop-share refusal names the
+  shortfall and the refill wait. A listing of N pages costs about N
+  points either way.
+- A starved step never advances its cursor: a cut-short listing
+  (a pacer refusal mid-walk, a halfway transport failure) keeps
+  the stored cursor, so the items after the cut are read first
+  next time instead of sitting below an advanced cursor for good
+  (the failure behind #809, applied to the pacer). The pass
+  summary prints the bucket level at start and end, and passes
+  ended early at the bucket on consecutive runs are recorded
+  under the drive dir and announced by the `pacer-starvation`
+  doctor row (feeds #1100).
 
 ## Options:
 

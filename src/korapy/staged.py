@@ -7,8 +7,9 @@ hook proves only what is cheap at commit time:
 
 - the project's format check on the staged Python files;
 - a scan of the staged added lines for the mechanical rules that need no
-  test run: em-dash characters, merge-conflict markers, and the
-  personal-data patterns the public tree forbids.
+  test run: em-dash characters, merge-conflict markers, the
+  personal-data patterns the public tree forbids, and per-line ignores
+  with no reason behind them.
 
 Pure core, thin shell: `scan_diff` decides over the diff text, `python_files`
 over staged names; the hook in `.githooks/pre-commit` supplies both from
@@ -24,10 +25,16 @@ from typing import NamedTuple
 #: agreement test pins the two together.
 FORMAT_ARGV = ("uv", "format", "--check", "--preview-features", "format-command", "--")
 
+#: The project's lint check, kept in step with the Makefile `lint`
+#: target and the pre-commit hook (`uv run --locked ruff check ...`).
+#: Named here so the agreement test pins the three together.
+RUFF_ARGV = ("uv", "run", "--locked", "ruff", "check", "--")
+
 #: Added-line rules the scan enforces, in report order.
 RULE_EM_DASH = "em-dash"
 RULE_CONFLICT = "conflict-marker"
 RULE_PERSONAL = "personal-data"
+RULE_NOQA = "bare-noqa"
 
 #: Em-dash, written as an escape: the tree itself carries no em-dash.
 EM_DASH = "\u2014"
@@ -69,6 +76,20 @@ ALLOWED_IPV4 = (
 
 #: An absolute home directory: a leak of a user name, whatever follows it.
 HOME_RE = re.compile(r"/(?:home|Users)/[^\s/:]+")
+
+#: A per-line ignore marker: the hash plus the word, codes optional.
+#: Ruff also allows a parenthesized file range after the codes, which
+#: stays justified without a reason.
+NOQA_RE = re.compile(r"#\s*noqa\b", re.IGNORECASE)
+
+#: A justified ignore: codes plus a reason (``# noqa: TID251 - why``).
+#: The reason is what the reviewer reads, so the dash needs text after
+#: it; a bare code or a trailing dash with nothing behind it stays bare.
+NOQA_JUSTIFIED_RE = re.compile(
+    r"#\s*noqa\s*:\s*[A-Z][A-Z0-9]*(?:\s*,\s*[A-Z][A-Z0-9]*)*"
+    r"(?:\s*\([^)]*\))?\s+-\s+\S",
+    re.IGNORECASE,
+)
 
 #: Python files the format check covers, by suffix. The hook lists staged
 #: names; anything else is not formatted and never blocked on formatting.
@@ -147,12 +168,36 @@ def scan_line(text):
     return []
 
 
+def bare_noqa(text):
+    """Whether `text` carries a per-line ignore with no reason.
+
+    A justified ignore names its codes and keeps a reason behind a
+    dash, so the reviewer reads why the line is special. Anything else
+    with the marker, a missing code or a missing reason alike, is bare.
+    """
+    if not NOQA_RE.search(text):
+        return False
+    return not NOQA_JUSTIFIED_RE.search(text)
+
+
+def is_noqa_scope(path):
+    """Whether the bare-ignore rule covers `path`: Python files only.
+
+    Docs and configs mention ignores in prose; only a Python comment
+    silences the checker, so only Python lines can carry a bare one.
+    """
+    return is_python(path or "")
+
+
 def scan_lines(lines):
     """`scan_line` over `(path, line, text)` rows: one Finding per hit."""
     found = []
     for path, lineno, text in lines:
         for rule, excerpt in scan_line(text):
             found.append(Finding(path, lineno, rule, excerpt))
+        if is_noqa_scope(path) and bare_noqa(text):
+            excerpt = text.strip()[:40]
+            found.append(Finding(path, lineno, RULE_NOQA, excerpt))
     return found
 
 

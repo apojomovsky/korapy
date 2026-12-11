@@ -5,8 +5,8 @@ wait oldest first, then the project, repo and number for
 determinism. A project opting into ``milestone_first`` instead orders
 by milestone first, but only among its own candidates. Every helper
 here is pure: it reads only the candidate it is given. ``drive`` owns
-the gate that consumes this order; it re-exports the public names so
-existing readers keep working.
+the gate that consumes this order; it re-exports ``GateInput``,
+``milestone_suffix`` and ``order`` so existing readers keep working.
 """
 
 import datetime
@@ -20,22 +20,11 @@ from korapy import tracker
 if TYPE_CHECKING:
     from korapy.eligibility import StartRequest, TicketRow
 
-#: Required kinds first: resume and fix rounds for already-claimed
-#: tickets before new starts, so in-flight work is not starved by new
-#: tickets. Review waits its turn with the starts, and research with
-#: the starts too: it claims and launches exactly like one.
-KIND_GROUP = {"resume": 0, "fix": 0, "start": 1, "review": 1, "research": 1}
-
-
-def priority_rank(priority) -> int:
-    """The board priority's rank, higher first. Pure.
-
-    Follows the tracker's highest-first priority order; anything outside
-    it (including no priority) ranks zero and sorts last.
-    """
-    if priority in tracker.PRIORITIES:
-        return len(tracker.PRIORITIES) - tracker.PRIORITIES.index(priority)
-    return 0
+#: Required kinds first: resume, fix and review rounds for
+#: already-claimed tickets before new starts, so in-flight work is not
+#: starved by new tickets. Research waits its turn with the starts: it
+#: claims and launches exactly like one.
+KIND_GROUP = {"resume": 0, "fix": 0, "review": 0, "start": 1, "research": 1}
 
 
 @dataclass(frozen=True)
@@ -85,6 +74,22 @@ def _due_is_iso(due) -> bool:
     return True
 
 
+def milestone_title(extra) -> str | None:
+    """The milestone title that counts, or None when unmilestoned. Pure.
+
+    The one reader for the milestone title the tracker carried on a
+    row's extra, shared by `row_milestone` and the ticket-lint R5 call
+    sites: only a non-blank title counts, so a blank or missing title
+    reads as no milestone and the ordering and the lint agree.
+    """
+    if not isinstance(extra, dict):
+        return None
+    title = extra.get("milestone")
+    if not isinstance(title, str) or not title.strip():
+        return None
+    return title
+
+
 def row_milestone(row) -> tuple[str | None, str | None, bool]:
     """``(title, due_on, closed)`` for a policy row. Pure.
 
@@ -98,8 +103,8 @@ def row_milestone(row) -> tuple[str | None, str | None, bool]:
     extra = getattr(row, "extra", None)
     if not isinstance(extra, dict):
         return None, None, False
-    title = extra.get("milestone")
-    if not isinstance(title, str) or not title.strip():
+    title = milestone_title(extra)
+    if title is None:
         return None, None, False
     due = extra.get("milestone_due")
     if not _due_is_iso(due):
@@ -172,7 +177,7 @@ def _section3_key(item, before=(), after=()) -> tuple:
     return (
         KIND_GROUP.get(item.request.kind, 2) if item.request is not None else 2,
         *before,
-        -priority_rank(item.row.priority if item.row is not None else ""),
+        -tracker.priority_rank(item.row.priority if item.row is not None else ""),
         item.wait,
         *after,
         item.request.repo

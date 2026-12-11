@@ -236,6 +236,29 @@ class InstallHeartbeatTimerTest(unittest.TestCase):
             hubcli.install_heartbeat_timer(env=home_env(), run=run, beat_s=30)
         self.assertEqual(ctx.exception.exit_code, 3)
 
+    def test_a_missing_systemctl_binary_is_exit_3(self):
+        from korapy import hubcli, units
+
+        def run(argv, timeout):
+            return proc("", "systemctl: command not found", 127)
+
+        with self.assertRaises(units.Unreachable) as ctx:
+            hubcli.install_heartbeat_timer(env=home_env(), run=run, beat_s=30)
+        self.assertEqual(ctx.exception.exit_code, 3)
+
+    def test_an_unrunnable_systemctl_is_exit_3(self):
+        from korapy import hubcli, units
+
+        for error in (OSError("noexec"), subprocess.SubprocessError("broken")):
+            with self.subTest(error=repr(error)):
+
+                def run(argv, timeout, _error=error):
+                    raise _error
+
+                with self.assertRaises(units.Unreachable) as ctx:
+                    hubcli.install_heartbeat_timer(env=home_env(), run=run, beat_s=30)
+                self.assertEqual(ctx.exception.exit_code, 3)
+
     def test_an_unwritable_home_is_exit_4(self):
         from korapy import drive, hubcli
 
@@ -392,6 +415,27 @@ class HeartbeatDaemonContractTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(beat.call_count, 2)
         self.assertEqual(sleeps, [30, 30])
+
+    def test_daemon_exits_4_when_a_later_beat_refuses_config(self):
+        from korapy import hubcli
+        from tests.test_drive_hub import FakeHub
+
+        tmp, store, _ = stored_board()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(store.close)
+        fake_hub = FakeHub()
+        sleeps = []
+
+        with (
+            mock.patch.object(hubcli, "_beat_once", side_effect=[0, 4]) as beat,
+            mock.patch.object(
+                hubcli.time, "sleep", side_effect=lambda seconds: sleeps.append(seconds)
+            ),
+        ):
+            code, _ = run_verb(self.parse(), fake_hub, store)
+        self.assertEqual(code, 4)
+        self.assertEqual(beat.call_count, 2)
+        self.assertEqual(sleeps, [30])
 
     def test_daemon_exits_zero_when_the_sleep_is_interrupted(self):
         from korapy import hubcli

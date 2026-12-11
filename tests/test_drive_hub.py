@@ -10,17 +10,21 @@ recording fakes. No `gh`, no systemd, no network, no real state dir.
 
 import argparse
 import io
+import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import board, drive, drivehub, hub, paths, registry, settings, trackers, units
+from korapy import board, drive, drivehub, hub, paths, pressure, registry, settings, trackers, units
+from korapy import tracker as tracker_iface
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_drive_stuck import AGENT, FakeStop, claimed
-from tests.test_tracker import FakeTracker, reading
+from tests.test_tracker import FakeTracker, item_payload, pull_payload, reading
 
 NOW = 2000.0
 HOST = "host-1"
@@ -1189,6 +1193,28 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         units_patch = mock.patch("korapy.units.list_units", return_value=[])
         units_patch.start()
         self.addCleanup(units_patch.stop)
+        branch_patch = mock.patch.object(
+            drive,
+            "branch_green_map",
+            side_effect=lambda repos, forge=None, cache=None: (
+                dict.fromkeys(repos, True),
+                0,
+            ),
+        )
+        branch_patch.start()
+        self.addCleanup(branch_patch.stop)
+        self._branch_patch = branch_patch
+        all_patch = mock.patch("korapy.units.list_all", return_value=[])
+        all_patch.start()
+        self.addCleanup(all_patch.stop)
+        # The load gate reads live pressure in production; the tests pin
+        # a quiet host so starts never depend on the machine's load.
+        quiet = mock.patch(
+            "korapy.pressure.production_read",
+            return_value=pressure.Reading(load_per_cpu=0.1, mem_available_pct=80.0),
+        )
+        quiet.start()
+        self.addCleanup(quiet.stop)
 
     def run_plan(self):
         out, err = io.StringIO(), io.StringIO()
@@ -1238,7 +1264,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             code, logged, errors = self.run_plan()
         self.assertEqual(code, 0)
         self.assertIn("acme/app#7", logged)
-        self.assertEqual(errors, "")
+        self.assertEqual(errors, "korapy drive: sync order: blue\n")
 
     def test_plan_with_hub_configured_makes_zero_hub_calls(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
@@ -1255,7 +1281,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             code, logged, errors = self.run_plan()
         self.assertEqual(code, 0)
         self.assertIn("acme/app#7", logged)
-        self.assertEqual(errors, "")
+        self.assertEqual(errors, "korapy drive: sync order: blue\n")
         self.assertEqual(FakeHubClient.built, [])
 
     def test_plan_with_unreachable_units_treats_finished_rows_as_released(self):
@@ -1293,6 +1319,32 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertIsNotNone(seen.get("driven"))
         self.assertEqual(seen["driven"], {"blue": frozenset({"acme/app"})})
 
+    def test_plan_consults_forge_red_refuses_start(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge(branch_green={"acme/app": False})
+        self._branch_patch.stop()
+        self.addCleanup(self._branch_patch.start)
+        with mock.patch.object(drivehub, "in_pass_forge", return_value=fake):
+            code, logged, _errors = self.run_plan()
+        self.assertEqual(code, 0)
+        self.assertIn("acme/app#7", logged)
+        self.assertIn("branch-green", logged)
+        self.assertIn("default branch", logged)
+        self.assertEqual(fake.branch_requested, ["acme/app"])
+
+    def test_plan_without_forge_wiring_would_pass_silently(self):
+        seen = {}
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return 0
+
+        with mock.patch.object(drive, "run_pass", side_effect=spy):
+            code, _logged, _errors = self.run_plan()
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(seen.get("forge"))
+
     def test_claiming_pass_hands_a_non_none_driven_to_run_pass(self):
         seen = {}
 
@@ -1305,6 +1357,203 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIsNotNone(seen.get("driven"))
         self.assertEqual(seen["driven"], {"blue": frozenset({"acme/app"})})
+
+    def test_claiming_pass_hands_forge_to_run_pass(self):
+        seen = {}
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return 0
+
+        with mock.patch.object(drive, "run_pass", side_effect=spy):
+            code, _logged, _errors = self.run_non_plan()
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(seen.get("forge"))
+
+    def test_claiming_consults_forge_red_refuses_start(self):
+        from tests.test_forge import FakeForge
+
+        fake = FakeForge(branch_green={"acme/app": False})
+        fake_tracker = FakeTracker(
+            [reading(repo="acme/app", number=7, author="operator", updated_at=1900.0)]
+        )
+        launcher = FakeLauncher()
+        entry = trackers.RepoTracker(
+            name="app",
+            tracker_repo="acme/app",
+            operators=["operator"],
+            variant="labels",
+            tracker=fake_tracker,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        self._branch_patch.stop()
+        self.addCleanup(self._branch_patch.start)
+        with (
+            mock.patch.object(drivehub, "in_pass_forge", return_value=fake),
+            mock.patch.object(
+                drive, "production_operators", return_value=({"acme/app": ["operator"]}, None)
+            ),
+            mock.patch.object(
+                trackers, "production_trackers", return_value=({"acme/app": entry}, None)
+            ),
+            mock.patch.object(drive, "production_launcher", return_value=launcher),
+            mock.patch.object(drive, "production_stopper", return_value=FakeStop()),
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
+        self.assertEqual(code, 0)
+        logged = out.getvalue()
+        self.assertIn("acme/app#7", logged)
+        self.assertIn("branch-green", logged)
+        self.assertIn("default branch", logged)
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(fake.branch_requested, ["acme/app"])
+
+    def test_board_mode_reads_linked_pull_labels_from_repository_rest(self):
+        board_tracker = mock.Mock()
+        entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
+        payloads = {
+            "repos/acme/app/issues/12": item_payload(
+                12, labels=[{"name": "hold"}], pull_request={}
+            ),
+            "repos/acme/app/pulls/12": pull_payload(12),
+        }
+
+        def run_pass(**kwargs):
+            self.assertEqual(kwargs["read_labels"]("pr", "acme/app", 12), ["hold"])
+            return 0
+
+        with (
+            mock.patch.object(trackers, "production_trackers", return_value=({"app": entry}, None)),
+            mock.patch.object(
+                drivehub,
+                "in_pass_gh_run",
+                side_effect=lambda args, **_: json.dumps(payloads[args[1]]),
+            ) as run,
+            mock.patch.object(drive, "run_pass", side_effect=run_pass),
+        ):
+            code, _logged, errors = self.run_non_plan()
+        self.assertEqual(code, 0, errors)
+        self.assertIn("repos/acme/app/issues/12", run.call_args_list[0].args[0])
+        board_tracker.item.assert_not_called()
+
+    def test_linked_pull_label_reads_log_the_drive_caller(self):
+        board_tracker = mock.Mock()
+        entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
+        payloads = {
+            "repos/acme/app/issues/12": item_payload(
+                12, labels=[{"name": "hold"}], pull_request={}
+            ),
+            "repos/acme/app/pulls/12": pull_payload(12),
+        }
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append((list(args), dict(kwargs)))
+            return json.dumps(payloads[args[1]])
+
+        def run_pass(**kwargs):
+            self.assertEqual(kwargs["read_labels"]("pr", "acme/app", 12), ["hold"])
+            return 0
+
+        with (
+            mock.patch.object(trackers, "production_trackers", return_value=({"app": entry}, None)),
+            mock.patch.object(drivehub, "in_pass_gh_run", side_effect=fake_run),
+            mock.patch.object(drive, "run_pass", side_effect=run_pass),
+        ):
+            code, _logged, errors = self.run_non_plan()
+        self.assertEqual(code, 0, errors)
+        self.assertTrue(calls, "the pull-label read must reach in_pass_gh_run")
+        for _args, kwargs in calls:
+            self.assertEqual(kwargs.get("caller"), "drive")
+
+    def test_linked_pull_run_forwards_a_priority_keyword(self):
+        from korapy.github import gh
+
+        board_tracker = mock.Mock()
+        entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
+        real_tracker = trackers.production_tracker
+        captured = []
+
+        def spy_tracker(**kwargs):
+            captured.append(kwargs["run"])
+            return real_tracker(**kwargs)
+
+        seen = {}
+
+        def fake_run(args, **kwargs):
+            seen.update(kwargs)
+            return json.dumps(pull_payload(12))
+
+        def run_pass(**kwargs):
+            return 0
+
+        with (
+            mock.patch.object(trackers, "production_trackers", return_value=({"app": entry}, None)),
+            mock.patch.object(trackers, "production_tracker", side_effect=spy_tracker),
+            mock.patch.object(drivehub, "in_pass_gh_run", side_effect=fake_run),
+            mock.patch.object(drive, "run_pass", side_effect=run_pass),
+        ):
+            code, _logged, errors = self.run_non_plan()
+            self.assertEqual(code, 0, errors)
+            self.assertTrue(captured, "the pass must build pull-label trackers")
+            captured[-1](["api", "repos/acme/app/pulls/12"], priority=gh.AGENT_PRIORITY)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+    def test_linked_pull_label_reads_spend_the_rest_budget(self):
+        board_tracker = mock.Mock()
+        entry = trackers.RepoTracker("app", "acme/app", [], "board", board_tracker)
+        seen_trackers: dict = {}
+        seen_run: dict = {}
+
+        def recording_trackers(*args, **kwargs):
+            seen_trackers.update(kwargs)
+            return ({"app": entry}, None)
+
+        def spy_run_pass(**kwargs):
+            seen_run.update(kwargs)
+            return 0
+
+        def fake_run(args, **kwargs):
+            path = args[1]
+            number = int(path.rsplit("/", 1)[-1])
+            if "/pulls/" in path:
+                return json.dumps(pull_payload(number))
+            return json.dumps(item_payload(number, labels=[{"name": "hold"}], pull_request={}))
+
+        with (
+            mock.patch.object(trackers, "production_trackers", side_effect=recording_trackers),
+            mock.patch.object(drivehub, "in_pass_gh_run", side_effect=fake_run) as run,
+            mock.patch.object(drive, "run_pass", side_effect=spy_run_pass),
+        ):
+            code, _logged, errors = self.run_non_plan()
+            self.assertEqual(code, 0, errors)
+            budget = seen_trackers.get("rest_budget")
+            self.assertIsInstance(budget, trackers.RestBudget)
+            assert isinstance(budget, trackers.RestBudget)
+            read_labels = seen_run["read_labels"]
+            self.assertEqual(budget.spent, 0)
+            # A linked-pull read goes through REST and spends the
+            # budget, so without the wrap this stays at zero and the
+            # cap never trips.
+            self.assertEqual(read_labels("pr", "acme/app", 12), ["hold"])
+            self.assertGreater(budget.spent, 0)
+            # Past the cap the next pull read raises instead of running,
+            # which the hold gate reports as an unreadable skip.
+            spent_err: Exception | None = None
+            for number in range(13, 13 + budget.max_calls):
+                try:
+                    read_labels("pr", "acme/app", number)
+                except tracker_iface.TrackerError as err:
+                    spent_err = err
+                    break
+            self.assertIsNotNone(spent_err, "a spent budget must stop linked-pull reads")
+            self.assertIn("rest budget spent", str(spent_err))
+            calls_at_cap = run.call_count
+            with self.assertRaises(tracker_iface.TrackerError):
+                read_labels("pr", "acme/app", 999999)
+            self.assertEqual(run.call_count, calls_at_cap)
 
     def test_non_plan_with_unusable_token_path_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
@@ -1403,7 +1652,14 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         ):
             code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
         self.assertEqual(code, 0)
-        self.assertEqual(err.getvalue(), "korapy drive: REST spend 0 call(s) (cap 300)\n")
+        self.assertEqual(
+            err.getvalue(),
+            "korapy drive: bucket start graphql unknown/330 core unknown/330\n"
+            "korapy drive: sync order: blue\n"
+            "korapy drive: REST spend 0 call(s) (cap 300)\n"
+            "korapy drive: bucket end graphql unknown/330 core unknown/330\n"
+            "korapy drive: revalidated 0 call(s) (304, served from cache)\n",
+        )
         self.assertEqual(
             RecordingHub.built, [(url, host_id, os.path.join(self.config, "hub-token"))]
         )
@@ -1475,8 +1731,21 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertEqual(len(built), 1)
         self.assertIs(seen.get("carried"), built[0])
         built[0].close.assert_called_once_with()
+        # The 304-vs-spent split prints with the pass summary.
+        self.assertIn(
+            "korapy drive: revalidated 0 call(s) (304, served from cache)\n",
+            err.getvalue(),
+        )
 
-    def test_non_plan_threads_one_rest_budget_into_trackers_and_pass(self):
+    def test_non_plan_threads_read_slices_into_trackers_and_pass(self):
+        red_ops = os.path.join(self.tmp.name, "red-ops")
+        os.makedirs(red_ops)
+        with open(os.path.join(red_ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write("")
+        with open(
+            os.path.join(self.config, "projects.d", "red.toml"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(f"name = 'red'\nunit_prefix = 'red-agent-'\nroot = {red_ops!r}\n")
         fake_tracker = FakeTracker(
             [reading(repo="acme/app", number=7, author="operator", updated_at=1900.0)]
         )
@@ -1491,7 +1760,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         seen_run: dict = {}
 
         def recording_trackers(*args, **kwargs):
-            seen_trackers.update(kwargs)
+            seen_trackers[args[0]] = kwargs.get("rest_budget")
             return ({"acme/app": entry}, None)
 
         def spy_run_pass(*args, **kwargs):
@@ -1507,14 +1776,24 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         ):
             code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
         self.assertEqual(code, 0)
-        # One budget for the whole pass: dropping `rest_budget=` at
-        # either call site leaves the spend at zero and the cap dead,
-        # so both hand-offs are pinned to the same object.
-        budget = seen_trackers.get("rest_budget")
+        # The pass allowance is divided between the active projects
+        # only: the idle red project lends its share, so blue's slice
+        # is the whole allowance, and the pass takes the slices, the
+        # order and the starvation path instead of one shared budget.
+        budget = seen_trackers.get(self.ops)
+        self.assertIsNone(seen_trackers.get(red_ops))
         self.assertIsInstance(budget, trackers.RestBudget)
         assert isinstance(budget, trackers.RestBudget)
         self.assertEqual(budget.max_calls, 300)
-        self.assertIs(seen_run.get("rest_budget"), budget)
+        self.assertEqual(budget.project, "blue")
+        budgets = seen_run.get("project_budgets")
+        self.assertIsNotNone(budgets)
+        assert isinstance(budgets, dict)
+        self.assertEqual(set(budgets), {"blue"})
+        self.assertIs(budgets["blue"], budget)
+        self.assertIsNone(seen_run.get("rest_budget"))
+        self.assertEqual(seen_run.get("project_order"), ["blue", "red"])
+        self.assertEqual(seen_run.get("read_starvation_path"), drive.read_starvation_path())
 
     def test_non_plan_with_hub_url_but_no_host_id_is_a_usage_error(self):
         with open(os.path.join(self.config, "config.toml"), "w", encoding="utf-8") as handle:
@@ -1533,6 +1812,82 @@ class CmdDriveHubBuildTest(unittest.TestCase):
             code = drivehub.cmd_drive(argparse.Namespace(plan=False, drive_verb=None))
         self.assertEqual(code, 4)
         self.assertIn("host_id", err.getvalue())
+
+
+class CmdDriveHardGateTest(unittest.TestCase):
+    """The `cmd_drive` hard-pause gate stands before the store opens. Fakes only.
+
+    The hard file lives in the temporary state dir; `board.open_store`
+    is a bomb, so any open (even a read) fails the test. One held
+    test pins the exit code and the single line; a path-error and an
+    unreadable-file test pin the two failure branches to exit 4.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-hard-gate-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state")
+        self.config = os.path.join(self.tmp.name, "config")
+        os.makedirs(os.path.join(self.config, "projects.d"))
+        env = {"KORAPY_STATE": self.state, "KORAPY_CONFIG": self.config}
+        self._env_patch = mock.patch.dict(os.environ, env)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def run_drive(self, **over):
+        args = argparse.Namespace(plan=False, drive_verb=None)
+        for key, value in over.items():
+            setattr(args, key, value)
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                board,
+                "open_store",
+                side_effect=AssertionError("hard pause must not open the store"),
+            ) as opened,
+            mock.patch.object(drive.sys, "stdout", out),
+            mock.patch.object(drive.sys, "stderr", err),
+        ):
+            code = drivehub.cmd_drive(args)
+        return code, out.getvalue(), err.getvalue(), opened
+
+    def test_hard_pause_stops_before_the_store_opens(self):
+        from korapy import drivestate
+
+        hard_path = drivestate.hard_pause_path()
+        os.makedirs(os.path.dirname(hard_path), exist_ok=True)
+        with open(hard_path, "w", encoding="utf-8") as handle:
+            handle.write("protect the budget\n")
+        for plan in (False, True):
+            code, logged, errors, opened = self.run_drive(plan=plan)
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                errors.strip().splitlines(), ["korapy drive: hard paused: protect the budget"]
+            )
+            self.assertEqual(logged, "")
+            opened.assert_not_called()
+
+    def test_hard_pause_path_error_is_a_usage_error(self):
+        from korapy import drivestate
+
+        problem = paths.PathError("state dir misconfigured")
+        with mock.patch.object(drivestate, "hard_pause_path", side_effect=problem):
+            code, logged, errors, opened = self.run_drive()
+        self.assertEqual(code, 4)
+        self.assertIn("korapy drive: state dir misconfigured", errors)
+        self.assertEqual(logged, "")
+        opened.assert_not_called()
+
+    def test_unreadable_hard_pause_is_a_usage_error(self):
+        from korapy import drivestate
+
+        hard_path = drivestate.hard_pause_path()
+        os.makedirs(hard_path, exist_ok=True)
+        code, logged, errors, opened = self.run_drive()
+        self.assertEqual(code, 4)
+        self.assertIn("korapy drive: cannot read the hard pause file", errors)
+        self.assertEqual(logged, "")
+        opened.assert_not_called()
 
 
 class HubVersionMappingTest(unittest.TestCase):
@@ -1580,6 +1935,317 @@ class InPassForgePriorityTest(unittest.TestCase):
         )
         self.assertEqual(out, "{}")
         self.assertEqual(priorities, [gh.AGENT_PRIORITY])
+
+    def test_in_pass_run_tags_drive_merge(self):
+        from unittest import mock
+
+        from korapy.github import gh
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/merges"],
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("caller"), "drive-merge")
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+        self.assertEqual(seen.get("budget_s"), drivehub.DRIVE_MERGE_BUDGET_S)
+
+    def test_in_pass_run_threads_a_caller_override(self):
+        from unittest import mock
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/issues/12"],
+                caller="drive",
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("caller"), "drive")
+
+    def test_in_pass_run_forwards_extra_keywords(self):
+        from unittest import mock
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/merges"],
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+                timeout=7,
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("timeout"), 7)
+        self.assertEqual(seen.get("budget_s"), drivehub.DRIVE_MERGE_BUDGET_S)
+
+    def test_in_pass_run_honors_a_budget_override(self):
+        from unittest import mock
+
+        seen = {}
+        with mock.patch.object(
+            drivehub,
+            "paced_run_with_reset_wait",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            out = drivehub.in_pass_gh_run(
+                ["api", "repos/acme/app/merges"],
+                run=lambda args, **kwargs: "{}",
+                pacer=mock.Mock(),
+                budget_s=30,
+            )
+        self.assertEqual(out, "{}")
+        self.assertEqual(seen.get("budget_s"), 30)
+
+    def test_in_pass_forge_http_run_forwards_keywords(self):
+        from unittest import mock
+
+        from korapy.github import gh, transport as ghtransport
+
+        seen = {}
+        carried = lambda args, **kwargs: "{}"  # noqa: E731 - one-line test fake
+        with mock.patch.object(ghtransport, "http_selected", return_value=True):
+            forge = drivehub.in_pass_forge(carried=carried)
+        with mock.patch.object(
+            drivehub,
+            "in_pass_gh_run",
+            side_effect=lambda args, **kwargs: seen.update(kwargs) or "{}",
+        ):
+            forge._run(["api", "repos/acme/app"], priority=gh.AGENT_PRIORITY)
+        self.assertEqual(seen.get("priority"), gh.AGENT_PRIORITY)
+
+
+class InPassForgeBranchCacheTest(unittest.TestCase):
+    """`in_pass_forge` keeps no branch-name cache on the forge."""
+
+    def test_builds_a_forge_with_no_branch_name_cache(self):
+        from korapy.github import forge as ghforge
+
+        forged = drivehub.in_pass_forge(resolved={"github.transport": "gh"})
+        self.assertIsInstance(forged, ghforge.GithubForge)
+        self.assertFalse(hasattr(forged, "_branch_cache"))
+
+
+class DriveReclaimVerbTest(unittest.TestCase):
+    """`korapy drive reclaim`: the loop's bounded sweep on demand. Fakes only."""
+
+    IMAGE_ID = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    OPS_TOML = (
+        "[hygiene.acme-builds]\n"
+        'repo = "acme"\nkind = "dir"\nbase = "cache"\n'
+        'path = "builds"\nselector = "worktree"\n'
+        'owner = "worktree"\ntemplate = "build-{worktree}"\n'
+        "[hygiene.acme-dev]\n"
+        'repo = "acme"\nkind = "image"\n'
+        'prefix = "acme-dev"\nselector = "unreferenced"\nolder_than_days = 3\n'
+        'tag_script = "bin/acme-tags"\n'
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-reclaim-")
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = os.path.join(self.tmp.name, "cache")
+        self.state = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.cache)
+        os.makedirs(self.state)
+
+    def write_ops(self):
+        ops = os.path.join(self.tmp.name, "ops")
+        os.makedirs(ops, exist_ok=True)
+        with open(os.path.join(ops, "korapy.toml"), "w", encoding="utf-8") as handle:
+            handle.write(self.OPS_TOML)
+        return ops
+
+    def old_build_dir(self):
+        import time
+
+        target = os.path.join(self.cache, "builds", "build-1102-slug")
+        os.makedirs(target)
+        with open(os.path.join(target, "out.bin"), "wb") as handle:
+            handle.write(b"z" * 128)
+        old = time.time() - 9 * 3600
+        for root, _dirs, files in os.walk(target):
+            for name in files:
+                os.utime(os.path.join(root, name), (old, old))
+            os.utime(root, (old, old))
+        return target
+
+    def run_reclaim(self, ops, entries, images, args):
+        # `tests.test_disk` poisons `diskcli.production_remove` at import
+        # for the whole suite, so the verb test injects its own
+        # deleting remover over the temp dirs, the same way the
+        # `disk --apply` tests do.
+        def fake_make_remove(roots):
+            def remove(path):
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+
+            return remove
+
+        rmi = []
+        with mock.patch.dict(os.environ, {"KORAPY_STATE": self.state, "KORAPY_CACHE": self.cache}):
+            with mock.patch.object(drivehub.diskcli, "production_remove", fake_make_remove):
+                with mock.patch.object(
+                    drivehub.settings,
+                    "load",
+                    return_value={
+                        "git.worktrees": ".worktrees/",
+                        "reclaim.max_paths": 25,
+                    },
+                ):
+                    with mock.patch.object(
+                        drivehub.projects,
+                        "load_all",
+                        return_value=[argparse.Namespace(name="acme", root=ops)],
+                    ):
+                        with mock.patch.object(
+                            drivehub.drive,
+                            "production_registry_entries",
+                            return_value=entries,
+                        ):
+                            with mock.patch.object(
+                                drivehub.diskcli, "production_live", return_value=set()
+                            ):
+                                with mock.patch.object(
+                                    drivehub.gc,
+                                    "git",
+                                    side_effect=AssertionError("no git spawn"),
+                                ):
+                                    with mock.patch.object(
+                                        drivehub.diskcli,
+                                        "production_list_images",
+                                        return_value=list(images),
+                                    ):
+                                        with mock.patch.object(
+                                            drivehub.diskcli,
+                                            "production_list_containers",
+                                            return_value=[],
+                                        ):
+                                            with mock.patch.object(
+                                                drivehub.diskcli,
+                                                "production_remove_image",
+                                                rmi.append,
+                                            ):
+                                                with mock.patch.object(
+                                                    drivehub.diskcli,
+                                                    "production_live_tags",
+                                                    return_value=set(),
+                                                ):
+                                                    out, err = io.StringIO(), io.StringIO()
+                                                    with redirect_stdout(out), redirect_stderr(err):
+                                                        code = drivehub.cmd_drive(args)
+        return code, out.getvalue(), err.getvalue(), rmi
+
+    def test_reclaim_sweeps_dirs_and_images_then_stamps(self):
+        import time
+
+        from korapy import hygiene
+        from tests.test_drive import finished_entry
+
+        target = self.old_build_dir()
+        images = [
+            hygiene.ImageEntry(
+                repository="acme-dev",
+                tag="aa00001",
+                id=self.IMAGE_ID,
+                created=time.time() - 8 * 24 * 3600,
+                size=2_000_000_000,
+            )
+        ]
+        code, out, err, rmi = self.run_reclaim(
+            self.write_ops(),
+            [finished_entry("acme", 1102)],
+            images,
+            argparse.Namespace(drive_verb="reclaim", plan=False, json=False, max_paths=None),
+        )
+        self.assertEqual(code, drive.OK)
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(rmi, [self.IMAGE_ID])
+        self.assertIn(target, out)
+        self.assertIn(self.IMAGE_ID, out)
+        self.assertEqual(err, "")
+        stamp = os.path.join(self.state, "drive-reclaim.json")
+        with open(stamp, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        self.assertGreater(doc["last_sweep"], time.time() - 60)
+
+    def test_reclaim_max_paths_override_bounds_the_sweep(self):
+        import time
+
+        from korapy import hygiene
+        from tests.test_drive import finished_entry
+
+        target = self.old_build_dir()
+        images = [
+            hygiene.ImageEntry(
+                repository="acme-dev",
+                tag="aa00001",
+                id=self.IMAGE_ID,
+                created=time.time() - 8 * 24 * 3600,
+                size=2_000_000_000,
+            )
+        ]
+        code, _out, _err, rmi = self.run_reclaim(
+            self.write_ops(),
+            [finished_entry("acme", 1102)],
+            images,
+            argparse.Namespace(drive_verb="reclaim", plan=False, json=False, max_paths=1),
+        )
+        self.assertEqual(code, drive.OK)
+        self.assertEqual(rmi, [])
+        self.assertFalse(os.path.exists(target))
+
+    def test_reclaim_json_output_parses(self):
+        from tests.test_drive import finished_entry
+
+        code, out, _err, _rmi = self.run_reclaim(
+            self.write_ops(),
+            [finished_entry("acme", 1102)],
+            [],
+            argparse.Namespace(drive_verb="reclaim", plan=False, json=True, max_paths=None),
+        )
+        self.assertEqual(code, drive.OK)
+        doc = json.loads(out)
+        self.assertTrue(doc["swept"])
+        self.assertIsInstance(doc["removed"], list)
+        self.assertIsInstance(doc["notes"], list)
+
+    def test_reclaim_with_plan_is_refused(self):
+        code, _out, _err, _rmi = self.run_reclaim(
+            self.write_ops(),
+            [],
+            [],
+            argparse.Namespace(drive_verb="reclaim", plan=True, json=False, max_paths=None),
+        )
+        self.assertEqual(code, drive.USAGE)
+
+    def test_parser_wires_the_reclaim_verb(self):
+        from korapy import cli
+
+        args = cli.build_parser().parse_args(["drive", "reclaim", "--max-paths", "5"])
+        self.assertEqual(args.drive_verb, "reclaim")
+        self.assertEqual(args.max_paths, 5)
+        self.assertIs(args.func, drivehub.cmd_drive)
+        args = cli.build_parser().parse_args(["drive", "reclaim"])
+        self.assertIsNone(args.max_paths)
+        self.assertFalse(args.json)
 
 
 if __name__ == "__main__":

@@ -2,10 +2,11 @@
 
 One fact, one place for every file the pass and its readers share:
 the single-instance lock, the journal directory and file, the pause
-file, the day counter, the user timer identity and state, and the
-read-only `drive_status` view the snapshot builds. The dispatch pass
-(`korapy.drive`) and the operator verbs take these from here, never
-through the module that launches and stops agents.
+file, the day counter, the user timer identity and state, the unit
+files with the failure-hook verdict, and the read-only `drive_status`
+view the snapshot builds. The dispatch pass (`korapy.drive`) and the
+operator verbs take these from here, never through the module that
+launches and stops agents.
 """
 
 import contextlib
@@ -14,16 +15,20 @@ import errno
 import fcntl
 import json
 import os
+import re
 import time
 from collections.abc import Callable
 
-from korapy import freeze, paths, settings, units
+from korapy import freeze, paths, pause, settings, units
 
 settings.register(
     "drive.max_starts_per_day",
     int,
     50,
-    "real starts one dispatch pass may launch per calendar day (plans never count)",
+    "fresh starts one dispatch pass may launch per calendar day "
+    "(0 means no cap; only start and research launches count, never a "
+    "resume, fix, review or restart; plans never count; the quota gate "
+    "and the host budget are the real brakes)",
 )
 
 #: The lock file inside the state dir.
@@ -59,7 +64,20 @@ JOURNAL_ARCHIVE_PREFIX = "journal-"
 JOURNAL_MAX = 500
 ARCHIVE_KEEP_DAYS = 14
 PAUSE_NAME = "drive.pause"
+HARD_PAUSE_NAME = "drive.pause.hard"
 DAY_NAME = "drive.starts.json"
+BACKFILL_DAY_NAME = "backfill-day.json"
+STARVE_NAME = "starve.jsonl"
+STARVE_STATE_NAME = "starve-state.json"
+READ_STARVATION_NAME = "read-starvation.json"
+PACER_STARVATION_NAME = "pacer-starvation.json"
+
+#: Skip codes the drive writes for its own limits: the daily start
+#: cap and the provider allowance gate. Stable strings: callers branch
+#: on them. The one owner of this vocabulary; the pass, the needs-you
+#: list and the watchdog read through here, never a re-spelled literal.
+DAY_CAP_CODE = "cap"
+QUOTA_CODE = "quota"
 
 
 class JournalError(Exception):
@@ -81,9 +99,42 @@ def pause_path():
     return os.path.join(paths.state_dir(), PAUSE_NAME)
 
 
+def hard_pause_path():
+    """The hard pause file: inside the state dir, beside the soft one.
+
+    The only hard-pause path join (AGENTS.md, "One fact, one place").
+    """
+    return os.path.join(paths.state_dir(), HARD_PAUSE_NAME)
+
+
 def day_path():
     """The day counter file: inside the state dir."""
     return os.path.join(paths.state_dir(), DAY_NAME)
+
+
+def starve_path(base=None):
+    """The starvation pass log: one numeric line per pass, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), STARVE_NAME)
+
+
+def starve_state_path(base=None):
+    """The starvation episode and notify state, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), STARVE_STATE_NAME)
+
+
+def read_starvation_path(base=None):
+    """The per-project read-starvation record, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), READ_STARVATION_NAME)
+
+
+def pacer_starvation_path(base=None):
+    """The pacer-starvation record, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), PACER_STARVATION_NAME)
+
+
+def backfill_day_path(base=None):
+    """The backfill release count, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), BACKFILL_DAY_NAME)
 
 
 def _day_string(now):
@@ -168,13 +219,18 @@ def log_event(path, event):
     paths.atomic_write_text(path, "".join(line + "\n" for line in live))
 
 
-def pause_reason(path, freeze_path=None):
-    """The effective pause reason: the pause file, else the freeze, else None.
+def pause_reason(path, freeze_path=None, hard_path=None):
+    """The effective pause reason: hard pause, pause file, freeze, else None.
 
     One resolver for every reader: the dispatch pass, the snapshot and
     the dashboard all ask here, so a freeze holds the same pause with
-    no second flag. The operator pause wins when both stand.
+    no second flag. The hard pause wins over the soft one, and the
+    operator pause wins over the freeze when both stand.
     """
+    if hard_path is not None:
+        hard = pause.hard_holds(hard_path)
+        if hard is not None:
+            return hard
     try:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
@@ -186,6 +242,59 @@ def pause_reason(path, freeze_path=None):
     if freeze_path is not None:
         return freeze.active_reason(freeze_path)
     return None
+
+
+def resolve_max_starts(raw):
+    """The effective daily start cap: an int, or None when disabled. Pure.
+
+    The one resolver for every reader (the dispatch pass, the drive
+    status, the doctor): 0 disables the cap, a positive integer caps
+    fresh starts per UTC calendar day, and anything else (including a
+    negative value) raises ValueError, which the pass reports as a
+    usage error (exit 4).
+    """
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"drive.max_starts_per_day must be an integer, not {raw!r}")
+    if raw < 0:
+        raise ValueError("drive.max_starts_per_day must not be negative")
+    return None if raw == 0 else raw
+
+
+def day_cap_attention(*, used, cap, held=0):
+    """The shared cap-blocked wording for the pass and the doctor. Pure.
+
+    None while the cap is off (`cap` None), while starts remain, or
+    while the cap holds nothing (`held` 0): the row names a block only
+    while it holds otherwise-startable candidates, so reaching the cap
+    exactly at pass end with only exempt kinds left reads as at-cap,
+    never blocking. Otherwise a `{"detail", "fix"}` pair naming the
+    setting, the count and the UTC-midnight reset, so the pass summary
+    line and the doctor `drive-cap` row never disagree. `held` is how
+    many otherwise-startable candidates the cap held (0 when read
+    between passes). Anything wrong-typed reads as not blocking, never
+    a row.
+    """
+    if cap is None:
+        return None
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        return None
+    if isinstance(used, bool) or not isinstance(used, int) or used < 0:
+        return None
+    if isinstance(held, bool) or not isinstance(held, int) or held < 0:
+        return None
+    if used < cap:
+        return None
+    if held == 0:
+        return None
+    noun = "candidate" if held == 1 else "candidates"
+    return {
+        "detail": (
+            f"daily start cap reached ({used}/{cap} starts today, "
+            f"drive.max_starts_per_day={cap}): {held} {noun} held, "
+            "resets at UTC midnight"
+        ),
+        "fix": ("wait for the UTC-day rollover, or set drive.max_starts_per_day = 0 for no cap"),
+    }
 
 
 def read_day_count(path, today):
@@ -236,8 +345,32 @@ def check_lock(path):
     return False
 
 
+def orphan_release_count(events) -> int:
+    """The orphan releases in these drive journal events. Pure.
+
+    The snapshot `released` count, matching the pass's own `released`
+    counter (the claiming pass counts orphan recovery only): release
+    events carry their cause (`orphan`, `reviewed`, `takeover`,
+    `stuck`, `research`), and only `orphan` counts. Anything else (a
+    start, skip, restart, give-up, or a release of another cause, or an
+    untagged release of unknown kind) counts nothing.
+    """
+    return sum(
+        1 for item in events if item.get("event") == "release" and item.get("cause") == "orphan"
+    )
+
+
 def drive_status(
-    *, now, max_starts, journal_path, pause_path, freeze_path=None, day_path, lock_path
+    *,
+    now,
+    max_starts,
+    journal_path,
+    pause_path,
+    hard_pause_path=None,
+    freeze_path=None,
+    day_path,
+    lock_path,
+    period_s=None,
 ):
     """The `snapshot` drive section from host state (pure reads).
 
@@ -246,6 +379,14 @@ def drive_status(
     counter reads as zero starts; a corrupt one raises too. A corrupt
     freeze file never raises here: the section reports it as an
     unreadable freeze holding the pause, so the dashboard names it.
+    `max_starts` is the raw setting, resolved through
+    `resolve_max_starts`: 0 reports no cap (`max_starts_per_day` and
+    `starts_remaining` None), a negative one raises ValueError.
+    `pause_kind` names the standing operator pause file (`"hard"` or
+    `"soft"`, None when neither stands, even while a freeze holds,
+    which the `frozen` flag reports instead). `period_s` is the
+    resolved `drive.period` in seconds, carried for the plan
+    countdown; None (the default) reads the shipped gap.
     """
     try:
         with open(journal_path, encoding="utf-8") as handle:
@@ -301,11 +442,13 @@ def drive_status(
             )
     today = _day_string(now)
     used = read_day_count(day_path, today)
+    effective = resolve_max_starts(max_starts)
     frozen = False
     freeze_until: list = []
     freeze_error = None
     try:
-        reason = pause_reason(pause_path, freeze_path)
+        reason = pause_reason(pause_path, freeze_path, hard_path=hard_pause_path)
+        kind = pause.pause_kind(pause_path, hard_pause_path)
         if freeze_path is not None:
             record = freeze.read_freeze(freeze_path)
             if record is not None:
@@ -315,9 +458,11 @@ def drive_status(
         frozen = True
         freeze_error = str(err)
         try:
-            reason = pause_reason(pause_path)
+            reason = pause_reason(pause_path, hard_path=hard_pause_path)
+            kind = pause.pause_kind(pause_path, hard_pause_path)
         except OSError:
             reason = None
+            kind = None
         if reason is None:
             reason = f"freeze unreadable: {err}"
     return {
@@ -327,19 +472,21 @@ def drive_status(
         "lock_held": check_lock(lock_path),
         "paused": reason is not None,
         "pause_reason": reason,
+        "pause_kind": kind,
         "pause_file": PAUSE_NAME,
         "frozen": frozen,
         "freeze_until": freeze_until,
         "freeze_file": freeze.FREEZE_NAME,
         "freeze_error": freeze_error,
         "starts_today": used,
-        "starts_remaining": max(0, max_starts - used),
-        "max_starts_per_day": max_starts,
+        "starts_remaining": None if effective is None else max(0, effective - used),
+        "max_starts_per_day": effective,
         "started": sum(1 for item in tail if item["event"] == "start"),
         "skipped_by_reason": skipped,
         "waits": waits,
-        "released": sum(1 for item in tail if item["event"] == "release"),
+        "released": orphan_release_count(tail),
         "gave_up": sum(1 for item in tail if item["event"] == "give_up"),
+        "pass_gap_s": period_s,
     }
 
 
@@ -384,6 +531,7 @@ def drive_lock(path):
 #: install step writes these exact file names.
 TIMER_NAME = "korapy-drive.timer"
 SERVICE_NAME = "korapy-drive.service"
+FAIL_SERVICE_NAME = "korapy-drive-fail.service"
 
 #: Timeout for the read-only `systemctl is-enabled` query and for the
 #: install step's `daemon-reload` and `enable` calls.
@@ -394,6 +542,87 @@ TIMER_TIMEOUT_S = 30
 #: freezing dispatch silently. The doctor names the same bound for its
 #: stale-pass row.
 SERVICE_TIMEOUT_START_SEC = 900
+
+#: One systemd timespan token: a number with an optional unit, the
+#: grammar `OnUnitInactiveSec=` parses. A bare number reads as seconds.
+#: The one home of this grammar: the install step validates through it
+#: and `period_s` converts through it, so the two can never disagree.
+#: Public so the install layer reads the same rule without a
+#: cross-module private reach.
+TIMESPAN_TOKEN = re.compile(
+    r"\d+(?:\.\d+)?"
+    r"(?:us|usec|µs|ms|msec|s|sec|secs|second|seconds"
+    r"|m|min|mins|minute|minutes"
+    r"|h|hr|hrs|hour|hours|d|day|days|w|week|weeks"
+    r"|M|month|months|y|year|years)?"
+)
+
+#: Seconds per systemd timespan unit, for `period_s`: the same units
+#: `TIMESPAN_TOKEN` accepts, so a gap the install step takes converts
+#: here too. Months and years follow the resource reader's calendar
+#: (30 and 365 days); the timer layer never schedules those, but the
+#: grammar names them, so they convert instead of failing.
+_PERIOD_S = {
+    "us": 0.000001,
+    "usec": 0.000001,
+    "µs": 0.000001,
+    "ms": 0.001,
+    "msec": 0.001,
+    "s": 1,
+    "sec": 1,
+    "secs": 1,
+    "second": 1,
+    "seconds": 1,
+    "m": 60,
+    "min": 60,
+    "mins": 60,
+    "minute": 60,
+    "minutes": 60,
+    "h": 3600,
+    "hr": 3600,
+    "hrs": 3600,
+    "hour": 3600,
+    "hours": 3600,
+    "d": 86400,
+    "day": 86400,
+    "days": 86400,
+    "w": 604800,
+    "week": 604800,
+    "weeks": 604800,
+    "M": 2592000,
+    "month": 2592000,
+    "months": 2592000,
+    "y": 31536000,
+    "year": 31536000,
+    "years": 31536000,
+}
+
+
+def period_s(period) -> int:
+    """Seconds in a `drive.period` gap, for the plan countdown (pure).
+
+    Every whitespace-separated token converts through `_PERIOD_S` and
+    the tokens sum, so `"1h 30min"` reads 5400 and a bare number reads
+    seconds. A sub-second gap truncates to 0, which the plan band
+    reads as an imminent next pass. A token outside the
+    `TIMESPAN_TOKEN` grammar raises `ValueError`: the snapshot falls
+    back to the shipped gap instead of counting down a gap it cannot
+    name.
+    """
+    if not isinstance(period, str) or not period.strip():
+        raise ValueError(f"must be a non-blank timer gap, not {period!r}")
+    total = 0.0
+    for token in period.split():
+        if TIMESPAN_TOKEN.fullmatch(token) is None:
+            raise ValueError(f"must be a systemd timespan gap like '5min', not {period!r}")
+        match = re.match(r"(\d+(?:\.\d+)?)(.*)$", token)
+        if match is None:
+            raise ValueError(f"must be a systemd timespan gap like '5min', not {period!r}")
+        factor = _PERIOD_S.get(match.group(2) or "s")
+        if factor is None:
+            raise ValueError(f"must be a systemd timespan gap like '5min', not {period!r}")
+        total += float(match.group(1)) * factor
+    return int(total)
 
 
 def timer_state(run=units.default_run) -> str:
@@ -443,3 +672,54 @@ def timer_state(run=units.default_run) -> str:
     raise units.Unreachable(
         f"cannot read the {TIMER_NAME} state: {(err_text or out or proc.returncode)}"
     )
+
+
+def timer_dir(env=None) -> str:
+    """The systemd user unit dir: `systemd/user` under the XDG config home.
+
+    The base resolves through `paths.config_home`, so the fallback and
+    the relative-value rule agree with every other XDG dir in one
+    place. This is systemd's dir, not one of korapy's, so only this
+    join lives here.
+    """
+    return os.path.normpath(os.path.join(paths.config_home(env), "systemd", "user"))
+
+
+def unit_paths(env=None) -> tuple:
+    """(service path, timer path) the install step writes. Pure."""
+    directory = timer_dir(env)
+    return os.path.join(directory, SERVICE_NAME), os.path.join(directory, TIMER_NAME)
+
+
+def fail_unit_path(env=None) -> str:
+    """The failure-reporter unit path the install step writes. Pure."""
+    return os.path.join(timer_dir(env), FAIL_SERVICE_NAME)
+
+
+def failure_hook_problem(env=None) -> str | None:
+    """Why the installed pass units cannot report a dying loop, or None.
+
+    A unit set installed before the failure reporter still starts
+    passes, but its service file names no `OnFailure=` hook, so the
+    hook never records a failed-pass episode and the doctor stays
+    green while the loop dies nightly. Returns the warning detail
+    when the installed service file lacks the shipped hook, or when
+    the hook names a reporter unit that is not installed; None when
+    no service file is installed or the hook reads complete. An
+    unreadable file is not proof of staleness, so it reads as None:
+    the timer row still reports what the manager answers.
+    """
+    service_path, _timer_path = unit_paths(env)
+    try:
+        with open(service_path, encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return None
+    if f"OnFailure={FAIL_SERVICE_NAME}" not in text:
+        return (
+            f"the installed {SERVICE_NAME} predates the failure reporter "
+            f"(no OnFailure={FAIL_SERVICE_NAME})"
+        )
+    if not os.path.exists(fail_unit_path(env)):
+        return f"the installed {SERVICE_NAME} names {FAIL_SERVICE_NAME} which is not installed"
+    return None

@@ -1,0 +1,20 @@
+host-1  data as of 22:43:56, 3 s ago
+◆┏ ● running repo-a#41  Summary [Log] Peek━━━━━━━━━━━━━━━━┓
+p┃Sync the board twice (repo-a#41)                        ┃
+┌┃project proj-a round 1 pull ? filed ? ago               ┃┐
+│┃data as of 3 s ago                                      ┃│
+├┃Now: Worker running, running the checks, started by loop┃┤
+│┃loading timeline…                                       ┃│
+│┃STEP WHEN FOR                                           ┃│
+└┃STATE DETAIL                                            ┃┘
+┌┃Filed  ?  ?                                             ┃┐
+│┃? unknown  filed time not recorded                      ┃│
+├┃Ready  ?  ?                                             ┃┤
+│┃✓ done  no wait                                         ┃│
+└┃Taken by a worker  ~22:42:16  1m                        ┃┘
+┌┃✓ done  started by loop                                 ┃┐
+│┃Worker running  ~22:42:16  1m                           ┃│
+├┃● now  running the checks, started by loop              ┃┤
+│┃↓ 14 more lines                                         ┃│
+└┗ Enter open agent  y yank  Esc back  q close  ? help━━━━┛┘
+q Tab a j/k Enter y za / : r ?

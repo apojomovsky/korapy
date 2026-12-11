@@ -15,7 +15,13 @@ from korapy import dashboard, snapshot
 from tests.test_serve import DRIVE, ServeCase, healthy_doc
 from tests.test_snapshot import T0, config, doc_limits, doc_pressure, entry, quota_view, usage, view
 
-LOOP_UNKNOWN = {"paused": "unknown", "frozen": "unknown", "reason": "unknown", "since": "unknown"}
+LOOP_UNKNOWN = {
+    "paused": "unknown",
+    "frozen": "unknown",
+    "reason": "unknown",
+    "since": "unknown",
+    "pause_kind": "unknown",
+}
 
 
 def drive_view(**overrides):
@@ -25,6 +31,7 @@ def drive_view(**overrides):
         {
             "paused": False,
             "pause_reason": None,
+            "pause_kind": None,
             "frozen": False,
             "freeze_until": [],
             "freeze_error": None,
@@ -69,7 +76,13 @@ class HoldsLoop(unittest.TestCase):
         self.assertEqual(
             dashboard.holds(drive_view(), holds_view()),
             {
-                "loop": {"paused": False, "frozen": False, "reason": None, "since": None},
+                "loop": {
+                    "paused": False,
+                    "frozen": False,
+                    "reason": None,
+                    "since": None,
+                    "pause_kind": None,
+                },
                 "tickets": [],
                 "area_locks": [],
             },
@@ -77,15 +90,35 @@ class HoldsLoop(unittest.TestCase):
 
     def test_paused_loop_names_the_reason_and_the_pause_time(self):
         got = dashboard.holds(
-            drive_view(paused=True, pause_reason="paused by operator"),
+            drive_view(paused=True, pause_reason="paused by operator", pause_kind="soft"),
             holds_view(pause_since=T0 - 60),
         )
         self.assertEqual(
             got["loop"],
-            {"paused": True, "frozen": False, "reason": "paused by operator", "since": T0 - 60},
+            {
+                "paused": True,
+                "frozen": False,
+                "reason": "paused by operator",
+                "since": T0 - 60,
+                "pause_kind": "soft",
+            },
         )
         self.assertEqual(got["tickets"], [])
         self.assertEqual(got["area_locks"], [])
+
+    def test_hard_pause_names_its_kind(self):
+        got = dashboard.holds(
+            drive_view(paused=True, pause_reason="protect the budget", pause_kind="hard"),
+            holds_view(pause_since=T0 - 60),
+        )
+        self.assertEqual(got["loop"]["pause_kind"], "hard")
+        self.assertEqual(got["loop"]["reason"], "protect the budget")
+
+    def test_wrong_typed_pause_kind_reads_unknown(self):
+        self.assertEqual(
+            dashboard.holds(drive_view(paused=True, pause_kind="stopped"), holds_view())["loop"],
+            LOOP_UNKNOWN,
+        )
 
     def test_frozen_loop_reads_the_freeze_time(self):
         got = dashboard.holds(
@@ -94,7 +127,13 @@ class HoldsLoop(unittest.TestCase):
         )
         self.assertEqual(
             got["loop"],
-            {"paused": True, "frozen": True, "reason": "frozen: sweep", "since": T0 - 3600},
+            {
+                "paused": True,
+                "frozen": True,
+                "reason": "frozen: sweep",
+                "since": T0 - 3600,
+                "pause_kind": None,
+            },
         )
 
     def test_frozen_loop_without_a_freeze_time_falls_back_to_the_pause(self):
@@ -229,7 +268,7 @@ class HoldsAreaLocks(unittest.TestCase):
                     row("repo-a", 12, labels=["area:ci"]),
                     row("repo-a", 34, labels=["area:ci"], agent="drive-abc"),
                 ],
-                repo_project={"repo-a": "proj-a"},
+                repo_maps=project_maps(**{"proj-a": {"repo-a": "repo-a"}}),
                 project_prefix={},
             ),
         )
@@ -290,7 +329,13 @@ class HoldsBuild(unittest.TestCase):
         self.assertEqual(
             doc["holds"],
             {
-                "loop": {"paused": False, "frozen": False, "reason": None, "since": None},
+                "loop": {
+                    "paused": False,
+                    "frozen": False,
+                    "reason": None,
+                    "since": None,
+                    "pause_kind": None,
+                },
                 "tickets": [],
                 "area_locks": [],
             },

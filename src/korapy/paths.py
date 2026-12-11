@@ -108,6 +108,59 @@ def github_cache_dir(env=None):
     return os.path.join(cache_dir(env), "github")
 
 
+#: The TUI saved-copy directory name under the cache dir: one saved
+#: snapshot per server address lives here (ticket 1522), so the cache
+#: dir stays the one fact and this suffix never repeats elsewhere.
+TUI_SAVED_COPY_DIRNAME = "tui"
+
+#: The saved-copy file shape: `snapshot-<addr>.json` where `<addr>` is
+#: the sanitized server address. The prefix keeps saved copies apart
+#: from ticket scratch (`<repo>/scratch/<n>`) under the same cache.
+TUI_SAVED_COPY_PREFIX = "snapshot-"
+
+#: Characters that survive unsanitized in a saved-copy file name: the
+#: rest become `_`, so no address (`:` brackets, `/`, `..`) can leave
+#: the saved-copy dir.
+_TUI_ADDR_KEEP = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+
+
+def tui_saved_copy_dir(env=None):
+    """The TUI saved-copy dir: `<cache>/tui`, resolved here only.
+
+    The one resolver for the saved-copy root (ticket 1522): every
+    saved-copy path builds under it, so no second copy of the location
+    exists. Like every cache path, the base follows `cache_dir`.
+    """
+    env = os.environ if env is None else env
+    return os.path.join(cache_dir(env), TUI_SAVED_COPY_DIRNAME)
+
+
+def sanitize_tui_addr(addr):
+    """The file-safe form of a `--addr` value: kept chars stay, rest is `_`.
+
+    The one sanitizer for saved-copy file names. An empty address is a
+    usage error: a saved copy without an address would collide across
+    servers instead of staying one file per server.
+    """
+    text = str(addr or "")
+    if not text:
+        raise PathError("tui saved-copy address must not be empty")
+    return "".join(c if c in _TUI_ADDR_KEEP else "_" for c in text)
+
+
+def tui_saved_copy_path(addr, env=None):
+    """The saved-copy file for one server address, resolved here only.
+
+    One file per `--addr`: the sanitized address joins the saved-copy
+    dir, so readers never build the path themselves. The result stays
+    inside the dir by construction (the sanitizer leaves no separator).
+    """
+    env = os.environ if env is None else env
+    return os.path.join(
+        tui_saved_copy_dir(env), f"{TUI_SAVED_COPY_PREFIX}{sanitize_tui_addr(addr)}.json"
+    )
+
+
 def sessions_dir(env=None):
     """One directory per agent session: `KORAPY_SESSIONS`, else `<state>/sessions`."""
     env = os.environ if env is None else env
@@ -179,6 +232,10 @@ def github_budget_path(env=None):
     return os.path.join(state_dir(env), "github-budget.json")
 
 
+#: The shared name grammar: a leading letter, digit or underscore,
+#: then letters, digits, `_`, `.` or `-`. The one exported pattern
+#: every repo, unit and session-dir name shares: readers build their
+#: own full patterns from `REPO_NAME.pattern`, never a second literal.
 REPO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 
@@ -209,8 +266,26 @@ def ticket_session_dir(repo, number, env=None, root=None):
     return os.path.join(root or sessions_dir(env), f"{repo}-{number}")
 
 
+def ticket_scratch_dir(repo, number, env=None, root=None):
+    """One ticket's scratch directory, `<cache>/<repo>/scratch/<number>`.
+
+    Agent runs write probe and coverage scratch here, so the files stay
+    under one ticket-keyed root a `worktree`-selector hygiene rule
+    reclaims by template (a bare number parses as the ticket through
+    the leading-number rule). `root` replaces the cache dir (tests).
+    A repo name that could leave the root, or a number that is not a
+    positive integer, is a usage error.
+    """
+    repo = str(repo or "")
+    if not plain_repo_name(repo):
+        raise PathError(f"repo name {repo!r} is not a plain repository name")
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise PathError(f"ticket number {number!r} must be a positive integer")
+    return os.path.join(root or os.path.join(cache_dir(env), repo), "scratch", str(number))
+
+
 #: One ticket root directly under the sessions dir: `<repo>-<number>`.
-_TICKET_DIR_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*-[1-9][0-9]*")
+_TICKET_DIR_RE = re.compile(rf"{REPO_NAME.pattern}-[1-9][0-9]*")
 
 
 def parse_ticket_dirname(name):

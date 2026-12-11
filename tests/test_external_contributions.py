@@ -52,6 +52,13 @@ REASONS = (
     "a human act."
 )
 
+AUTHORSHIP = (
+    "A merged outside contribution keeps its author: the squash commit is "
+    "authored by the contributor's GitHub identity (the no-reply address), "
+    "the one exception to 'an account that is not the repository owner "
+    "never appears', for authorship of merged contributions only."
+)
+
 MERGE_POINTER = "(AGENTS.md: external contributions are for maintainers)"
 
 
@@ -80,6 +87,10 @@ class ExternalContributionsTest(unittest.TestCase):
     def test_agents_rules_state_the_reasons(self):
         text = (REPO / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn(REASONS, text)
+
+    def test_agents_rules_carry_the_authorship_exception(self):
+        text = (REPO / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn(AUTHORSHIP, text)
 
     def test_merge_reference_points_at_the_rule(self):
         text = (REPO / "docs" / "13-agent-ergonomics.md").read_text(encoding="utf-8")

@@ -58,13 +58,13 @@ def item(
     )
 
 
-def pr(number=7, state="open", updated_at=T0, body="Closes #1"):
+def pr(number=7, state="open", updated_at=T0, body="Closes #1", title="Change"):
     """One stored pull-request row linking to ticket #1 of REPO."""
     return board.Item(
         repo=REPO,
         number=number,
         kind="pr",
-        title="Change",
+        title=title,
         body=body,
         state=state,
         author="op",
@@ -307,6 +307,30 @@ class StageTransitions(unittest.TestCase):
         self.assertEqual(row["stage"], "blocked")
         self.assertEqual(row["blocked_by"], ["5"])
 
+    def test_mixed_blocked_by_list_blocks_and_shows_every_entry(self):
+        row = decide(
+            issues=[
+                item(extra={"blocked_by": [f"{REPO}#2", 5]}),
+                item(number=2, state="closed", updated_at=T0),
+            ],
+        )
+        self.assertEqual(row["stage"], "blocked")
+        self.assertEqual(row["blocked_by"], [f"{REPO}#2", "5"])
+
+    def test_mixed_blocked_by_list_matches_the_gate_refusal(self):
+        from korapy import drive
+
+        candidate = item(extra={"blocked_by": [f"{REPO}#2", 5]})
+        states = {(REPO, 2): "closed"}
+        self.assertIsNotNone(drive.blocked_refusal(candidate, states))
+        row = decide(
+            issues=[
+                item(extra={"blocked_by": [f"{REPO}#2", 5]}),
+                item(number=2, state="closed", updated_at=T0),
+            ],
+        )
+        self.assertEqual(row["stage"], "blocked")
+
     def test_empty_blocked_by_string_is_queued(self):
         row = decide(issues=[item(extra={"blocked_by": ""})])
         self.assertEqual(row["stage"], "queued")
@@ -508,6 +532,108 @@ class SectionShape(unittest.TestCase):
         )
 
 
+class PipelineCounts(unittest.TestCase):
+    """`tickets.pipeline_counts`: the one server count behind Home.
+
+    The snapshot carries the counts as one object; the web dashboard
+    and the terminal read that field instead of counting rows
+    themselves.
+    """
+
+    def test_empty_rows_read_zero_everywhere(self):
+        from korapy import tickets
+
+        self.assertEqual(
+            tickets.pipeline_counts([]),
+            {
+                "total": dict.fromkeys(tickets.STAGES, 0),
+                "by_project": {},
+            },
+        )
+
+    def test_counts_group_by_stage_and_project(self):
+        from korapy import tickets
+
+        rows = [
+            {"stage": "queued", "project": "proj-a"},
+            {"stage": "queued", "project": "proj-a"},
+            {"stage": "working", "project": "proj-a"},
+            {"stage": "blocked", "project": "proj-b"},
+            {"stage": "merged", "project": "proj-b"},
+        ]
+        self.assertEqual(
+            tickets.pipeline_counts(rows),
+            {
+                "total": {
+                    "queued": 2,
+                    "blocked": 1,
+                    "working": 1,
+                    "in review": 0,
+                    "fixing": 0,
+                    "shipping": 0,
+                    "merged": 1,
+                },
+                "by_project": {
+                    "proj-a": {
+                        "queued": 2,
+                        "blocked": 0,
+                        "working": 1,
+                        "in review": 0,
+                        "fixing": 0,
+                        "shipping": 0,
+                        "merged": 0,
+                    },
+                    "proj-b": {
+                        "queued": 0,
+                        "blocked": 1,
+                        "working": 0,
+                        "in review": 0,
+                        "fixing": 0,
+                        "shipping": 0,
+                        "merged": 1,
+                    },
+                },
+            },
+        )
+
+    def test_total_keys_follow_pipeline_order(self):
+        from korapy import tickets
+
+        self.assertEqual(list(tickets.pipeline_counts([])["total"]), list(tickets.STAGES))
+
+    def test_unknown_stages_count_nowhere(self):
+        from korapy import tickets
+
+        counts = tickets.pipeline_counts(
+            [
+                {"stage": "limbo", "project": "proj-a"},
+                {"stage": "queued", "project": "proj-a"},
+            ]
+        )
+        self.assertEqual(counts["total"]["queued"], 1)
+        self.assertEqual(sum(counts["total"].values()), 1)
+
+    def test_rows_without_a_project_count_in_the_total_only(self):
+        from korapy import tickets
+
+        counts = tickets.pipeline_counts(
+            [
+                {"stage": "queued", "project": None},
+                {"stage": "queued", "project": ""},
+                {"stage": "queued"},
+            ]
+        )
+        self.assertEqual(counts["total"]["queued"], 3)
+        self.assertEqual(counts["by_project"], {})
+
+    def test_malformed_rows_count_nowhere(self):
+        from korapy import tickets
+
+        counts = tickets.pipeline_counts([None, "queued", {"stage": None}, {"project": "p"}])
+        self.assertEqual(sum(counts["total"].values()), 0)
+        self.assertEqual(counts["by_project"], {})
+
+
 class LinkPulls(unittest.TestCase):
     def test_pr_rows_link_through_close_keywords(self):
         from korapy import tickets
@@ -529,6 +655,99 @@ class LinkPulls(unittest.TestCase):
 
         prs = [pr(body="Closes owner/repo-b#3")]
         self.assertEqual(tickets.link_pulls(prs), {})
+
+
+class LinkPullsAgreement(unittest.TestCase):
+    """`link_pulls` files stored rows the way `pulls_index` files live ones.
+
+    The snapshot section relinks pulls offline from the board store
+    instead of listing them, so both paths parse the same bodies with
+    the same rule (close keywords plus `Refs` lines, same repo only,
+    open and merged only, a pull closed without merging filed
+    nowhere). The inputs differ in shape (a pulls-endpoint payload
+    versus a stored board row) but name the same pulls; the filed
+    ticket-to-pull mapping must agree on every shared case, so a later
+    tracker link-rule change cannot silently split the dashboard stage
+    from the drive verdict.
+    """
+
+    OPEN = f"repos/{REPO}/pulls?state=open&sort=updated&direction=asc&per_page=100"
+    CLOSED = f"repos/{REPO}/pulls?state=closed&sort=updated&direction=desc&per_page=100"
+
+    def adapter_numbers(self, open_payloads, closed_payloads=(), merged_since=None):
+        from tests import test_tracker
+        from korapy.github import tracker as ghtracker
+
+        gh = test_tracker.FakeRun()
+        gh.add(self.OPEN, list(open_payloads))
+        if list(closed_payloads) or merged_since is not None:
+            gh.add(self.CLOSED, list(closed_payloads))
+        found = ghtracker.GithubTracker(gh).pulls_index(REPO, 10, merged_since=merged_since)
+        return {
+            number: sorted(item.number for item in pulls)
+            for number, pulls in found.by_issue.items()
+        }
+
+    def stored_numbers(self, rows):
+        from korapy import tickets
+
+        return {
+            number: sorted(pull["number"] for pull in pulls)
+            for (repo, number), pulls in tickets.link_pulls(rows).items()
+            if repo == REPO
+        }
+
+    def test_close_keyword_agrees(self):
+        from tests import test_tracker
+
+        payloads = [test_tracker.pr_payload(7, "Fixes things.\n\nCloses #1")]
+        rows = [pr(number=7, state="open", body="Fixes things.\n\nCloses #1")]
+        self.assertEqual(self.adapter_numbers(payloads), {1: [7]})
+        self.assertEqual(self.stored_numbers(rows), {1: [7]})
+
+    def test_refs_line_agrees(self):
+        from tests import test_tracker
+
+        payloads = [test_tracker.pr_payload(7, "Partial win.\n\nRefs #1")]
+        rows = [pr(number=7, state="open", body="Partial win.\n\nRefs #1")]
+        self.assertEqual(self.adapter_numbers(payloads), {1: [7]})
+        self.assertEqual(self.stored_numbers(rows), {1: [7]})
+
+    def test_close_keyword_in_the_title_agrees(self):
+        from tests import test_tracker
+
+        payloads = [test_tracker.pr_payload(7, "unrelated body", title="Fixes #1")]
+        rows = [pr(number=7, state="open", body="unrelated body", title="Fixes #1")]
+        self.assertEqual(self.adapter_numbers(payloads), {1: [7]})
+        self.assertEqual(self.stored_numbers(rows), {1: [7]})
+
+    def test_cross_repo_ref_links_nowhere_in_both(self):
+        from tests import test_tracker
+
+        payloads = [test_tracker.pr_payload(7, "Closes owner/repo-b#3")]
+        rows = [pr(number=7, state="open", body="Closes owner/repo-b#3")]
+        self.assertEqual(self.adapter_numbers(payloads), {})
+        self.assertEqual(self.stored_numbers(rows), {})
+
+    def test_closed_without_merge_invisible_in_both(self):
+        from tests import test_tracker
+
+        payloads = [test_tracker.pr_payload(7, "Closes #1", state="closed")]
+        rows = [pr(number=7, state="closed", body="Closes #1")]
+        self.assertEqual(self.adapter_numbers([], payloads, merged_since=1.0), {})
+        self.assertEqual(self.stored_numbers(rows), {})
+
+    def test_merged_pull_files_in_both(self):
+        from tests import test_tracker
+
+        payloads = [
+            test_tracker.pr_payload(7, "Closes #1", state="closed", merged_at=test_tracker.ISO1)
+        ]
+        rows = [pr(number=7, state="merged", body="Closes #1")]
+        self.assertEqual(
+            self.adapter_numbers([], payloads, merged_since=test_tracker.T0 - DAY), {1: [7]}
+        )
+        self.assertEqual(self.stored_numbers(rows), {1: [7]})
 
 
 class LiveWorkerTickets(unittest.TestCase):
@@ -604,7 +823,7 @@ class SnapshotContract(unittest.TestCase):
             resources_view={},
             tickets_view=rows,
         )
-        self.assertEqual(doc["schema_version"], 7)
+        self.assertEqual(doc["schema_version"], 14)
         self.assertEqual(doc["tickets"], rows)
 
     def test_missing_tickets_view_errors_the_section(self):
@@ -750,7 +969,7 @@ class GatherWiring(unittest.TestCase):
         )
         drive_view = {"waits": [{"ticket": f"{REPO}#1", "code": "cap", "reason": "cap reached"}]}
         with mock.patch(
-            "korapy.syncli._git", side_effect=AssertionError("gather must not shell git")
+            "korapy.syncli.git", side_effect=AssertionError("gather must not shell git")
         ):
             found = tickets.gather(now=T0, drive_view=drive_view)
         self.assertNotIn("now", found)
@@ -771,6 +990,36 @@ class GatherWiring(unittest.TestCase):
         found = tickets.gather(now=T0, drive_view={})
         self.assertEqual(found, {"issues": []})
         self.assertEqual(tickets.build_section(now=T0, **found), [])
+
+    def test_gather_closes_the_store_it_opens_itself(self):
+        import sqlite3
+        from unittest import mock
+
+        from korapy import board, tickets
+
+        self.write_host()
+        self.write_project("proj-a", "repo-a")
+        self.seed_store()
+        seen = []
+        real_open = board.open_store
+
+        def capture(*args, **kwargs):
+            store = real_open(*args, **kwargs)
+            seen.append(store)
+            return store
+
+        with mock.patch.object(board, "open_store", side_effect=capture):
+            found = tickets.gather(
+                now=T0,
+                drive_view={},
+                project_by_repo={},
+                record_lists={},
+                live_workers=set(),
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(found["issues"]), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            seen[0].poll_snapshot()
 
     def seed_claim_without_a_pull(self):
         from korapy import board
@@ -864,6 +1113,9 @@ class FixtureContract(unittest.TestCase):
             ),
             quiet=True,
         )
+        # The route serves the last good build: warm it before
+        # listening, the way `cmd_serve` does.
+        server.state.rebuild()
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.daemon = True
         thread.start()
@@ -881,6 +1133,100 @@ class FixtureContract(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=10)
+
+
+class GatherScaling(GatherWiring):
+    """The tickets section scales with the board: bulk reads only.
+
+    A 2,000-ticket board builds the section with a fixed few store
+    statements (one bulk listing, one claims read, one pull read),
+    never a statement per ticket, and the wall time grows near
+    linearly with the board (a ratio bound, never a wall-clock one,
+    so slow and fast machines agree).
+    """
+
+    def seed_board(self, count):
+        import time
+
+        from korapy import board
+
+        with board.open_store() as store:
+            for number in range(1, count + 1):
+                store.upsert_item(
+                    item(number=number, title=f"Ticket {number}", fetched_at=T0),
+                    operators=["op"],
+                    now=T0,
+                )
+                if number % 50 == 0:
+                    store.claim(REPO, number, "agent-1", HOST, now=T0)
+            for pr_number in range(1, 11):
+                store.upsert_item(
+                    pr(number=10_000 + pr_number),
+                    operators=["op"],
+                    now=T0,
+                )
+
+    def timed_gather_build(self, store):
+        import time
+
+        from korapy import tickets
+
+        # Best of five: a scheduling hiccup or a cold page cache
+        # must not read as superlinear work on a loaded machine.
+        best = None
+        selects = 0
+        rows = []
+        for _ in range(5):
+            seen = []
+            store._conn.set_trace_callback(seen.append)
+            try:
+                start = time.perf_counter()
+                found = tickets.gather(now=T0, drive_view={}, store=store)
+                rows = tickets.build_section(now=T0, **found)
+                elapsed = time.perf_counter() - start
+            finally:
+                store._conn.set_trace_callback(None)
+            selects = len([text for text in seen if text.lstrip().upper().startswith("SELECT")])
+            best = elapsed if best is None else min(best, elapsed)
+        return rows, best, selects
+
+    def test_two_thousand_tickets_cost_a_fixed_few_statements(self):
+        import os
+        import tempfile
+        from unittest import mock
+
+        from korapy import board, tickets
+
+        self.write_host()
+        self.write_project("proj-a", "repo-a")
+        self.seed_board(2000)
+        with board.open_store() as store:
+            rows, _, selects = self.timed_gather_build(store)
+        self.assertEqual(len(rows), 2000)
+        self.assertLessEqual(selects, 12)
+
+    def test_build_time_grows_near_linearly_with_the_board(self):
+        import os
+
+        from korapy import board
+
+        self.write_host()
+        self.write_project("proj-a", "repo-a")
+        self.seed_board(200)
+        with board.open_store() as store:
+            small_rows, small_s, _ = self.timed_gather_build(store)
+        self.assertEqual(len(small_rows), 200)
+        self.seed_board(2000)
+        with board.open_store() as store:
+            big_rows, big_s, _ = self.timed_gather_build(store)
+        self.assertEqual(len(big_rows), 2000)
+        # Ten times the tickets, comparable work per ticket: the
+        # ratio bound holds on slow machines too (no wall clock).
+        # The statement-count test above is the precise scaling
+        # guard; this is a smoke bound with room for scheduling
+        # noise (the true ratio is ~11; an N+1 regression would
+        # read ~100x, not ~11x).
+        self.assertLess(big_s / max(small_s, 1e-9), 25.0)
 
 
 if __name__ == "__main__":

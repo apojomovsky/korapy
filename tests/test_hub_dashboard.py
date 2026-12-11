@@ -4,8 +4,8 @@ Covers ticket H5 of docs/08-hub-multihost.md section 10: `POST
 /v1/register`, `POST /v1/heartbeat` carrying lease renewals beside the
 snapshot document, the stored snapshots table, the projects table that
 filters `GET /v1/snapshot?project=`, per-host staleness under
-`hub.stale_after_s`, clocks shown as data, and the host-side push
-client. Every server test binds 127.0.0.1 on an ephemeral port and
+`hub.stale_after_s`, clocks shown as data, and the host-side register
+and heartbeat clients. Every server test binds 127.0.0.1 on an ephemeral port and
 speaks to it in-process; no test touches the network, a real state
 dir, or another project.
 """
@@ -580,11 +580,20 @@ class MergeRouteTest(DashboardCase):
         self.assertEqual(status, 401)
 
 
-class PushClientTest(DashboardCase):
+class HeartbeatClientTest(DashboardCase):
+    """The host-side heartbeat client: `HubClient.heartbeat` is the one seam."""
+
     def url(self):
         return f"http://127.0.0.1:{self.port}"
 
-    def test_push_registers_and_heartbeats_through_the_client(self):
+    def client(self, host="host-1", token=None, url=None):
+        token_path = os.path.join(self.tmp.name, f"{host}.token")
+        with open(token_path, "w", encoding="utf-8") as handle:
+            handle.write(self.token_a if token is None else token)
+        os.chmod(token_path, 0o600)
+        return hub.HubClient(url if url is not None else self.url(), host, token_path)
+
+    def test_client_registers_and_heartbeats_with_a_snapshot(self):
         self.assertEqual(
             hub.push_register(self.url(), self.token_a, "host-1", capacity={"cpus": 4}),
             {
@@ -595,7 +604,7 @@ class PushClientTest(DashboardCase):
             },
         )
         doc = canned_doc("host-1", 1000.0, ["alpha"])
-        reply = hub.push_heartbeat(self.url(), self.token_a, "host-1", renewals=[], snapshot=doc)
+        reply = self.client().heartbeat([], snapshot=doc)
         self.assertEqual(reply["membership_epoch"], 0)
         self.assertEqual(reply["renewals"], [])
         self.assertIsInstance(reply["now"], (int, float))
@@ -604,18 +613,18 @@ class PushClientTest(DashboardCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload["hosts"][0]["snapshot"], doc)
 
-    def test_push_to_a_dark_port_is_unreachable(self):
+    def test_heartbeat_to_a_dark_port_is_unreachable(self):
         with tempfile.TemporaryDirectory(prefix="korapy-hub-dark-") as state:
             dark = os.path.join(state, "hub.sqlite")
         closed = hub.make_server("127.0.0.1", 0, dark)
         port = closed.server_address[1]
         closed.server_close()
         with self.assertRaises(hub.HubUnreachable):
-            hub.push_heartbeat(f"http://127.0.0.1:{port}", self.token_a, "host-1")
+            self.client(url=f"http://127.0.0.1:{port}").heartbeat([])
 
-    def test_push_with_a_wrong_token_is_refused(self):
+    def test_heartbeat_with_a_wrong_token_is_refused(self):
         with self.assertRaises(hub.HubError):
-            hub.push_heartbeat(self.url(), "wrong", "host-1")
+            self.client(token="wrong").heartbeat([])
 
     def test_heartbeat_client_forwards_address_and_omits_absent_fields(self):
         hub.push_register(
@@ -626,16 +635,16 @@ class PushClientTest(DashboardCase):
             capacity={"cpus": 8},
             constraints={"docker": True},
         )
-        hub.push_heartbeat(self.url(), self.token_a, "host-1", renewals=[])
+        self.client().heartbeat([])
         status, payload = self.call("GET", "/v1/hosts", token=self.token_a)
         by_id = {row["host_id"]: row for row in payload["hosts"]}
         self.assertEqual(by_id["host-1"]["address"], "10.0.0.5:8000")
         self.assertEqual(by_id["host-1"]["capacity"], {"cpus": 8})
         self.assertEqual(by_id["host-1"]["constraints"], {"docker": True})
-        hub.push_heartbeat(self.url(), self.token_a, "host-1", renewals=[], address="10.0.0.9:8000")
+        self.client().heartbeat([], address="192.0.2.9:8000")
         status, payload = self.call("GET", "/v1/hosts", token=self.token_a)
         by_id = {row["host_id"]: row for row in payload["hosts"]}
-        self.assertEqual(by_id["host-1"]["address"], "10.0.0.9:8000")
+        self.assertEqual(by_id["host-1"]["address"], "192.0.2.9:8000")
 
     def test_posted_replies_are_version_checked(self):
         class FakeResponse:
@@ -654,7 +663,7 @@ class PushClientTest(DashboardCase):
         older = json.dumps({"api": hub.HUB_API - 1, "schema_version": hub.SCHEMA_VERSION}).encode()
         with mock.patch("http.client.HTTPConnection", return_value=fake_connection(200, older)):
             with self.assertRaises(hub.HubVersionError) as caught:
-                hub.push_heartbeat("http://127.0.0.1:9", "token", "host-1")
+                self.client(url="http://127.0.0.1:9").heartbeat([])
         self.assertEqual(caught.exception.exit_code, 4)
         self.assertIn(str(hub.HUB_API - 1), str(caught.exception))
         self.assertIn(str(hub.HUB_API), str(caught.exception))
@@ -680,7 +689,7 @@ class PushClientTest(DashboardCase):
 
         with mock.patch("http.client.HTTPConnection", Broken):
             with self.assertRaises(hub.HubUnreachable) as caught:
-                hub.push_heartbeat(self.url(), self.token_a, "host-1")
+                self.client().heartbeat([])
         self.assertEqual(caught.exception.exit_code, 3)
 
 

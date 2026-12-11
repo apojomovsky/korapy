@@ -1,7 +1,7 @@
 """The hold predicate every resume path checks before reviving an agent.
 
 A resume is the most disruptive touch there is (a revived agent runs
-builds and tests on the host, the very reason a human holds a ticket),
+builds and tests on the host, the very reason the maintainer holds a ticket),
 so every path that can revive an agent asks this module first.
 
 Two readings, one rule:
@@ -20,17 +20,26 @@ Label reads stay behind the injected ``read_labels(kind, repo, number)``
 seam, so this module never calls out to a tracker or forge itself.
 """
 
-from korapy import settings
+import math
 
-#: Label that marks a ticket as held for a human.
-HOLD_LABEL = "hold"
+from korapy import settings
+from korapy import tracker
+
+#: Label that marks a ticket as held for the maintainer: the shared
+#: `tracker.HOLD_LABEL` fact, never a second literal. It is also the
+#: `board.hold_label` default registered below; readers of the
+#: configured value resolve the setting, readers of the default read
+#: this name.
+HOLD_LABEL = tracker.HOLD_LABEL
 
 #: Seconds a held ticket may sit unchanged before the attention rows name
 #: it. The store records no hold start, so idle `tracker_updated_at`
 #: stands in for held time (see `attention`).
 DEFAULT_HOLD_MAX_AGE_S = 14 * 86400
 
-settings.register("board.hold_label", str, HOLD_LABEL, "label that holds a ticket for a human")
+settings.register(
+    "board.hold_label", str, HOLD_LABEL, "label that holds a ticket for the maintainer"
+)
 settings.register(
     "board.hold_max_age_s",
     int,
@@ -45,7 +54,7 @@ def labels_held(labels, hold_label=HOLD_LABEL):
 
 
 def window_or_default(max_age_s):
-    """The hold window in seconds, or the default when unreadable. Pure.
+    """The hold window in seconds, or the default when unreadable, non-finite, or non-positive. Pure.
 
     The one normalization every attention layer shares: the snapshot
     collector, the dashboard derivation and `attention` below all read
@@ -55,6 +64,8 @@ def window_or_default(max_age_s):
     """
     if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
         return DEFAULT_HOLD_MAX_AGE_S
+    if not math.isfinite(max_age_s) or max_age_s <= 0:
+        return DEFAULT_HOLD_MAX_AGE_S
     return max_age_s
 
 
@@ -63,19 +74,21 @@ def attention(items, *, hold_label=HOLD_LABEL, max_age_s=DEFAULT_HOLD_MAX_AGE_S,
 
     `items` are plain dicts with `repo`, `number`, `labels`, `priority`,
     `extra` and `tracker_updated_at`; malformed rows are skipped. The
-    priority read is the effective one: the board rank in `extra` wins
-    over the label-derived `priority` column through the one decider in
-    `board`, so a board-rank-only high ticket flags like a labeled one.
+    priority read is the one class: the board rank in `extra` wins,
+    else the label-derived `priority` column, else the bare `low`
+    label, through the one resolver in `tracker`, so a board-rank-only
+    high ticket flags like a labeled one.
     A held row carrying priority `"high"` or above flags at once; any
     other held row flags when its `tracker_updated_at` is older than
     `max_age_s` (the store records no hold start, so idle time stands
     in for held time), and an unreadable timestamp never flags. A row
     both high and old reads `"priority high"`. Returns `{"ref",
     "reason"}` dicts sorted by ref. An unreadable `max_age_s` reads as
-    the default window (see `window_or_default`); without `now` only
-    the high-priority rows flag.
+    the default window (see `window_or_default`); a zero, negative, NaN,
+    or infinite window reads as the default too. Without `now` only the
+    high-priority rows flag.
     """
-    from korapy import board, tracker
+    from korapy import tracker
 
     max_age_s = window_or_default(max_age_s)
     bar = tracker.PRIORITIES.index("high")
@@ -103,7 +116,7 @@ def attention(items, *, hold_label=HOLD_LABEL, max_age_s=DEFAULT_HOLD_MAX_AGE_S,
         label_priority = item.get("priority")
         if not isinstance(label_priority, str):
             label_priority = ""
-        priority = board.effective_priority(label_priority, item.get("extra"))
+        priority = tracker.priority_class(labels, label_priority, item.get("extra"))
         if priority in tracker.PRIORITIES and tracker.PRIORITIES.index(priority) <= bar:
             found.append({"ref": f"{repo}#{number}", "reason": f"priority {priority}"})
             continue
@@ -170,5 +183,5 @@ def reason(read_labels, ref, linked=(), *, hold_label=HOLD_LABEL):
             )
         if labels_held(labels, hold_label):
             where = "" if is_ticket else f" on {repo}#{number}"
-            return f"{ticket} carries {hold_label}{where}: held for a human, no resume"
+            return f"{ticket} carries {hold_label}{where}: held for the maintainer, no resume"
     return None

@@ -35,15 +35,61 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 7 today): `schema_version`, `fleet_header` (host, now,
-`tz_offset_s` and `now_iso` carrying the machine's local offset,
+(schema version 13 today): `schema_version`, `fleet_header` (host, now,
+`tz_offset_s` and `now_iso` carrying the machine's local offset, `stale_s`
+carrying the registry's quiet bound in seconds, the bound the `status`
+word reads,
+`ops_root` carrying the ops root the server serves from (absent when
+unknown: only a root holding `korapy.toml` stamps, never a bare
+registered fallback, so senders know when to scope their writes
+with `--root`),
 live/stale/finished counts), `agents` rows (id, project, repo, number,
-runtime, role, profile, model, title, state, the panel facts `derived`,
-`idle_s` and `doing`, started_at, last_seen, note: `title` is the
-ticket's board title, null when the ticket is unknown), `tickets` rows
+runtime, role, profile, model, title, state, the one server-decided
+status word `status` (`running`, `quiet`, `lost`, `failed`, `ended`,
+from `dashboard.agent_status` over the row's state, derived word, idle
+time and command), the starter `started_by` (`loop`, `coordinator` or
+`hand`, recorded at launch and absent when the entry predates it, so
+absent always means unknown), the panel facts `derived`,
+`idle_s`, `doing` and the screen-safe phrase `activity`
+(`dashboard.activity` over `doing`: the tool or verb plus a basename,
+at most 40 characters, never an absolute path or a credential), the
+long-runner verdict `typical_s` and `long` (`dashboard.long_running`
+over the running time and the registry's ended runs), the busy-command
+facts `command` and
+`command_age_s`, started_at, last_seen, note: `title` is the
+ticket's board title, null when the ticket is unknown; `command`
+names the command a live, busy unit is blocked on and `command_age_s`
+its age in seconds, both null when the unit is idle, dead or unread;
+busy means a child younger than the heartbeat, or tree CPU time
+advanced since a recent previous sample within `registry.stale_s`
+(lifetime CPU alone never counts, and neither does a sample older
+than the stale window);
+a busy row reads `working` with the command and its age as `doing`,
+while a silent, idle row past `registry.stale_s` reads `stalled`, so
+a long suite shows what it runs, never stalled. `doing` stays in the
+row payload (raw, for API consumers) but no shipped dashboard renders
+it: the web list and the web agent pane read `activity` and never
+print a raw command line; terminal screens parse the new per-agent
+fields and carry them for the coming Agents screen, which renders
+them in a follow-up, so Running now keeps its current columns until
+then), `agents_summary` (the
+role, status and running-long counts as one object: `by_role` plus
+`by_status`, each
+a name-to-count map over the listed rows, plus `long` over the
+running and quiet rows the server marked long, computed once by
+`dashboard.agents_summary` over the agent rows; the web card reads
+that field instead of counting rows (terminal screens follow in the
+Agents screen), and it mirrors the agents error
+body when the rows never built), `tickets` rows
 (repo, number, title, project, pipeline `stage`, `round`, open
 `blocked_by` refs, linked `pull`, `since`, the drive's latest `wait`,
-board `board_status` with `board_matches`),
+board `board_status` with `board_matches`), `pipeline` (the pipeline
+counts as one object: `total` per stage plus `by_project` per
+project per stage, each keyed by the seven `tickets.STAGES` words in
+pipeline order and computed once by `tickets.pipeline_counts` over
+the tickets rows, so both dashboards read the same field instead of
+counting rows; it mirrors the tickets error body when the rows never
+built),
 `quota` (per
 provider state, windows, read_at, stale, mark, reader, error, plus the
 honest-panel facts `source`, `read_failed` and `error_trimmed`),
@@ -77,9 +123,16 @@ paused/frozen loop with its reason and start, the open tickets wearing
 the hold label with null `by`, `since` and `reason` the store does not
 record, and the claim-held area locks: open-pull holders need a tracker
 read, so the pass-time lock stays wider than this list), and
-`needs_you` (one item per thing only the human can resolve, across
+`needs_you` (one item per thing only the maintainer can resolve, across
 every registered project, plus the `verdict` with the counts and the
-one plain sentence: see below).
+one plain sentence: see below), `projects` (per-project tracker
+`mode` for the Tickets swim lanes), and `limits` (the Limits view's
+`verdict` chips plus one `so_what` sentence per metered card:
+provider allowance, GitHub budget, slots and host, disk; derived from
+the snapshot's own sections by `korapy.limits`, with the effective
+`quota.low_pct` carried as the allowance tick. An unreadable source
+reads as no sentence and no chip, never an error, while each card
+renders its own data-problem note).
 `GET /v1/snapshot` returns that
 document unchanged, built by the same `snapshot.build` with the same
 injected views, so the CLI and the API can never disagree.
@@ -154,20 +207,215 @@ the snapshot only summarizes:
 - `GET /v1/tail?repo=&number=&last=`: one ticket's rendered agent
   activity via `launch.tail`, plain text, bounded by a server side
   maximum (default 200 lines, see section 6). This is activity lines
-  only, the same output `korapy tail` prints.
+  only, the same output `korapy tail` prints. `?repo=` takes the
+  short entry name or the snapshot's tracker spelling, through the
+  one route-repo resolver (`timeline.resolve_route_repo`) the peek and
+  timeline routes share.
 - `GET /v1/peek?repo=&number=&role=&last=`: the selected agent's
-  peek document via the one bounded reader in `peek`: at most 50
-  lines and 32 KiB read from the end of the newest session file,
-  each line with its entry's timestamp carrying the local offset
-  and its tool call or text shortened to one capped line. A missing
-  or unreadable session answers 200 with `state: not-available`
+  peek document via the one bounded reader in `peek`: the newest 40
+  entries from the end of the live session file (the most recently
+  written activity of the ticket and role), each line with its
+  entry's timestamp carrying the local offset (`--:--:--` when the
+  entry carries no time) and its tool call or text shortened to one
+  capped line. The read starts at 32 KiB and quadruples toward 40
+  rendered entries, never past 1 MiB; each kept entry reads head plus
+  count (the newest multi-row entry keeps a bounded body of at most
+  10 output rows behind the summary), so a long tool result never
+  crowds out the previous messages. An explicit `last` asks for the
+  newest lines instead, clamped to 50. `?repo=`
+  takes the short entry name or the snapshot's tracker spelling,
+  through the one route-repo resolver (`timeline.resolve_route_repo`)
+  the tail and timeline routes share. A missing or unreadable
+  session answers 200 with `state: not-available`
   (the pane states the miss, never an empty pane); in fixture mode
   the route answers the fixture file's `peek` entry instead.
+- `GET /v1/timeline?repo=&number=`: one ticket's progress timeline
+  (`timeline.build_timeline`): `{schema, ref, title, as_of, steps,
+  events, truncated, partial}` with the twelve fixed steps
+  (`filed`, `ready`, `taken`, `worker`, `pull`, `review`, `fixes`,
+  `ui_review`, `checks`, `approved`, `merged`, `closed`), each
+  carrying `key` (the step identifier: `key`, never `step`), `state`
+  (`done`, `now`, `waiting`, `failed`, `skipped`, `na`, `unknown`,
+  `next`), `at` (absent when unknown), `approx`, `until`, a capped
+  `detail`, and `count` where it counts rounds; the `ready` step ends
+  at the first take that led to work while `taken` reports the take
+  backing the running worker or pull, and the `fixes` step is
+  followed by one sub-row per review round with its own time and
+  finding count. When a step or event list spans more than one UTC
+  day, the first dated row and every row whose day differs from the
+  previous dated row's carry `date` (the ISO day) beside `at`, so a
+  day-crossing timeline still reads with its dates. `events` folds
+  the ticket's drive-journal entries
+  (at most 40 after repeats fold, newest kept, `truncated` when rows
+  drop) plus one row per review record; waits fold by code
+  (`wait: hold`), starts read as `started`, and no event repeats a
+  raw journal sentence. `?repo=` takes the short entry name or the
+  snapshot's tracker spelling, through the one route-repo resolver
+  (`timeline.resolve_route_repo`) the tail and peek routes share; a
+  spelling no project owns falls back to the checkout at the working
+  directory, the tail route's rule. Missing `?repo=` or
+  `?number=`, a non-integer number, or a number below 1 is a `400`;
+  an unknown repo is `404` `unknown repo` and a ticket no source
+  knows is `404` `unknown ticket`; a settings or launch failure is
+  the generic `500` body with the cause on stderr, never a silent
+  `404`. `partial` is true while the forge-fed parts (created time,
+  pull discovery, checks) are still filling in the background: a
+  cold first view answers instantly from local sources with those
+  steps `unknown` instead of blocking, and the next poll answers
+  warm. The exception is a ticket no local source knows: that first
+  view waits out one synchronous tracker read (never the forge) to
+  tell a tracker-only ticket from an unknown one, and still answers
+  `partial`. While pull discovery is still unknown, the review, fixes
+  and approved steps that depend on it also read `unknown` rather
+  than a confident `skipped`. Agent ids render as `worker N` and
+  `reviewer rN`; no unit
+  name, session path, claim host, absolute path or user name ever
+  reaches the wire. Every string goes through the shared
+  external-text cleaner, capped at a word boundary with an ellipsis,
+  for a reply of about 6 KiB at most.
+
+#### Timeline golden example
+
+A warm in-review ticket (`partial: false`), exactly as
+`timeline.build_timeline` answers it; a test asserts the builder
+still matches this shape:
+
+```json
+{
+  "as_of": 1700002500.0,
+  "events": [
+    {
+      "at": 1700000100.0,
+      "count": 1,
+      "first_at": 1700000100.0,
+      "kind": "start",
+      "text": "started"
+    },
+    {
+      "at": 1700000500.0,
+      "count": 1,
+      "first_at": 1700000500.0,
+      "kind": "release",
+      "text": "claim released"
+    },
+    {
+      "at": 1700000900.0,
+      "count": 1,
+      "first_at": 1700000900.0,
+      "kind": "review",
+      "text": "block by reviewer r1, 2 findings"
+    },
+    {
+      "at": 1700001200.0,
+      "count": 1,
+      "first_at": 1700001200.0,
+      "kind": "review",
+      "text": "block by reviewer r2, 1 finding"
+    }
+  ],
+  "partial": false,
+  "ref": "app#7",
+  "schema": 1,
+  "steps": [
+    {
+      "at": 1700000000.0,
+      "detail": "open",
+      "key": "filed",
+      "state": "done",
+      "until": 1700000100.0
+    },
+    {
+      "approx": true,
+      "at": 1700000100.0,
+      "detail": "no wait",
+      "key": "ready",
+      "state": "done",
+      "until": 1700000100.0
+    },
+    {
+      "at": 1700000100.0,
+      "detail": "claimed by worker 1",
+      "key": "taken",
+      "state": "done",
+      "until": 1700000100.0
+    },
+    {
+      "at": 1700000100.0,
+      "detail": "worker 1 finished (ok)",
+      "key": "worker",
+      "state": "done",
+      "until": 1700000500.0
+    },
+    {
+      "at": 1700000600.0,
+      "detail": "pull 12 open",
+      "key": "pull",
+      "state": "done",
+      "until": 1700000900.0
+    },
+    {
+      "at": 1700000900.0,
+      "detail": "block by reviewer r2, 1 finding",
+      "key": "review",
+      "state": "now"
+    },
+    {
+      "at": 1700000900.0,
+      "count": 2,
+      "detail": "2 review rounds, 2 wanted fixes",
+      "key": "fixes",
+      "state": "now"
+    },
+    {
+      "at": 1700000900.0,
+      "detail": "round 1 of 2: block by reviewer r1, 2 findings",
+      "key": "fixes",
+      "state": "failed"
+    },
+    {
+      "at": 1700001200.0,
+      "detail": "round 2 of 2: block by reviewer r2, 1 finding",
+      "key": "fixes",
+      "state": "failed"
+    },
+    {
+      "detail": "not required",
+      "key": "ui_review",
+      "state": "na"
+    },
+    {
+      "approx": true,
+      "at": 1700002500.0,
+      "detail": "2 pending",
+      "key": "checks",
+      "state": "now"
+    },
+    {
+      "at": 1700001200.0,
+      "detail": "changes wanted by reviewer r2",
+      "key": "approved",
+      "state": "now"
+    },
+    {
+      "detail": "not merged yet",
+      "key": "merged",
+      "state": "next"
+    },
+    {
+      "detail": "open",
+      "key": "closed",
+      "state": "waiting"
+    }
+  ],
+  "title": "Fix the thing",
+  "truncated": false
+}
+```
 - `GET /v1/stream?topics=&cursor=`: Server-Sent Events (section 2)
   over the journal, the event queue, and a snapshot generation
   counter. The `events` and `journal` topics follow one project
   (`?project=`); without it only `snapshot` streams.
-- `GET /v1/version`: `{api: 1, schema_version: 2}` for change
+- `GET /v1/version`: `{api: 1, schema_version: 12}` for change
   detection (section 4).
 - `GET /v1/health`: `{ok, host, now, uptime_s, requests_total,
   requests_304, degraded}` where `ok` is false exactly when
@@ -211,14 +459,17 @@ a claim or an open pull. `shipped` stays a done word; `ship` and
 `shipping` name work still afloat, so they read against the open
 pull instead. Unrecognized wording never accuses: it reads true. A
 ticket whose board Status disagrees keeps its evidence stage, so
-the drift shows instead of silently winning. The section errors
+the drift shows instead of silently winning. Every ticket closed
+today reads `merged`, even with no merged pull: the store carries
+no close reason, so a duplicate closed today is indistinguishable
+from one closed as done. The section errors
 (degrading the server, like `drive`) when the store cannot be read;
 a missing store file reads as no tickets, and merged tickets older
 than today live only in the log.
 
 ### The needs-you section
 
-One item per thing only the human can resolve, across every registered
+One item per thing only the maintainer can resolve, across every registered
 project (no `--project` needed: the section reads every project the
 host drives), sorted by kind, then project and ref. Each item carries
 `kind` (one of `decision`, `agent-lost`, `agent-failed`, `stuck`,
@@ -227,16 +478,33 @@ items, which name no ticket), `ref` (`repo#n`, or the check name for
 doctor items), `title`, `why` (the cause in one sentence), `do` (what
 to do in one sentence), `since` (epoch seconds behind the item, null
 when the cause carries no time: decisions, limit waits and doctor
-rows), and `link` (the hash route that shows the cause: the ticket
+rows), `link` (the hash route that shows the cause: the ticket
 detail `#/t/<repo>/<n>`, the agent pane `#/a/<id>`, or `#/limits` for
-limits and doctor rows).
+limits and doctor rows), and `url` (the ticket's address on the
+forge, built by the tracker adapter and cleaned like every external
+string; empty on doctor items, which name no ticket, and on items
+whose ticket carries no address on file). Decision items also carry
+`options` (the parsed `Options:` block as a list of `{number, text,
+recommended}`, empty on label-sourced decisions),
+`options_problems` (the block's data problems: a skipped line, an
+empty option, an extra `(recommended)` marker, options past the
+sixth; empty when the block parsed clean; problems ride only emitted
+items, so a malformed-only block with no label lists nothing) and
+`labels` (the ticket's label names in row order, so the terminal's
+answer flow can show the risky-label confirm screen before sending).
 
 The kinds, each from local evidence only, never a GitHub call:
 
 - `decision`: an open ticket with an Options block (an `Options:` line
   followed by numbered options, with a `(recommended)` marker when the
-  author names one) or the needs-decision label. The loop will not
-  start it; only the human's answer moves it.
+  author names one; the block scans the body, then the comments, and
+  the first block yielding an option wins, so a stale body header
+  cannot shadow a valid comment block; parsed once by
+  `needsyou.parse_options`, which also reads comment bodies for
+  callers that pass them, though the snapshot stays offline and
+  reads the body only)
+  or the needs-decision label. The loop will not
+  start it; only the maintainer's answer moves it.
 - `agent-lost`: a stale registry entry (the process is gone, no exit
   recorded). The `why` adds that the ticket is still claimed, so
   nothing else picks it up, when the store holds a claim for it.
@@ -459,14 +727,31 @@ design in `08-hub-multihost.md`.
 
 ## 6. Performance: bounded reads, cached snapshot, honest staleness
 
-- The GitHub budget is never touched by a read. This is structural,
-  not a convention: `serve.py` reaches only the local readers
-  (registry, board store, journal, events, quota ledger, disk usage)
-  plus `launch.tail`, the single resolver for rendered activity
-  lines, which the tail endpoint calls with an empty quota pool so a
-  read never touches the quota ledger or any other launch machinery.
-  The `gh` seam is unreachable from any request handler, and a test
-  asserts the transitive import closure (section 7). A dashboard that
+- The GitHub budget is never touched by a read, except the one the
+  timeline cannot serve any other way. This is structural, not a
+  convention: `serve.py` reaches only the local readers (registry,
+  board store, journal, events, quota ledger, disk usage) plus
+  `launch.tail`, the single resolver for rendered activity lines,
+  which the tail endpoint calls with an empty quota pool so a read
+  never touches the quota ledger or any other launch machinery. The
+  `gh` seam is unreachable from any request handler but the
+  timeline's: `serve.py` itself never names the tracker, forge, or
+  `gh` seams (a test scans its imports), and only the timeline's
+  production readers call them, paced and cached. `/v1/timeline` is
+  the exception: the tracker's
+  created time, the linked pull, and the head check rollup live
+  nowhere local, so the route paces each through the tracker and
+  forge seams on the agent class (the verbs' rule) and then caches
+  them: the created time forever per ticket, the pull discovery for
+  60 seconds per ticket (`PULLS_TTL_S`), the check rollup for 60
+  seconds per head SHA (`CHECKS_TTL_S`, the read cache's PR-state
+  TTL). A dashboard that polls one open ticket forever costs no new
+  GitHub read once the caches land; a cold first view costs no
+  GitHub read at all when any local source already knows the ticket,
+  answering from local sources with the forge-fed steps `unknown`
+  and `partial: true` while one background refresh fills the caches
+  for the next poll (when no local source knows it, one tracker read
+  tells a missing ticket from an unfetched one). A dashboard that
   polls forever cannot pace-limit the fleet. The `github` section is
   the one place budget numbers appear, and it still makes no call: it
   reads the cache file the seam maintains (`github-budget.json` in
@@ -479,7 +764,12 @@ design in `08-hub-multihost.md`.
   `journal` pages with a `limit` default (100 rows) and maximum; both
   bounds live as module constants in `serve.py` (`BOARD_LIMIT_DEFAULT`,
   `BOARD_LIMIT_MAX`, `JOURNAL_LIMIT_DEFAULT`, `JOURNAL_LIMIT_MAX`),
-  not as settings. The
+  not as settings. `timeline` answers at most twelve steps plus one
+  sub-row per review round and at most 40 folded events with capped
+  strings (about 6 KiB at most), plus `partial` while cold; its only
+  GitHub costs are the paced, cached created-time, pull-discovery,
+  and head check reads, filled by one background refresh per cold
+  ticket and bounded per poll as the budget paragraph above says. The
   stream emits at most one event per store change per
   poll interval. Disk usage reuses `shutil.disk_usage` (no tree
   walk): the API reports filesystem free space, never the reclaim
@@ -529,6 +819,23 @@ takes injected views):
 - Tail bounds: `last` above the maximum is clamped; a missing ticket
   is `404`; output equals `launch.tail` rendering for the same
   session file.
+- Timeline shape: the pure builder answers the twelve steps in fixed
+  order with valid states, capped details, and at most 40 folded
+  events for faked sources covering a running worker with no pull, a
+  review with two fix rounds, a merged ticket, a held ticket, a never
+  started ticket, and a closed-not-merged ticket; repeats fold with
+  counts, a missing journal reads empty, a 5,000-row journal stays
+  small, and a privacy scan finds no unit name, session path, claim
+  host, agent id, absolute path, or user name in the payload. The
+  route answers `400` for a missing or bad number and the usual
+  `404` for an unknown repo or a ticket no source knows; the tracker
+  and forge seams are fakes, so no test spends a GitHub call, and
+  the production readers degrade to unknown instead of failing; a
+  slow-forge fake proves the cold view answers `partial` without
+  touching it, and the docs carry a golden example the builder test
+  pins. The import-closure tests still pass unchanged, and `serve.py`
+  itself
+  still names no tracker, forge, or `gh` seam.
 - Board freshness: `max_age` honored, `fetched_at` and confidence
   visible; one test pins rows near the `max_age` boundary and asserts
   every per-row `item()` call in one listing received the same `now`
@@ -622,3 +929,10 @@ matters: each ticket builds on the previous one's tests.
   review record; a README Commands row for `korapy serve` (a new
   user-visible verb, so README freshness applies), with the reason
   recorded in the PR body.
+- S7: ticket timeline. Add `GET /v1/timeline` from `timeline.build_timeline`
+  over plain data with fakes for the tracker, registry, review
+  records, journal and pull info, plus the paced, cached production
+  readers and the created/opened stamps on the tracker and forge
+  items. Acceptance: the pure-builder, fold, size-bound, privacy,
+  route-error, and production-reader tests pass with fakes at every
+  seam; the import-closure tests pass unchanged; `make check` green.

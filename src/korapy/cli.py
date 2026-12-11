@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from korapy import (
     accounts,
     agentcli,
+    answercli,
     boardcli,
     coordcli,
     decisioncli,
@@ -21,6 +22,7 @@ from korapy import (
     heavycli,
     hubcli,
     init,
+    lanecli,
     launch,
     launchcli,
     leakcli,
@@ -28,6 +30,7 @@ from korapy import (
     mirrorcli,
     new,
     paths,
+    pausecli,
     profilecli,
     projects,
     promptscli,
@@ -40,7 +43,9 @@ from korapy import (
     snapshot,
     syncli,
     takeoffcli,
+    ticketlint,
     units,
+    verbs,
     why,
 )
 from korapy.github import ghcli
@@ -62,10 +67,11 @@ def cmd_deps(args: argparse.Namespace) -> int:
 
 
 def cmd_config(args: argparse.Namespace) -> int:
-    if args.root and not os.path.isfile(os.path.join(args.root, settings.PROJECT_FILE)):
-        print(f"korapy: no {settings.PROJECT_FILE} in --root {args.root}", file=sys.stderr)
+    try:
+        root = settings.resolve_root(args.root)
+    except settings.SettingsError as err:
+        print(f"korapy: {err}", file=sys.stderr)
         return USAGE
-    root = args.root or settings.find_root(os.getcwd())
     if args.repo and not root:
         print("korapy: --repo needs an ops root (korapy.toml)", file=sys.stderr)
         return USAGE
@@ -286,8 +292,29 @@ def cmd_budget(args: argparse.Namespace) -> int:
     return OK
 
 
+class _VersionAction(argparse.Action):
+    """Print the version and build commit, then exit 0.
+
+    A custom action (not `action="version"`) so the line is composed only
+    when asked: building it reads the install metadata and shells out to
+    git, which no other invocation should pay for.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from korapy import version
+
+        print(version.describe())
+        raise SystemExit(0)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="korapy", description=__doc__)
+    parser.add_argument(
+        "--version",
+        action=_VersionAction,
+        nargs=0,
+        help="print the version and the commit it was built from",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser(
         "deps",
@@ -295,8 +322,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_deps)
     config = sub.add_parser("config", help="resolved settings")
-    verbs = config.add_subparsers(dest="config_verb", required=True)
-    p = verbs.add_parser("show", help="every setting with its resolved value")
+    config_verbs = config.add_subparsers(dest="config_verb", required=True)
+    p = config_verbs.add_parser("show", help="every setting with its resolved value")
     p.add_argument("--origin", action="store_true", help="name the layer each value came from")
     p.add_argument("--repo", default=None, help="resolve for this [[repo]] entry")
     p.add_argument(
@@ -348,6 +375,7 @@ def build_parser() -> argparse.ArgumentParser:
     budget.add_flags(p)
     p.set_defaults(func=cmd_budget)
     init.add_parser(sub)
+    answercli.add_parser(sub)
     coordcli.add_parser(sub)
     decisioncli.add_parser(sub)
     diskcli.add_parser(sub)
@@ -358,6 +386,7 @@ def build_parser() -> argparse.ArgumentParser:
     reviewcli.add_parser(sub)
     mergecli.add_parser(sub)
     agentcli.add_parser(sub)
+    pausecli.add_parser(sub)
     boardcli.add_parser(sub)
     ghcli.add_parser(sub)
     githubcli.add_parser(sub)
@@ -367,13 +396,16 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_parser(sub)
     snapshot.add_parser(sub)
     syncli.add_parser(sub)
+    lanecli.add_parser(sub)
     leakcli.add_parser(sub)
+    ticketlint.add_parser(sub)
     takeoffcli.add_parser(sub)
     mirrorcli.add_parser(sub)
     why.add_parser(sub, why.production_seams())
     new.add_parser(sub)
     profilecli.add_parser(sub, profilecli.production_seams())
     promptscli.add_parser(sub)
+    verbs.add_parser(sub)
     launchcli.add_parser(sub, launchcli.production_seams())
     doctor.add_parser(sub, doctor.production_env)
     return parser

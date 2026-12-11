@@ -12,6 +12,13 @@ OPEN = "open"
 MERGED = "merged"
 CLOSED = "closed"
 
+#: The default-branch reading while checks are still running: at
+#: least one check run has not completed and none completed red.
+#: Running is unknown, never red: like None (no signal at all) it
+#: never pauses the drive gate, but unlike None it is reported as
+#: still running so the pass shows a busy branch is being watched.
+RUNNING = "running"
+
 
 class ForgeError(Exception):
     """The forge could not be reached or answered something unusable.
@@ -60,6 +67,11 @@ class PullRequest(NamedTuple):
     labels: tuple[str, ...]
     checks_state: str  # "passing" | "failing" | "pending" on the head SHA
     merge_sha: str | None  # the merge commit once merged, else None
+    # Epoch seconds of the pull request's creation, else 0.0: the
+    # timeline reads the pull step's open time from here, never from a
+    # sync stamp. A missing or null stamp reads as unknown, never a
+    # guess. Fakes set it explicitly, like the checks count below.
+    opened_at: float = 0.0
     # How many checks on the head SHA are still running. Fakes set it
     # explicitly; the adapter leaves the default and reports the live
     # count through `pending_checks` instead.
@@ -69,6 +81,12 @@ class PullRequest(NamedTuple):
     # null body reads as empty and the objectives row fails closed.
     # Fakes set it explicitly.
     body: str = ""
+    # The raw provider merge state (`dirty`, `behind`, `unknown`,
+    # `clean`, ...), from the same single-PR read. The loop's
+    # no-checks repair reads it directly; the merge gate keeps reading
+    # the derived `checks_state`. Empty when the adapter predates the
+    # field. Fakes set it explicitly.
+    merge_state: str = ""
 
 
 class ReviewThreads(NamedTuple):
@@ -146,7 +164,21 @@ class Forge(Protocol):
         """How many checks on ``sha`` are still running. Raises
         ``ForgeError`` when the forge is unreachable or answers
         something unusable. A separate, optional read: it only
-        decorates a pending checks row and never changes the verdict."""
+        decorates a pending checks row and never changes the verdict.
+        Implementations written before this read joined the protocol
+        may omit it; the merge verb degrades to the count-less pending
+        message, the same as a failed count read."""
+        ...
+
+    def total_checks(self, repo: str, sha: str) -> int:
+        """How many checks (statuses plus check runs) exist on ``sha``.
+
+        Raises ``ForgeError`` when the forge is unreachable or answers
+        something unusable. The loop's no-checks repair reads it to
+        tell a head with no checks at all (zero) from one with checks
+        still running or already finished. Implementations written
+        before this read joined the protocol may omit it; the repair
+        then skips the ticket instead of guessing."""
         ...
 
     def review_threads(self, repo: str, number: int) -> ReviewThreads:
@@ -181,6 +213,21 @@ class Forge(Protocol):
         something unusable."""
         ...
 
+    def default_branch_green(self, repo: str) -> bool | str | None:
+        """Whether ``repo``'s default branch is green. Raises ``ForgeError``
+        when the forge is unreachable or answers something unusable.
+
+        True reads as passing checks on the default branch head;
+        False reads as a completed failure (a completed check run
+        with a non-green conclusion, a failure or error combined
+        state, or a posted status that finished red). ``RUNNING``
+        reads as checks still in flight with no completed failure:
+        unknown, never red. None reads as no signal at all (neither
+        a status nor a check run on the head), which is neither green
+        nor red. The head alone decides: earlier commits are never
+        consulted. Only the adapters know provider shapes."""
+        ...
+
     def merge(self, repo: str, number: int, *, head_sha: str, method: str) -> str:
         """Merge PR ``number`` and return the merge commit SHA.
 
@@ -198,5 +245,25 @@ class Forge(Protocol):
         merge commit the adapter verifies the merge commit's parents
         include ``head_sha``; anything else is unverified
         (``ForgeError``), never returned.
+        """
+        ...
+
+    def linked_issues(self, body: str) -> list[int]:
+        """Ticket numbers a PR body links: closes first, then refs. Pure.
+
+        The forge's reading of korapy's PR-body convention: close
+        keywords (`Closes #N`) name the acceptance ticket, `Refs #N`
+        lines a partial win; both count as links. Merge and takeoff
+        read the link through here, never through a provider helper,
+        so only the adapters know the reference syntax.
+        """
+        ...
+
+    def has_review_section(self, body: str) -> bool:
+        """Whether a PR body carries a non-empty review-gate record. Pure.
+
+        The forge's reading of korapy's `## Review` convention: a
+        review heading with non-blank text after it. Merge and takeoff
+        read the record through here, never through a provider helper.
         """
         ...

@@ -384,7 +384,9 @@ def ops_hooks_dir(ops_root, entry_name):
     return os.path.join(os.path.realpath(ops_root), OPS_HOOKS_PARENT, entry_name)
 
 
-def hooks_state(hooks_dir, wanted):
+def hooks_state(
+    hooks_dir, wanted
+) -> tuple[list[tuple[str, str]], list[str], list[tuple[str, str]]]:
     """`(missing, fixable, blocked)` hook files under `hooks_dir`.
 
     Missing wanted hooks are installed by `init`; a wrong mode is repaired;
@@ -456,15 +458,6 @@ def remove_exclude_line(target):
     return True
 
 
-def _toml(value):
-    """A registry default or active value as TOML."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    return json.dumps(value)
-
-
 def _active(inputs):
     """The `[[repo]]` entry values for `inputs`, as flat `prefix.leaf` keys."""
     active = {
@@ -478,14 +471,14 @@ def _active(inputs):
 
 def _entry_lines(name, active):
     """The `[[repo]]` block lines for entry `name` with flat `active` values."""
-    lines = ["[[repo]]", f"name = {_toml(name)}", ""]
+    lines = ["[[repo]]", f"name = {settings.toml_scalar(name)}", ""]
     groups: dict[str, list[str]] = {}
     for key in active:
         groups.setdefault(key.split(".")[0], []).append(key)
     for prefix in sorted(groups):
         lines.append(f"[repo.{prefix}]")
         for key in sorted(groups[prefix]):
-            lines.append(f"{key.split('.', 1)[1]} = {_toml(active[key])}")
+            lines.append(f"{key.split('.', 1)[1]} = {settings.toml_scalar(active[key])}")
         lines.append("")
     return lines
 
@@ -586,7 +579,7 @@ def render(inputs):
         # Absent only when the operator explicitly set it empty, which
         # reads as opted out, so no trace is written.
         lines.append("[board]")
-        lines.append(f"ready = {_toml(ready)}")
+        lines.append(f"ready = {settings.toml_scalar(ready)}")
         lines.append("")
     lines.extend(_entry_lines(inputs.name, active))
     commented = [
@@ -603,7 +596,11 @@ def render(inputs):
         lines.append(f"# [{prefix}]")
         for key in sorted(groups[prefix]):
             setting = settings.REGISTRY[key]
-            lines.append(f"# {key} = {_toml(setting.default)}  # {setting.help}")
+            # Commented defaults are human text, never parsed values, so
+            # they render through `json` directly: the shared scalar
+            # writer stays scalars-only while a list default still reads
+            # as one.
+            lines.append(f"# {key} = {json.dumps(setting.default)}  # {setting.help}")
     lines.append("")
     return "\n".join(lines)
 
@@ -657,11 +654,11 @@ def registration_text(name, root, cap):
             "# The host registration for this project, written by `korapy init`.",
             "# `korapy uninit` removes this file while its content still matches",
             "# what `korapy init` would write; edit it and `uninit` leaves it alone.",
-            f"name = {_toml(name)}",
-            f"unit_prefix = {_toml(f'{name}-agent-')}",
-            f"root = {_toml(root)}",
+            f"name = {settings.toml_scalar(name)}",
+            f"unit_prefix = {settings.toml_scalar(f'{name}-agent-')}",
+            f"root = {settings.toml_scalar(root)}",
             "floor = 0",
-            f"ceiling = {_toml(cap)}",
+            f"ceiling = {settings.toml_scalar(cap)}",
             "",
         ]
     )
@@ -674,8 +671,8 @@ def _legacy_registration_text(name, root, cap):
     wrote it, only with the older spelling.
     """
     return registration_text(name, root, cap).replace(
-        f"unit_prefix = {_toml(f'{name}-agent-')}",
-        f"unit_prefix = {_toml(f'{name}-agent')}",
+        f"unit_prefix = {settings.toml_scalar(f'{name}-agent-')}",
+        f"unit_prefix = {settings.toml_scalar(f'{name}-agent')}",
     )
 
 
@@ -723,7 +720,7 @@ def _git_ok(proc):
     return proc is not None and getattr(proc, "returncode", 1) == 0
 
 
-def _read_text(target):
+def _read_text(target) -> str | None:
     """The file's text, None when missing; other `OSError` is `InitError`."""
     try:
         with open(target, encoding="utf-8") as handle:
@@ -768,7 +765,7 @@ def _expected_ceiling(root, git):
     default = settings.REGISTRY["agents.cap"].default
     if not isinstance(default, int) or isinstance(default, bool):
         raise InitError("internal: agents.cap is not an int setting")
-    raw = _read_text(os.path.join(root, settings.PROJECT_FILE))
+    raw = _read_text(settings.project_path(root))
     if raw is None:
         return default
     try:
@@ -1023,7 +1020,7 @@ def _insert_top_level_ready(toml_target, text, data, ready):
     alone, or a non-table value) refuses with a hand-edit hint instead
     of writing TOML that no longer parses.
     """
-    key = f"ready = {_toml(ready)}\n"
+    key = f"ready = {settings.toml_scalar(ready)}\n"
     found = _TOP_BOARD_HEADER.search(text)
     if found is None:
         if "board" in data:
@@ -1090,22 +1087,24 @@ def render_board_table(spec, provision):
     asked = {field.concept for field in spec.fields}
     lines = ["[repo.board]"]
     lines.append(
-        f"project_owner = {_toml(provision.owner)}  # board owner, written by korapy github setup"
+        f"project_owner = {settings.toml_scalar(provision.owner)}  # board owner, written by korapy github setup"
     )
     if provision.number is not None:
         lines.append(f"project_number = {provision.number}")
     else:
-        lines.append(f"project_id = {_toml(provision.project_id)}")
+        lines.append(f"project_id = {settings.toml_scalar(provision.project_id)}")
     for concept, attr in tracker.BOARD_CONCEPT_ATTRS:
         name = live.get(concept)
         if concept in asked and name:
-            lines.append(f"{attr} = {_toml(name)}")
+            lines.append(f"{attr} = {settings.toml_scalar(name)}")
     if provision.priority_map:
         lines.append("")
         lines.append("[repo.board.priority_map]  # live option id to rank; names are comments only")
         for option_id, rank in _ordered_board_map(provision.priority_map):
             comment = rank.title() if rank in tracker.PRIORITIES else rank
-            lines.append(f"{_toml(option_id)} = {_toml(rank)}  # {comment}")
+            lines.append(
+                f"{settings.toml_scalar(option_id)} = {settings.toml_scalar(rank)}  # {comment}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -1230,10 +1229,9 @@ def _is_board_mapping_block(block):
     `ready`) does not, and stays init's to refuse.
     """
     try:
+        # `tomllib.loads` answers a dict (or raises): no shape check here.
         parsed = tomllib.loads(block)
     except tomllib.TOMLDecodeError:
-        return False
-    if not isinstance(parsed, dict):
         return False
     repo = parsed.get("repo")
     if not isinstance(repo, dict):
@@ -1345,7 +1343,7 @@ def apply(ops_root, clone_root, inputs, opts, git, split, ops_created=False, ops
     where both roots are the same directory. `ops_created` is true when the
     ops root did not exist; `ops_fresh` when apply runs `git init` there.
     """
-    toml_target = os.path.join(ops_root, settings.PROJECT_FILE)
+    toml_target = settings.project_path(ops_root)
     if split:
         try:
             stored = settings.covering_repo(ops_root, clone_root)
@@ -1405,7 +1403,8 @@ def apply(ops_root, clone_root, inputs, opts, git, split, ops_created=False, ops
     if not conventional and not foreign_hooks:
         cm_target = os.path.join(hooks_dir, "commit-msg")
         if os.path.isfile(cm_target) and _file_bytes(cm_target) == hook_template("commit-msg"):
-            kept_commit_msg = cm_target
+            # `join` answers `str`; the untyped roots above read as Unknown.
+            kept_commit_msg = str(cm_target)
     show_chain = foreign_hooks or bool(blocked)
     if split:
         reg_root = os.path.realpath(ops_root)
@@ -1766,7 +1765,7 @@ def _unapply(opts, remove, git):
         sys.stdout.write(f"kept {target} ({reason})\n")
     if removed or unset or exclude_removed:
         sys.stdout.write(
-            f"left for you to delete: {os.path.join(ops_root, settings.PROJECT_FILE)},"
+            f"left for you to delete: {settings.project_path(ops_root)},"
             f" {os.path.join(ops_root, OVERLAY_FILE)}\n"
         )
     else:

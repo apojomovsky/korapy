@@ -219,7 +219,8 @@ min_mem_available_pct = 10.0
 ```
 
 The host table needs all three dimensions. A role with no charge table
-is refused at launch with exit 4. An exhausted budget or share refuses
+runs at a built-in default, named in the verdict and warned in
+`korapy doctor`. An exhausted budget or share refuses
 the launch with exit 75 and the numbers that refused it. Past the
 `[resources.pressure]` saturation line, new launches refuse with exit
 75 even with shares free; running agents are never paused or killed by
@@ -393,9 +394,9 @@ a flip). `--populate` adds the tracker repo's open issues missing from
 the board. Exit 1 means everything was already kept or something was
 refused; exit 3 means a repository failed.
 
-One label holds a ticket for a human: `board.hold_label` (default
+One label holds a ticket for the maintainer: `board.hold_label` (default
 `hold`). The basic policy never selects a held row, and `resume`
-refuses with exit 1 while the ticket carries it. A human removes the
+refuses with exit 1 while the ticket carries it. The maintainer removes the
 label when the ticket is workable again.
 
 ## The loop
@@ -468,7 +469,14 @@ pinned the old calendar value (`drive.period='*:0/5'`), rewrite it as
 a timespan (for example `5min`) and reinstall: calendar shapes are
 rejected now. The shipped service kills a pass hung past 900 seconds
 (`TimeoutStartSec`), whatever the gap, and `korapy doctor` warns on a
-pass start that old with no pass end. Passes
+pass start that old with no pass end. The shipped service also starts
+the failure reporter through `OnFailure=`, so a loop that keeps
+failing records a failed-pass episode even when the loop cannot
+report itself. A pass that only lost the single-instance race (exit
+2) stays quiet while the holder still runs instead of re-announcing
+the last failure. Units installed before that reporter existed still
+start passes but never report their failures: `korapy doctor` warns
+on the `drive-timer` row, and a reinstall fixes it. Passes
 never install the timer themselves; installing is an explicit operator
 step. There is no dry run: `install-timer` refuses `--plan`.
 
@@ -532,14 +540,16 @@ meets the threshold: lows alone are merge-ready and stay in the record
 for the coordinator to file as issues. A fresh start never launches on
 a ticket with an open linked pull request.
 
-Restarts and the budget close the loop. The pass restarts work whose
-agent died, subject to `drive.max_starts_per_day` (default 50): real
-starts per UTC calendar day. Resumes and plans never count toward it.
-Once the cap stops a start the pass exits 1; the counter lives in the
+Fresh starts and the budget close the loop.
+`drive.max_starts_per_day` (default 50) caps fresh starts per UTC
+calendar day (`0` disables the cap): only `start` and `research`
+launches count, never a resume, fix, review or restart; plans never
+count. The quota gate and the host budget are the real brakes. Once
+the cap stops a start the pass exits 1; the counter lives in the
 state dir (`drive.starts.json`) beside the journal
 (`drive/journal.jsonl`).
 
-### Areas: one lane per label path
+### Areas: a worker limit per label path
 
 Two tickets editing the same corner of a project should never run at
 once. Opt in per project with a label prefix in the ops root, then
@@ -548,26 +558,36 @@ label the tickets:
 ```toml
 [drive]
 area_prefix = "area:"
+area_cap = 2
+
+[drive.area_caps]
+"area:ci" = 1
 ```
 
 A ticket carrying `area:ci` names the area path `ci`; a ticket
 carrying `area:ci:suite` names the child path `ci:suite`. A parent
 area overlaps every child, and children overlap their parents, never
-their siblings: one live worker on `area:ci` holds the whole lane,
-while `area:ci:suite` and `area:ci:lint` run side by side. A ticket
-with no area label always passes the check, and a ticket with several
-area labels holds the union.
+their siblings: with the default `drive.area_cap` of 1, one live
+worker on `area:ci` holds the whole lane, while `area:ci:suite` and
+`area:ci:lint` run side by side. A higher cap runs that many workers
+per area, and `drive.area_caps` overrides single areas (the longest
+matching override wins). A ticket with no area label always passes
+the check, and a ticket with several area labels holds the union.
+While a higher-priority ticket (`priority:high` over
+`priority:normal` over `priority:low`) waits on a full area, no
+lower-priority ticket starts there.
 
-A refused start names the ticket, the area and the holder:
+A refused start names the ticket and the area:
 
 ```text
 app#12: area `ci` held by app#34 (agent `drive-abc`), start refused
+app#13: area `ci` drains to app#12 (priority `high` waiting), start refused
 ```
 
-The lock releases with the claim, or with the pull request when
+The limit releases with the claim, or with the pull request when
 `drive.area_hold_until_merged` (default true) keeps it held through
 review. A project that maps a board area column and uses area labels
-at once gets a `korapy doctor` warning: the lock reads only the
+at once gets a `korapy doctor` warning: the check reads only the
 labels. Every refusal lands one `area` count in the journal, so the
 snapshot drive section measures the cost. During a known pulls outage
 the held areas fail closed; set `drive.area_fail_open` to read
@@ -636,27 +656,24 @@ committed example. Board, tail, events and journal still read the
 live host in fixture mode; the peek route answers the fixture's
 `peek` entry.
 
-The page is vanilla JS and CSS, no framework. A sticky strip names
-fleet counts, the loop state, quota freshness, host load per core and
-disk free. Under it a full-width banner lists only items that need a
-human, or "nothing needs you". The Overview, Board and Log tabs sit
-in the top bar beside the brand. The agents table leads: what runs
-now with a project picker and a filter box (live rows carry a state
-chip and a thin accent on the left edge, finished runs sit behind a
-toggle for six hours); the ticket links to the row detail and an
-empty table names the loop state instead of showing blank. CPU,
-memory and disk sit in one row of equal gauge cards showing the
-actual host values, with the share the loop reserved drawn as a tick
-inside the CPU and memory bars (the loop reserves no disk, so its
-bar carries no tick); quota and capacity sit in the next row, quota
-as bars per window with a reset countdown and a dated stale badge.
-Backend mode, API and schema versions and the server time read as a
-small footer line. The page polls on an interval with an "updated Ns
-ago" stamp, keeps the last data with its age when a poll fails, and
-renders the last good snapshot from local storage at once on load.
-Keys: `j`/`k` move between agent rows, Enter opens the row, `/`
-focuses the filter, `?` lists the keys; every key action also works
-by click.
+The page is vanilla JS and CSS, no framework. Home answers one
+question first (all fine, what runs, what needs me) with the
+server's verdict sentence, the needs-you list, the running agents,
+the per-project pipeline and the tightest limits. Tickets shows the
+pipeline per project with a detail that answers why a ticket waits.
+Limits names every allowance and cap with a "so what" sentence and
+everything held or waiting. Log merges every project's activity.
+The agent pane opens from any agent row with a live peek. The go-to
+palette (`:`) jumps to a ticket, an agent or a view; deep links
+(`#/tickets`, `#/limits`, `#/log`, `#/t/<n>`, `#/a/<id>`) name every
+view. Backend mode, API and schema versions read as a small footer
+line. The freshness line reads "data as of ..." from the snapshot's
+own clock, never the browser's; a failed poll greys the page instead
+of passing old data for current. Keys: `g h`, `g t`, `g l`, `g o`
+switch views, `j`/`k` move, Enter opens, `p` toggles the peek, `n`
+jumps to the first needs-you item, `/` filters, `:` opens go-to, `?`
+lists the keys; every key action also works by click. A
+light/dark/system toggle sits in the top bar.
 
 `coord events` lists what is open (`--all` includes resolved rows);
 `coord wait` blocks until an unresolved event exists (or the timeout,
@@ -717,6 +734,22 @@ reports the verdict without queueing or running. Everything after
 holders, waiters, learned costs and the last few recent rows. An empty lane is an empty list,
 not a failure.
 
+Suites share one test lane across agents on a host: `korapy lane run
+--name tests -- CMD` takes one of `lanes.tests` slots (default 3) and
+runs the command, waiting in a queue otherwise, but only when the lane
+switch is set (`LANE=1`, or `KORAPY_LANE=1` in the environment);
+without it the command runs at once with no queue; a wait past
+`lanes.wait_s` exits 75, and the command's exit passes through
+unchanged. `make check` runs the suite once on the pinned interpreter
+(the full matrix stays in CI with `make check MATRIX=1`), and one green
+proof per tree is written once and reused by the takeoff ritual, the
+push gate and the ship, so a ticket pays for the suite once per tree.
+The drive pass refuses fresh starts while the one-minute load per cpu
+sits above `admission.max_load_factor` (default 1.2); the launch
+re-check enforces caps without re-reading load. `korapy doctor`
+carries a `test-lane` row saying whether the host can carry a higher
+agent count.
+
 A renamed tracker repository keeps its issues, so plain reads keep
 working through the forge redirect; but the board store keys every
 row by the old `owner/name`. `korapy repo rename` moves those keys
@@ -736,7 +769,7 @@ entry or a live-held claim names either name, or while a drive pass
 holds its lock. A stale entry is an agent that died without closing:
 confirm nothing runs under its id, clear it with `korapy agent done`
 ID, and retry. Every successful migration leaves a timestamped backup
-beside the store; the newest five are kept and older ones are pruned.
+beside the store; only the newest backups are kept and older ones are pruned.
 To restore one, stop the loop and copy it back over the store file.
 
 Run the move while the repo is quiet: pause the loop with the pause
@@ -782,7 +815,7 @@ the diff so it is reproducible rather than hand-picked:
 korapy budget --repo REPO
 ```
 
-A ticket waiting on a human carries `needs-decision`; the loop never
+A ticket waiting on the maintainer carries `needs-decision`; the loop never
 starts it until the maintainer answers. Answer with an `Options:` block
 on the ticket, then record the chosen answer so a later reader finds it
 without reading chat:
@@ -811,9 +844,26 @@ stays one line: an embedded newline is a usage error. Record one
 decision at a time: the verb takes no lock. Exit 0 recorded, 4 usage,
 3 tracker unreachable.
 
+### The coordinator role and the verb manifest
+
+A coordinator run starts from the built-in role prompt instead of
+private notes:
+
+```sh
+korapy launch REPO N --role ROLE
+korapy prompts show ROLE
+```
+
+`ROLE` is `coordinator` for this work. The prompt states the sweep
+and its cadence, what the coordinator may decide alone, what always
+needs a maintainer, and how to hand off. `korapy verbs --json`
+lists every verb once with its flags, its read or write access, its
+`--json` schema version and its exit codes, so a shell loop and any
+future surface build on the same listing the reference checks.
+
 The agent-facing version of this section is `skills/coordinator.md`:
-the same verbs, exit codes and gate rules, written for the reviewer
-prompt instead of the operator.
+the same verbs, exit codes and gate rules, written for the coordinator
+instead of the operator.
 
 ## Troubleshooting
 
@@ -825,6 +875,7 @@ means. The diagnostic commands only read; `mirror` and `sync` write.
 | Nothing starts | `korapy drive --plan` | The candidate table names one reason per ticket. `0 candidate(s)` with exit 0 means nothing is eligible, not that the loop is broken. A `paused:` line means the pause file is in place. |
 | Still nothing, no reason above | `korapy doctor` | A `fail` row stops the loop before tickets: fix the named row first, usually registration, quota readers or the tracker. |
 | A worker restarts or looks wedged | `korapy tail REPO N` | Shows the newest worker session. Pair it with `korapy agent list`: an agent the registry calls stale died without closing, and the next pass restarts its work. |
+| A ticket never starts | `korapy ticket lint --repo R N` | Names what the loop trips on before it files or while the ticket sits open: privacy (R1), a bare ref to a pull request or nothing (R2), dependency wording that creates no dependency (R3), missing acceptance (R4), or a missing type, priority or milestone (R5). |
 | A claim looks stuck | `korapy drive --plan` | The next live pass releases dead claims itself and prints whom it released, keeping the epoch. In hub mode, `korapy hub release REPO N` force-releases one ticket now. |
 | The host looks overloaded | `korapy snapshot` | The `pressure` line and the `resources` charges say whether load, memory or the budget is the ceiling. `korapy disk` adds the reclaim plan, largest first. Launches refused by either read exit 75. |
 | GitHub rate limits | `korapy gh-calls --since 1h` | Per-caller and per-minute totals with throttled calls and query shapes. `korapy mirror` exits 3 when a rate limit stops the pass with nothing sent; `korapy sync` exits 3 when the tracker is unreachable. |
@@ -833,6 +884,7 @@ means. The diagnostic commands only read; `mirror` and `sync` write.
 ```sh
 korapy drive --plan
 korapy doctor
+korapy ticket lint --repo R N
 korapy tail REPO N
 korapy agent list
 korapy snapshot
@@ -865,13 +917,36 @@ code.
 
 Every migration leaves an owner-only backup beside the store before
 bumping the schema version, and a quiet day leaves one daily backup;
-only the newest five are kept (`board-backup-*.sqlite` beside
+only the newest backups are kept (`board-backup-*.sqlite` beside
 `board.sqlite`). A routine backup that cannot be written is skipped
 quietly and retried on the next open, so it never blocks a pass; the
 gap only matters at restore time. When the store fails to open, the
 error names the newest backup and the rebuild command: while the loop
 is held, restore the backup file over the store, or rebuild with
 `korapy sync --resync`.
+
+A named release installs without a checkout. Each pushed `v*` tag
+builds a GitHub release carrying the wheel, the sdist and `SHA256SUMS`:
+fetch the wheel and the checksums, check the wheel against them, then
+install the file (`example-owner` stands for the repository owner):
+
+```sh
+curl -fsSLO https://github.com/example-owner/korapy/releases/download/v0.2.0/korapy-0.2.0-py3-none-any.whl
+curl -fsSLO https://github.com/example-owner/korapy/releases/download/v0.2.0/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+uv tool install --reinstall korapy-0.2.0-py3-none-any.whl
+korapy --version  # the installed release and its build commit
+```
+
+`korapy --version` names the running release, for example
+`korapy 0.2.0 (commit 0123456789abcdef...)`, so a failed upgrade names
+what to go back to. Roll back by reinstalling the previous wheel the
+same way: keep the last working wheel file beside the new one until
+the replacement has proven itself, then run the install line above
+against the old file and confirm with `korapy --version`. The rollback
+keeps the previous wheel: never delete the last working wheel until
+one passing `korapy doctor` and one passing `korapy drive --plan` have
+run on its replacement.
 
 Back up the store while the loop is quiet. Pause the timer's effect
 with the pause file (the loop section above), wait for any live pass
@@ -908,3 +983,10 @@ Where state lives, so the copy covers it:
 - The cache dir (`korapy paths cache`): scratch files such as PR body
   drafts. Safe to drop; `korapy disk --apply` removes only safe
   `pr-body` and `session` rows and never worktrees.
+
+Contributor toolchain upgrades (ty, uv, ruff) ship in their own PR with
+the diagnostic diff in the body; the pinned rule set and the procedure
+live with the development workflow in `CONTRIBUTING.md` (Type check
+rules), which is the one source `tests/test_typecheck.py` pins. The
+lint gate is `make lint`: the format check plus `ruff check` with the
+measured rule set and the seam bans from `pyproject.toml`.

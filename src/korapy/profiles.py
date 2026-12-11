@@ -223,8 +223,10 @@ def validate(declarations, providers) -> dict[str, Profile]:
     return {name: _parse(name, table, providers) for name, table in declarations.items()}
 
 
-def lookup(parsed: dict[str, Profile], name: str) -> Profile:
+def lookup(parsed: object, name: object) -> Profile:
     """The validated profile called `name`; never a silent substitution."""
+    # `object` on purpose: misuse reads as `ProfileError` (exit 4), never a
+    # bare `TypeError`, and the guards below stay live checks, not dead ones.
     if not isinstance(name, str) or not isinstance(parsed, dict) or name not in parsed:
         known = sorted(parsed) if isinstance(parsed, dict) else []
         hint = f"declared profiles: {', '.join(known)}" if known else "no profiles declared"
@@ -519,42 +521,29 @@ def _toml_key(key: str) -> str:
     """`key` as a TOML table key: bare when plain, quoted otherwise."""
     if re.fullmatch(r"[A-Za-z0-9_-]+", key):
         return key
-    return _toml_str(key)
-
-
-def _toml_str(value: str) -> str:
-    """`value` as a TOML basic string, with its escapes rendered."""
-    return (
-        '"'
-        + value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\t", "\\t")
-        .replace("\r", "\\r")
-        + '"'
-    )
+    return settings.toml_scalar(key)
 
 
 def _render(selections: Selections) -> str:
     """`selections` as TOML text: one section per stored value, sorted."""
     lines = []
     if selections.default is not None:
-        lines += ["[default]", f"profile = {_toml_str(selections.default)}", ""]
+        lines += ["[default]", f"profile = {settings.toml_scalar(selections.default)}", ""]
     override = selections.override
     if override is not None:
         lines += [
             "[override]",
-            f"scope = {_toml_str(override.scope)}",
-            f"profile = {_toml_str(override.profile)}",
+            f"scope = {settings.toml_scalar(override.scope)}",
+            f"profile = {settings.toml_scalar(override.profile)}",
             f"until = {override.until!r}",
-            f"reason = {_toml_str(override.reason)}",
+            f"reason = {settings.toml_scalar(override.reason)}",
             "",
         ]
     for section in ("pins", "projects", "roles"):
         for key in sorted(getattr(selections, section)):
             lines += [
                 f"[{section}.{_toml_key(key)}]",
-                f"profile = {_toml_str(getattr(selections, section)[key])}",
+                f"profile = {settings.toml_scalar(getattr(selections, section)[key])}",
                 "",
             ]
     return "\n".join(lines)
@@ -748,7 +737,7 @@ def _override_in_scope(scope: str, repo: str, role: str) -> bool:
 
 def explain(
     parsed: dict[str, Profile],
-    selections: Selections,
+    selections: Selections | None,
     *,
     repo: str,
     role: str,
@@ -772,6 +761,7 @@ def explain(
     fails in `resolve`), so the operator verb can print the whole chain.
     """
     moment, defaults = _check_request(repo, role, number, now, committed)
+    # `None` reads as empty (tested): the local file simply selects nothing.
     if selections is None:
         selections = empty_selections()
     values: list[tuple[int, str, str, str | None, str]] = []
@@ -855,7 +845,7 @@ def explain(
     for index, (layer, name, source, profile, kind) in enumerate(values):
         if index == winner:
             state = "selected"
-        elif kind == "value" and (not isinstance(parsed, dict) or profile not in parsed):
+        elif kind == "value" and profile not in parsed:
             state = "unknown"
         elif kind == "value":
             state = "shadowed"
@@ -869,7 +859,7 @@ def explain(
 
 def resolve(
     parsed: dict[str, Profile],
-    selections: Selections,
+    selections: Selections | None,
     *,
     repo: str,
     role: str,

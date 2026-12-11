@@ -3,7 +3,8 @@
 One adapter per runtime, and korapy supports one major version of each at a
 time (AGENTS.md, "One version of each runtime"). `omp` and `muse`
 are the two adapters; `get` returns one by name, and `record`/`recorded`
-keep the runtime a session started on, so a resume uses the same runtime.
+keep the runtime a session started on, so a resume uses the same runtime
+(`recorded_or_none` is the raw read, None when no record names one).
 
 Every adapter writes only into the session directory it is given. It never
 writes a user's home config (`~/.omp/`, `~/.config/muse/`); it reads the
@@ -61,6 +62,11 @@ class Runtime(Protocol):
     """What the rest of korapy asks of a runtime adapter."""
 
     name: str
+    #: Exact process names that run on this adapter (`comm`, an `argv[0]`
+    #: basename, or the head of a rewritten process title). `coord`
+    #: reads these to name the holder's runtime, so the mapping lives
+    #: with the adapter it names, never a second table.
+    process_names: tuple[str, ...]
 
     def argv(
         self,
@@ -120,10 +126,22 @@ def record(session_dir: str, name: str) -> None:
     paths.atomic_write_text(os.path.join(session_dir, RUNTIME_FILE), name + "\n")
 
 
-def recorded(session_dir: str) -> str:
-    """The runtime the session was launched on; omp when none was recorded."""
+def recorded_or_none(session_dir: str) -> str | None:
+    """The recorded runtime name of one session dir, else None.
+
+    The one reader for the runtime record: a missing file, an
+    unreadable file, and a blank record are all no record (None),
+    so callers never re-implement the open-and-strip. What the name
+    means (valid adapter, removed runtime, default) stays with
+    `get` and `recorded`.
+    """
     try:
         with open(os.path.join(session_dir, RUNTIME_FILE), encoding="utf-8") as handle:
-            return handle.read().strip() or DEFAULT_RUNTIME
+            return handle.read().strip() or None
     except OSError:
-        return DEFAULT_RUNTIME
+        return None
+
+
+def recorded(session_dir: str) -> str:
+    """The runtime the session was launched on; omp when none was recorded."""
+    return recorded_or_none(session_dir) or DEFAULT_RUNTIME

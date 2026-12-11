@@ -189,6 +189,37 @@ class GuideTest(unittest.TestCase):
             with self.subTest(snippet=snippet):
                 self.assertIn(snippet, self.text)
 
+    def test_the_guide_states_the_fresh_starts_cap_rule(self):
+        flat = " ".join(self.text.split())
+        for snippet in (
+            "only `start` and `research` launches count",
+            "never a resume, fix, review or restart",
+            "plans never count",
+            "`0` disables",
+            "quota gate and the host budget are the real brakes",
+        ):
+            with self.subTest(snippet=snippet):
+                self.assertIn(snippet, flat)
+        for stale in (
+            "real starts per UTC calendar day",
+            "Resumes and plans never count toward it",
+        ):
+            with self.subTest(stale=stale):
+                self.assertNotIn(stale, flat)
+
+    def test_the_guide_keeps_the_failure_reporter_reinstall_pointer(self):
+        flat = " ".join(self.text.split())
+        for snippet in (
+            "The shipped service also starts the failure reporter through `OnFailure=`",
+            "so a loop that keeps failing records a failed-pass episode "
+            "even when the loop cannot report itself",
+            "Units installed before that reporter existed still "
+            "start passes but never report their failures",
+            "`korapy doctor` warns on the `drive-timer` row, and a reinstall fixes it",
+        ):
+            with self.subTest(snippet=snippet):
+                self.assertIn(snippet, flat)
+
     def test_the_guide_documents_the_repo_rename_verb(self):
         self.assertNotIn("There is no rename verb", self.text)
         for snippet in (
