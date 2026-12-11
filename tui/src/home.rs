@@ -852,7 +852,7 @@ fn focus_prev(pane: Pane, peek_open: bool) -> Pane {
 /// side from the first hidden row. Below it the tables stack, at
 /// and above the wide width Peek joins below the pair.
 fn overlay_width(width: usize) -> bool {
-    (80..120).contains(&width)
+    width >= 80 && !crate::ledger::wide_columns(width)
 }
 
 /// The below-the-fold Limits rows at the mirrored size with the
@@ -9906,6 +9906,25 @@ mod tests {
             state.limits_overlay
         );
         assert_eq!(state.focus, Pane::Limits);
+    }
+
+    #[test]
+    fn overlay_width_follows_the_pair_floor_and_the_wide_rule() {
+        // Ticket 2139: the overlay tier is the pair floor below the
+        // wide width, derived from the one 120-column fact instead
+        // of re-spelled bounds: 79 stacks, 80 to 119 overlay, 120
+        // and up go wide.
+        assert!(!overlay_width(79));
+        assert!(overlay_width(80));
+        assert!(overlay_width(119));
+        assert!(!overlay_width(120));
+        for width in 0..=200 {
+            assert_eq!(
+                overlay_width(width),
+                width >= 80 && !crate::ledger::wide_columns(width),
+                "the overlay tier drifts from its resolvers at {width}",
+            );
+        }
     }
 
     #[test]
