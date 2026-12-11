@@ -322,6 +322,31 @@ def cmd_coord(args: argparse.Namespace) -> int:
             return NO
         print(f"acked {row['id']}")
         return OK
+    if verb == "wake":
+        from korapy import settings, wake
+
+        if not args.check:
+            _err("coord wake needs --check")
+            return USAGE
+        try:
+            resolved = settings.load()
+        except settings.SettingsError as err:
+            _err(str(err))
+            return USAGE
+        try:
+            code, verdict, _ = wake.run_check(root, resolved=resolved, launch_fn=None)
+        except settings.SettingsError as err:
+            _err(str(err))
+            return USAGE
+        if verdict["state"] == wake.AWAKE:
+            details = "; ".join(
+                trigger.get("detail") or trigger.get("kind")
+                for trigger in verdict.get("triggers", [])
+            )
+            print(f"wake: {details}")
+            return OK
+        print(f"nothing to judge ({verdict.get('reason')})")
+        return NO
     _err(f"unknown coord verb {verb!r}")
     return USAGE
 
@@ -392,4 +417,6 @@ def add_parser(sub) -> None:
     p.add_argument("--timeout", default=None, help="rejected: timeouts belong to coord wait")
     p = verbs.add_parser("ack", parents=[project], help="resolve one coordinator event")
     p.add_argument("event_id", help="event id from wait")
+    p = verbs.add_parser("wake", parents=[project], help="the cheap periodic check")
+    p.add_argument("--check", action="store_true", help="read local state and decide")
     coord.set_defaults(func=cmd_coord)

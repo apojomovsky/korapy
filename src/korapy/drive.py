@@ -367,6 +367,20 @@ settings.register(
     check=_nonnegative_int,
 )
 
+#: Seconds a ticket may sit in a waiting stage with no advance
+#: before the coordinator wake treats it as stalled. Doc 22 owns the
+#: name; the wake reads it through this same setting, never a second
+#: copy.
+DEFAULT_STAGE_AGE_S = 86400
+
+settings.register(
+    "drive.stage_age_s",
+    int,
+    DEFAULT_STAGE_AGE_S,
+    "seconds a ticket may sit in a waiting stage with no advance before it counts as stalled",
+    check=_positive_calls,
+)
+
 #: Merge states that prove a check-less pull request waits on its
 #: branch, not on CI: a conflict, a branch behind its base, or a merge
 #: state GitHub has not computed yet. Anything else never qualifies.
