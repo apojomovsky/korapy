@@ -760,7 +760,7 @@ def _check_slices(state: ResourceReadings) -> ResourceRow | None:
     launch ever reconciles it, so its fix names only the hand stop.
     A slice within its borrowed cap is no drift either: while a lender
     stays idle every launch re-borrows, so the row would warn forever;
-    the ok detail annotates how many slices include borrowed share.
+    the ok detail annotates the split as `borrowed: N of M` slices.
     Mixed drift names the project a launch still reconciles and sends
     the zero-share slice to a hand stop. When no drifted slice names
     a project a launch reconciles, the fix keeps the generic launch
@@ -864,10 +864,8 @@ def _check_slices(state: ResourceReadings) -> ResourceRow | None:
         detail = "1 resource slice matches its budget"
     else:
         detail = f"{matched} resource slices match their budget"
-    if borrowed == 1:
-        detail += "; 1 includes borrowed idle share"
-    elif borrowed:
-        detail += f"; {borrowed} include borrowed idle share"
+    if borrowed:
+        detail += f"; borrowed: {borrowed} of {matched}"
     if missing:
         detail += f"; {missing} missing (created on next launch)"
     return ResourceRow("resources-slices", "ok", detail, "")

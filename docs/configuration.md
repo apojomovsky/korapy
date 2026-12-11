@@ -269,7 +269,13 @@ row.
 The shared bucket refills at `github.refill_per_min` points a minute
 (default `60`): a refill slower than a pass spends reads starves the
 later projects, and a value the hourly budget cannot sustain over an
-hour is a configuration error. Each pass divides its
+hour is a configuration error. A read the provider answers without a
+body (304, served from the stored validator) refunds the upfront full
+cost down to `github.not_modified_cost` (default `0.1` points), so a
+revalidation-heavy pass no longer drains the bucket at a point per
+unchanged read; `korapy doctor` prints the bucket's cumulative charged
+points against the provider-measured spend in its `github-charges`
+row. Each pass divides its
 `drive.rest_max_calls` read allowance between the registered
 projects by `[resources]` weight, with a per-project floor and idle
 projects lending their share, and syncs projects in
@@ -458,6 +464,7 @@ what it means. Do not edit this table by hand.
 | `git.commits.conventional` | `True` | enforce Conventional Commits |
 | `git.worktrees` | `'.worktrees/'` | worktree root, relative to the clone |
 | `github.bucket_capacity` | `330` | points the shared GitHub bucket holds (at least one pass's drive.rest_max_calls plus the agent reserve; smaller fails the pass at the reserve, so the pass refuses to start instead) |
+| `github.not_modified_cost` | `0.1` | points a not-modified (304) read charges (a conditional read the provider answers without a body refunds the full read cost down to this amount; at most one full REST read) |
 | `github.refill_per_min` | `60` | points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error) |
 | `github.retry_max_wait_s` | `1800` | seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3) |
 | `github.transport` | `'http'` | GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess |

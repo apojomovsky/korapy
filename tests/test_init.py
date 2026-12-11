@@ -356,6 +356,7 @@ TAIL = """# Defaults: uncomment to override.
 #
 # [github]
 # github.bucket_capacity = 330  # points the shared GitHub bucket holds (at least one pass's drive.rest_max_calls plus the agent reserve; smaller fails the pass at the reserve, so the pass refuses to start instead)
+# github.not_modified_cost = 0.1  # points a not-modified (304) read charges (a conditional read the provider answers without a body refunds the full read cost down to this amount; at most one full REST read)
 # github.refill_per_min = 60  # points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error)
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
 # github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess
@@ -593,6 +594,7 @@ commits.conventional = false
 #
 # [github]
 # github.bucket_capacity = 330  # points the shared GitHub bucket holds (at least one pass's drive.rest_max_calls plus the agent reserve; smaller fails the pass at the reserve, so the pass refuses to start instead)
+# github.not_modified_cost = 0.1  # points a not-modified (304) read charges (a conditional read the provider answers without a body refunds the full read cost down to this amount; at most one full REST read)
 # github.refill_per_min = 60  # points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error)
 # github.retry_max_wait_s = 1800  # seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3)
 # github.transport = "http"  # GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess

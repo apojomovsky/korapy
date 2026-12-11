@@ -140,6 +140,33 @@ def bucket_levels(path=None):
     }
 
 
+def charged_totals(path=None):
+    """The bucket's cumulative charged points, read without charging.
+
+    Returns ``{"core": x, "graphql": y}`` (points, floats) for the
+    doctor's charged-vs-measured split, with an unknown half for a
+    balance the state file does not prove: no file yet, an
+    unreadable or corrupt file, or an unusable value all read as
+    unknown instead of breaking the report. Reading never charges or
+    waits on the bucket, like the snapshot reader, and no reader
+    reaches the default pacer without an injected path.
+    """
+    from korapy.github.gh import pacing_path
+
+    target = path if path is not None else pacing_path()
+    try:
+        with open(target, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (FileNotFoundError, OSError, ValueError):
+        return {"core": None, "graphql": None}
+    if not isinstance(raw, dict):
+        return {"core": None, "graphql": None}
+    return {
+        "core": _number(raw.get("charged_core"), float),
+        "graphql": _number(raw.get("charged_graphql"), float),
+    }
+
+
 def cooldown_remaining(path=None, now=None):
     """Seconds of shared pacing cooldown left, else 0.0 (never raises).
 
