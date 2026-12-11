@@ -176,6 +176,20 @@ class DecideTest(unittest.TestCase):
         verdict = self.wake.decide(snap)
         self.assertEqual(verdict["state"], "parked-empty")
 
+    def test_a_truthy_non_dict_block_reads_as_no_block(self):
+        verdict = self.wake.decide(quiet_snapshot(block="yes"))
+        self.assertEqual(verdict["state"], "parked-empty")
+
+    def test_an_unknown_stage_never_wakes(self):
+        snap = quiet_snapshot(waiting=[{"ref": "app#8", "stage": "bogus", "age_s": 90000}])
+        verdict = self.wake.decide(snap)
+        self.assertEqual(verdict["state"], "parked-empty")
+
+    def test_a_stale_row_without_a_ref_stays_quiet(self):
+        snap = quiet_snapshot(waiting=[{"stage": "in_review", "age_s": 90000}])
+        verdict = self.wake.decide(snap)
+        self.assertEqual(verdict["state"], "parked-empty")
+
     def test_two_rows_of_one_kind_fire_once_with_both_refs(self):
         snap = quiet_snapshot(
             events=[event(ref="app#1"), event(ref="app#2")],
@@ -228,12 +242,17 @@ class CheckTest(unittest.TestCase):
         return coord.project_root("demo")
 
     def test_the_quiet_path_exits_1_through_neither_seam(self):
-        code, verdict, launched = self.wake.run_check(
-            self.root(),
-            snapshot=quiet_snapshot(),
-            remote_fn=refuse,
-            launch_fn=refuse,
-        )
+        # The production read path (no canned snapshot): a default
+        # remote reader added by a later ticket must break this test,
+        # so the quiet path can never grow a network call unnoticed.
+        import inspect
+
+        for func in (self.wake.read_snapshot, self.wake.run_check):
+            self.assertIsNone(
+                inspect.signature(func).parameters["remote_fn"].default,
+                f"{func.__name__} must keep remote_fn defaulting to None",
+            )
+        code, verdict, launched = self.wake.run_check(self.root(), launch_fn=refuse)
         self.assertEqual(code, 1)
         self.assertEqual(verdict["state"], "parked-empty")
         self.assertFalse(launched)
@@ -243,15 +262,12 @@ class CheckTest(unittest.TestCase):
         # and 0.4MB peak RSS growth for one quiet check. The budget
         # below (2s wall, 50MB growth) fails a quiet path that grows a
         # network or launch call unnoticed, without flaking on a slow
-        # host. Every later ticket keeps this budget.
+        # host. Every later ticket keeps this budget. It measures the
+        # full production read path, so heavier local readers cannot
+        # hide behind a canned snapshot.
         before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         start = time.monotonic()
-        code, _, _ = self.wake.run_check(
-            self.root(),
-            snapshot=quiet_snapshot(),
-            remote_fn=refuse,
-            launch_fn=refuse,
-        )
+        code, _, _ = self.wake.run_check(self.root(), launch_fn=refuse)
         elapsed = time.monotonic() - start
         growth_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
         self.assertEqual(code, 1)
@@ -333,6 +349,33 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         kept = self.wake.read_state(self.root())["last_digest_at"]
         self.assertEqual(kept, first)
+
+    def test_a_non_mapping_remote_reader_is_a_configuration_error(self):
+        with self.assertRaises(settings.SettingsError):
+            self.wake.read_snapshot(self.root(), remote_fn=lambda root: ["x"])
+
+    def test_an_unparsable_digest_stamp_refreshes_quiet(self):
+        import json
+
+        from korapy import wake as wake_mod
+
+        root = self.root()
+        moment = T0
+        prior = {
+            "schema_version": wake_mod.SCHEMA_VERSION,
+            "checked_at": moment.isoformat(),
+            "verdict": {"state": "parked-empty", "reason": "nothing to watch"},
+            "last_digest_at": "2026-10-13 12:00:00",
+        }
+        path = wake_mod.wake_path(root)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(prior, handle)
+        code, verdict, _ = self.wake.run_check(root, now=moment, launch_fn=refuse)
+        self.assertEqual(code, 1)
+        self.assertEqual(verdict["state"], "parked-empty")
+        refreshed = self.wake.read_state(root)["last_digest_at"]
+        self.assertIsNotNone(self.wake._parse_time(refreshed))
 
     def test_snapshot_readers_stay_injectable(self):
         seen = {}

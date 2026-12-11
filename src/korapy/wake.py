@@ -84,6 +84,11 @@ TRIGGER_UPGRADE = "upgrade-due"
 TRIGGER_DESIGN = "design-waiting"
 TRIGGER_DIGEST = "digest-due"
 
+#: Waiting pipeline stages that may wake (docs/29, section 2). A row in
+#: any other stage never counts as stale: the feeder owns no filtering,
+#: so `decide` allowlists here.
+STALE_STAGES = frozenset({"in_review", "sent_back", "verdict_ready", "merging", "needs_design"})
+
 
 def empty_snapshot():
     """A snapshot with nothing to judge: the quiet baseline."""
@@ -143,7 +148,10 @@ def decide(snapshot, *, stage_age_s=DEFAULT_STAGE_AGE_S, block_age_s=DEFAULT_BLO
     stale = [
         row
         for row in (snapshot.get("waiting") or [])
-        if isinstance(row, dict) and _age_s(row) >= stage_age_s
+        if isinstance(row, dict)
+        and row.get("ref")
+        and row.get("stage") in STALE_STAGES
+        and _age_s(row) >= stage_age_s
     ]
     if stale:
         stale_names = ", ".join(f"{row.get('ref')} ({row.get('stage')})" for row in stale)
@@ -165,7 +173,9 @@ def decide(snapshot, *, stage_age_s=DEFAULT_STAGE_AGE_S, block_age_s=DEFAULT_BLO
             }
         )
 
-    block = snapshot.get("block") or {}
+    block = snapshot.get("block")
+    if not isinstance(block, dict):
+        block = {}
     if block.get("blocked") and _age_s(block) >= block_age_s:
         triggers.append(
             {
@@ -338,7 +348,13 @@ def read_snapshot(root=None, *, now=None, events_fn=None, fleet_fn=None, remote_
     snapshot["live_agents"] = fleet.get("live_agents", 0)
     snapshot["startable"] = fleet.get("startable", 0)
     if remote_fn is not None:
-        extra = remote_fn(root) or {}
+        extra = remote_fn(root)
+        if extra is None:
+            extra = {}
+        if not isinstance(extra, dict):
+            raise settings.SettingsError(
+                f"wake remote reader returned {type(extra).__name__}, not a mapping"
+            )
         for key, value in extra.items():
             if key in snapshot:
                 snapshot[key] = value
@@ -387,7 +403,11 @@ def run_check(root=None, *, now=None, resolved=None, snapshot=None, remote_fn=No
         snapshot = read_snapshot(root, now=moment, remote_fn=remote_fn)
         last_raw = (prior or {}).get("last_digest_at")
         last = _parse_time(last_raw) if last_raw else None
-        if last is None and prior is None:
+        if last is None:
+            # A first check and an unparsable stamp both start the
+            # cadence quiet; the write below refreshes the stamp so a
+            # hand-edited or older-version value never suppresses the
+            # digest forever.
             snapshot["digest_due"] = False
         else:
             snapshot["digest_due"] = _digest_due(last, moment, digest_every_s)
@@ -397,7 +417,7 @@ def run_check(root=None, *, now=None, resolved=None, snapshot=None, remote_fn=No
         trigger.get("kind") == TRIGGER_DIGEST for trigger in verdict.get("triggers", [])
     )
     last_digest_at = (prior or {}).get("last_digest_at")
-    if last_digest_at is None or fired_digest:
+    if last_digest_at is None or _parse_time(last_digest_at) is None or fired_digest:
         last_digest_at = moment.isoformat()
     _write_state(
         {
