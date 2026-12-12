@@ -9464,7 +9464,7 @@ mod tests {
                 );
             }
             assert!(!app.peek.open, "the walk ends with the pane closed");
-            assert_eq!(app.home.focus, crate::layout::Pane::NeedsYou);
+            assert_eq!(app.home.focus, crate::layout::Pane::Limits);
             assert!(
                 !app.search.editing && !app.command.editing,
                 "the walk ends with both lines closed"
@@ -9622,7 +9622,7 @@ mod tests {
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert_eq!(app.home.focus, Pane::Peek);
         assert_eq!(press(&mut app, "Tab"), Vec::new());
-        assert_eq!(app.home.focus, Pane::NeedsYou);
+        assert_eq!(app.home.focus, Pane::Agents);
         assert_eq!(press(&mut app, "g"), Vec::new());
         assert_eq!(press(&mut app, "p"), Vec::new());
         assert_eq!(app.home.focus, Pane::Peek, "`gp` jumps to the open pane");

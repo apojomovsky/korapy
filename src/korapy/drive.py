@@ -1949,14 +1949,11 @@ def _timer_systemctl(args, run):
 
     A dead bus or a missing binary raises `units.Unreachable` (exit 3);
     any other failure raises `TimerError` (exit 4) naming the step.
+    The seam raise maps through the shared `units.run_step`, so this
+    step and the dashboard-API install widen together.
     """
-    import subprocess
-
     argv = ["systemctl", "--user", *args]
-    try:
-        proc = run(argv, timeout=TIMER_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError) as err:
-        raise units.Unreachable(f"cannot run {' '.join(argv)}: {err}") from err
+    proc = units.run_step(run, argv, TIMER_TIMEOUT_S)
     if proc.returncode == 127:
         detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
         raise units.Unreachable(f"cannot run {' '.join(argv)}: {detail}")
