@@ -3,8 +3,15 @@
 //! Breakpoints: under 40x12, under 60 columns, under 100 columns,
 //! 100 columns and over. Under 40x12 the TUI shows only the
 //! too-small line and still quits cleanly on `q` and `Ctrl-C`.
-//! Needs you and Running now sit side by side from 100 columns up
-//! and stack below that.
+//! The three Home panes stack full width (Running now, Needs you,
+//! Limits) at every breakpoint; 100 columns and over only turns the
+//! REF cap generous. The extra ledger columns and the peek pane
+//! below them wait for the wide width (`crate::ledger::WIDE_WIDTH`).
+
+/// The wide tier floor: one fact for every 100-column rule.
+/// `breakpoint` tiers on it here and the ledger REF cap turns
+/// generous on it there, so the two never drift apart.
+pub const WIDE_TIER_MIN: usize = 100;
 
 /// The size class for a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,7 +22,9 @@ pub enum Breakpoint {
     Narrow,
     /// Under 100 columns: the stacked Home.
     Home,
-    /// 100 columns and over: Needs you beside Running now.
+    /// 100 columns and over: the stacked Home with the generous
+    /// REF cap. The extra ledger columns and the peek pane still
+    /// wait for the wide width.
     Wide,
 }
 
@@ -25,7 +34,7 @@ pub fn breakpoint(width: u16, height: u16) -> Breakpoint {
         Breakpoint::TooSmall
     } else if width < 60 {
         Breakpoint::Narrow
-    } else if width < 100 {
+    } else if (width as usize) < WIDE_TIER_MIN {
         Breakpoint::Home
     } else {
         Breakpoint::Wide
@@ -78,6 +87,11 @@ mod tests {
         assert_eq!(breakpoint(80, 24), Breakpoint::Home);
         assert_eq!(breakpoint(100, 24), Breakpoint::Wide);
         assert_eq!(breakpoint(120, 40), Breakpoint::Wide);
+        assert_eq!(
+            breakpoint(WIDE_TIER_MIN as u16, 24),
+            Breakpoint::Wide,
+            "the tier floor is the Wide boundary, not a second copy of it"
+        );
     }
 
     #[test]
