@@ -19,7 +19,19 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from korapy import board, drive, drivehub, hub, paths, pressure, registry, settings, trackers, units
+from korapy import (
+    board,
+    dashboardapi,
+    drive,
+    drivehub,
+    hub,
+    paths,
+    pressure,
+    registry,
+    settings,
+    trackers,
+    units,
+)
 from korapy import tracker as tracker_iface
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
@@ -1207,6 +1219,11 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         all_patch = mock.patch("korapy.units.list_all", return_value=[])
         all_patch.start()
         self.addCleanup(all_patch.stop)
+        # The dashboard API seam reports no unit and no client, so the
+        # pass names the API as not installed without probing it.
+        api_patch = mock.patch.object(dashboardapi, "production_installed", return_value=False)
+        api_patch.start()
+        self.addCleanup(api_patch.stop)
         # The load gate reads live pressure in production; the tests pin
         # a quiet host so starts never depend on the machine's load.
         quiet = mock.patch(
@@ -1654,6 +1671,7 @@ class CmdDriveHubBuildTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(
             err.getvalue(),
+            "korapy drive: dashboard api not installed\n"
             "korapy drive: bucket start graphql unknown/330 core unknown/330\n"
             "korapy drive: sync order: blue\n"
             "korapy drive: REST spend 0 call(s) (cap 300)\n"
