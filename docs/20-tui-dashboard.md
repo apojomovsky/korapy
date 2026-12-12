@@ -712,34 +712,46 @@ The never-derive rule, enforced there:
 
 ### 2.4 When the API is down, and when the schema changes
 
-API down (connection refused, timeout, or `5xx`): the TUI keeps
-its last good screen, names the outage in the Home title bar
-(and once in the agent view header) with the last-good age, and
-retries on the poll timer with a capped backoff (the poll
-interval doubling to at most 30 s, reset on the first success).
-It never blanks the panes, never shows a zero fleet as truth,
-and never exits on a failed poll: `korapy serve` being restarted
-is a normal event. A snapshot the client cannot decode (a 200
-with a body that is not a snapshot) is not unreachable: it keeps
-the same screen and retry, but the title, footer and toast name
-the bad snapshot instead of the cannot-reach sentence. Before
-the first success there are no panes to keep, so the screen
-reads an honest empty instead: the header says the server
-cannot be reached at the tried address with the live retry
-countdown (the same doubling backoff the scheduler waits: one
-interval after the first miss, doubling to at most 30 s), or the
-bad snapshot at the tried address for an undecodable first
-read, the body says what to do in one line, and the
+API down (connection refused, timeout, a 5xx, or a reply with
+no parseable status line): the TUI keeps its last good screen,
+names the outage in the Home title bar (and once in the agent
+view header) with the last-good age, and retries on the poll
+timer with a capped backoff (the poll interval doubling to at
+most 30 s, reset on the first success). It never blanks the
+panes, never shows a zero fleet as truth, and never exits on a
+failed poll: `korapy serve` being restarted is a normal event.
+A server that answered but whose answer the TUI could not read
+(a 200 with a body that is not a snapshot, or a body past the
+512 KiB read cap) is not unreachable: it keeps the same screen
+and retry, but the title and footer name the
+answered-but-unreadable sentence with the short reason instead
+of the cannot-reach sentence (`The server answered, but the TUI
+could not read its answer: <reason>`; the reason is the decode
+error or the cap the body exceeded, truncated to 120 runes).
+`--verbose` prints that same sentence to stderr, and `--plain`
+prints it on stdout. A saved copy behind an unreadable answer
+keeps its age label beside that sentence, so a days-old copy
+never passes for a live view. Before the first success there
+are no panes to keep, so the screen reads an honest empty
+instead: the header says the server cannot be reached at the
+tried address with the live retry countdown (the same doubling
+backoff the scheduler waits: one interval after the first miss,
+doubling to at most 30 s), or the unreadable answer with its
+reason at the tried address for a first read the TUI could not
+decode, the body says what to do in one line, and the
 list-fallback lines stay out; `--plain` prints the same
 sentence and exits 3. A failed `/v1/peek` degrades only its own
-pane (section 1.1); the Home panes keep their as-of time. The
-footer always distinguishes four states in words: ok (with the
-as-of age), down (with the last-good as-of time), bad snapshot
-(with the last-good as-of time), and schema warning (below).
-Degraded state is shown, never hidden behind a spinner,
-mirroring the `/v1/health` rule. After three missed polls the
-panes dim (amber) but nothing blanks: dimmed data is still data,
-and the footer says so.
+pane (section 1.1); the Home panes keep their as-of time. A
+failed `/v1/version`, `/v1/peek` or `/v1/timeline` decode never
+drives the reachability footer: those routes degrade their own
+pane, backoff or fallback instead. The footer always
+distinguishes four states in words: ok (with the as-of age),
+down (with the last-good as-of time), answered-but-unreadable
+(with the reason and the last-good as-of time), and schema
+warning (below). Degraded state is shown, never hidden behind a
+spinner, mirroring the `/v1/health` rule. After three missed
+polls the panes dim (amber) but nothing blanks: dimmed data is
+still data, and the footer says so.
 
 Schema change, detected two ways and handled before rendering:
 

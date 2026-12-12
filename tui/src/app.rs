@@ -76,15 +76,21 @@ pub enum Footer {
         /// The address being tried; set before the first read.
         addr: Option<String>,
     },
-    /// Bad snapshot, retrying with backoff; keeps the last-good
+    /// Bad answer, retrying with backoff; keeps the last-good
     /// as-of time, or the tried address before the first read. The
-    /// server answered 200 with a body that is not a snapshot, so
-    /// the footer names the bad data, never unreachable.
+    /// server answered but its answer is unreadable (an undecodable
+    /// body, or one past the read cap), so the footer names the
+    /// answered-but-unreadable sentence with the short reason,
+    /// never unreachable.
     BadSnapshot {
         /// Seconds since the last good snapshot's `now`.
         age_s: u64,
         /// The address being tried; set before the first read.
         addr: Option<String>,
+        /// The short failure reason (the decode error or the cap
+        /// the body exceeded): every bad-answer sentence renders
+        /// it, so the cause is never swallowed.
+        detail: String,
     },
     /// Slow, retrying with backoff: the server answered TCP but its
     /// reply never arrived, so the footer names the elapsed read
@@ -1769,9 +1775,9 @@ pub(crate) fn answer_sending_for_popup(app: &App) -> bool {
 /// can never disagree.
 pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
     let age_s = app.footer_age().unwrap_or(0);
-    if matches!(&app.footer, Some(Footer::BadSnapshot { .. })) {
-        let refusal = popup::AnswerRefusal::BadSnapshot { age_s };
-        let sentence = words::answer_refused_bad_snapshot(age_s);
+    if let Some(Footer::BadSnapshot { age_s, detail, .. }) = &app.footer {
+        let refusal = popup::AnswerRefusal::BadSnapshot { age_s: *age_s };
+        let sentence = words::answer_refused_bad_snapshot(*age_s, detail);
         return Some((refusal, sentence));
     }
     let down = matches!(&app.footer, Some(Footer::Down { .. }));
@@ -1779,7 +1785,9 @@ pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
     let sentence = match &refusal {
         popup::AnswerRefusal::Saved { age_s } => words::answer_refused_saved(*age_s),
         popup::AnswerRefusal::Down { age_s } => words::answer_refused_down(*age_s),
-        popup::AnswerRefusal::BadSnapshot { age_s } => words::answer_refused_bad_snapshot(*age_s),
+        popup::AnswerRefusal::BadSnapshot { age_s } => {
+            words::answer_refused_bad_snapshot(*age_s, "")
+        }
         popup::AnswerRefusal::Stale { age_s } => words::answer_refused_stale(*age_s),
     };
     Some((refusal, sentence))
@@ -3857,9 +3865,10 @@ impl App {
                         addr: Some(addr),
                         elapsed_s,
                     },
-                    Footer::BadSnapshot { .. } => Footer::BadSnapshot {
+                    Footer::BadSnapshot { detail, .. } => Footer::BadSnapshot {
                         age_s: 0,
                         addr: Some(addr),
+                        detail,
                     },
                     _ => Footer::Down {
                         age_s: 0,
@@ -3895,7 +3904,11 @@ impl App {
                     addr,
                     elapsed_s,
                 },
-                Footer::BadSnapshot { .. } => Footer::BadSnapshot { age_s, addr },
+                Footer::BadSnapshot { detail, .. } => Footer::BadSnapshot {
+                    age_s,
+                    addr,
+                    detail,
+                },
                 _ => Footer::Down { age_s, addr },
             };
             self.footer = Some(next);
@@ -4015,10 +4028,11 @@ impl App {
                     elapsed_s,
                 });
             }
-            Err(ClientError::BadSnapshot(_)) => {
+            Err(ClientError::BadSnapshot(detail)) => {
                 self.note_unreachable(Footer::BadSnapshot {
                     age_s: 0,
                     addr: None,
+                    detail,
                 });
             }
             Err(_) => {
@@ -8253,9 +8267,10 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_snapshot_poll_says_bad_snapshot_not_unreachable() {
+    fn a_bad_snapshot_poll_names_the_answer_and_its_reason() {
         // A 200 with a body the client cannot decode is not an
-        // unreachable server: the footer names the bad data beside
+        // unreachable server: the footer names the
+        // answered-but-unreadable sentence with the reason beside
         // the last-good age, never the cannot-reach sentence.
         use crate::client::ClientError;
         let mut app = app_with_now(1000.0);
@@ -8266,21 +8281,26 @@ mod tests {
             Some(Footer::BadSnapshot {
                 age_s: 40,
                 addr: None,
+                detail: "expected value".to_string(),
             })
         );
         let line = crate::render::footer_line(&app);
         assert!(
-            line.contains("Bad snapshot"),
-            "the footer names the bad data, got {line:?}"
+            line.contains("The server answered, but the TUI could not read its answer"),
+            "the footer names the unreadable answer, got {line:?}"
+        );
+        assert!(
+            line.contains("expected value") && line.contains("40s"),
+            "the footer names the reason and the age, got {line:?}"
         );
         assert!(
             !line.contains("Cannot reach") && !line.contains("unreachable"),
-            "bad data never reads as unreachable, got {line:?}"
+            "unreadable data never reads as unreachable, got {line:?}"
         );
-        let (_, sentence) = refusal_for(&app).expect("bad data refuses answers");
+        let (_, sentence) = refusal_for(&app).expect("unreadable data refuses answers");
         assert!(
-            sentence.contains("bad snapshot"),
-            "the refusal names the bad data, got {sentence:?}"
+            sentence.contains("expected value"),
+            "the refusal names the reason, got {sentence:?}"
         );
         assert!(
             !sentence.contains("server down") && !sentence.contains("unreachable"),
@@ -8302,16 +8322,22 @@ mod tests {
             Some(Footer::BadSnapshot {
                 age_s: 0,
                 addr: Some(crate::constants::DEFAULT_ADDR.to_string()),
+                detail: "expected value".to_string(),
             })
         );
         let line = crate::render::footer_line(&app);
         assert!(
-            line.contains("Bad snapshot at"),
-            "the cold line names the tried address, got {line:?}"
+            line.contains("The server answered, but the TUI could not read its answer"),
+            "the cold line names the unreadable answer, got {line:?}"
+        );
+        assert!(
+            line.contains("expected value")
+                && line.contains(&crate::constants::DEFAULT_ADDR.to_string()),
+            "the cold line names the reason and the tried address, got {line:?}"
         );
         assert!(
             !line.contains("Cannot reach") && !line.contains("unreachable"),
-            "bad data never reads as unreachable, got {line:?}"
+            "unreadable data never reads as unreachable, got {line:?}"
         );
     }
 

@@ -428,28 +428,49 @@ pub fn cannot_reach_at_line(addr: &str, retry_s: u64) -> String {
     format!("{CANNOT_REACH_AT} {addr}; retrying in {retry_s} s.")
 }
 
-/// The bad-snapshot sentence: the server answered 200 but the body
-/// is not a snapshot, so the footer names the bad data beside the
+/// The answered-but-unreadable stem: the server answered 200 but
+/// the body is not a snapshot (or is past the read cap), so every
+/// surface names this sentence with the short reason beside the
 /// last-good age instead of reading unreachable.
-pub const BAD_SNAPSHOT: &str = "Bad snapshot; showing data from ";
-/// The cold bad-snapshot stem: no snapshot yet, so the header names
-/// the address it is trying and the poll interval before the next
-/// try, mirroring the cold down line. The address rides through
-/// `render::clean` at the call site, never raw.
-pub const BAD_SNAPSHOT_AT: &str = "Bad snapshot at";
+pub const BAD_ANSWER: &str = "The server answered, but the TUI could not read its answer";
+/// The longest failure reason a bad-answer line carries: decode
+/// errors name paths and offsets without bound, so the line keeps
+/// the first capped runes, never the whole dump.
+pub const REASON_MAX: usize = 120;
 
-/// The bad-snapshot line for an age phrase (`never`, `40s`): the age
-/// reads the compact words, like the down line.
-pub fn bad_snapshot_line(age: &str) -> String {
-    format!("{BAD_SNAPSHOT}{age}.")
+/// The short failure reason for a bad-answer line: the first line
+/// of the detail, whitespace-collapsed and capped, so a long decode
+/// error reads as its cause beside the age instead of a dump.
+pub fn short_reason(detail: &str) -> String {
+    let first = detail.lines().next().unwrap_or("").trim();
+    let flat = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= REASON_MAX {
+        return flat;
+    }
+    let kept: String = flat.chars().take(REASON_MAX).collect();
+    format!("{kept}..")
 }
 
-/// The cold bad-snapshot line: no snapshot yet, so the header names
-/// the address and the poll interval (`Bad snapshot at
-/// 127.0.0.1:8420; retrying in 5 s.`). The caller cleans the
-/// address first; this only formats.
-pub fn bad_snapshot_at_line(addr: &str, retry_s: u64) -> String {
-    format!("{BAD_SNAPSHOT_AT} {addr}; retrying in {retry_s} s.")
+/// The bad-answer line for an age phrase (`never`, `40s`): the
+/// answered-but-unreadable sentence with the short reason beside
+/// the last-good age, never the unreachable sentence.
+pub fn bad_snapshot_line(age: &str, reason: &str) -> String {
+    format!(
+        "{BAD_ANSWER}: {}; showing data from {age}.",
+        short_reason(reason)
+    )
+}
+
+/// The cold bad-answer line: no snapshot yet, so the header names
+/// the short reason with the address and the poll interval (`The
+/// server answered, but the TUI could not read its answer:
+/// <reason> at 127.0.0.1:8420; retrying in 5 s.`). The caller
+/// cleans the address first; this only formats.
+pub fn bad_snapshot_at_line(addr: &str, retry_s: u64, reason: &str) -> String {
+    format!(
+        "{BAD_ANSWER}: {} at {addr}; retrying in {retry_s} s.",
+        short_reason(reason)
+    )
 }
 
 /// The fresh-stamp age word, mirroring the web's `formatAge` and
@@ -669,11 +690,13 @@ pub fn answer_refused_down(age_s: u64) -> String {
         compact_age(age_s)
     )
 }
-/// The bad-snapshot refusal: the server answered 200 but the data is
-/// not a snapshot, so the send refuses with the bad data named.
-pub fn answer_refused_bad_snapshot(age_s: u64) -> String {
+/// The bad-answer refusal: the server answered but the data is
+/// not a snapshot, so the send refuses with the short reason and
+/// the data age named.
+pub fn answer_refused_bad_snapshot(age_s: u64, reason: &str) -> String {
     format!(
-        "not answering: bad snapshot, showing data from {}",
+        "not answering: unreadable answer ({}), showing data from {}",
+        short_reason(reason),
         compact_age(age_s)
     )
 }
@@ -1711,21 +1734,25 @@ mod tests {
     #[test]
     fn bad_snapshot_lines_name_the_data_not_unreachable() {
         assert_eq!(
-            bad_snapshot_line(NEVER),
-            "Bad snapshot; showing data from never."
+            bad_snapshot_line(NEVER, "expected value"),
+            "The server answered, but the TUI could not read its answer: expected value; showing data from never."
         );
         assert_eq!(
-            bad_snapshot_line(&compact_age(40)),
-            "Bad snapshot; showing data from 40s."
+            bad_snapshot_line(&compact_age(40), "expected value"),
+            "The server answered, but the TUI could not read its answer: expected value; showing data from 40s."
         );
         assert_eq!(
-            bad_snapshot_at_line("127.0.0.1:8420", 5),
-            "Bad snapshot at 127.0.0.1:8420; retrying in 5 s."
+            bad_snapshot_at_line("127.0.0.1:8420", 5, "expected value"),
+            "The server answered, but the TUI could not read its answer: expected value at 127.0.0.1:8420; retrying in 5 s."
+        );
+        assert_eq!(
+            answer_refused_bad_snapshot(40, "expected value"),
+            "not answering: unreadable answer (expected value), showing data from 40s"
         );
         for line in [
-            bad_snapshot_line(NEVER),
-            bad_snapshot_at_line("127.0.0.1:8420", 5),
-            answer_refused_bad_snapshot(40),
+            bad_snapshot_line(NEVER, "expected value"),
+            bad_snapshot_at_line("127.0.0.1:8420", 5, "expected value"),
+            answer_refused_bad_snapshot(40, "expected value"),
         ] {
             assert!(
                 !line.contains("Cannot reach") && !line.contains("unreachable"),
@@ -1733,8 +1760,25 @@ mod tests {
             );
         }
         assert_ne!(
-            bad_snapshot_line(&compact_age(40)),
+            bad_snapshot_line(&compact_age(40), "expected value"),
             down_line(&compact_age(40))
+        );
+    }
+
+    #[test]
+    fn short_reason_keeps_the_first_capped_line() {
+        assert_eq!(short_reason("expected value"), "expected value");
+        assert_eq!(short_reason("  spaced   out  "), "spaced out");
+        assert_eq!(
+            short_reason("first\nsecond"),
+            "first",
+            "only the first line names the cause"
+        );
+        let long = format!("{}tail", "e".repeat(REASON_MAX));
+        let short = short_reason(&long);
+        assert!(
+            short.len() < long.len() && short.ends_with(".."),
+            "a long reason truncates with a mark, got {short:?}"
         );
     }
 

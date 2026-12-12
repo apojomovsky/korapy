@@ -147,7 +147,8 @@ prints Home once and exits (the Agents table with `agents`, one
 ticket's Log ladder with `log <ref>`, the selected agent's peek rows
 with `peek`, one decision's choices with `choices <ref>`): 0 with
 data or on the API-major refusal line, 3 when
-the server is unreachable or the token is wrong, 4 on a usage error.
+the server is unreachable, when its answer is unreadable, or when
+the token is wrong, 4 on a usage error.
 `--plain log <ref>` prints the ticket's ladder instead: 0 with lines,
 1 when the snapshot names no such ticket, 3 when the server is
 unreachable, 4 on a bad ref. `--plain choices <ref>` prints one

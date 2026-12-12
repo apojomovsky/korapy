@@ -480,15 +480,31 @@ pub struct LoopState {
     pub pause_kind: Option<String>,
 }
 
-/// The `holds` panel.
+/// The `holds` panel: the held rows, or the string `unknown` while
+/// the holds inputs are uncollected (never a section error), so the
+/// ready-or-unknown shape mirrors the attention panel above. The
+/// one reader for a held reason goes through `held_rows`, never the
+/// raw field.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Holds {
     #[serde(default, rename = "loop")]
     pub loop_state: LoopState,
     #[serde(default)]
-    pub tickets: Vec<serde_json::Value>,
+    pub tickets: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]
-    pub area_locks: Vec<serde_json::Value>,
+    pub area_locks: Option<ListOrUnknown<serde_json::Value>>,
+}
+
+impl Holds {
+    /// The held rows when collected: the ready list, else no rows.
+    /// An uncollected panel (`unknown`) or an absent one lists no
+    /// holds, so the Log tab reads no hold reason instead of failing.
+    pub fn held_rows(&self) -> &[serde_json::Value] {
+        match self.tickets.as_ref() {
+            Some(ListOrUnknown::Items(rows)) => rows,
+            _ => &[],
+        }
+    }
 }
 
 /// One planned start inside `plan.next`.
@@ -515,8 +531,12 @@ pub struct Plan {
     pub waits: Option<ListOrUnknown<String>>,
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub next_pass_in_s: Option<f64>,
-    #[serde(default)]
-    pub starts_remaining: Option<u32>,
+    /// The starts left under the daily cap: a count when the drive
+    /// section names one, null when the cap is off, the string
+    /// `unknown` while the drive section is missing, so the lenient
+    /// integer reader owns it like the handled count above.
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub starts_remaining: Option<i64>,
 }
 
 fn de_list_or_unknown<'de, D, T>(de: D) -> Result<Option<ListOrUnknown<T>>, D::Error>
@@ -539,8 +559,11 @@ pub struct Attention {
     pub ready_to_merge: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]
     pub research: Option<ListOrUnknown<serde_json::Value>>,
-    #[serde(default)]
-    pub coordinator_handled: Option<u32>,
+    /// The rows the coordinator owns: a count when collected, the
+    /// string `unknown` beside healthy rows while uncollected, so
+    /// the lenient integer reader owns it like the header offset.
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub coordinator_handled: Option<i64>,
     #[serde(default)]
     pub doctor_failing: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]
@@ -1127,6 +1150,190 @@ mod tests {
             doc.lines.iter().all(|line| line.head),
             "every mark-less row opens its own entry, got {:?}",
             doc.lines
+        );
+    }
+
+    #[test]
+    fn unknown_holds_lists_decode_as_unknown_not_a_failure() {
+        // The server sends `"tickets": "unknown"` and
+        // `"area_locks": "unknown"` while the holds inputs are
+        // uncollected; the whole snapshot must still decode.
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 14,
+            "holds": {"loop": {
+                "paused": "unknown", "frozen": "unknown", "reason": "unknown",
+                "since": "unknown", "pause_kind": "unknown",
+            }, "tickets": "unknown", "area_locks": "unknown"},
+        }))
+        .expect("unknown holds lists decode");
+        let holds = doc.holds.expect("holds present");
+        assert!(
+            matches!(holds.tickets, Some(ListOrUnknown::Unknown(_))),
+            "unknown tickets read as unknown, got {:?}",
+            holds.tickets
+        );
+        assert!(
+            matches!(holds.area_locks, Some(ListOrUnknown::Unknown(_))),
+            "unknown area locks read as unknown, got {:?}",
+            holds.area_locks
+        );
+        assert!(holds.held_rows().is_empty(), "unknown holds list no rows");
+    }
+
+    #[test]
+    fn unknown_panel_counts_decode_as_no_reading() {
+        // The additive panels send counts as `"unknown"` while
+        // their inputs are uncollected; they read as no reading,
+        // never as a whole-snapshot parse failure.
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 14,
+            "attention": {
+                "state": "unknown",
+                "needs_decision": "unknown",
+                "ready_to_merge": "unknown",
+                "research": "unknown",
+                "coordinator_handled": "unknown",
+                "doctor_failing": "unknown",
+                "held_attention": "unknown",
+                "items": "unknown",
+            },
+            "plan": {
+                "state": "unknown",
+                "next": "unknown",
+                "waits": "unknown",
+                "next_pass_in_s": "unknown",
+                "starts_remaining": "unknown",
+            },
+        }))
+        .expect("unknown panel counts decode");
+        assert_eq!(
+            doc.attention
+                .expect("attention present")
+                .coordinator_handled,
+            None,
+            "unknown handled count reads as no reading"
+        );
+        assert_eq!(
+            doc.plan.expect("plan present").starts_remaining,
+            None,
+            "unknown remaining count reads as no reading"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_of_the_shape_the_server_sends_decodes() {
+        // The live shape: 136 agent rows (ended and running agents,
+        // worker and reviewer roles, ticketless rows), the additive
+        // panels as `unknown`, a decision item carrying options,
+        // problems and labels, and a stuck item carrying none of
+        // those keys. Every section decodes and the row count
+        // survives.
+        let mut agents = Vec::new();
+        for i in 0..136 {
+            let status = if i % 3 == 2 { "lost" } else { "running" };
+            let role = if i % 3 == 2 { "reviewer" } else { "worker" };
+            if i % 9 == 8 {
+                agents.push(
+                    serde_json::json!({"id": format!("a{i}"), "status": status, "role": role}),
+                );
+            } else {
+                agents.push(serde_json::json!({
+                    "id": format!("a{i}"),
+                    "project": format!("proj-{}", i % 5),
+                    "repo": format!("repo-{}", i % 5),
+                    "number": i + 1,
+                    "runtime": "omp",
+                    "role": role,
+                    "profile": "p1",
+                    "model": "m1",
+                    "title": "t",
+                    "state": "live",
+                    "status": status,
+                    "idle_s": 10,
+                    "doing": "working",
+                    "activity": "waiting on checks",
+                    "started_by": "loop",
+                    "started_at": 1_799_999_900.0,
+                    "last_seen": 1_799_999_990.0,
+                    "note": "n",
+                    "typical_s": null,
+                    "long": false,
+                }));
+            }
+        }
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 14,
+            "fleet_header": {"host": "host-1", "now": 1_800_000_000.0,
+                "agents_live": 91, "agents_stale": 0, "agents_finished": 45,
+                "tz_offset_s": 0, "now_iso": "t", "stale_s": 600},
+            "agents": agents,
+            "agents_summary": {"by_role": {"worker": 91, "reviewer": 45},
+                "by_status": {"running": 91, "lost": 45}, "long": 0},
+            "quota": {"providers": {}},
+            "capacity": {},
+            "resources": {},
+            "disk": {},
+            "drive": {},
+            "tickets": [],
+            "pipeline": {},
+            "projects": [],
+            "needs_you": {"items": [
+                {"kind": "decision", "project": "proj-1", "ref": "repo-1#7",
+                 "title": "Pick one", "why": "An Options block asks for a decision: 2 options, one recommended.",
+                 "do": "Answer on the ticket.", "since": null, "link": "#/t/repo-1/7",
+                 "url": "https://example.com/t/7",
+                 "options": [{"number": 1, "text": "yes", "recommended": true},
+                             {"number": 2, "text": "no", "recommended": false}],
+                 "options_problems": ["extra recommended marker"], "labels": ["needs-decision"]},
+                {"kind": "stuck", "project": "proj-2", "ref": "repo-2#8",
+                 "title": "Old", "why": "In 'review' for 2 h.", "do": "Open the ticket's timeline.",
+                 "since": 1_799_990_000.0, "link": "#/t/repo-2/8", "url": ""},
+            ], "verdict": {"sentence": "2 things need you.", "running": 91, "waiting": 0, "held": 0}},
+            "attention": {"state": "unknown", "needs_decision": "unknown",
+                "ready_to_merge": "unknown", "research": "unknown",
+                "coordinator_handled": "unknown", "doctor_failing": "unknown",
+                "held_attention": "unknown", "items": "unknown"},
+            "plan": {"state": "unknown", "next": "unknown", "waits": "unknown",
+                "next_pass_in_s": "unknown", "starts_remaining": "unknown"},
+            "github": {"buckets": {"rest": null, "graphql": null},
+                "read_at": null, "pacing": {"cooldown_remaining_s": 0.0, "limited": false}},
+            "holds": {"loop": {
+                "paused": "unknown", "frozen": "unknown", "reason": "unknown",
+                "since": "unknown", "pause_kind": "unknown",
+            }, "tickets": "unknown", "area_locks": "unknown"},
+            "limits": {"verdict": [], "provider": {"so_what": "s", "low_pct": 90},
+                "github": {"so_what": "g"}, "slots": {"so_what": "c"},
+                "disk": {"so_what": "d"}},
+        }))
+        .expect("the server shape decodes");
+        let rows = match doc.agents.as_ref().expect("agents present") {
+            Section::Data(rows) => rows.clone(),
+            Section::Error { .. } => panic!("agents must not error on the server shape"),
+        };
+        assert_eq!(rows.len(), 136, "every row survives the decode");
+        assert!(
+            rows.iter()
+                .any(|row| row.role.as_deref() == Some("reviewer")),
+            "reviewer rows survive"
+        );
+        assert!(
+            rows.iter().any(|row| row.status.as_deref() == Some("lost")),
+            "ended rows survive"
+        );
+        assert!(
+            rows.iter().any(|row| row.repo.is_none()),
+            "ticketless rows survive"
+        );
+        let needs = match doc.needs_you.as_ref().expect("needs_you present") {
+            Section::Data(needs) => needs.clone(),
+            Section::Error { .. } => panic!("needs_you must not error on the server shape"),
+        };
+        assert_eq!(needs.items.len(), 2, "every needs-you item survives");
+        assert_eq!(
+            needs.items[0].options.len(),
+            2,
+            "decision options survive, got {:?}",
+            needs.items[0].options
         );
     }
 

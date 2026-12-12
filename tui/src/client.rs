@@ -57,11 +57,17 @@ pub enum SnapshotFetch {
 /// What the client reports instead of panicking.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientError {
-    /// Connection refused, timed out or reset, or a 5xx:
-    /// the server never answered at all.
+    /// Connection refused, timed out or reset, a 5xx, or a reply
+    /// with no parseable status line: the server never answered in
+    /// a readable way. A bad status line stays down (not
+    /// answered-but-unreadable): with no status the client cannot
+    /// tell a 200 from garbage, so it cannot attribute the bytes to
+    /// the server.
     Down(String),
-    /// The server answered 200 but the body is not a snapshot:
-    /// the footer names the bad data, never unreachable.
+    /// The server answered 200 but the TUI could not read its
+    /// answer: an undecodable snapshot body, or a body past the
+    /// read cap. The footer names the answered-but-unreadable
+    /// sentence with the reason, never unreachable.
     BadSnapshot(String),
     /// The server answered TCP but the reply never arrived in time:
     /// the footer says slow with the elapsed time, never unreachable.
@@ -81,7 +87,10 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ClientError::Down(msg) => write!(f, "cannot reach the server: {msg}"),
-            ClientError::BadSnapshot(msg) => write!(f, "bad snapshot: {msg}"),
+            ClientError::BadSnapshot(msg) => write!(
+                f,
+                "The server answered, but the TUI could not read its answer: {msg}"
+            ),
             ClientError::Slow { elapsed_s, detail } => {
                 write!(f, "slow server: {detail} (took {elapsed_s} s)")
             }
@@ -237,8 +246,16 @@ impl Client {
             .take((BODY_CAP + 1) as u64)
             .read_to_end(&mut body)
             .map_err(slow)?;
+        // A body past the cap is answered but unreadable, never
+        // unreachable: the server sent 200 and the client chose not
+        // to read it. The reason names the cap, so the footer can
+        // say what the answer exceeded.
         if body.len() > BODY_CAP {
-            return Err(ClientError::Down("body over the cap".to_string()));
+            return Err(ClientError::BadSnapshot(format!(
+                "body {} bytes over the {}-byte cap",
+                body.len(),
+                BODY_CAP
+            )));
         }
         Ok((status, headers, body))
     }
@@ -521,9 +538,10 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_the_client_cannot_decode_reads_as_bad_snapshot() {
+    fn a_snapshot_the_client_cannot_decode_reads_as_unreadable() {
         // A 200 with a body that is not a snapshot is not an
-        // unreachable server: it reports bad data instead of down.
+        // unreachable server: it reports the answered-but-unreadable
+        // sentence with the decode reason instead of down.
         let (addr, handle) = fake_server(response(
             "200 OK",
             &[("Content-Type", "application/json")],
@@ -531,8 +549,13 @@ mod tests {
         ));
         let client = Client::loopback(&addr).unwrap();
         match client.snapshot(None).unwrap_err() {
-            ClientError::BadSnapshot(_) => {}
-            other => panic!("an undecodable snapshot is bad data, got {other:?}"),
+            ClientError::BadSnapshot(reason) => {
+                assert!(
+                    reason.contains("expected ident"),
+                    "the reason names the decode failure, got {reason:?}"
+                );
+            }
+            other => panic!("an undecodable snapshot is unreadable, got {other:?}"),
         }
         handle.join().unwrap();
     }
@@ -542,13 +565,44 @@ mod tests {
         let err = ClientError::BadSnapshot("expected value".to_string());
         let text = err.to_string();
         assert!(
-            text.contains("bad snapshot"),
-            "the wording names the bad data, got {text:?}"
+            text.contains("could not read its answer"),
+            "the wording names the unreadable answer, got {text:?}"
+        );
+        assert!(
+            text.contains("expected value"),
+            "the wording carries the reason, got {text:?}"
         );
         assert!(
             !text.contains("cannot reach") && !text.contains("unreachable"),
-            "bad data never reads as unreachable, got {text:?}"
+            "unreadable data never reads as unreachable, got {text:?}"
         );
+    }
+
+    #[test]
+    fn a_snapshot_body_over_the_cap_reads_as_unreadable_naming_the_cap() {
+        // A 200 whose body the client will not read is answered but
+        // unreadable, never unreachable: the reason names the cap.
+        let big = "x".repeat(BODY_CAP + 1);
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            &big,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        match client.snapshot(None).unwrap_err() {
+            ClientError::BadSnapshot(reason) => {
+                assert!(
+                    reason.contains(&BODY_CAP.to_string()),
+                    "the reason names the cap, got {reason:?}"
+                );
+                assert!(
+                    !reason.contains("cannot reach") && !reason.contains("unreachable"),
+                    "an over-cap body never reads as unreachable, got {reason:?}"
+                );
+            }
+            other => panic!("an over-cap body is unreadable, got {other:?}"),
+        }
+        handle.join().unwrap();
     }
 
     #[test]
@@ -561,11 +615,18 @@ mod tests {
 
     #[test]
     fn a_refused_server_reads_as_down() {
+        // A refused connection never reached the server: it keeps
+        // the cannot-reach sentence, never the unreadable one.
         let client = Client::loopback("127.0.0.1:1").unwrap();
-        assert!(matches!(
-            client.version().unwrap_err(),
-            ClientError::Down(_)
-        ));
+        match client.snapshot(None).unwrap_err() {
+            ClientError::Down(reason) => {
+                assert!(
+                    !reason.contains("could not read its answer"),
+                    "a refused server never reads as answered, got {reason:?}"
+                );
+            }
+            other => panic!("a refused server is down, got {other:?}"),
+        }
     }
 
     #[test]

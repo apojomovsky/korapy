@@ -1130,6 +1130,18 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
     (words::down_line(words::NEVER), 3)
 }
 
+/// The `--verbose` stderr note for an unreadable answer: the same
+/// reasoned footer sentence `--plain` prints, so a failure that
+/// hides behind a saved copy still names its cause. `None` for
+/// every other footer (an unreachable server already names itself
+/// on stdout), so verbose stays quiet unless the answer needs it.
+fn verbose_bad_answer_note(app: &App) -> Option<String> {
+    match &app.footer {
+        Some(Footer::BadSnapshot { .. }) => Some(format!("korapy-tui: {}", footer_line(app))),
+        _ => None,
+    }
+}
+
 /// Whether a keypress is already waiting on stdin: the OSC 11 query
 /// never runs then, so it can never eat a keypress in flight.
 fn poll_input_pending() -> bool {
@@ -1397,6 +1409,14 @@ fn run_plain(
     // A good plain poll refreshes the saved copy for the next
     // interactive start; `--plain` never reads it.
     saver.maybe_write(client.addr(), &app);
+    // `--verbose` names the unreadable answer on stderr beside the
+    // stdout line, so a saved copy hiding the failure still leaves
+    // the reason in the log.
+    if saver.verbose {
+        if let Some(note) = verbose_bad_answer_note(&app) {
+            eprintln!("{note}");
+        }
+    }
     if let PlainView::Log(ref_) = &view {
         return run_plain_log(client, &app, ascii, ref_);
     }
@@ -3610,16 +3630,35 @@ mod tests {
         waiting.footer = Some(Footer::BadSnapshot {
             age_s: 0,
             addr: Some("127.0.0.1:8420".to_string()),
+            detail: "expected value".to_string(),
         });
         let (line, code) = plain_result(&waiting, false, PlainView::Home);
         assert_eq!(code, 3);
         assert!(
-            line.contains("Bad snapshot at"),
-            "a cold bad snapshot names the tried address, got {line:?}"
+            line.contains("The server answered, but the TUI could not read its answer"),
+            "a cold bad snapshot names the unreadable answer, got {line:?}"
+        );
+        assert!(
+            line.contains("expected value") && line.contains("127.0.0.1:8420"),
+            "a cold bad snapshot names the reason and the address, got {line:?}"
         );
         assert!(
             !line.contains("Cannot reach") && !line.contains("unreachable"),
-            "bad data never reads as unreachable, got {line:?}"
+            "unreadable data never reads as unreachable, got {line:?}"
+        );
+        assert_eq!(
+            verbose_bad_answer_note(&waiting),
+            Some(format!("korapy-tui: {line}")),
+            "verbose prints the same reasoned sentence to stderr"
+        );
+        waiting.footer = Some(Footer::Down {
+            age_s: 0,
+            addr: Some("127.0.0.1:8420".to_string()),
+        });
+        assert_eq!(
+            verbose_bad_answer_note(&waiting),
+            None,
+            "verbose prints no answer note for an unreachable server"
         );
     }
 
