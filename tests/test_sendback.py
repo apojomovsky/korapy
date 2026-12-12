@@ -117,6 +117,16 @@ class SendbackMessageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             prompts.sendback_message(REPO, NUMBER)
 
+    def test_a_bare_string_finding_reads_as_one_line(self):
+        message = prompts.sendback_message(REPO, NUMBER, findings="see thread")
+        self.assertIn("see thread", message)
+        self.assertEqual(message.count("\n- "), 1)
+
+    def test_bare_string_failing_checks_read_as_one_name(self):
+        message = prompts.sendback_message(REPO, NUMBER, failing_checks="lint")
+        self.assertIn("- lint", message)
+        self.assertNotIn("- l\n", message)
+
 
 class AdvanceCountedTest(unittest.TestCase):
     def test_a_fix_round_on_the_same_head_increments(self):
@@ -349,6 +359,32 @@ class SendbackFixRoundTest(unittest.TestCase):
         self.assertEqual(result.outcome, "refused")
         self.assertEqual(launcher.calls, [])
         self.assertEqual(result.reason, "RuntimeError")
+
+    def test_an_empty_payload_is_refused_without_calling_a_seam(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        result = sendback(
+            "verdict_ready",
+            "checks_red",
+            resume,
+            launcher,
+            record={"verdict": "", "findings": []},
+            failing_checks=(),
+        )
+        self.assertEqual(result.outcome, "refused")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(result.message, "")
+        self.assertTrue(result.reason)
+        self.assertEqual((result.stage, result.rounds), ("sent_back", 1))
+
+    def test_a_block_event_with_no_record_is_refused_without_a_seam(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        result = sendback("in_review", "record_block", resume, launcher, record=None)
+        self.assertEqual(result.outcome, "refused")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(result.message, "")
+        self.assertTrue(result.reason)
 
     def test_a_spent_budget_is_refused_without_a_fresh_launch(self):
         resume = FakeResume(error=launch.LaunchError("no worker session to resume"))

@@ -589,8 +589,9 @@ def sendback_fix_round(
     carries the verdict plus the finding lines, a checks event the
     failing check names, and a decision-cleared event after a refused
     merge the recorded refusal cause plus the clearing decision text
-    (never empty instructions: an empty payload raises ValueError
-    like the renderer, instead of resuming with nothing to say).
+    (never empty instructions: an empty payload is refused with the
+    renderer message as the reason, instead of resuming with nothing
+    to say).
 
     `resume_fn(repo, number, message)` is the existing worker-resume
     seam and `launch_fn(repo, number, message)` the existing fresh
@@ -645,28 +646,43 @@ def sendback_fix_round(
             reason="",
         )
     facts = record if isinstance(record, dict) else {}
-    if event == "checks_red":
-        message = prompts.sendback_message(
-            repo,
-            number,
-            verdict=str(facts.get("verdict") or "").strip(),
-            findings=facts.get("findings") or (),
-            failing_checks=failing_checks,
-        )
-    elif event == "decision_cleared":
-        message = prompts.sendback_message(
-            repo,
-            number,
-            verdict=str(facts.get("verdict") or "").strip(),
-            refusal_cause=refusal_cause,
-            decision_text=decision_text,
-        )
-    else:
-        message = prompts.sendback_message(
-            repo,
-            number,
-            verdict=str(facts.get("verdict") or "").strip(),
-            findings=facts.get("findings") or (),
+    try:
+        if event == "checks_red":
+            message = prompts.sendback_message(
+                repo,
+                number,
+                verdict=str(facts.get("verdict") or "").strip(),
+                findings=facts.get("findings") or (),
+                failing_checks=failing_checks,
+            )
+        elif event == "decision_cleared":
+            message = prompts.sendback_message(
+                repo,
+                number,
+                verdict=str(facts.get("verdict") or "").strip(),
+                refusal_cause=refusal_cause,
+                decision_text=decision_text,
+            )
+        else:
+            message = prompts.sendback_message(
+                repo,
+                number,
+                verdict=str(facts.get("verdict") or "").strip(),
+                findings=facts.get("findings") or (),
+            )
+    except ValueError as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message="",
+            reason=_refusal_reason(err),
         )
     try:
         resume_fn(repo, number, message)

@@ -140,6 +140,10 @@ def sendback_message(
     to say, so the pass never resumes a worker with empty
     instructions.
     """
+    if isinstance(findings, str):
+        findings = (findings,)
+    if isinstance(failing_checks, str):
+        failing_checks = (failing_checks,)
     lines = [f"{repo}#{number}: the loop ordered a fix round. Address every item, then finish."]
     verdict = str(verdict or "").strip()
     if verdict:
