@@ -830,6 +830,44 @@ class ReaderFailureNotes(unittest.TestCase):
         self.assertEqual(fresh["readings"]["provider-a"]["error"], "ReaderError")
 
 
+class ReadRunsInProcess(unittest.TestCase):
+    def test_a_read_sees_the_ambient_workdir_and_environment(self):
+        """`refresh` runs the reader in-process with ambient state.
+
+        Both the verb and the dispatch pass call `reader.read` with
+        the ambient working directory and environment, no timeout and
+        no stdio redirection, so a service run and a shell run reach
+        the reader identically: a failure under one but not the other
+        with the same env and directory points below this seam (the
+        reader's own subprocess streams or deadline), never here.
+        """
+        seen = {}
+
+        class AmbientReader:
+            def read(self, now):
+                seen["cwd"] = os.getcwd()
+                seen["sentinel"] = os.environ.get("KORAPY_TEST_AMBIENT_SENTINEL")
+                return accounts.Reading(
+                    windows={"weekly": accounts.Window(used_pct=10.0, resets_at=None)}
+                )
+
+            def parse_limit_error(self, text, now):
+                return None
+
+        with mock.patch.dict(
+            os.environ, {"KORAPY_TEST_AMBIENT_SENTINEL": "korapy-ambient-sentinel"}
+        ):
+            _, results = quotacli.refresh(
+                pool("provider-a"),
+                ledger(),
+                T0,
+                load_reader=loader({"provider-a": AmbientReader()}),
+            )
+        self.assertEqual(results, {"provider-a": (True, None)})
+        self.assertEqual(seen["cwd"], os.getcwd())
+        self.assertEqual(seen["sentinel"], "korapy-ambient-sentinel")
+
+
 class FailureShape(unittest.TestCase):
     def test_a_recorded_failure_shape_is_stable(self):
         seen = quota_ledger.record_failure(ledger(), "provider-a", "boom", T0 - 60)

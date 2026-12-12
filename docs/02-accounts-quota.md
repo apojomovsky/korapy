@@ -108,6 +108,20 @@ Every view names each reading's age and, when it is stale, why:
 `never ran`, `reader failed`, or `too old`. `korapy quota`, the
 snapshot (text and dashboard), and the doctor all show them.
 
+When a reader fails inside the service but the same command
+succeeds in a shell with the same environment and working
+directory, the difference is below korapy's seam: the verb and the
+pass both run `reader.read` in-process with the ambient
+environment and working directory, no timeout, and no stdio
+redirection, one provider at a time under the ledger lock. What a
+shell still changes is the standard streams and the terminal: a
+service typically lends no tty and a closed or null stdin. A
+reader that spawns a helper must therefore hand it explicit
+streams (never an inherited stdin) and name its own deadline, and
+must raise its failure through `accounts.error_note`, so the
+stored note names the exception class and the cause instead of
+one constant message.
+
 ## Not in this step
 
 Pacing (a baseline share per window), calibration and tapering belong to a reader or a later step. They are generic in idea, but existing implementations tie them to one provider's windows, so they get their own design.
