@@ -578,6 +578,15 @@ class ErrorNote(unittest.TestCase):
         self.assertNotIn("\n", note)
         self.assertTrue(note.startswith(self.WHAT))
 
+    def test_a_timeout_without_a_deadline_still_names_its_cause(self):
+        for timeout in (None, float("inf"), float("nan"), "soon", True):
+            with self.subTest(timeout=timeout):
+                err = subprocess.TimeoutExpired(["muse", "usage", "--json"], timeout)  # ty: ignore[invalid-argument-type]
+                note = accounts.error_note(self.WHAT, err)
+                self.assertTrue(note.startswith(f"{self.WHAT}: TimeoutExpired"))
+                self.assertNotIn("after", note)
+                self.assertTrue(note.strip())
+
     def test_distinct_failures_read_distinctly(self):
         notes = {
             accounts.error_note(self.WHAT, FileNotFoundError("muse")),

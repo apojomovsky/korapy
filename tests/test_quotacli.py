@@ -153,6 +153,21 @@ class SnapshotView(unittest.TestCase):
         self.assertEqual(entry["error"], "boom")
         self.assertIsNone(entry["windows"])
 
+    def test_a_recorded_failure_keeps_the_stable_decodable_shape(self):
+        seen = quota_ledger.record_failure(ledger(), "provider-a", "boom", T0)
+        entry = self.view(("provider-a",), seen)["providers"]["provider-a"]
+        self.assertEqual(
+            set(entry),
+            {"state", "windows", "read_at", "stale", "stale_reason", "mark", "reader", "error"},
+        )
+        self.assertIsNone(entry["windows"])
+        self.assertIsNone(entry["mark"])
+        self.assertTrue(entry["stale"])
+        self.assertEqual(entry["stale_reason"], "reader failed")
+        self.assertEqual(entry["read_at"], T0)
+        self.assertEqual(entry["error"], "boom")
+        json.dumps(entry)
+
     def test_the_json_keys_are_stable(self):
         view = self.view(("provider-a",), ledger())
         self.assertEqual(set(view), {"now", "providers"})

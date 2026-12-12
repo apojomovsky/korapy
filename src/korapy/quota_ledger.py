@@ -13,7 +13,7 @@ import json
 import math
 import os
 
-from korapy import paths
+from korapy import accounts, paths
 
 LEDGER_NAME = "quota.json"
 LOCK_SUFFIX = ".lock"
@@ -46,9 +46,17 @@ def failure_note(exc: BaseException) -> str:
 
     The trimmed message, or the exception class when the message is
     blank, so the ledger never stores a blank note that reads as no
-    cause. Both refresh paths record through here.
+    cause. Home directories and long environment values are scrubbed
+    the same way as reader notes, so a reader that raises its raw
+    error still stores nothing sensitive. Both refresh paths record
+    through here.
     """
-    return trim_error(str(exc)) or type(exc).__name__
+    text = trim_error(str(exc)) or type(exc).__name__
+    try:
+        text = accounts._scrub_note(text)
+    except Exception:
+        pass
+    return trim_error(text)
 
 
 def _as_epoch(value: object, label: str) -> float:

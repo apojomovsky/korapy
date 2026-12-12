@@ -81,6 +81,26 @@ class FailureNote(unittest.TestCase):
         self.assertEqual(ql.failure_note(ValueError()), "ValueError")
         self.assertTrue(ql.failure_note(ValueError("   ")).strip())
 
+    def test_a_raw_error_hides_homes_like_a_reader_note(self):
+        home = os.path.expanduser("~")
+        note = ql.failure_note(OSError(f"{home}/.local/bin/muse: denied"))
+        self.assertNotIn(home, note)
+        self.assertIn("~", note)
+
+    def test_a_raw_error_hides_another_accounts_home(self):
+        other = "/accounts/svc"
+        entries = [mock.Mock(pw_dir=other)]
+        with mock.patch("pwd.getpwall", return_value=entries):
+            note = ql.failure_note(OSError(f"{other}/.local/bin/muse: denied"))
+        self.assertNotIn(other, note)
+
+    def test_a_raw_error_hides_a_long_environment_value(self):
+        secret = "korapy-test-secret-2186-xyz"
+        with mock.patch.dict(os.environ, {"KORAPY_TEST_SECRET": secret}):
+            note = ql.failure_note(OSError(f"refused for {secret}"))
+        self.assertNotIn(secret, note)
+        self.assertIn("<redacted>", note)
+
 
 class ReactiveMarks(unittest.TestCase):
     def test_posting_a_new_mark_reports_moved(self):

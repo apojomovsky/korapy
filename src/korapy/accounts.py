@@ -121,8 +121,8 @@ def _note_detail(exc: BaseException) -> str:
     else keeps its first line. Callers scrub and cap the result.
     """
     if isinstance(exc, subprocess.TimeoutExpired):
-        timeout = exc.timeout
-        if isinstance(timeout, bool):
+        timeout = getattr(exc, "timeout", None)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             return ""
         if not math.isfinite(timeout):
             return ""
