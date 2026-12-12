@@ -57,9 +57,12 @@ pub enum SnapshotFetch {
 /// What the client reports instead of panicking.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientError {
-    /// Connection refused, timed out or reset, or a 5xx / bad body:
+    /// Connection refused, timed out or reset, or a 5xx:
     /// the server never answered at all.
     Down(String),
+    /// The server answered 200 but the body is not a snapshot:
+    /// the footer names the bad data, never unreachable.
+    BadSnapshot(String),
     /// The server answered TCP but the reply never arrived in time:
     /// the footer says slow with the elapsed time, never unreachable.
     Slow { elapsed_s: u64, detail: String },
@@ -78,6 +81,7 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ClientError::Down(msg) => write!(f, "cannot reach the server: {msg}"),
+            ClientError::BadSnapshot(msg) => write!(f, "bad snapshot: {msg}"),
             ClientError::Slow { elapsed_s, detail } => {
                 write!(f, "slow server: {detail} (took {elapsed_s} s)")
             }
@@ -265,8 +269,8 @@ impl Client {
         let read_s = ceil_secs(started.elapsed());
         match status {
             200 => {
-                let snapshot: Snapshot =
-                    serde_json::from_slice(&body).map_err(|e| ClientError::Down(e.to_string()))?;
+                let snapshot: Snapshot = serde_json::from_slice(&body)
+                    .map_err(|e| ClientError::BadSnapshot(e.to_string()))?;
                 Ok(SnapshotFetch::Fresh {
                     snapshot: Box::new(snapshot),
                     etag: Self::etag_of(&headers),
@@ -514,6 +518,37 @@ mod tests {
             SnapshotFetch::NotModified => panic!("expected a fresh body"),
         }
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_the_client_cannot_decode_reads_as_bad_snapshot() {
+        // A 200 with a body that is not a snapshot is not an
+        // unreachable server: it reports bad data instead of down.
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            "not json",
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        match client.snapshot(None).unwrap_err() {
+            ClientError::BadSnapshot(_) => {}
+            other => panic!("an undecodable snapshot is bad data, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_bad_snapshot_never_reads_as_unreachable() {
+        let err = ClientError::BadSnapshot("expected value".to_string());
+        let text = err.to_string();
+        assert!(
+            text.contains("bad snapshot"),
+            "the wording names the bad data, got {text:?}"
+        );
+        assert!(
+            !text.contains("cannot reach") && !text.contains("unreachable"),
+            "bad data never reads as unreachable, got {text:?}"
+        );
     }
 
     #[test]

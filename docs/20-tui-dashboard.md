@@ -712,28 +712,34 @@ The never-derive rule, enforced there:
 
 ### 2.4 When the API is down, and when the schema changes
 
-API down (connection refused, timeout, `5xx`, or a body that is
-not JSON): the TUI keeps its last good screen, names the outage
-in the Home title bar (and once in the agent view header) with
-the last-good age, and retries on the poll timer with a
-capped backoff (the poll interval doubling to at most 30 s,
-reset on the first success). It never blanks the panes, never
-shows a zero fleet as truth, and never exits on a failed poll:
-`korapy serve` being restarted is a normal event. Before the
-first success there are no panes to keep, so the screen reads
-an honest empty instead: the header says the server cannot be
-reached at the tried address with the live retry countdown (the
-same doubling backoff the scheduler waits: one interval after
-the first miss, doubling to at most 30 s), the body
-says what to do in one line, and the list-fallback lines stay
-out; `--plain` prints the same sentence and exits 3. A failed `/v1/peek` degrades only its own
+API down (connection refused, timeout, or `5xx`): the TUI keeps
+its last good screen, names the outage in the Home title bar
+(and once in the agent view header) with the last-good age, and
+retries on the poll timer with a capped backoff (the poll
+interval doubling to at most 30 s, reset on the first success).
+It never blanks the panes, never shows a zero fleet as truth,
+and never exits on a failed poll: `korapy serve` being restarted
+is a normal event. A snapshot the client cannot decode (a 200
+with a body that is not a snapshot) is not unreachable: it keeps
+the same screen and retry, but the title, footer and toast name
+the bad snapshot instead of the cannot-reach sentence. Before
+the first success there are no panes to keep, so the screen
+reads an honest empty instead: the header says the server
+cannot be reached at the tried address with the live retry
+countdown (the same doubling backoff the scheduler waits: one
+interval after the first miss, doubling to at most 30 s), or the
+bad snapshot at the tried address for an undecodable first
+read, the body says what to do in one line, and the
+list-fallback lines stay out; `--plain` prints the same
+sentence and exits 3. A failed `/v1/peek` degrades only its own
 pane (section 1.1); the Home panes keep their as-of time. The
-footer always distinguishes three states in words: ok (with the
-as-of age), down (with the last-good as-of time), and schema
-warning (below). Degraded state is shown, never hidden behind a
-spinner, mirroring the `/v1/health` rule. After three missed
-polls the panes dim (amber) but nothing blanks: dimmed data is
-still data, and the footer says so.
+footer always distinguishes four states in words: ok (with the
+as-of age), down (with the last-good as-of time), bad snapshot
+(with the last-good as-of time), and schema warning (below).
+Degraded state is shown, never hidden behind a spinner,
+mirroring the `/v1/health` rule. After three missed polls the
+panes dim (amber) but nothing blanks: dimmed data is still data,
+and the footer says so.
 
 Schema change, detected two ways and handled before rendering:
 

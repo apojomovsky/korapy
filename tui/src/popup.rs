@@ -432,6 +432,12 @@ pub enum AnswerRefusal {
         /// The shown data's age in seconds, for the sentence.
         age_s: u64,
     },
+    /// The server answered 200 with a body that is not a snapshot:
+    /// names when the shown data was taken, never as down.
+    BadSnapshot {
+        /// The shown data's age in seconds, for the sentence.
+        age_s: u64,
+    },
     /// The footer reads live but the data is older than
     /// [`ANSWER_STALE_AFTER_S`].
     Stale {

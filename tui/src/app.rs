@@ -76,6 +76,16 @@ pub enum Footer {
         /// The address being tried; set before the first read.
         addr: Option<String>,
     },
+    /// Bad snapshot, retrying with backoff; keeps the last-good
+    /// as-of time, or the tried address before the first read. The
+    /// server answered 200 with a body that is not a snapshot, so
+    /// the footer names the bad data, never unreachable.
+    BadSnapshot {
+        /// Seconds since the last good snapshot's `now`.
+        age_s: u64,
+        /// The address being tried; set before the first read.
+        addr: Option<String>,
+    },
     /// Slow, retrying with backoff: the server answered TCP but its
     /// reply never arrived, so the footer names the elapsed read
     /// beside the last-good age (or the tried address before the
@@ -821,6 +831,7 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
                 Some(Footer::Ok { age_s: slot, .. })
                 | Some(Footer::Down { age_s: slot, .. })
                 | Some(Footer::Slow { age_s: slot, .. })
+                | Some(Footer::BadSnapshot { age_s: slot, .. })
                 | Some(Footer::SchemaWarning { age_s: slot, .. }) => *slot = age_s,
                 _ => {}
             }
@@ -829,7 +840,9 @@ fn update_event(app: &mut App, event: Event) -> Vec<Effect> {
             // seconds left, not the bare interval.
             if matches!(
                 app.footer,
-                Some(Footer::Down { .. }) | Some(Footer::Slow { .. })
+                Some(Footer::Down { .. })
+                    | Some(Footer::Slow { .. })
+                    | Some(Footer::BadSnapshot { .. })
             ) {
                 app.retry_in_s = app.retry_in_s.saturating_sub(1);
             }
@@ -1756,11 +1769,17 @@ pub(crate) fn answer_sending_for_popup(app: &App) -> bool {
 /// can never disagree.
 pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
     let age_s = app.footer_age().unwrap_or(0);
+    if matches!(&app.footer, Some(Footer::BadSnapshot { .. })) {
+        let refusal = popup::AnswerRefusal::BadSnapshot { age_s };
+        let sentence = words::answer_refused_bad_snapshot(age_s);
+        return Some((refusal, sentence));
+    }
     let down = matches!(&app.footer, Some(Footer::Down { .. }));
     let refusal = popup::answer_guard(app.is_saved, age_s, down, age_s)?;
     let sentence = match &refusal {
         popup::AnswerRefusal::Saved { age_s } => words::answer_refused_saved(*age_s),
         popup::AnswerRefusal::Down { age_s } => words::answer_refused_down(*age_s),
+        popup::AnswerRefusal::BadSnapshot { age_s } => words::answer_refused_bad_snapshot(*age_s),
         popup::AnswerRefusal::Stale { age_s } => words::answer_refused_stale(*age_s),
     };
     Some((refusal, sentence))
@@ -3714,6 +3733,7 @@ impl App {
             Some(Footer::Ok { age_s, .. })
             | Some(Footer::Down { age_s, .. })
             | Some(Footer::Slow { age_s, .. })
+            | Some(Footer::BadSnapshot { age_s, .. })
             | Some(Footer::SchemaWarning { age_s, .. }) => Some(*age_s),
             _ => None,
         }
@@ -3815,7 +3835,7 @@ impl App {
     /// version answer arrived the first snapshot compares against
     /// the built-for schema, so down-at-startup then up at a newer
     /// schema still re-checks instead of absorbing the change.
-    /// Fold a failed poll into the footer: Slow and Down share it.
+    /// Fold a failed poll into the footer: Slow, Down and BadSnapshot share it.
     ///
     /// `template` names the variant (Slow keeps its elapsed read);
     /// the age and the cold address fill in from the current state.
@@ -3837,6 +3857,10 @@ impl App {
                         addr: Some(addr),
                         elapsed_s,
                     },
+                    Footer::BadSnapshot { .. } => Footer::BadSnapshot {
+                        age_s: 0,
+                        addr: Some(addr),
+                    },
                     _ => Footer::Down {
                         age_s: 0,
                         addr: Some(addr),
@@ -3855,7 +3879,9 @@ impl App {
             // along across further misses, so the empty
             // screen keeps naming it until the first success.
             let addr = match &self.footer {
-                Some(Footer::Down { addr, .. }) | Some(Footer::Slow { addr, .. })
+                Some(Footer::Down { addr, .. })
+                | Some(Footer::Slow { addr, .. })
+                | Some(Footer::BadSnapshot { addr, .. })
                     if self.snapshot.is_none() =>
                 {
                     addr.clone()
@@ -3869,6 +3895,7 @@ impl App {
                     addr,
                     elapsed_s,
                 },
+                Footer::BadSnapshot { .. } => Footer::BadSnapshot { age_s, addr },
                 _ => Footer::Down { age_s, addr },
             };
             self.footer = Some(next);
@@ -3971,7 +3998,9 @@ impl App {
                     )
                 {
                     let addr = match self.footer.clone() {
-                        Some(Footer::Down { addr, .. }) | Some(Footer::Slow { addr, .. }) => {
+                        Some(Footer::Down { addr, .. })
+                        | Some(Footer::Slow { addr, .. })
+                        | Some(Footer::BadSnapshot { addr, .. }) => {
                             addr.unwrap_or_else(|| self.server_addr.clone())
                         }
                         _ => self.server_addr.clone(),
@@ -3984,6 +4013,12 @@ impl App {
                     age_s: 0,
                     addr: None,
                     elapsed_s,
+                });
+            }
+            Err(ClientError::BadSnapshot(_)) => {
+                self.note_unreachable(Footer::BadSnapshot {
+                    age_s: 0,
+                    addr: None,
                 });
             }
             Err(_) => {
@@ -4005,18 +4040,24 @@ impl App {
         // change of reachability.
         let is_down = matches!(
             self.footer,
-            Some(Footer::Down { .. }) | Some(Footer::Slow { .. })
+            Some(Footer::Down { .. })
+                | Some(Footer::Slow { .. })
+                | Some(Footer::BadSnapshot { .. })
         );
         // Before the first success the honest empty screen names the
         // outage in the title row with the retry countdown; no toast
         // fires until live data exists to keep showing.
         let slow = matches!(self.footer, Some(Footer::Slow { .. }));
+        let bad = matches!(self.footer, Some(Footer::BadSnapshot { .. }));
         if is_down && !self.was_down && self.snapshot.is_some() {
             // A slow server did answer TCP, so its toast names the
-            // slowness instead of an outage.
+            // slowness instead of an outage; a bad snapshot names the
+            // bad data instead of unreachable.
             self.toast = Some(popup::Toast {
                 message: if slow {
                     "server slow; retrying".to_string()
+                } else if bad {
+                    "bad snapshot; retrying".to_string()
                 } else {
                     "server unreachable; retrying".to_string()
                 },
@@ -8208,6 +8249,69 @@ mod tests {
                 age_s: 0,
                 read_s: None
             })
+        );
+    }
+
+    #[test]
+    fn a_bad_snapshot_poll_says_bad_snapshot_not_unreachable() {
+        // A 200 with a body the client cannot decode is not an
+        // unreachable server: the footer names the bad data beside
+        // the last-good age, never the cannot-reach sentence.
+        use crate::client::ClientError;
+        let mut app = app_with_now(1000.0);
+        update(&mut app, Event::Tick { now_epoch_s: 1040 });
+        app.note_fetch(Err(ClientError::BadSnapshot("expected value".to_string())));
+        assert_eq!(
+            app.footer,
+            Some(Footer::BadSnapshot {
+                age_s: 40,
+                addr: None,
+            })
+        );
+        let line = crate::render::footer_line(&app);
+        assert!(
+            line.contains("Bad snapshot"),
+            "the footer names the bad data, got {line:?}"
+        );
+        assert!(
+            !line.contains("Cannot reach") && !line.contains("unreachable"),
+            "bad data never reads as unreachable, got {line:?}"
+        );
+        let (_, sentence) = refusal_for(&app).expect("bad data refuses answers");
+        assert!(
+            sentence.contains("bad snapshot"),
+            "the refusal names the bad data, got {sentence:?}"
+        );
+        assert!(
+            !sentence.contains("server down") && !sentence.contains("unreachable"),
+            "the refusal never reads as unreachable, got {sentence:?}"
+        );
+    }
+
+    #[test]
+    fn a_bad_snapshot_before_the_first_read_names_the_address() {
+        use crate::client::ClientError;
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.footer = Some(Footer::Waiting {
+            addr: app.server_addr.clone(),
+        });
+        app.note_fetch(Err(ClientError::BadSnapshot("expected value".to_string())));
+        assert_eq!(
+            app.footer,
+            Some(Footer::BadSnapshot {
+                age_s: 0,
+                addr: Some(crate::constants::DEFAULT_ADDR.to_string()),
+            })
+        );
+        let line = crate::render::footer_line(&app);
+        assert!(
+            line.contains("Bad snapshot at"),
+            "the cold line names the tried address, got {line:?}"
+        );
+        assert!(
+            !line.contains("Cannot reach") && !line.contains("unreachable"),
+            "bad data never reads as unreachable, got {line:?}"
         );
     }
 

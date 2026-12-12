@@ -301,6 +301,10 @@ pub(crate) fn saved_title(app: &App) -> String {
 /// `down_sentence`, so every surface names the same sentence.
 fn saved_outage_sentence(app: &App) -> Option<String> {
     match &app.footer {
+        Some(Footer::BadSnapshot { .. }) => Some(words::bad_snapshot_at_line(
+            &clean(&app.server_addr),
+            app.retry_in_s.max(1),
+        )),
         Some(Footer::Down { .. }) => Some(words::cannot_reach_at_line(
             &clean(&app.server_addr),
             app.retry_in_s.max(1),
@@ -406,6 +410,18 @@ pub(crate) fn down_sentence(app: &App) -> Option<String> {
         )),
         Some(Footer::Down { .. }) if app.snapshot.is_none() => Some(words::down_line(words::NEVER)),
         Some(Footer::Down { age_s, .. }) => Some(words::down_line(&words::compact_age(*age_s))),
+        Some(Footer::BadSnapshot {
+            addr: Some(addr), ..
+        }) if app.snapshot.is_none() => Some(words::bad_snapshot_at_line(
+            &clean(addr),
+            app.retry_in_s.max(1),
+        )),
+        Some(Footer::BadSnapshot { .. }) if app.snapshot.is_none() => {
+            Some(words::bad_snapshot_line(words::NEVER))
+        }
+        Some(Footer::BadSnapshot { age_s, .. }) => {
+            Some(words::bad_snapshot_line(&words::compact_age(*age_s)))
+        }
         _ => None,
     }
 }
@@ -424,6 +440,11 @@ pub enum Outage<'a> {
     },
     /// Unreachable; cold names the tried address and retry.
     Down {
+        /// The tried address and retry countdown before the first read.
+        cold: Option<(&'a str, u64)>,
+    },
+    /// Bad snapshot; cold names the tried address and retry.
+    BadSnapshot {
         /// The tried address and retry countdown before the first read.
         cold: Option<(&'a str, u64)>,
     },
@@ -448,6 +469,7 @@ impl<'a> Outage<'a> {
                 elapsed_s: *elapsed_s,
                 cold,
             },
+            Some(crate::app::Footer::BadSnapshot { .. }) => Outage::BadSnapshot { cold },
             Some(crate::app::Footer::Down { .. }) => Outage::Down { cold },
             Some(crate::app::Footer::Ok { read_s, .. }) => Outage::Live { read_s: *read_s },
             _ => Outage::Live { read_s: None },
@@ -463,7 +485,9 @@ impl<'a> Outage<'a> {
     pub fn cold(self) -> Option<(&'a str, u64)> {
         match self {
             Outage::Live { .. } => None,
-            Outage::Down { cold } | Outage::Slow { cold, .. } => cold,
+            Outage::Down { cold } | Outage::Slow { cold, .. } | Outage::BadSnapshot { cold } => {
+                cold
+            }
         }
     }
 }
@@ -485,6 +509,12 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
                 None => words::UNKNOWN_HOST.to_string(),
             };
             match outage {
+                Outage::BadSnapshot { .. } => {
+                    return format!(
+                        "{host}  {}",
+                        words::bad_snapshot_line(&words::compact_age(age_s))
+                    );
+                }
                 Outage::Down { .. } => {
                     return format!("{host}  {}", words::down_line(&words::compact_age(age_s)));
                 }
@@ -527,6 +557,10 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
                 cold: Some((addr, retry_s)),
             } => words::cannot_reach_at_line(&clean(addr), retry_s.max(1)),
             Outage::Down { cold: None } => words::down_line(words::NEVER),
+            Outage::BadSnapshot {
+                cold: Some((addr, retry_s)),
+            } => words::bad_snapshot_at_line(&clean(addr), retry_s.max(1)),
+            Outage::BadSnapshot { cold: None } => words::bad_snapshot_line(words::NEVER),
             Outage::Live { .. } => words::NO_SNAPSHOT_YET.to_string(),
         },
     }
@@ -543,7 +577,9 @@ pub fn footer_line(app: &App) -> String {
         // through the same clean as every server string, so a
         // control byte there can never move the cursor either.
         Some(Footer::Waiting { addr }) => words::waiting_line(&clean(addr)),
-        Some(Footer::Down { .. }) | Some(Footer::Slow { .. }) => {
+        Some(Footer::Down { .. })
+        | Some(Footer::Slow { .. })
+        | Some(Footer::BadSnapshot { .. }) => {
             down_sentence(app).unwrap_or_else(|| words::down_line(words::NEVER))
         }
         Some(Footer::WrongToken) => words::WRONG_TOKEN.to_string(),
@@ -2812,6 +2848,9 @@ pub(crate) fn cold_info(app: &App) -> Option<(&str, u64)> {
         })
         | Some(Footer::Slow {
             addr: Some(addr), ..
+        })
+        | Some(Footer::BadSnapshot {
+            addr: Some(addr), ..
         }) if app.snapshot.is_none() => Some((addr.as_str(), app.retry_in_s.max(1))),
         _ => None,
     }
@@ -2894,6 +2933,7 @@ pub fn plain_agents_lines(app: &App, ascii: bool) -> Vec<String> {
         Some(crate::app::Footer::Ok { .. })
         | Some(crate::app::Footer::Down { .. })
         | Some(crate::app::Footer::Slow { .. })
+        | Some(crate::app::Footer::BadSnapshot { .. })
         | None => {}
         _ => lines.push(footer_line(app)),
     }
@@ -2958,6 +2998,7 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         Some(crate::app::Footer::Ok { .. })
         | Some(crate::app::Footer::Down { .. })
         | Some(crate::app::Footer::Slow { .. })
+        | Some(crate::app::Footer::BadSnapshot { .. })
         | None => {}
         _ => lines.push(footer_line(app)),
     }

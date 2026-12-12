@@ -394,6 +394,7 @@ fn version_fingerprint(answer: &Result<VersionDoc, ClientError>) -> String {
     match answer {
         Ok(doc) => format!("ok {} {}", doc.api, doc.schema_version),
         Err(ClientError::Down(_)) => "down".to_string(),
+        Err(ClientError::BadSnapshot(_)) => "bad-snapshot".to_string(),
         Err(ClientError::Slow { .. }) => "slow".to_string(),
         Err(ClientError::Warming) => "warming".to_string(),
         Err(ClientError::Unauthorized) => "unauthorized".to_string(),
@@ -1122,7 +1123,7 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
     // back to the never line.
     if matches!(
         app.footer,
-        Some(Footer::Down { .. }) | Some(Footer::Slow { .. })
+        Some(Footer::Down { .. }) | Some(Footer::Slow { .. }) | Some(Footer::BadSnapshot { .. })
     ) {
         return (footer_line(app), 3);
     }
@@ -3606,6 +3607,20 @@ mod tests {
             line: refusal.clone(),
         });
         assert_eq!(plain_result(&waiting, false, PlainView::Home), (refusal, 0));
+        waiting.footer = Some(Footer::BadSnapshot {
+            age_s: 0,
+            addr: Some("127.0.0.1:8420".to_string()),
+        });
+        let (line, code) = plain_result(&waiting, false, PlainView::Home);
+        assert_eq!(code, 3);
+        assert!(
+            line.contains("Bad snapshot at"),
+            "a cold bad snapshot names the tried address, got {line:?}"
+        );
+        assert!(
+            !line.contains("Cannot reach") && !line.contains("unreachable"),
+            "bad data never reads as unreachable, got {line:?}"
+        );
     }
 
     #[test]

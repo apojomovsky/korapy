@@ -428,6 +428,30 @@ pub fn cannot_reach_at_line(addr: &str, retry_s: u64) -> String {
     format!("{CANNOT_REACH_AT} {addr}; retrying in {retry_s} s.")
 }
 
+/// The bad-snapshot sentence: the server answered 200 but the body
+/// is not a snapshot, so the footer names the bad data beside the
+/// last-good age instead of reading unreachable.
+pub const BAD_SNAPSHOT: &str = "Bad snapshot; showing data from ";
+/// The cold bad-snapshot stem: no snapshot yet, so the header names
+/// the address it is trying and the poll interval before the next
+/// try, mirroring the cold down line. The address rides through
+/// `render::clean` at the call site, never raw.
+pub const BAD_SNAPSHOT_AT: &str = "Bad snapshot at";
+
+/// The bad-snapshot line for an age phrase (`never`, `40s`): the age
+/// reads the compact words, like the down line.
+pub fn bad_snapshot_line(age: &str) -> String {
+    format!("{BAD_SNAPSHOT}{age}.")
+}
+
+/// The cold bad-snapshot line: no snapshot yet, so the header names
+/// the address and the poll interval (`Bad snapshot at
+/// 127.0.0.1:8420; retrying in 5 s.`). The caller cleans the
+/// address first; this only formats.
+pub fn bad_snapshot_at_line(addr: &str, retry_s: u64) -> String {
+    format!("{BAD_SNAPSHOT_AT} {addr}; retrying in {retry_s} s.")
+}
+
 /// The fresh-stamp age word, mirroring the web's `formatAge` and
 /// `formatDuration` return for a stamp within five seconds.
 pub const JUST_NOW: &str = "just now";
@@ -642,6 +666,14 @@ pub fn answer_refused_saved(age_s: u64) -> String {
 pub fn answer_refused_down(age_s: u64) -> String {
     format!(
         "not answering: server down, showing data from {}",
+        compact_age(age_s)
+    )
+}
+/// The bad-snapshot refusal: the server answered 200 but the data is
+/// not a snapshot, so the send refuses with the bad data named.
+pub fn answer_refused_bad_snapshot(age_s: u64) -> String {
+    format!(
+        "not answering: bad snapshot, showing data from {}",
         compact_age(age_s)
     )
 }
@@ -1673,6 +1705,36 @@ mod tests {
         assert_eq!(
             goto_candidate_line("repo-a#41", "agent-a9"),
             "repo-a#41 agent-a9"
+        );
+    }
+
+    #[test]
+    fn bad_snapshot_lines_name_the_data_not_unreachable() {
+        assert_eq!(
+            bad_snapshot_line(NEVER),
+            "Bad snapshot; showing data from never."
+        );
+        assert_eq!(
+            bad_snapshot_line(&compact_age(40)),
+            "Bad snapshot; showing data from 40s."
+        );
+        assert_eq!(
+            bad_snapshot_at_line("127.0.0.1:8420", 5),
+            "Bad snapshot at 127.0.0.1:8420; retrying in 5 s."
+        );
+        for line in [
+            bad_snapshot_line(NEVER),
+            bad_snapshot_at_line("127.0.0.1:8420", 5),
+            answer_refused_bad_snapshot(40),
+        ] {
+            assert!(
+                !line.contains("Cannot reach") && !line.contains("unreachable"),
+                "bad data never reads as unreachable, got {line:?}"
+            );
+        }
+        assert_ne!(
+            bad_snapshot_line(&compact_age(40)),
+            down_line(&compact_age(40))
         );
     }
 
