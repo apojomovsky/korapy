@@ -81,6 +81,35 @@ class DeriveEventTest(unittest.TestCase):
         )
         self.assertIsNone(event)
 
+    def test_pending_waits_only_where_checks_have_a_cell(self):
+        # verdict_ready and merging wait on a pending checks read.
+        self.assertIsNone(pipeline.derive_event("verdict_ready", checks_pending=True))
+        self.assertIsNone(pipeline.derive_event("merging", checks_pending=True))
+        # Elsewhere the pending read falls through to the row's own event.
+        event = pipeline.derive_event("sent_back", checks_pending=True, worker_finished=True)
+        self.assertEqual(event, "worker_finished")
+        event = pipeline.derive_event("working", checks_pending=True, worker_finished=True)
+        self.assertEqual(event, "worker_finished")
+        event = pipeline.derive_event("needs_design", checks_pending=True, design_due=True)
+        self.assertEqual(event, "design_due")
+        # And a pending read alone derives nothing anywhere.
+        self.assertIsNone(pipeline.derive_event("sent_back", checks_pending=True))
+        self.assertIsNone(pipeline.derive_event("working", checks_pending=True))
+
+    def test_merge_refused_derives_only_in_merging(self):
+        event = pipeline.derive_event("merging", merge_refused=True)
+        self.assertEqual(event, "merge_refused")
+        # No other stage has the merge_refused cell.
+        self.assertIsNone(pipeline.derive_event("working", merge_refused=True))
+        self.assertIsNone(pipeline.derive_event("sent_back", merge_refused=True))
+        self.assertIsNone(pipeline.derive_event("verdict_ready", merge_refused=True))
+        # A hand merge still beats a refusal report.
+        event = pipeline.derive_event("merging", merged_closed=True, merge_refused=True)
+        self.assertEqual(event, "merged_closed")
+        # The checks state still beats the execution report.
+        event = pipeline.derive_event("merging", checks_red=True, merge_refused=True)
+        self.assertEqual(event, "checks_red")
+
     def test_derivation_precedence_order(self):
         # merged/closed beats everything, even hold.
         event = pipeline.derive_event("in_review", merged_closed=True, held=True, record_block=True)
@@ -229,6 +258,74 @@ class PipelineStoreTest(unittest.TestCase):
         assert row is not None
         self.assertEqual(row["stage"], "sent_back")
         self.assertEqual(row["fix_rounds"], 2)
+
+    def test_refresh_claim_heals_a_missing_row(self):
+        self._seed_issue()
+        claim = self.store.claim("app", 7, "agent-1", "host-1", now=100.0)
+        self.store._conn.execute("DELETE FROM pipeline WHERE repo=? AND number=?", ("app", 7))
+        self.assertIsNone(self.store.pipeline_get("app", 7))
+        self.store.refresh_claim("app", 7, "agent-1", claim.epoch, now=110.0)
+        row = self.store.pipeline_get("app", 7)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["stage"], "working")
+
+    def test_refresh_claim_keeps_an_existing_stage(self):
+        self._seed_issue()
+        claim = self.store.claim("app", 7, "agent-1", "host-1", now=100.0)
+        self.store.pipeline_set("app", 7, "sent_back", now=110.0, fix_rounds=2)
+        self.store.refresh_claim("app", 7, "agent-1", claim.epoch, now=120.0)
+        row = self.store.pipeline_get("app", 7)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["stage"], "sent_back")
+        self.assertEqual(row["fix_rounds"], 2)
+
+    def test_pipeline_get_rejects_a_corrupt_stage(self):
+        self._seed_issue()
+        self.store._conn.execute(
+            "INSERT INTO pipeline(repo, number, stage, updated_at, fix_rounds)"
+            " VALUES(?, ?, ?, ?, ?)",
+            ("app", 7, "queued", 100.0, 0),
+        )
+        with self.assertRaises(board.StoreError):
+            self.store.pipeline_get("app", 7)
+
+    def test_pipeline_get_rejects_a_bad_updated_at(self):
+        self._seed_issue()
+        self.store._conn.execute(
+            "INSERT INTO pipeline(repo, number, stage, updated_at, fix_rounds)"
+            " VALUES(?, ?, ?, ?, ?)",
+            ("app", 7, "working", "not-a-time", 0),
+        )
+        with self.assertRaises(board.StoreError):
+            self.store.pipeline_get("app", 7)
+
+    def test_pipeline_get_rejects_bad_fix_rounds(self):
+        for bad in (-1, "two", 1.5):
+            with self.subTest(fix_rounds=bad):
+                self._seed_issue()
+                self.store._conn.execute(
+                    "INSERT INTO pipeline(repo, number, stage, updated_at, fix_rounds)"
+                    " VALUES(?, ?, ?, ?, ?)",
+                    ("app", 7, "working", 100.0, bad),
+                )
+                with self.assertRaises(board.StoreError):
+                    self.store.pipeline_get("app", 7)
+                self.store._conn.execute(
+                    "DELETE FROM pipeline WHERE repo=? AND number=?", ("app", 7)
+                )
+
+    def test_pipeline_set_rejects_bad_input(self):
+        self._seed_issue()
+        with self.assertRaises(board.StoreError):
+            self.store.pipeline_set("app", 7, "queued", now=100.0)
+        with self.assertRaises(board.StoreError):
+            self.store.pipeline_set("app", 7, "working", now=100.0, fix_rounds=-1)
+        with self.assertRaises(board.StoreError):
+            self.store.pipeline_set("app", 7, "working", now=100.0, fix_rounds=True)
+        with self.assertRaises(board.StoreError):
+            self.store.pipeline_set("app", 7, "working", now="not-a-time")
 
 
 if __name__ == "__main__":

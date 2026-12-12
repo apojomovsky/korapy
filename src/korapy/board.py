@@ -295,10 +295,11 @@ _BOARD_MISSING_DDL = """
 #: The loop-owned pipeline stage per ticket (docs/22, section 1):
 #: `stage` is one of `pipeline.STAGES`, `updated_at` the last stage
 #: move in epoch seconds, `fix_rounds` the resumes spent against the
-#: current review head. One row per ticket with a stage; unclaimed
-#: tickets carry no row (null stage), and claiming sets `working`.
-#: Created by a fresh database and by the v8 to v9 migration alike:
-#: one definition.
+#: current review head. One row per ticket with a stage; tickets
+#: never claimed carry no row (null stage), and claiming sets
+#: `working`. A release keeps the row so `fix_rounds` survives a
+#: reclaim. Created by a fresh database and by the v8 to v9
+#: migration alike: one definition.
 _PIPELINE_DDL = """
     CREATE TABLE IF NOT EXISTS pipeline(
         repo TEXT NOT NULL, number INTEGER NOT NULL,
@@ -1403,6 +1404,8 @@ class Store:
                 "UPDATE claims SET claimed_at=? WHERE repo=? AND number=?",
                 (now, repo, number),
             )
+            if self.pipeline_get(repo, number) is None:
+                self.pipeline_set(repo, number, "working", now=now)
             return Claim(repo, number, held[0], held[1], held[2], now)
 
     def release(self, repo, number, agent, epoch, *, now):

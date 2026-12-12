@@ -122,6 +122,7 @@ def derive_event(
     design_due=False,
     limit_fired=False,
     budget_spent=False,
+    merge_refused=False,
 ):
     """Exactly one event for one row, or None for wait. Pure.
 
@@ -131,16 +132,23 @@ def derive_event(
     `needs-decision` label, the record grade, the linked-pull
     checks state, `worker_finished` a finished worker round (a
     recorded design in `needs_design`), `design_due` a design round
-    owed, and the fix-round limit or launch-path budget refusal.
-    Precedence follows section 1: merged/closed first (it releases
-    even when held), then the hold check (a held row derives no
-    event), then decision cleared, then the record grade, then the
-    checks state, then worker finished (or design due), then the
-    limit. A pending checks read derives no event. Derivation is
-    scoped to the row's stage: only events with a non-dash cell in
-    that row are derived, so an impossible event reaching `advance`
-    means a derivation bug. An unknown stage raises ValueError,
-    like `advance`.
+    owed, the fix-round limit, and the execution results
+    `budget_spent` (the launch path refusing a fix round the pass
+    just ordered) and `merge_refused` (a refused `merging` merge).
+    The last two never derive from reads: the caller hands in what
+    execution just reported, so the two halves of the shared cell
+    never race. Precedence follows section 1: merged/closed first
+    (it releases even when held), then the hold check (a held row
+    derives no event), then decision cleared, then the record
+    grade, then the checks state, then worker finished (or design
+    due), then the limit and the execution results. A pending
+    checks read derives no event only in a stage with a checks
+    cell (`verdict_ready`, `merging`); elsewhere it falls through
+    so an unrelated pending read never masks the row's own event.
+    Derivation is scoped to the row's stage: only events with a
+    non-dash cell in that row are derived, so an impossible event
+    reaching `advance` means a derivation bug. An unknown stage
+    raises ValueError, like `advance`.
     """
     if stage not in STAGES:
         raise ValueError(f"unknown pipeline stage {stage!r}")
@@ -158,7 +166,9 @@ def derive_event(
         return "checks_red"
     if _truthy(checks_green) and (stage, "checks_green") in _TRANSITIONS:
         return "checks_green"
-    if _truthy(checks_pending):
+    if _truthy(checks_pending) and (
+        (stage, "checks_red") in _TRANSITIONS or (stage, "checks_green") in _TRANSITIONS
+    ):
         return None
     if _truthy(worker_finished) and (stage, "worker_finished") in _TRANSITIONS:
         return "worker_finished"
@@ -168,4 +178,6 @@ def derive_event(
         return "limit_fired"
     if _truthy(budget_spent) and (stage, "budget_spent") in _TRANSITIONS:
         return "budget_spent"
+    if _truthy(merge_refused) and (stage, "merge_refused") in _TRANSITIONS:
+        return "merge_refused"
     return None
