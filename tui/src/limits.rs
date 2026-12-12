@@ -286,7 +286,10 @@ fn meter_readings(snapshot: &Snapshot) -> (Vec<MeterReading>, Option<f64>) {
 /// name, its sent state and the server's failure note, in render
 /// order. A provider with no usable window reading draws no meter;
 /// this row keeps it listed with its cause instead of vanishing
-/// beside the healthy meters.
+/// beside the healthy meters. A recorded failure never reads as
+/// healthy: the row drops the sent `ok` mark, and a server-marked
+/// stale reading keeps the `old data` word, so the note never
+/// passes a failed read off as fresh.
 struct ProviderNote {
     /// The cleaned provider name.
     provider: String,
@@ -294,6 +297,10 @@ struct ProviderNote {
     state: Option<String>,
     /// The cleaned failure note.
     text: String,
+    /// Whether the server marks the reading stale.
+    stale: bool,
+    /// Whether the server records a failed read.
+    failed: bool,
 }
 
 /// The failure-note rows in render order: one per provider with no
@@ -320,6 +327,8 @@ fn provider_notes(snapshot: &Snapshot) -> Vec<ProviderNote> {
                 provider.stale_reason.as_deref(),
                 provider.error.as_deref(),
             )),
+            stale: provider.stale == Some(true),
+            failed: provider.read_failed == Some(true),
         });
     }
     notes
@@ -454,18 +463,36 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
     }
     // A provider with no usable window draws no meter: its row
     // names the state mark beside the server's failure note, toned
-    // only by the sent state like the meter rows.
+    // only by the sent state like the meter rows. A recorded
+    // failure drops the mark and the tone: a failed read never
+    // reads as healthy, even when the sent state is `ok`. A
+    // server-marked stale reading keeps the `old data` word, like
+    // the meter rows.
     for note in &notes {
-        let name = name_cell(meter_mark(note.state.as_deref()), &note.provider, ascii);
-        let tone = match meter_tone(note.state.as_deref()) {
-            Some("ok") => Tone::Ok,
-            Some("low") => Tone::Warn,
-            Some("exhausted") => Tone::Err,
-            _ => Tone::Text,
+        let mark = if note.failed {
+            ""
+        } else {
+            meter_mark(note.state.as_deref())
         };
+        let name = name_cell(mark, &note.provider, ascii);
+        let tone = if note.failed {
+            Tone::Text
+        } else {
+            match meter_tone(note.state.as_deref()) {
+                Some("ok") => Tone::Ok,
+                Some("low") => Tone::Warn,
+                Some("exhausted") => Tone::Err,
+                _ => Tone::Text,
+            }
+        };
+        let mut reading = vec![CellSeg::plain(note.text.clone(), Tone::Text)];
+        if note.stale {
+            reading.push(CellSeg::plain(", ".to_string(), Tone::Text));
+            reading.push(CellSeg::plain(words::OLD_DATA.to_string(), Tone::Err));
+        }
         rows.push(LimitRow {
             name,
-            reading: vec![CellSeg::plain(note.text.clone(), Tone::Text)],
+            reading,
             note: String::new(),
             note_tone: Tone::Dim,
             span: LimitSpan::Cells,
@@ -956,6 +983,60 @@ mod t4_tests {
                 && provided[1].reading_text().contains("reader failed")
                 && provided[1].reading_text().contains("boom"),
             "the failed provider names its cause, got {rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_read_never_reads_as_healthy() {
+        // A failed reader with a sent state of `ok` draws no check:
+        // a failed read never reads as healthy, even when the
+        // server still sends the pre-failure state beside it.
+        let mut value = fixture_value();
+        value["quota"]["providers"]["provider-a"]["windows"] = serde_json::json!(null);
+        value["quota"]["providers"]["provider-a"]["state"] = serde_json::json!("ok");
+        value["quota"]["providers"]["provider-a"]["stale"] = serde_json::json!(true);
+        value["quota"]["providers"]["provider-a"]["stale_reason"] =
+            serde_json::json!("reader failed");
+        value["quota"]["providers"]["provider-a"]["error"] = serde_json::json!("boom");
+        value["quota"]["providers"]["provider-a"]["read_failed"] = serde_json::json!(true);
+        let doc: Snapshot = serde_json::from_value(value).expect("failed read parses");
+        let rows = table_rows(&doc, false, false);
+        let note = rows
+            .iter()
+            .find(|row| row.name.contains("provider-a"))
+            .expect("the failed provider keeps a row");
+        assert_eq!(
+            note.name, "  provider-a",
+            "no check beside a failed read, got {rows:?}"
+        );
+        assert_eq!(
+            note.tone,
+            crate::theme::Tone::Text,
+            "no healthy tone beside a failed read, got {rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_note_marks_the_reading_as_old_data() {
+        // The failure note keeps the server's stale word: a
+        // stale-marked failed read names `old data`, so a failed
+        // row never passes itself off as fresh.
+        let mut value = fixture_value();
+        value["quota"]["providers"]["provider-a"]["windows"] = serde_json::json!(null);
+        value["quota"]["providers"]["provider-a"]["stale"] = serde_json::json!(true);
+        value["quota"]["providers"]["provider-a"]["stale_reason"] =
+            serde_json::json!("reader failed");
+        value["quota"]["providers"]["provider-a"]["error"] = serde_json::json!("boom");
+        value["quota"]["providers"]["provider-a"]["read_failed"] = serde_json::json!(true);
+        let doc: Snapshot = serde_json::from_value(value).expect("failed read parses");
+        let rows = table_rows(&doc, false, false);
+        let note = rows
+            .iter()
+            .find(|row| row.name.contains("provider-a"))
+            .expect("the failed provider keeps a row");
+        assert!(
+            note.reading_text().contains(words::OLD_DATA),
+            "the stale failure names old data, got {note:?}"
         );
     }
 

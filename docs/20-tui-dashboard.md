@@ -711,8 +711,11 @@ The never-derive rule, enforced there:
   the provider draws no meter but keeps a failure-note row
   naming the stale reason and the recorded error, while the
   rest of the snapshot still decodes and the Limits card
-  carries the server's note. A null `windows` is a failed
-  reading, never an unreachable server (section 2.4).
+  carries the server's note. A failed read never reads as
+  healthy: the note row drops the sent `ok` mark, and a
+  server-marked stale failure keeps the `old data` word. A
+  null `windows` is a failed reading, never an unreachable
+  server (section 2.4).
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
   (schema version 14 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
