@@ -2644,6 +2644,36 @@ class EnvRefusalTest(OpsCase):
         self.assertEqual(self.system.started, [])
 
 
+class MissingRuntimeBinaryTest(OpsCase):
+    """A runtime binary missing everywhere is a configuration error, not a traceback.
+
+    A unit inherits the user manager's thin PATH, so `binary()` looks
+    next to the running korapy executable before failing; when that
+    misses too, the launch refuses with the bare executable name
+    (exit 4) and starts nothing.
+    """
+
+    def test_a_missing_binary_refuses_the_launch(self):
+        class MissingAdapter(FakeAdapter):
+            def argv(self, *args, **kwargs):
+                raise FileNotFoundError("muse not found on PATH")
+
+        with mock.patch.object(runtimes, "get", return_value=MissingAdapter()):
+            with self.assertRaisesRegex(launch.LaunchError, "muse not found on PATH") as ctx:
+                launch.launch(
+                    self.target("lib"),
+                    5,
+                    "do the thing",
+                    title="feat: add the thing",
+                    list_fn=self.system.list_fn,
+                    run=self.system.run,
+                    usage=roomy,
+                    host_ledger_fn=self.system.host_ledger_fn,
+                )
+        self.assertEqual(ctx.exception.exit_code, 4)
+        self.assertEqual(self.system.started, [])
+
+
 class MuseReviewerLaunchTest(OpsCase):
     """A reviewer muse launch carries `--disable-write`; a worker's does not."""
 

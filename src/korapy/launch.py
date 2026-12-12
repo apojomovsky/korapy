@@ -1310,7 +1310,7 @@ def launch(
                     unit,
                     extra={**push_extra, **scratch_extra, **_marker_extra(tgt, number, started_by)},
                 )
-            except ValueError as err:
+            except (ValueError, FileNotFoundError) as err:
                 raise LaunchError(str(err)) from None
             argv = units.unit_argv(
                 unit,

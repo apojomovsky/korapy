@@ -39,6 +39,7 @@ class Window(NamedTuple):
 ```
 
 - `read` fetches current usage. It may raise `ReaderError`; the ledger records the failure, never a guess.
+- A failure note keeps the exception class and a short safe detail: raise `ReaderError(accounts.error_note(what, err)) from err`, where `what` names the attempt (for example `muse usage did not run: TimeoutExpired after 30 s`). The detail never carries environment values of 8 or more characters (shorter ones stay so ordinary words survive), paths under a home directory (they read as `~`, for the process account and every other local account), or tokens, and distinct causes never share one constant message: a missing binary, a timeout and a refusal must read distinctly, so a failure inside a service process names itself instead of hiding why.
 - `parse_limit_error` turns a session's error text into "blocked until T", or `None` when the text is not this provider's rate-limit message. That is how a session tail posts a reactive mark without korapy knowing any provider's wording.
 - Readers get their credentials at call time and never return them. korapy logs usage numbers only.
 - Tests inject fake readers. korapy ships none for a real provider.
@@ -106,6 +107,20 @@ at all. A stale reading keeps the admission behavior it always had
 Every view names each reading's age and, when it is stale, why:
 `never ran`, `reader failed`, or `too old`. `korapy quota`, the
 snapshot (text and dashboard), and the doctor all show them.
+
+When a reader fails inside the service but the same command
+succeeds in a shell with the same environment and working
+directory, the difference is below korapy's seam: the verb and the
+pass both run `reader.read` in-process with the ambient
+environment and working directory, no timeout, and no stdio
+redirection, one provider at a time under the ledger lock. What a
+shell still changes is the standard streams and the terminal: a
+service typically lends no tty and a closed or null stdin. A
+reader that spawns a helper must therefore hand it explicit
+streams (never an inherited stdin) and name its own deadline, and
+must raise its failure through `accounts.error_note`, so the
+stored note names the exception class and the cause instead of
+one constant message.
 
 ## Not in this step
 

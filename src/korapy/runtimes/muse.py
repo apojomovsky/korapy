@@ -17,15 +17,12 @@ import glob
 import json
 import os
 import re
-import shutil
 from uuid import uuid4
 
 from korapy import paths
-from korapy.runtimes import DEFAULT_MAX_TIME, check_prompt
+from korapy.runtimes import DEFAULT_MAX_TIME, check_prompt, resolve_binary
 
 NAME = "muse"
-#: Where muse installs for a user, when PATH does not have it.
-FALLBACK = "~/.local/bin/muse"
 #: Prefix of the versioned binaries the `muse` launcher installs beside
 #: itself (`muse-bin-<version>`). `coord` reuses this to recognize a
 #: coordinator running under one.
@@ -54,8 +51,12 @@ SESSION_FILE = "session.jsonl"
 
 @functools.cache
 def binary():
-    """The muse binary: on PATH, else the usual install location. Found once."""
-    return shutil.which("muse") or os.path.expanduser(FALLBACK)
+    """The muse binary: PATH, else beside the running korapy, else home. Found once.
+
+    Missing everywhere raises `FileNotFoundError` naming the bare
+    name; the launch turns it into a configuration error.
+    """
+    return resolve_binary(NAME)
 
 
 def new_session_id():

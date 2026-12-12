@@ -7,6 +7,7 @@ no real reader and no network.
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -151,6 +152,21 @@ class SnapshotView(unittest.TestCase):
         self.assertEqual(entry["state"], "unknown")
         self.assertEqual(entry["error"], "boom")
         self.assertIsNone(entry["windows"])
+
+    def test_a_recorded_failure_keeps_the_stable_decodable_shape(self):
+        seen = quota_ledger.record_failure(ledger(), "provider-a", "boom", T0)
+        entry = self.view(("provider-a",), seen)["providers"]["provider-a"]
+        self.assertEqual(
+            set(entry),
+            {"state", "windows", "read_at", "stale", "stale_reason", "mark", "reader", "error"},
+        )
+        self.assertIsNone(entry["windows"])
+        self.assertIsNone(entry["mark"])
+        self.assertTrue(entry["stale"])
+        self.assertEqual(entry["stale_reason"], "reader failed")
+        self.assertEqual(entry["read_at"], T0)
+        self.assertEqual(entry["error"], "boom")
+        json.dumps(entry)
 
     def test_the_json_keys_are_stable(self):
         view = self.view(("provider-a",), ledger())
@@ -742,6 +758,135 @@ class TailHook(OpsCase):
             text = launch._tail_text("ignored")
         self.assertEqual(text, "LIMIT provider-a 429\n")
         self.assertEqual(handle.seeks[-1], 0)
+
+
+class HelperShapedReader:
+    """A reader shaped like the muse quota reader: an injected `run` seam.
+
+    Failures wrap with the shared note helper, so a missing binary, a
+    timeout and an OS error record distinct notes instead of one
+    constant message (ticket 2186).
+    """
+
+    def __init__(self, run):
+        self._run = run
+
+    def read(self, now):
+        try:
+            return self._run(now)
+        except Exception as err:
+            raise accounts.ReaderError(accounts.error_note("muse usage did not run", err)) from err
+
+    def parse_limit_error(self, text, now):
+        return None
+
+
+class ReaderFailureNotes(unittest.TestCase):
+    def test_distinct_subprocess_failures_record_distinct_notes(self):
+        def missing(now):
+            raise FileNotFoundError("muse")
+
+        def slow(now):
+            raise subprocess.TimeoutExpired(["muse", "usage", "--json"], 30)
+
+        def denied(now):
+            raise OSError("muse")
+
+        readers = {
+            "provider-a": HelperShapedReader(missing),
+            "provider-b": HelperShapedReader(slow),
+            "provider-c": HelperShapedReader(denied),
+        }
+        fresh, results = quotacli.refresh(
+            pool("provider-a", "provider-b", "provider-c"),
+            ledger(),
+            T0,
+            load_reader=loader(readers),
+        )
+        self.assertEqual(
+            {name for name, (ok, _) in results.items()}, {"provider-a", "provider-b", "provider-c"}
+        )
+        self.assertTrue(all(not ok for _, (ok, _) in results.items()))
+        notes = [results[name][1] for name in sorted(results)]
+        self.assertEqual(len(set(notes)), 3)
+        for note in notes:
+            self.assertTrue(note.strip())
+        stored = [fresh["readings"][name]["error"] for name in sorted(fresh["readings"])]
+        self.assertEqual(stored, notes)
+        self.assertNotIn("windows", fresh["readings"]["provider-a"])
+
+    def test_a_blank_reader_message_records_its_class(self):
+        class BlankReader:
+            def read(self, now):
+                raise accounts.ReaderError("")
+
+            def parse_limit_error(self, text, now):
+                return None
+
+        fresh, results = quotacli.refresh(
+            pool("provider-a"), ledger(), T0, load_reader=loader({"provider-a": BlankReader()})
+        )
+        self.assertEqual(results, {"provider-a": (False, "ReaderError")})
+        self.assertEqual(fresh["readings"]["provider-a"]["error"], "ReaderError")
+
+
+class ReadRunsInProcess(unittest.TestCase):
+    def test_a_read_sees_the_ambient_workdir_and_environment(self):
+        """`refresh` runs the reader in-process with ambient state.
+
+        Both the verb and the dispatch pass call `reader.read` with
+        the ambient working directory and environment, no timeout and
+        no stdio redirection, so a service run and a shell run reach
+        the reader identically: a failure under one but not the other
+        with the same env and directory points below this seam (the
+        reader's own subprocess streams or deadline), never here.
+        """
+        seen = {}
+
+        class AmbientReader:
+            def read(self, now):
+                seen["cwd"] = os.getcwd()
+                seen["sentinel"] = os.environ.get("KORAPY_TEST_AMBIENT_SENTINEL")
+                return accounts.Reading(
+                    windows={"weekly": accounts.Window(used_pct=10.0, resets_at=None)}
+                )
+
+            def parse_limit_error(self, text, now):
+                return None
+
+        with mock.patch.dict(
+            os.environ, {"KORAPY_TEST_AMBIENT_SENTINEL": "korapy-ambient-sentinel"}
+        ):
+            _, results = quotacli.refresh(
+                pool("provider-a"),
+                ledger(),
+                T0,
+                load_reader=loader({"provider-a": AmbientReader()}),
+            )
+        self.assertEqual(results, {"provider-a": (True, None)})
+        self.assertEqual(seen["cwd"], os.getcwd())
+        self.assertEqual(seen["sentinel"], "korapy-ambient-sentinel")
+
+
+class FailureShape(unittest.TestCase):
+    def test_a_recorded_failure_shape_is_stable(self):
+        seen = quota_ledger.record_failure(ledger(), "provider-a", "boom", T0 - 60)
+        entry = quotacli.snapshot(pool("provider-a"), seen, T0, low_pct=90)["providers"][
+            "provider-a"
+        ]
+        self.assertEqual(
+            entry,
+            {
+                "state": "unknown",
+                "windows": None,
+                "read_at": T0 - 60,
+                "stale": True,
+                "stale_reason": "reader failed",
+                "mark": None,
+                "reader": "fake:provider-a",
+                "error": "boom",
+            },
+        )
 
 
 if __name__ == "__main__":

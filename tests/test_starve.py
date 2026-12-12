@@ -1277,7 +1277,7 @@ class FailureUnitTest(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="korapy-fail-home-")
         env = {"XDG_CONFIG_HOME": os.path.join(tmp, "config")}
         text = drive.fail_service_text()
-        service_path, timer_path = drive.install_timer(
+        service_path, timer_path, _ = drive.install_timer(
             env=env,
             run=lambda argv, timeout: subprocess.CompletedProcess(argv, 0, "", ""),
         )

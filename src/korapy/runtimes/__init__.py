@@ -11,12 +11,18 @@ writes a user's home config (`~/.omp/`, `~/.config/muse/`); it reads the
 muse session logs under `~/.local/share/muse/sessions/`; each launch gets
 a full per-launch overlay instead.
 
-Binaries: each adapter resolves its binary once per process, from PATH, and
-falls back to its usual install location under the home directory when PATH
-has none.
+Binaries: each adapter resolves its binary once per process, from PATH,
+else beside the running korapy executable, else its usual install
+location under the home directory when that exists. A unit inherits
+the user manager's thin PATH (no per-user bin dir), so the middle
+step is what keeps a unit working where a shell works. A binary
+missing everywhere raises `FileNotFoundError` naming the bare
+executable only, never a path.
 """
 
 import os
+import shutil
+import sys
 from typing import Protocol
 
 from korapy import paths
@@ -56,6 +62,51 @@ def check_prompt(prompt):
     if isinstance(prompt, str) and prompt.startswith("-"):
         raise ValueError("a prompt must not start with '-': a runtime reads it as a flag")
     return prompt
+
+
+def korapy_bindir() -> str | None:
+    """Directory of the running korapy executable, or None when it cannot be told.
+
+    The unit starts korapy by an absolute path, so `sys.argv[0]` names
+    its directory; a bare name resolves through PATH, and anything
+    else reads as unknown instead of guessed. Best effort: a caller
+    that already knows the directory passes it as `extra_dir`.
+    """
+    argv0 = sys.argv[0] if sys.argv else ""
+    if not argv0:
+        return None
+    if os.path.dirname(argv0):
+        return os.path.dirname(os.path.abspath(argv0))
+    found = shutil.which(argv0)
+    return os.path.dirname(found) if found else None
+
+
+def resolve_binary(name, *, extra_dir=None) -> str:
+    """The executable for runtime `name`: PATH, then beside korapy, then home.
+
+    `shutil.which` wins first, so a shell PATH and a fixed unit PATH
+    agree. When the bare name is not on PATH, the next place is the
+    korapy executable's own directory (`extra_dir`, defaulting to the
+    running executable through `korapy_bindir`), so a unit with a thin
+    PATH still works where korapy and the runtime share an install
+    dir; then the usual per-user install location. A candidate counts
+    only when it is an executable file. Everything missing raises
+    `FileNotFoundError` naming the bare executable only: the note is
+    safe to serve, with no environment value or home path in it.
+    """
+    found = shutil.which(name)
+    if found:
+        return found
+    if extra_dir is None:
+        extra_dir = korapy_bindir()
+    candidates = []
+    if extra_dir:
+        candidates.append(os.path.join(extra_dir, name))
+    candidates.append(os.path.expanduser(os.path.join("~", ".local", "bin", name)))
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError(f"{name} not found on PATH")
 
 
 class Runtime(Protocol):

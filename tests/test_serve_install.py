@@ -84,6 +84,11 @@ class UnitText(unittest.TestCase):
         text = serve.serve_unit_text("127.0.0.1", 8420, korapy_bin="/opt/fleet/bin/korapy")
         self.assertIn("ExecStart=/opt/fleet/bin/korapy serve", text)
 
+    def test_the_unit_path_follows_an_explicit_binary(self):
+        text = serve.serve_unit_text("127.0.0.1", 8420, korapy_bin="/opt/fleet/bin/korapy")
+        self.assertIn("Environment=PATH=/opt/fleet/bin:", text)
+        self.assertNotIn("%h", text)
+
     def test_a_non_loopback_bind_is_refused_like_serve_refuses_it(self):
         for bind in ("0.0.0.0", "::", "192.0.2.1"):
             with self.subTest(bind=bind):

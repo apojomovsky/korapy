@@ -11,8 +11,10 @@ through these readers.
 
 import contextlib
 import importlib
+import math
 import os
 import re
+import subprocess
 import sys
 import tomllib
 from collections.abc import Mapping
@@ -63,6 +65,114 @@ class Reader(Protocol):
     def parse_limit_error(self, text: str, now: float) -> float | None:
         """Epoch the text blocks this provider until, or None when it is not a limit error."""
         ...
+
+
+#: Cap for the detail part of a reader failure note: the note stays one short line.
+ERROR_NOTE_LIMIT = 200
+
+#: Environment values shorter than this stay in failure notes: redacting
+#: every short value would mangle ordinary words. Readers must still keep
+#: tokens out of their messages; the scrub below is a backstop, not a detector.
+ERROR_NOTE_MIN_SECRET = 8
+
+
+def _local_homes() -> list:
+    """Home directories of the process account and every other local one.
+
+    A reader error may name another account's path while the API runs
+    as someone else, so the scrub hides those too. [] when the account
+    database is unreadable: the note then hides only the process home.
+    """
+    try:
+        import pwd
+
+        homes: list = [entry.pw_dir for entry in pwd.getpwall()]
+    except Exception:
+        return []
+    return [home for home in homes if isinstance(home, str)]
+
+
+def scrub_note(text: str) -> str:
+    """`text` with home directories and long environment values hidden.
+
+    The home directory of the process account and of every other local
+    account reads as `~`, each current environment value of at least
+    `ERROR_NOTE_MIN_SECRET` characters as `<redacted>`. Best effort:
+    values the process never saw cannot leak through it, and shorter
+    values stay so ordinary words survive.
+    """
+    homes = {os.path.expanduser("~")}
+    homes.update(_local_homes())
+    for home in sorted(homes, key=len, reverse=True):
+        if len(home) > 1 and home != "~" and home in text:
+            text = text.replace(home, "~")
+    for value in sorted(set(os.environ.values()), key=len, reverse=True):
+        if len(value) >= ERROR_NOTE_MIN_SECRET and value in text:
+            text = text.replace(value, "<redacted>")
+    return text
+
+
+#: The spelling this helper had before it went public; both names are
+#: the same object, so ledger storage and reader notes share one scrub.
+_scrub_note = scrub_note
+
+
+def note_detail(exc: BaseException) -> str:
+    """The short safe detail for `exc`: a deadline, a message, or a missing path.
+
+    A timeout names its deadline instead of quoting the command, whose
+    arguments may carry paths or tokens. An OS error keeps its message
+    and, when the message does not already name it, the missing path.
+    Anything else keeps its first line. Callers scrub and cap the result.
+    """
+    if isinstance(exc, subprocess.TimeoutExpired):
+        timeout = getattr(exc, "timeout", None)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            return ""
+        if not math.isfinite(timeout):
+            return ""
+        return f"after {timeout:g} s"
+    if isinstance(exc, OSError):
+        base = (str(exc).splitlines() or [""])[0]
+        filename = exc.filename
+        if isinstance(filename, str) and filename and filename not in str(exc):
+            base = f"{base}: {filename}" if base else filename
+        return base
+    return (str(exc).splitlines() or [""])[0]
+
+
+#: The spelling this helper had before it went public; ledger storage
+#: and reader notes share one detail shaper, so timeouts never quote
+#: the command whose arguments may carry tokens.
+_note_detail = note_detail
+
+
+def error_note(what: object, exc: BaseException) -> str:
+    """One-line failure note for a reader to raise with.
+
+    `what` names the attempt ("muse usage did not run"); the note keeps
+    the exception class (`TimeoutExpired`, `FileNotFoundError`) and a
+    short safe detail, so a missing binary, a timeout and a refusal
+    never read the same. The detail never carries environment values of
+    `ERROR_NOTE_MIN_SECRET` or more characters (shorter ones stay so
+    ordinary words survive), home directory paths (they read as `~`),
+    or more than one line. Readers must still never interpolate
+    tokens. A blank message still names the class, so the ledger never
+    stores a blank note that reads as no cause. Total: never raises.
+    Raise as `ReaderError(error_note(what, err)) from err`.
+    """
+    cls = type(exc).__name__
+    try:
+        prefix = " ".join(str(what).split())
+        detail = note_detail(exc)
+        detail = scrub_note(" ".join(str(detail).split()))[:ERROR_NOTE_LIMIT]
+        prefix = scrub_note(prefix)
+    except Exception:
+        prefix, detail = "", ""
+    note = f"{prefix}: {cls}" if prefix else cls
+    if detail:
+        note += f" {detail}"
+    return note
 
 
 @dataclass(frozen=True)
