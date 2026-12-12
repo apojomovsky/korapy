@@ -1,25 +1,25 @@
 host-1  data as of 22:43:56, 3 s ago
 ◆ The verdict is unavailable.
 pipeline: not reported
+┌─ Running now (1) ─────┬──────────┬───────────────────────────────────────────────────────────────────────────┬───────┐
+│ STATUS    │ REF       │ ROLE     │ DOING                                                                     │   AGE │
+├───────────┴───────────┴──────────┴───────────────────────────────────────────────────────────────────────────┴───────┤
+│ ● running   repo-a#42   reviewer   reviewing the dashboard patch                                                  6m │
+└─ ○ 1 ended, za to unfold  +1 more ───────────────────────────────────────────────────────────────────────────────────┘
 ┌─ Needs you (1) ─┬────────────┬───────────────────────────────────────────────┬───────┬───────────────────────────────┐
 │ KIND            │ REF        │ TITLE                                         │   AGE │ NEXT STEP                     │
 ├─────────────────┴────────────┴───────────────────────────────────────────────┴───────┴───────────────────────────────┤
-│ ◆ running         repo-a#42    Review the dashboard patch                         1h   do line                       │
-│ why why line  do do line                                                                                             │
-├─ Running now (1) ─────┬──────────┬─────────────────────┬───────┬─ Limits ─────┬───────────────────────────┬──────────┤
-│ STATUS    │ REF       │ ROLE     │ DOING               │   AGE │ NAME         │ READING                   │ NOTE     │
-├───────────┴───────────┴──────────┴─────────────────────┴───────┼──────────────┴───────────────────────────┴──────────┤
-│ ● running ┏ ● running repo-a#42  Summary [Log] Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓           │
-│           ┃Review the dashboard patch (repo-a#42)                                                        ┃           │
-│           ┃project proj-a round 2 pull 91 filed ? ago                                                    ┃           │
-│           ┃data as of 3 s ago                                                                            ┃           │
-└─ ○ 1 ended┃Now: Code review, waiting for review                                                          ┃───────────┘
-            ┃loading timeline…                                                                             ┃
-            ┃STATE     STEP              WHEN      FOR  DETAIL                                             ┃
-            ┃? unknown Filed             ?         ?    filed time not recorded                            ┃
-            ┃✓ done    Ready             ?         ?    no wait                                            ┃
-            ┃✓ done    Taken by a worker ~21:20:36 1h23 started by loop                                    ┃
-            ┃✓ done    Worker running    ~21:20:36 ?    worker ended (waiting on checks), started by loop  ┃
+│ ◆ running ┏ ● running repo-a#42  Summary [Log] Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓           │
+│ why why li┃Review the dashboard patch (repo-a#42)                                                        ┃           │
+└───────────┃project proj-a round 2 pull 91 filed ? ago                                                    ┃───────────┘
+┌─ Limits ──┃data as of 3 s ago                                                                            ┃┬──────────┐
+│ NAME      ┃Now: Code review, waiting for review                                                          ┃│ NOTE     │
+├───────────┃loading timeline…                                                                             ┃┴──────────┤
+│   provider┃STATE     STEP              WHEN      FOR  DETAIL                                             ┃           │
+│   github  ┃? unknown Filed             ?         ?    filed time not recorded                            ┃           │
+│   slots   ┃✓ done    Ready             ?         ?    no wait                                            ┃           │
+│   disk    ┃✓ done    Taken by a worker ~21:20:36 1h23 started by loop                                    ┃           │
+└───────────┃✓ done    Worker running    ~21:20:36 ?    worker ended (waiting on checks), started by loop  ┃───────────┘
             ┃✓ done    Pull request      ?         ?    pull 91                                            ┃
             ┃● now     Code review       ?         ?    waiting for review                                 ┃
             ┃✓ done    Fix rounds        ?         ?    round 2                                            ┃

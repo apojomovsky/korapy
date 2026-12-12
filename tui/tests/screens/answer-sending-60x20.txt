@@ -6,11 +6,11 @@ p┃Project: proj-a                                         ┃…
 │┃Label: needs-decision                                   ┃│
 ├┃                                                        ┃┤
 │┃An Options block asks for a decision: 3 options, one    ┃│
-│┃↓ 1 more lines                                          ┃│
-└┃1) cache on disk                                        ┃┘
-┌┃2) cache in memory ★ recommended                        ┃┐
-│┃3) no cache                                             ┃│
-├┃d) Discuss it                                           ┃┤
+└┃↓ 1 more lines                                          ┃┘
+┌┃1) cache on disk                                        ┃┐
+│┃2) cache in memory ★ recommended                        ┃│
+├┃3) no cache                                             ┃┤
+│┃d) Discuss it                                           ┃│
 │┃o) My own answer                                        ┃│
 └┃a coordinator reads it                                  ┃┘
 ┌┃sending...                                              ┃┐

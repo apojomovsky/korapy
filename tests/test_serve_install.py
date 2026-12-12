@@ -298,6 +298,40 @@ class UninstallServeUnit(unittest.TestCase):
             ["systemctl", "--user", "disable", "--now", serve.SERVE_UNIT_NAME],
         )
 
+    def test_a_disable_failure_with_a_concurrently_removed_unit_reports_false(self):
+        def failing_with(path, stderr):
+            def failing(argv, timeout):
+                os.unlink(path)
+                return proc("", stderr, 1)
+
+            return failing
+
+        def failing_raise(path):
+            def failing(argv, timeout):
+                os.unlink(path)
+                raise OSError("no manager on this host")
+
+            return failing
+
+        for label, make_failing in (
+            ("serve-error", lambda path: failing_with(path, "boom")),
+            (
+                "unreachable-bus",
+                lambda path: failing_with(path, "Failed to connect to bus: refused."),
+            ),
+            ("unreachable-raise", failing_raise),
+        ):
+            with self.subTest(label=label):
+                env = home_env()
+
+                def run(argv, timeout):
+                    return proc("")
+
+                serve.install_serve_unit(env=env, run=run, bind="127.0.0.1", port=8420)
+                failing = make_failing(serve.serve_unit_path(env))
+
+                self.assertFalse(serve.uninstall_serve_unit(run=failing, env=env))
+
     def test_uninstall_disables_stops_removes_and_reloads(self):
         env = home_env()
 

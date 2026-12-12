@@ -1,25 +1,25 @@
 host-1  data as of 22:43:56, 3 s ago
 ◆ The verdict is unavailable.
 pipeline: not reported
+┌─ Running now (0) ─────┬──────────┬───────────────────────────────────────────────────────────────────────────┬───────┐
+│ STATUS    │ REF       │ ROLE     │ DOING                                                                     │   AGE │
+├───────────┴───────────┴──────────┴───────────────────────────────────────────────────────────────────────────┴───────┤
+│ Next starts                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌─ Needs you (1) ─┬────────────┬───────────────────────────────────────────────┬───────┬───────────────────────────────┐
 │ KIND            │ REF        │ TITLE                                         │   AGE │ NEXT STEP                     │
 ├─────────────────┴────────────┴───────────────────────────────────────────────┴───────┴───────────────────────────────┤
-│ ▲ Stuck           repo-a#43    Wait on the review round                          25h   do line                       │
-│ why why line  do do line                                                                                             │
-├─ Running now (0) ─────┬──────────┬─────────────────────┬───────┬─ Limits ─────┬───────────────────────────┬──────────┤
-│ STATUS    │ REF       │ ROLE     │ DOING               │   AGE │ NAME         │ READING                   │ NOTE     │
-├───────────┴───────────┴──────────┴─────────────────────┴───────┼──────────────┴───────────────────────────┴──────────┤
-│ Next start┏ ▲ Stuck repo-a#43  Summary [Log] Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓           │
-│           ┃Wait on the review round (repo-a#43)                                                          ┃           │
-│           ┃project proj-a round 1 pull ? filed ? ago                                                     ┃           │
-│           ┃data as of 3 s ago                                                                            ┃           │
-└───────────┃Now waiting: Ready, waiting: default branch red                                               ┃───────────┘
-            ┃loading timeline…                                                                             ┃
-            ┃STATE     STEP              WHEN FOR DETAIL                                                   ┃
-            ┃? unknown Filed             ?    ?   filed time not recorded                                  ┃
-            ┃▲ waiting Ready             ?    ?   waiting: default branch red                              ┃
-            ┃○ next    Taken by a worker ?    ?   no worker yet                                            ┃
-            ┃○ next    Worker running    ?    ?   no worker yet                                            ┃
+│ ▲ Stuck   ┏ ▲ Stuck repo-a#43  Summary [Log] Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓           │
+│ why why li┃Wait on the review round (repo-a#43)                                                          ┃           │
+└───────────┃project proj-a round 1 pull ? filed ? ago                                                     ┃───────────┘
+┌─ Limits ──┃data as of 3 s ago                                                                            ┃┬──────────┐
+│ NAME      ┃Now waiting: Ready, waiting: default branch red                                               ┃│ NOTE     │
+├───────────┃loading timeline…                                                                             ┃┴──────────┤
+│   provider┃STATE     STEP              WHEN FOR DETAIL                                                   ┃           │
+│   github  ┃? unknown Filed             ?    ?   filed time not recorded                                  ┃           │
+│   slots   ┃▲ waiting Ready             ?    ?   waiting: default branch red                              ┃           │
+│   disk    ┃○ next    Taken by a worker ?    ?   no worker yet                                            ┃           │
+└───────────┃○ next    Worker running    ?    ?   no worker yet                                            ┃───────────┘
             ┃○ next    Pull request      ?    ?   no pull yet                                              ┃
             ┃? unknown Code review       ?    ?   no review yet                                            ┃
             ┃? unknown Fix rounds        ?    ?   no fix rounds yet                                        ┃

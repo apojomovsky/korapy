@@ -1,16 +1,17 @@
 //! Ledger: the ruled Home tables on the table helper.
 //!
-//! Home is built on `crate::table`: the Needs-you ledger
-//! table, the Running-now and Limits tables sharing one border row,
-//! the verdict and chip lines and the pipeline strip above, and the
-//! fixed why/do detail line at the foot of the focused table. This
-//! module is the pure row layer: column specs sized by
-//! `table::fit_columns`, cell builders over the typed snapshot, the
-//! pipeline strip, and the detail lines. `home` owns the frame
-//! assembly (windowing, focus, borders) and the draw path styles the
-//! lines returned here. Every cell formats only what the server
-//! sent, cleaned through `render::clean`; every screen word comes
-//! from `words`, and no banned word reaches a line.
+//! Home is built on `crate::table`: the Running-now ledger table
+//! on top, the Needs-you table second, the Limits table third under
+//! both (each its own full-width pane), the verdict and chip lines
+//! and the pipeline strip above, and the fixed why/do detail line
+//! at the foot of the focused table. This module is the pure row
+//! layer: column specs sized by `table::fit_columns`, cell builders
+//! over the typed snapshot, the pipeline strip, and the detail
+//! lines. `home` owns the frame assembly (windowing, focus,
+//! borders) and the draw path styles the lines returned here.
+//! Every cell formats only what the server sent, cleaned through
+//! `render::clean`; every screen word comes from `words`, and no
+//! banned word reaches a line.
 
 use crate::model::{AgentRow, DecisionOption, NeedsYouItem, Section, Snapshot};
 use crate::table::{Align, Column, Cut, Size, ToneSpan};
@@ -64,10 +65,35 @@ fn fit(headers: Vec<&'static str>, cols: Vec<Column>, outer: usize) -> Spec {
     }
 }
 
-/// The Needs-you columns for an outer table width: `KIND`, `REF`,
-/// `TITLE`, `AGE`, plus `NEXT STEP` at 120 columns. The title column
-/// keeps its width longest (highest shrink); refs drop first.
-pub fn needs_spec(outer: usize) -> Spec {
+/// The REF cap for an outer table width: at 100 columns and
+/// wider the cap is generous (38, so a full repo-name plus a
+/// four-digit ticket number prints whole); below 100 the cap is 18,
+/// so a long ref shortens with the shared marker instead of
+/// squeezing the title and age out. A cut is always marked
+/// (`…`, `~` in ASCII), never silent.
+fn ref_cap(outer: usize) -> usize {
+    if outer >= crate::layout::WIDE_TIER_MIN {
+        38
+    } else {
+        18
+    }
+}
+
+/// The REF width for the longest ref in the snapshot: the longest
+/// display width across the pane's rows, clamped between the
+/// column's base minimum and the width cap. The frame measures the
+/// snapshot's refs and passes the longest here, so the column fits
+/// the longest ref even before windowing cuts rows from view.
+fn ref_width(longest: usize, base: usize, outer: usize) -> usize {
+    longest.clamp(base, ref_cap(outer))
+}
+
+/// The Needs-you columns for an outer table width and the longest
+/// ref in the snapshot: `KIND`, `REF`, `TITLE`, `AGE`, plus `NEXT STEP` at
+/// 120 columns. REF is sized to the longest ref in the snapshot (up to the
+/// width cap); tight tables shrink TITLE first, never REF or AGE,
+/// so the ticket number survives.
+pub fn needs_spec(outer: usize, longest_ref: usize) -> Spec {
     let wide = wide_columns(outer);
     let mut headers = vec![
         words::HEAD_KIND,
@@ -81,14 +107,14 @@ pub fn needs_spec(outer: usize) -> Spec {
             size: Size::Fixed(15),
             align: Align::Left,
             cut: Cut::Right,
-            shrink: 2,
+            shrink: 1,
         },
         Column {
             header: words::HEAD_REF.to_string(),
-            size: Size::Min(10),
+            size: Size::Min(ref_width(longest_ref, 10, outer)),
             align: Align::Left,
             cut: Cut::Left,
-            shrink: 0,
+            shrink: 3,
         },
         Column {
             header: words::HEAD_TITLE.to_string(),
@@ -98,14 +124,14 @@ pub fn needs_spec(outer: usize) -> Spec {
             },
             align: Align::Left,
             cut: Cut::Right,
-            shrink: 4,
+            shrink: 0,
         },
         Column {
             header: words::HEAD_AGE.to_string(),
             size: Size::Min(5),
             align: Align::Right,
             cut: Cut::Right,
-            shrink: 1,
+            shrink: 2,
         },
     ];
     if wide {
@@ -115,18 +141,19 @@ pub fn needs_spec(outer: usize) -> Spec {
             size: Size::Flex { min: 12, weight: 1 },
             align: Align::Left,
             cut: Cut::Right,
-            shrink: 3,
+            shrink: 0,
         });
     }
     fit(headers, cols, outer)
 }
 
-/// The Running-now columns for an outer table width: `STATUS`,
-/// `REF`, `ROLE`, `AGE`, plus `DOING` at 120 columns. The doing
-/// column keeps its width longest; refs drop first. `wide` comes
-/// from the full terminal width (the pair sides alone cannot name
-/// it).
-pub fn running_spec(outer: usize, wide: bool) -> Spec {
+/// The Running-now columns for an outer table width, the wide flag
+/// and the longest ref in the snapshot: `STATUS`, `REF`, `ROLE`, `AGE`,
+/// plus `DOING` at 120 columns. REF is sized to the longest ref in
+/// the snapshot (up to the width cap); tight tables shrink DOING, then
+/// ROLE, never REF or AGE. `wide` comes from the full terminal
+/// width.
+pub fn running_spec(outer: usize, wide: bool, longest_ref: usize) -> Spec {
     let mut headers = vec![
         words::HEAD_STATUS,
         words::HEAD_REF,
@@ -143,24 +170,24 @@ pub fn running_spec(outer: usize, wide: bool) -> Spec {
         },
         Column {
             header: words::HEAD_REF.to_string(),
-            size: Size::Min(9),
+            size: Size::Min(ref_width(longest_ref, 9, outer)),
             align: Align::Left,
             cut: Cut::Left,
-            shrink: 0,
+            shrink: 4,
         },
         Column {
             header: words::HEAD_ROLE.to_string(),
             size: Size::Min(8),
             align: Align::Left,
             cut: Cut::Right,
-            shrink: 3,
+            shrink: 1,
         },
         Column {
             header: words::HEAD_AGE.to_string(),
             size: Size::Min(5),
             align: Align::Right,
             cut: Cut::Right,
-            shrink: 1,
+            shrink: 3,
         },
     ];
     if wide {
@@ -172,7 +199,7 @@ pub fn running_spec(outer: usize, wide: bool) -> Spec {
                 size: Size::Flex { min: 10, weight: 1 },
                 align: Align::Left,
                 cut: Cut::Right,
-                shrink: 4,
+                shrink: 0,
             },
         );
     }
@@ -754,10 +781,10 @@ mod tests {
 
     #[test]
     fn needs_specs_name_the_ledger_columns() {
-        let narrow = needs_spec(80);
+        let narrow = needs_spec(80, 9);
         assert_eq!(narrow.headers, vec!["KIND", "REF", "TITLE", "AGE"]);
         assert_eq!(narrow.widths.iter().sum::<usize>() + 3 * 4 + 1, 80);
-        let wide = needs_spec(120);
+        let wide = needs_spec(120, 9);
         assert_eq!(
             wide.headers,
             vec!["KIND", "REF", "TITLE", "AGE", "NEXT STEP"]
@@ -765,23 +792,64 @@ mod tests {
         assert_eq!(wide.widths.iter().sum::<usize>() + 3 * 5 + 1, 120);
     }
 
+    /// Ticket 2168: tight tables shrink TITLE first, never REF
+    /// or AGE: at an outer width below the minimums the REF
+    /// column keeps its asked width while TITLE absorbs the cut.
     #[test]
-    fn running_specs_share_one_border_row_with_limits() {
-        let left = running_spec(44, false);
-        assert_eq!(left.headers, vec!["STATUS", "REF", "ROLE", "AGE"]);
-        assert_eq!(left.widths.iter().sum::<usize>() + 3 * 4 + 1, 44);
-        let right = limits_spec(37, false);
-        assert_eq!(right.headers, vec!["NAME", "READING"]);
-        assert_eq!(right.widths.iter().sum::<usize>() + 3 * 2 + 1, 37);
-        assert_eq!(44 + 37 - 1, 80, "the pair shares one border column");
-        let wide_left = running_spec(64, true);
+    fn ticket_2168_tight_tables_shrink_title_before_ref() {
+        let needs = needs_spec(40, 10);
         assert_eq!(
-            wide_left.headers,
-            vec!["STATUS", "REF", "ROLE", "DOING", "AGE"]
+            needs.widths[1], 10,
+            "REF keeps its width, got {:?}",
+            needs.widths
         );
-        let wide_right = limits_spec(57, true);
-        assert_eq!(wide_right.headers, vec!["NAME", "READING", "NOTE"]);
-        assert_eq!(64 + 57 - 1, 120, "the pair shares one border column");
+        assert!(
+            needs.widths[2] < 8,
+            "TITLE absorbs the cut, got {:?}",
+            needs.widths
+        );
+        let running = running_spec(40, false, 9);
+        assert_eq!(
+            running.widths[1], 9,
+            "REF keeps its width, got {:?}",
+            running.widths
+        );
+    }
+
+    /// Ticket 2168: REF grows with the longest ref in the snapshot
+    /// (up to the width cap): a long ref fits at 100 columns and
+    /// wider, and shortens under the 80-column cap.
+    #[test]
+    fn ticket_2168_ref_column_fits_the_longest_ref_in_view() {
+        let long = "a-long-project-name-for-testing#1234".len();
+        let at_100 = needs_spec(100, long);
+        assert!(
+            at_100.widths[1] >= long,
+            "REF fits the longest ref at 100, got {:?}",
+            at_100.widths
+        );
+        let at_80 = needs_spec(80, long);
+        assert!(
+            at_80.widths[1] < long,
+            "REF shortens at 80, got {:?}",
+            at_80.widths
+        );
+        let running = running_spec(100, false, long);
+        assert!(
+            running.widths[1] >= long,
+            "Running REF fits the longest ref at 100, got {:?}",
+            running.widths
+        );
+    }
+
+    #[test]
+    fn running_specs_name_the_ledger_columns() {
+        let full = running_spec(80, false, 9);
+        assert_eq!(full.headers, vec!["STATUS", "REF", "ROLE", "AGE"]);
+        assert_eq!(full.widths.iter().sum::<usize>() + 3 * 4 + 1, 80);
+        let wide = running_spec(120, true, 9);
+        assert_eq!(wide.headers, vec!["STATUS", "REF", "ROLE", "DOING", "AGE"]);
+        assert_eq!(wide.widths.iter().sum::<usize>() + 3 * 5 + 1, 120);
     }
 
     #[test]
