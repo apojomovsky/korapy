@@ -76,17 +76,36 @@ ERROR_NOTE_LIMIT = 200
 ERROR_NOTE_MIN_SECRET = 8
 
 
-def _scrub_note(text: str) -> str:
-    """`text` with the home directory and long environment values hidden.
+def _local_homes() -> list:
+    """Home directories of the process account and every other local one.
 
-    Home paths read as `~`, each current environment value of at least
+    A reader error may name another account's path while the API runs
+    as someone else, so the scrub hides those too. [] when the account
+    database is unreadable: the note then hides only the process home.
+    """
+    try:
+        import pwd
+
+        homes: list = [entry.pw_dir for entry in pwd.getpwall()]
+    except Exception:
+        return []
+    return [home for home in homes if isinstance(home, str)]
+
+
+def _scrub_note(text: str) -> str:
+    """`text` with home directories and long environment values hidden.
+
+    The home directory of the process account and of every other local
+    account reads as `~`, each current environment value of at least
     `ERROR_NOTE_MIN_SECRET` characters as `<redacted>`. Best effort:
-    values the process never saw cannot leak through it, and short
+    values the process never saw cannot leak through it, and shorter
     values stay so ordinary words survive.
     """
-    home = os.path.expanduser("~")
-    if len(home) > 1 and home != "~" and home in text:
-        text = text.replace(home, "~")
+    homes = {os.path.expanduser("~")}
+    homes.update(_local_homes())
+    for home in sorted(homes, key=len, reverse=True):
+        if len(home) > 1 and home != "~" and home in text:
+            text = text.replace(home, "~")
     for value in sorted(set(os.environ.values()), key=len, reverse=True):
         if len(value) >= ERROR_NOTE_MIN_SECRET and value in text:
             text = text.replace(value, "<redacted>")
@@ -123,21 +142,22 @@ def error_note(what: object, exc: BaseException) -> str:
     `what` names the attempt ("muse usage did not run"); the note keeps
     the exception class (`TimeoutExpired`, `FileNotFoundError`) and a
     short safe detail, so a missing binary, a timeout and a refusal
-    never read the same. The detail never carries long environment
-    values, home directory paths (they read as `~`), or more than one line.
-    Readers must still never interpolate tokens. A blank message still
-    names the class, so the ledger never stores a blank note that reads
-    as no cause. Total: never raises. Raise as
-    `ReaderError(error_note(what, err)) from err`.
+    never read the same. The detail never carries environment values of
+    `ERROR_NOTE_MIN_SECRET` or more characters (shorter ones stay so
+    ordinary words survive), home directory paths (they read as `~`),
+    or more than one line. Readers must still never interpolate
+    tokens. A blank message still names the class, so the ledger never
+    stores a blank note that reads as no cause. Total: never raises.
+    Raise as `ReaderError(error_note(what, err)) from err`.
     """
-    prefix = " ".join(str(what).split())
     cls = type(exc).__name__
     try:
+        prefix = " ".join(str(what).split())
         detail = _note_detail(exc)
+        detail = _scrub_note(" ".join(str(detail).split()))[:ERROR_NOTE_LIMIT]
+        prefix = _scrub_note(prefix)
     except Exception:
-        detail = ""
-    detail = _scrub_note(" ".join(str(detail).split()))[:ERROR_NOTE_LIMIT]
-    prefix = _scrub_note(prefix)
+        prefix, detail = "", ""
     note = f"{prefix}: {cls}" if prefix else cls
     if detail:
         note += f" {detail}"

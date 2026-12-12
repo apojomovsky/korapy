@@ -622,6 +622,41 @@ class ErrorNote(unittest.TestCase):
         self.assertIn("ValueError", note)
         self.assertIn("boom", note)
 
+    def test_another_local_accounts_home_is_hidden(self):
+        other = "/accounts/svc"
+        missing = other + "/.local/bin/muse"
+        entries = [mock.Mock(pw_dir=other)]
+        with mock.patch("pwd.getpwall", return_value=entries):
+            note = accounts.error_note(
+                self.WHAT, FileNotFoundError(2, "No such file or directory", missing)
+            )
+        self.assertIn("FileNotFoundError", note)
+        self.assertNotIn(missing, note)
+        self.assertNotIn(other, note)
+        self.assertIn("~", note)
+
+    def test_an_unreadable_account_database_still_reads(self):
+        with mock.patch("pwd.getpwall", side_effect=OSError("no database")):
+            note = accounts.error_note(self.WHAT, ValueError("boom"))
+        self.assertIn("ValueError", note)
+        self.assertIn("boom", note)
+
+    def test_a_short_environment_value_stays_so_words_survive(self):
+        fragment = "korapy7"
+        self.assertLess(len(fragment), accounts.ERROR_NOTE_MIN_SECRET)
+        with mock.patch.dict(os.environ, {"KORAPY_TEST_FRAGMENT": fragment}):
+            note = accounts.error_note(self.WHAT, OSError(f"usage refused for {fragment}"))
+        self.assertIn(fragment, note)
+
+    def test_a_raising_context_still_names_its_class(self):
+        class BadStr:
+            def __str__(self):
+                raise RuntimeError("no string form")
+
+        note = accounts.error_note(BadStr(), ValueError("boom"))
+        self.assertIn("ValueError", note)
+        self.assertTrue(note.strip())
+
 
 class PublicPathHelper(unittest.TestCase):
     def test_the_reader_path_helper_has_a_public_spelling(self):
