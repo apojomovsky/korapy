@@ -1871,7 +1871,11 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
     start timeout kills a hung pass instead of freezing dispatch. The
     failure hook starts the fail unit, so a pass that exits non-zero
     for any reason but "nothing to do" is announced even when the loop
-    cannot report itself.
+    cannot report itself. The unit carries the unit binary's directory
+    on PATH: a user unit inherits the user manager's thin PATH (no
+    per-user bin dir), so without it the pass would find `korapy` but
+    no bare reader or runtime binary it spawns, while a shell on the
+    same host works.
     """
     return (
         "[Unit]\n"
@@ -1880,6 +1884,7 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"ExecStart={korapy_bin} drive\n"
+        f"{drivestate.unit_path_line(korapy_bin)}"
         f"OnFailure={FAIL_SERVICE_NAME}\n"
         f"TimeoutStartSec={SERVICE_TIMEOUT_START_SEC}\n"
     )
@@ -1971,32 +1976,51 @@ def install_timer(
 
     Writes the service, timer and failure-reporter units, reloads the
     manager, then `enable --now` the timer. Returns the (service,
-    timer) paths. Only this function writes or enables units: passes
-    never call it, and the CLI reaches it only through
-    `korapy drive install-timer`. `period` is the `OnUnitInactiveSec=`
-    gap baked into the timer unit (None keeps the shipped default);
-    the install-timer step resolves it from the `drive.period`
-    setting. A blank, control-character, or calendar-shaped period
-    raises `TimerError` before anything is written. The unit dir is
-    created through `paths.ensure_dir`, so it stays owner-only
-    whatever the umask is.
+    timer, changed) triple: `changed` tells whether any unit text
+    moved, so a reinstall over identical units skips the reload while
+    still ensuring the timer is enabled and started, and a reinstall
+    after an upgrade (for example a service unit predating the PATH
+    line) rewrites the stale unit and reports the change. Only this
+    function writes or enables units: passes never call it, and the
+    CLI reaches it only through `korapy drive install-timer`.
+    `period` is the `OnUnitInactiveSec=` gap baked into the timer unit
+    (None keeps the shipped default); the install-timer step resolves
+    it from the `drive.period` setting. A blank, control-character,
+    or calendar-shaped period raises `TimerError` before anything is
+    written. The unit dir is created through `paths.ensure_dir`, so it
+    stays owner-only whatever the umask is.
     """
     timer = timer_text(period)
+    service = service_text(korapy_bin)
+    fail = fail_service_text(korapy_bin)
     directory = timer_dir(env)
     try:
         paths.ensure_dir(directory)
     except OSError as err:
         raise TimerError(f"cannot create {directory}: {err}") from None
     service_path, timer_path = unit_paths(env)
+    fail_path = fail_unit_path(env)
+    wanted = ((service_path, service), (timer_path, timer), (fail_path, fail))
     try:
-        paths.atomic_write_text(service_path, service_text(korapy_bin))
-        paths.atomic_write_text(timer_path, timer)
-        paths.atomic_write_text(fail_unit_path(env), fail_service_text(korapy_bin))
+        current = {}
+        for path, _text in wanted:
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    current[path] = handle.read()
+            except FileNotFoundError:
+                current[path] = None
     except OSError as err:
-        raise TimerError(f"cannot write the timer units: {err}") from None
-    _timer_systemctl(["daemon-reload"], run)
+        raise TimerError(f"cannot read the timer units: {err}") from None
+    changed = any(current[path] != text for path, text in wanted)
+    if changed:
+        try:
+            for path, text in wanted:
+                paths.atomic_write_text(path, text)
+        except OSError as err:
+            raise TimerError(f"cannot write the timer units: {err}") from None
+        _timer_systemctl(["daemon-reload"], run)
     _timer_systemctl(["enable", "--now", TIMER_NAME], run)
-    return service_path, timer_path
+    return service_path, timer_path, changed
 
 
 def _default_live(registered, *, mapping=None, git=None):
@@ -2162,9 +2186,9 @@ def refresh_stale(pool, ledger, now, *, refresh_after_s, load_reader=accounts.lo
         try:
             fresh, seen = quotacli.refresh(pool, fresh, now, only=name, load_reader=load_reader)
         except Exception as err:  # noqa: BLE001 - a bad reader must not stop the pass
-            detail = quota_ledger.trim_error(str(err))
+            detail = quota_ledger.failure_note(err)
             try:
-                fresh = quota_ledger.record_failure(fresh, name, str(err), now)
+                fresh = quota_ledger.record_failure(fresh, name, detail, now)
             except quota_ledger.LedgerError:
                 continue
             seen = {name: (False, detail)}
@@ -12568,12 +12592,19 @@ def cmd_install_timer(args: argparse.Namespace) -> int:
         print(f"korapy drive: {problem}", file=sys.stderr)
         return USAGE
     try:
-        service_path, timer_path = install_timer(period=period)
+        service_path, timer_path, changed = install_timer(period=period)
     except units.Unreachable as problem:
         print(f"korapy drive: {problem}", file=sys.stderr)
         return UNREACHABLE
     except TimerError as problem:
         print(f"korapy drive: {problem}", file=sys.stderr)
         return USAGE
-    sys.stdout.write(f"installed {service_path}\ninstalled {timer_path}\nenabled {TIMER_NAME}\n")
+    if changed:
+        sys.stdout.write(
+            f"installed {service_path}\ninstalled {timer_path}\nenabled {TIMER_NAME}\n"
+        )
+    else:
+        sys.stdout.write(
+            f"unchanged {service_path}\nunchanged {timer_path}\nenabled {TIMER_NAME}\n"
+        )
     return OK

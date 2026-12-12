@@ -92,7 +92,11 @@ counting rows; it mirrors the tickets error body when the rows never
 built),
 `quota` (per
 provider state, windows, read_at, stale, mark, reader, error, plus the
-honest-panel facts `source`, `read_failed` and `error_trimmed`),
+honest-panel facts `source`, `read_failed` and `error_trimmed`; a
+provider whose reader failed keeps the same keys with `windows` and
+`mark` null, `stale` true, `stale_reason` `reader failed`, the recorded
+`error` text and the last attempt as `read_at`, so one failing reader
+never breaks the decode and the failure stays visible),
 `capacity` (total_cap, repo_cap, live, by_project, pending), `disk`
 (per path totals or per path error), `resources` (charged and measured
 use plus `pressure`, which carries the host facts `ncpu`, `load_1min`,

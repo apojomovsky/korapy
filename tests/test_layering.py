@@ -43,6 +43,8 @@ SEAMS = frozenset(
         "scripts/pre_pr_check.py",
         # Operator release script: git and tags through subprocess.
         "scripts/release.py",
+        # Failure notes name the TimeoutExpired type; the module spawns nothing.
+        "src/korapy/accounts.py",
         # Grandfathered local git helper; no injection point yet.
         "src/korapy/budget.py",
         # Probe seams: the loopback health reader (tests pass fetch) and the
@@ -94,6 +96,8 @@ SEAMS = frozenset(
         "src/korapy/push.py",
         # run defaults to subprocess; tests inject.
         "src/korapy/pushenv.py",
+        # Failure notes name the TimeoutExpired type; the module spawns nothing.
+        "src/korapy/quota_ledger.py",
         # Hostname only, no traffic.
         "src/korapy/registry.py",
         # Grandfathered resource probes.

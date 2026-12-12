@@ -546,6 +546,31 @@ FAIL_SERVICE_NAME = "korapy-drive-fail.service"
 #: render through here, so the three can never disagree.
 TIMER_KORAPY_BIN = "%h/.local/bin/korapy"
 
+#: System directories every installed korapy unit keeps on PATH, after
+#: the unit binary's own directory. A unit inherits the user
+#: manager's thin PATH (no per-user bin dir), so without this line a
+#: unit finds `korapy` (absolute `ExecStart`) but nothing it spawns by
+#: bare name. The one home of the unit PATH fact: every install step
+#: renders through `unit_path_line`, so the units can never disagree.
+UNIT_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def unit_path_value(korapy_bin=TIMER_KORAPY_BIN) -> str:
+    """PATH value for an installed unit: the unit binary's own directory first.
+
+    `korapy_bin` is the binary the unit starts (the one binary fact);
+    its directory leads, so a unit keeps working when korapy and the
+    runtimes share an install dir outside the user bin. The shipped
+    `%h` form stays a specifier: never a home path, user name or host.
+    """
+    return f"{os.path.dirname(korapy_bin)}{os.pathsep}{UNIT_SYSTEM_PATH}"
+
+
+def unit_path_line(korapy_bin=TIMER_KORAPY_BIN) -> str:
+    """The `Environment=PATH=...` unit line for an installed unit. Pure."""
+    return f"Environment=PATH={unit_path_value(korapy_bin)}\n"
+
+
 #: Timeout for the read-only `systemctl is-enabled` query and for the
 #: install step's `daemon-reload` and `enable` calls.
 TIMER_TIMEOUT_S = 30
