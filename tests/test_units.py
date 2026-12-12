@@ -227,6 +227,7 @@ class ListTest(unittest.TestCase):
             ("other-agent-lib-4", "active", "running"),
         ]
         self.assertEqual(units.live_tickets(PREFIX, units_seen), {("lib", 1)})
+        self.assertEqual(units.live_tickets(PREFIX, []), set())
 
 
 class RunStepTest(unittest.TestCase):
@@ -244,7 +245,6 @@ class RunStepTest(unittest.TestCase):
             with self.subTest(error=error), self.assertRaises(units.Unreachable) as caught:
                 units.run_step(run=FakeRun(error=error), argv=["systemctl"], timeout=30)
             self.assertEqual(caught.exception.exit_code, 3)
-        self.assertEqual(units.live_tickets(PREFIX, []), set())
 
 
 class HolderTest(unittest.TestCase):

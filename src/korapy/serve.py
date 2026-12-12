@@ -2453,9 +2453,9 @@ def _serve_systemctl(args, run):
     any other failure raises `ServeError` (exit 4) naming the step. The
     API install owns this seam, exactly like the drive install owns its
     own: no module but `serve` itself reaches a private `serve._` name.
-    A seam raise reads as unreachable through `units.run_step`, which
-    carries the same mapping the drive and heartbeat installs spell
-    inline: the production seam `units.default_run`
+    A seam raise reads as unreachable through `units.run_step`, the
+    shared mapping the drive install reaches too: the production seam
+    `units.default_run`
     already converts its own failures into a `returncode` 127 result,
     which reads as unreachable below, and a future seam raising
     `TimeoutExpired` must not escape as a traceback. This module never
@@ -2527,16 +2527,21 @@ def uninstall_serve_unit(*, run, env=None) -> bool:
     so a caller that passes nothing fails closed instead of reaching
     the real manager. Returns True when a unit was removed, False when
     none was installed (no seam call then: nothing to do), and False
-    too when the file is already gone at removal: a concurrent
-    uninstall winning the race reads as not installed, not as a
-    removal failure. A dead bus or a missing binary raises
-    `units.Unreachable` (exit 3); any other failure raises `ServeError`
-    (exit 4) naming the step.
+    too when the file is already gone at removal, or vanishes
+    before the disable step finishes: a concurrent uninstall winning
+    the race reads as not installed, not as a removal failure. A dead
+    bus or a missing binary raises `units.Unreachable` (exit 3); any
+    other failure raises `ServeError` (exit 4) naming the step.
     """
     path = serve_unit_path(env)
     if not os.path.exists(path):
         return False
-    _serve_systemctl(["disable", "--now", SERVE_UNIT_NAME], run)
+    try:
+        _serve_systemctl(["disable", "--now", SERVE_UNIT_NAME], run)
+    except (ServeError, units.Unreachable):
+        if not os.path.exists(path):
+            return False
+        raise
     try:
         os.unlink(path)
     except FileNotFoundError:
