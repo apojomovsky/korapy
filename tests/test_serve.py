@@ -2729,10 +2729,6 @@ class TransitiveSeamClosure(unittest.TestCase):
                         found.add((name, top))
         allowlist = {
             (
-                "korapy.drivestate",
-                "subprocess",
-            ): "the timer-state systemctl seam; reads inject a fake run",
-            (
                 "korapy.github.gh",
                 "subprocess",
             ): "the gh seam other verbs call; reads inject fakes instead",
