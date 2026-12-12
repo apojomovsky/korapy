@@ -269,7 +269,13 @@ row.
 The shared bucket refills at `github.refill_per_min` points a minute
 (default `60`): a refill slower than a pass spends reads starves the
 later projects, and a value the hourly budget cannot sustain over an
-hour is a configuration error. Each pass divides its
+hour is a configuration error. A read the provider answers without a
+body (304, served from the stored validator) refunds the upfront full
+cost down to `github.not_modified_cost` (default `0.1` points), so a
+revalidation-heavy pass no longer drains the bucket at a point per
+unchanged read; `korapy doctor` prints the bucket's cumulative charged
+points against the provider-measured spend in its `github-charges`
+row. Each pass divides its
 `drive.rest_max_calls` read allowance between the registered
 projects by `[resources]` weight, with a per-project floor and idle
 projects lending their share, and syncs projects in
@@ -385,7 +391,9 @@ seconds), `coord.pr_idle_after_s` (default 7200 seconds),
 `public-interface`). None of these is registered yet, so the generated
 table below carries none of them; the implementing tickets in doc 29
 section 10 register each key and this subsection goes away when they
-land. The invariants reuse existing readings already in the table
+land. T1 already registered the wake's own check keys
+(`drive.stage_age_s`, `coord.block_age_s`, `coord.digest_every`),
+which the table below carries. The invariants reuse existing readings already in the table
 (`disk.min_free_gb`, `disk.min_free_pct`,
 `drive.max_starts_per_day`, `board.hold_label`, `drive.area_prefix`),
 which stay the single source for those facts.
@@ -422,6 +430,8 @@ what it means. Do not edit this table by hand.
 | `checks.timeout_s` | `1800` | seconds before a takeoff command is killed |
 | `clone.default_branch` | `'main'` | the default branch of the clone |
 | `clone.path` | `''` | the repository's main clone (relative to the ops root) |
+| `coord.block_age_s` | `3600` | seconds a quota or budget block may refuse starts before the wake fires |
+| `coord.digest_every` | `21600` | seconds between coordinator digests when quiet (a wake even with no triggers) |
 | `disk.min_free_gb` | `5` | free gigabytes under which the disk reads low |
 | `disk.min_free_pct` | `10` | free-space percent under which the disk reads low |
 | `disk.session_retention_days` | `14` | days before a finished ticket's session dir is a reclaim candidate |
@@ -438,12 +448,14 @@ what it means. Do not edit this table by hand.
 | `drive.backfill.max_per_pass` | `3` | held tickets one pass releases at most (0 releases nothing) |
 | `drive.backfill.min_free_slots` | `1` | release room a project needs under its ceiling and the host cap before the backfill releases (free slots minus the pass's proceeding rows) |
 | `drive.backfill.require_green_default_branch` | `True` | release only when the ticket's default branch reads green |
+| `drive.dashboard_api_alert_after_s` | `300` | seconds the dashboard API may stay down before the loop prints one ALERT line (and one recovery line when it answers again) |
 | `drive.fix_round_threshold` | `'normal'` | lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready |
 | `drive.max_starts_per_day` | `50` | fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes) |
 | `drive.no_checks_grace_s` | `1200` | seconds a pull request with no check runs at all waits before the loop resumes its worker to merge the base branch (0 disables the repair) |
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed; the no-checks repair shares what the listing leaves) |
 | `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
+| `drive.stage_age_s` | `86400` | seconds a ticket may sit in a waiting stage with no advance before it counts as stalled |
 | `drive.sync_order` | `0` | this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order) |
 | `drive.worker_resume_backoff_s` | `600` | seconds a failed worker waits between resumes (a resume inside the window waits for its next try instead) |
 | `drive.worker_resume_max` | `3` | max resumes of one failed worker run (a run that ends failed or timed out) before the loop holds the ticket for the maintainer |
@@ -453,6 +465,7 @@ what it means. Do not edit this table by hand.
 | `git.commits.conventional` | `True` | enforce Conventional Commits |
 | `git.worktrees` | `'.worktrees/'` | worktree root, relative to the clone |
 | `github.bucket_capacity` | `330` | points the shared GitHub bucket holds (at least one pass's drive.rest_max_calls plus the agent reserve; smaller fails the pass at the reserve, so the pass refuses to start instead) |
+| `github.not_modified_cost` | `0.1` | points a not-modified (304) read charges (a conditional read the provider answers without a body refunds the full read cost down to this amount; at most one full REST read) |
 | `github.refill_per_min` | `60` | points a minute the shared GitHub bucket refills (the bucket rate the pass's read allowance spends against; more than the hourly budget sustains over an hour is a configuration error) |
 | `github.retry_max_wait_s` | `1800` | seconds a GitHub call may wait out a rate limit for its reset before giving up (exit 3) |
 | `github.transport` | `'http'` | GitHub API transport for the loop's read paths: stdlib HTTPS or the gh subprocess |

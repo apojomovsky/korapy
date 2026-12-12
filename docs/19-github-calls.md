@@ -413,6 +413,41 @@ capped at 120. Three changes, all behind the same interfaces:
   under the drive dir and announced by the `pacer-starvation`
   doctor row (feeds #1100).
 
+## 9. Not-modified reads charge at their real cost
+
+A revalidation-heavy pass drained the shared bucket at a point per
+unchanged read: every conditional read acquires its full cost
+upfront, and the 304 answer that costs the provider nothing kept the
+whole charge, so the bucket sat near empty while the account's real
+core usage was a fraction of the pacer's own accounting and passes
+ended early at the bucket. Three changes, all behind the same
+interfaces:
+
+- A 304-served read refunds the difference: the transport marks the
+  pure cache serve on its `last_not_modified` flag, the slice
+  wrapper forwards the flag, and the paced runners (`paced_run`,
+  `graphql`) refund the acquired cost down to the pure
+  `charge_for` value for the not-modified outcome. A modified read
+  and an error keep the full charge. The reduced charge is the
+  `github.not_modified_cost` setting (default 0.1, at most one full
+  REST read), resolved beside the refill rate with the same
+  once-per-process cache.
+- The bucket keeps cumulative charged totals per resource
+  (`charged_core`, `charged_graphql` in the pacer state file, read
+  as zero on old files), net of refunds, so the metered spend
+  survives the balance refill. The doctor's `github-charges` row
+  prints the charged points against the provider-measured spend
+  (limit minus remaining per bucket from the budget cache),
+  unknown while either file is missing.
+- Tests with a temp state dir and a fake clock: the pure charge for
+  a not-modified, a modified and an error read; the setting's
+  default, resolution and rejections; the refund on a 304 signal
+  (and none without it, or on error); the refund capped at a full
+  bucket; the charged totals accumulating across acquires, charges
+  and refunds; the slice wrapper forwarding the signal; the
+  transport setting it only on a pure 304 serve; the doctor row
+  with both halves, with unknown halves, and with no readings.
+
 ## Options:
 
 1. Retry in the adapters, verbs share it (recommended)

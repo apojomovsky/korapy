@@ -141,7 +141,9 @@ def install_heartbeat_timer(*, env=None, run=None, korapy_bin=None, beat_s) -> t
     overwriting hand edits, exactly like the drive timer. A refused
     gap writes nothing. A dead bus or a missing binary raises
     `units.Unreachable` (exit 3); any other failure raises
-    `drive.TimerError` (exit 4) naming the step.
+    `drive.TimerError` (exit 4) naming the step. The unit dir is
+    created through `paths.ensure_dir`, so it stays owner-only
+    whatever the umask is.
     """
     from korapy import drive, paths, units
 
@@ -152,7 +154,7 @@ def install_heartbeat_timer(*, env=None, run=None, korapy_bin=None, beat_s) -> t
     text = heartbeat_timer_text(beat_s)
     directory = drive.timer_dir(env)
     try:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     except OSError as err:
         raise drive.TimerError(f"cannot create {directory}: {err}") from None
     service_path, timer_path = heartbeat_unit_paths(env)

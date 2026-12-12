@@ -746,7 +746,7 @@ class SliceDrift(unittest.TestCase):
         )
         row = by_name(resourcedoctor.check(state))["resources-slices"]
         self.assertEqual(row.status, "ok")
-        self.assertIn("borrowed idle share", row.detail)
+        self.assertIn("borrowed: 1 of 3", row.detail)
         self.assertNotIn("korapy-b.slice", row.detail)
 
     def test_a_weightless_share_without_a_ceiling_borrows(self):
@@ -761,7 +761,7 @@ class SliceDrift(unittest.TestCase):
         )
         row = by_name(resourcedoctor.check(state))["resources-slices"]
         self.assertEqual(row.status, "ok")
-        self.assertIn("borrowed idle share", row.detail)
+        self.assertIn("borrowed: 1 of 3", row.detail)
 
     def test_a_slice_partially_into_borrowed_share_is_ok(self):
         state = readings(
@@ -774,7 +774,7 @@ class SliceDrift(unittest.TestCase):
         )
         row = by_name(resourcedoctor.check(state))["resources-slices"]
         self.assertEqual(row.status, "ok")
-        self.assertIn("borrowed idle share", row.detail)
+        self.assertIn("borrowed: 1 of 3", row.detail)
 
     def test_a_borrowed_slice_warns_when_every_lender_is_busy(self):
         """Three busy projects: a 3x slice is drift, not borrowing."""
@@ -812,7 +812,7 @@ class SliceDrift(unittest.TestCase):
         )
         row = by_name(resourcedoctor.check(state))["resources-slices"]
         self.assertEqual(row.status, "ok")
-        self.assertIn("borrowed idle share", row.detail)
+        self.assertIn("borrowed: 1 of 3", row.detail)
 
     def test_a_slice_above_the_actually_unused_share_warns(self):
         """Borrowing past what the lender left unused is still drift."""

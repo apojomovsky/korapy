@@ -3173,5 +3173,50 @@ class ServeSnapshotRowTest(unittest.TestCase):
         )
 
 
+class GithubChargesRow(unittest.TestCase):
+    def budget(self, rest, graphql):
+        def bucket(remaining, limit):
+            return {"remaining": remaining, "limit": limit, "resets_at": 2000.0}
+
+        return {
+            "read_at": 1000.0,
+            "buckets": {"rest": bucket(*rest), "graphql": bucket(*graphql)},
+        }
+
+    def test_no_readings_carry_no_row(self):
+        self.assertNotIn("github-charges", names(doctor.run_checks(env())))
+
+    def test_charged_and_measured_read_ok(self):
+        checks = doctor.run_checks(
+            env(
+                pacer_charged_view={"core": 40.0, "graphql": 12.0},
+                github_budget_view=self.budget((4870, 5000), (4959, 5000)),
+            )
+        )
+        rows = {check.name: check for check in checks}
+        row = rows["github-charges"]
+        self.assertEqual(row.status, "ok")
+        self.assertIn("charged", row.detail)
+        self.assertIn("measured", row.detail)
+        self.assertIn("40", row.detail)
+        self.assertIn("130", row.detail)
+
+    def test_unknown_halves_read_as_unknown(self):
+        checks = doctor.run_checks(
+            env(
+                pacer_charged_view={"core": None, "graphql": 12.0},
+                github_budget_view=self.budget((None, 5000), (4959, 5000)),
+            )
+        )
+        rows = {check.name: check for check in checks}
+        self.assertIn("unknown", rows["github-charges"].detail)
+
+    def test_a_charged_reading_without_a_budget_still_rows(self):
+        checks = doctor.run_checks(env(pacer_charged_view={"core": 40.0, "graphql": 12.0}))
+        rows = {check.name: check for check in checks}
+        self.assertEqual(rows["github-charges"].status, "ok")
+        self.assertIn("unknown", rows["github-charges"].detail)
+
+
 if __name__ == "__main__":
     unittest.main()

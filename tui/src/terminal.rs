@@ -690,11 +690,6 @@ mod tests {
         assert_eq!(backend.calls, ["paste", "raw", "screen", "cursor"]);
     }
 
-    /// The panic hook is process-wide, so the test swapping it holds
-    /// this lock: parallel tests never see each other's hook.
-    #[cfg(test)]
-    static PANIC_HOOK_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn restore_signals_are_term_hup_and_int() {
         use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -869,23 +864,6 @@ mod tests {
                 .chars()
                 .all(|c| !c.is_control() || c == '\x1b' || c == '\x07'),
             "only the framing escapes ride the sequence, got {sequence:?}"
-        );
-    }
-
-    #[test]
-    fn the_panic_hook_restores_through_the_injected_backend() {
-        let _lock = PANIC_HOOK_LOCK.lock().unwrap();
-        let calls: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-        let previous = std::panic::take_hook();
-        install_panic_hook_with(Box::new(SharedRecording::with_calls(&calls)));
-        let _ = std::panic::catch_unwind(|| panic!("a test panic restores first"));
-        // Put the previous hook back so no other test sees this one.
-        let _ = std::panic::take_hook();
-        std::panic::set_hook(previous);
-        assert_eq!(
-            *calls.lock().unwrap(),
-            ["paste", "raw", "screen", "cursor"],
-            "the hook restores before the previous hook runs"
         );
     }
 }

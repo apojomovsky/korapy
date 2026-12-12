@@ -398,42 +398,75 @@ class RestBudget:
     def wrap(self, run, *, count_graphql=False):
         """Count ``run``'s REST calls against this budget.
 
-        Returns a runner with the same ``(args, *rest)`` shape: each
-        logical REST call counts one before it runs, and past the cap
-        the call raises ``RestBudgetSpent`` instead of running. The
-        budget counts the wrapped call, not the transport attempts
-        inside it, so a reset-wait retry that re-sends the same call
-        still spends one. GraphQL calls pass through uncounted,
-        unless ``count_graphql`` opts a board entry in: its poll's
-        GraphQL spends the shared bucket but never the slice, so an
-        opted-in call counts one like a REST call.
+        Returns a ``_CappedRun`` with the same ``(args, *rest)``
+        shape: each logical REST call counts one before it runs, and
+        past the cap the call raises ``RestBudgetSpent`` instead of
+        running. The budget counts the wrapped call, not the
+        transport attempts inside it, so a reset-wait retry that
+        re-sends the same call still spends one. GraphQL calls pass
+        through uncounted, unless ``count_graphql`` opts a board
+        entry in: its poll's GraphQL spends the shared bucket but
+        never the slice, so an opted-in call counts one like a REST
+        call. The wrapper forwards the runner's not-modified signal
+        (``last_not_modified``) after every success, so the paced
+        caller above still earns the 304 refund through the slice.
         """
+        return _CappedRun(self, run, count_graphql=count_graphql)
 
-        def capped(args, *rest, **kwargs):
-            words = [str(word) for word in (args or [])]
-            if len(words) > 1 and words[0] == "api" and words[1] == "graphql" and not count_graphql:
-                try:
-                    return run(args, *rest, **kwargs)
-                except TypeError as terr:
-                    if "priority" not in str(terr) or "priority" not in kwargs:
-                        raise
-                    kwargs.pop("priority", None)
-                    return run(args, *rest, **kwargs)
-            if self._spent >= self._max_calls:
-                raise RestBudgetSpent(
-                    f"rest budget spent (cap {self._max_calls} call(s)); "
-                    "stopping early, the rest carries to the next pass"
-                )
-            self._spent += 1
+
+class _CappedRun:
+    """One budget-capped runner over an injected `run` seam.
+
+    The object `RestBudget.wrap` returns: calling it counts the call
+    against the budget exactly like the old closure did, and
+    `last_not_modified` carries the wrapped runner's not-modified
+    signal after every success (false before the first call and after
+    any error), so the paced caller above still earns the 304 refund
+    through the slice. A class and not a closure because the flag is
+    read back after the call: assigning it on a closure trips the
+    type gate.
+    """
+
+    def __init__(self, budget, run, *, count_graphql=False):
+        self._budget = budget
+        self._run = run
+        self._count_graphql = count_graphql
+        self.last_not_modified: bool = False
+
+    def __call__(self, args, *rest, **kwargs):
+        words = [str(word) for word in (args or [])]
+        run = self._run
+        self.last_not_modified = False
+        if (
+            len(words) > 1
+            and words[0] == "api"
+            and words[1] == "graphql"
+            and not self._count_graphql
+        ):
             try:
-                return run(args, *rest, **kwargs)
+                out = run(args, *rest, **kwargs)
             except TypeError as terr:
                 if "priority" not in str(terr) or "priority" not in kwargs:
                     raise
                 kwargs.pop("priority", None)
-                return run(args, *rest, **kwargs)
-
-        return capped
+                out = run(args, *rest, **kwargs)
+            self.last_not_modified = getattr(run, "last_not_modified", False) is True
+            return out
+        if self._budget._spent >= self._budget._max_calls:
+            raise RestBudgetSpent(
+                f"rest budget spent (cap {self._budget._max_calls} call(s)); "
+                "stopping early, the rest carries to the next pass"
+            )
+        self._budget._spent += 1
+        try:
+            out = run(args, *rest, **kwargs)
+        except TypeError as terr:
+            if "priority" not in str(terr) or "priority" not in kwargs:
+                raise
+            kwargs.pop("priority", None)
+            out = run(args, *rest, **kwargs)
+        self.last_not_modified = getattr(run, "last_not_modified", False) is True
+        return out
 
 
 class RepoTracker(NamedTuple):

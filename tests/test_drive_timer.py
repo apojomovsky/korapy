@@ -392,6 +392,19 @@ class InstallTimer(unittest.TestCase):
             drive.install_timer(env=home_env(), run=run)
         self.assertEqual(ctx.exception.exit_code, 3)
 
+    def test_a_seam_raise_is_unreachable(self):
+        for error in (
+            OSError("no manager on this host"),
+            subprocess.TimeoutExpired(["systemctl"], 30),
+        ):
+
+            def run(argv, timeout, _error=error):
+                raise _error
+
+            with self.subTest(error=error), self.assertRaises(units.Unreachable) as ctx:
+                drive.install_timer(env=home_env(), run=run)
+            self.assertEqual(ctx.exception.exit_code, 3)
+
     def test_an_absent_systemctl_is_unreachable_through_the_real_seam(self):
         empty = tempfile.mkdtemp(prefix="korapy-no-systemctl-")
         with mock.patch.dict(os.environ, {"PATH": empty}):
@@ -454,6 +467,24 @@ class InstallTimer(unittest.TestCase):
                 env={"XDG_CONFIG_HOME": blocked}, run=lambda argv, timeout: proc("")
             )
         self.assertEqual(ctx2.exception.exit_code, 4)
+
+    def test_install_creates_the_config_tree_owner_only_under_a_permissive_umask(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-timer-modes-")
+        self.addCleanup(tmp.cleanup)
+        env = {"XDG_CONFIG_HOME": os.path.join(tmp.name, "config")}
+
+        def run(argv, timeout):
+            return proc("")
+
+        old = os.umask(0o022)
+        try:
+            drive.install_timer(env=env, run=run)
+        finally:
+            os.umask(old)
+        base = env["XDG_CONFIG_HOME"]
+        for part in (base, os.path.join(base, "systemd"), drive.timer_dir(env)):
+            with self.subTest(part=part):
+                self.assertEqual(os.stat(part).st_mode & 0o777, 0o700)
 
 
 class InstallVerb(unittest.TestCase):

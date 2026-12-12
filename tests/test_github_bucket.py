@@ -193,6 +193,11 @@ class BucketLevelsTest(unittest.TestCase):
             partial = self.write(tmp, json.dumps({"tokens": 1.0}))
             self.assertEqual(ghbudget.bucket_levels(partial), {"graphql": None, "core": None})
 
+    def test_bucket_levels_docstring_scopes_the_injected_path_to_tests(self):
+        doc = " ".join((ghbudget.bucket_levels.__doc__ or "").split())
+        self.assertNotIn("no reader reaches the default pacer without an injected path", doc)
+        self.assertIn("production reads the default", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

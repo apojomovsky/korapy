@@ -216,9 +216,11 @@ def live_flock(path):
     """Take one slot lock without blocking: the open handle, or None.
 
     The handle keeps the lock until `live_release` closes it; a dead
-    holder's locks die with its process, so no reaper is needed.
+    holder's locks die with its process, so no reaper is needed. The
+    lock lives under the state dir, so its parents resolve through
+    `paths.ensure_dir` and stay owner-only whatever the umask is.
     """
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    paths.ensure_dir(os.path.dirname(path) or ".")
     handle = open(path, "a+b")  # noqa: PTH123 - the lock needs a real fd
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -264,9 +266,11 @@ def append_journal(row, env=None):
     `day_stats`, so rows older than that are unread evidence:
     trimming them on append keeps the journal bounded no matter how
     long the host lives, and the doctor stops re-parsing ancient rows
-    on every run.
+    on every run. The lane dir lives under the state dir, so it is
+    created through `paths.ensure_dir` and stays owner-only whatever
+    the umask is.
     """
-    os.makedirs(lane_dir(env), exist_ok=True)
+    paths.ensure_dir(lane_dir(env))
     path = journal_path(env)
     try:
         with open(path, encoding="utf-8") as handle:

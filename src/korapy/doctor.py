@@ -30,6 +30,7 @@ from korapy import (
     admission,
     backfill,
     boarddoctor,
+    dashboardapi,
     deps,
     disk,
     diskcli,
@@ -62,6 +63,7 @@ from korapy import (
     reviewrecord,
     resourcedoctor,
     resources,
+    serve,
     settings,
     starve,
     syncli,
@@ -158,6 +160,24 @@ class ServeSnapshot(NamedTuple):
     error: str | None
 
 
+class DashboardApi(NamedTuple):
+    """The dashboard API state, gathered once by production, as data.
+
+    `status` is one of "ok", "down" or "not-installed": down covers a
+    refused or timed-out probe and a wrong answer alike, since either
+    leaves dashboard clients on stale numbers; not-installed means no
+    API unit is installed and no client saved a copy, so nothing is
+    probed. `addr` is the probed `host:port` (empty when not
+    installed), `detail` the probe outcome, and `unit` the systemd unit
+    state. Tests inject values; only production probes loopback.
+    """
+
+    status: str  # "ok" | "down" | "not-installed"
+    addr: str
+    detail: str
+    unit: str
+
+
 #: Seconds a snapshot build may take before the `serve-snapshot` row
 #: warns: the TUI names its own read time past this bound, so a slower
 #: build means a slow dashboard, never just a number.
@@ -184,7 +204,9 @@ def _as_float(value: object) -> float | None:
 
 #: Seconds the doctor waits for the local serve health route: a bound
 #: on the report, never a second slow read beside the server's own.
-SERVE_SNAPSHOT_TIMEOUT_S = 2.0
+#: The single source lives in `serve` (shared with the loop's probe),
+#: so this name stays for its readers without repeating the value.
+SERVE_SNAPSHOT_TIMEOUT_S = serve.SERVE_READ_TIMEOUT_S
 
 
 class HubAuth(NamedTuple):
@@ -309,6 +331,10 @@ class Env(NamedTuple):
     #: or the exception reading it raised. None means the caller has
     #: no reading, and then the report carries no `serve-snapshot` row.
     serve_snapshot_view: ServeSnapshot | Exception | None = None
+    #: The dashboard API reading. None means the caller has no reading,
+    #: and then the report carries no `dashboard-api` row; otherwise
+    #: the row reports ok, down or not installed.
+    dashboard_api_view: DashboardApi | Exception | None = None
     #: The profile readings. None means the caller has no reading, and
     #: then the report carries no profile row.
     profile_state: ProfileState | None = None
@@ -389,6 +415,16 @@ class Env(NamedTuple):
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
     github_transport: str | None = None
+    #: The bucket's cumulative charged points (the `charged_totals`
+    #: mapping), read once by production. None means the caller has
+    #: no reading, and then the charged half of the `github-charges`
+    #: row reads as unknown.
+    pacer_charged_view: Mapping[str, object] | None = None
+    #: The last recorded GitHub budget (the `budget.load` mapping),
+    #: read once by production. None means the caller has no reading,
+    #: and then the measured half of the `github-charges` row reads
+    #: as unknown.
+    github_budget_view: Mapping[str, object] | None = None
     #: The clone's merge readings, gathered once by production. None
     #: means the caller has no reading, and then the report carries
     #: no `merge-setup` row.
@@ -884,6 +920,49 @@ def check_serve_snapshot(view: ServeSnapshot | Exception | None) -> list[Check]:
             )
         ]
     return [Check("serve-snapshot", "ok", f"snapshot build {build}, serving age {age}", "")]
+
+
+def check_dashboard_api(view: DashboardApi | Exception | None) -> list[Check]:
+    """The `dashboard-api` row, pure over the probed API state.
+
+    None means the caller has no reading: no row. An exception is one
+    failing row: the probe itself fell over. Not-installed reads ok
+    with its reason (nothing to watch, so nothing fails). Ok names the
+    probed address and the unit state. Down fails naming the cause and
+    the unit state, so a dead consumer-facing service exits with the
+    gate-said-no code; the fix names checking `korapy serve`, whose
+    unit restarts it when it stops (reporting only, never a restart).
+    """
+    if view is None:
+        return []
+    if isinstance(view, Exception):
+        return [
+            Check(
+                "dashboard-api",
+                "fail",
+                f"dashboard api unreadable: {view}",
+                "check that `korapy serve` is running and serves `/v1/health`",
+            )
+        ]
+    if view.status == "not-installed":
+        return [Check("dashboard-api", "ok", f"dashboard api not installed: {view.detail}", "")]
+    if view.status == "ok":
+        return [
+            Check(
+                "dashboard-api",
+                "ok",
+                f"dashboard api answers at {view.addr} (unit {view.unit})",
+                "",
+            )
+        ]
+    return [
+        Check(
+            "dashboard-api",
+            "fail",
+            f"dashboard api down at {view.addr}: {view.detail} (unit {view.unit})",
+            "check that `korapy serve` is running (its unit restarts it when it stops)",
+        )
+    ]
 
 
 def check_quota(view: Mapping[str, object] | Exception | None) -> list[Check]:
@@ -2505,6 +2584,72 @@ def _check_github_transport(value: str | None) -> list[Check]:
     ]
 
 
+def _measured_calls(bucket: Mapping[str, object] | None) -> float | None:
+    """Calls the provider really served for one budget bucket, or None.
+
+    The reported limit minus the reported remaining: conditional
+    reads the provider answers from the request's own cache key cost
+    it nothing, so this measured spend sits below what the bucket
+    metered whenever revalidation carries the pass. Anything
+    unusable (no bucket, non-numeric halves) reads as unknown, never
+    as zero.
+    """
+    if not isinstance(bucket, Mapping):
+        return None
+    remaining = bucket.get("remaining")
+    limit = bucket.get("limit")
+    if (
+        isinstance(remaining, bool)
+        or not isinstance(remaining, (int, float))
+        or isinstance(limit, bool)
+        or not isinstance(limit, (int, float))
+    ):
+        return None
+    return float(limit) - float(remaining)
+
+
+def check_github_charges(
+    charged_view: Mapping[str, object] | None,
+    budget_view: Mapping[str, object] | None,
+) -> list[Check]:
+    """The `github-charges` row: bucket-charged vs provider-measured calls.
+
+    No row when neither half has a reading: a host that never paced
+    a call and never recorded a budget carries no split. Otherwise
+    ok, naming the cumulative points the bucket metered per resource
+    against the calls the provider's own rate-limit numbers prove
+    (limit minus remaining per bucket). A 304-heavy pass shows the
+    split the discount exists for: charged near the reduced cost
+    while measured sits far below a full point per call. Either half
+    reads as unknown while its file is missing, so a fresh host
+    reports a half split instead of failing.
+    """
+    if charged_view is None and budget_view is None:
+        return []
+    buckets = budget_view.get("buckets") if isinstance(budget_view, Mapping) else None
+    if not isinstance(buckets, Mapping):
+        buckets = {}
+    charged = charged_view if isinstance(charged_view, Mapping) else {}
+    parts = []
+    for resource, bucket_name in (("core", "rest"), ("graphql", "graphql")):
+        metered = charged.get(resource)
+        if isinstance(metered, bool) or not isinstance(metered, (int, float)):
+            metered_text = "unknown"
+        else:
+            metered_text = f"{float(metered):g}"
+        measured = _measured_calls(buckets.get(bucket_name))
+        measured_text = f"{measured:g}" if measured is not None else "unknown"
+        parts.append(f"{metered_text} {resource} vs {measured_text} measured")
+    return [
+        Check(
+            "github-charges",
+            "ok",
+            "github bucket charged " + ", ".join(parts),
+            "",
+        )
+    ]
+
+
 def _check_merge_setup(setup: mergesetup.MergeSetup | None) -> list[Check]:
     """The `merge-setup` row: no row without a reading, else the module's row.
 
@@ -2936,6 +3081,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_boards(env),
         *check_outbox(env.board_open_store, now=moment),
         *_check_github_transport(env.github_transport),
+        *check_github_charges(env.pacer_charged_view, env.github_budget_view),
         *_check_repos(env.repo_sites),
         *_check_merge_setup(env.merge_setup),
         *_check_disk(env.disk),
@@ -2950,6 +3096,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_hub_auth(env.hub_url, env.hub_auth),
         *_check_hub(env.hub_url, env.hub_probe),
         *check_serve_snapshot(env.serve_snapshot_view),
+        *check_dashboard_api(env.dashboard_api_view),
         *(
             check_profiles(env.profile_state, env.dep_results)
             if env.profile_state is not None
@@ -4658,6 +4805,80 @@ def load_serve_snapshot_view(resolved, fetch=None):
     )
 
 
+def load_dashboard_api_unit(run=None) -> str:
+    """The dashboard API unit state for the report. Total, never raises.
+
+    Only production calls this with the real run seam (None takes it);
+    tests pass a fake or inject the `DashboardApi` view directly.
+    """
+    query = run if run is not None else dashboardapi.production_run
+    return dashboardapi.unit_state_for(query)
+
+
+def dashboard_api_has_client(env: Mapping[str, str] | None = None) -> bool:
+    """Whether a dashboard client saved a copy on this host.
+
+    Only production calls this; tests pass the boolean into
+    `load_dashboard_api_view` directly.
+    """
+    return dashboardapi.has_client_copy(env)
+
+
+def load_dashboard_api_view(resolved, unit="unknown", has_client=False, fetch=None):
+    """The dashboard API reading, or None without an address to probe.
+
+    Installed means the API unit is known to systemd (or its state is
+    unknown because the manager cannot be reached) or a dashboard
+    client saved a copy: then the loopback `serve.bind` and
+    `serve.port` are probed with the existing read timeout, and
+    refusal, timeout or a wrong answer reads down (either leaves
+    clients on stale numbers). Otherwise the view reads not-installed
+    and nothing is probed. None means no reading (no settings, or no
+    usable address): no row. Only the CLI calls this with the default
+    reader; tests pass `fetch` or inject the view directly.
+    """
+    if resolved is None:
+        return None
+    try:
+        bind, port = resolved["serve.bind"], resolved["serve.port"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (
+        isinstance(port, bool)
+        or not isinstance(port, int)
+        or port < 1
+        or port > 65535
+        or not isinstance(bind, str)
+        or not bind
+    ):
+        return None
+    if not dashboardapi.is_installed(unit, has_client):
+        return DashboardApi(
+            status="not-installed",
+            addr="",
+            detail="no dashboard api unit is installed and no client saved a copy",
+            unit=unit if isinstance(unit, str) else "unknown",
+        )
+    addr = dashboardapi.format_addr(bind, port)
+    reader = fetch if fetch is not None else dashboardapi.probe_health
+    try:
+        payload = reader((bind, port), dashboardapi.READ_TIMEOUT_S)
+    except OSError as err:
+        return DashboardApi(status="down", addr=addr, detail=f"unreachable: {err}", unit=str(unit))
+    except Exception as err:  # noqa: BLE001 - a wrong answer is report data, never a traceback
+        return DashboardApi(
+            status="down", addr=addr, detail=f"answered wrongly: {err}", unit=str(unit)
+        )
+    if not isinstance(payload, dict):
+        return DashboardApi(
+            status="down",
+            addr=addr,
+            detail="answered wrongly: health is not a JSON object",
+            unit=str(unit),
+        )
+    return DashboardApi(status="ok", addr=addr, detail=f"answers at {addr}", unit=str(unit))
+
+
 def load_hub_probe(url: str | None, token: str | None) -> HubProbe | None:
     """Probe the hub's version route once, or None without a hub.
 
@@ -4909,6 +5130,9 @@ def production_env() -> Env:
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
     serve_snapshot_view = load_serve_snapshot_view(resolved)
+    dashboard_api_view = load_dashboard_api_view(
+        resolved, load_dashboard_api_unit(), dashboard_api_has_client()
+    )
     hygiene_error, hygiene_uncovered, hygiene_shadowed = load_hygiene_view(settings_error)
     hygiene_root_owned = load_root_owned_view(settings_error)
     profile_state = load_profile_state(resolved, settings_error)
@@ -4918,6 +5142,14 @@ def production_env() -> Env:
         github_transport = ghtransport.transport_name(resolved) if resolved is not None else None
     except (KeyError, settings.SettingsError, ValueError):
         github_transport = None
+    try:
+        from korapy.github import budget as ghbudget
+
+        pacer_charged_view = ghbudget.charged_totals()
+        github_budget_view = ghbudget.load()
+    except Exception:
+        pacer_charged_view = None
+        github_budget_view = None
     return Env(
         dep_results=dep_results,
         deps_error=deps_error,
@@ -4974,9 +5206,12 @@ def production_env() -> Env:
         hub_auth=hub_auth,
         hub_probe=hub_probe,
         serve_snapshot_view=serve_snapshot_view,
+        dashboard_api_view=dashboard_api_view,
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
         github_transport=github_transport,
+        pacer_charged_view=pacer_charged_view,
+        github_budget_view=github_budget_view,
         merge_setup=load_merge_setup(),
         hygiene_error=hygiene_error,
         hygiene_uncovered=hygiene_uncovered,

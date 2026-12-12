@@ -322,6 +322,13 @@ class CooldownReading(unittest.TestCase):
                     handle.write("{not json")
                 self.assertIsNone(budget.load())
 
+    def test_cooldown_remaining_docstring_scopes_the_injected_path_to_tests(self):
+        from korapy.github import budget
+
+        doc = " ".join((budget.cooldown_remaining.__doc__ or "").split())
+        self.assertNotIn("no reader may reach the default pacer without an injected fake", doc)
+        self.assertIn("production reads the default", doc)
+
 
 class FixtureShape(unittest.TestCase):
     def test_fixture_carries_the_github_section(self):

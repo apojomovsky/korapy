@@ -5,11 +5,11 @@ p┃Land the dashboard fix (repo-a#40)                      ┃
 │┃data as of 3 s ago                                      ┃│
 ├┃Now done: Merged, pull 88 merged                        ┃┤
 │┃loading timeline…                                       ┃│
-│┃STEP WHEN FOR                                           ┃│
-└┃STATE DETAIL                                            ┃┘
-┌┃Filed  ?  ?                                             ┃┐
-│┃? unknown  filed time not recorded                      ┃│
-├┃Ready  ?  ?                                             ┃┤
+└┃STEP WHEN FOR                                           ┃┘
+┌┃STATE DETAIL                                            ┃┐
+│┃Filed  ?  ?                                             ┃│
+├┃? unknown  filed time not recorded                      ┃┤
+│┃Ready  ?  ?                                             ┃│
 │┃✓ done  no wait                                         ┃│
 └┃Taken by a worker  ?  ?                                 ┃┘
 ┌┃✓ done  ·                                               ┃┐

@@ -314,6 +314,48 @@ class AppendJournalTrim(unittest.TestCase):
         self.assertNotIn("at", rows[0])
 
 
+class LaneDirModes(unittest.TestCase):
+    def test_append_journal_creates_the_state_tree_owner_only_under_a_permissive_umask(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-lane-modes-")
+        self.addCleanup(tmp.cleanup)
+        env = {"KORAPY_STATE": os.path.join(tmp.name, "state")}
+        old = os.umask(0o022)
+        try:
+            lane.append_journal({"at": 1700000000.0, "name": "tests"}, env)
+        finally:
+            os.umask(old)
+        for part in (os.path.join(tmp.name, "state"), lane.lane_dir(env)):
+            with self.subTest(part=part):
+                self.assertEqual(os.stat(part).st_mode & 0o777, 0o700)
+
+    def test_live_flock_creates_parent_dirs_owner_only_under_a_permissive_umask(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-lane-flock-")
+        self.addCleanup(tmp.cleanup)
+        env = {"KORAPY_STATE": os.path.join(tmp.name, "state")}
+        path = lane.slot_path("tests", 0, env)
+        old = os.umask(0o022)
+        try:
+            handle = lane.live_flock(path)
+        finally:
+            os.umask(old)
+        self.assertIsNotNone(handle)
+        self.addCleanup(lane.live_release, handle)
+        for part in (os.path.join(tmp.name, "state"), lane.lane_dir(env)):
+            with self.subTest(part=part):
+                self.assertEqual(os.stat(part).st_mode & 0o777, 0o700)
+
+    def test_live_flock_with_a_bare_filename_locks_in_the_working_directory(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-lane-flock-cwd-")
+        self.addCleanup(tmp.cleanup)
+        old_cwd = os.getcwd()
+        os.chdir(tmp.name)
+        self.addCleanup(os.chdir, old_cwd)
+        handle = lane.live_flock("bare.lock")
+        self.assertIsNotNone(handle)
+        self.addCleanup(lane.live_release, handle)
+        self.assertTrue(os.path.isfile(os.path.join(tmp.name, "bare.lock")))
+
+
 class JournalStats(unittest.TestCase):
     def test_overlapping_runs_count_toward_concurrency(self):
         rows = [

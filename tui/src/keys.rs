@@ -646,7 +646,17 @@ pub fn hint_pairs(focus: crate::layout::Pane, enter_word: Option<&str>) -> Vec<H
                 help,
             ]
         }
-        Pane::Limits => vec![back, panes, search, command, refetch, help],
+        Pane::Limits => {
+            // Limits scrolls its hidden rows wherever it windows (the
+            // overlay at 80-119, the stacked and narrow panes below
+            // 80), so the bar keeps the move pair like every list.
+            // Closed at 80 and up every row already shows, so j/k only
+            // parks the cursor there: harmless, and the bar stays
+            // stable across the tiers.
+            let mut parts = vec![back, panes, moves];
+            parts.extend([search, command, refetch, help]);
+            parts
+        }
     }
 }
 
@@ -703,7 +713,9 @@ pub fn hint_keys_compact(focus: crate::layout::Pane, enter: bool) -> Vec<HintPai
             keys.push(HintPair::key_only(first_key_for(PeekFollow)));
             keys.push(HintPair::key_only(first_key_for(Close)));
         }
-        crate::layout::Pane::Limits => {}
+        crate::layout::Pane::Limits => {
+            keys.push(HintPair::key_only(&moves));
+        }
     }
     keys.push(HintPair::key_only(first_key_for(Search)));
     keys.push(HintPair::key_only(first_key_for(CommandLine)));
