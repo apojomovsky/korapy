@@ -570,6 +570,7 @@ fn fold_answer_done(app: &mut App, seq: u64, result: AnswerRunResult) -> Vec<Eff
                 pending.message.as_deref(),
                 pending.discuss,
                 pending.ops_root.as_deref(),
+                true,
             );
             Vec::new()
         }
@@ -1779,7 +1780,9 @@ fn toast_error(app: &mut App, message: String) {
 /// reaches the screen) while `y` yanks the scoped command, so it
 /// pastes runnable elsewhere. The mode stays and no send stays in
 /// flight. Read for `--read-only` sends and for sends when no
-/// `korapy` sat on PATH.
+/// `korapy` sat on PATH. The preview toasts success (working as
+/// designed) while the missing-binary fold toasts an error (the
+/// send really failed).
 fn show_exact_command(
     app: &mut App,
     reference: &str,
@@ -1787,6 +1790,7 @@ fn show_exact_command(
     message: Option<&str>,
     discuss: bool,
     ops_root: Option<&str>,
+    error: bool,
 ) {
     let argv = crate::answer_run::answer_argv(reference, option, message, discuss)
         .unwrap_or_else(|| vec!["answer".to_string(), reference.to_string()]);
@@ -1800,7 +1804,15 @@ fn show_exact_command(
     app.answer_inflight = None;
     app.answer_yank = Some(command);
     app.answer_shown = Some(shown.clone());
-    toast_error(app, shown);
+    if error {
+        toast_error(app, shown);
+        return;
+    }
+    app.toast = Some(popup::Toast {
+        message: shown,
+        error: false,
+        ticks_left: popup::TOAST_OK_TICKS,
+    });
 }
 
 /// Build and issue one answer send: the guard first, then the argv
@@ -1845,7 +1857,8 @@ fn answer_send(
         // `--read-only` shows the options and the exact command
         // instead of offering to run it: no run, no draft save,
         // no in-flight send. Esc still steps back and `y` still
-        // yanks the shown command.
+        // yanks the shown command. The preview toasts success,
+        // since showing it is working as designed.
         show_exact_command(
             app,
             &reference,
@@ -1853,6 +1866,7 @@ fn answer_send(
             message.as_deref(),
             discuss,
             ops_root.as_deref(),
+            false,
         );
         return Vec::new();
     }
@@ -5970,6 +5984,10 @@ mod tests {
             Some("korapy answer repo-a#38 1"),
             "the shown command yanks"
         );
+        assert!(
+            app.toast.as_ref().is_some_and(|toast| !toast.error),
+            "the read-only preview toasts success, never an error"
+        );
         assert_eq!(press(&mut app, "Esc"), Vec::new());
         assert!(app.popup.is_some(), "Esc steps back, never out");
         // Stepping back to the rows arms `y`: it yanks the shown
@@ -6018,6 +6036,10 @@ mod tests {
             Some("korapy answer repo-a#38 --message='hold on'"),
             "the typed command shows"
         );
+        assert!(
+            app.toast.as_ref().is_some_and(|toast| !toast.error),
+            "the typed preview toasts success, never an error"
+        );
         assert_eq!(
             press(&mut app, "Esc"),
             vec![Effect::DraftSave {
@@ -6055,6 +6077,10 @@ mod tests {
             app.answer_shown.as_deref(),
             Some("korapy answer repo-a#38 --message='why not?' --discuss"),
             "the discuss command shows"
+        );
+        assert!(
+            app.toast.as_ref().is_some_and(|toast| !toast.error),
+            "the discuss preview toasts success, never an error"
         );
         assert_eq!(
             press(&mut app, "Esc"),
