@@ -59,6 +59,7 @@ from korapy import (
     needsyou,
     paths,
     pause,
+    pipeline,
     pressure,
     profiles,
     projects,
@@ -515,6 +516,279 @@ def apply_no_checks_resumes(due, *, resume_one, events=None, now=0.0):
             except Exception:
                 pass
     return {"resumed": resumed, "refused": refused}
+
+
+def _refusal_reason(err) -> str:
+    """The refusal words for a seam error, never blank. Pure.
+
+    A seam error with no message still names its class, so a
+    refused send-back always says why instead of carrying an empty
+    reason.
+    """
+    text = str(err).strip()
+    return text if text else type(err).__name__
+
+
+@dataclass(frozen=True)
+class Sendback:
+    """One send-back fix-round step: the move, the count, and what happened.
+
+    `outcome` is `"resumed"` (the live session resumed through the
+    resume seam), `"launched"` (no session to resume, so a fresh fix
+    round launched), `"refused"` (held, past the restart budget, or a
+    failed launch, with the reason naming why), or `"noop"` (no
+    fix-round event, so no seam was called). `message` is the resume
+    text sent ("" for a noop); `reason` names a refusal ("" otherwise).
+    `head` is the observed head the caller stores as the new stored
+    head; `rounds` the new `fix_rounds`; `limit_fired` whether the new
+    count runs past the max. `stamps` are the ticket's restart-budget
+    stamps after the step.
+    """
+
+    repo: str
+    number: int
+    stage: str
+    action: str
+    head: object
+    rounds: int
+    limit_fired: bool
+    outcome: str
+    stamps: tuple
+    message: str
+    reason: str
+
+
+def sendback_fix_round(
+    repo,
+    number,
+    stage,
+    event,
+    *,
+    record=None,
+    failing_checks=(),
+    refusal_cause="",
+    decision_text="",
+    stored_head=None,
+    stored_rounds=0,
+    observed_head=None,
+    max_fix_rounds,
+    resume_fn,
+    launch_fn,
+    stamps=(),
+    now=0.0,
+) -> Sendback:
+    """Order one send-back fix round through the resume seam. Pure dispatch.
+
+    `stage` is the row's pipeline stage and `event` its derived event
+    (None for a wait: a pending checks read derives no event, so the
+    stage keeps waiting and no seam is called). The counter moves
+    through `pipeline.advance_counted` on (stored head, stored
+    rounds, observed head, event); only an event whose action orders
+    a fix round (`request_fix_round`) resumes. The message comes from
+    the one renderer (`prompts.sendback_message`): a record event
+    carries the verdict plus the finding lines, a checks event the
+    failing check names, and a decision-cleared event after a refused
+    merge the recorded refusal cause plus the clearing decision text
+    (never empty instructions: an empty payload is refused with the
+    renderer message as the reason, instead of resuming with nothing
+    to say).
+
+    `resume_fn(repo, number, message)` is the existing worker-resume
+    seam and `launch_fn(repo, number, message)` the existing fresh
+    fix-round launch; both are required and the step fails closed
+    without them. A send-back resume reuses the live session and
+    never consumes the restart budget (`restart_allowed`: only
+    stop-plus-launch restarts and fresh launches count); a fix round
+    that cannot resume launches fresh through `launch_fn` and records
+    one budget unit like any fresh launch. A held ticket is refused
+    without launching (a hold never falls back to a fresh start), and
+    a launch past a spent budget is refused in the same step, so a
+    refused row never sits ordered with no event. An unexpected seam
+    failure is refused without launching, failing closed. Moving the
+    row to `stuck` on the limit or on a budget refusal is the
+    limit ticket's move, not this step's: this step only reports
+    `limit_fired`.
+    """
+    if event is None:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=stage,
+            action="none",
+            head=stored_head,
+            rounds=stored_rounds,
+            limit_fired=False,
+            outcome="noop",
+            stamps=tuple(stamps or ()),
+            message="",
+            reason="",
+        )
+    new_stage, action, new_rounds, limit_fired = pipeline.advance_counted(
+        stage,
+        event,
+        stored_head=stored_head,
+        stored_rounds=stored_rounds,
+        observed_head=observed_head,
+        max_fix_rounds=max_fix_rounds,
+    )
+    if action != "request_fix_round":
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="noop",
+            stamps=tuple(stamps or ()),
+            message="",
+            reason="",
+        )
+    facts = record if isinstance(record, dict) else {}
+    try:
+        if event == "checks_red":
+            message = prompts.sendback_message(
+                repo,
+                number,
+                verdict=str(facts.get("verdict") or "").strip(),
+                findings=facts.get("findings") or (),
+                failing_checks=failing_checks,
+            )
+        elif event == "decision_cleared":
+            message = prompts.sendback_message(
+                repo,
+                number,
+                verdict=str(facts.get("verdict") or "").strip(),
+                refusal_cause=refusal_cause,
+                decision_text=decision_text,
+            )
+        else:
+            message = prompts.sendback_message(
+                repo,
+                number,
+                verdict=str(facts.get("verdict") or "").strip(),
+                findings=facts.get("findings") or (),
+            )
+    except ValueError as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message="",
+            reason=_refusal_reason(err),
+        )
+    try:
+        resume_fn(repo, number, message)
+    except launch.HeldError as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason=_refusal_reason(err),
+        )
+    except launch.CapFull as err:
+        # A full host refuses at once: a fresh launch would hit the
+        # same full slots, so there is no fallback to attempt.
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason=_refusal_reason(err),
+        )
+    except launch.LaunchError:
+        pass
+    except Exception as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason=_refusal_reason(err),
+        )
+    else:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="resumed",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason="",
+        )
+    if not restart_allowed(list(stamps or ()), now=now):
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason=f"restart budget spent ({RESTART_BUDGET} in 24h)",
+        )
+    try:
+        launch_fn(repo, number, message)
+    except Exception as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason=_refusal_reason(err),
+        )
+    return Sendback(
+        repo=repo,
+        number=number,
+        stage=new_stage,
+        action=action,
+        head=observed_head,
+        rounds=new_rounds,
+        limit_fired=limit_fired,
+        outcome="launched",
+        stamps=tuple(record_restart(list(stamps or ()), now=now)),
+        message=message,
+        reason="",
+    )
 
 
 def run_no_checks_repair(

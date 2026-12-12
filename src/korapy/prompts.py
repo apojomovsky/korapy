@@ -90,6 +90,83 @@ def review_record_command(repo, number, commit, author):
     )
 
 
+def _finding_line(entry) -> str:
+    """One review finding as a send-back line. Pure.
+
+    The line carries the severity and the location plus the text when
+    the finding names them, so the worker sees what to fix. Anything
+    unreadable reads as written, never refused: findings are
+    reviewer-written JSON, so a terse entry still resumes with
+    whatever it said instead of failing the row.
+    """
+    if not isinstance(entry, dict):
+        return f"- {entry}"
+    severity = entry.get("severity")
+    severity = str(severity).strip() if isinstance(severity, str) else ""
+    location = entry.get("location")
+    location = str(location).strip() if isinstance(location, str) else ""
+    text = entry.get("text")
+    text = str(text).strip() if isinstance(text, str) else ""
+    head = f"[{severity or 'note'}]"
+    if location and text:
+        return f"- {head} {location}: {text}"
+    if location:
+        return f"- {head} {location}"
+    if text:
+        return f"- {head} {text}"
+    return f"- {head}"
+
+
+def sendback_message(
+    repo,
+    number,
+    *,
+    verdict="",
+    findings=(),
+    failing_checks=(),
+    refusal_cause="",
+    decision_text="",
+) -> str:
+    """The message a fix-round resume carries into the worker session. Pure.
+
+    One renderer beside `review_record_command`: the verdict plus the
+    finding lines (severities and locations), so the worker sees what
+    to fix without re-reading the record. A red-CI send-back carries
+    the failing check names instead of the whole log; a
+    decision-cleared send-back after a refused merge carries the
+    recorded refusal cause plus the clearing decision text, so a
+    still-approving record with green checks never resumes the worker
+    with empty instructions. Raises ValueError when there is nothing
+    to say, so the pass never resumes a worker with empty
+    instructions.
+    """
+    if isinstance(findings, str):
+        findings = (findings,)
+    if isinstance(failing_checks, str):
+        failing_checks = (failing_checks,)
+    lines = [f"{repo}#{number}: the loop ordered a fix round. Address every item, then finish."]
+    verdict = str(verdict or "").strip()
+    if verdict:
+        lines.append(f"Review verdict: {verdict}.")
+    for entry in findings or ():
+        lines.append(_finding_line(entry))
+    names = [str(name).strip() for name in (failing_checks or ()) if str(name).strip()]
+    if names:
+        lines.append("Failing checks:")
+        lines.extend(f"- {name}" for name in names)
+    cause = str(refusal_cause or "").strip()
+    if cause:
+        lines.append(f"The merge was refused: {cause}.")
+    decision = str(decision_text or "").strip()
+    if decision:
+        lines.append(f"Maintainer decision: {decision}.")
+    if len(lines) == 1:
+        raise ValueError(
+            f"{repo}#{number}: a fix-round resume needs a verdict, a finding, a failing check, a refusal cause or a decision"
+        )
+    return "\n".join(lines)
+
+
 #: The ejected override directory inside the ops root.
 PROMPTS_DIR = os.path.join(".korapy", "prompts")
 
