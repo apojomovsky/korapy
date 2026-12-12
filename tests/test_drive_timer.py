@@ -392,6 +392,19 @@ class InstallTimer(unittest.TestCase):
             drive.install_timer(env=home_env(), run=run)
         self.assertEqual(ctx.exception.exit_code, 3)
 
+    def test_a_seam_raise_is_unreachable(self):
+        for error in (
+            OSError("no manager on this host"),
+            subprocess.TimeoutExpired(["systemctl"], 30),
+        ):
+
+            def run(argv, timeout, _error=error):
+                raise _error
+
+            with self.subTest(error=error), self.assertRaises(units.Unreachable) as ctx:
+                drive.install_timer(env=home_env(), run=run)
+            self.assertEqual(ctx.exception.exit_code, 3)
+
     def test_an_absent_systemctl_is_unreachable_through_the_real_seam(self):
         empty = tempfile.mkdtemp(prefix="korapy-no-systemctl-")
         with mock.patch.dict(os.environ, {"PATH": empty}):
