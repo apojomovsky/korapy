@@ -78,6 +78,22 @@ def default_run(argv, timeout):
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
 
 
+def run_step(run, argv, timeout):
+    """Run one manager step through the injectable seam, mapping a raise.
+
+    A seam that raises instead of returning a result reads as
+    `Unreachable` (exit 3), exactly like the production seam's
+    returncode-127 answer: a seam raising `TimeoutExpired` must not
+    escape as a traceback. Only the raise maps here; the caller grades
+    the returned result. `serve` reaches this helper instead of naming
+    `subprocess` itself, which its import closure forbids.
+    """
+    try:
+        return run(argv, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Unreachable(f"cannot run {' '.join(argv)}: {exc}") from exc
+
+
 def _check_prefix(prefix):
     if not isinstance(prefix, str) or not _PREFIX.fullmatch(prefix):
         raise UnitsError(f"unit prefix {prefix!r} must be letters, digits, '_', '.' or '-'")
