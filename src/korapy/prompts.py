@@ -151,6 +151,15 @@ def sendback_message(
     if verdict:
         lines.append(f"Review verdict: {verdict}.")
     for entry in findings or ():
+        if isinstance(entry, str) and not entry.strip():
+            continue
+        if isinstance(entry, dict):
+            location = entry.get("location")
+            location = location.strip() if isinstance(location, str) else ""
+            text = entry.get("text")
+            text = text.strip() if isinstance(text, str) else ""
+            if not location and not text:
+                continue
         lines.append(_finding_line(entry))
     names = [str(name).strip() for name in (failing_checks or ()) if str(name).strip()]
     if names:

@@ -142,6 +142,21 @@ class SendbackMessageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             prompts.sendback_message(REPO, NUMBER, findings="  ")
 
+    def test_blank_sequence_findings_still_raise(self):
+        for findings in (("",), ("  ",), ({},), ("", {}), ("  ", {"severity": " "})):
+            with self.subTest(findings=findings):
+                with self.assertRaises(ValueError):
+                    prompts.sendback_message(REPO, NUMBER, findings=findings)
+
+    def test_blank_entries_are_skipped_beside_real_content(self):
+        message = prompts.sendback_message(
+            REPO,
+            NUMBER,
+            findings=["see thread", "", "  ", {}, {"severity": "high", "text": "  "}],
+        )
+        self.assertIn("see thread", message)
+        self.assertEqual(message.count("\n- "), 1)
+
 
 class AdvanceCountedTest(unittest.TestCase):
     def test_a_fix_round_on_the_same_head_increments(self):
