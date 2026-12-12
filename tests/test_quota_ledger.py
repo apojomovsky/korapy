@@ -102,6 +102,16 @@ class FailureNote(unittest.TestCase):
         self.assertNotIn(secret, note)
         self.assertIn("<redacted>", note)
 
+    def test_a_short_environment_value_stays_on_the_raw_path_by_design(self):
+        # Conscious deviation from the never-contains-an-environment-value
+        # acceptance (ticket 2186): values under ERROR_NOTE_MIN_SECRET stay
+        # so ordinary words survive; see the constant's comment.
+        fragment = "korapy7"
+        self.assertLess(len(fragment), accounts.ERROR_NOTE_MIN_SECRET)
+        with mock.patch.dict(os.environ, {"KORAPY_TEST_FRAGMENT": fragment}):
+            note = ql.failure_note(OSError(f"usage refused for {fragment}"))
+        self.assertIn(fragment, note)
+
     def test_a_broken_scrub_falls_back_to_the_class(self):
         raw = OSError("/accounts/svc/.local/bin/muse: denied")
         with mock.patch.object(accounts, "scrub_note", side_effect=RuntimeError("no scrub")):
