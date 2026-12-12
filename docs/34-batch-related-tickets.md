@@ -1,4 +1,4 @@
-# 33: batch related tickets into one pull request
+# 34: batch related tickets into one pull request
 
 Status: design, awaiting maintainer approval (no product code ships with this doc).
 
@@ -166,7 +166,14 @@ PROPOSED: two labels parsed by one pure helper beside the scorer.
 opts the ticket out of every batch. A forced pair still passes the
 section 2 exclusions: the tags override the score, never safety. An
 unresolvable `batch:with:` ref (closed, missing or foreign repo) is
-ignored with a journal line, never an error.
+ignored with a journal line, never an error. Forcing is pairwise and
+never transitive (A forcing B and B forcing C forms no A-C link on
+that account; each forced pair competes on its own), and forced pairs
+still obey the cap and the size budget: the grouper seats forced
+pairs first in sorted `(repo, number)` order, and a forced link that
+would push a batch past `max_tickets` or the size budget is left out
+of the batch with a journal line naming the dropped link, so two
+passes form the same batches from the same pool.
 
 ## 2. Shape, cap and exclusions
 
@@ -207,8 +214,11 @@ consecutive passes where the formed batch gates all-transient-skip;
 past that the batch dissolves with a `batch-dissolved` journal line
 naming the blocking member and code, and the members compete singly
 again. The count is consecutive formed-but-unlaunched passes for one
-batch id with no launch between, read off the journal that already
-carries the batch events: no new state file.
+deterministic `batch-` member-set id with no launch between, keyed on
+that id and never on the provisional per-pass `drive-` claim id
+(`mint_agent` hashes the epoch seconds, so a fresh `drive-` id every
+pass could never reach 3 consecutive passes), read off the journal
+that already carries the batch events: no new state file.
 
 ## 3. Batch state and the launch path
 
@@ -242,12 +252,32 @@ Launch is one worker, one branch, one pull request:
   singly again as today.
 - Claim every member with the minted id. The pass calls
   `store.claim` per member with the same id it gated with.
-  Per-ticket claims keep every row-keyed reader working unchanged:
-  claim routing, review takeover, the stuck sweep and the area lock
-  all key on `row.agent`. In hub mode each member is proposed in
+  Per-ticket claims keep the id-keyed readers working unchanged:
+  claim routing, review takeover and the area lock all key on
+  `row.agent`. In hub mode each member is proposed in
   turn with the one id; on any conflict the already-granted members
   release best-effort, mirroring the `_mint_claim` grant-then-release
   path, so a half-granted batch never fences the next pass.
+- One worker maps to N member tickets for liveness through the lead.
+  The worker runs on the lead unit and heartbeats the lead ticket
+  only: registry entries are keyed by unit name with one ticket each,
+  so one unit cannot heartbeat one entry per member. The liveness
+  readers key on the ticket, not the id: the stuck sweep resolves
+  each claim through `entry_for_claim` by `(repo, number)` and checks
+  a live unit for that same ticket, so a member with no entry and no
+  unit of its own would verdict `restart` while the worker is
+  healthy. PROPOSED: the sweep, the finished-claims scan and the hub
+  heartbeat's liveness read recompute the formed batch from the live
+  rows with the same deterministic grouping (no new state) and treat
+  every member as sharing the lead's liveness: while the lead unit is
+  live with a fresh lead entry, non-lead members never verdict
+  `restart` (they watch at most); the hub heartbeat keeps renewing
+  one entry per member claim as today (it already iterates store
+  claims, never registry entries); the finished-claims scan reads the
+  lead entry for the batch. The pinning test uses a fake registry
+  with a healthy lead (live unit, fresh entry) and member claims
+  carrying the batch id with no entries and no units of their own:
+  no member may verdict `restart`.
 - The area re-check excludes the batch's own id. Doc 18's claiming
   loop re-runs `area_hold` with same-pass rows added to the holder
   set; batch members would otherwise refuse each other (member one
@@ -325,9 +355,13 @@ area, or the forcing tag), and for a withheld member names the
 batch plus the member whose gate verdict blocks it with that
 member's skip code. The snapshot drive section lists formed batches
 beside the existing `skipped_by_reason` counts, and the journal
-carries the three batch events. Exit codes are unchanged: batching
-only ever withholds a start (a skip, exit 1 semantics kept), and no
-new exit meaning ships.
+carries the three batch events. The dashboard names a batch through
+the existing waits path only: withheld members already emit one
+`batch-waiting` waits row each naming the batch, which the dashboard
+renders like any other wait, so no new snapshot key ships that the
+dashboard's strict drive-view validation would ignore. Exit codes
+are unchanged: batching only ever withholds a start (a skip, exit 1
+semantics kept), and no new exit meaning ships.
 
 PROPOSED settings, registered beside the scorer's owning module (the
 way `drive.backfill.*` keys live in `backfill.py`) so the generated
@@ -367,7 +401,10 @@ The ticket's acceptance split, after approval:
    hub: members gate singly when dissolved, the second member never
    area-refuses the first (mint precedes the gate), a lost hub race
    releases the granted members, a batch that gates
-   all-transient-skip dissolves past the cap. Zero GitHub calls.
+   all-transient-skip dissolves past the cap, and a fake-registry
+   stuck sweep with a healthy lead (live unit, fresh lead entry) and
+   member claims carrying the batch id verdicts no member `restart`.
+   Zero GitHub calls.
 3. The combined brief and review. The `batch` prompt block with
    verbatim checklists, the reviewer per-member checklist,
    per-member records at one head, split-out on block, merge with
@@ -375,9 +412,12 @@ The ticket's acceptance split, after approval:
    reviewrecord and forge seams. GitHub cost of the ship step is the
    unchanged per-merge price from doc 19.
 4. The override tags and surfaces. Tag parsing in the grouping
-   caller, the `why` batch lines, the snapshot batch listing, the
-   commands reference line, and this doc's status update. Tests
-   render pure data; the `why` test pins the withheld-member line.
+   caller, the `why` batch lines, the snapshot batch listing with its
+   `batch-waiting` waits rows as the dashboard surface (no new
+   dashboard key), the commands reference line, and this doc's status
+   update. Tests render pure data; the `why` test pins the
+   withheld-member line and a dashboard test pins that a formed batch
+   renders its `batch-waiting` waits rows.
 
 ## Options:
 
