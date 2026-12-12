@@ -297,7 +297,8 @@ enum Startup {
 /// against the built-for pair. A match (or a schema warning) folds
 /// into the footer; an API mismatch refuses fleet data; a 401 keeps
 /// its own footer instead of the down state; a down server stays up
-/// in the interactive loop and exits 3 in `--plain`.
+/// in the interactive loop, and in `--plain` the snapshot poll still
+/// runs and drives the line (exit 3 only when it fails too).
 fn startup_version(client: &Client, app: &mut App) -> Startup {
     match client.version() {
         Ok(doc) => match app::check_version(&doc) {
@@ -394,6 +395,7 @@ fn version_fingerprint(answer: &Result<VersionDoc, ClientError>) -> String {
     match answer {
         Ok(doc) => format!("ok {} {}", doc.api, doc.schema_version),
         Err(ClientError::Down(_)) => "down".to_string(),
+        Err(ClientError::BadSnapshot(_)) => "bad-snapshot".to_string(),
         Err(ClientError::Slow { .. }) => "slow".to_string(),
         Err(ClientError::Warming) => "warming".to_string(),
         Err(ClientError::Unauthorized) => "unauthorized".to_string(),
@@ -1122,11 +1124,23 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
     // back to the never line.
     if matches!(
         app.footer,
-        Some(Footer::Down { .. }) | Some(Footer::Slow { .. })
+        Some(Footer::Down { .. }) | Some(Footer::Slow { .. }) | Some(Footer::BadSnapshot { .. })
     ) {
         return (footer_line(app), 3);
     }
     (words::down_line(words::NEVER), 3)
+}
+
+/// The `--verbose` stderr note for an unreadable answer: the same
+/// reasoned footer sentence `--plain` prints, so a failure that
+/// hides behind a saved copy still names its cause. `None` for
+/// every other footer (an unreachable server already names itself
+/// on stdout), so verbose stays quiet unless the answer needs it.
+fn verbose_bad_answer_note(app: &App) -> Option<String> {
+    match &app.footer {
+        Some(Footer::BadSnapshot { .. }) => Some(format!("korapy-tui: {}", footer_line(app))),
+        _ => None,
+    }
 }
 
 /// Whether a keypress is already waiting on stdin: the OSC 11 query
@@ -1373,18 +1387,13 @@ fn run_plain(
             println!("{}", words::WRONG_TOKEN);
             return 3;
         }
-        Startup::Down => {
-            // The version route never answered: name the tried
-            // address and the poll interval like the cold footer
-            // does, through the same sanitiser.
-            let addr = client.addr().to_string();
-            println!(
-                "{}",
-                words::cannot_reach_at_line(&render::clean(&addr), poll_s.max(1))
-            );
-            return 3;
-        }
-        Startup::Go => {}
+        // The version route never answered, or answered
+        // unreadably: the snapshot poll still runs below and its
+        // result drives the line, so a version-only failure never
+        // reads as a dead server while `/v1/snapshot` is healthy.
+        // A server that stays down fails the poll too, and the
+        // cold down footer names the same tried address.
+        Startup::Down | Startup::Go => {}
     }
     // The startup warning survives this poll at the same schema
     // (`note_fetch` keeps it); a schema that moved between the two
@@ -1396,6 +1405,14 @@ fn run_plain(
     // A good plain poll refreshes the saved copy for the next
     // interactive start; `--plain` never reads it.
     saver.maybe_write(client.addr(), &app);
+    // `--verbose` names the unreadable answer on stderr beside the
+    // stdout line, so a saved copy hiding the failure still leaves
+    // the reason in the log.
+    if saver.verbose {
+        if let Some(note) = verbose_bad_answer_note(&app) {
+            eprintln!("{note}");
+        }
+    }
     if let PlainView::Log(ref_) = &view {
         return run_plain_log(client, &app, ascii, ref_);
     }
@@ -2481,6 +2498,52 @@ mod tests {
         (addr, handle)
     }
 
+    /// A fake server answering a fixed version body once and a fixed
+    /// snapshot body after: the version route carries `version_body`
+    /// verbatim (an undecodable body exercises the version-decode
+    /// path), the snapshot route carries `snapshot_schema`.
+    fn fake_version_body_then_snapshot(
+        version_body: &str,
+        snapshot_schema: u32,
+        calls: usize,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let version_body = version_body.to_string();
+        let handle = thread::spawn(move || {
+            for _ in 0..calls {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let answer = if first.starts_with("GET /v1/version ") {
+                    response("200 OK", &version_body)
+                } else {
+                    response(
+                        "200 OK",
+                        &format!("{{\"schema_version\":{snapshot_schema}}}"),
+                    )
+                };
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
     /// A fake server scripting an API-major pair: the first version
     /// read reports `first_api` at the built schema, the snapshot
     /// carries `snapshot_schema`, and the second version read reports
@@ -3348,6 +3411,43 @@ mod tests {
     }
 
     #[test]
+    fn plain_with_an_undecodable_version_still_prints_home() {
+        // The ticket's failing shape: the version route answers 200
+        // with a body the client cannot decode while `/v1/snapshot`
+        // is healthy. `--plain` still polls the snapshot and prints
+        // Home (exit 0): a version decode never reads as unreachable.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_body_then_snapshot("not json", built, 2);
+        let client = Client::loopback(&addr).unwrap();
+        let mut saver = Saver {
+            enabled: false,
+            verbose: false,
+            last: None,
+            env: korapy_tui::saved::Env::default(),
+        };
+        let choice = theme::ColorChoice {
+            depth: theme::ColorDepth::None,
+            theme: Theme::Dark,
+            query_background: false,
+            reason: "test".to_string(),
+        };
+        assert_eq!(
+            run_plain(
+                &client,
+                false,
+                &choice,
+                Theme::Dark,
+                constants::POLL_S_DEFAULT,
+                PlainView::Home,
+                &mut saver,
+            ),
+            0,
+            "a version decode still polls the snapshot"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn plain_rechecks_the_version_when_the_snapshot_moves_schema() {
         // Version reads the built schema at startup, the snapshot
         // carries one newer, the re-check confirms it: the plain path
@@ -3606,6 +3706,39 @@ mod tests {
             line: refusal.clone(),
         });
         assert_eq!(plain_result(&waiting, false, PlainView::Home), (refusal, 0));
+        waiting.footer = Some(Footer::BadSnapshot {
+            age_s: 0,
+            addr: Some("127.0.0.1:8420".to_string()),
+            detail: "expected value".to_string(),
+        });
+        let (line, code) = plain_result(&waiting, false, PlainView::Home);
+        assert_eq!(code, 3);
+        assert!(
+            line.contains("The server answered, but the TUI could not read its answer"),
+            "a cold bad snapshot names the unreadable answer, got {line:?}"
+        );
+        assert!(
+            line.contains("expected value") && line.contains("127.0.0.1:8420"),
+            "a cold bad snapshot names the reason and the address, got {line:?}"
+        );
+        assert!(
+            !line.contains("Cannot reach") && !line.contains("unreachable"),
+            "unreadable data never reads as unreachable, got {line:?}"
+        );
+        assert_eq!(
+            verbose_bad_answer_note(&waiting),
+            Some(format!("korapy-tui: {line}")),
+            "verbose prints the same reasoned sentence to stderr"
+        );
+        waiting.footer = Some(Footer::Down {
+            age_s: 0,
+            addr: Some("127.0.0.1:8420".to_string()),
+        });
+        assert_eq!(
+            verbose_bad_answer_note(&waiting),
+            None,
+            "verbose prints no answer note for an unreachable server"
+        );
     }
 
     #[test]

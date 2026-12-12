@@ -301,6 +301,15 @@ pub(crate) fn saved_title(app: &App) -> String {
 /// `down_sentence`, so every surface names the same sentence.
 fn saved_outage_sentence(app: &App) -> Option<String> {
     match &app.footer {
+        // A saved copy behind an unreadable answer names the
+        // answered-but-unreadable sentence with its reason (the
+        // `down_sentence` saved prefix adds the copy age beside
+        // it), so days-old data never passes for a live view.
+        Some(Footer::BadSnapshot { detail, .. }) => Some(words::bad_snapshot_at_line(
+            &clean(&app.server_addr),
+            app.retry_in_s.max(1),
+            detail,
+        )),
         Some(Footer::Down { .. }) => Some(words::cannot_reach_at_line(
             &clean(&app.server_addr),
             app.retry_in_s.max(1),
@@ -406,6 +415,22 @@ pub(crate) fn down_sentence(app: &App) -> Option<String> {
         )),
         Some(Footer::Down { .. }) if app.snapshot.is_none() => Some(words::down_line(words::NEVER)),
         Some(Footer::Down { age_s, .. }) => Some(words::down_line(&words::compact_age(*age_s))),
+        Some(Footer::BadSnapshot {
+            addr: Some(addr),
+            detail,
+            ..
+        }) if app.snapshot.is_none() => Some(words::bad_snapshot_at_line(
+            &clean(addr),
+            app.retry_in_s.max(1),
+            detail,
+        )),
+        Some(Footer::BadSnapshot { detail, .. }) if app.snapshot.is_none() => {
+            Some(words::bad_snapshot_line(words::NEVER, detail))
+        }
+        Some(Footer::BadSnapshot { age_s, detail, .. }) => Some(words::bad_snapshot_line(
+            &words::compact_age(*age_s),
+            detail,
+        )),
         _ => None,
     }
 }
@@ -427,6 +452,14 @@ pub enum Outage<'a> {
         /// The tried address and retry countdown before the first read.
         cold: Option<(&'a str, u64)>,
     },
+    /// Answered but unreadable; cold names the tried address and
+    /// retry, reason names the short failure detail from the footer.
+    BadSnapshot {
+        /// The tried address and retry countdown before the first read.
+        cold: Option<(&'a str, u64)>,
+        /// The short failure reason the title renders beside the age.
+        reason: Option<&'a str>,
+    },
     /// Answered TCP but never replied; cold as above.
     Slow {
         /// Seconds the timed-out read already spent.
@@ -442,11 +475,15 @@ impl<'a> Outage<'a> {
     /// One value travels from the footer to every title instead of a
     /// bool plus a cold tuple, so a new state can never split the
     /// header from the footer.
-    pub fn of(footer: &Option<crate::app::Footer>, cold: Option<(&'a str, u64)>) -> Self {
+    pub fn of(footer: &'a Option<crate::app::Footer>, cold: Option<(&'a str, u64)>) -> Self {
         match footer {
             Some(crate::app::Footer::Slow { elapsed_s, .. }) => Outage::Slow {
                 elapsed_s: *elapsed_s,
                 cold,
+            },
+            Some(crate::app::Footer::BadSnapshot { detail, .. }) => Outage::BadSnapshot {
+                cold,
+                reason: Some(detail.as_str()),
             },
             Some(crate::app::Footer::Down { .. }) => Outage::Down { cold },
             Some(crate::app::Footer::Ok { read_s, .. }) => Outage::Live { read_s: *read_s },
@@ -463,7 +500,9 @@ impl<'a> Outage<'a> {
     pub fn cold(self) -> Option<(&'a str, u64)> {
         match self {
             Outage::Live { .. } => None,
-            Outage::Down { cold } | Outage::Slow { cold, .. } => cold,
+            Outage::Down { cold }
+            | Outage::Slow { cold, .. }
+            | Outage::BadSnapshot { cold, .. } => cold,
         }
     }
 }
@@ -485,6 +524,12 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
                 None => words::UNKNOWN_HOST.to_string(),
             };
             match outage {
+                Outage::BadSnapshot { reason, .. } => {
+                    return format!(
+                        "{host}  {}",
+                        words::bad_snapshot_line(&words::compact_age(age_s), reason.unwrap_or(""))
+                    );
+                }
                 Outage::Down { .. } => {
                     return format!("{host}  {}", words::down_line(&words::compact_age(age_s)));
                 }
@@ -527,6 +572,13 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
                 cold: Some((addr, retry_s)),
             } => words::cannot_reach_at_line(&clean(addr), retry_s.max(1)),
             Outage::Down { cold: None } => words::down_line(words::NEVER),
+            Outage::BadSnapshot {
+                cold: Some((addr, retry_s)),
+                reason,
+            } => words::bad_snapshot_at_line(&clean(addr), retry_s.max(1), reason.unwrap_or("")),
+            Outage::BadSnapshot { cold: None, reason } => {
+                words::bad_snapshot_line(words::NEVER, reason.unwrap_or(""))
+            }
             Outage::Live { .. } => words::NO_SNAPSHOT_YET.to_string(),
         },
     }
@@ -543,7 +595,9 @@ pub fn footer_line(app: &App) -> String {
         // through the same clean as every server string, so a
         // control byte there can never move the cursor either.
         Some(Footer::Waiting { addr }) => words::waiting_line(&clean(addr)),
-        Some(Footer::Down { .. }) | Some(Footer::Slow { .. }) => {
+        Some(Footer::Down { .. })
+        | Some(Footer::Slow { .. })
+        | Some(Footer::BadSnapshot { .. }) => {
             down_sentence(app).unwrap_or_else(|| words::down_line(words::NEVER))
         }
         Some(Footer::WrongToken) => words::WRONG_TOKEN.to_string(),
@@ -2812,6 +2866,9 @@ pub(crate) fn cold_info(app: &App) -> Option<(&str, u64)> {
         })
         | Some(Footer::Slow {
             addr: Some(addr), ..
+        })
+        | Some(Footer::BadSnapshot {
+            addr: Some(addr), ..
         }) if app.snapshot.is_none() => Some((addr.as_str(), app.retry_in_s.max(1))),
         _ => None,
     }
@@ -2894,6 +2951,7 @@ pub fn plain_agents_lines(app: &App, ascii: bool) -> Vec<String> {
         Some(crate::app::Footer::Ok { .. })
         | Some(crate::app::Footer::Down { .. })
         | Some(crate::app::Footer::Slow { .. })
+        | Some(crate::app::Footer::BadSnapshot { .. })
         | None => {}
         _ => lines.push(footer_line(app)),
     }
@@ -2958,6 +3016,7 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         Some(crate::app::Footer::Ok { .. })
         | Some(crate::app::Footer::Down { .. })
         | Some(crate::app::Footer::Slow { .. })
+        | Some(crate::app::Footer::BadSnapshot { .. })
         | None => {}
         _ => lines.push(footer_line(app)),
     }
@@ -9203,6 +9262,45 @@ mod tests {
         assert!(
             out.contains("Server slow (5 s); showing data from 4m."),
             "the drawn screen adds the slow sentence below the saved title, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_first_request_adds_the_reason_beside_the_saved_age() {
+        // The server answered but the body does not decode: the copy
+        // stays on screen and the footer pairs the saved age with
+        // the answered-but-unreadable sentence and its reason, so a
+        // days-old copy never passes for a live view.
+        use crate::client::ClientError;
+        let mut app = saved_app();
+        app.note_fetch(Err(ClientError::BadSnapshot("expected value".to_string())));
+        let line = footer_line(&app);
+        assert!(
+            line.contains("saved copy, 4m"),
+            "the unreadable footer keeps the saved line, got {line:?}"
+        );
+        assert!(
+            line.contains("The server answered, but the TUI could not read its answer"),
+            "the unreadable footer names the answer, got {line:?}"
+        );
+        assert!(
+            line.contains("expected value"),
+            "the unreadable footer names the reason, got {line:?}"
+        );
+        assert!(
+            !line.contains("Cannot reach") && !line.contains("unreachable"),
+            "the unreadable footer never reads as unreachable, got {line:?}"
+        );
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("saved copy, 4m"),
+            "the saved header survives the unreadable answer, got {out:?}"
+        );
+        assert!(
+            out.contains("expected value"),
+            "the drawn screen names the reason below the saved title, got {out:?}"
         );
     }
 

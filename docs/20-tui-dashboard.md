@@ -717,6 +717,17 @@ The never-derive rule, enforced there:
   `05-dashboard-api.md` section 4), missing fields deserialize
   as null or absent and render as the no-reading wording in
   section 1.1, and no field is renamed on the way to the screen.
+- A quota provider whose reader failed sends `windows: null`
+  (and `mark: null`) beside its state, staleness and failure
+  note: the TUI reads that as no windows for that provider, so
+  the provider draws no meter but keeps a failure-note row
+  naming the stale reason and the recorded error, while the
+  rest of the snapshot still decodes and the Limits card
+  carries the server's note. A failed read never reads as
+  healthy: the note row drops the sent `ok` mark, and a
+  server-marked stale failure leads with the `old data` word. A
+  null `windows` is a failed reading, never an unreachable
+  server (section 2.4).
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
   (schema version 14 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
@@ -724,24 +735,46 @@ The never-derive rule, enforced there:
 
 ### 2.4 When the API is down, and when the schema changes
 
-API down (connection refused, timeout, `5xx`, or a body that is
-not JSON): the TUI keeps its last good screen, names the outage
-in the Home title bar (and once in the agent view header) with
-the last-good age, and retries on the poll timer with a
-capped backoff (the poll interval doubling to at most 30 s,
-reset on the first success). It never blanks the panes, never
-shows a zero fleet as truth, and never exits on a failed poll:
-`korapy serve` being restarted is a normal event. Before the
-first success there are no panes to keep, so the screen reads
-an honest empty instead: the header says the server cannot be
-reached at the tried address with the live retry countdown (the
-same doubling backoff the scheduler waits: one interval after
-the first miss, doubling to at most 30 s), the body
-says what to do in one line, and the list-fallback lines stay
-out; `--plain` prints the same sentence and exits 3. A failed `/v1/peek` degrades only its own
-pane (section 1.1); the Home panes keep their as-of time. The
-footer always distinguishes three states in words: ok (with the
-as-of age), down (with the last-good as-of time), and schema
+API down (connection refused, timeout, a 5xx, or a reply with
+no parseable status line): the TUI keeps its last good screen,
+names the outage in the Home title bar (and once in the agent
+view header) with the last-good age, and retries on the poll
+timer with a capped backoff (the poll interval doubling to at
+most 30 s, reset on the first success). It never blanks the
+panes, never shows a zero fleet as truth, and never exits on a
+failed poll: `korapy serve` being restarted is a normal event.
+A server that answered but whose answer the TUI could not read
+(a 200 with a body that is not a snapshot, or a body past the
+512 KiB read cap) is not unreachable: it keeps the same screen
+and retry, but the title and footer name the
+answered-but-unreadable sentence with the short reason instead
+of the cannot-reach sentence (`The server answered, but the TUI
+could not read its answer: <reason>`; the reason is the decode
+error or the cap the body exceeded, truncated to 120 runes).
+`--verbose` prints that same sentence to stderr, and `--plain`
+prints it on stdout. A saved copy behind an unreadable answer
+keeps its age label beside that sentence, so a days-old copy
+never passes for a live view. Before the first success there
+are no panes to keep, so the screen reads an honest empty
+instead: the header says the server cannot be reached at the
+tried address with the live retry countdown (the same doubling
+backoff the scheduler waits: one interval after the first miss,
+doubling to at most 30 s), or the unreadable answer with its
+reason at the tried address for a first read the TUI could not
+decode, the body says what to do in one line, and the
+list-fallback lines stay out; `--plain` prints the same
+sentence and exits 3. A failed `/v1/peek` degrades only its own
+pane (section 1.1); the Home panes keep their as-of time. A
+failed `/v1/version`, `/v1/peek` or `/v1/timeline` decode never
+drives the reachability footer: those routes degrade their own
+pane, backoff or fallback instead. In `--plain` a failed
+startup version read (down or undecodable) still runs the
+snapshot poll and the poll result drives the printed line, so
+a version-only failure never prints the unreachable sentence
+while `/v1/snapshot` is healthy. The footer always
+distinguishes four states in words: ok (with the as-of age),
+down (with the last-good as-of time), answered-but-unreadable
+(with the reason and the last-good as-of time), and schema
 warning (below). Degraded state is shown, never hidden behind a
 spinner, mirroring the `/v1/health` rule. After three missed
 polls the panes dim (amber) but nothing blanks: dimmed data is
@@ -784,7 +817,8 @@ convention that 4 is configuration or usage. An unreachable
 server, including at startup, is not an exit at all: section
 2.4 above keeps the program up and retrying. `--plain` (or a
 stdout that is not a tty) prints the Home view once as plain
-lines and exits 0, or exit 3 when the server is unreachable.
+lines and exits 0, or exit 3 when the server is unreachable or
+its answer is unreadable.
 The TUI has no other exit codes in version 1 because it decides
 nothing else a script branches on.
 
