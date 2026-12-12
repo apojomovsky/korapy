@@ -275,9 +275,10 @@ marks it "by branch protection, not by token" is reported with the
 protection state, not failed, and fails only when protection is off
 or absent (with the fix line pointing at setup step 5). Exit 1 when
 a check fails (an identity below its minimum, an unprotected merge
-power its role must not have, or a settings power anywhere, each
-naming the token source shape and the fix, never the token), 3 when
-GitHub is unreachable, 4 on a configuration error.
+power its role must not have, a settings power anywhere, or a
+leftover probe ref after a proved push, each naming the token source
+shape and the fix, never the token), 3 when GitHub is unreachable,
+4 on a configuration error.
 
 ## 6. Commit identity
 
@@ -293,9 +294,10 @@ launch environment; the resolver itself stays pure over the
 (role, login) pair (no GitHub call). When that once-per-launch login
 read fails (for example the role token was revoked between setup and
 first launch and the read 401s), the launch blocks with exit 3 and a
-`needs you` item naming the role and the source shape with the exact
-fix, and never falls back to the operator author or any other
-identity. The launch overlay exports the
+`needs you` item naming the role and the full source value (for
+example `worker:env:VARNAME`) with the exact fix, and never falls
+back to the operator author or any other identity. The launch
+overlay exports the
 result as `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
 `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` for every agent
 launch, so the commit author follows the role even when the worktree
@@ -420,8 +422,10 @@ network, no real accounts, no real token files outside temp dirs):
 4. Commit identity: the pure `author_for(role, login)` resolver and
    the launch overlay wiring (login resolved once per launch
    through the forge adapter), with tests pinning the
-   login-to-address mapping over plain pairs and the
-   single-account no-change rule.
+   login-to-address mapping over plain pairs, the
+   single-account no-change rule, and the launch-time login-read
+   failure (exit 3 with the `needs you` item, and no fallback
+   author).
 5. Degraded modes: revoked-token exit 3 with the `needs you` item and
    no silent fallback (a test proves the fallback never fires), the
    named missing-permission fix lines, and the mid-ticket switch rule
