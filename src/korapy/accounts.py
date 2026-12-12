@@ -117,13 +117,13 @@ def scrub_note(text: str) -> str:
 _scrub_note = scrub_note
 
 
-def _note_detail(exc: BaseException) -> str:
+def note_detail(exc: BaseException) -> str:
     """The short safe detail for `exc`: a deadline, a message, or a missing path.
 
     A timeout names its deadline instead of quoting the command, whose
-    arguments may carry paths. An OS error keeps its message and, when
-    the message does not already name it, the missing path. Anything
-    else keeps its first line. Callers scrub and cap the result.
+    arguments may carry paths or tokens. An OS error keeps its message
+    and, when the message does not already name it, the missing path.
+    Anything else keeps its first line. Callers scrub and cap the result.
     """
     if isinstance(exc, subprocess.TimeoutExpired):
         timeout = getattr(exc, "timeout", None)
@@ -139,6 +139,12 @@ def _note_detail(exc: BaseException) -> str:
             base = f"{base}: {filename}" if base else filename
         return base
     return (str(exc).splitlines() or [""])[0]
+
+
+#: The spelling this helper had before it went public; ledger storage
+#: and reader notes share one detail shaper, so timeouts never quote
+#: the command whose arguments may carry tokens.
+_note_detail = note_detail
 
 
 def error_note(what: object, exc: BaseException) -> str:
@@ -158,7 +164,7 @@ def error_note(what: object, exc: BaseException) -> str:
     cls = type(exc).__name__
     try:
         prefix = " ".join(str(what).split())
-        detail = _note_detail(exc)
+        detail = note_detail(exc)
         detail = scrub_note(" ".join(str(detail).split()))[:ERROR_NOTE_LIMIT]
         prefix = scrub_note(prefix)
     except Exception:

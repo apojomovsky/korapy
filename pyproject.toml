@@ -290,6 +290,8 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/push.py" = ["TID251"]
 # run defaults to subprocess; tests inject.
 "src/korapy/pushenv.py" = ["TID251"]
+# Failure notes name the TimeoutExpired type; the module spawns nothing.
+"src/korapy/quota_ledger.py" = ["TID251"]
 # Hostname only, no traffic.
 "src/korapy/registry.py" = ["TID251"]
 # Grandfathered resource probes.

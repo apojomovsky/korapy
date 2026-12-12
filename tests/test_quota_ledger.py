@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -107,6 +108,27 @@ class FailureNote(unittest.TestCase):
             note = ql.failure_note(raw)
         self.assertEqual(note, "OSError")
         self.assertNotIn("/accounts/svc", note)
+
+    def test_a_raising_message_falls_back_to_the_class(self):
+        class BadStr(OSError):
+            def __str__(self):
+                raise RuntimeError("no string form")
+
+        note = ql.failure_note(BadStr())
+        self.assertEqual(note, "BadStr")
+
+    def test_a_timeout_names_only_its_deadline(self):
+        token = "korapy-test-token-2186-xyz"
+        err = subprocess.TimeoutExpired(["muse", "usage", "--json", "--token", token], 30)
+        note = ql.failure_note(err)
+        self.assertIn("TimeoutExpired", note)
+        self.assertIn("30", note)
+        self.assertNotIn(token, note)
+        self.assertNotIn("usage", note)
+
+    def test_a_timeout_without_a_deadline_still_names_its_class(self):
+        err = subprocess.TimeoutExpired(["muse", "usage", "--json"], None)  # ty: ignore[invalid-argument-type]
+        self.assertEqual(ql.failure_note(err), "TimeoutExpired")
 
 
 class ReactiveMarks(unittest.TestCase):

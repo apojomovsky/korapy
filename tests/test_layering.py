@@ -96,6 +96,8 @@ SEAMS = frozenset(
         "src/korapy/push.py",
         # run defaults to subprocess; tests inject.
         "src/korapy/pushenv.py",
+        # Failure notes name the TimeoutExpired type; the module spawns nothing.
+        "src/korapy/quota_ledger.py",
         # Hostname only, no traffic.
         "src/korapy/registry.py",
         # Grandfathered resource probes.
