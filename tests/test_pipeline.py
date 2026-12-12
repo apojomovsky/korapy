@@ -186,6 +186,50 @@ class PipelineStoreTest(unittest.TestCase):
         self.assertEqual(row["updated_at"], 130.0)
         self.assertEqual(row["fix_rounds"], 2)
 
+    def test_same_holder_reclaim_fills_a_missing_row(self):
+        self._seed_issue()
+        self.store.claim("app", 7, "agent-1", "host-1", now=100.0)
+        self.store._conn.execute("DELETE FROM pipeline WHERE repo=? AND number=?", ("app", 7))
+        self.assertIsNone(self.store.pipeline_get("app", 7))
+        self.store.claim("app", 7, "agent-1", "host-1", now=110.0)
+        row = self.store.pipeline_get("app", 7)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["stage"], "working")
+
+    def test_same_holder_reclaim_keeps_an_existing_stage(self):
+        self._seed_issue()
+        self.store.claim("app", 7, "agent-1", "host-1", now=100.0)
+        self.store.pipeline_set("app", 7, "sent_back", now=110.0, fix_rounds=2)
+        self.store.claim("app", 7, "agent-1", "host-1", now=120.0)
+        row = self.store.pipeline_get("app", 7)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["stage"], "sent_back")
+        self.assertEqual(row["fix_rounds"], 2)
+
+    def test_same_holder_epoch_adoption_fills_a_missing_row(self):
+        self._seed_issue()
+        self.store.claim("app", 7, "agent-1", "host-1", now=100.0)
+        self.store._conn.execute("DELETE FROM pipeline WHERE repo=? AND number=?", ("app", 7))
+        self.assertIsNone(self.store.pipeline_get("app", 7))
+        self.store.claim("app", 7, "agent-1", "host-1", now=110.0, epoch=2)
+        row = self.store.pipeline_get("app", 7)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["stage"], "working")
+
+    def test_same_holder_epoch_adoption_keeps_an_existing_stage(self):
+        self._seed_issue()
+        self.store.claim("app", 7, "agent-1", "host-1", now=100.0)
+        self.store.pipeline_set("app", 7, "sent_back", now=110.0, fix_rounds=2)
+        self.store.claim("app", 7, "agent-1", "host-1", now=120.0, epoch=2)
+        row = self.store.pipeline_get("app", 7)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["stage"], "sent_back")
+        self.assertEqual(row["fix_rounds"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

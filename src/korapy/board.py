@@ -408,7 +408,7 @@ def _migrate_7_to_8(conn):
 def _migrate_8_to_9(conn):
     """Forward a version-8 database: add the loop-owned pipeline table."""
     conn.execute(_PIPELINE_DDL)
-    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    conn.execute("PRAGMA user_version=9")
 
 
 #: SQLite primary error codes where a failed ``VACUUM INTO`` means the
@@ -1352,7 +1352,11 @@ class Store:
                         "UPDATE claims SET epoch=?, claimed_at=? WHERE repo=? AND number=?",
                         (epoch, now, repo, number),
                     )
+                    if self.pipeline_get(repo, number) is None:
+                        self.pipeline_set(repo, number, "working", now=now)
                     return Claim(repo, number, row[0], row[1], epoch, now)
+                if self.pipeline_get(repo, number) is None:
+                    self.pipeline_set(repo, number, "working", now=now)
                 return Claim(repo, number, row[0], row[1], row[2], row[3])
             kept = epoch if epoch is not None else (row[2] if row is not None else 0) + 1
             self._conn.execute(

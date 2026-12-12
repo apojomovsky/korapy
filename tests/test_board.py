@@ -865,7 +865,7 @@ class OpenTest(unittest.TestCase):
                 self.assertEqual(version, 8)
                 board._migrate_8_to_9(conn)
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
-                self.assertEqual(version, board.SCHEMA_VERSION)
+                self.assertEqual(version, 9)
             finally:
                 conn.close()
 
