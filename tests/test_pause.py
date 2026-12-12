@@ -205,6 +205,19 @@ class WritePauseTest(unittest.TestCase):
         with open(self.paths["pause_path"], encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "")
 
+    def test_write_pause_creates_missing_parents_owner_only_under_a_permissive_umask(self):
+        nested = os.path.join(self.tmp.name, "nested", "state")
+        pause_path = os.path.join(nested, "drive.pause")
+        hard_path = os.path.join(nested, "drive.pause.hard")
+        old = os.umask(0o022)
+        try:
+            pause.write_pause(pause_path, hard_path, hard=False, reason="break")
+        finally:
+            os.umask(old)
+        for part in (os.path.join(self.tmp.name, "nested"), nested):
+            with self.subTest(part=part):
+                self.assertEqual(os.stat(part).st_mode & 0o777, 0o700)
+
 
 class ClearPausesTest(unittest.TestCase):
     def setUp(self):

@@ -143,7 +143,9 @@ def write_pause(pause_path, hard_pause_path, *, hard, reason):
 
     Returns the kind written (`"hard"` or `"soft"`). The reason is the
     file's whole content; an empty reason writes an empty file, which
-    still holds and reads as the operator fallback.
+    still holds and reads as the operator fallback. The pause file
+    lives under the state dir, so its parents resolve through
+    `paths.ensure_dir` and stay owner-only whatever the umask is.
     """
     if not isinstance(reason, str):
         raise ValueError(f"pause reason {reason!r} must be a string")
@@ -151,7 +153,7 @@ def write_pause(pause_path, hard_pause_path, *, hard, reason):
     other = pause_path if hard else hard_pause_path
     directory = os.path.dirname(target)
     if directory:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     paths.atomic_write_text(target, reason + "\n" if reason else "")
     try:
         os.remove(other)
