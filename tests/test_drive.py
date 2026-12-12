@@ -24,6 +24,7 @@ from korapy import (
     admission,
     board,
     cli,
+    dashboardapi,
     drive,
     drivehub,
     drivestate,
@@ -1921,6 +1922,7 @@ class HoldLabelWiringTest(unittest.TestCase):
                     side_effect=lambda *args, **kwargs: launcher_seen.update(kwargs),
                 ),
                 mock.patch.object(drive, "production_stopper", return_value=None),
+                mock.patch.object(dashboardapi, "production_installed", return_value=False),
                 mock.patch.object(drive, "run_pass", side_effect=fake_run_pass),
             ):
                 code = drivehub.cmd_drive(argparse.Namespace(plan=plan, drive_verb=None))
@@ -2114,6 +2116,7 @@ class ClaimingPassResolvesOnceTest(unittest.TestCase):
             ),
             mock.patch.object(drive, "production_launcher", return_value=mock.MagicMock()),
             mock.patch.object(drive, "production_stopper", return_value=None),
+            mock.patch.object(dashboardapi, "production_installed", return_value=False),
             mock.patch.object(drive, "run_pass", side_effect=fake_run_pass),
             mock.patch.object(drive.sys, "stdout", self.out),
             mock.patch.object(drive.sys, "stderr", self.err),

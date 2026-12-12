@@ -239,6 +239,9 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "scripts/release.py" = ["TID251"]
 # Grandfathered local git helper; no injection point yet.
 "src/korapy/budget.py" = ["TID251"]
+# Probe seams: the loopback health reader (tests pass fetch) and the
+# systemd unit query (tests pass run).
+"src/korapy/dashboardapi.py" = ["TID251"]
 # The probe seam: one argv runner, tests inject.
 "src/korapy/deps.py" = ["TID251"]
 # The docker seam, plus proof-checked rmtree under --apply.

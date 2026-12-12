@@ -448,6 +448,7 @@ what it means. Do not edit this table by hand.
 | `drive.backfill.max_per_pass` | `3` | held tickets one pass releases at most (0 releases nothing) |
 | `drive.backfill.min_free_slots` | `1` | release room a project needs under its ceiling and the host cap before the backfill releases (free slots minus the pass's proceeding rows) |
 | `drive.backfill.require_green_default_branch` | `True` | release only when the ticket's default branch reads green |
+| `drive.dashboard_api_alert_after_s` | `300` | seconds the dashboard API may stay down before the loop prints one ALERT line (and one recovery line when it answers again) |
 | `drive.fix_round_threshold` | `'normal'` | lowest review finding severity that still opens a fix round (high, normal or low): an approving review below it is merge-ready |
 | `drive.max_starts_per_day` | `50` | fresh starts one dispatch pass may launch per calendar day (0 means no cap; only start and research launches count, never a resume, fix, review or restart; plans never count; the quota gate and the host budget are the real brakes) |
 | `drive.no_checks_grace_s` | `1200` | seconds a pull request with no check runs at all waits before the loop resumes its worker to merge the base branch (0 disables the repair) |

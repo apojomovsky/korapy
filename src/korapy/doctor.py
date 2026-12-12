@@ -30,6 +30,7 @@ from korapy import (
     admission,
     backfill,
     boarddoctor,
+    dashboardapi,
     deps,
     disk,
     diskcli,
@@ -62,6 +63,7 @@ from korapy import (
     reviewrecord,
     resourcedoctor,
     resources,
+    serve,
     settings,
     starve,
     syncli,
@@ -158,6 +160,24 @@ class ServeSnapshot(NamedTuple):
     error: str | None
 
 
+class DashboardApi(NamedTuple):
+    """The dashboard API state, gathered once by production, as data.
+
+    `status` is one of "ok", "down" or "not-installed": down covers a
+    refused or timed-out probe and a wrong answer alike, since either
+    leaves dashboard clients on stale numbers; not-installed means no
+    API unit is installed and no client saved a copy, so nothing is
+    probed. `addr` is the probed `host:port` (empty when not
+    installed), `detail` the probe outcome, and `unit` the systemd unit
+    state. Tests inject values; only production probes loopback.
+    """
+
+    status: str  # "ok" | "down" | "not-installed"
+    addr: str
+    detail: str
+    unit: str
+
+
 #: Seconds a snapshot build may take before the `serve-snapshot` row
 #: warns: the TUI names its own read time past this bound, so a slower
 #: build means a slow dashboard, never just a number.
@@ -184,7 +204,9 @@ def _as_float(value: object) -> float | None:
 
 #: Seconds the doctor waits for the local serve health route: a bound
 #: on the report, never a second slow read beside the server's own.
-SERVE_SNAPSHOT_TIMEOUT_S = 2.0
+#: The single source lives in `serve` (shared with the loop's probe),
+#: so this name stays for its readers without repeating the value.
+SERVE_SNAPSHOT_TIMEOUT_S = serve.SERVE_READ_TIMEOUT_S
 
 
 class HubAuth(NamedTuple):
@@ -309,6 +331,10 @@ class Env(NamedTuple):
     #: or the exception reading it raised. None means the caller has
     #: no reading, and then the report carries no `serve-snapshot` row.
     serve_snapshot_view: ServeSnapshot | Exception | None = None
+    #: The dashboard API reading. None means the caller has no reading,
+    #: and then the report carries no `dashboard-api` row; otherwise
+    #: the row reports ok, down or not installed.
+    dashboard_api_view: DashboardApi | Exception | None = None
     #: The profile readings. None means the caller has no reading, and
     #: then the report carries no profile row.
     profile_state: ProfileState | None = None
@@ -894,6 +920,49 @@ def check_serve_snapshot(view: ServeSnapshot | Exception | None) -> list[Check]:
             )
         ]
     return [Check("serve-snapshot", "ok", f"snapshot build {build}, serving age {age}", "")]
+
+
+def check_dashboard_api(view: DashboardApi | Exception | None) -> list[Check]:
+    """The `dashboard-api` row, pure over the probed API state.
+
+    None means the caller has no reading: no row. An exception is one
+    failing row: the probe itself fell over. Not-installed reads ok
+    with its reason (nothing to watch, so nothing fails). Ok names the
+    probed address and the unit state. Down fails naming the cause and
+    the unit state, so a dead consumer-facing service exits with the
+    gate-said-no code; the fix names checking `korapy serve`, whose
+    unit restarts it when it stops (reporting only, never a restart).
+    """
+    if view is None:
+        return []
+    if isinstance(view, Exception):
+        return [
+            Check(
+                "dashboard-api",
+                "fail",
+                f"dashboard api unreadable: {view}",
+                "check that `korapy serve` is running and serves `/v1/health`",
+            )
+        ]
+    if view.status == "not-installed":
+        return [Check("dashboard-api", "ok", f"dashboard api not installed: {view.detail}", "")]
+    if view.status == "ok":
+        return [
+            Check(
+                "dashboard-api",
+                "ok",
+                f"dashboard api answers at {view.addr} (unit {view.unit})",
+                "",
+            )
+        ]
+    return [
+        Check(
+            "dashboard-api",
+            "fail",
+            f"dashboard api down at {view.addr}: {view.detail} (unit {view.unit})",
+            "check that `korapy serve` is running (its unit restarts it when it stops)",
+        )
+    ]
 
 
 def check_quota(view: Mapping[str, object] | Exception | None) -> list[Check]:
@@ -3027,6 +3096,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_hub_auth(env.hub_url, env.hub_auth),
         *_check_hub(env.hub_url, env.hub_probe),
         *check_serve_snapshot(env.serve_snapshot_view),
+        *check_dashboard_api(env.dashboard_api_view),
         *(
             check_profiles(env.profile_state, env.dep_results)
             if env.profile_state is not None
@@ -4735,6 +4805,79 @@ def load_serve_snapshot_view(resolved, fetch=None):
     )
 
 
+def load_dashboard_api_unit(run=None) -> str:
+    """The dashboard API unit state for the report. Total, never raises.
+
+    Only production calls this with the real run seam (None takes it);
+    tests pass a fake or inject the `DashboardApi` view directly.
+    """
+    query = run if run is not None else dashboardapi.production_run
+    return dashboardapi.unit_state_for(query)
+
+
+def dashboard_api_has_client(env: Mapping[str, str] | None = None) -> bool:
+    """Whether a dashboard client saved a copy on this host.
+
+    Only production calls this; tests pass the boolean into
+    `load_dashboard_api_view` directly.
+    """
+    return dashboardapi.has_client_copy(env)
+
+
+def load_dashboard_api_view(resolved, unit="unknown", has_client=False, fetch=None):
+    """The dashboard API reading, or None without an address to probe.
+
+    Installed means the API unit is known to systemd or a dashboard
+    client saved a copy: then the loopback `serve.bind` and
+    `serve.port` are probed with the existing read timeout, and
+    refusal, timeout or a wrong answer reads down (either leaves
+    clients on stale numbers). Otherwise the view reads not-installed
+    and nothing is probed. None means no reading (no settings, or no
+    usable address): no row. Only the CLI calls this with the default
+    reader; tests pass `fetch` or inject the view directly.
+    """
+    if resolved is None:
+        return None
+    try:
+        bind, port = resolved["serve.bind"], resolved["serve.port"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (
+        isinstance(port, bool)
+        or not isinstance(port, int)
+        or port < 1
+        or port > 65535
+        or not isinstance(bind, str)
+        or not bind
+    ):
+        return None
+    if not dashboardapi.is_installed(unit, has_client):
+        return DashboardApi(
+            status="not-installed",
+            addr="",
+            detail="no dashboard api unit is installed and no client saved a copy",
+            unit=unit if isinstance(unit, str) else "unknown",
+        )
+    addr = dashboardapi.format_addr(bind, port)
+    reader = fetch if fetch is not None else dashboardapi.probe_health
+    try:
+        payload = reader((bind, port), dashboardapi.READ_TIMEOUT_S)
+    except OSError as err:
+        return DashboardApi(status="down", addr=addr, detail=f"unreachable: {err}", unit=str(unit))
+    except Exception as err:  # noqa: BLE001 - a wrong answer is report data, never a traceback
+        return DashboardApi(
+            status="down", addr=addr, detail=f"answered wrongly: {err}", unit=str(unit)
+        )
+    if not isinstance(payload, dict):
+        return DashboardApi(
+            status="down",
+            addr=addr,
+            detail="answered wrongly: health is not a JSON object",
+            unit=str(unit),
+        )
+    return DashboardApi(status="ok", addr=addr, detail=f"answers at {addr}", unit=str(unit))
+
+
 def load_hub_probe(url: str | None, token: str | None) -> HubProbe | None:
     """Probe the hub's version route once, or None without a hub.
 
@@ -4986,6 +5129,9 @@ def production_env() -> Env:
     hub_auth = load_hub_auth(hub_url)
     hub_probe = load_hub_probe(hub_url, hub_token)
     serve_snapshot_view = load_serve_snapshot_view(resolved)
+    dashboard_api_view = load_dashboard_api_view(
+        resolved, load_dashboard_api_unit(), dashboard_api_has_client()
+    )
     hygiene_error, hygiene_uncovered, hygiene_shadowed = load_hygiene_view(settings_error)
     hygiene_root_owned = load_root_owned_view(settings_error)
     profile_state = load_profile_state(resolved, settings_error)
@@ -5059,6 +5205,7 @@ def production_env() -> Env:
         hub_auth=hub_auth,
         hub_probe=hub_probe,
         serve_snapshot_view=serve_snapshot_view,
+        dashboard_api_view=dashboard_api_view,
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
         github_transport=github_transport,
