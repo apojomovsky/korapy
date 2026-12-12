@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from korapy import cli, settings, snapshot, takeoff, verbs
+from tests.test_tui_contract import read_tui_startup_defaults
 from tests.test_verbs import leaf_verbs
 
 TUI_CONSTANTS = Path(__file__).resolve().parent.parent / "tui" / "src" / "constants.rs"
@@ -1193,15 +1194,19 @@ def tui_readme_flags():
 
 
 def tui_defaults():
-    """The TUI defaults from the Rust sources: addr, poll, timeouts."""
+    """The TUI defaults from the Rust sources: addr, poll, timeouts.
+
+    Addr and poll parse through `tests.test_tui_contract`'s reader,
+    the one owner of the constants parse; only the client timeouts
+    parse here.
+    """
     constants = TUI_CONSTANTS.read_text(encoding="utf-8")
     client = TUI_CLIENT.read_text(encoding="utf-8")
-    addr = re.search(r'DEFAULT_ADDR\s*:\s*&str\s*=\s*"([^"]+)"', constants)
-    poll = re.search(r"POLL_S_DEFAULT\s*:\s*u\w+\s*=\s*(\d+)", constants)
+    addr, poll = read_tui_startup_defaults(constants)
     connect = re.search(r"CONNECT_TIMEOUT_S\s*:\s*u\w+\s*=\s*(\d+)", client)
     read = re.search(r"READ_TIMEOUT_S\s*:\s*u\w+\s*=\s*(\d+)", client)
-    assert addr and poll and connect and read, "a TUI default moved in Rust"
-    return addr.group(1), poll.group(1), connect.group(1), read.group(1)
+    assert connect and read, "a TUI default moved in Rust"
+    return addr, poll, connect.group(1), read.group(1)
 
 
 class TuiReference(unittest.TestCase):
