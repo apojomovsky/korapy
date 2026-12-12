@@ -1776,7 +1776,10 @@ pub(crate) fn answer_sending_for_popup(app: &App) -> bool {
 pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
     let age_s = app.footer_age().unwrap_or(0);
     if let Some(Footer::BadSnapshot { age_s, detail, .. }) = &app.footer {
-        let refusal = popup::AnswerRefusal::BadSnapshot { age_s: *age_s };
+        let refusal = popup::AnswerRefusal::BadSnapshot {
+            age_s: *age_s,
+            detail: detail.clone(),
+        };
         let sentence = words::answer_refused_bad_snapshot(*age_s, detail);
         return Some((refusal, sentence));
     }
@@ -1785,8 +1788,11 @@ pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
     let sentence = match &refusal {
         popup::AnswerRefusal::Saved { age_s } => words::answer_refused_saved(*age_s),
         popup::AnswerRefusal::Down { age_s } => words::answer_refused_down(*age_s),
-        popup::AnswerRefusal::BadSnapshot { age_s } => {
-            words::answer_refused_bad_snapshot(*age_s, "")
+        // `answer_guard` never builds this variant (the early
+        // return above owns every bad-snapshot footer), so the arm
+        // carries the stored detail instead of an empty reason.
+        popup::AnswerRefusal::BadSnapshot { age_s, detail } => {
+            words::answer_refused_bad_snapshot(*age_s, detail)
         }
         popup::AnswerRefusal::Stale { age_s } => words::answer_refused_stale(*age_s),
     };

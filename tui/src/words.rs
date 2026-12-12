@@ -343,6 +343,22 @@ pub const DATA_PROBLEM: &str = "Data problem";
 /// meter whose reading the server marks stale carries it.
 pub const OLD_DATA: &str = "old data";
 
+/// The windowless-provider note: the server's stale reason with the
+/// recorded failure text beside it (`reader failed: boom`), so a
+/// provider whose reader failed names its cause on the Limits table
+/// instead of vanishing beside the healthy meters. Either half may
+/// be absent; a provider with neither reads as not reported.
+pub fn provider_failure_note(reason: Option<&str>, error: Option<&str>) -> String {
+    let reason = reason.map(str::trim).filter(|text| !text.is_empty());
+    let error = error.map(str::trim).filter(|text| !text.is_empty());
+    match (reason, error) {
+        (Some(reason), Some(error)) => format!("{reason}: {error}"),
+        (Some(reason), None) => reason.to_string(),
+        (None, Some(error)) => error.to_string(),
+        (None, None) => NOT_REPORTED.to_string(),
+    }
+}
+
 /// The display word for a snapshot section key in the data-problem
 /// line: `needs_you` reads as words, so no raw key with an
 /// underscore ever reaches the screen. Any other key prints as

@@ -708,10 +708,11 @@ The never-derive rule, enforced there:
 - A quota provider whose reader failed sends `windows: null`
   (and `mark: null`) beside its state, staleness and failure
   note: the TUI reads that as no windows for that provider, so
-  the provider draws no meter while the rest of the snapshot
-  still decodes and the Limits card carries the server's note.
-  A null `windows` is a failed reading, never an unreachable
-  server (section 2.4).
+  the provider draws no meter but keeps a failure-note row
+  naming the stale reason and the recorded error, while the
+  rest of the snapshot still decodes and the Limits card
+  carries the server's note. A null `windows` is a failed
+  reading, never an unreachable server (section 2.4).
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
   (schema version 14 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
@@ -751,7 +752,11 @@ sentence and exits 3. A failed `/v1/peek` degrades only its own
 pane (section 1.1); the Home panes keep their as-of time. A
 failed `/v1/version`, `/v1/peek` or `/v1/timeline` decode never
 drives the reachability footer: those routes degrade their own
-pane, backoff or fallback instead. The footer always
+pane, backoff or fallback instead. In `--plain` a failed
+startup version read (down or undecodable) still runs the
+snapshot poll and the poll result drives the printed line, so
+a version-only failure never prints the unreachable sentence
+while `/v1/snapshot` is healthy. The footer always
 distinguishes four states in words: ok (with the as-of age),
 down (with the last-good as-of time), answered-but-unreadable
 (with the reason and the last-good as-of time), and schema
@@ -797,7 +802,8 @@ convention that 4 is configuration or usage. An unreachable
 server, including at startup, is not an exit at all: section
 2.4 above keeps the program up and retrying. `--plain` (or a
 stdout that is not a tty) prints the Home view once as plain
-lines and exits 0, or exit 3 when the server is unreachable.
+lines and exits 0, or exit 3 when the server is unreachable or
+its answer is unreadable.
 The TUI has no other exit codes in version 1 because it decides
 nothing else a script branches on.
 

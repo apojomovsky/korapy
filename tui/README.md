@@ -84,7 +84,8 @@ legend.
 
 - `--plain` (or a stdout that is not a tty) prints the Home view once
   as plain lines, with no hint bar, and exits: 0 with data, 3 when
-  the server is unreachable. `--plain agents` prints the Agents
+  the server is unreachable or its answer is unreadable.
+  `--plain agents` prints the Agents
   table instead, with lowercase heads and uncut values.
   `--plain log <ref>` prints one ticket's Log ladder (a header
   line, the `now:` line and the table) with the now step bold, 1

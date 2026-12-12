@@ -449,11 +449,20 @@ where
 /// them. The meter tones only from this `state` (`low` and
 /// `exhausted` name a tone); the TUI keeps no threshold of its own.
 /// `stale` marks a reading too old to trust (the web's `old data`
-/// mark); a missing flag reads as fresh. The server's `mark` (the
-/// stored reactive mark, a dict or null) is not modeled: like every
-/// other unread field it is ignored, so null and missing both read
-/// fine; the panes that need honesty read `state`, `windows` and
-/// `stale` only.
+/// mark); a missing flag reads as fresh. The failure note rides
+/// beside the windows: `stale_reason` (the server's reason word,
+/// `reader failed` when a read fails), `error` (the recorded failure
+/// text) and `read_failed` (the recorded-failure flag), so a failed
+/// reader names its cause on the Limits table instead of vanishing.
+/// A null-versus-map audit of the sibling fields: `providers` is
+/// always a map (the builder builds the dict), `state`,
+/// `stale_reason` and `error` are strings or null (plain `Option`
+/// reads both), `read_failed` is a bool when sent (a missing flag
+/// reads as no recorded failure), and window `used_pct` reads
+/// through `de_opt_f64`. The server's `mark` (the stored reactive
+/// mark, a dict or null), `read_at`, `reader`, `source` and
+/// `error_trimmed` are not modeled: like every other unread field
+/// they are ignored, so null and missing both read fine.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct QuotaProvider {
     #[serde(default)]
@@ -462,6 +471,12 @@ pub struct QuotaProvider {
     pub windows: BTreeMap<String, QuotaWindow>,
     #[serde(default)]
     pub stale: Option<bool>,
+    #[serde(default)]
+    pub stale_reason: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub read_failed: Option<bool>,
 }
 
 /// The `quota` section: providers keyed by name in sorted order, so
@@ -1429,6 +1444,59 @@ mod tests {
         assert_eq!(
             healthy.windows.get("daily").and_then(|w| w.used_pct),
             Some(88.0)
+        );
+    }
+
+    #[test]
+    fn a_failed_quota_reader_keeps_its_failure_note_fields() {
+        // The failure note rides beside the null windows: the
+        // recorded error text, the stale reason and the read-failed
+        // flag all decode, so the Limits pane can name the failed
+        // provider and its cause instead of dropping it silently.
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 14,
+            "quota": {"now": 1_800_000_000.0, "providers": {
+                "provider-a": {
+                    "state": "ok",
+                    "windows": null,
+                    "read_at": 1_799_999_000.0,
+                    "stale": true,
+                    "stale_reason": "reader failed",
+                    "mark": null,
+                    "reader": "reader-a",
+                    "error": "boom",
+                    "source": "estimate",
+                    "read_failed": true,
+                    "error_trimmed": "boom",
+                },
+            }},
+        }))
+        .expect("a failed reader decodes");
+        let quota = match doc.quota.as_ref().expect("quota present") {
+            Section::Data(quota) => quota.clone(),
+            Section::Error { .. } => panic!("quota must not error on a failed reader"),
+        };
+        let failed = quota
+            .providers
+            .get("provider-a")
+            .expect("the failed provider stays listed");
+        assert_eq!(
+            failed.stale_reason.as_deref(),
+            Some("reader failed"),
+            "the stale reason decodes, got {:?}",
+            failed.stale_reason
+        );
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("boom"),
+            "the recorded failure text decodes, got {:?}",
+            failed.error
+        );
+        assert_eq!(
+            failed.read_failed,
+            Some(true),
+            "the read-failed flag decodes, got {:?}",
+            failed.read_failed
         );
     }
 

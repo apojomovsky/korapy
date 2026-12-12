@@ -282,6 +282,49 @@ fn meter_readings(snapshot: &Snapshot) -> (Vec<MeterReading>, Option<f64>) {
     (rows, tick)
 }
 
+/// One windowless provider's failure note: the cleaned provider
+/// name, its sent state and the server's failure note, in render
+/// order. A provider with no usable window reading draws no meter;
+/// this row keeps it listed with its cause instead of vanishing
+/// beside the healthy meters.
+struct ProviderNote {
+    /// The cleaned provider name.
+    provider: String,
+    /// The sent provider state (`ok`, `low`, `exhausted`, ...).
+    state: Option<String>,
+    /// The cleaned failure note.
+    text: String,
+}
+
+/// The failure-note rows in render order: one per provider with no
+/// usable window reading (a failed reader, or windows with no
+/// readable share). Providers sort by name, like the meter rows.
+fn provider_notes(snapshot: &Snapshot) -> Vec<ProviderNote> {
+    let quota = match snapshot.quota.as_ref() {
+        Some(Section::Data(quota)) => quota,
+        _ => return Vec::new(),
+    };
+    let mut notes = Vec::new();
+    for (name, provider) in &quota.providers {
+        let usable = provider
+            .windows
+            .values()
+            .any(|reading| reading.used_pct.is_some_and(|used| used.is_finite()));
+        if usable {
+            continue;
+        }
+        notes.push(ProviderNote {
+            provider: clean(name),
+            state: provider.state.clone(),
+            text: clean(&words::provider_failure_note(
+                provider.stale_reason.as_deref(),
+                provider.error.as_deref(),
+            )),
+        });
+    }
+    notes
+}
+
 /// The state glyph key for one meter: `ok` reads its check, `low`
 /// its warning triangle, `exhausted` its cross. Any other state
 /// (including a missing one) reads as a blank, never a guessed tone.
@@ -368,6 +411,7 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
     use crate::theme::Tone;
     let mut rows = Vec::new();
     let (meters, tick) = meter_readings(snapshot);
+    let notes = provider_notes(snapshot);
     for meter in &meters {
         let name = name_cell(meter_mark(meter.state.as_deref()), &meter.provider, ascii);
         // Meters read the server-sent tone: ok, low or exhausted;
@@ -403,6 +447,26 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
             name,
             reading,
             note,
+            note_tone: Tone::Dim,
+            span: LimitSpan::Cells,
+            tone,
+        });
+    }
+    // A provider with no usable window draws no meter: its row
+    // names the state mark beside the server's failure note, toned
+    // only by the sent state like the meter rows.
+    for note in &notes {
+        let name = name_cell(meter_mark(note.state.as_deref()), &note.provider, ascii);
+        let tone = match meter_tone(note.state.as_deref()) {
+            Some("ok") => Tone::Ok,
+            Some("low") => Tone::Warn,
+            Some("exhausted") => Tone::Err,
+            _ => Tone::Text,
+        };
+        rows.push(LimitRow {
+            name,
+            reading: vec![CellSeg::plain(note.text.clone(), Tone::Text)],
+            note: String::new(),
             note_tone: Tone::Dim,
             span: LimitSpan::Cells,
             tone,
@@ -659,6 +723,46 @@ mod t4_tests {
     }
 
     #[test]
+    fn a_windowless_provider_keeps_a_failure_note_row() {
+        // provider-a's reader fails while provider-b stays healthy:
+        // the Limits table keeps a row naming provider-a and its
+        // failure note, so the failed provider never vanishes
+        // silently beside the healthy meter.
+        let mut quota = fixture_value()["quota"].clone();
+        quota["providers"]["provider-a"] = serde_json::json!({
+            "state": "ok",
+            "windows": null,
+            "read_at": 1_799_999_000.0,
+            "stale": true,
+            "stale_reason": "reader failed",
+            "mark": null,
+            "reader": "reader-a",
+            "error": "boom",
+            "source": "estimate",
+            "read_failed": true,
+            "error_trimmed": "boom",
+        });
+        let doc = fixture_with("quota", quota);
+        let rows = table_rows(&doc, false, false);
+        let note = rows
+            .iter()
+            .find(|row| row.name.contains("provider-a"))
+            .expect("the failed provider keeps a row");
+        assert!(
+            note.reading_text().contains("reader failed"),
+            "the row names the stale reason, got {note:?}"
+        );
+        assert!(
+            note.reading_text().contains("boom"),
+            "the row names the recorded failure, got {note:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.name.contains("provider-b")),
+            "the healthy provider keeps its meter, got {rows:?}"
+        );
+    }
+
+    #[test]
     fn tick_clauses_show_only_where_a_meter_is_drawn() {
         let ticking = "Room for 4 more agents. The tick is the share the loop reserved.";
         assert_eq!(
@@ -787,40 +891,72 @@ mod t4_tests {
     }
 
     #[test]
-    fn meters_skip_providers_with_no_usable_window() {
+    fn windowless_providers_draw_no_meter_but_keep_a_note_row() {
+        // Windows with no readable share draw no meter, but the
+        // provider stays listed with its failure note, so the
+        // windowless provider never vanishes silently.
         let mut value = fixture_value();
         value["quota"]["providers"]["provider-a"]["windows"] = serde_json::json!({});
         let doc: Snapshot = serde_json::from_value(value).expect("windowless parses");
         let rows = table_rows(&doc, false, false);
+        let provided: Vec<_> = rows
+            .iter()
+            .filter(|row| row.span == LimitSpan::Cells && row.name.contains("provider-"))
+            .collect();
         assert_eq!(
-            rows.iter()
-                .filter(|row| row.span == LimitSpan::Cells && row.name.contains("provider-"))
-                .count(),
-            1,
-            "only the readable provider meters, got {rows:?}"
+            provided.len(),
+            2,
+            "the meter plus the note row, got {rows:?}"
         );
-        assert!(rows[0].name.ends_with("provider-b"), "got {rows:?}");
+        assert!(
+            provided[0].name.ends_with("provider-b"),
+            "the healthy provider still meters, got {rows:?}"
+        );
+        assert!(
+            provided[1].name.ends_with("provider-a"),
+            "the windowless provider keeps its note row, got {rows:?}"
+        );
+        assert_eq!(
+            provided[1].reading_text(),
+            words::NOT_REPORTED,
+            "no reason sent reads as not reported, got {rows:?}"
+        );
     }
 
     #[test]
-    fn meters_skip_a_failed_reader_with_null_windows() {
+    fn a_failed_reader_keeps_a_note_row_beside_the_healthy_meter() {
         // The live shape when a quota reader fails: `windows` is
-        // null, not `{}`. The failed provider draws no meter while
-        // the healthy one still meters, so one failing reader never
-        // blanks the Limits pane.
+        // null, not `{}`. The failed provider draws no meter but
+        // keeps a row naming its failure note, while the healthy
+        // one still meters, so one failing reader never blanks the
+        // Limits pane and never vanishes silently either.
         let mut value = fixture_value();
         value["quota"]["providers"]["provider-a"]["windows"] = serde_json::json!(null);
         value["quota"]["providers"]["provider-a"]["stale"] = serde_json::json!(true);
+        value["quota"]["providers"]["provider-a"]["stale_reason"] =
+            serde_json::json!("reader failed");
+        value["quota"]["providers"]["provider-a"]["error"] = serde_json::json!("boom");
         let doc: Snapshot = serde_json::from_value(value).expect("null windows parse");
         let rows = table_rows(&doc, false, false);
+        let provided: Vec<_> = rows
+            .iter()
+            .filter(|row| row.span == LimitSpan::Cells && row.name.contains("provider-"))
+            .collect();
         assert_eq!(
-            rows.iter()
-                .filter(|row| row.span == LimitSpan::Cells && row.name.contains("provider-"))
-                .count(),
-            1,
-            "only the readable provider meters, got {rows:?}"
+            provided.len(),
+            2,
+            "the meter plus the note row, got {rows:?}"
         );
-        assert!(rows[0].name.ends_with("provider-b"), "got {rows:?}");
+        assert!(
+            provided[0].name.ends_with("provider-b"),
+            "the healthy provider still meters, got {rows:?}"
+        );
+        assert!(
+            provided[1].name.ends_with("provider-a")
+                && provided[1].reading_text().contains("reader failed")
+                && provided[1].reading_text().contains("boom"),
+            "the failed provider names its cause, got {rows:?}"
+        );
     }
 
     #[test]

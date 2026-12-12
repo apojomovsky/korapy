@@ -267,12 +267,15 @@ impl Client {
             .map(|(_, v)| v.clone())
     }
 
-    /// `GET /v1/version`: the pair the server reports.
+    /// `GET /v1/version`: the pair the server reports. A 200 with
+    /// an undecodable body is answered but unreadable (like the
+    /// snapshot route), never down: the plain path still polls the
+    /// snapshot instead of printing the unreachable line.
     pub fn version(&self) -> Result<VersionDoc, ClientError> {
         let (status, _, body) = self.get("/v1/version", None)?;
         match status {
             200 => serde_json::from_slice::<VersionDoc>(&body)
-                .map_err(|e| ClientError::Down(e.to_string())),
+                .map_err(|e| ClientError::BadSnapshot(e.to_string())),
             401 => Err(ClientError::Unauthorized),
             421 => Err(ClientError::Misdirected),
             _ => Err(ClientError::Down(format!("version answered {status}"))),
@@ -506,6 +509,30 @@ mod tests {
         let doc = client.version().unwrap();
         assert_eq!(doc.api, 1);
         assert_eq!(doc.schema_version, 10);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_version_body_the_client_cannot_decode_reads_as_unreadable() {
+        // A 200 on the version route with a body that is not a
+        // version doc is answered but unreadable, never down: the
+        // plain path must still poll the snapshot instead of
+        // printing the unreachable line.
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            "not json",
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        match client.version().unwrap_err() {
+            ClientError::BadSnapshot(reason) => {
+                assert!(
+                    reason.contains("expected ident"),
+                    "the reason names the decode failure, got {reason:?}"
+                );
+            }
+            other => panic!("an undecodable version is unreadable, got {other:?}"),
+        }
         handle.join().unwrap();
     }
 
