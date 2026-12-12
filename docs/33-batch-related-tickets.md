@@ -1,0 +1,338 @@
+# 33: batch related tickets into one pull request
+
+Status: design, awaiting maintainer approval (no product code ships with this doc).
+
+Some tickets belong in one pull request: they are short, they touch
+the same part of the code, or they come from the same parent review,
+and tackling them separately costs a review and a merge each, plus
+conflicts between sibling branches. Measured on one day: about ten
+identical review findings were filed for the same change, several held
+lows named the same file, and eight workers each paid the full
+test-lane wait for one-line fixes. Today the loop has no notion of
+this: every ticket gets its own worker, its own branch and its own
+pull request.
+
+Conventions: module, function and file names quoted below were read
+from the tree at design time (`drive.py`, `eligibility.py`,
+`backfill.py`, `ordering.py`, `worktrees.py`, `launch.py`,
+`prompts.py`, `why.py`, `snapshot.py`, `settings.py`,
+`reviewrecord.py`, `board.py`, `tracker.py`, `hold.py`). Behavior not
+yet implemented is marked PROPOSED; everything else describes the
+tree as it stands.
+
+This doc sequences docs 04, 18, 22 and 28; it revises none of them.
+Doc 04 stays the ordering and gating reference, doc 18 the area-lock
+reference, doc 22 the pipeline reference, doc 28 the
+conflict-scheduling reference. It depends on the backfill, the
+invariants work and the required-reviews design the ticket names,
+since all three change what the loop picks up: batching reads the
+pool those three leave behind and never re-decides what they own.
+
+The four ticket questions map to sections: the signal source is
+section 1, the size cap is section 2, old tickets joining is section
+1 (the pool has no cutoff), launch and review are sections 3 and 4.
+
+## 0. Scope and non-goals
+
+PROPOSED: one pure pair scorer over the ticket pool (section 1), the
+batch shape, cap and exclusions (section 2), the batch state and the
+launch path (section 3), the combined brief and the per-member review
+(section 4), the `why` and dashboard surface (section 5), and the
+implementing tickets in order (section 6).
+
+Non-goals: changing the eligibility interface
+(`eligible(rows, *, now)` keeps its shape, policies never form
+batches); changing what `admission.admit` or the quota gate decide (a
+batch gates member by member through `drive.gate`, never around it); a
+second merge path (the loop reuses `merge.run_merge` under the
+per-repo lock); cross-repo batches (one pull request spans one
+repository, so every member names the same tracker repo); changing
+what a review record means or who writes it (doc 17 stands);
+preempting or stopping running agents.
+
+## 1. The signal: derived by default, tags override
+
+Decision: derived signals form batches, explicit tags override the
+score (ticket option 3: derived by default, tags override). korapy's
+own repository carries no area labels to lock on, so the scorer reads
+what every ticket already carries: its title, its body, its labels
+and its priority. The pass holds all four in hand: the store items
+carry bodies (`board.Item.body`) and the policy rows carry the rest
+(`row_from_item` builds `TicketRow` from the same items), so joining
+each row with its item's body costs zero GitHub calls. `TicketRow`
+itself gains no field: the scorer reads a narrower PROPOSED view.
+
+### 1.1 The scorer
+
+PROPOSED: one pure view plus one pure helper beside the existing
+pure cores (`classify_stuck`, `area_hold`, `backfill.pick`):
+
+```python
+@dataclass(frozen=True)
+class BatchTicket:
+    repo: str
+    number: int
+    title: str
+    body: str
+    labels: tuple
+    priority: str
+
+def batch_score(a: BatchTicket, b: BatchTicket) -> int: ...
+```
+
+Inputs only: two views from the same tracker repo, built by one pure
+constructor from the joined (row, body). No tracker, forge, clock or
+settings access inside; the threshold stays in the caller, resolved
+through `settings` like every other drive tunable.
+
+Score parts, summed:
+
+- shared parent pull request named in both bodies: +3. This is the
+  measured case: identical review findings filed against one change
+  name their parent review. The extractor reads one `parent PR #n`
+  line shape (fixed by the implementation ticket, pinned by fixtures);
+  bodies naming different parents, or no parent, score nothing here.
+- shared file path named in both bodies: +2 per shared path, capped
+  at +4. The extractor reads the repo-rooted path shape doc 28
+  section 3 declares for `touches:` lines (repo-rooted paths,
+  trailing slash for directories), so the two never disagree about
+  what a path looks like. A shared directory prefix of a named file
+  counts as shared, the same equality-or-prefix rule the declared
+  paths check uses.
+- overlapping project area: +1. Areas are the project's own coarse
+  areas (`eligibility.area_paths` under the configured prefix, same
+  overlap rule as `area_hold`: equal or one a strict prefix). Two
+  tickets in one area touch the same part by the project's own
+  declaration. Label areas only; the board `area` field is ignored,
+  the same precedence doc 18 sets.
+
+PROPOSED threshold `drive.batch.threshold`, default 3: a shared
+parent alone batches, a shared file plus a shared area batches, a
+single shared area alone does not. Weights are module constants
+beside the scorer (pinned by the score-table test); only the
+threshold is a setting.
+
+### 1.2 Size
+
+PROPOSED: one pure helper beside the scorer:
+
+```python
+def batch_size(ticket: BatchTicket) -> int: ...
+```
+
+Size is the priority weight plus the acceptance count, both capped:
+high counts 3, normal 2, low and backlog 1, plus the number of
+checklist lines in the body capped at 3. A PROPOSED total budget
+`drive.batch.size_budget`, default 8, caps the batch: three low
+one-bullet fixes score 6 and batch, two normal two-bullet fixes score
+8 and batch, three normal two-bullet fixes score 12 and do not. Size
+is estimated, never read from the worker: a member that grows
+mid-flight is handled by the split-out in section 4, not by
+re-scoring.
+
+### 1.3 Grouping, and why old tickets join for free
+
+PROPOSED: one pure grouping per project, after eligibility and
+before gating, over the in-hand rows joined with their item bodies:
+
+```python
+def batch_groups(rows, bodies, *, threshold, max_tickets, size_budget) -> tuple: ...
+```
+
+Rows group by tracker repo first (batches never cross repos), pairs
+score in sorted `(repo, number)` order, and greedy grouping takes the
+highest-scoring pair first: a ticket joins at most one batch, a batch
+holds at most PROPOSED `drive.batch.max_tickets` (default 3) members
+within the size budget, and every leftover stays a single candidate.
+Grouping is deterministic for the same rows, so every pass reaches
+the same batches without stored state.
+
+An old ticket joins exactly like a new one because the pool has no
+cutoff: the scorer compares every open row with every other open row
+in the repo group, whether filed today or two weeks ago. A stale
+ticket that gains a new match batches on the next pass with no
+backfill, no resync and no special casing. Cost is pure CPU over
+in-hand rows, grouped by repo so cross-repo pairs never score.
+
+### 1.4 Override tags
+
+PROPOSED: two labels parsed by one pure helper beside the scorer.
+`batch:with:#n` forces the pair regardless of score; `batch:never`
+opts the ticket out of every batch. A forced pair still passes the
+section 2 exclusions: the tags override the score, never safety. An
+unresolvable `batch:with:` ref (closed, missing or foreign repo) is
+ignored with a journal line, never an error.
+
+## 2. Shape, cap and exclusions
+
+A batch is 2 to `drive.batch.max_tickets` members (default 3) in one
+repo within the size budget. PROPOSED: one pure predicate beside the
+scorer, `batchable(row) -> bool`, refusing (it reads the `TicketRow`,
+which already carries the claim, pulls, state and ownership fields;
+grouping checks it on each row before scoring that row's view):
+
+- rows with a non-empty `agent` claim or a live unit: never contains
+  a claimed or running ticket, like the gate's claim routing;
+- rows with an open linked pull: the pull carries the ticket, the
+  same refusal as the gate's fresh-start check;
+- rows closed, withdrawn (`eligibility.merged_pull` non-None) or
+  externally owned;
+- rows the dependency block would refuse (`drive.blocked_refusal`
+  non-None): a blocked member would stall the batch;
+- rows carrying the `needs-decision` label, `design`, `security` or
+  public-interface marks (PROPOSED `drive.batch.exclude_labels`,
+  default `"design,security,public-interface"` as one comma-separated
+  string: only the comma-splitting shape is shared with
+  `drive.backfill.classes`, whose validator accepts priority names
+  alone, so the batch key needs its own validator accepting label
+  names): judgment and sensitive work never batch;
+- rows with `priority:urgent`: urgent is the maintainers' alone and
+  never waits for a batch to fill;
+- research rows (the `research` label in `iface.RESEARCH`): a
+  research ticket finishes as a Findings comment, never a pull
+  request.
+
+A batch is dropped when any member stops being batchable: the next
+pass re-groups from live rows, so a claim, a close, a new label or a
+fresh linked pull dissolves the batch with a journal line and each
+member continues alone. No timeout machinery: transient gate skips
+(load, quota, branch-green) only delay the batch, while a withdrawn
+or blocked member dissolves it.
+
+## 3. Batch state and the launch path
+
+Batch identity needs no stored mapping: the id derives
+deterministically from the sorted member refs as `batch-` plus the
+first 12 hex characters of the sha256 over the `|`-joined
+`repo#number` strings (the same hex-digest shape `backfill.body_hash`
+pins), so recompute-per-pass reaches the same id and the journal
+(`batch-formed`, `batch-dissolved`, `batch-launched`) is the
+continuity record. One less state file, one less resolver.
+
+Launch is one worker, one branch, one pull request:
+
+- Gate as a unit. Every member gates through the same `drive.gate`
+  with kind `start`; all must proceed or nothing launches. Members
+  of a formed batch are withheld from single starts that pass (the
+  pass marks them batch-waiting with a `batch-waiting` skip line
+  naming the batch), so a half-gated batch never leaks two workers
+  into the same files. When the batch dissolves, members compete
+  singly again as today.
+- Claim every member with one id. The pass mints once
+  (`drive.mint_agent` on the lead repo and number) and calls
+  `store.claim` per member with that same id. Per-ticket claims keep
+  every row-keyed reader working unchanged: claim routing, review
+  takeover, the stuck sweep and the area lock all key on `row.agent`.
+  In hub mode each member is proposed in turn with the one id; on any
+  conflict the already-granted members release best-effort, mirroring
+  the `_mint_claim` grant-then-release path, so a half-granted batch
+  never fences the next pass.
+- The area re-check excludes the batch's own id. Doc 18's claiming
+  loop re-runs `area_hold` with same-pass rows added to the holder
+  set; batch members would otherwise refuse each other (member one
+  holds the shared area while member two gates). PROPOSED: holders
+  carrying the batch's own agent id do not block fellow members, the
+  same synthetic-holder pattern doc 18 sets. Same-area serialization
+  thus becomes cooperation: one worker in the area, no lock
+  contention, where today two tickets would serialize across two
+  workers.
+- One branch: the lead's. `worktrees.branch_for` ties a branch to one
+  ticket number (`_check_branch` refuses any other), so a batch
+  branch is always one member's branch; the lead is the lowest
+  member number, deterministically. The worktree is created for the
+  lead; every member keeps its own scratch dir
+  (`paths.ticket_scratch_dir` stays the one resolver) and the brief
+  names each one.
+- Held members release through the backfill path. A held member
+  launches only via `backfill.release` (release comment included),
+  and each released member counts against `drive.backfill.max_per_day
+  like any other release: leaving held state costs the same batched
+  or alone.
+- A member that turns out blocked leaves the batch: its claim
+  releases and the rest continue on the same branch and pull request.
+  The brief (section 4) keeps per-member checklists separate so
+  dropping one is a deletion, never a rewrite.
+
+## 4. The combined brief and the per-member review
+
+PROPOSED: the worker prompt renders once through `prompts.render`
+with a `batch` value block carrying the member refs and titles, each
+member's acceptance checklist copied verbatim (no rewording, no
+bullet merging), and each member's scratch dir. The PR body names
+every member with a closing line each, so one merge closes every
+member; the ship step refuses a body that drops a member and the
+worker fixes it like any other send-back finding.
+
+Review checks each member's acceptance separately. The reviewer
+handover (doc 04 section 3) is unchanged; the reviewer prompt carries
+the same per-member checklists, and the verdict is recorded per
+member ticket at the shared head (`reviewrecord` keys records by
+repo, number and commit, so per-member records at one head are
+natural). Findings against one member send back the same worker with
+that member's findings; when a member cannot land, the loop splits it
+out (its claim releases, its record stays non-approving) and merges
+the rest. Merge requires every remaining member to hold an approving
+record at the merged head, composing with the required-reviews
+design: per-member approval sets union, none implied by another.
+
+## 5. Surfaces, exit codes and docs
+
+PROPOSED: `korapy why <ticket>` names the batch the ticket belongs
+to (members, the score reason: shared parent, shared files, shared
+area, or the forcing tag), and for a withheld member names the
+batch plus the member whose gate verdict blocks it with that
+member's skip code. The snapshot drive section lists formed batches
+beside the existing `skipped_by_reason` counts, and the journal
+carries the three batch events. Exit codes are unchanged: batching
+only ever withholds a start (a skip, exit 1 semantics kept), and no
+new exit meaning ships.
+
+PROPOSED settings, registered beside the scorer's owning module (the
+way `drive.backfill.*` keys live in `backfill.py`) so the generated
+table in [`configuration.md`](configuration.md) picks them up:
+`drive.batch.enabled` (default false), `drive.batch.threshold`
+(default 3), `drive.batch.max_tickets` (default 3),
+`drive.batch.size_budget` (default 8) and `drive.batch.exclude_labels`
+(default `"design,security,public-interface"`). Migration is
+default-off: disabled forms zero batches, and a test pins that a
+pass with the default resolves no batches. Docs freshness on
+implementation: the `why` row in [`commands.md`](commands.md) gains
+the batch line; this doc stays the record.
+
+## 6. Implementation tickets, in order
+
+The ticket's acceptance split, after approval:
+
+1. The scorer. The `BatchTicket` view with its pure constructor,
+   `batch_score`, `batch_size`, `batchable`, the tag helpers and
+   `batch_groups` beside the existing pure cores, with fixture tests
+   for every acceptance case: same file, same parent review,
+   different components, a stale ticket joining a new one, a size
+   over the cap, a forbidden label, a claimed member, a member that
+   becomes blocked, and a body the joined view drops (score loses its
+   file and parent signals). Zero GitHub calls; in-hand rows and
+   item bodies only.
+2. The batch state and launch path. Deterministic ids, gate-all
+   gate, batch-waiting withhold, one-id claims with the area
+   re-check exclusion and hub grant symmetry, lead branch, held
+   release through backfill, journal events. Tests with a fake store,
+   fake claims and a fake hub: members gate singly when dissolved,
+   the second member never area-refuses the first, a lost hub race
+   releases the granted members. Zero GitHub calls.
+3. The combined brief and review. The `batch` prompt block with
+   verbatim checklists, the reviewer per-member checklist,
+   per-member records at one head, split-out on block, merge with
+   every member named and approved. Tests with fake launch,
+   reviewrecord and forge seams. GitHub cost of the ship step is the
+   unchanged per-merge price from doc 19.
+4. The override tags and surfaces. Tag parsing in the grouping
+   caller, the `why` batch lines, the snapshot batch listing, the
+   commands reference line, and this doc's status update. Tests
+   render pure data; the `why` test pins the withheld-member line.
+
+## Options:
+
+1. Derived signals by default, tags override (recommended)
+2. Explicit tags only, no derived scoring
+3. Derived signals only, no overrides
+4. Do nothing: every ticket keeps its own worker
