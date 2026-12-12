@@ -252,8 +252,6 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/doctor.py" = ["TID251"]
 # Hostname only, no traffic.
 "src/korapy/drive.py" = ["TID251"]
-# Grandfathered function-level git call.
-"src/korapy/drivestate.py" = ["TID251"]
 # The one git seam: tests inject fakes.
 "src/korapy/gc.py" = ["TID251"]
 # Proof-checked rmtree fallback under --apply.

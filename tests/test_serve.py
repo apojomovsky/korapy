@@ -2733,10 +2733,6 @@ class TransitiveSeamClosure(unittest.TestCase):
                 "subprocess",
             ): "failure notes name the TimeoutExpired type; spawns nothing",
             (
-                "korapy.drivestate",
-                "subprocess",
-            ): "the timer-state systemctl seam; reads inject a fake run",
-            (
                 "korapy.github.gh",
                 "subprocess",
             ): "the gh seam other verbs call; reads inject fakes instead",

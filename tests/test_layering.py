@@ -58,8 +58,6 @@ SEAMS = frozenset(
         "src/korapy/doctor.py",
         # Hostname only, no traffic.
         "src/korapy/drive.py",
-        # Grandfathered function-level git call.
-        "src/korapy/drivestate.py",
         # The one git seam: tests inject fakes.
         "src/korapy/gc.py",
         # Proof-checked rmtree fallback under --apply.
