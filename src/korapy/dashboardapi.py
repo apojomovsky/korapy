@@ -179,15 +179,18 @@ def is_installed(unit_state, has_client):
 
     A known unit (anything but "not installed") counts even when dead:
     a dead unit is exactly what the probe must report. An unreachable
-    manager proves nothing, so only a client copy counts then.
+    manager (or an unknown reading) proves nothing either way, so the
+    loopback port is probed anyway: the read is harmless and
+    read-only, and a refused probe then reads down instead of
+    reporting a green "not installed" row while silently clearing a
+    genuine outage clock. Only a manager that positively knows no
+    unit reads not-installed.
     """
     if has_client:
         return True
     if not isinstance(unit_state, str):
         return False
-    if unit_state == "not installed":
-        return False
-    return not (unit_state.startswith("unreachable:") or unit_state.startswith("unknown"))
+    return unit_state != "not installed"
 
 
 def production_installed(run=None, env=None):
