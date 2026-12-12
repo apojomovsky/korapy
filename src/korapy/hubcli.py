@@ -43,12 +43,18 @@ def heartbeat_service_text(korapy_bin=None) -> str:
     beat: the timer refires it every `hub.heartbeat_s`, so a hung
     beat never blocks the next one and no daemon needs
     supervising. The long-lived `korapy hub heartbeat` daemon stays
-    for foreground runs only; the operated path is this unit.
+    for foreground runs only; the operated path is this unit. The
+    unit carries the unit binary's directory on PATH through the
+    shared `drivestate.unit_path_line`, like the drive unit, so a
+    later bare-binary spawn keeps working under the user manager's
+    thin PATH.
     """
     if korapy_bin is None:
         from korapy import drive
 
         korapy_bin = drive.TIMER_KORAPY_BIN
+    from korapy import drivestate
+
     return (
         "[Unit]\n"
         "Description=post one hub heartbeat beat (one shot, then exit)\n"
@@ -56,6 +62,7 @@ def heartbeat_service_text(korapy_bin=None) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"ExecStart={korapy_bin} hub heartbeat --once\n"
+        f"{drivestate.unit_path_line(korapy_bin)}"
     )
 
 

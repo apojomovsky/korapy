@@ -1900,7 +1900,10 @@ def fail_service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
     newer pass end at all) exits 1 with nothing recorded, as does a
     lock-contended pass (exit 2 writes no pass end) whose holder still
     runs. No `[Install]` section: nothing ever enables it, only the
-    failure hook starts it.
+    failure hook starts it. The unit carries the unit binary's
+    directory on PATH through the shared `drivestate.unit_path_line`,
+    like the drive unit, so a later bare-binary spawn keeps working
+    under the user manager's thin PATH.
     """
     return (
         "[Unit]\n"
@@ -1909,6 +1912,7 @@ def fail_service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"ExecStart={korapy_bin} drive note-failure\n"
+        f"{drivestate.unit_path_line(korapy_bin)}"
     )
 
 

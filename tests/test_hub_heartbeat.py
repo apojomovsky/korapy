@@ -111,6 +111,23 @@ class HeartbeatUnitsTest(unittest.TestCase):
         text = hubcli.heartbeat_service_text("/opt/fleet/bin/korapy")
         self.assertIn("ExecStart=/opt/fleet/bin/korapy hub heartbeat --once", text)
 
+    def test_service_keeps_the_unit_binary_dir_on_path(self):
+        from korapy import hubcli
+
+        text = hubcli.heartbeat_service_text()
+        self.assertIn(
+            "Environment=PATH=%h/.local/bin:"
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+            text,
+        )
+
+    def test_service_path_follows_an_explicit_binary(self):
+        from korapy import hubcli
+
+        text = hubcli.heartbeat_service_text("/opt/fleet/bin/korapy")
+        self.assertIn("Environment=PATH=/opt/fleet/bin:", text)
+        self.assertNotIn("%h", text)
+
     def test_timer_fires_every_heartbeat_s(self):
         from korapy import hubcli
 
