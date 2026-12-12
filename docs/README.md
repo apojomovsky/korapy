@@ -35,6 +35,7 @@
 | [`30-releases.md`](30-releases.md) | releases: milestones, versioning and the release policy, the gate and cadence, priority labels, milestone-first ordering, and the first release |
 | [`31-trusted-contributors.md`](31-trusted-contributors.md) | trusted outside contributors: a per-account trust list with levels, so their issues and pull requests join the agents' workflow with terse messages, and the tickets to build it |
 | [`32-focus-and-critical-path.md`](32-focus-and-critical-path.md) | a declared top priority (focus) that shapes scheduling along the critical path and keeps milestones honest, and the tickets to build it |
+| [`33-github-identities.md`](33-github-identities.md) | one GitHub identity per role, optional but recommended: a separate agent account with per-role tokens and a safe single-account default |
 | [`architecture-review.md`](architecture-review.md) | the architecture review: 39 ranked findings across reliability, performance, security, operability, maintainability, tests and product, what must not change, a roadmap in waves, and the decisions it needs |
 | [`guide.md`](guide.md) | the operator's guide: running korapy on one host and driving a fleet with it |
 | [`ticketing.md`](ticketing.md) | the ticketing rules: six earned rules with their incidents, the supported dependency syntax, and the filing gate |
