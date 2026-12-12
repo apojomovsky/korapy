@@ -533,6 +533,13 @@ TIMER_NAME = "korapy-drive.timer"
 SERVICE_NAME = "korapy-drive.service"
 FAIL_SERVICE_NAME = "korapy-drive-fail.service"
 
+#: The korapy binary the shipped units start, in systemd specifier
+#: form: the `make install` location. An install elsewhere edits the
+#: installed unit, never this default. The one home of the binary
+#: fact: the drive, heartbeat and dashboard-API install steps all
+#: render through here, so the three can never disagree.
+TIMER_KORAPY_BIN = "%h/.local/bin/korapy"
+
 #: Timeout for the read-only `systemctl is-enabled` query and for the
 #: install step's `daemon-reload` and `enable` calls.
 TIMER_TIMEOUT_S = 30

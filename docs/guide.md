@@ -656,6 +656,22 @@ committed example. Board, tail, events and journal still read the
 live host in fixture mode; the peek route answers the fixture's
 `peek` entry.
 
+Keep the API running past a reboot or a stop with the user unit:
+
+```sh
+korapy serve install-unit
+```
+
+That writes the `korapy-serve.service` user unit, reloads the
+manager and enables and starts it, so `korapy serve` restarts on
+loopback with `Restart=always`. The bind and port are baked from the
+`serve.bind` and `serve.port` settings at install time, so a new bind
+or port needs a reinstall, which overwrites hand edits; a non-loopback
+bind is refused, as it is by `serve`. A second run reports `unchanged`
+and still ensures the unit is enabled and started. `korapy serve
+install-unit --uninstall` stops, disables and removes the unit, and
+exits 1 when nothing is installed.
+
 The page is vanilla JS and CSS, no framework. Home answers one
 question first (all fine, what runs, what needs me) with the
 server's verdict sentence, the needs-you list, the running agents,

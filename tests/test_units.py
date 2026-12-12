@@ -1180,6 +1180,7 @@ class SealTest(unittest.TestCase):
                 ("resourcedoctor.py", "systemctl", "load_slice_actual"),
                 ("resourcedoctor.py", "systemctl", "_check_slices"),
                 ("resourcedoctor.py", "systemctl", "load_unit_accounting"),
+                ("serve.py", "systemctl", "_serve_systemctl"),
             },
         )
 
@@ -1222,6 +1223,9 @@ class SealTest(unittest.TestCase):
             ("resourcedoctor", "load_slice_actual"): ("run",),
             ("drive", "_timer_systemctl"): ("run",),
             ("hubcli", "install_heartbeat_timer"): ("run",),
+            ("serve", "_serve_systemctl"): ("run",),
+            ("serve", "install_serve_unit"): ("run",),
+            ("serve", "uninstall_serve_unit"): ("run",),
         }
         offenders = []
         for name, tree in self._modules("tests"):

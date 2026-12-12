@@ -23,7 +23,10 @@ Every endpoint reads local files through injected readers, so the API
 can never disagree with the CLI. No `gh`, no network, no service
 control in this module, except the timeline's own paced and cached
 tracker and forge reads (S6 above): `serve.py` itself still names
-neither seam.
+neither seam. S7 adds `serve install-unit`: the user unit that keeps
+the API running under the manager (unit text, install and uninstall
+through the one injectable manager seam); the server itself still
+reaches no service control.
 """
 
 import argparse
@@ -51,17 +54,19 @@ from korapy import (
     board,
     coord,
     coordevents,
+    drivestate,
     launch,
     projects,
     reviewrecord,
     settings,
     snapshot,
     timeline,
+    units,
     webui,
 )
 from korapy.netbind import is_loopback, is_loopback_host, server_family
 
-OK, RACE, UNREACHABLE, USAGE = 0, 2, 3, 4
+OK, NOTHING, RACE, UNREACHABLE, USAGE = 0, 1, 2, 3, 4
 
 #: Seconds between background snapshot rebuilds. The one owner
 #: for the default used by the setting, `_State`, and `make_server`.
@@ -119,6 +124,8 @@ settings.register(
 
 class ServeError(Exception):
     """A serve option or token file is unusable (exit 4)."""
+
+    exit_code = 4
 
 
 #: The API major version, carried in the path (`/v1/`) and `/v1/version`.
@@ -2376,6 +2383,202 @@ def fixture_peek(path: str) -> Callable[[str, int, "int | None", "str | None"], 
     return reader
 
 
+#: The user unit that keeps the dashboard API running. One fact, one
+#: place: the install step writes this exact file name, and the guide
+#: names the same unit.
+SERVE_UNIT_NAME = "korapy-serve.service"
+
+#: Seconds the manager waits before restarting the API after it exits:
+#: short, so a crash loops back quickly without hot-spinning.
+SERVE_RESTART_SEC = 5
+
+
+def serve_unit_path(env=None) -> str:
+    """The API unit path the install step writes. Pure.
+
+    The directory is the drive timer's systemd user dir: one resolver
+    for the dir, a different file name for the unit.
+    """
+    return os.path.join(drivestate.timer_dir(env), SERVE_UNIT_NAME)
+
+
+def serve_unit_text(bind, port, korapy_bin=None) -> str:
+    """The shipped API unit: run `korapy serve` on loopback, then restart. Pure.
+
+    `bind` and `port` are baked from the `serve.bind` and `serve.port`
+    settings at install time, so a new bind or port needs a reinstall,
+    which overwrites hand edits, exactly like the drive timer's gap.
+    `korapy_bin` is the binary the unit starts; None resolves the
+    shipped `make install` location from `drivestate`, the one home
+    of the binary fact the drive and heartbeat units share, so the
+    three can never disagree. The text uses only `%h`-style
+    specifiers: never a home path, a user name or a host. A
+    non-loopback bind or a bad port raises `ServeError` (exit 4): the
+    seam fails closed no matter which caller passes it, the same
+    refusal `serve` itself applies.
+    """
+    if korapy_bin is None:
+        korapy_bin = drivestate.TIMER_KORAPY_BIN
+    problem = check_bind(bind, port, allow_remote=False, has_token=False)
+    if problem is not None:
+        raise ServeError(problem)
+    return (
+        "[Unit]\n"
+        "Description=korapy dashboard API (read-only, loopback)\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={korapy_bin} serve --bind {bind} --port {port}\n"
+        "Restart=always\n"
+        f"RestartSec={SERVE_RESTART_SEC}\n"
+        "Environment=PATH=%h/.local/bin:"
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def _serve_systemctl(args, run):
+    """Run one `systemctl --user` step of the install: raise on failure.
+
+    A dead bus or a missing binary raises `units.Unreachable` (exit 3);
+    any other failure raises `ServeError` (exit 4) naming the step. The
+    API install owns this seam, exactly like the drive install owns its
+    own: no module but `serve` itself reaches a private `serve._` name.
+    Only `OSError` is caught: this module never names `subprocess`
+    (the server's import closure forbids it), and the production seam
+    `units.default_run` already converts its own failures into a
+    `returncode` 127 result, which reads as unreachable below.
+    """
+    argv = ["systemctl", "--user", *args]
+    try:
+        proc = run(argv, timeout=drivestate.TIMER_TIMEOUT_S)
+    except OSError as err:
+        raise units.Unreachable(f"cannot run {' '.join(argv)}: {err}") from err
+    if proc.returncode == 127:
+        detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
+        raise units.Unreachable(f"cannot run {' '.join(argv)}: {detail}")
+    if proc.returncode != 0:
+        tail = ((proc.stderr or "").strip().splitlines() or ["failed"])[-1]
+        if "failed to connect to bus" in tail.lower() or "no medium found" in tail.lower():
+            raise units.Unreachable(f"cannot run {' '.join(argv)}: {tail}")
+        raise ServeError(f"cannot run {' '.join(argv)}: {tail}")
+
+
+def install_serve_unit(*, env=None, run=units.default_run, korapy_bin=None, bind, port) -> tuple:
+    """Install and enable the API user unit: the one explicit operator step.
+
+    Writes the unit, reloads the manager, then `enable --now` the unit
+    so the API serves past a reboot or a stop. Returns the (path,
+    changed) pair: a second run over identical text reports unchanged
+    (changed False) and skips the reload while still ensuring the unit
+    is enabled and started. A reinstall after a settings change
+    rewrites the unit, overwriting hand edits. Only this function
+    writes or enables the API unit: the server never calls it, and the
+    CLI reaches it only through `korapy serve install-unit`. `bind`
+    and `port` come from the `serve.bind` and `serve.port` settings,
+    resolved by the caller through the one settings resolver; a
+    refused bind or port raises `ServeError` before anything is
+    written. The unit dir is created through `paths.ensure_dir`, so it
+    stays owner-only whatever the umask is.
+    """
+    text = serve_unit_text(bind, port, korapy_bin)
+    directory = drivestate.timer_dir(env)
+    try:
+        from korapy import paths as paths_mod
+
+        paths_mod.ensure_dir(directory)
+    except OSError as err:
+        raise ServeError(f"cannot create {directory}: {err}") from None
+    path = serve_unit_path(env)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            if handle.read() == text:
+                _serve_systemctl(["enable", "--now", SERVE_UNIT_NAME], run)
+                return path, False
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        raise ServeError(f"cannot read the API unit {path}: {err}") from None
+    try:
+        from korapy import paths as paths_mod
+
+        paths_mod.atomic_write_text(path, text)
+    except OSError as err:
+        raise ServeError(f"cannot write the API unit: {err}") from None
+    _serve_systemctl(["daemon-reload"], run)
+    _serve_systemctl(["enable", "--now", SERVE_UNIT_NAME], run)
+    return path, True
+
+
+def uninstall_serve_unit(*, run, env=None) -> bool:
+    """Remove the API user unit: stop, disable, delete, reload. Destructive.
+
+    `run` is the manager seam and is required: there is no default,
+    so a caller that passes nothing fails closed instead of reaching
+    the real manager. Returns True when a unit was removed, False when
+    none was installed (no seam call then: nothing to do). A dead bus
+    or a missing binary raises `units.Unreachable` (exit 3); any other
+    failure raises `ServeError` (exit 4) naming the step.
+    """
+    path = serve_unit_path(env)
+    if not os.path.exists(path):
+        return False
+    _serve_systemctl(["disable", "--now", SERVE_UNIT_NAME], run)
+    try:
+        os.unlink(path)
+    except OSError as err:
+        raise ServeError(f"cannot remove the API unit {path}: {err}") from None
+    _serve_systemctl(["daemon-reload"], run)
+    return True
+
+
+def cmd_install_serve_unit(args: argparse.Namespace) -> int:
+    """Install (or remove, with `--uninstall`) the API user unit.
+
+    The only path that writes or removes the API unit. The server never
+    reaches it: the `serve` verb calls it only for `install-unit`. The
+    bind and port come from the `serve.bind` and `serve.port` settings,
+    resolved here: a reinstall picks up a changed bind or port.
+    """
+    if args.uninstall:
+        try:
+            removed = uninstall_serve_unit(run=units.default_run)
+        except units.Unreachable as problem:
+            _err(str(problem))
+            return UNREACHABLE
+        except ServeError as problem:
+            _err(str(problem))
+            return USAGE
+        if not removed:
+            _err(f"{SERVE_UNIT_NAME} is not installed")
+            return NOTHING
+        path = serve_unit_path()
+        sys.stdout.write(f"removed {path}\ndisabled {SERVE_UNIT_NAME}\n")
+        return OK
+    from korapy import paths
+
+    try:
+        resolved = settings.load()
+    except (settings.SettingsError, paths.PathError) as problem:
+        _err(str(problem))
+        return USAGE
+    try:
+        path, changed = install_serve_unit(bind=resolved["serve.bind"], port=resolved["serve.port"])
+    except units.Unreachable as problem:
+        _err(str(problem))
+        return UNREACHABLE
+    except ServeError as problem:
+        _err(str(problem))
+        return USAGE
+    if changed:
+        sys.stdout.write(f"installed {path}\nenabled {SERVE_UNIT_NAME}\n")
+    else:
+        sys.stdout.write(f"unchanged {path}\nenabled {SERVE_UNIT_NAME}\n")
+    return OK
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     """Run the `serve` verb."""
     from korapy import paths
@@ -2521,4 +2724,15 @@ def add_parser(sub) -> None:
         metavar="PATH",
         help="serve a saved snapshot document instead of the live host (screenshot and dev use)",
     )
+    verbs = p.add_subparsers(dest="serve_verb", required=False)
+    install = verbs.add_parser(
+        "install-unit",
+        help="install and enable the user unit that keeps the dashboard API running",
+    )
+    install.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="remove the unit, stop it and reload the manager",
+    )
+    install.set_defaults(func=cmd_install_serve_unit)
     p.set_defaults(func=cmd_serve)
