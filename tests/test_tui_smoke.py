@@ -288,6 +288,81 @@ def read_until_pattern(master, pattern, timeout_s=20.0, initial=b""):
     return seen
 
 
+def _emulate_token():
+    """Split a pty capture into text runs and escape sequences."""
+    return re.compile(
+        r"(?P<text>[^\x1b]+)"
+        r"|\x1b\](?P<osc>[^\x07\x1b]*)(?:\x07|\x1b\\)"
+        r"|\x1b\[(?P<csi>[0-9;?]*)(?P<final>[ -/]*[@-~])"
+        r"|\x1b(?P<esc>.)"
+    )
+
+
+def emulate_screen(stream, rows=24, cols=80):
+    """Replay a capture into a cell grid, as the user sees it.
+
+    The diff painter repaints only changed cells with absolute
+    cursor moves, so a sentence never arrives as one contiguous
+    byte run: a cell that already shows the letter is skipped.
+    Matching the raw bytes then misses text the screen plainly
+    shows, while the emulator keeps every skipped cell's letter
+    and reads back exactly the visible line. Only cursor motion
+    and erasure shape the grid; style, OSC and mode sequences are
+    ignored, and every cell holds one character.
+    """
+    grid = [[" "] * cols for _ in range(rows)]
+    row, col = 0, 0
+
+    def put(char):
+        nonlocal row, col
+        if char in ("\r", "\n"):
+            if char == "\n":
+                row = min(rows - 1, row + 1)
+            col = 0
+            return
+        if col >= cols:
+            row = min(rows - 1, row + 1)
+            col = 0
+        grid[row][col] = char
+        col += 1
+
+    for match in _emulate_token().finditer(stream):
+        text = match.group("text")
+        if text is not None:
+            for char in text:
+                if char != "\x07":
+                    put(char)
+            continue
+        if match.group("csi") is None:
+            continue
+        numbers = [int(n) for n in match.group("csi").split(";") if n.isdigit()]
+        final = match.group("final")
+        if final in ("H", "f"):
+            row = min(rows - 1, max(0, (numbers[0] if numbers else 1) - 1))
+            col = min(cols, max(0, (numbers[1] if len(numbers) > 1 else 1) - 1))
+        elif final == "A":
+            row = max(0, row - (numbers[0] if numbers else 1))
+        elif final in ("B", "e"):
+            row = min(rows - 1, row + (numbers[0] if numbers else 1))
+        elif final == "C":
+            col = min(cols, col + (numbers[0] if numbers else 1))
+        elif final == "D":
+            col = max(0, col - (numbers[0] if numbers else 1))
+        elif final == "G":
+            col = min(cols, max(0, (numbers[0] if numbers else 1) - 1))
+        elif final == "K":
+            mode = numbers[0] if numbers else 0
+            if mode in (0, 2):
+                for i in range(col, cols):
+                    grid[row][i] = " "
+            if mode in (1, 2):
+                for i in range(col):
+                    grid[row][i] = " "
+        elif final == "J" and numbers[:1] == [2]:
+            grid = [[" "] * cols for _ in range(rows)]
+    return ["".join(line) for line in grid]
+
+
 def read_until_closed(master, needle, timeout_s=20.0):
     """Collect teardown bytes until ``needle`` arrives or the pty closes.
 
@@ -1678,11 +1753,10 @@ class TuiSmoke(unittest.TestCase):
         The mid-query byte is stashed, never eaten and never doubled:
         a saved copy on disk gives the loop rows before the first
         live poll answers, so the replayed key moves the selection
-        onto the second row (the lost agent) and the reverse bar
-        paints at row 9, never at row 8 (an eaten keypress leaves
-        the first row selected) or row 10 (a doubled one moves two
-        rows down). The waiting frames paint no bar at any of these
-        rows, so the whole capture decides. Every wait below is
+        onto the second row (the lost agent). The cursor row's detail
+        line names it: the lost agent's why appears if and only if
+        the key acted exactly once (eaten leaves the Decision detail,
+        doubled ends on the failed agent's why). Every wait below is
         event-driven (bytes arriving on the pty): the query window is
         held open by the budget override, not by a sleep, so the
         stash path is taken on every run however loaded the host is.
@@ -1759,26 +1833,26 @@ class TuiSmoke(unittest.TestCase):
                     timeout_s=30,
                     initial=seen,
                 )
-            # Settle on the bar itself, not on an idle timer: the
-            # first frame paints the verdict and the moved bar
-            # together, and later ticks repaint only the countdown
-            # digit, so once the row-9 bar has arrived no later byte
-            # can move it. The bar is emitted exactly once, so like
-            # the verdict above, only wait for it when the earlier
-            # reads have not already carried it in. The earlier
-            # bytes ride along for the match, so a bar split
-            # across the two reads still settles.
-            if b"\x1b[9;1H\x1b[7m" not in seen:
-                seen += read_until(master, b"\x1b[9;1H\x1b[7m", timeout_s=30, initial=seen)
-            self.assertNotIn(
-                b"\x1b[8;1H\x1b[7m",
-                seen,
-                "the first row lost its selection bar",
-            )
-            self.assertNotIn(
-                b"\x1b[10;1H\x1b[7m",
-                seen,
-                "the stashed keypress never acted twice",
+            # Settle on the emulated screen, not on raw bytes: the
+            # first frame paints the Decision detail, and the
+            # replayed key swaps it for the lost agent's why. Later
+            # ticks repaint only the countdown digit, so once that
+            # why is visible the cursor has moved and stays there.
+            # The emulation (not a byte search) reads the detail
+            # line, because the diff painter skips cells that still
+            # show the same letter: the sentence never arrives as
+            # one contiguous byte run.
+            lost_why = "The process is gone and no exit was recorded."
+            failed_why = "The worker exited with an error."
+            screen = ""
+            end = time.monotonic() + 30
+            while lost_why not in screen and time.monotonic() < end:
+                seen = self._drain(master, seen)
+                screen = "\n".join(emulate_screen(seen.decode("utf-8", "replace")))
+            self.assertIn(
+                lost_why,
+                screen,
+                "the replayed key moves the cursor onto the lost agent",
             )
             os.write(master, b"q")
             code = proc.wait(timeout=10)
@@ -1791,6 +1865,15 @@ class TuiSmoke(unittest.TestCase):
 
         self.assertEqual(code, 0, "q quits with exit 0 without needing Enter")
         self.assertIn(LEAVE_ALTERNATE, seen, "exit leaves the alternate screen")
+        # Exactly once means the cursor ends on the second row: the
+        # failed agent's why (row three) is nowhere on the settled
+        # screen, so the key neither died (Decision detail) nor
+        # doubled (failed detail).
+        self.assertNotIn(
+            failed_why,
+            screen,
+            "the stashed keypress never acted twice",
+        )
 
     def test_signals_restore_the_terminal(self):
         """SIGTERM, SIGHUP and SIGINT restore the terminal first.

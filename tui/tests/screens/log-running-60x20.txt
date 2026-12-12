@@ -5,11 +5,11 @@ p┃Sync the board twice (repo-a#41)                        ┃
 │┃data as of 3 s ago                                      ┃│
 ├┃Now: Worker running, running the checks, started by loop┃┤
 │┃loading timeline…                                       ┃│
-│┃STEP WHEN FOR                                           ┃│
-└┃STATE DETAIL                                            ┃┘
-┌┃Filed  ?  ?                                             ┃┐
-│┃? unknown  filed time not recorded                      ┃│
-├┃Ready  ?  ?                                             ┃┤
+└┃STEP WHEN FOR                                           ┃┘
+┌┃STATE DETAIL                                            ┃┐
+│┃Filed  ?  ?                                             ┃│
+├┃? unknown  filed time not recorded                      ┃┤
+│┃Ready  ?  ?                                             ┃│
 │┃✓ done  no wait                                         ┃│
 └┃Taken by a worker  ~22:42:16  1m                        ┃┘
 ┌┃✓ done  started by loop                                 ┃┐
