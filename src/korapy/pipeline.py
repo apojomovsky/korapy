@@ -102,6 +102,49 @@ def advance(stage, event):
         raise ValueError(f"impossible pipeline event {event!r} in stage {stage!r}") from None
 
 
+def advance_counted(
+    stage,
+    event,
+    *,
+    stored_head,
+    stored_rounds,
+    observed_head,
+    max_fix_rounds,
+):
+    """One atomic fix-round step. Pure.
+
+    Returns `(new_stage, action, new_rounds, limit_fired)`: the
+    `advance` move for `(stage, event)` plus the `fix_rounds` counter
+    after the reset-then-increment on (observed head, event), in that
+    order, never the reverse. A new observed head resets the count to
+    zero first (the rounds were spent against another head), then an
+    event whose action orders a fix round (`request_fix_round`)
+    increments once; any other event keeps the reset base, so a head
+    change racing a send-back neither evades (reset without the
+    increment) nor double-counts (increment without the reset) the
+    limit. `limit_fired` reads whether the new count runs past
+    `max_fix_rounds`. Heads compare opaquely with `!=`, so a new
+    head shape resets rather than crashing the pass. The caller stores
+    `observed_head` as the new
+    stored head on every step. `stored_rounds` must be an integer of
+    zero or more and `max_fix_rounds` a positive integer, else
+    ValueError; unknown stages, events and impossible events raise
+    through `advance`.
+    """
+    if isinstance(stored_rounds, bool) or not isinstance(stored_rounds, int) or stored_rounds < 0:
+        raise ValueError(f"unusable stored fix_rounds {stored_rounds!r}")
+    if (
+        isinstance(max_fix_rounds, bool)
+        or not isinstance(max_fix_rounds, int)
+        or max_fix_rounds < 1
+    ):
+        raise ValueError(f"unusable max_fix_rounds {max_fix_rounds!r}")
+    new_stage, action = advance(stage, event)
+    base = 0 if observed_head != stored_head else stored_rounds
+    new_rounds = base + 1 if action == "request_fix_round" else base
+    return new_stage, action, new_rounds, new_rounds > max_fix_rounds
+
+
 def _truthy(value) -> bool:
     """Whether a derivation input fires: exactly True."""
     return value is True
