@@ -136,7 +136,7 @@ rows name the keys that act on a ticket:
 | `Y` | yank the selected ticket's reference (`repo#n`): the needs-you cursor's ref, else the selected agent row's; in the popup, the shown ref; a missing ref flashes like a missing URL |
 
 The flags are `--addr HOST:PORT` (default `127.0.0.1:8420`),
-`--poll-s SECS` (default 5), `--connect-timeout-s SECS` (default 3),
+`--poll-s SECS` (default `5`), `--connect-timeout-s SECS` (default 3),
 `--read-timeout-s SECS` (default 5), `--plain`, `--ascii`,
 `--theme dark|light|auto`, `--color auto|16|256|truecolor`,
 `--no-saved-copy`, `--verbose`,
