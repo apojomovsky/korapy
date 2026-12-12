@@ -139,6 +139,8 @@ class SendbackMessageTest(unittest.TestCase):
             prompts.sendback_message(REPO, NUMBER, findings={})
         with self.assertRaises(ValueError):
             prompts.sendback_message(REPO, NUMBER, findings="")
+        with self.assertRaises(ValueError):
+            prompts.sendback_message(REPO, NUMBER, findings="  ")
 
 
 class AdvanceCountedTest(unittest.TestCase):
