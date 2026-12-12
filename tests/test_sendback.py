@@ -134,6 +134,14 @@ class SendbackMessageTest(unittest.TestCase):
         self.assertIn("- [high] fix me", message)
         self.assertEqual(message.count("\n- "), 1)
 
+    def test_empty_bare_findings_still_raise(self):
+        with self.assertRaises(ValueError):
+            prompts.sendback_message(REPO, NUMBER, findings={})
+        with self.assertRaises(ValueError):
+            prompts.sendback_message(REPO, NUMBER, findings="")
+        with self.assertRaises(ValueError):
+            prompts.sendback_message(REPO, NUMBER, findings="  ")
+
 
 class AdvanceCountedTest(unittest.TestCase):
     def test_a_fix_round_on_the_same_head_increments(self):
