@@ -227,6 +227,23 @@ class ListTest(unittest.TestCase):
             ("other-agent-lib-4", "active", "running"),
         ]
         self.assertEqual(units.live_tickets(PREFIX, units_seen), {("lib", 1)})
+
+
+class RunStepTest(unittest.TestCase):
+    def test_a_result_passes_through_untouched(self):
+        proc = done(["systemctl", "--user", "daemon-reload"])
+        fake = FakeRun(proc)
+        self.assertIs(units.run_step(run=fake, argv=proc.args, timeout=30), proc)
+        self.assertEqual(fake.calls, [list(proc.args)])
+
+    def test_a_seam_raise_is_unreachable(self):
+        for error in (
+            OSError("no manager on this host"),
+            subprocess.TimeoutExpired(["systemctl"], 30),
+        ):
+            with self.subTest(error=error), self.assertRaises(units.Unreachable) as caught:
+                units.run_step(run=FakeRun(error=error), argv=["systemctl"], timeout=30)
+            self.assertEqual(caught.exception.exit_code, 3)
         self.assertEqual(units.live_tickets(PREFIX, []), set())
 
 
@@ -1174,6 +1191,7 @@ class SealTest(unittest.TestCase):
                 ("heavy.py", "systemctl", "stop_scope"),
                 ("heavy.py", "systemd-run", "scope_argv"),
                 ("drivestate.py", "systemctl", "timer_state"),
+                ("dashboardapi.py", "systemctl", "unit_state_for"),
                 ("drive.py", "systemctl", "_timer_systemctl"),
                 ("hubcli.py", "systemctl", "_heartbeat_systemctl"),
                 ("doctor.py", "systemctl", "_check_drive_timer"),
@@ -1215,6 +1233,7 @@ class SealTest(unittest.TestCase):
         required = {
             ("units", "ensure_slice"): ("run",),
             ("units", "start"): ("run",),
+            ("units", "run_step"): ("run",),
             ("units", "list_units"): ("run",),
             ("units", "unit_environments"): ("run",),
             ("units", "stop"): ("list_fn", "stop_fn"),
