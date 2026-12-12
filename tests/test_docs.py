@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 from korapy import cli, settings, snapshot, takeoff, verbs
-from tests.test_tui_contract import read_tui_startup_defaults
+from tests.test_tui_contract import read_tui_startup_defaults, terminal_section
 from tests.test_verbs import leaf_verbs
 
 TUI_CONSTANTS = Path(__file__).resolve().parent.parent / "tui" / "src" / "constants.rs"
@@ -1218,10 +1218,7 @@ class TuiReference(unittest.TestCase):
 
     def section(self):
         """The Terminal dashboard section of `docs/commands.md`, as text."""
-        text = COMMANDS.read_text(encoding="utf-8")
-        start = text.index("## Terminal dashboard")
-        end = text.index("## Release")
-        return text[start:end]
+        return terminal_section(COMMANDS.read_text(encoding="utf-8"))
 
     def test_terminal_section_names_the_tui_flags(self):
         section = self.section()
