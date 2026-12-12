@@ -288,8 +288,8 @@ fn meter_readings(snapshot: &Snapshot) -> (Vec<MeterReading>, Option<f64>) {
 /// this row keeps it listed with its cause instead of vanishing
 /// beside the healthy meters. A recorded failure never reads as
 /// healthy: the row drops the sent `ok` mark, and a server-marked
-/// stale reading keeps the `old data` word, so the note never
-/// passes a failed read off as fresh.
+/// stale reading leads with the `old data` word, so the note never
+/// passes a failed read off as fresh and the mark survives a cut.
 struct ProviderNote {
     /// The cleaned provider name.
     provider: String,
@@ -466,8 +466,9 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
     // only by the sent state like the meter rows. A recorded
     // failure drops the mark and the tone: a failed read never
     // reads as healthy, even when the sent state is `ok`. A
-    // server-marked stale reading keeps the `old data` word, like
-    // the meter rows.
+    // server-marked stale reading leads with the `old data` word,
+    // ahead of the failure note, so the stale mark survives the
+    // narrow `--plain` cut while the note truncates behind it.
     for note in &notes {
         let mark = if note.failed {
             ""
@@ -485,11 +486,12 @@ pub fn table_rows(snapshot: &Snapshot, ascii: bool, wide: bool) -> Vec<LimitRow>
                 _ => Tone::Text,
             }
         };
-        let mut reading = vec![CellSeg::plain(note.text.clone(), Tone::Text)];
+        let mut reading = Vec::new();
         if note.stale {
-            reading.push(CellSeg::plain(", ".to_string(), Tone::Text));
             reading.push(CellSeg::plain(words::OLD_DATA.to_string(), Tone::Err));
+            reading.push(CellSeg::plain(", ".to_string(), Tone::Text));
         }
+        reading.push(CellSeg::plain(note.text.clone(), Tone::Text));
         rows.push(LimitRow {
             name,
             reading,
@@ -1037,6 +1039,31 @@ mod t4_tests {
         assert!(
             note.reading_text().contains(words::OLD_DATA),
             "the stale failure names old data, got {note:?}"
+        );
+    }
+
+    #[test]
+    fn a_stale_failure_note_leads_with_old_data() {
+        // The stale word rides ahead of the failure note: at the
+        // default `--plain` width the reading cell cuts on the
+        // right, so a trailing mark would vanish behind the cut
+        // while a leading mark stays visible.
+        let mut value = fixture_value();
+        value["quota"]["providers"]["provider-a"]["windows"] = serde_json::json!(null);
+        value["quota"]["providers"]["provider-a"]["stale"] = serde_json::json!(true);
+        value["quota"]["providers"]["provider-a"]["stale_reason"] =
+            serde_json::json!("reader failed");
+        value["quota"]["providers"]["provider-a"]["error"] = serde_json::json!("boom");
+        value["quota"]["providers"]["provider-a"]["read_failed"] = serde_json::json!(true);
+        let doc: Snapshot = serde_json::from_value(value).expect("failed read parses");
+        let rows = table_rows(&doc, false, false);
+        let note = rows
+            .iter()
+            .find(|row| row.name.contains("provider-a"))
+            .expect("the failed provider keeps a row");
+        assert!(
+            note.reading_text().starts_with(words::OLD_DATA),
+            "old data leads the stale note, got {note:?}"
         );
     }
 

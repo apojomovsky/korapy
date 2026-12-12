@@ -713,7 +713,7 @@ The never-derive rule, enforced there:
   rest of the snapshot still decodes and the Limits card
   carries the server's note. A failed read never reads as
   healthy: the note row drops the sent `ok` mark, and a
-  server-marked stale failure keeps the `old data` word. A
+  server-marked stale failure leads with the `old data` word. A
   null `windows` is a failed reading, never an unreachable
   server (section 2.4).
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
