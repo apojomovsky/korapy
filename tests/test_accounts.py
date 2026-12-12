@@ -671,6 +671,9 @@ class PublicPathHelper(unittest.TestCase):
     def test_the_reader_path_helper_has_a_public_spelling(self):
         self.assertIs(accounts.with_reader_path, accounts._with_reader_path)
 
+    def test_the_note_scrub_has_a_public_spelling(self):
+        self.assertIs(accounts.scrub_note, accounts._scrub_note)
+
     def test_the_public_helper_prepends_and_restores(self):
         marker = os.path.join(tempfile.mkdtemp(prefix="korapy-path-"), "readers")
         before = list(sys.path)

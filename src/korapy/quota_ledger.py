@@ -53,9 +53,9 @@ def failure_note(exc: BaseException) -> str:
     """
     text = trim_error(str(exc)) or type(exc).__name__
     try:
-        text = accounts._scrub_note(text)
+        text = accounts.scrub_note(text)
     except Exception:
-        pass
+        text = type(exc).__name__
     return trim_error(text)
 
 

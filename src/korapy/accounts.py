@@ -92,7 +92,7 @@ def _local_homes() -> list:
     return [home for home in homes if isinstance(home, str)]
 
 
-def _scrub_note(text: str) -> str:
+def scrub_note(text: str) -> str:
     """`text` with home directories and long environment values hidden.
 
     The home directory of the process account and of every other local
@@ -110,6 +110,11 @@ def _scrub_note(text: str) -> str:
         if len(value) >= ERROR_NOTE_MIN_SECRET and value in text:
             text = text.replace(value, "<redacted>")
     return text
+
+
+#: The spelling this helper had before it went public; both names are
+#: the same object, so ledger storage and reader notes share one scrub.
+_scrub_note = scrub_note
 
 
 def _note_detail(exc: BaseException) -> str:
@@ -154,8 +159,8 @@ def error_note(what: object, exc: BaseException) -> str:
     try:
         prefix = " ".join(str(what).split())
         detail = _note_detail(exc)
-        detail = _scrub_note(" ".join(str(detail).split()))[:ERROR_NOTE_LIMIT]
-        prefix = _scrub_note(prefix)
+        detail = scrub_note(" ".join(str(detail).split()))[:ERROR_NOTE_LIMIT]
+        prefix = scrub_note(prefix)
     except Exception:
         prefix, detail = "", ""
     note = f"{prefix}: {cls}" if prefix else cls

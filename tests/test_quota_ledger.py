@@ -7,7 +7,7 @@ import threading
 import unittest
 from unittest import mock
 
-from korapy import paths, quota_ledger as ql
+from korapy import accounts, paths, quota_ledger as ql
 
 T0 = 1_800_000_000.0
 
@@ -100,6 +100,13 @@ class FailureNote(unittest.TestCase):
             note = ql.failure_note(OSError(f"refused for {secret}"))
         self.assertNotIn(secret, note)
         self.assertIn("<redacted>", note)
+
+    def test_a_broken_scrub_falls_back_to_the_class(self):
+        raw = OSError("/accounts/svc/.local/bin/muse: denied")
+        with mock.patch.object(accounts, "scrub_note", side_effect=RuntimeError("no scrub")):
+            note = ql.failure_note(raw)
+        self.assertEqual(note, "OSError")
+        self.assertNotIn("/accounts/svc", note)
 
 
 class ReactiveMarks(unittest.TestCase):
