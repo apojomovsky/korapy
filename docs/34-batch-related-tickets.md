@@ -98,12 +98,17 @@ Score parts, summed:
   the measured case only batches when its bodies carry a pinned
   shape.
 - shared file path named in both bodies: +2 per shared path, capped
-  at +4. The extractor reads the repo-rooted path shape doc 28
-  section 3 declares for `touches:` lines (repo-rooted paths,
-  trailing slash for directories), so the two never disagree about
-  what a path looks like. A shared directory prefix of a named file
-  counts as shared, the same equality-or-prefix rule the declared
-  paths check uses.
+  at +4. The extractor reads only `touches:` lines through the one
+  shared touches parser (the repo-rooted path shape doc 28 section
+  3 proposes: repo-rooted paths, trailing slash for directories, no
+  globs), never whole bodies, so a prose path mention scores
+  nothing here. A shared directory prefix of a named file counts
+  as shared, the same equality-or-prefix rule the declared paths
+  check uses. The doc 28 shape is itself PROPOSED, so the scorer
+  fixtures pin the shape (one `touches:` path plus one prose-path
+  mention the extractor must not match) and the implementation
+  waits on that parser landing, or vendors the identical shape
+  with a test asserting the copies agree.
 - overlapping project area: +1. Areas are the project's own coarse
   areas (`eligibility.area_paths` under the configured prefix, same
   overlap rule as `area_hold`: equal or one a strict prefix). Two
@@ -214,11 +219,16 @@ consecutive passes where the formed batch gates all-transient-skip;
 past that the batch dissolves with a `batch-dissolved` journal line
 naming the blocking member and code, and the members compete singly
 again. The count is consecutive formed-but-unlaunched passes for one
-deterministic `batch-` member-set id with no launch between, keyed on
-that id and never on the provisional per-pass `drive-` claim id
-(`mint_agent` hashes the epoch seconds, so a fresh `drive-` id every
-pass could never reach 3 consecutive passes), read off the journal
-that already carries the batch events: no new state file.
+deterministic `batch-` member-set id, keyed on that id and never on
+the provisional per-pass `drive-` claim id (`mint_agent` hashes the
+epoch seconds, so a fresh `drive-` id every pass could never reach 3
+consecutive passes), read off the journal that already carries the
+batch events: no new state file. Only a `batch-launched` or
+`batch-dissolved` line for that same `batch-` id resets the count;
+single-ticket launches elsewhere and passes that never form the batch
+neither reset nor advance it. The counted passes are the ones that
+emit a `batch-formed` line for that id followed by an
+all-transient-skip gate with no launch of that id.
 
 ## 3. Batch state and the launch path
 
@@ -267,17 +277,20 @@ Launch is one worker, one branch, one pull request:
   a live unit for that same ticket, so a member with no entry and no
   unit of its own would verdict `restart` while the worker is
   healthy. PROPOSED: the sweep, the finished-claims scan and the hub
-  heartbeat's liveness read recompute the formed batch from the live
-  rows with the same deterministic grouping (no new state) and treat
-  every member as sharing the lead's liveness: while the lead unit is
-  live with a fresh lead entry, non-lead members never verdict
+  heartbeat's liveness read group in-hand claims by the shared minted
+  `drive-` holder id from the claim step (no regrouping, no bodies,
+  no `batchable` check: regrouping post-claim rows could never reform
+  because `batchable` refuses every claimed row, and the sweep path
+  never holds bodies). The lead is the lowest member number, as in
+  the branch step. While the lead unit is live with a fresh lead
+  entry, non-lead members sharing the lead's holder id never verdict
   `restart` (they watch at most); the hub heartbeat keeps renewing
   one entry per member claim as today (it already iterates store
   claims, never registry entries); the finished-claims scan reads the
   lead entry for the batch. The pinning test uses a fake registry
   with a healthy lead (live unit, fresh entry) and member claims
-  carrying the batch id with no entries and no units of their own:
-  no member may verdict `restart`.
+  carrying the same minted `drive-` id with no entries and no units
+  of their own: no member may verdict `restart`.
 - The area re-check excludes the batch's own id. Doc 18's claiming
   loop re-runs `area_hold` with same-pass rows added to the holder
   set; batch members would otherwise refuse each other (member one
@@ -301,14 +314,16 @@ Launch is one worker, one branch, one pull request:
   like any other release: leaving held state costs the same batched
   or alone.
 - A member that turns out blocked leaves the batch: its claim
-  releases and the rest continue only after the shared diff is
-  re-scoped to the remaining members (revert the leaving member's
-  hunks, or move the rest to a fresh branch when the hunks no longer
-  separate cleanly). Dropping a member is a deletion from the brief's
-  per-member checklists (section 4 keeps them separate), but the diff
-  and the body need the same treatment: the PR body is re-rendered to
-  name only the remaining members, and merge needs every remaining
-  member's approving record at the re-scoped head.
+  releases and the rest continue only after the worker re-scopes the
+  shared diff to the remaining members through send-back findings
+  (revert the leaving member's hunks, or move the rest to a fresh
+  branch when the hunks no longer separate cleanly). The loop never
+  edits the live worker's worktree itself (doc 28 section 2). Dropping
+  a member is a deletion from the brief's per-member checklists
+  (section 4 keeps them separate), but the diff and the body need the
+  same treatment: the PR body is re-rendered to name only the
+  remaining members, and merge needs every remaining member's
+  approving record at the re-scoped head.
 
 ## 4. The combined brief and the per-member review
 
@@ -334,10 +349,12 @@ repo, number and commit, so per-member records at one head are
 natural). Findings against one member send back the same worker with
 that member's findings; when a member cannot land, the loop splits it
 out (its claim releases, its record stays non-approving) and merges
-the rest only after the shared diff is re-scoped to the remaining
-members: revert the split-out member's hunks, or move the rest to a
-fresh branch when the hunks no longer separate cleanly, and
-re-render the body to name only the remaining members. The re-scope
+the rest only after the worker re-scopes the shared diff to the
+remaining members through send-back findings: revert the split-out
+member's hunks, or move the rest to a fresh branch when the hunks no
+longer separate cleanly, and re-render the body to name only the
+remaining members. The loop never edits the live worker's worktree
+itself (doc 28 section 2). The re-scope
 commit resets per-member approval: approvals recorded before it do
 not carry across it, so the reviewer re-verifies each remaining
 member against the smaller diff and merge requires every remaining
@@ -353,9 +370,10 @@ PROPOSED: `korapy why <ticket>` names the batch the ticket belongs
 to (members, the score reason: shared parent, shared files, shared
 area, or the forcing tag), and for a withheld member names the
 batch plus the member whose gate verdict blocks it with that
-member's skip code. The snapshot drive section lists formed batches
-beside the existing `skipped_by_reason` counts, and the journal
-carries the three batch events. The dashboard names a batch through
+member's skip code. The snapshot drive section names formed batches
+only through the existing `batch-waiting` waits rows beside the
+existing `skipped_by_reason` counts (no new snapshot key), and the
+journal carries the three batch events. The dashboard names a batch through
 the existing waits path only: withheld members already emit one
 `batch-waiting` waits row each naming the batch, which the dashboard
 renders like any other wait, so no new snapshot key ships that the
@@ -389,9 +407,10 @@ The ticket's acceptance split, after approval:
    parent shape and a free-text mention the extractor must not
    match), different components, a stale ticket joining a new one, a
    size over the cap, a forbidden label, a claimed member, a member
-   that becomes blocked, and a body the joined view drops (score
-   loses its file and parent signals). Zero GitHub calls; in-hand
-   rows and item bodies only.
+   that becomes blocked, a `touches:` file the extractor scores plus
+   a prose-path mention it must not score, and a body the joined view
+   drops (score loses its file and parent signals). Zero GitHub
+   calls; in-hand rows and item bodies only.
 2. The batch state and launch path. Deterministic ids, mint-before-
    gate with the provisional holder exclusion, gate-all gate,
    batch-waiting withhold, one-id claims with the area re-check
@@ -403,18 +422,19 @@ The ticket's acceptance split, after approval:
    releases the granted members, a batch that gates
    all-transient-skip dissolves past the cap, and a fake-registry
    stuck sweep with a healthy lead (live unit, fresh lead entry) and
-   member claims carrying the batch id verdicts no member `restart`.
-   Zero GitHub calls.
+   member claims carrying the same minted `drive-` id verdicting no
+   member `restart`. Zero GitHub calls.
 3. The combined brief and review. The `batch` prompt block with
    verbatim checklists, the reviewer per-member checklist,
-   per-member records at one head, split-out on block, merge with
-   every member named and approved. Tests with fake launch,
-   reviewrecord and forge seams. GitHub cost of the ship step is the
-   unchanged per-merge price from doc 19.
+   per-member records at one head, worker-performed re-scope through
+   send-back findings on split-out, merge with every member named and
+   approved. Tests with fake launch, reviewrecord and forge seams.
+   GitHub cost of the ship step is the unchanged per-merge price from
+   doc 19.
 4. The override tags and surfaces. Tag parsing in the grouping
-   caller, the `why` batch lines, the snapshot batch listing with its
-   `batch-waiting` waits rows as the dashboard surface (no new
-   dashboard key), the commands reference line, and this doc's status
+   caller, the `why` batch lines, the `batch-waiting` waits rows as
+   the dashboard surface (no new snapshot key, no new dashboard key),
+   the commands reference line, and this doc's status
    update. Tests render pure data; the `why` test pins the
    withheld-member line and a dashboard test pins that a formed batch
    renders its `batch-waiting` waits rows.
