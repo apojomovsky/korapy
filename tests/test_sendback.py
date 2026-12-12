@@ -127,6 +127,13 @@ class SendbackMessageTest(unittest.TestCase):
         self.assertIn("- lint", message)
         self.assertNotIn("- l\n", message)
 
+    def test_a_bare_dict_finding_reads_as_one_line(self):
+        message = prompts.sendback_message(
+            REPO, NUMBER, verdict="block", findings={"severity": "high", "text": "fix me"}
+        )
+        self.assertIn("- [high] fix me", message)
+        self.assertEqual(message.count("\n- "), 1)
+
 
 class AdvanceCountedTest(unittest.TestCase):
     def test_a_fix_round_on_the_same_head_increments(self):
@@ -385,6 +392,45 @@ class SendbackFixRoundTest(unittest.TestCase):
         self.assertEqual(launcher.calls, [])
         self.assertEqual(result.message, "")
         self.assertTrue(result.reason)
+
+    def test_an_unusable_counter_is_refused_without_calling_a_seam(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        result = sendback(
+            "in_review",
+            "record_block",
+            resume,
+            launcher,
+            record=block_record(),
+            stored_rounds=-1,
+        )
+        self.assertEqual(result.outcome, "refused")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(result.message, "")
+        self.assertIn("unusable stored fix_rounds -1", result.reason)
+
+    def test_an_impossible_event_is_refused_without_calling_a_seam(self):
+        resume, launcher = FakeResume(), FakeLaunch()
+        result = sendback("working", "record_block", resume, launcher, record=block_record())
+        self.assertEqual(result.outcome, "refused")
+        self.assertEqual(resume.calls, [])
+        self.assertEqual(launcher.calls, [])
+        self.assertEqual(result.message, "")
+        self.assertIn("impossible pipeline event", result.reason)
+
+    def test_an_unusable_max_and_unknown_stage_are_refused_without_a_seam(self):
+        for stage, event, fields, reason in (
+            ("in_review", "record_block", {"max_fix_rounds": 0}, "unusable max_fix_rounds"),
+            ("bogus", "record_block", {}, "unknown pipeline stage"),
+        ):
+            with self.subTest(stage=stage, fields=fields):
+                resume, launcher = FakeResume(), FakeLaunch()
+                result = sendback(stage, event, resume, launcher, record=block_record(), **fields)
+                self.assertEqual(result.outcome, "refused")
+                self.assertEqual(resume.calls, [])
+                self.assertEqual(launcher.calls, [])
+                self.assertEqual(result.message, "")
+                self.assertIn(reason, result.reason)
 
     def test_a_spent_budget_is_refused_without_a_fresh_launch(self):
         resume = FakeResume(error=launch.LaunchError("no worker session to resume"))

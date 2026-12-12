@@ -535,8 +535,9 @@ class Sendback:
 
     `outcome` is `"resumed"` (the live session resumed through the
     resume seam), `"launched"` (no session to resume, so a fresh fix
-    round launched), `"refused"` (held, past the restart budget, or a
-    failed launch, with the reason naming why), or `"noop"` (no
+    round launched), `"refused"` (held, past the restart budget, a
+    failed launch, an empty payload, or an unusable counter or
+    impossible event, with the reason naming why), or `"noop"` (no
     fix-round event, so no seam was called). `message` is the resume
     text sent ("" for a noop); `reason` names a refusal ("" otherwise).
     `head` is the observed head the caller stores as the new stored
@@ -596,7 +597,12 @@ def sendback_fix_round(
     `resume_fn(repo, number, message)` is the existing worker-resume
     seam and `launch_fn(repo, number, message)` the existing fresh
     fix-round launch; both are required and the step fails closed
-    without them. A send-back resume reuses the live session and
+    without them. An unusable counter (`stored_rounds`,
+    `max_fix_rounds`) or an unknown or impossible stage/event pair
+    refuses the row with the counter message as the reason instead of raising,
+    so one bad row never aborts the pass; the refusal keeps the
+    stored head and count, moving nothing. A send-back resume reuses
+    the live session and
     never consumes the restart budget (`restart_allowed`: only
     stop-plus-launch restarts and fresh launches count); a fix round
     that cannot resume launches fresh through `launch_fn` and records
@@ -623,14 +629,29 @@ def sendback_fix_round(
             message="",
             reason="",
         )
-    new_stage, action, new_rounds, limit_fired = pipeline.advance_counted(
-        stage,
-        event,
-        stored_head=stored_head,
-        stored_rounds=stored_rounds,
-        observed_head=observed_head,
-        max_fix_rounds=max_fix_rounds,
-    )
+    try:
+        new_stage, action, new_rounds, limit_fired = pipeline.advance_counted(
+            stage,
+            event,
+            stored_head=stored_head,
+            stored_rounds=stored_rounds,
+            observed_head=observed_head,
+            max_fix_rounds=max_fix_rounds,
+        )
+    except ValueError as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=stage,
+            action="none",
+            head=stored_head,
+            rounds=stored_rounds,
+            limit_fired=False,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message="",
+            reason=_refusal_reason(err),
+        )
     if action != "request_fix_round":
         return Sendback(
             repo=repo,

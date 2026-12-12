@@ -140,7 +140,7 @@ def sendback_message(
     to say, so the pass never resumes a worker with empty
     instructions.
     """
-    if isinstance(findings, str):
+    if isinstance(findings, (str, dict)):
         findings = (findings,)
     if isinstance(failing_checks, str):
         failing_checks = (failing_checks,)
