@@ -170,11 +170,17 @@ and tests inject a fake token source there: no test holds a real
 token, token file, or account. The same materialised token serves
 both transports. The existing once-per-pass in-memory token cache
 (`transport.py`: `gh_auth_token_source` fetches once and caches) is
-keyed per `(role, source shape)`, never shared across identities,
-and a call that fails on credentials drops its entry so the next
-call re-reads at call time: rotation and the mid-ticket switch
+keyed per `(role, full source value)` (for example
+`worker:env:VARNAME`, not the `env:` kind alone), never shared
+across identities, and a call that fails on credentials drops its
+entry so the next call re-reads at call time: rotation and the
+mid-ticket switch
 (section 7) take effect on the next call, never later than one
-failed call. `gh` calls carry it as `GH_TOKEN` in the spawned
+failed call. The repository joins no cache key: the per-pass cache
+keys on the resolved source string, so one pass touching two
+repositories where the worker resolves to `env:A` in one and `env:B`
+in the other holds two entries, while the same source string means
+the same token. `gh` calls carry it as `GH_TOKEN` in the spawned
 call's environment. Git pushes keep the existing
 `credential.https://github.com.helper` value (`!gh auth git-credential`
 from `pushenv.py`): the launch overlay exports the role's materialised
@@ -242,7 +248,12 @@ pushes an empty commit to `refs/heads/korapy-identities-check-<nonce>`
 under a per-run nonce, then deletes the ref and verifies the deletion
 (the ref reads absent afterwards, which is the proof before removal);
 a server that refuses even the throwaway creation reports cannot-push
-with the fix line instead of inferring push from scopes. It never
+with the fix line instead of inferring push from scopes. A ref that
+survives deletion (the delete refused, or raced a protection rule) is
+a check failure (exit 1) naming the leftover ref and the exact
+cleanup (`git push --delete origin korapy-identities-check-<nonce>`):
+the probe proved push but left residue, so the "without changing
+anything" claim no longer holds until the ref reads absent. It never
 merges, posts, or edits settings. It also reads the default branch's
 branch-protection state (the same read as setup step 5), because a
 contents-write token can merge via a direct API call and only
@@ -279,7 +290,12 @@ identity. The login is resolved once per launch through the forge
 adapter (a single authenticated-user read with the role's
 materialised token) and passed in, never stored or logged beyond the
 launch environment; the resolver itself stays pure over the
-(role, login) pair (no GitHub call). The launch overlay exports the
+(role, login) pair (no GitHub call). When that once-per-launch login
+read fails (for example the role token was revoked between setup and
+first launch and the read 401s), the launch blocks with exit 3 and a
+`needs you` item naming the role and the source shape with the exact
+fix, and never falls back to the operator author or any other
+identity. The launch overlay exports the
 result as `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
 `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` for every agent
 launch, so the commit author follows the role even when the worktree
@@ -290,7 +306,9 @@ Squash merges keep their GitHub authorship rule: GitHub authors a
 squash from the pull request author's profile, so a worker's pull
 request squashes as the agent account. Merge commits made through the
 API record the merging identity. Tests pin the login-to-address
-mapping over plain pairs and the single-account no-change rule.
+mapping over plain pairs, the single-account no-change rule, and the
+launch-time login-read failure (exit 3 with the `needs you` item, and
+no fallback author).
 
 ## 7. Degraded modes and failures
 
@@ -309,7 +327,7 @@ errors (unknown source shape, unreadable or group-readable token
 file, unknown role) stay exit 4 at resolve time, before any call.
 
 Rate limits are per identity because the REST budget is per account:
-the pacer keys its sub-balances as `(repo, role, source shape)`
+the pacer keys its sub-balances as `(repo, role, full source value)`
 (for example `example/demo:worker:env:VARNAME`; same state file,
 same lock, never token material and never a token hash, so rotation
 keeps the balance and nothing secret-derived is stored; the repo
@@ -319,7 +337,7 @@ section 3 already keys entries by login, so the two compose). One
 identity's reset never throttles another, and the downward-only
 reconciliation in doc 19 section 5 applies per sub-balance.
 `korapy github rate-limit` reports per identity (one row per
-`(repo, role, source shape)` key).
+`(repo, role, full source value)` key).
 
 An identity switch mid-ticket takes effect on the next call, because
 the resolver reads at call time and section 3 keys the token cache
@@ -378,7 +396,8 @@ network, no real accounts, no real token files outside temp dirs):
    `token_for(source)` with the owner-only file check, the
    read-only `profile:NAME` read (`gh auth token --user NAME` in
    the `gh` seam, never a switch, unknown NAME exits 4), the token
-   cache keyed per `(role, source shape)` with
+   cache keyed per `(role, full source value)` (for example
+   `worker:env:VARNAME`) with
    drop-on-credential-failure, and the absolute-path rule for
    `file:` values in the environment and CLI-flag layers; unit
    tests over plain data (unknown shape exits 4, unset role falls
@@ -392,7 +411,7 @@ network, no real accounts, no real token files outside temp dirs):
    never fail), and `--ack` persisting the flag; tests pin each exit
    code and the never-nag rule.
 3. Budgets per identity: pacer sub-balances keyed by `(repo, role,
-   source shape)` (old state files without the keys pace as one
+   full source value)` (old state files without the keys pace as one
    shared balance, the same `.get` default rule as doc 19 section
    1), per-identity `rate-limit` reporting, and the snapshot
    `github` strings; tests prove one identity's reset never
