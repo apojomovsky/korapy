@@ -89,9 +89,14 @@ Score parts, summed:
 
 - shared parent pull request named in both bodies: +3. This is the
   measured case: identical review findings filed against one change
-  name their parent review. The extractor reads one `parent PR #n`
-  line shape (fixed by the implementation ticket, pinned by fixtures);
-  bodies naming different parents, or no parent, score nothing here.
+  name their parent review. The implementation ticket surveys current
+  open bodies first and the extractor matches only the observed
+  `parent PR` line shapes, pinned by fixtures; bodies naming
+  different parents, or no parent shape at all, score nothing here.
+  The fixture set carries one observed shape per supported variant
+  plus a free-text parent mention the extractor must not match, so
+  the measured case only batches when its bodies carry a pinned
+  shape.
 - shared file path named in both bodies: +2 per shared path, capped
   at +4. The extractor reads the repo-rooted path shape doc 28
   section 3 declares for `touches:` lines (repo-rooted paths,
@@ -195,9 +200,15 @@ grouping checks it on each row before scoring that row's view):
 A batch is dropped when any member stops being batchable: the next
 pass re-groups from live rows, so a claim, a close, a new label or a
 fresh linked pull dissolves the batch with a journal line and each
-member continues alone. No timeout machinery: transient gate skips
-(load, quota, branch-green) only delay the batch, while a withdrawn
-or blocked member dissolves it.
+member continues alone. A withdrawn or blocked member dissolves it
+at once. Transient gate skips (load, quota, branch-green) only delay
+the batch, up to PROPOSED `drive.batch.max_gate_waits` (default 3)
+consecutive passes where the formed batch gates all-transient-skip;
+past that the batch dissolves with a `batch-dissolved` journal line
+naming the blocking member and code, and the members compete singly
+again. The count is consecutive formed-but-unlaunched passes for one
+batch id with no launch between, read off the journal that already
+carries the batch events: no new state file.
 
 ## 3. Batch state and the launch path
 
@@ -207,10 +218,21 @@ first 12 hex characters of the sha256 over the `|`-joined
 `repo#number` strings (the same hex-digest shape `backfill.body_hash`
 pins), so recompute-per-pass reaches the same id and the journal
 (`batch-formed`, `batch-dissolved`, `batch-launched`) is the
-continuity record. One less state file, one less resolver.
+continuity record. One less state file, one less resolver. This
+`batch-` id names the batch in the journal, the `why` output and the
+`batch-waiting` skip lines; the per-member claim id is the separately
+minted `drive-` id below, which is what the area re-check excludes.
 
 Launch is one worker, one branch, one pull request:
 
+- Mint one id before gating. The pass mints once
+  (`drive.mint_agent` on the lead repo and number, the `drive-`
+  managed prefix every row-keyed reader already trusts) and carries
+  that id through gating as the batch's provisional holder. Minting
+  before the gate is load-bearing: at gate time no member carries
+  the id yet, so without the provisional holder the re-check below
+  would see two same-area unclaimed rows and each member would
+  area-refuse its fellows.
 - Gate as a unit. Every member gates through the same `drive.gate`
   with kind `start`; all must proceed or nothing launches. Members
   of a formed batch are withheld from single starts that pass (the
@@ -218,24 +240,24 @@ Launch is one worker, one branch, one pull request:
   naming the batch), so a half-gated batch never leaks two workers
   into the same files. When the batch dissolves, members compete
   singly again as today.
-- Claim every member with one id. The pass mints once
-  (`drive.mint_agent` on the lead repo and number) and calls
-  `store.claim` per member with that same id. Per-ticket claims keep
-  every row-keyed reader working unchanged: claim routing, review
-  takeover, the stuck sweep and the area lock all key on `row.agent`.
-  In hub mode each member is proposed in turn with the one id; on any
-  conflict the already-granted members release best-effort, mirroring
-  the `_mint_claim` grant-then-release path, so a half-granted batch
-  never fences the next pass.
+- Claim every member with the minted id. The pass calls
+  `store.claim` per member with the same id it gated with.
+  Per-ticket claims keep every row-keyed reader working unchanged:
+  claim routing, review takeover, the stuck sweep and the area lock
+  all key on `row.agent`. In hub mode each member is proposed in
+  turn with the one id; on any conflict the already-granted members
+  release best-effort, mirroring the `_mint_claim` grant-then-release
+  path, so a half-granted batch never fences the next pass.
 - The area re-check excludes the batch's own id. Doc 18's claiming
   loop re-runs `area_hold` with same-pass rows added to the holder
   set; batch members would otherwise refuse each other (member one
-  holds the shared area while member two gates). PROPOSED: holders
-  carrying the batch's own agent id do not block fellow members, the
-  same synthetic-holder pattern doc 18 sets. Same-area serialization
-  thus becomes cooperation: one worker in the area, no lock
-  contention, where today two tickets would serialize across two
-  workers.
+  holds the shared area while member two gates). PROPOSED: the gate
+  and the re-check skip holders carrying the batch's provisional
+  (then claimed) agent id the way `drive.area_refusal` already skips
+  the candidate's own row, the same synthetic-holder pattern doc 18
+  sets. Same-area serialization thus becomes cooperation: one worker
+  in the area, no lock contention, where today two tickets would
+  serialize across two workers.
 - One branch: the lead's. `worktrees.branch_for` ties a branch to one
   ticket number (`_check_branch` refuses any other), so a batch
   branch is always one member's branch; the lead is the lowest
@@ -249,9 +271,14 @@ Launch is one worker, one branch, one pull request:
   like any other release: leaving held state costs the same batched
   or alone.
 - A member that turns out blocked leaves the batch: its claim
-  releases and the rest continue on the same branch and pull request.
-  The brief (section 4) keeps per-member checklists separate so
-  dropping one is a deletion, never a rewrite.
+  releases and the rest continue only after the shared diff is
+  re-scoped to the remaining members (revert the leaving member's
+  hunks, or move the rest to a fresh branch when the hunks no longer
+  separate cleanly). Dropping a member is a deletion from the brief's
+  per-member checklists (section 4 keeps them separate), but the diff
+  and the body need the same treatment: the PR body is re-rendered to
+  name only the remaining members, and merge needs every remaining
+  member's approving record at the re-scoped head.
 
 ## 4. The combined brief and the per-member review
 
@@ -260,8 +287,14 @@ with a `batch` value block carrying the member refs and titles, each
 member's acceptance checklist copied verbatim (no rewording, no
 bullet merging), and each member's scratch dir. The PR body names
 every member with a closing line each, so one merge closes every
-member; the ship step refuses a body that drops a member and the
-worker fixes it like any other send-back finding.
+member; the ship step reads the body through a PROPOSED pure forge
+helper that reports the body's closing set per member (backed by the
+adapter's close-keyword reader, the same seam `forge.linked_issues`
+already carries) and refuses a body that does not close every
+remaining member, and the worker fixes it like any other send-back
+finding. No loop-side closing-line string check: only the adapters
+know the reference syntax, so the loop never matches `Closes #N`
+shapes itself.
 
 Review checks each member's acceptance separately. The reviewer
 handover (doc 04 section 3) is unchanged; the reviewer prompt carries
@@ -271,9 +304,18 @@ repo, number and commit, so per-member records at one head are
 natural). Findings against one member send back the same worker with
 that member's findings; when a member cannot land, the loop splits it
 out (its claim releases, its record stays non-approving) and merges
-the rest. Merge requires every remaining member to hold an approving
-record at the merged head, composing with the required-reviews
-design: per-member approval sets union, none implied by another.
+the rest only after the shared diff is re-scoped to the remaining
+members: revert the split-out member's hunks, or move the rest to a
+fresh branch when the hunks no longer separate cleanly, and
+re-render the body to name only the remaining members. The re-scope
+commit resets per-member approval: approvals recorded before it do
+not carry across it, so the reviewer re-verifies each remaining
+member against the smaller diff and merge requires every remaining
+member to hold an approving record at the re-scoped head, composing
+with the required-reviews design: per-member approval sets union,
+none implied by another. Merging the old head with only the
+remaining members' approvals would merge the split-out member's code
+while its ticket stays open.
 
 ## 5. Surfaces, exit codes and docs
 
@@ -292,7 +334,9 @@ way `drive.backfill.*` keys live in `backfill.py`) so the generated
 table in [`configuration.md`](configuration.md) picks them up:
 `drive.batch.enabled` (default false), `drive.batch.threshold`
 (default 3), `drive.batch.max_tickets` (default 3),
-`drive.batch.size_budget` (default 8) and `drive.batch.exclude_labels`
+`drive.batch.size_budget` (default 8),
+`drive.batch.max_gate_waits` (default 3) and
+`drive.batch.exclude_labels`
 (default `"design,security,public-interface"`). Migration is
 default-off: disabled forms zero batches, and a test pins that a
 pass with the default resolves no batches. Docs freshness on
@@ -306,19 +350,24 @@ The ticket's acceptance split, after approval:
 1. The scorer. The `BatchTicket` view with its pure constructor,
    `batch_score`, `batch_size`, `batchable`, the tag helpers and
    `batch_groups` beside the existing pure cores, with fixture tests
-   for every acceptance case: same file, same parent review,
-   different components, a stale ticket joining a new one, a size
-   over the cap, a forbidden label, a claimed member, a member that
-   becomes blocked, and a body the joined view drops (score loses its
-   file and parent signals). Zero GitHub calls; in-hand rows and
-   item bodies only.
-2. The batch state and launch path. Deterministic ids, gate-all
-   gate, batch-waiting withhold, one-id claims with the area
-   re-check exclusion and hub grant symmetry, lead branch, held
-   release through backfill, journal events. Tests with a fake store,
-   fake claims and a fake hub: members gate singly when dissolved,
-   the second member never area-refuses the first, a lost hub race
-   releases the granted members. Zero GitHub calls.
+   for every acceptance case: same file, same parent review (after a
+   survey of current open bodies, with fixtures pinning each observed
+   parent shape and a free-text mention the extractor must not
+   match), different components, a stale ticket joining a new one, a
+   size over the cap, a forbidden label, a claimed member, a member
+   that becomes blocked, and a body the joined view drops (score
+   loses its file and parent signals). Zero GitHub calls; in-hand
+   rows and item bodies only.
+2. The batch state and launch path. Deterministic ids, mint-before-
+   gate with the provisional holder exclusion, gate-all gate,
+   batch-waiting withhold, one-id claims with the area re-check
+   exclusion and hub grant symmetry, lead branch, held release
+   through backfill, all-transient dissolve past `max_gate_waits`,
+   journal events. Tests with a fake store, fake claims and a fake
+   hub: members gate singly when dissolved, the second member never
+   area-refuses the first (mint precedes the gate), a lost hub race
+   releases the granted members, a batch that gates
+   all-transient-skip dissolves past the cap. Zero GitHub calls.
 3. The combined brief and review. The `batch` prompt block with
    verbatim checklists, the reviewer per-member checklist,
    per-member records at one head, split-out on block, merge with
@@ -336,3 +385,12 @@ The ticket's acceptance split, after approval:
 2. Explicit tags only, no derived scoring
 3. Derived signals only, no overrides
 4. Do nothing: every ticket keeps its own worker
+
+Approval note: option 1 above is the ticket's option 3, not the
+ticket's recommended option 1 (derived signals only). The override
+tags (`batch:with:`, `batch:never`) are a deliberate addition: the
+score cannot see everything (a maintainer's judgment call, a silent
+dependency), so tags override the score but never the section 2
+safety exclusions. Approving this design signs off on the tags too;
+if the maintainer wants derived-only, section 1.4 and step 4 shrink
+to a tag-less scorer.
