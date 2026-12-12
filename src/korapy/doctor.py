@@ -4827,7 +4827,8 @@ def dashboard_api_has_client(env: Mapping[str, str] | None = None) -> bool:
 def load_dashboard_api_view(resolved, unit="unknown", has_client=False, fetch=None):
     """The dashboard API reading, or None without an address to probe.
 
-    Installed means the API unit is known to systemd or a dashboard
+    Installed means the API unit is known to systemd (or its state is
+    unknown because the manager cannot be reached) or a dashboard
     client saved a copy: then the loopback `serve.bind` and
     `serve.port` are probed with the existing read timeout, and
     refusal, timeout or a wrong answer reads down (either leaves
