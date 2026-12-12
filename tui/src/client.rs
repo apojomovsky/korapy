@@ -57,9 +57,18 @@ pub enum SnapshotFetch {
 /// What the client reports instead of panicking.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientError {
-    /// Connection refused, timed out or reset, or a 5xx / bad body:
-    /// the server never answered at all.
+    /// Connection refused, timed out or reset, a 5xx, or a reply
+    /// with no parseable status line: the server never answered in
+    /// a readable way. A bad status line stays down (not
+    /// answered-but-unreadable): with no status the client cannot
+    /// tell a 200 from garbage, so it cannot attribute the bytes to
+    /// the server.
     Down(String),
+    /// The server answered 200 but the TUI could not read its
+    /// answer: an undecodable snapshot body, or a body past the
+    /// read cap. The footer names the answered-but-unreadable
+    /// sentence with the reason, never unreachable.
+    BadSnapshot(String),
     /// The server answered TCP but the reply never arrived in time:
     /// the footer says slow with the elapsed time, never unreachable.
     Slow { elapsed_s: u64, detail: String },
@@ -78,6 +87,10 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ClientError::Down(msg) => write!(f, "cannot reach the server: {msg}"),
+            ClientError::BadSnapshot(msg) => write!(
+                f,
+                "The server answered, but the TUI could not read its answer: {msg}"
+            ),
             ClientError::Slow { elapsed_s, detail } => {
                 write!(f, "slow server: {detail} (took {elapsed_s} s)")
             }
@@ -233,8 +246,16 @@ impl Client {
             .take((BODY_CAP + 1) as u64)
             .read_to_end(&mut body)
             .map_err(slow)?;
+        // A body past the cap is answered but unreadable, never
+        // unreachable: the server sent 200 and the client chose not
+        // to read it. The reason names the cap, so the footer can
+        // say what the answer exceeded.
         if body.len() > BODY_CAP {
-            return Err(ClientError::Down("body over the cap".to_string()));
+            return Err(ClientError::BadSnapshot(format!(
+                "body {} bytes over the {}-byte cap",
+                body.len(),
+                BODY_CAP
+            )));
         }
         Ok((status, headers, body))
     }
@@ -246,12 +267,15 @@ impl Client {
             .map(|(_, v)| v.clone())
     }
 
-    /// `GET /v1/version`: the pair the server reports.
+    /// `GET /v1/version`: the pair the server reports. A 200 with
+    /// an undecodable body is answered but unreadable (like the
+    /// snapshot route), never down: the plain path still polls the
+    /// snapshot instead of printing the unreachable line.
     pub fn version(&self) -> Result<VersionDoc, ClientError> {
         let (status, _, body) = self.get("/v1/version", None)?;
         match status {
             200 => serde_json::from_slice::<VersionDoc>(&body)
-                .map_err(|e| ClientError::Down(e.to_string())),
+                .map_err(|e| ClientError::BadSnapshot(e.to_string())),
             401 => Err(ClientError::Unauthorized),
             421 => Err(ClientError::Misdirected),
             _ => Err(ClientError::Down(format!("version answered {status}"))),
@@ -265,8 +289,8 @@ impl Client {
         let read_s = ceil_secs(started.elapsed());
         match status {
             200 => {
-                let snapshot: Snapshot =
-                    serde_json::from_slice(&body).map_err(|e| ClientError::Down(e.to_string()))?;
+                let snapshot: Snapshot = serde_json::from_slice(&body)
+                    .map_err(|e| ClientError::BadSnapshot(e.to_string()))?;
                 Ok(SnapshotFetch::Fresh {
                     snapshot: Box::new(snapshot),
                     etag: Self::etag_of(&headers),
@@ -489,6 +513,30 @@ mod tests {
     }
 
     #[test]
+    fn a_version_body_the_client_cannot_decode_reads_as_unreadable() {
+        // A 200 on the version route with a body that is not a
+        // version doc is answered but unreadable, never down: the
+        // plain path must still poll the snapshot instead of
+        // printing the unreachable line.
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            "not json",
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        match client.version().unwrap_err() {
+            ClientError::BadSnapshot(reason) => {
+                assert!(
+                    reason.contains("expected ident"),
+                    "the reason names the decode failure, got {reason:?}"
+                );
+            }
+            other => panic!("an undecodable version is unreadable, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn snapshot_keeps_its_screen_on_304() {
         let (addr, handle) = fake_server(response("304 Not Modified", &[], ""));
         let client = Client::loopback(&addr).unwrap();
@@ -517,6 +565,111 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_the_client_cannot_decode_reads_as_unreadable() {
+        // A 200 with a body that is not a snapshot is not an
+        // unreachable server: it reports the answered-but-unreadable
+        // sentence with the decode reason instead of down.
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            "not json",
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        match client.snapshot(None).unwrap_err() {
+            ClientError::BadSnapshot(reason) => {
+                assert!(
+                    reason.contains("expected ident"),
+                    "the reason names the decode failure, got {reason:?}"
+                );
+            }
+            other => panic!("an undecodable snapshot is unreadable, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_with_a_failed_quota_reader_still_reads_fresh() {
+        // The live shape when a quota reader fails: `windows` and
+        // `mark` are null on the failed provider. The whole snapshot
+        // still decodes, so the screen shows live data instead of
+        // the answered-but-unreadable sentence.
+        let body = r#"{"schema_version":14,"quota":{"now":1800000000.0,"providers":{
+            "provider-a":{"state":"ok","windows":null,"read_at":1799999000.0,
+            "stale":true,"stale_reason":"reader failed","mark":null,
+            "reader":"reader-a","error":"boom","source":"estimate",
+            "read_failed":true,"error_trimmed":"boom"}}}}"#;
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        match client.snapshot(None).unwrap() {
+            SnapshotFetch::Fresh { snapshot, .. } => {
+                let quota = match snapshot.quota.as_ref().expect("quota present") {
+                    crate::model::Section::Data(quota) => quota,
+                    crate::model::Section::Error { .. } => {
+                        panic!("quota must not error on a failed reader")
+                    }
+                };
+                let failed = quota
+                    .providers
+                    .get("provider-a")
+                    .expect("the failed provider stays listed");
+                assert!(failed.windows.is_empty(), "got {:?}", failed.windows);
+                assert_eq!(failed.stale, Some(true));
+            }
+            SnapshotFetch::NotModified => panic!("expected a fresh body"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_bad_snapshot_never_reads_as_unreachable() {
+        let err = ClientError::BadSnapshot("expected value".to_string());
+        let text = err.to_string();
+        assert!(
+            text.contains("could not read its answer"),
+            "the wording names the unreadable answer, got {text:?}"
+        );
+        assert!(
+            text.contains("expected value"),
+            "the wording carries the reason, got {text:?}"
+        );
+        assert!(
+            !text.contains("cannot reach") && !text.contains("unreachable"),
+            "unreadable data never reads as unreachable, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_body_over_the_cap_reads_as_unreadable_naming_the_cap() {
+        // A 200 whose body the client will not read is answered but
+        // unreadable, never unreachable: the reason names the cap.
+        let big = "x".repeat(BODY_CAP + 1);
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            &big,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        match client.snapshot(None).unwrap_err() {
+            ClientError::BadSnapshot(reason) => {
+                assert!(
+                    reason.contains(&BODY_CAP.to_string()),
+                    "the reason names the cap, got {reason:?}"
+                );
+                assert!(
+                    !reason.contains("cannot reach") && !reason.contains("unreachable"),
+                    "an over-cap body never reads as unreachable, got {reason:?}"
+                );
+            }
+            other => panic!("an over-cap body is unreadable, got {other:?}"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn a_401_reads_as_the_wrong_token_wording() {
         let (addr, handle) = fake_server(response("401 Unauthorized", &[], "{}"));
         let client = Client::loopback(&addr).unwrap();
@@ -526,11 +679,18 @@ mod tests {
 
     #[test]
     fn a_refused_server_reads_as_down() {
+        // A refused connection never reached the server: it keeps
+        // the cannot-reach sentence, never the unreadable one.
         let client = Client::loopback("127.0.0.1:1").unwrap();
-        assert!(matches!(
-            client.version().unwrap_err(),
-            ClientError::Down(_)
-        ));
+        match client.snapshot(None).unwrap_err() {
+            ClientError::Down(reason) => {
+                assert!(
+                    !reason.contains("could not read its answer"),
+                    "a refused server never reads as answered, got {reason:?}"
+                );
+            }
+            other => panic!("a refused server is down, got {other:?}"),
+        }
     }
 
     #[test]

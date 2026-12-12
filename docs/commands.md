@@ -147,13 +147,16 @@ prints Home once and exits (the Agents table with `agents`, one
 ticket's Log ladder with `log <ref>`, the selected agent's peek rows
 with `peek`, one decision's choices with `choices <ref>`): 0 with
 data or on the API-major refusal line, 3 when
-the server is unreachable or the token is wrong, 4 on a usage error.
+the server is unreachable, when its answer is unreadable, or when
+the token is wrong, 4 on a usage error.
 `--plain log <ref>` prints the ticket's ladder instead: 0 with lines,
 1 when the snapshot names no such ticket, 3 when the server is
-unreachable, 4 on a bad ref. `--plain choices <ref>` prints one
+unreachable or its answer is unreadable, 4 on a bad ref.
+`--plain choices <ref>` prints one
 decision's choices instead: 0 with the choices, 1 when no decision
 needs the ref or a saved copy, a dead server or a stale read refuses
-the print, 3 when the server is unreachable, 4 on a bad ref. `--no-saved-copy` (or
+the print, 3 when the server is unreachable or its cold answer is
+unreadable, 4 on a bad ref. `--no-saved-copy` (or
 `KORAPY_TUI_NO_SAVED_COPY=1`) never reads or writes the saved copy
 (shared machines); `--verbose` prints one debug line per ignored
 saved copy.
@@ -174,7 +177,8 @@ never reads or writes the saved copy (shared machines), `--verbose`
 prints one debug line per ignored saved copy, and `--version` prints the
 crate version and the built-for pair. Startup exits 0 on success (including
 `--help`, `--version`, and a plain print with data), 3 when the server or
-the terminal cannot serve (a server that stays down, a wrong token, or a
+the terminal cannot serve (a server that stays down, an answer the TUI
+cannot read, a wrong token, or a
 terminal that cannot be taken), 4 on a usage error (an unknown flag, a bad
 value, or a non-loopback `--addr`).
 

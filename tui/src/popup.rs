@@ -432,6 +432,15 @@ pub enum AnswerRefusal {
         /// The shown data's age in seconds, for the sentence.
         age_s: u64,
     },
+    /// The server answered 200 with a body that is not a snapshot:
+    /// names when the shown data was taken, never as down. The
+    /// sentence names the short failure reason, never an empty one.
+    BadSnapshot {
+        /// The shown data's age in seconds, for the sentence.
+        age_s: u64,
+        /// The short failure reason the refusal sentence names.
+        detail: String,
+    },
     /// The footer reads live but the data is older than
     /// [`ANSWER_STALE_AFTER_S`].
     Stale {
