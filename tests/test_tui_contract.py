@@ -152,10 +152,12 @@ def states_startup_defaults(section, addr, poll):
     """Whether each startup flag's first clause states its live default.
 
     Each default must sit in the clause of the first mention of the
-    flag it belongs to (up to the next `` `-- `` flag or the end of
-    the block), with its closing paren, so a stray parenthetical
-    elsewhere in the section -- or a later duplicate of the flag --
-    cannot stand in for a staled normative default.
+    flag it belongs to (up to the next `` `-- `` flag), with its
+    closing paren, so a stray parenthetical elsewhere in the
+    section -- or a later duplicate of the flag -- cannot stand in
+    for a staled normative default. A flag with no following flag
+    fails closed instead of spanning to the section end, where a
+    stray parenthetical could satisfy a staled clause.
     """
     for flag, value in (("`--addr HOST:PORT`", addr), ("`--poll-s SECS`", poll)):
         needle = f"(default `{value}`)"
@@ -164,8 +166,7 @@ def states_startup_defaults(section, addr, poll):
             return False
         end = section.find("`--", at + len(flag))
         if end < 0:
-            blank = section.find("\n\n", at + len(flag))
-            end = blank if blank >= 0 else len(section)
+            return False
         if needle not in section[at:end]:
             return False
     return True
@@ -227,6 +228,19 @@ class TuiCommandsDefaults(unittest.TestCase):
                 staled = section.replace(f"(default `{value}`)", f"(default `{wrong}`)")
                 duplicated = staled + f"\n{flag} example (default `{value}`)\n"
                 self.assertFalse(states_startup_defaults(duplicated, addr, poll))
+
+    def test_a_trailing_startup_flag_without_a_later_flag_fails_closed(self):
+        """A last flag with no following flag fails, never spans to the end."""
+        addr, poll = read_tui_startup_defaults(CONSTANTS.read_text(encoding="utf-8"))
+        section = (
+            "Startup flags: `--addr HOST:PORT` names the loopback server "
+            f"(default `{addr}`), `--poll-s SECS` sets the poll interval "
+            f"(default `{poll}`).\n"
+        )
+        self.assertFalse(states_startup_defaults(section, addr, poll))
+        staled = section.replace(f"(default `{poll}`)", "(default `60`)")
+        stray = staled + f"The old interval default was (default `{poll}`).\n"
+        self.assertFalse(states_startup_defaults(stray, addr, poll))
 
     def test_a_renamed_heading_fails_with_a_named_contract(self):
         """A renamed section heading names the contract, not ValueError."""
