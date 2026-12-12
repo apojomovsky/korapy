@@ -1262,7 +1262,7 @@ class TuiReference(unittest.TestCase):
         addr, poll, connect, read = tui_defaults()
         pairs = (
             f"--addr HOST:PORT` (default `{addr}`",
-            f"--poll-s SECS` (default {poll})",
+            f"--poll-s SECS` (default `{poll}`)",
             f"--connect-timeout-s SECS` (default {connect})",
             f"--read-timeout-s SECS` (default {read})",
         )

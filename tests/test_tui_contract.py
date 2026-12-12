@@ -149,26 +149,24 @@ def terminal_section(text):
 
 
 def states_startup_defaults(section, addr, poll):
-    """Whether each startup flag clause states its live default.
+    """Whether each startup flag's first clause states its live default.
 
-    Each default must sit in the clause of the flag it belongs to
-    (up to the next `` `-- `` flag), so a stray parenthetical
-    elsewhere in the section cannot stand in for a staled default.
+    Each default must sit in the clause of the first mention of the
+    flag it belongs to (up to the next `` `-- `` flag or the end of
+    the block), with its closing paren, so a stray parenthetical
+    elsewhere in the section -- or a later duplicate of the flag --
+    cannot stand in for a staled normative default.
     """
     for flag, value in (("`--addr HOST:PORT`", addr), ("`--poll-s SECS`", poll)):
-        needle = f"(default `{value}`"
-        found = False
-        start = 0
-        while True:
-            at = section.find(flag, start)
-            if at < 0:
-                break
-            end = section.find("`--", at + len(flag))
-            if needle in section[at : end if end >= 0 else len(section)]:
-                found = True
-                break
-            start = at + len(flag)
-        if not found:
+        needle = f"(default `{value}`)"
+        at = section.find(flag)
+        if at < 0:
+            return False
+        end = section.find("`--", at + len(flag))
+        if end < 0:
+            blank = section.find("\n\n", at + len(flag))
+            end = blank if blank >= 0 else len(section)
+        if needle not in section[at:end]:
             return False
     return True
 
@@ -192,7 +190,7 @@ class TuiCommandsDefaults(unittest.TestCase):
         """The ticket's failing scenario: a default change stales the doc."""
         addr, poll = read_tui_startup_defaults(CONSTANTS.read_text(encoding="utf-8"))
         section = terminal_section(COMMANDS.read_text(encoding="utf-8"))
-        stale = section.replace(f"(default `{addr}`", "(default `127.0.0.1:9999`")
+        stale = section.replace(f"(default `{addr}`)", "(default `127.0.0.1:9999`)")
         stale = stale.replace(f"(default `{poll}`)", "(default `60`)")
         self.assertFalse(states_startup_defaults(stale, addr, poll))
 
@@ -200,12 +198,35 @@ class TuiCommandsDefaults(unittest.TestCase):
         """An unrelated backticked default cannot stand in for a flag clause."""
         addr, poll = read_tui_startup_defaults(CONSTANTS.read_text(encoding="utf-8"))
         section = terminal_section(COMMANDS.read_text(encoding="utf-8"))
-        staled = section.replace(f"(default `{addr}`", "(default `127.0.0.1:9999`")
+        staled = section.replace(f"(default `{addr}`)", "(default `127.0.0.1:9999`)")
         staled = staled.replace(f"(default `{poll}`)", "(default `60`)")
         stray = (
-            staled + f"\n`--stray` doodad (default `{addr}`; `--other` gizmo (default `{poll}`)\n"
+            staled + f"\n`--stray` doodad (default `{addr}`); `--other` gizmo (default `{poll}`)\n"
         )
         self.assertFalse(states_startup_defaults(stray, addr, poll))
+
+    def test_a_dropped_closing_paren_does_not_satisfy_the_pin(self):
+        """A malformed parenthetical without its `)` cannot satisfy a clause."""
+        addr, poll = read_tui_startup_defaults(CONSTANTS.read_text(encoding="utf-8"))
+        section = terminal_section(COMMANDS.read_text(encoding="utf-8"))
+        for value in (addr, poll):
+            with self.subTest(value=value):
+                broken = section.replace(f"(default `{value}`)", f"(default `{value}`", 1)
+                self.assertFalse(states_startup_defaults(broken, addr, poll))
+
+    def test_a_duplicate_flag_does_not_resurrect_a_staled_default(self):
+        """A later repeat of a flag cannot stand in for the normative clause."""
+        addr, poll = read_tui_startup_defaults(CONSTANTS.read_text(encoding="utf-8"))
+        section = terminal_section(COMMANDS.read_text(encoding="utf-8"))
+        cases = (
+            ("`--addr HOST:PORT`", addr, "127.0.0.1:9999"),
+            ("`--poll-s SECS`", poll, "60"),
+        )
+        for flag, value, wrong in cases:
+            with self.subTest(flag=flag):
+                staled = section.replace(f"(default `{value}`)", f"(default `{wrong}`)")
+                duplicated = staled + f"\n{flag} example (default `{value}`)\n"
+                self.assertFalse(states_startup_defaults(duplicated, addr, poll))
 
     def test_a_renamed_heading_fails_with_a_named_contract(self):
         """A renamed section heading names the contract, not ValueError."""
