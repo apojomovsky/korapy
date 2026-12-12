@@ -832,23 +832,15 @@ class Store:
         A ticket with no pipeline row starts at `working` with zero
         fix rounds; a ticket that already carries a stage moves to
         `working` with its fix-round count kept, so the later
-        reset-then-increment owns the counter alone.
+        reset-then-increment owns the counter alone. Goes through
+        `pipeline_set`, the one writer, so `now` is validated to
+        `StoreError` and later column changes land in one place.
         """
-        row = self._conn.execute(
-            "SELECT stage, fix_rounds FROM pipeline WHERE repo=? AND number=?",
-            (repo, number),
-        ).fetchone()
+        row = self.pipeline_get(repo, number)
         if row is None:
-            self._conn.execute(
-                "INSERT INTO pipeline(repo, number, stage, updated_at, fix_rounds)"
-                " VALUES(?, ?, 'working', ?, 0)",
-                (repo, number, float(now)),
-            )
+            self.pipeline_set(repo, number, "working", now=now)
             return
-        self._conn.execute(
-            "UPDATE pipeline SET stage='working', updated_at=? WHERE repo=? AND number=?",
-            (float(now), repo, number),
-        )
+        self.pipeline_set(repo, number, "working", now=now, fix_rounds=row["fix_rounds"])
 
     def titles(self):
         """Every issue title, keyed by (``repo``, ``number``).

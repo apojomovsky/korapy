@@ -25,6 +25,7 @@ class AdvanceTableTest(unittest.TestCase):
             ("sent_back", "record_approve", "verdict_ready", "none"),
             ("sent_back", "merged_closed", "done", "release"),
             ("sent_back", "limit_fired", "stuck", "flag_stuck"),
+            ("sent_back", "budget_spent", "stuck", "flag_stuck"),
             ("verdict_ready", "record_block", "sent_back", "request_fix_round"),
             ("verdict_ready", "checks_red", "sent_back", "request_fix_round"),
             ("verdict_ready", "checks_green", "merging", "request_merge"),
@@ -66,6 +67,10 @@ class AdvanceTableTest(unittest.TestCase):
 
 
 class DeriveEventTest(unittest.TestCase):
+    def test_unknown_stage_raises(self):
+        with self.assertRaises(ValueError):
+            pipeline.derive_event("queued", worker_finished=True)
+
     def test_pending_checks_derive_nothing(self):
         event = pipeline.derive_event(
             "verdict_ready", checks_pending=True, checks_red=False, checks_green=False
@@ -163,6 +168,23 @@ class PipelineStoreTest(unittest.TestCase):
         self.assertEqual(row["stage"], "working")
         self.assertEqual(row["updated_at"], 100.0)
         self.assertEqual(row["fix_rounds"], 0)
+
+    def test_claim_with_bad_now_raises_store_error(self):
+        self._seed_issue()
+        with self.assertRaises(board.StoreError):
+            self.store.claim("app", 7, "agent-1", "host-1", now="not-a-time")
+
+    def test_reclaim_moves_to_working_and_keeps_fix_rounds(self):
+        self._seed_issue()
+        self.store.claim("app", 7, "agent-1", "host-1", now=100.0)
+        self.store.pipeline_set("app", 7, "sent_back", now=110.0, fix_rounds=2)
+        self.store.release("app", 7, "agent-1", 1, now=120.0)
+        self.store.claim("app", 7, "agent-2", "host-1", now=130.0)
+        row = self.store.pipeline_get("app", 7)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["stage"], "working")
+        self.assertEqual(row["updated_at"], 130.0)
+        self.assertEqual(row["fix_rounds"], 2)
 
 
 if __name__ == "__main__":

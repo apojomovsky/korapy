@@ -139,7 +139,8 @@ def derive_event(
     limit. A pending checks read derives no event. Derivation is
     scoped to the row's stage: only events with a non-dash cell in
     that row are derived, so an impossible event reaching `advance`
-    means a derivation bug. Unknown stages derive nothing.
+    means a derivation bug. An unknown stage raises ValueError,
+    like `advance`.
     """
     if stage not in STAGES:
         raise ValueError(f"unknown pipeline stage {stage!r}")
