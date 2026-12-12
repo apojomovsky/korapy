@@ -649,13 +649,11 @@ def timer_state(run=units.default_run) -> str:
     `units.Unreachable` (exit 3): a missing `systemctl`, a dead bus,
     or an answered state outside those known words, success or not.
     An unknown answer is never guessed at.
-    """
-    import subprocess
 
-    try:
-        proc = run(["systemctl", "--user", "is-enabled", TIMER_NAME], timeout=TIMER_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError) as err:
-        raise units.Unreachable(f"cannot ask whether {TIMER_NAME} is enabled: {err}") from err
+    The seam raise maps through the shared `units.run_step`, so this
+    probe and the two installs widen together.
+    """
+    proc = units.run_step(run, ["systemctl", "--user", "is-enabled", TIMER_NAME], TIMER_TIMEOUT_S)
     if proc.returncode == 127:
         detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
         raise units.Unreachable(f"cannot ask whether {TIMER_NAME} is enabled: {detail}")
