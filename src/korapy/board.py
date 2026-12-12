@@ -49,7 +49,7 @@ from korapy import paths
 
 #: Schema version stamped as ``PRAGMA user_version``. A database with a
 #: newer or unknown version fails closed instead of migrating.
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 #: The store file inside the state dir.
 DB_NAME = "board.sqlite"
@@ -105,6 +105,7 @@ RENAME_TABLES = (
     "board_schemas",
     "board_add_cooldown",
     "board_missing",
+    "pipeline",
 )
 
 
@@ -291,6 +292,23 @@ _BOARD_MISSING_DDL = """
         PRIMARY KEY(repo, number))
 """
 
+#: The loop-owned pipeline stage per ticket (docs/22, section 1):
+#: `stage` is one of `pipeline.STAGES`, `updated_at` the last stage
+#: move in epoch seconds, `fix_rounds` the resumes spent against the
+#: current review head. One row per ticket with a stage; tickets
+#: never claimed carry no row (null stage), and claiming sets
+#: `working`. A release keeps the row so `fix_rounds` survives a
+#: reclaim. Created by a fresh database and by the v8 to v9
+#: migration alike: one definition.
+_PIPELINE_DDL = """
+    CREATE TABLE IF NOT EXISTS pipeline(
+        repo TEXT NOT NULL, number INTEGER NOT NULL,
+        stage TEXT NOT NULL,
+        updated_at REAL NOT NULL DEFAULT 0,
+        fix_rounds INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(repo, number))
+"""
+
 
 def _migrate(conn):
     """Create the schema forward from an empty database, in one place."""
@@ -336,6 +354,7 @@ def _migrate(conn):
     conn.execute(_BOARD_SCHEMAS_DDL)
     conn.execute(_BOARD_ADD_COOLDOWN_DDL)
     conn.execute(_BOARD_MISSING_DDL)
+    conn.execute(_PIPELINE_DDL)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -384,7 +403,13 @@ def _migrate_7_to_8(conn):
     """Forward a version-7 database: add the add cool-down and missing tables."""
     conn.execute(_BOARD_ADD_COOLDOWN_DDL)
     conn.execute(_BOARD_MISSING_DDL)
-    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    conn.execute("PRAGMA user_version=8")
+
+
+def _migrate_8_to_9(conn):
+    """Forward a version-8 database: add the loop-owned pipeline table."""
+    conn.execute(_PIPELINE_DDL)
+    conn.execute("PRAGMA user_version=9")
 
 
 #: SQLite primary error codes where a failed ``VACUUM INTO`` means the
@@ -748,6 +773,76 @@ class Store:
             found[(repo, number)] = Claim(repo, number, agent, host, epoch, claimed_at)
         return found
 
+    def pipeline_get(self, repo, number):
+        """The loop-owned pipeline row for (``repo``, ``number``), or None.
+
+        ``{"stage", "updated_at", "fix_rounds"}`` when the ticket
+        carries a stage, else None for unclaimed tickets with no row.
+        A stored stage outside ``pipeline.STAGES`` raises
+        ``StoreError`` naming the item, so a corrupt stage stays
+        visible instead of silently absorbed.
+        """
+        from korapy import pipeline
+
+        row = self._conn.execute(
+            "SELECT stage, updated_at, fix_rounds FROM pipeline WHERE repo=? AND number=?",
+            (repo, number),
+        ).fetchone()
+        if row is None:
+            return None
+        stage, updated_at, fix_rounds = row[0], row[1], row[2]
+        if stage not in pipeline.STAGES:
+            raise StoreError(f"unusable pipeline stage for {repo}#{number}: {stage!r}")
+        try:
+            moment = float(updated_at)
+        except (TypeError, ValueError):
+            raise StoreError(f"unusable pipeline updated_at for {repo}#{number}: {updated_at!r}")
+        if isinstance(fix_rounds, bool) or not isinstance(fix_rounds, int) or fix_rounds < 0:
+            raise StoreError(f"unusable pipeline fix_rounds for {repo}#{number}: {fix_rounds!r}")
+        return {"stage": stage, "updated_at": moment, "fix_rounds": fix_rounds}
+
+    def pipeline_set(self, repo, number, stage, *, now, fix_rounds=0):
+        """Record the loop-owned pipeline stage for (``repo``, ``number``).
+
+        One upsert: the stage must name ``pipeline.STAGES`` and
+        ``fix_rounds`` an integer of zero or more, else ``StoreError``.
+        Later passes advance the stage through ``pipeline.advance``;
+        this is the one writer they call.
+        """
+        from korapy import pipeline
+
+        if stage not in pipeline.STAGES:
+            raise StoreError(f"unknown pipeline stage {stage!r} for {repo}#{number}")
+        if isinstance(fix_rounds, bool) or not isinstance(fix_rounds, int) or fix_rounds < 0:
+            raise StoreError(f"unusable pipeline fix_rounds for {repo}#{number}: {fix_rounds!r}")
+        try:
+            moment = float(now)
+        except (TypeError, ValueError):
+            raise StoreError(f"unusable pipeline updated_at for {repo}#{number}: {now!r}")
+        self._conn.execute(
+            "INSERT INTO pipeline(repo, number, stage, updated_at, fix_rounds)"
+            " VALUES(?, ?, ?, ?, ?)"
+            " ON CONFLICT(repo, number) DO UPDATE SET stage=excluded.stage,"
+            " updated_at=excluded.updated_at, fix_rounds=excluded.fix_rounds",
+            (repo, number, stage, moment, fix_rounds),
+        )
+
+    def _pipeline_ensure_working(self, repo, number, *, now):
+        """Carry the claim invariant: claiming sets `working`.
+
+        A ticket with no pipeline row starts at `working` with zero
+        fix rounds; a ticket that already carries a stage moves to
+        `working` with its fix-round count kept, so the later
+        reset-then-increment owns the counter alone. Goes through
+        `pipeline_set`, the one writer, so `now` is validated to
+        `StoreError` and later column changes land in one place.
+        """
+        row = self.pipeline_get(repo, number)
+        if row is None:
+            self.pipeline_set(repo, number, "working", now=now)
+            return
+        self.pipeline_set(repo, number, "working", now=now, fix_rounds=row["fix_rounds"])
+
     def titles(self):
         """Every issue title, keyed by (``repo``, ``number``).
 
@@ -1084,6 +1179,10 @@ class Store:
                     (item.repo, item.number),
                 )
                 self._conn.execute(
+                    "DELETE FROM pipeline WHERE repo=? AND number=?",
+                    (item.repo, item.number),
+                )
+                self._conn.execute(
                     "UPDATE outbox SET state=?, reason=? WHERE repo=? AND number=? AND state=?",
                     (DROPPED, "not-a-ticket", item.repo, item.number, QUEUED),
                 )
@@ -1254,7 +1353,11 @@ class Store:
                         "UPDATE claims SET epoch=?, claimed_at=? WHERE repo=? AND number=?",
                         (epoch, now, repo, number),
                     )
+                    if self.pipeline_get(repo, number) is None:
+                        self.pipeline_set(repo, number, "working", now=now)
                     return Claim(repo, number, row[0], row[1], epoch, now)
+                if self.pipeline_get(repo, number) is None:
+                    self.pipeline_set(repo, number, "working", now=now)
                 return Claim(repo, number, row[0], row[1], row[2], row[3])
             kept = epoch if epoch is not None else (row[2] if row is not None else 0) + 1
             self._conn.execute(
@@ -1274,6 +1377,7 @@ class Store:
                 "UPDATE items SET confidence=? WHERE repo=? AND number=?",
                 (PENDING, repo, number),
             )
+            self._pipeline_ensure_working(repo, number, now=now)
             return Claim(repo, number, agent, host, kept, now)
 
     def refresh_claim(self, repo, number, agent, epoch, *, now):
@@ -1300,6 +1404,8 @@ class Store:
                 "UPDATE claims SET claimed_at=? WHERE repo=? AND number=?",
                 (now, repo, number),
             )
+            if self.pipeline_get(repo, number) is None:
+                self.pipeline_set(repo, number, "working", now=now)
             return Claim(repo, number, held[0], held[1], held[2], now)
 
     def release(self, repo, number, agent, epoch, *, now):
@@ -1369,6 +1475,7 @@ class Store:
                 " VALUES(?, ?, ?, '', ?, ?)",
                 (repo, number, agent, epoch, now),
             )
+            self._pipeline_ensure_working(repo, number, now=now)
             return True
 
     def enqueue(self, repo, number, field, value, *, now):
@@ -1615,7 +1722,7 @@ def open_store(path=None):
         if version == 0:
             with _txn(conn):
                 _migrate(conn)
-        elif version in (1, 2, 3, 4, 5, 6, 7):
+        elif version in (1, 2, 3, 4, 5, 6, 7, 8):
             _backup_before_migrate(store, target)
             with _txn(conn):
                 if version <= 1:
@@ -1630,7 +1737,9 @@ def open_store(path=None):
                     _migrate_5_to_6(conn)
                 if version <= 6:
                     _migrate_6_to_7(conn)
-                _migrate_7_to_8(conn)
+                if version <= 7:
+                    _migrate_7_to_8(conn)
+                _migrate_8_to_9(conn)
         elif version != SCHEMA_VERSION:
             raise StoreError(
                 f"board store {target} has schema version {version},"
