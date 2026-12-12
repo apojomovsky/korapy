@@ -5,11 +5,11 @@ p┃Wait on the review round (repo-a#43)                    ┃
 │┃data as of 3 s ago                                      ┃│
 ├┃Now waiting: Ready, waiting: default branch red         ┃┤
 │┃loading timeline…                                       ┃│
-│┃STEP WHEN FOR                                           ┃│
-└┃STATE DETAIL                                            ┃┘
-┌┃Filed  ?  ?                                             ┃┐
-│┃? unknown  filed time not recorded                      ┃│
-├┃Ready  ?  ?                                             ┃┤
+└┃STEP WHEN FOR                                           ┃┘
+┌┃STATE DETAIL                                            ┃┐
+│┃Filed  ?  ?                                             ┃│
+├┃? unknown  filed time not recorded                      ┃┤
+│┃Ready  ?  ?                                             ┃│
 │┃▲ waiting  waiting: default branch red                  ┃│
 └┃Taken by a worker  ?  ?                                 ┃┘
 ┌┃○ next  no worker yet                                   ┃┐
