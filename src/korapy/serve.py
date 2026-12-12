@@ -2416,7 +2416,10 @@ def serve_unit_text(bind, port, korapy_bin=None) -> str:
     `korapy_bin` is the binary the unit starts; None resolves the
     shipped `make install` location from `drivestate`, the one home
     of the binary fact the drive and heartbeat units share, so the
-    three can never disagree. The text uses only `%h`-style
+    three can never disagree. The unit carries the unit binary's
+    directory first on PATH, rendered through the shared
+    `drivestate.unit_path_line` like the drive unit, so no unit
+    hard-codes its own copy. The text uses only `%h`-style
     specifiers: never a home path, a user name or a host. A
     non-loopback bind or a bad port raises `ServeError` (exit 4): the
     seam fails closed no matter which caller passes it, the same
@@ -2443,8 +2446,7 @@ def serve_unit_text(bind, port, korapy_bin=None) -> str:
         f"ExecStart={korapy_bin} serve --bind {bind} --port {port}\n"
         "Restart=always\n"
         f"RestartSec={SERVE_RESTART_SEC}\n"
-        "Environment=PATH=%h/.local/bin:"
-        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+        f"{drivestate.unit_path_line(korapy_bin)}"
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n"

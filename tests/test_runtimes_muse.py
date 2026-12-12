@@ -529,15 +529,25 @@ class BinaryResolution(unittest.TestCase):
         self.addCleanup(muse.binary.cache_clear)
 
     def test_the_binary_on_path_wins(self):
-        with mock.patch("korapy.runtimes.muse.shutil.which", return_value="/opt/bin/muse"):
+        with mock.patch("korapy.runtimes.shutil.which", return_value="/opt/bin/muse"):
             self.assertEqual(muse.binary(), "/opt/bin/muse")
 
     def test_without_one_on_path_the_usual_install_location_is_used(self):
-        with mock.patch("korapy.runtimes.muse.shutil.which", return_value=None):
-            self.assertEqual(muse.binary(), os.path.expanduser("~/.local/bin/muse"))
+        home = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-fake-home-"))
+        bindir = os.path.join(home, ".local", "bin")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "muse"), "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(bindir, "muse"), 0o755)
+        with (
+            mock.patch("korapy.runtimes.shutil.which", return_value=None),
+            mock.patch("os.path.expanduser", return_value=os.path.join(bindir, "muse")),
+            mock.patch.object(rt.sys, "argv", ["korapy"]),
+        ):
+            self.assertEqual(muse.binary(), os.path.join(bindir, "muse"))
 
     def test_the_binary_is_found_once(self):
-        with mock.patch("korapy.runtimes.muse.shutil.which", return_value="/opt/bin/muse") as which:
+        with mock.patch("korapy.runtimes.shutil.which", return_value="/opt/bin/muse") as which:
             muse.binary()
             muse.binary()
         self.assertEqual(which.call_count, 1)
