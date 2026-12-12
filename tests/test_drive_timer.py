@@ -455,6 +455,24 @@ class InstallTimer(unittest.TestCase):
             )
         self.assertEqual(ctx2.exception.exit_code, 4)
 
+    def test_install_creates_the_config_tree_owner_only_under_a_permissive_umask(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-timer-modes-")
+        self.addCleanup(tmp.cleanup)
+        env = {"XDG_CONFIG_HOME": os.path.join(tmp.name, "config")}
+
+        def run(argv, timeout):
+            return proc("")
+
+        old = os.umask(0o022)
+        try:
+            drive.install_timer(env=env, run=run)
+        finally:
+            os.umask(old)
+        base = env["XDG_CONFIG_HOME"]
+        for part in (base, os.path.join(base, "systemd"), drive.timer_dir(env)):
+            with self.subTest(part=part):
+                self.assertEqual(os.stat(part).st_mode & 0o777, 0o700)
+
 
 class InstallVerb(unittest.TestCase):
     def test_the_parser_knows_install_timer(self):
