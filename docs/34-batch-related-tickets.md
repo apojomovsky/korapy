@@ -150,7 +150,7 @@ def batch_groups(rows, bodies, *, threshold, max_tickets, size_budget, live, sta
 ```
 
 `live` is the `(repo, number)` pairs with a live unit, read off the
-same registry listing the drive liveness read uses; `states` is the
+same unit listing the drive liveness read uses; `states` is the
 stored-states map `drive.blocked_refusal` reads (a missing map fails
 closed like that helper). The grouper threads both into `batchable`
 below, so the predicate sees the same pass inputs as the gate.
