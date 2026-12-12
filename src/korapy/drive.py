@@ -45,6 +45,7 @@ from korapy import (
     board,
     boardsweep,
     boardstatus,
+    dashboardapi,
     disk,
     eligibility,
     forge,
@@ -114,6 +115,7 @@ day_path = drivestate.day_path
 starve_path = drivestate.starve_path
 backfill_day_path = drivestate.backfill_day_path
 starve_state_path = drivestate.starve_state_path
+dashboard_api_state_path = drivestate.dashboard_api_state_path
 read_starvation_path = drivestate.read_starvation_path
 pacer_starvation_path = drivestate.pacer_starvation_path
 log_event = drivestate.log_event
@@ -9906,6 +9908,89 @@ def _record_pacer_starvation(path, pacer_hit, *, now, passes, err) -> None:
         print(f"korapy drive: cannot record pacer starvation: {problem}", file=err)
 
 
+def _dashboard_api_sender(err):
+    """The default dashboard API sender: the alert text to the pass log stream."""
+
+    def send(text):
+        print(text, file=err)
+
+    return send
+
+
+def _record_dashboard_api(
+    *, addr, installed, probe=None, state_path=None, alert_after_s=None, send=None, err, now
+) -> None:
+    """Probe the dashboard API and fold the reading into the outage state. Impure.
+
+    Prints one line per pass naming the API state, and past the
+    resolved `alert_after_s` seconds down prints one `ALERT` line plus
+    one recovery line when the API answers again, so the coordinator's
+    log watcher sees a dead consumer-facing service within one pass.
+    One alert per outage; flapping reopens the window. None `addr` or
+    None `installed` records nothing (the seams are unwired); False
+    `installed` names the state and clears any prior outage silently.
+    A probe failure reads as down, never a traceback; unreadable state
+    warns and starts over, while a write failure warns and the pass
+    continues. Reporting only: the unit restarts the server itself.
+    """
+    if addr is None or installed is None:
+        return
+    sender = send if send is not None else _dashboard_api_sender(err)
+    if not installed:
+        print(dashboardapi.render_state_line("not-installed"), file=err)
+        if state_path is not None:
+            try:
+                dashboardapi.clear_state(state_path)
+            except OSError as problem:
+                print(f"korapy drive: cannot record dashboard api state: {problem}", file=err)
+        return
+    fetch = probe if probe is not None else dashboardapi.probe_health
+    try:
+        payload = fetch(addr, dashboardapi.READ_TIMEOUT_S)
+    except Exception as problem:  # noqa: BLE001 - a probe failure is outage data, never a traceback
+        status, detail, payload = "down", f"{problem}", None
+    else:
+        if isinstance(payload, dict):
+            status, detail = "up", f"answers at {dashboardapi.format_addr(*addr)}"
+        else:
+            status, detail = "down", "health is not a JSON object"
+    try:
+        prior = dashboardapi.load_state(state_path) if state_path is not None else None
+    except (OSError, dashboardapi.DashboardApiError) as problem:
+        print(f"korapy drive: cannot record dashboard api state: {problem}", file=err)
+        prior = None
+    window = dashboardapi.resolve_alert_after_s(alert_after_s)
+    down_s = None
+    if status == "down" and isinstance(prior, dict):
+        since = prior.get("down_since")
+        if not isinstance(since, bool) and isinstance(since, (int, float)):
+            down_s = max(0, now - since)
+    if status == "up":
+        down_s = None
+    if status == "down" and down_s is None:
+        down_s = 0
+    print(dashboardapi.render_state_line(status, detail, down_s), file=err)
+    new_state, event = dashboardapi.update(prior, status=status, at=now, alert_after_s=window)
+    if state_path is not None:
+        try:
+            if new_state is None:
+                dashboardapi.clear_state(state_path)
+            else:
+                dashboardapi.save_state(state_path, new_state)
+        except OSError as problem:
+            print(f"korapy drive: cannot record dashboard api state: {problem}", file=err)
+    if event == "alert":
+        sender(dashboardapi.render_alert(detail, down_s))
+    elif event == "recovered" and isinstance(prior, dict):
+        since = prior.get("down_since")
+        span = (
+            max(0, now - since)
+            if isinstance(since, (int, float)) and not isinstance(since, bool)
+            else 0
+        )
+        sender(dashboardapi.render_recovery(span))
+
+
 def check_bucket_fits_allowance(*, capacity, allowance, reserve) -> str | None:
     """The fix line when the bucket cannot hold one pass, else None. Pure.
 
@@ -11963,6 +12048,12 @@ def run_pass(
     starve_send=None,
     starve_passes=None,
     starve_renotify_s=None,
+    dashboard_api_addr=None,
+    dashboard_api_installed=None,
+    dashboard_api_probe=None,
+    dashboard_api_state_path=None,
+    dashboard_api_alert_after_s=None,
+    dashboard_api_send=None,
     project_order=None,
     project_budgets=None,
     read_starvation_path=None,
@@ -12145,7 +12236,17 @@ def run_pass(
     reads, judged over `starve_passes` consecutive passes;
     `pacer_starvation_path` (None records nothing) persists the
     machine-wide pacer-starvation record the doctor's
-    `pacer-starvation` row reads. `unknown_streak_path` (None keeps
+    `pacer-starvation` row reads. `dashboard_api_addr` (None, or None
+    `dashboard_api_installed`, records nothing) probes the dashboard
+    API once per pass and prints one state line; `dashboard_api_probe`
+    (None reads the loopback health route) injects the probe,
+    `dashboard_api_state_path` (None keeps no outage state) persists
+    the outage beside the other loop state, `dashboard_api_send`
+    (None prints to the pass's error stream) carries the alert, and
+    `dashboard_api_alert_after_s` (None reads the
+    `drive.dashboard_api_alert_after_s` default) bounds the quiet
+    outage before the one ALERT line; a plan pass never probes.
+    `unknown_streak_path` (None keeps
     no count, so a blind sensor stays fail-open exactly as before)
     persists the consecutive-blind-load count the load gate fails
     closed on: the claiming pass records this pass's reading inside
@@ -12263,6 +12364,19 @@ def run_pass(
                     )
             else:
                 unknown_passes = next_unknown_streak(0, load_per_cpu)
+            try:
+                _record_dashboard_api(
+                    addr=dashboard_api_addr,
+                    installed=dashboard_api_installed,
+                    probe=dashboard_api_probe,
+                    state_path=dashboard_api_state_path,
+                    alert_after_s=dashboard_api_alert_after_s,
+                    send=dashboard_api_send,
+                    err=err,
+                    now=moment,
+                )
+            except (OSError, ValueError, dashboardapi.DashboardApiError) as problem:
+                print(f"korapy drive: cannot record dashboard api state: {problem}", file=err)
             return _launching_pass(
                 store,
                 out,

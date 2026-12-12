@@ -81,6 +81,11 @@ settings.register("serve.bind", str, "127.0.0.1", "address to bind (default 127.
 #: help text below: an agreement test pins them to this constant.
 SERVE_PORT_DEFAULT = 8420
 
+#: Seconds the doctor and the loop wait for the local health read: a
+#: bound on the report, never a second slow read beside the server's
+#: own. The single source for the doctor's snapshot timeout below.
+SERVE_READ_TIMEOUT_S = 2.0
+
 settings.register(
     "serve.port",
     int,
