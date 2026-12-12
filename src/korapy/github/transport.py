@@ -487,6 +487,13 @@ class HttpTransport:
         self._conns = {}
         self.spent = 0
         self.revalidated = 0
+        #: Whether the last call served its answer from the stored body
+        #: after a 304: the paced runners read this after a success to
+        #: refund the upfront full cost down to the not-modified
+        #: charge. Any other answer (a fresh body, a refetch, an
+        #: error) leaves it false, so only a pure cache serve earns
+        #: the discount.
+        self.last_not_modified = False
         self._pacer = pacer
 
     def _conn(self, timeout):
@@ -533,6 +540,7 @@ class HttpTransport:
         it replaces.
         """
         method, path, body, jq = _parse_args(args)
+        self.last_not_modified = False
         if method == "GET" and path == "graphql":
             raise gh.GhError("other", f"transport does not run {args!r}: no GET graphql")
         if path == "graphql":
@@ -579,6 +587,7 @@ class HttpTransport:
             # Anything else refetches unconditionally once (always a
             # 200, so this terminates) instead of serving blind.
             if cached is not None and stored_url == fingerprint:
+                self.last_not_modified = True
                 return self._select(cached, jq)
             status, response_headers, raw = self._exchange(
                 method, request_path, data, headers, timeout, fresh=True

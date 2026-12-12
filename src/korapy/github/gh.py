@@ -8,6 +8,7 @@ self-terminates until the process exits.
 
 import fcntl
 import json
+import math
 import os
 import re
 import signal
@@ -425,6 +426,11 @@ REST_WRITE_COST = 5.0
 REPORTED_LIMIT = 5000.0
 #: The pacer state key per reported resource ("rest" is the REST word).
 _RESOURCE_KEYS = {"core": "core_tokens", "rest": "core_tokens", "graphql": "graphql_tokens"}
+#: The cumulative charged-points key per resource: what the bucket
+#: metered out over the state file's life, so the doctor can print
+#: charged vs measured calls. Unknown resources fold into the
+#: GraphQL counter, the way unknown balances fold into its default.
+_CHARGED_KEYS = {"core": "charged_core", "rest": "charged_core", "graphql": "charged_graphql"}
 #: The bucket-capacity setting: points the shared bucket holds. The
 #: default fits one full pass's read allowance plus the reserve, so a
 #: normal pass never fails at the reserve on a full bucket; the
@@ -549,6 +555,124 @@ def reset_default_refill_per_min() -> None:
     """Forget the cached refill rate (tests only)."""
     global _process_refill_per_min
     _process_refill_per_min = None
+
+
+#: Points a not-modified (304) read charges: the provider serves the
+#: answer from the request's own cache key, so the real cost is a
+#: fraction of a full read, not a full point. A conditional read the
+#: forge answers from the stored body refunds the upfront full cost
+#: down to this amount.
+NOT_MODIFIED_COST = 0.1
+#: The not-modified cost setting: the reduced charge, in points, for a
+#: conditional read the provider answers without a body.
+NOT_MODIFIED_COST_SETTING = "github.not_modified_cost"
+
+
+def _check_not_modified_cost(value) -> float:
+    """One configured not-modified cost for the settings layer.
+
+    A finite number above zero and at most one full REST read: a
+    304 discount at or below nothing, or above a full read, is a
+    configuration error, not a discount. The GraphQL read shares the
+    same reduced charge: its stored answer is one row either way.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"must be a number, not {value!r}")
+    if not math.isfinite(value) or value <= 0 or value > REST_READ_COST:
+        raise ValueError(
+            f"must be above zero and at most one full REST read "
+            f"({REST_READ_COST:g} points), not {value!r}"
+        )
+    return float(value)
+
+
+settings.register(
+    NOT_MODIFIED_COST_SETTING,
+    float,
+    NOT_MODIFIED_COST,
+    "points a not-modified (304) read charges (a conditional read the "
+    "provider answers without a body refunds the full read cost down "
+    "to this amount; at most one full REST read)",
+    check=_check_not_modified_cost,
+)
+
+
+def not_modified_cost(resolved=None) -> float:
+    """The effective not-modified cost: the one reader of `github.not_modified_cost`.
+
+    `resolved` is a settings `Resolved` when the caller already has
+    one. Without one the value is resolved live through the settings
+    layers, like the refill rate, so a configured discount reaches
+    every paced caller. A settings file that cannot be read falls
+    back to the built-in default, the way the refill rate does: the
+    seam must never break a `gh` call over a settings read, and the
+    caller's own settings load reports the same file's error at its
+    own gate.
+    """
+    if resolved is None:
+        return _default_not_modified_cost()
+    return _check_not_modified_cost(resolved[NOT_MODIFIED_COST_SETTING])
+
+
+#: The not-modified cost resolved once per process, beside the refill
+#: rate: every 304-served read otherwise pays a live settings load.
+#: Tests reset the cache through `reset_default_not_modified_cost`.
+_process_not_modified_cost: float | None = None
+
+
+def _default_not_modified_cost() -> float:
+    """The not-modified cost when the caller threads none: resolved once."""
+    global _process_not_modified_cost
+    if _process_not_modified_cost is None:
+        try:
+            resolved = settings.load(root=settings.find_root(os.getcwd()))
+        except settings.SettingsError:
+            return NOT_MODIFIED_COST
+        try:
+            _process_not_modified_cost = _check_not_modified_cost(
+                resolved[NOT_MODIFIED_COST_SETTING]
+            )
+        except (KeyError, TypeError, ValueError):
+            # No usable reading (a sparse test double, a hand-made
+            # mapping): the seam must never break a `gh` call over a
+            # settings read, so it falls back to the default, the way
+            # an unreadable file does. A genuinely misconfigured value
+            # still fails where settings load: the check runs in the
+            # settings layer.
+            return NOT_MODIFIED_COST
+    return _process_not_modified_cost
+
+
+def reset_default_not_modified_cost() -> None:
+    """Forget the cached not-modified cost (tests only)."""
+    global _process_not_modified_cost
+    _process_not_modified_cost = None
+
+
+def charge_for(outcome, cost, *, not_modified) -> float:
+    """Points one answered read charges on the shared bucket. Pure.
+
+    `outcome` is "not-modified" (a 304 served from the stored body),
+    "modified" (a fresh answer) or "error" (the call went out and
+    failed, so it still spent). A not-modified read charges the
+    reduced `not_modified` cost; anything else charges the full
+    `cost` the pacer acquired upfront. Anything else is a ValueError:
+    an unknown outcome must fail the charge instead of silently
+    discounting or overcharging it.
+    """
+    if outcome not in ("not-modified", "modified", "error"):
+        raise ValueError(f"unknown read outcome {outcome!r}")
+    for name, value in (("cost", cost), ("not_modified", not_modified)):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            raise ValueError(f"{name} must be zero or more, not {value!r}")
+    if outcome == "not-modified":
+        return float(not_modified)
+    return float(cost)
 
 
 def bucket_capacity(resolved=None) -> int:
@@ -716,10 +840,40 @@ class GraphqlPacer:
         positional second argument cannot bind to the wrong parameter.
         """
         key = _RESOURCE_KEYS.get(resource, "graphql_tokens")
+        charged = _CHARGED_KEYS.get(resource, "charged_graphql")
 
         def take(state, now):
             state["tokens"] = max(-self.capacity, state["tokens"] - cost)
             state[key] = max(-self.capacity, state[key] - cost)
+            state[charged] = state.get(charged, 0.0) + cost
+            return 0.0
+
+        self._update(take)
+
+    def refund(self, *, cost: float, resource: str = "graphql") -> None:
+        """Give back `cost` points, up to a full bucket, after a 304 answer.
+
+        A conditional read acquires its full cost upfront (the bucket
+        must hold a whole read before the call goes out) and then pays
+        only the not-modified charge, so the difference comes back
+        here. Unlike `charge`, the balances never rise past capacity:
+        a refund restores headroom, never grants a burst. The
+        cumulative charged total drops by the points actually
+        restored (less than the refund against an already-full
+        bucket, where the cap absorbs it), so the doctor's
+        charged-vs-measured split stays the net metered spend. Cost
+        and resource are keyword-only, like `acquire` and `charge`:
+        one spelling, so a positional cost cannot refund the wrong
+        bucket.
+        """
+        key = _RESOURCE_KEYS.get(resource, "graphql_tokens")
+        charged = _CHARGED_KEYS.get(resource, "charged_graphql")
+
+        def take(state, now):
+            before = state[key]
+            state["tokens"] = min(self.capacity, state["tokens"] + cost)
+            state[key] = min(self.capacity, state[key] + cost)
+            state[charged] = state.get(charged, 0.0) - (state[key] - before)
             return 0.0
 
         self._update(take)
@@ -810,6 +964,8 @@ class GraphqlPacer:
         # take here push it below the floor.
         state["tokens"] = max(-self.capacity, state["tokens"] - cost)
         state[key] = max(-self.capacity, state[key] - cost)
+        charged = _CHARGED_KEYS.get(resource, "charged_graphql")
+        state[charged] = state.get(charged, 0.0) + cost
         return 0.0
 
     def _update(self, change) -> float:
@@ -849,6 +1005,10 @@ class GraphqlPacer:
                 # and reads as a full bucket, never as corrupt state.
                 "core_tokens": float(raw.get("core_tokens", self.capacity)),
                 "graphql_tokens": float(raw.get("graphql_tokens", self.capacity)),
+                # Cumulative charged totals: an old state file never
+                # metered them and reads as nothing charged yet.
+                "charged_core": float(raw.get("charged_core", 0.0)),
+                "charged_graphql": float(raw.get("charged_graphql", 0.0)),
             }
         except FileNotFoundError:
             return {
@@ -858,6 +1018,8 @@ class GraphqlPacer:
                 "backoff_s": 0.0,
                 "core_tokens": self.capacity,
                 "graphql_tokens": self.capacity,
+                "charged_core": 0.0,
+                "charged_graphql": 0.0,
             }
         except (OSError, ValueError, KeyError, TypeError):
             # Unreadable state may hide a cooldown another process just wrote,
@@ -869,6 +1031,8 @@ class GraphqlPacer:
                 "backoff_s": GRAPHQL_COOLDOWN_S,
                 "core_tokens": self.capacity,
                 "graphql_tokens": self.capacity,
+                "charged_core": 0.0,
+                "charged_graphql": 0.0,
             }
 
     def _write(self, state: dict) -> None:
@@ -1151,6 +1315,33 @@ def _rest_shape(argv) -> str | None:
         return None
 
 
+def refund_not_modified(pacer, run, *, cost: float, resource: str) -> None:
+    """Refund a 304-served read down to the not-modified charge. Best-effort.
+
+    `run` is the seam the paced call just succeeded through: only a
+    run that served the answer from its stored body (the transport's
+    `last_not_modified` flag, set on a pure 304 serve) earns the
+    refund, down to the configured `github.not_modified_cost`. Any
+    other run (the subprocess seam, a fake without the flag) keeps
+    the full upfront charge. Errors never reach here: a call that
+    went out and failed keeps what it acquired. Never raises: a
+    refund that cannot be written must not break a call that already
+    answered.
+    """
+    if getattr(run, "last_not_modified", False) is not True:
+        return
+    try:
+        reduced = charge_for("not-modified", cost, not_modified=not_modified_cost())
+    except (ValueError, settings.SettingsError):
+        return
+    if reduced >= cost:
+        return
+    try:
+        pacer.refund(cost=cost - reduced, resource=resource)
+    except (GhError, AttributeError, TypeError):
+        return
+
+
 def graphql(
     query: str, run=None, pacer=None, caller="drive", priority: str = LOOP_PRIORITY, **variables
 ) -> dict:
@@ -1181,6 +1372,7 @@ def graphql(
         payload = json.loads(
             _note_rate_limit_headers(active_pacer, active_run(args, paced=True), "graphql")
         )
+        refund_not_modified(active_pacer, active_run, cost=cost, resource="graphql")
     except GhError as err:
         _note_rate_limit_headers(active_pacer, err.output, "graphql")
         throttled = is_rate_limited(str(err))
@@ -1298,6 +1490,7 @@ def paced_run(
         out = _note_rate_limit_headers(
             active_pacer, active_run(args, timeout=timeout, paced=True), "core"
         )
+        refund_not_modified(active_pacer, active_run, cost=cost, resource="core")
     except GhError as err:
         _note_rate_limit_headers(active_pacer, err.output, "core")
         throttled = is_rate_limited(str(err))
@@ -1354,6 +1547,9 @@ class _ResetWaitPacer:
 
     def charge(self, *args, **kwargs):
         return self._pacer.charge(*args, **kwargs)
+
+    def refund(self, *args, **kwargs):
+        return self._pacer.refund(*args, **kwargs)
 
     def cooldown(self, seconds):
         return None

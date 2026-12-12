@@ -389,6 +389,16 @@ class Env(NamedTuple):
     #: once by production. None means the caller has no reading, and
     #: then the report carries no `github-transport` row.
     github_transport: str | None = None
+    #: The bucket's cumulative charged points (the `charged_totals`
+    #: mapping), read once by production. None means the caller has
+    #: no reading, and then the charged half of the `github-charges`
+    #: row reads as unknown.
+    pacer_charged_view: Mapping[str, object] | None = None
+    #: The last recorded GitHub budget (the `budget.load` mapping),
+    #: read once by production. None means the caller has no reading,
+    #: and then the measured half of the `github-charges` row reads
+    #: as unknown.
+    github_budget_view: Mapping[str, object] | None = None
     #: The clone's merge readings, gathered once by production. None
     #: means the caller has no reading, and then the report carries
     #: no `merge-setup` row.
@@ -2505,6 +2515,72 @@ def _check_github_transport(value: str | None) -> list[Check]:
     ]
 
 
+def _measured_calls(bucket: Mapping[str, object] | None) -> float | None:
+    """Calls the provider really served for one budget bucket, or None.
+
+    The reported limit minus the reported remaining: conditional
+    reads the provider answers from the request's own cache key cost
+    it nothing, so this measured spend sits below what the bucket
+    metered whenever revalidation carries the pass. Anything
+    unusable (no bucket, non-numeric halves) reads as unknown, never
+    as zero.
+    """
+    if not isinstance(bucket, Mapping):
+        return None
+    remaining = bucket.get("remaining")
+    limit = bucket.get("limit")
+    if (
+        isinstance(remaining, bool)
+        or not isinstance(remaining, (int, float))
+        or isinstance(limit, bool)
+        or not isinstance(limit, (int, float))
+    ):
+        return None
+    return float(limit) - float(remaining)
+
+
+def check_github_charges(
+    charged_view: Mapping[str, object] | None,
+    budget_view: Mapping[str, object] | None,
+) -> list[Check]:
+    """The `github-charges` row: bucket-charged vs provider-measured calls.
+
+    No row when neither half has a reading: a host that never paced
+    a call and never recorded a budget carries no split. Otherwise
+    ok, naming the cumulative points the bucket metered per resource
+    against the calls the provider's own rate-limit numbers prove
+    (limit minus remaining per bucket). A 304-heavy pass shows the
+    split the discount exists for: charged near the reduced cost
+    while measured sits far below a full point per call. Either half
+    reads as unknown while its file is missing, so a fresh host
+    reports a half split instead of failing.
+    """
+    if charged_view is None and budget_view is None:
+        return []
+    buckets = budget_view.get("buckets") if isinstance(budget_view, Mapping) else None
+    if not isinstance(buckets, Mapping):
+        buckets = {}
+    charged = charged_view if isinstance(charged_view, Mapping) else {}
+    parts = []
+    for resource, bucket_name in (("core", "rest"), ("graphql", "graphql")):
+        metered = charged.get(resource)
+        if isinstance(metered, bool) or not isinstance(metered, (int, float)):
+            metered_text = "unknown"
+        else:
+            metered_text = f"{float(metered):g}"
+        measured = _measured_calls(buckets.get(bucket_name))
+        measured_text = f"{measured:g}" if measured is not None else "unknown"
+        parts.append(f"{metered_text} {resource} vs {measured_text} measured")
+    return [
+        Check(
+            "github-charges",
+            "ok",
+            "github bucket charged " + ", ".join(parts),
+            "",
+        )
+    ]
+
+
 def _check_merge_setup(setup: mergesetup.MergeSetup | None) -> list[Check]:
     """The `merge-setup` row: no row without a reading, else the module's row.
 
@@ -2936,6 +3012,7 @@ def run_checks(env: Env, *, now: float | None = None) -> list[Check]:
         *_check_boards(env),
         *check_outbox(env.board_open_store, now=moment),
         *_check_github_transport(env.github_transport),
+        *check_github_charges(env.pacer_charged_view, env.github_budget_view),
         *_check_repos(env.repo_sites),
         *_check_merge_setup(env.merge_setup),
         *_check_disk(env.disk),
@@ -4918,6 +4995,14 @@ def production_env() -> Env:
         github_transport = ghtransport.transport_name(resolved) if resolved is not None else None
     except (KeyError, settings.SettingsError, ValueError):
         github_transport = None
+    try:
+        from korapy.github import budget as ghbudget
+
+        pacer_charged_view = ghbudget.charged_totals()
+        github_budget_view = ghbudget.load()
+    except Exception:
+        pacer_charged_view = None
+        github_budget_view = None
     return Env(
         dep_results=dep_results,
         deps_error=deps_error,
@@ -4977,6 +5062,8 @@ def production_env() -> Env:
         profile_state=profile_state,
         quota_view=load_quota_view(resolved),
         github_transport=github_transport,
+        pacer_charged_view=pacer_charged_view,
+        github_budget_view=github_budget_view,
         merge_setup=load_merge_setup(),
         hygiene_error=hygiene_error,
         hygiene_uncovered=hygiene_uncovered,
