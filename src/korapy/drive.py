@@ -124,6 +124,7 @@ drive_status = drivestate.drive_status
 TIMER_NAME = drivestate.TIMER_NAME
 SERVICE_NAME = drivestate.SERVICE_NAME
 FAIL_SERVICE_NAME = drivestate.FAIL_SERVICE_NAME
+TIMER_KORAPY_BIN = drivestate.TIMER_KORAPY_BIN
 TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
 timer_state = drivestate.timer_state
 production_repo_maps = repomaps.production_repo_maps
@@ -1849,11 +1850,6 @@ settings.register(
     "systemd timespan the installed timer waits after one pass ends before it starts the next",
     check=_nonblank_period,
 )
-
-#: The korapy binary the shipped service starts, in systemd specifier
-#: form: the `make install` location. An install elsewhere edits the
-#: installed unit, never this default.
-TIMER_KORAPY_BIN = "%h/.local/bin/korapy"
 
 SERVICE_TIMEOUT_START_SEC = drivestate.SERVICE_TIMEOUT_START_SEC
 
