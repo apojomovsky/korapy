@@ -300,6 +300,8 @@ class PipelineMergeStepTest(unittest.TestCase):
                 claim=claim,
                 forge=None,
                 tracker=FakeTracker(),
+                checks_state="passing",
+                merged_closed=False,
             )
 
     def test_non_merging_stage_raises(self):
@@ -319,7 +321,188 @@ class PipelineMergeStepTest(unittest.TestCase):
                 claim=claim,
                 forge=self.fake(),
                 tracker=FakeTracker(),
+                checks_state="passing",
+                merged_closed=False,
             )
+
+    def test_claim_is_a_required_seam(self):
+        store, claim = self.seed_merging()
+        self.addCleanup(store.close)
+        with self.assertRaises(TypeError):
+            drivehub.pipeline_merge_step(
+                store,
+                REPO,
+                NUMBER,
+                now=NOW,
+                head_sha=HEAD,
+                forge_repo=REPO,
+                pr_number=PR,
+                ticket_repo=SHORT,
+                claim=None,
+                forge=self.fake(),
+                tracker=FakeTracker(),
+                checks_state="passing",
+                merged_closed=False,
+            )
+
+    def test_reads_have_no_defaults(self):
+        store, claim = self.seed_merging()
+        self.addCleanup(store.close)
+        params = {
+            "now": NOW,
+            "head_sha": HEAD,
+            "forge_repo": REPO,
+            "pr_number": PR,
+            "ticket_repo": SHORT,
+            "claim": claim,
+            "forge": self.fake(),
+            "tracker": FakeTracker(),
+        }
+        with self.assertRaises(TypeError):
+            drivehub.pipeline_merge_step(store, REPO, NUMBER, **params)
+
+    def test_unknown_checks_state_raises(self):
+        store, claim = self.seed_merging()
+        self.addCleanup(store.close)
+        with self.assertRaises(ValueError):
+            drivehub.pipeline_merge_step(
+                store,
+                REPO,
+                NUMBER,
+                now=NOW,
+                head_sha=HEAD,
+                forge_repo=REPO,
+                pr_number=PR,
+                ticket_repo=SHORT,
+                claim=claim,
+                forge=self.fake(),
+                tracker=FakeTracker(),
+                checks_state="unknown",
+                merged_closed=False,
+            )
+
+    def test_tracker_none_keeps_merging(self):
+        store, claim = self.seed_merging()
+        self.addCleanup(store.close)
+        fake = self.fake(head=OTHER)
+        out, err = io.StringIO(), io.StringIO()
+        events = []
+        stage = drivehub.pipeline_merge_step(
+            store,
+            REPO,
+            NUMBER,
+            now=NOW,
+            head_sha=HEAD,
+            forge_repo=REPO,
+            pr_number=PR,
+            ticket_repo=SHORT,
+            claim=claim,
+            forge=fake,
+            tracker=None,
+            out=out,
+            err=err,
+            events=events,
+            checks_state="passing",
+            merged_closed=False,
+            cwd=self.tmp,
+        )
+        self.assertEqual(stage, "merging")
+        row = store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual((row["stage"], row["updated_at"]), ("merging", 1500.0))
+        self.assertEqual(store.claim_of(REPO, NUMBER).agent, "worker-1")
+        self.assertEqual(events, [])
+        self.assertIn("no tracker", err.getvalue())
+
+    def test_tracker_error_keeps_merging(self):
+        store, claim = self.seed_merging()
+        self.addCleanup(store.close)
+        fake = self.fake(head=OTHER)
+        tracker = FakeTracker()
+        tracker.label_errors[(REPO, NUMBER)] = iface.TrackerError("offline")
+        stage, _, err, events = self.step(store, claim, fake, tracker)
+        self.assertEqual(stage, "merging")
+        row = store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual((row["stage"], row["updated_at"]), ("merging", 1500.0))
+        self.assertEqual(store.claim_of(REPO, NUMBER).agent, "worker-1")
+        self.assertEqual(events, [])
+        self.assertIn("needs-decision write failed", err)
+
+    def test_merge_error_keeps_merging(self):
+        store, claim = self.seed_merging()
+        self.addCleanup(store.close)
+        fake = self.fake()
+        tracker = FakeTracker()
+        out, err = io.StringIO(), io.StringIO()
+        events = []
+        stage = drivehub.pipeline_merge_step(
+            store,
+            REPO,
+            NUMBER,
+            now=NOW,
+            head_sha="x",
+            forge_repo=REPO,
+            pr_number=PR,
+            ticket_repo=SHORT,
+            claim=claim,
+            forge=fake,
+            tracker=tracker,
+            out=out,
+            err=err,
+            events=events,
+            checks_state="passing",
+            merged_closed=False,
+            cwd=self.tmp,
+        )
+        self.assertEqual(stage, "merging")
+        row = store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual((row["stage"], row["updated_at"]), ("merging", 1500.0))
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(store.claim_of(REPO, NUMBER).agent, "worker-1")
+        self.assertEqual(tracker.calls, [])
+        self.assertEqual(events, [])
+        self.assertIn("stage kept", err.getvalue())
+
+    def test_forge_error_keeps_merging(self):
+        store, claim = self.seed_merging()
+        self.addCleanup(store.close)
+        fake = self.fake()
+        fake.fail.add("merge")
+        tracker = FakeTracker()
+        stage, _, err, events = self.step(store, claim, fake, tracker)
+        self.assertEqual(stage, "merging")
+        row = store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual((row["stage"], row["updated_at"]), ("merging", 1500.0))
+        self.assertEqual(store.claim_of(REPO, NUMBER).agent, "worker-1")
+        self.assertEqual(tracker.calls, [])
+        self.assertEqual(events, [])
+        self.assertIn("forge unreachable", err)
+
+    def test_release_race_leaves_done_in_place(self):
+        store, claim = self.seed_merging()
+        self.addCleanup(store.close)
+        store.release(REPO, NUMBER, claim.agent, claim.epoch, now=1600.0)
+        store.claim(REPO, NUMBER, "worker-2", HOST, now=1700.0)
+        store.pipeline_set(REPO, NUMBER, "merging", now=1750.0)
+        fake = self.fake()
+        tracker = FakeTracker()
+        stage, out, _, events = self.step(store, claim, fake, tracker)
+        self.assertEqual(stage, "done")
+        row = store.pipeline_get(REPO, NUMBER)
+        self.assertIsNotNone(row)
+        assert row is not None
+        self.assertEqual(row["stage"], "done")
+        self.assertEqual(store.claim_of(REPO, NUMBER).agent, "worker-2")
+        self.assertEqual(tracker.calls, [])
+        self.assertEqual(events, [])
+        self.assertIn("left held", out)
 
 
 if __name__ == "__main__":

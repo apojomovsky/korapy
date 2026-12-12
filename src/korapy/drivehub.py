@@ -477,8 +477,8 @@ def pipeline_merge_step(
     out=None,
     err=None,
     events=None,
-    checks_state="passing",
-    merged_closed=False,
+    checks_state,
+    merged_closed,
     cwd=None,
 ) -> str:
     """One `merging` pipeline row's merge step; returns the resulting stage.
@@ -501,7 +501,12 @@ def pipeline_merge_step(
 
     `forge` is the pass's own forge and is required, so a missing seam
     fails closed instead of silently skipping the merge; `claim` is the
-    live claim the `done` move releases. With no tracker a refusal
+    live claim the `done` move releases and is required too. The two
+    reads are required keywords with no defaults, so a caller that
+    omits them fails instead of merging on an assumed state:
+    `checks_state` is one of `"passing"`, `"pending"` or `"failing"`
+    (anything else raises `ValueError`), and `merged_closed` says
+    whether the ticket already merged by hand. With no tracker a refusal
     keeps `merging` (the routing write is deferred, never dropped
     silently), as does an unreachable forge or a usage error, and a
     lost release race leaves the recorded `done` stage in place. A
@@ -517,6 +522,10 @@ def pipeline_merge_step(
     """
     if forge is None:
         raise TypeError("pipeline_merge_step needs a forge seam")
+    if claim is None:
+        raise TypeError("pipeline_merge_step needs a claim to release")
+    if checks_state not in ("passing", "pending", "failing"):
+        raise ValueError(f"pipeline_merge_step needs a known checks_state, not {checks_state!r}")
     row = store.pipeline_get(repo, number)
     stage = row["stage"] if row is not None else None
     if stage != "merging":
@@ -645,6 +654,8 @@ def _release_merged(store, repo, number, claim, *, now, out=None) -> None:
     re-claim only logs: the stage is the truth and the next pass reads
     it.
     """
+    if claim is None:
+        raise TypeError("_release_merged needs a claim to release")
     ref = f"{repo}#{number}"
     try:
         store.release(repo, number, claim.agent, claim.epoch, now=now)
