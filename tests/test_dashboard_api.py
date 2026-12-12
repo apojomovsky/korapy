@@ -13,7 +13,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from korapy import dashboardapi, doctor, drive
+from korapy import dashboardapi, doctor, drive, paths
 
 
 def proc(stdout="", returncode=0):
@@ -146,6 +146,73 @@ class LoadViewTest(unittest.TestCase):
         self.assertEqual(view.status, "down")
         self.assertIn("500", view.detail)
 
+    def test_unreachable_manager_with_refused_probe_is_down(self):
+        resolved = {"serve.bind": "127.0.0.1", "serve.port": 8420}
+        calls = []
+
+        def fetch(addr, timeout):
+            calls.append(addr)
+            raise ConnectionRefusedError(111, "Connection refused")
+
+        view = doctor.load_dashboard_api_view(
+            resolved, unit="unreachable: no bus", has_client=False, fetch=fetch
+        )
+        self.assertEqual(view.status, "down")
+        self.assertEqual(calls, [("127.0.0.1", 8420)])
+        (row,) = doctor.check_dashboard_api(view)
+        self.assertEqual(row.status, "fail")
+
+    def test_unreachable_manager_with_answering_probe_is_ok(self):
+        resolved = {"serve.bind": "127.0.0.1", "serve.port": 8420}
+        view = doctor.load_dashboard_api_view(
+            resolved, unit="unreachable: no bus", has_client=False, fetch=ok_probe()
+        )
+        self.assertEqual(view.status, "ok")
+
+    def test_bad_bind_or_port_is_no_reading(self):
+        bad = [
+            {"serve.bind": "127.0.0.1", "serve.port": 0},
+            {"serve.bind": "127.0.0.1", "serve.port": 65536},
+            {"serve.bind": "127.0.0.1", "serve.port": True},
+            {"serve.bind": "127.0.0.1", "serve.port": "8420"},
+            {"serve.bind": "", "serve.port": 8420},
+            {"serve.bind": None, "serve.port": 8420},
+            {"serve.port": 8420},
+            {"serve.bind": "127.0.0.1"},
+        ]
+        for resolved in bad:
+            with self.subTest(resolved=resolved):
+                self.assertIsNone(
+                    doctor.load_dashboard_api_view(
+                        resolved,
+                        unit="active (running)",
+                        has_client=True,
+                        fetch=ok_probe(),
+                    )
+                )
+
+
+class IsInstalledTest(unittest.TestCase):
+    def test_unreachable_manager_still_needs_a_probe(self):
+        self.assertTrue(dashboardapi.is_installed("unreachable: no bus", False))
+
+    def test_unknown_unit_still_needs_a_probe(self):
+        self.assertTrue(dashboardapi.is_installed("unknown", False))
+        self.assertTrue(dashboardapi.is_installed("unknown (unknown)", False))
+
+    def test_not_installed_without_a_client_needs_no_probe(self):
+        self.assertFalse(dashboardapi.is_installed("not installed", False))
+
+    def test_client_copy_needs_a_probe_without_a_unit(self):
+        self.assertTrue(dashboardapi.is_installed("not installed", True))
+
+    def test_known_unit_needs_a_probe(self):
+        self.assertTrue(dashboardapi.is_installed("active (running)", False))
+        self.assertTrue(dashboardapi.is_installed("inactive (dead)", False))
+
+    def test_non_string_unit_needs_no_probe(self):
+        self.assertFalse(dashboardapi.is_installed(None, False))
+
 
 class ProbeHealthTest(unittest.TestCase):
     def test_ipv6_probe_connects_with_the_bare_host(self):
@@ -191,6 +258,14 @@ class LoadUnitTest(unittest.TestCase):
 
         self.assertTrue(doctor.load_dashboard_api_unit(run=run).startswith("unreachable:"))
 
+    def test_failing_query_reads_unreachable(self):
+        run = lambda argv: proc("", returncode=1)
+        self.assertTrue(doctor.load_dashboard_api_unit(run=run).startswith("unreachable:"))
+
+    def test_failing_query_keeps_its_detail(self):
+        run = lambda argv: SimpleNamespace(returncode=1, stdout="", stderr="nope")
+        self.assertIn("nope", doctor.load_dashboard_api_unit(run=run))
+
 
 class HasClientCopyTest(unittest.TestCase):
     def test_missing_dir_is_no_client(self):
@@ -215,6 +290,66 @@ class HasClientCopyTest(unittest.TestCase):
             with open(os.path.join(target, "notes.txt"), "w") as handle:
                 handle.write("hi")
             self.assertFalse(doctor.dashboard_api_has_client(env=env))
+
+    def test_unreadable_dir_reads_as_a_client(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-api-cache-") as cache:
+            env = {"KORAPY_CACHE": cache}
+            with mock.patch.object(os, "listdir", side_effect=PermissionError("denied")):
+                self.assertTrue(doctor.dashboard_api_has_client(env=env))
+
+    def test_unresolvable_cache_reads_as_no_client(self):
+        with mock.patch.object(paths, "tui_saved_copy_dir", side_effect=paths.PathError("nope")):
+            self.assertFalse(doctor.dashboard_api_has_client(env={}))
+
+
+class FormatTest(unittest.TestCase):
+    def test_span_pins_units(self):
+        self.assertEqual(dashboardapi.format_span(45), "45s")
+        self.assertEqual(dashboardapi.format_span(360), "6m")
+        self.assertEqual(dashboardapi.format_span(7200), "2h")
+        self.assertEqual(dashboardapi.format_span(3 * 86400), "3d")
+
+    def test_span_unknown_on_bad_input(self):
+        self.assertEqual(dashboardapi.format_span(None), "unknown")
+        self.assertEqual(dashboardapi.format_span("soon"), "unknown")
+
+    def test_addr_brackets_ipv6(self):
+        self.assertEqual(dashboardapi.format_addr("::1", 8420), "[::1]:8420")
+        self.assertEqual(dashboardapi.format_addr("127.0.0.1", 8420), "127.0.0.1:8420")
+
+    def test_addr_keeps_existing_brackets_single(self):
+        self.assertEqual(dashboardapi.format_addr("[::1]", 8420), "[::1]:8420")
+
+
+class LoadStateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-api-load-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "dashboard-api.json")
+
+    def test_missing_state_reads_clear(self):
+        self.assertIsNone(dashboardapi.load_state(os.path.join(self.tmp.name, "missing.json")))
+
+    def test_empty_state_reads_clear(self):
+        with open(self.state, "w") as handle:
+            handle.write("\n")
+        self.assertIsNone(dashboardapi.load_state(self.state))
+
+    def test_corrupt_state_raises(self):
+        with open(self.state, "w") as handle:
+            handle.write("{oops")
+        with self.assertRaises(dashboardapi.DashboardApiError):
+            dashboardapi.load_state(self.state)
+
+    def test_non_dict_state_raises(self):
+        with open(self.state, "w") as handle:
+            handle.write("[1]\n")
+        with self.assertRaises(dashboardapi.DashboardApiError):
+            dashboardapi.load_state(self.state)
+
+    def test_unreadable_state_raises(self):
+        with self.assertRaises(dashboardapi.DashboardApiError):
+            dashboardapi.load_state(self.tmp.name)
 
 
 class UpdateTest(unittest.TestCase):
@@ -392,6 +527,62 @@ class RunPassWiringTest(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertIn("dashboard api ok", err.getvalue())
+
+
+class RecordOutageFailureTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-api-fail-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "dashboard-api.json")
+        self.sent = []
+
+    def record(self, installed, probe, now):
+        err = io.StringIO()
+        drive._record_dashboard_api(
+            addr=("127.0.0.1", 8420),
+            installed=installed,
+            probe=probe,
+            state_path=self.state,
+            alert_after_s=300,
+            send=self.sent.append,
+            err=err,
+            now=now,
+        )
+        return err.getvalue()
+
+    def test_corrupt_state_warns_and_restarts_the_window(self):
+        with open(self.state, "w") as handle:
+            handle.write("{oops")
+        out = self.record(True, refused_probe(), 1000.0)
+        self.assertIn("cannot record dashboard api state", out)
+        self.assertIn("dashboard api down", out)
+        self.assertEqual(self.sent, [])
+        state = dashboardapi.load_state(self.state)
+        self.assertEqual((state["down_since"], state["alerted"]), (1000.0, False))
+
+    def test_clear_failure_warns(self):
+        with mock.patch.object(dashboardapi, "clear_state", side_effect=OSError("denied")):
+            out = self.record(False, refused_probe(), 1000.0)
+        self.assertIn("not installed", out)
+        self.assertIn("cannot record dashboard api state", out)
+
+    def test_save_failure_warns_but_still_alerts(self):
+        self.record(True, refused_probe(), 1000.0)
+        with mock.patch.object(dashboardapi, "save_state", side_effect=OSError("disk full")):
+            out = self.record(True, refused_probe(), 1400.0)
+        self.assertIn("cannot record dashboard api state", out)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("ALERT", self.sent[0])
+
+
+class ProductionInstalledTest(unittest.TestCase):
+    def test_unreachable_manager_with_no_client_still_installs_the_probe(self):
+        def run(argv):
+            raise OSError("no bus")
+
+        with tempfile.TemporaryDirectory(prefix="korapy-api-cache-") as cache:
+            env = {"KORAPY_CACHE": os.path.join(cache, "nowhere")}
+            self.assertTrue(dashboardapi.production_installed(run=run, env=env))
 
 
 if __name__ == "__main__":
