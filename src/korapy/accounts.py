@@ -71,8 +71,10 @@ class Reader(Protocol):
 ERROR_NOTE_LIMIT = 200
 
 #: Environment values shorter than this stay in failure notes: redacting
-#: every short value would mangle ordinary words. Readers must still keep
-#: tokens out of their messages; the scrub below is a backstop, not a detector.
+#: every short value would mangle ordinary words. That floor is a conscious
+#: deviation from the never-contains-an-environment-value acceptance
+#: (ticket 2186). Readers must still keep tokens out of their messages;
+#: the scrub below is a backstop, not a detector.
 ERROR_NOTE_MIN_SECRET = 8
 
 
