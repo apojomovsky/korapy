@@ -146,8 +146,15 @@ PROPOSED: one pure grouping per project, after eligibility and
 before gating, over the in-hand rows joined with their item bodies:
 
 ```python
-def batch_groups(rows, bodies, *, threshold, max_tickets, size_budget) -> tuple: ...
+def batch_groups(rows, bodies, *, threshold, max_tickets, size_budget, live, states) -> tuple: ...
 ```
+
+`live` is the `(repo, number)` pairs with a live unit, read off the
+same unit listing the drive liveness read uses (`production_orphan_inputs`,
+built from `units.list_units` plus `units.live_tickets`); `states` is the
+stored-states map `drive.blocked_refusal` reads (a missing map fails
+closed like that helper). The grouper threads both into `batchable`
+below, so the predicate sees the same pass inputs as the gate.
 
 Rows group by tracker repo first (batches never cross repos), pairs
 score in sorted `(repo, number)` order, and greedy grouping takes the
@@ -184,18 +191,20 @@ passes form the same batches from the same pool.
 
 A batch is 2 to `drive.batch.max_tickets` members (default 3) in one
 repo within the size budget. PROPOSED: one pure predicate beside the
-scorer, `batchable(row) -> bool`, refusing (it reads the `TicketRow`,
-which already carries the claim, pulls, state and ownership fields;
-grouping checks it on each row before scoring that row's view):
+scorer, `batchable(row, *, live, states) -> bool`, refusing (it reads
+the `TicketRow`, which already carries the claim, pulls, state and
+ownership fields, plus the grouping-threaded `live` and `states`
+above; grouping checks it on each row before scoring that row's view):
 
-- rows with a non-empty `agent` claim or a live unit: never contains
-  a claimed or running ticket, like the gate's claim routing;
+- rows with a non-empty `agent` claim or a live unit (`(repo, number)`
+  in `live`): never contains a claimed or running ticket, like the
+  gate's claim routing;
 - rows with an open linked pull: the pull carries the ticket, the
   same refusal as the gate's fresh-start check;
 - rows closed, withdrawn (`eligibility.merged_pull` non-None) or
   externally owned;
-- rows the dependency block would refuse (`drive.blocked_refusal`
-  non-None): a blocked member would stall the batch;
+- rows the dependency block would refuse (`drive.blocked_refusal(row,
+  states)` non-None): a blocked member would stall the batch;
 - rows carrying the `needs-decision` label, `design`, `security` or
   public-interface marks (PROPOSED `drive.batch.exclude_labels`,
   default `"design,security,public-interface"` as one comma-separated
@@ -286,11 +295,15 @@ Launch is one worker, one branch, one pull request:
   entry, non-lead members sharing the lead's holder id never verdict
   `restart` (they watch at most); the hub heartbeat keeps renewing
   one entry per member claim as today (it already iterates store
-  claims, never registry entries); the finished-claims scan reads the
-  lead entry for the batch. The pinning test uses a fake registry
-  with a healthy lead (live unit, fresh entry) and member claims
-  carrying the same minted `drive-` id with no entries and no units
-  of their own: no member may verdict `restart`.
+  claims, never registry entries); the finished-claims scan resolves
+  every member sharing the holder id through the lead ticket's
+  registry entry, so members with no entry of their own still read
+  finished when the lead entry is finished. The pinning tests use a
+  fake registry with a healthy lead (live unit, fresh entry) and
+  member claims carrying the same minted `drive-` id with no entries
+  and no units of their own: no member may verdict `restart`, and a
+  finished lead entry resolves every member sharing its holder id as
+  finished.
 - The area re-check excludes the batch's own id. Doc 18's claiming
   loop re-runs `area_hold` with same-pass rows added to the holder
   set; batch members would otherwise refuse each other (member one
@@ -406,8 +419,9 @@ The ticket's acceptance split, after approval:
    survey of current open bodies, with fixtures pinning each observed
    parent shape and a free-text mention the extractor must not
    match), different components, a stale ticket joining a new one, a
-   size over the cap, a forbidden label, a claimed member, a member
-   that becomes blocked, a `touches:` file the extractor scores plus
+   size over the cap, a forbidden label, a claimed member, a live-unit
+   member, a member that becomes blocked, a `touches:` file the
+   extractor scores plus
    a prose-path mention it must not score, and a body the joined view
    drops (score loses its file and parent signals). Zero GitHub
    calls; in-hand rows and item bodies only.
@@ -420,10 +434,12 @@ The ticket's acceptance split, after approval:
    hub: members gate singly when dissolved, the second member never
    area-refuses the first (mint precedes the gate), a lost hub race
    releases the granted members, a batch that gates
-   all-transient-skip dissolves past the cap, and a fake-registry
+   all-transient-skip dissolves past the cap, a fake-registry
    stuck sweep with a healthy lead (live unit, fresh lead entry) and
    member claims carrying the same minted `drive-` id verdicting no
-   member `restart`. Zero GitHub calls.
+   member `restart`, and a fake-registry finished-claims scan where
+   member claims carrying the same minted id with no entries of their
+   own resolve finished via the lead entry. Zero GitHub calls.
 3. The combined brief and review. The `batch` prompt block with
    verbatim checklists, the reviewer per-member checklist,
    per-member records at one head, worker-performed re-scope through
