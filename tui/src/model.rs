@@ -427,16 +427,38 @@ pub struct QuotaWindow {
     pub used_pct: Option<f64>,
 }
 
+/// One provider's windows: a map when the reader ran, null when
+/// the read failed. Null reads as no windows (a null window entry
+/// reads as no reading for that window), so one failing reader
+/// never breaks the whole snapshot decode; the provider still lists
+/// with its state and staleness, and the Limits card carries the
+/// server's failure note.
+fn de_quota_windows<'de, D>(de: D) -> Result<BTreeMap<String, QuotaWindow>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt: Option<BTreeMap<String, Option<QuotaWindow>>> = Option::deserialize(de)?;
+    Ok(opt
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(window, reading)| reading.map(|reading| (window, reading)))
+        .collect())
+}
+
 /// One provider's allowance state and windows, as the server sends
 /// them. The meter tones only from this `state` (`low` and
 /// `exhausted` name a tone); the TUI keeps no threshold of its own.
 /// `stale` marks a reading too old to trust (the web's `old data`
-/// mark); a missing flag reads as fresh.
+/// mark); a missing flag reads as fresh. The server's `mark` (the
+/// stored reactive mark, a dict or null) is not modeled: like every
+/// other unread field it is ignored, so null and missing both read
+/// fine; the panes that need honesty read `state`, `windows` and
+/// `stale` only.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct QuotaProvider {
     #[serde(default)]
     pub state: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_quota_windows")]
     pub windows: BTreeMap<String, QuotaWindow>,
     #[serde(default)]
     pub stale: Option<bool>,
@@ -1334,6 +1356,79 @@ mod tests {
             2,
             "decision options survive, got {:?}",
             needs.items[0].options
+        );
+    }
+
+    #[test]
+    fn a_failed_quota_reader_with_null_windows_and_mark_decodes() {
+        // The live shape when a quota reader fails: `windows` and
+        // `mark` are null while the provider still carries its
+        // state, staleness and failure note. Null windows read as no
+        // windows (a null window entry reads as no reading), so one
+        // failing reader never breaks the whole snapshot decode.
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 14,
+            "quota": {"now": 1_800_000_000.0, "providers": {
+                "provider-a": {
+                    "state": "ok",
+                    "windows": null,
+                    "read_at": 1_799_999_000.0,
+                    "stale": true,
+                    "stale_reason": "reader failed",
+                    "mark": null,
+                    "reader": "reader-a",
+                    "error": "boom",
+                    "source": "estimate",
+                    "read_failed": true,
+                    "error_trimmed": "boom",
+                },
+                "provider-b": {
+                    "state": "low",
+                    "windows": {
+                        "daily": {"used_pct": 88.0, "resets_at": null},
+                        "weekly": null,
+                    },
+                    "read_at": 1_799_999_990.0,
+                    "stale": true,
+                    "stale_reason": "too old",
+                    "mark": null,
+                    "reader": "reader-b",
+                    "error": null,
+                    "source": "estimate",
+                    "read_failed": false,
+                    "error_trimmed": "none",
+                },
+            }},
+        }))
+        .expect("a failed reader decodes");
+        let quota = match doc.quota.as_ref().expect("quota present") {
+            Section::Data(quota) => quota.clone(),
+            Section::Error { .. } => panic!("quota must not error on a failed reader"),
+        };
+        let failed = quota
+            .providers
+            .get("provider-a")
+            .expect("the failed provider stays listed");
+        assert!(
+            failed.windows.is_empty(),
+            "null windows read as no windows, got {:?}",
+            failed.windows
+        );
+        assert_eq!(failed.state.as_deref(), Some("ok"));
+        assert_eq!(failed.stale, Some(true));
+        let healthy = quota
+            .providers
+            .get("provider-b")
+            .expect("the healthy provider stays listed");
+        assert_eq!(
+            healthy.windows.len(),
+            1,
+            "a null window entry reads as no reading, got {:?}",
+            healthy.windows
+        );
+        assert_eq!(
+            healthy.windows.get("daily").and_then(|w| w.used_pct),
+            Some(88.0)
         );
     }
 

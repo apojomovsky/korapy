@@ -803,6 +803,27 @@ mod t4_tests {
     }
 
     #[test]
+    fn meters_skip_a_failed_reader_with_null_windows() {
+        // The live shape when a quota reader fails: `windows` is
+        // null, not `{}`. The failed provider draws no meter while
+        // the healthy one still meters, so one failing reader never
+        // blanks the Limits pane.
+        let mut value = fixture_value();
+        value["quota"]["providers"]["provider-a"]["windows"] = serde_json::json!(null);
+        value["quota"]["providers"]["provider-a"]["stale"] = serde_json::json!(true);
+        let doc: Snapshot = serde_json::from_value(value).expect("null windows parse");
+        let rows = table_rows(&doc, false, false);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.span == LimitSpan::Cells && row.name.contains("provider-"))
+                .count(),
+            1,
+            "only the readable provider meters, got {rows:?}"
+        );
+        assert!(rows[0].name.ends_with("provider-b"), "got {rows:?}");
+    }
+
+    #[test]
     fn meters_name_the_window_when_a_provider_has_several() {
         let mut value = fixture_value();
         value["quota"]["providers"]["provider-a"]["windows"]["daily"] =

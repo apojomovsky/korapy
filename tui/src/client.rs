@@ -561,6 +561,43 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_with_a_failed_quota_reader_still_reads_fresh() {
+        // The live shape when a quota reader fails: `windows` and
+        // `mark` are null on the failed provider. The whole snapshot
+        // still decodes, so the screen shows live data instead of
+        // the answered-but-unreadable sentence.
+        let body = r#"{"schema_version":14,"quota":{"now":1800000000.0,"providers":{
+            "provider-a":{"state":"ok","windows":null,"read_at":1799999000.0,
+            "stale":true,"stale_reason":"reader failed","mark":null,
+            "reader":"reader-a","error":"boom","source":"estimate",
+            "read_failed":true,"error_trimmed":"boom"}}}}"#;
+        let (addr, handle) = fake_server(response(
+            "200 OK",
+            &[("Content-Type", "application/json")],
+            body,
+        ));
+        let client = Client::loopback(&addr).unwrap();
+        match client.snapshot(None).unwrap() {
+            SnapshotFetch::Fresh { snapshot, .. } => {
+                let quota = match snapshot.quota.as_ref().expect("quota present") {
+                    crate::model::Section::Data(quota) => quota,
+                    crate::model::Section::Error { .. } => {
+                        panic!("quota must not error on a failed reader")
+                    }
+                };
+                let failed = quota
+                    .providers
+                    .get("provider-a")
+                    .expect("the failed provider stays listed");
+                assert!(failed.windows.is_empty(), "got {:?}", failed.windows);
+                assert_eq!(failed.stale, Some(true));
+            }
+            SnapshotFetch::NotModified => panic!("expected a fresh body"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn a_bad_snapshot_never_reads_as_unreachable() {
         let err = ClientError::BadSnapshot("expected value".to_string());
         let text = err.to_string();

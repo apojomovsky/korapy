@@ -705,6 +705,13 @@ The never-derive rule, enforced there:
   `05-dashboard-api.md` section 4), missing fields deserialize
   as null or absent and render as the no-reading wording in
   section 1.1, and no field is renamed on the way to the screen.
+- A quota provider whose reader failed sends `windows: null`
+  (and `mark: null`) beside its state, staleness and failure
+  note: the TUI reads that as no windows for that provider, so
+  the provider draws no meter while the rest of the snapshot
+  still decodes and the Limits card carries the server's note.
+  A null `windows` is a failed reading, never an unreachable
+  server (section 2.4).
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
   (schema version 14 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
