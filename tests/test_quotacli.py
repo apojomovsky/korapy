@@ -335,6 +335,49 @@ class Refresh(unittest.TestCase):
         self.assertEqual(set(results), {"provider-b"})
         self.assertNotIn("provider-a", fresh["readings"])
 
+    def test_a_raw_reader_exception_is_recorded_scrubbed_never_raised(self):
+        from korapy import quotacli
+
+        home = "/tmp/korapy-2197-home-xyz"
+        missing = os.path.join(home, ".local", "bin", "muse")
+
+        class RawReader:
+            def read(self, now):
+                raise OSError(13, "Permission denied", missing)
+
+            def parse_limit_error(self, text, now):
+                return None
+
+        with mock.patch.dict(os.environ, {"HOME": home}):
+            fresh, results = quotacli.refresh(
+                pool("provider-a"), ledger(), T0, load_reader=loader({"provider-a": RawReader()})
+            )
+        self.assertIn("provider-a", results)
+        ok, detail = results["provider-a"]
+        self.assertFalse(ok)
+        self.assertNotIn(home, detail)
+        self.assertEqual(fresh["readings"]["provider-a"]["error"], detail)
+
+    def test_a_raw_reader_exception_does_not_stop_later_providers(self):
+        from korapy import quotacli
+
+        class RawReader:
+            def read(self, now):
+                raise OSError("raw boom")
+
+            def parse_limit_error(self, text, now):
+                return None
+
+        fresh, results = quotacli.refresh(
+            pool("provider-a", "provider-b"),
+            ledger(),
+            T0,
+            load_reader=loader({"provider-a": RawReader(), "provider-b": OkReader()}),
+        )
+        self.assertFalse(results["provider-a"][0])
+        self.assertEqual(results["provider-b"], (True, None))
+        self.assertIn("provider-b", fresh["readings"])
+
     def test_a_reader_that_does_not_build_leaves_the_ledger_alone(self):
         from korapy import quotacli
 

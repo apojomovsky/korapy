@@ -178,9 +178,10 @@ def refresh(pool, ledger, now, *, only=None, load_reader=accounts.load_reader):
 
     Returns `(ledger, results)`: `results` maps each provider name to
     `(ok, detail)`, None detail on success, the trimmed error on failure.
-    A `ReaderError` is recorded, never raised. An unknown `only` name
-    raises `QuotaError`; a reader that does not build raises
-    `AccountsError` before anything is recorded.
+    A `ReaderError`, and any other exception from a nonconforming
+    reader, is recorded scrubbed through `quota_ledger.failure_note`,
+    never raised. An unknown `only` name raises `QuotaError`; a reader
+    that does not build raises `AccountsError` before anything is recorded.
     """
     wanted = list(pool or ())
     if only is not None:
@@ -194,7 +195,7 @@ def refresh(pool, ledger, now, *, only=None, load_reader=accounts.load_reader):
         name = _pool_name(provider)
         try:
             reading = reader.read(now)
-        except accounts.ReaderError as err:
+        except Exception as err:  # noqa: BLE001 - a bad reader must not escape the verb raw
             detail = quota_ledger.failure_note(err)
             fresh = quota_ledger.record_failure(fresh, name, detail, now)
             results[name] = (False, detail)
