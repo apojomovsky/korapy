@@ -45,6 +45,9 @@ SEAMS = frozenset(
         "scripts/release.py",
         # Grandfathered local git helper; no injection point yet.
         "src/korapy/budget.py",
+        # Probe seams: the loopback health reader (tests pass fetch) and the
+        # systemd unit query (tests pass run).
+        "src/korapy/dashboardapi.py",
         # The probe seam: one argv runner, tests inject.
         "src/korapy/deps.py",
         # The docker seam, plus proof-checked rmtree under --apply.

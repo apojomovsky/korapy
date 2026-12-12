@@ -69,6 +69,7 @@ DAY_NAME = "drive.starts.json"
 BACKFILL_DAY_NAME = "backfill-day.json"
 STARVE_NAME = "starve.jsonl"
 STARVE_STATE_NAME = "starve-state.json"
+DASHBOARD_API_STATE_NAME = "dashboard-api.json"
 READ_STARVATION_NAME = "read-starvation.json"
 PACER_STARVATION_NAME = "pacer-starvation.json"
 
@@ -120,6 +121,11 @@ def starve_path(base=None):
 def starve_state_path(base=None):
     """The starvation episode and notify state, under `base` or the drive dir."""
     return os.path.join(base if base is not None else drive_dir(), STARVE_STATE_NAME)
+
+
+def dashboard_api_state_path(base=None):
+    """The dashboard API outage state, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), DASHBOARD_API_STATE_NAME)
 
 
 def read_starvation_path(base=None):

@@ -16,7 +16,7 @@ import sqlite3
 import sys
 import time
 
-from korapy import accounts, board, diskcli, drive, drivestate, gc
+from korapy import accounts, board, dashboardapi, diskcli, drive, drivestate, gc
 from korapy import forge as forgeiface
 from korapy import freeze, pause
 from korapy import hub as hubmod
@@ -857,6 +857,13 @@ def cmd_drive(args: argparse.Namespace) -> int:
             unknown_streak_path=streak_path,
             starve_log=drive.starve_path(),
             starve_state=drive.starve_state_path(),
+            dashboard_api_addr=(
+                host_settings["serve.bind"],
+                host_settings["serve.port"],
+            ),
+            dashboard_api_installed=dashboardapi.production_installed(),
+            dashboard_api_state_path=drive.dashboard_api_state_path(),
+            dashboard_api_alert_after_s=host_settings["drive.dashboard_api_alert_after_s"],
             starve_passes=host_settings["starvation.passes"],
             starve_renotify_s=host_settings["starvation.renotify"],
             worker_resume_max=host_settings["drive.worker_resume_max"],

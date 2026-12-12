@@ -76,6 +76,17 @@ settings.register("serve.bind", str, "127.0.0.1", "address to bind (default 127.
 #: help text below: an agreement test pins them to this constant.
 SERVE_PORT_DEFAULT = 8420
 
+#: The systemd user unit name for the dashboard API: the one source
+#: the doctor's unit reading and the loop's installed check resolve
+#: through, so no second spelling of the name exists. korapy ships no
+#: installer for it; the unit restarts the server when it stops.
+SERVE_UNIT_NAME = "korapy-serve.service"
+
+#: Seconds the doctor and the loop wait for the local health read: a
+#: bound on the report, never a second slow read beside the server's
+#: own. The single source for the doctor's snapshot timeout below.
+SERVE_READ_TIMEOUT_S = 2.0
+
 settings.register(
     "serve.port",
     int,

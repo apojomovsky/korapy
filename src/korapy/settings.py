@@ -122,6 +122,7 @@ PROVIDERS = (
     "korapy.admission",
     "korapy.backfill",
     "korapy.budget",
+    "korapy.dashboardapi",
     "korapy.detect",
     "korapy.disk",
     "korapy.doctor",

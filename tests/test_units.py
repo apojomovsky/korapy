@@ -1174,6 +1174,7 @@ class SealTest(unittest.TestCase):
                 ("heavy.py", "systemctl", "stop_scope"),
                 ("heavy.py", "systemd-run", "scope_argv"),
                 ("drivestate.py", "systemctl", "timer_state"),
+                ("dashboardapi.py", "systemctl", "unit_state_for"),
                 ("drive.py", "systemctl", "_timer_systemctl"),
                 ("hubcli.py", "systemctl", "_heartbeat_systemctl"),
                 ("doctor.py", "systemctl", "_check_drive_timer"),
