@@ -1982,12 +1982,14 @@ def install_timer(
     gap baked into the timer unit (None keeps the shipped default);
     the install-timer step resolves it from the `drive.period`
     setting. A blank, control-character, or calendar-shaped period
-    raises `TimerError` before anything is written.
+    raises `TimerError` before anything is written. The unit dir is
+    created through `paths.ensure_dir`, so it stays owner-only
+    whatever the umask is.
     """
     timer = timer_text(period)
     directory = timer_dir(env)
     try:
-        os.makedirs(directory, exist_ok=True)
+        paths.ensure_dir(directory)
     except OSError as err:
         raise TimerError(f"cannot create {directory}: {err}") from None
     service_path, timer_path = unit_paths(env)

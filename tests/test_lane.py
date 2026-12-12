@@ -344,6 +344,17 @@ class LaneDirModes(unittest.TestCase):
             with self.subTest(part=part):
                 self.assertEqual(os.stat(part).st_mode & 0o777, 0o700)
 
+    def test_live_flock_with_a_bare_filename_locks_in_the_working_directory(self):
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-lane-flock-cwd-")
+        self.addCleanup(tmp.cleanup)
+        old_cwd = os.getcwd()
+        os.chdir(tmp.name)
+        self.addCleanup(os.chdir, old_cwd)
+        handle = lane.live_flock("bare.lock")
+        self.assertIsNotNone(handle)
+        self.addCleanup(lane.live_release, handle)
+        self.assertTrue(os.path.isfile(os.path.join(tmp.name, "bare.lock")))
+
 
 class JournalStats(unittest.TestCase):
     def test_overlapping_runs_count_toward_concurrency(self):

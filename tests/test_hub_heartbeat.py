@@ -273,6 +273,26 @@ class InstallHeartbeatTimerTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.exit_code, 4)
 
+    def test_install_creates_the_config_tree_owner_only_under_a_permissive_umask(self):
+        from korapy import drive, hubcli
+
+        tmp = tempfile.TemporaryDirectory(prefix="korapy-beat-modes-")
+        self.addCleanup(tmp.cleanup)
+        env = {"XDG_CONFIG_HOME": os.path.join(tmp.name, "config")}
+
+        def run(argv, timeout):
+            return proc("")
+
+        old = os.umask(0o022)
+        try:
+            hubcli.install_heartbeat_timer(env=env, run=run, beat_s=30)
+        finally:
+            os.umask(old)
+        base = env["XDG_CONFIG_HOME"]
+        for part in (base, os.path.join(base, "systemd"), drive.timer_dir(env)):
+            with self.subTest(part=part):
+                self.assertEqual(os.stat(part).st_mode & 0o777, 0o700)
+
 
 class InstallHeartbeatVerbTest(unittest.TestCase):
     def parse(self, *argv):
