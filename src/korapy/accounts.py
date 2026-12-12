@@ -11,8 +11,10 @@ through these readers.
 
 import contextlib
 import importlib
+import math
 import os
 import re
+import subprocess
 import sys
 import tomllib
 from collections.abc import Mapping
@@ -63,6 +65,83 @@ class Reader(Protocol):
     def parse_limit_error(self, text: str, now: float) -> float | None:
         """Epoch the text blocks this provider until, or None when it is not a limit error."""
         ...
+
+
+#: Cap for the detail part of a reader failure note: the note stays one short line.
+ERROR_NOTE_LIMIT = 200
+
+#: Environment values shorter than this stay in failure notes: redacting
+#: every short value would mangle ordinary words. Readers must still keep
+#: tokens out of their messages; the scrub below is a backstop, not a detector.
+ERROR_NOTE_MIN_SECRET = 8
+
+
+def _scrub_note(text: str) -> str:
+    """`text` with the home directory and long environment values hidden.
+
+    Home paths read as `~`, each current environment value of at least
+    `ERROR_NOTE_MIN_SECRET` characters as `<redacted>`. Best effort:
+    values the process never saw cannot leak through it, and short
+    values stay so ordinary words survive.
+    """
+    home = os.path.expanduser("~")
+    if len(home) > 1 and home != "~" and home in text:
+        text = text.replace(home, "~")
+    for value in sorted(set(os.environ.values()), key=len, reverse=True):
+        if len(value) >= ERROR_NOTE_MIN_SECRET and value in text:
+            text = text.replace(value, "<redacted>")
+    return text
+
+
+def _note_detail(exc: BaseException) -> str:
+    """The short safe detail for `exc`: a deadline, a message, or a missing path.
+
+    A timeout names its deadline instead of quoting the command, whose
+    arguments may carry paths. An OS error keeps its message and, when
+    the message does not already name it, the missing path. Anything
+    else keeps its first line. Callers scrub and cap the result.
+    """
+    if isinstance(exc, subprocess.TimeoutExpired):
+        timeout = exc.timeout
+        if isinstance(timeout, bool):
+            return ""
+        if not math.isfinite(timeout):
+            return ""
+        return f"after {timeout:g} s"
+    if isinstance(exc, OSError):
+        base = (str(exc).splitlines() or [""])[0]
+        filename = exc.filename
+        if isinstance(filename, str) and filename and filename not in str(exc):
+            base = f"{base}: {filename}" if base else filename
+        return base
+    return (str(exc).splitlines() or [""])[0]
+
+
+def error_note(what: object, exc: BaseException) -> str:
+    """One-line failure note for a reader to raise with.
+
+    `what` names the attempt ("muse usage did not run"); the note keeps
+    the exception class (`TimeoutExpired`, `FileNotFoundError`) and a
+    short safe detail, so a missing binary, a timeout and a refusal
+    never read the same. The detail never carries long environment
+    values, home directory paths (they read as `~`), or more than one line.
+    Readers must still never interpolate tokens. A blank message still
+    names the class, so the ledger never stores a blank note that reads
+    as no cause. Total: never raises. Raise as
+    `ReaderError(error_note(what, err)) from err`.
+    """
+    prefix = " ".join(str(what).split())
+    cls = type(exc).__name__
+    try:
+        detail = _note_detail(exc)
+    except Exception:
+        detail = ""
+    detail = _scrub_note(" ".join(str(detail).split()))[:ERROR_NOTE_LIMIT]
+    prefix = _scrub_note(prefix)
+    note = f"{prefix}: {cls}" if prefix else cls
+    if detail:
+        note += f" {detail}"
+    return note
 
 
 @dataclass(frozen=True)

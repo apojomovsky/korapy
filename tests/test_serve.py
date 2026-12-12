@@ -2729,6 +2729,10 @@ class TransitiveSeamClosure(unittest.TestCase):
                         found.add((name, top))
         allowlist = {
             (
+                "korapy.accounts",
+                "subprocess",
+            ): "failure notes name the TimeoutExpired type; spawns nothing",
+            (
                 "korapy.drivestate",
                 "subprocess",
             ): "the timer-state systemctl seam; reads inject a fake run",

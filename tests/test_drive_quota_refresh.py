@@ -200,6 +200,28 @@ class FailureRecordingTest(unittest.TestCase):
         self.assertIn("timed out", entry["error"])
         self.assertEqual(results["provider-a"][0], False)
 
+    def test_a_blank_message_records_its_class(self):
+        class BlankReader:
+            def __init__(self):
+                self.calls = 0
+
+            def read(self, now):
+                self.calls += 1
+                raise accounts.ReaderError("")
+
+            def parse_limit_error(self, text, now):
+                return None
+
+        fresh, results = drive.refresh_stale(
+            [provider()],
+            {"readings": {}, "marks": {}},
+            T0,
+            refresh_after_s=AGE,
+            load_reader=loader_for(BlankReader()),
+        )
+        self.assertEqual(results, {"provider-a": (False, "ReaderError")})
+        self.assertEqual(fresh["readings"]["provider-a"]["error"], "ReaderError")
+
     def test_a_reader_that_does_not_build_is_recorded_never_raised(self):
         def load(entry):
             raise accounts.AccountsError("accounts: reader 'fake:x' does not import")

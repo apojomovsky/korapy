@@ -2165,9 +2165,9 @@ def refresh_stale(pool, ledger, now, *, refresh_after_s, load_reader=accounts.lo
         try:
             fresh, seen = quotacli.refresh(pool, fresh, now, only=name, load_reader=load_reader)
         except Exception as err:  # noqa: BLE001 - a bad reader must not stop the pass
-            detail = quota_ledger.trim_error(str(err))
+            detail = quota_ledger.failure_note(err)
             try:
-                fresh = quota_ledger.record_failure(fresh, name, str(err), now)
+                fresh = quota_ledger.record_failure(fresh, name, detail, now)
             except quota_ledger.LedgerError:
                 continue
             seen = {name: (False, detail)}

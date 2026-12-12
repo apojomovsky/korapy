@@ -237,6 +237,8 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "scripts/pre_pr_check.py" = ["TID251"]
 # Operator release script: git and tags through subprocess.
 "scripts/release.py" = ["TID251"]
+# Failure notes name the TimeoutExpired type; the module spawns nothing.
+"src/korapy/accounts.py" = ["TID251"]
 # Grandfathered local git helper; no injection point yet.
 "src/korapy/budget.py" = ["TID251"]
 # Probe seams: the loopback health reader (tests pass fetch) and the

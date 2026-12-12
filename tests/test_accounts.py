@@ -6,6 +6,7 @@ names beyond provider-a/provider-b.
 
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -556,6 +557,70 @@ class ReaderPath(unittest.TestCase):
         errors = doctor.load_readers(directory)
         self.assertEqual(len(errors), 1)
         self.assertIn(missing, errors[0][2])
+
+
+class ErrorNote(unittest.TestCase):
+    """The one-line failure note readers raise with (ticket 2186).
+
+    A reader that catches every subprocess failure into one constant
+    message hides whether the binary is missing, too slow or
+    unreadable. The note keeps the exception class and a short safe
+    detail instead, so distinct causes read distinctly.
+    """
+
+    WHAT = "muse usage did not run"
+
+    def test_a_timeout_keeps_its_class_and_deadline(self):
+        err = subprocess.TimeoutExpired(["muse", "usage", "--json"], 30)
+        note = accounts.error_note(self.WHAT, err)
+        self.assertIn("TimeoutExpired", note)
+        self.assertIn("30", note)
+        self.assertNotIn("\n", note)
+        self.assertTrue(note.startswith(self.WHAT))
+
+    def test_distinct_failures_read_distinctly(self):
+        notes = {
+            accounts.error_note(self.WHAT, FileNotFoundError("muse")),
+            accounts.error_note(self.WHAT, OSError("muse")),
+            accounts.error_note(
+                self.WHAT, subprocess.TimeoutExpired(["muse", "usage", "--json"], 30)
+            ),
+        }
+        self.assertEqual(len(notes), 3)
+        for note in notes:
+            self.assertTrue(note.strip())
+
+    def test_an_empty_message_still_names_its_class(self):
+        note = accounts.error_note(self.WHAT, ValueError())
+        self.assertIn("ValueError", note)
+        self.assertTrue(note.strip())
+
+    def test_a_missing_binary_names_the_scrubbed_path(self):
+        home = "/tmp/korapy-2186-home-xyz"
+        missing = os.path.join(home, ".local", "bin", "muse")
+        with mock.patch.dict(os.environ, {"HOME": home}):
+            note = accounts.error_note(
+                self.WHAT, FileNotFoundError(2, "No such file or directory", missing)
+            )
+        self.assertIn("FileNotFoundError", note)
+        self.assertNotIn(home, note)
+        self.assertIn("~", note)
+
+    def test_an_environment_value_never_reaches_the_note(self):
+        secret = "korapy-test-secret-2186-xyz"
+        with mock.patch.dict(os.environ, {"KORAPY_TEST_SECRET": secret}):
+            note = accounts.error_note(self.WHAT, OSError(f"usage refused for {secret}"))
+        self.assertNotIn(secret, note)
+
+    def test_a_long_note_is_one_short_line(self):
+        note = accounts.error_note(self.WHAT, ValueError("one\ntwo\n" + "x" * 500))
+        self.assertNotIn("\n", note)
+        self.assertLessEqual(len(note), 300)
+
+    def test_a_blank_context_still_reads(self):
+        note = accounts.error_note("", ValueError("boom"))
+        self.assertIn("ValueError", note)
+        self.assertIn("boom", note)
 
 
 class PublicPathHelper(unittest.TestCase):

@@ -195,8 +195,9 @@ def refresh(pool, ledger, now, *, only=None, load_reader=accounts.load_reader):
         try:
             reading = reader.read(now)
         except accounts.ReaderError as err:
-            fresh = quota_ledger.record_failure(fresh, name, str(err), now)
-            results[name] = (False, quota_ledger.trim_error(str(err)))
+            detail = quota_ledger.failure_note(err)
+            fresh = quota_ledger.record_failure(fresh, name, detail, now)
+            results[name] = (False, detail)
             continue
         fresh = quota_ledger.record_reading(fresh, name, _plain_windows(reading), now)
         results[name] = (True, None)

@@ -73,6 +73,15 @@ class RecordReadings(unittest.TestCase):
         self.assertLessEqual(len(error), ql.ERROR_TEXT_LIMIT)
 
 
+class FailureNote(unittest.TestCase):
+    def test_a_message_records_trimmed(self):
+        self.assertEqual(ql.failure_note(ValueError("boom")), "boom")
+
+    def test_a_blank_message_records_its_class(self):
+        self.assertEqual(ql.failure_note(ValueError()), "ValueError")
+        self.assertTrue(ql.failure_note(ValueError("   ")).strip())
+
+
 class ReactiveMarks(unittest.TestCase):
     def test_posting_a_new_mark_reports_moved(self):
         fresh, moved = ql.post_mark(ql.empty(), "provider-a", T0 + 60, "quota", "reader")

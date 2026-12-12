@@ -41,6 +41,16 @@ def trim_error(text: object) -> str:
     return " ".join(str(text).split())[:ERROR_TEXT_LIMIT]
 
 
+def failure_note(exc: BaseException) -> str:
+    """One-line stored note for a caught reader failure.
+
+    The trimmed message, or the exception class when the message is
+    blank, so the ledger never stores a blank note that reads as no
+    cause. Both refresh paths record through here.
+    """
+    return trim_error(str(exc)) or type(exc).__name__
+
+
 def _as_epoch(value: object, label: str) -> float:
     """`value` as finite epoch seconds; raises ``LedgerError`` otherwise."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
