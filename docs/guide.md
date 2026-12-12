@@ -667,7 +667,9 @@ manager and enables and starts it, so `korapy serve` restarts on
 loopback with `Restart=always`. The bind and port are baked from the
 `serve.bind` and `serve.port` settings at install time, so a new bind
 or port needs a reinstall, which overwrites hand edits; a non-loopback
-bind is refused, as it is by `serve`. A second run reports `unchanged`
+bind is refused, as it is by `serve`, and an ephemeral port 0 is refused
+too, since the unit would restart on a new port every crash. A second
+run reports `unchanged`
 and still ensures the unit is enabled and started. `korapy serve
 install-unit --uninstall` stops, disables and removes the unit, and
 exits 1 when nothing is installed.

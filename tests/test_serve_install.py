@@ -96,6 +96,14 @@ class UnitText(unittest.TestCase):
                 with self.assertRaises(serve.ServeError):
                     serve.serve_unit_text("127.0.0.1", port)
 
+    def test_an_ephemeral_port_is_refused_for_the_unit_only(self):
+        # The server itself still takes --port 0 for a throwaway run;
+        # the unit cannot: Restart=always would rebake a new ephemeral
+        # port on every crash, so install fails closed (exit 4).
+        self.assertIsNone(serve.check_bind("127.0.0.1", 0, allow_remote=False, has_token=False))
+        with self.assertRaises(serve.ServeError):
+            serve.serve_unit_text("127.0.0.1", 0)
+
 
 class UnitPath(unittest.TestCase):
     def test_the_unit_lives_in_the_systemd_user_dir(self):
@@ -180,6 +188,32 @@ class InstallServeUnit(unittest.TestCase):
             serve.install_serve_unit(env=env, run=run, bind="0.0.0.0", port=8420)
         self.assertFalse(os.path.exists(serve.serve_unit_path(env)))
 
+    def test_an_ephemeral_port_writes_nothing(self):
+        env = home_env()
+
+        def run(argv, timeout):
+            raise AssertionError("a refused port must not reach systemctl")
+
+        with self.assertRaises(serve.ServeError):
+            serve.install_serve_unit(env=env, run=run, bind="127.0.0.1", port=0)
+        self.assertFalse(os.path.exists(serve.serve_unit_path(env)))
+
+    def test_a_manager_seam_timeout_is_unreachable(self):
+        def run(argv, timeout):
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with self.assertRaises(units.Unreachable) as ctx:
+            serve.install_serve_unit(env=home_env(), run=run, bind="127.0.0.1", port=8420)
+        self.assertEqual(ctx.exception.exit_code, 3)
+
+    def test_a_manager_seam_os_error_is_unreachable(self):
+        def run(argv, timeout):
+            raise OSError("no manager on this host")
+
+        with self.assertRaises(units.Unreachable) as ctx:
+            serve.install_serve_unit(env=home_env(), run=run, bind="127.0.0.1", port=8420)
+        self.assertEqual(ctx.exception.exit_code, 3)
+
     def test_a_reload_failure_names_the_step(self):
         def run(argv, timeout):
             if argv[-1] == "daemon-reload":
@@ -243,6 +277,26 @@ class UninstallServeUnit(unittest.TestCase):
             raise AssertionError("nothing installed means no systemctl call")
 
         self.assertFalse(serve.uninstall_serve_unit(run=run, env=home_env()))
+
+    def test_a_unit_removed_mid_uninstall_reports_false(self):
+        env = home_env()
+        seen = []
+
+        def run(argv, timeout):
+            seen.append(argv)
+            return proc("")
+
+        serve.install_serve_unit(env=env, run=run, bind="127.0.0.1", port=8420)
+        with mock.patch.object(
+            serve.os,
+            "unlink",
+            side_effect=FileNotFoundError(2, "No such file or directory"),
+        ):
+            self.assertFalse(serve.uninstall_serve_unit(run=run, env=env))
+        self.assertEqual(
+            seen[-1],
+            ["systemctl", "--user", "disable", "--now", serve.SERVE_UNIT_NAME],
+        )
 
     def test_uninstall_disables_stops_removes_and_reloads(self):
         env = home_env()
