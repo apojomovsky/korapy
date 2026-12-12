@@ -776,9 +776,8 @@ fn after_panes(pairs: &[HintPair]) -> usize {
 }
 
 /// The Home hint bar names the Agents pair where the bar has room
-/// (100 columns and up, where the ledger tables sit side by side),
-/// so the floor-size bar never cuts `? help`. The pair reads from
-/// the same key table as every other pair.
+/// (100 columns and up), so the floor-size bar never cuts `? help`.
+/// The pair reads from the same key table as every other pair.
 fn insert_agents_pair(pairs: &mut Vec<HintPair>) {
     let pair = HintPair::pair(first_key_for(Action::OpenAgents), crate::words::AGENTS_WORD);
     let at = after_panes(pairs);
