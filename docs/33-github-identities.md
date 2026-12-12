@@ -97,7 +97,7 @@ sees it.
 | Role | Tracker and forge needs | Token minimum on `example/demo` |
 | --- | --- | --- |
 | loop and merge path | claims, labels, board writes, comments; merges pinned to the head | issues write, pull-requests write, contents write (merges only, no branch pushes), actions read (checks); administration: no access |
-| worker | pushes to its own branches, opens pull requests, comments | contents write (branch pushes), pull-requests write, issues write (comments only); no merge, no settings |
+| worker | pushes to its own branches, opens pull requests, comments | contents write (branch pushes), pull-requests write, issues write (comments only); no merge by branch protection, not by token (contents write can merge via a direct API call; OWNER step 5 is the backstop), no settings |
 | reviewer | reads code, posts reviews and review comments | contents read, pull-requests write (reviews need it; policy restricts it to reviews, section 8), issues read; no merge, no push, no settings |
 | coordinator | the loop's rights plus issue triage | the loop set plus issues write; no settings |
 | triage and research | reads code and issues; triage labels what it triages | contents read, issues read (triage adds issues write for labels only); no merge, no push, no settings |
@@ -118,10 +118,15 @@ token.
 
 PROPOSED: one resolver, `identity(role)` beside `ghshim.role_of`, read
 at call time and never stored or logged (the existing secrets rule).
-It maps each role (`loop`, `worker`, `reviewer`, `coordinator`,
-`triage`, `research`) to a credential source. An unset role falls
-back to the default identity, never to "no auth": every call carries
-exactly one identity.
+It accepts six roles: `loop` plus the five shim session roles
+(`worker`, `reviewer`, `coordinator`, `triage`, `research`). `loop`
+is never produced by `ghshim.role_of` (which knows only the five
+session roles and coerces anything else to `worker`): loop and merge
+callers pass the string `loop` directly, while agent-session callers
+pass through `role_of` first. An unset role falls back to the default
+identity, never to "no auth" and never to another role's key: every
+call carries exactly one identity, so a configured `github.identity_loop`
+is always the key the loop reads.
 
 Sources, all named by value shapes that hold no secret:
 
@@ -130,10 +135,14 @@ Sources, all named by value shapes that hold no secret:
 - `profile:NAME`: a named `gh` auth profile for the agent account.
 - `env:VARNAME`: the environment variable named `VARNAME` holds the
   token at call time. The setting names the variable, never the token.
-- `file:PATH`: a token file read at call time. The file must be
-  owner-only (mode 0600); anything else is a configuration error
-  (exit 4) naming the path and the fix (`chmod 600`), never the
-  token content.
+- `file:PATH`: a token file read at call time. A relative PATH
+  resolves against the config root that set the value (the host
+  config dir for host settings, the project root holding the
+  `korapy.toml` for per-project values), never against the caller
+  cwd. Symlinks resolve to their target first (`realpath`), then
+  the target must be a regular file with owner-only mode (0600);
+  anything else is a configuration error (exit 4) naming the path
+  and the fix (`chmod 600`), never the token content.
 
 Settings, one per key in the registry beside the other `github.*`
 keys, with the same five layers as every setting (host config, the
@@ -153,7 +162,18 @@ setting and the four shapes, failing at resolve time before any GitHub
 call. The token itself is materialised only inside the one seam that
 runs the call (for example `token_for(source)` beside the `gh` seam),
 and tests inject a fake token source there: no test holds a real
-token, token file, or account.
+token, token file, or account. The same materialised token serves
+both transports. `gh` calls carry it as `GH_TOKEN` in the spawned
+call's environment. Git pushes keep the existing
+`credential.https://github.com.helper` value (`!gh auth git-credential`
+from `pushenv.py`): the launch overlay exports the role's materialised
+token as `GH_TOKEN` (and `GITHUB_TOKEN`) into the unit's environment,
+which the helper already honours, so a worker identity of
+`env:WORKER_TOKEN` pushes as the worker without touching any git
+config. The `login` shape exports nothing and pushes as today.
+`profile:NAME` resolves through the `gh` seam (the token `gh` holds
+for that profile) into the same per-call `GH_TOKEN`, never by
+switching the host's default `gh` auth.
 
 ## 4. Recommended setup, step by step
 
@@ -185,29 +205,40 @@ runs through korapy at any role.
    before the first agent start.
 
 `--ack` records the posture acknowledgement in the state dir (section
-1); without it the verb only prints and checks. Exit 0 when every
-check passes, 1 when a check fails, 3 when GitHub is unreachable, 4
-on a configuration error.
+1); without it the verb only prints and checks. The flag persists
+independently of the check outcome: `setup --ack` silences the
+single-account nag even when a check fails (exit 1), and it never
+masks a failure (the next `check` still fails the same way). Exit 0
+when every check passes, 1 when a check fails, 3 when GitHub is
+unreachable, 4 on a configuration error.
 
 ## 5. Verification without changing anything
 
 PROPOSED: `korapy identities check [--json]` calls the API as each
-configured identity and proves, without changing anything, what each
-can and cannot do. It never pushes, merges, posts, or edits settings:
-it reads the token scopes the API reports and the permission level the
-forge adapter returns, then renders the capability matrix (can read,
-can push branches, can merge, cannot edit settings: refused) per
-identity. A capability the read cannot decide reads as unknown with
-the reason, never as granted.
+configured identity and proves what each can and cannot do. Scopes
+and refused settings edits are proven read-only: the verb reads the
+token scopes the API reports and the permission level the forge
+adapter returns, and it attempts the settings read it must be
+refused. Branch-push ability is proven with a throwaway ref: the verb
+pushes an empty commit to `refs/heads/korapy-identities-check-<nonce>`
+under a per-run nonce, then deletes the ref and verifies the deletion
+(the ref reads absent afterwards, which is the proof before removal);
+a server that refuses even the throwaway creation reports cannot-push
+with the fix line instead of inferring push from scopes. It never
+merges, posts, or edits settings. The matrix renders per identity
+(can read, can push branches via the probe, can merge, cannot edit
+settings: refused). A capability the reads and the probe cannot
+decide reads as unknown with the reason, never as granted.
 
 The result shows in two places, in the same words: the advisory
 `identities` doctor row (section 1) and the dashboard limits view
 (the `github` section of `korapy snapshot`, which the dashboard
 serves unchanged). Exit 0 when every identity proves at least its
-section 2 minimum and nothing it must not have, 1 when a check fails
-(an identity below its minimum, or one holding a power its role must
-not have, each naming the token source shape and the fix, never the
-token), 3 when GitHub is unreachable, 4 on a configuration error.
+section 2 minimum (scopes plus the throwaway push-delete probe where
+the role needs push) and nothing it must not have, 1 when a check
+fails (an identity below its minimum, or one holding a power its role
+must not have, each naming the token source shape and the fix, never
+the token), 3 when GitHub is unreachable, 4 on a configuration error.
 
 ## 6. Commit identity
 
@@ -245,12 +276,15 @@ errors (unknown source shape, unreadable or group-readable token
 file, unknown role) stay exit 4 at resolve time, before any call.
 
 Rate limits are per identity because the REST budget is per account:
-the pacer keys its sub-balances on the identity (same state file,
-same lock, one sub-balance per token hash, never token material; the
-read cache in doc 19 section 3 already keys entries by login, so the
-two compose). One identity's reset never throttles another, and the
-downward-only reconciliation in doc 19 section 5 applies per
-sub-balance. `korapy github rate-limit` reports per identity.
+the pacer keys its sub-balances on the identity as `(role, source
+shape)` (for example `worker:env:VARNAME`; same state file, same
+lock, never token material and never a token hash, so rotation keeps
+the balance and nothing secret-derived is stored; the read cache in
+doc 19 section 3 already keys entries by login, so the two compose).
+One identity's reset never throttles another, and the downward-only
+reconciliation in doc 19 section 5 applies per sub-balance.
+`korapy github rate-limit` reports per identity (one row per
+`(role, source shape)` key).
 
 An identity switch mid-ticket takes effect on the next call, because
 the resolver reads at call time. A call whose credential died between
@@ -312,11 +346,12 @@ network, no real accounts, no real token files outside temp dirs):
    the advisory row (warn until ack or multi-identity, ok after,
    never fail), and `--ack` persisting the flag; tests pin each exit
    code and the never-nag rule.
-3. Budgets per identity: pacer sub-balances keyed by token hash (old
-   state files without the keys pace as one shared balance, the same
-   `.get` default rule as doc 19 section 1), per-identity
-   `rate-limit` reporting, and the snapshot `github` strings; tests
-   prove one identity's reset never throttles another.
+3. Budgets per identity: pacer sub-balances keyed by `(role, source
+   shape)` (old state files without the keys pace as one shared
+   balance, the same `.get` default rule as doc 19 section 1),
+   per-identity `rate-limit` reporting, and the snapshot `github`
+   strings; tests prove one identity's reset never throttles another
+   and that rotation keeps the balance (no token-derived key).
 4. Commit identity: the pure `author_for(role)` resolver and the
    launch overlay wiring, with tests pinning the no-reply shape per
    identity and the single-account no-change rule.
@@ -325,7 +360,8 @@ network, no real accounts, no real token files outside temp dirs):
    named missing-permission fix lines, and the mid-ticket switch rule
    with the revoked-pattern claim release.
 6. Docs freshness in the last implementing PR: `commands.md` gains
-   the two `identities` rows (the table test fails without them the
+   the two `identities` rows plus the per-identity `github
+   rate-limit` reporting row (the table test fails without them the
    moment the verbs exist), `configuration.md` gains the seven rows
    from the registry by construction, and `guide.md` gains a section
    walking the setup with parsed shell blocks. The root README gains
