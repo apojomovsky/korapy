@@ -126,7 +126,7 @@ and an underline, each formatting only what the snapshot sent:
   the detail line, where the Decision detail and answer tickets
   build on them.
 - **REF sizing.** In both tables the `REF` column is sized to the
-  longest ref in view, up to a width cap: the cap is generous at
+  longest ref in the snapshot, up to a width cap: the cap is generous at
   100 columns and wider (a full repo name plus a four-digit
   ticket number prints whole) and smaller at 80 columns, where a
   longer ref shortens with the shared marker instead of squeezing
@@ -898,7 +898,7 @@ from the one key table in section 6, rule 3):
 | `j`, `k`, Down, Up | move the selection by one row; counts work (`5j`) |
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
-| `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Running now, Needs you, Peek, Limits); at 80 to 119 columns a first `Tab`/`l` on the Limits pane opens the Limits overlay over the below-the-fold rows instead (the next `Tab` moves on, `Esc` closes it); quiet on the Agents screen, which keeps the one focus |
+| `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Running now, Needs you, Limits, Peek); at 80 to 119 columns a first `Tab`/`l` on the Limits pane opens the Limits overlay over the below-the-fold rows instead (the next `Tab` moves on, `Esc` closes it); quiet on the Agents screen, which keeps the one focus |
 | `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside an agent popup opens the full-screen agent view; an Agents-screen row opens the popup for the row (`Esc` closes it, `Enter` inside opens the agent view) |
 | `1`–`9`, `d`, `o` on a Decision | pick an option row (`1`–`9`, showing `Answer <ref> with option N? Enter send, m note, Esc back` under the rows), open the discuss box (`d`, asking under its own marker while `needs-decision` stays) or the own-answer box (`o`); while a send is in flight the rows arm nothing (only `Esc` still acts); an `Enter` inside the 250 ms pick window is the same reflex, not a send; `m` on the confirm line opens a note box, sent as the pick plus `--message` (quiet while a send is in flight, when only `Esc` still acts); a ticket carrying `security`, `money` or `public-interface` shows the confirm screen printing why instead (`Enter` never sends `--confirm` on its own; the screen prints the exact command to run elsewhere while stray keys stay quiet) |
 | `Enter`, `Ctrl-Enter`, `Alt-Enter` in the box | move the typed text to its confirm line (`Enter`, `Ctrl-Enter`), break the line (`Alt-Enter`); a second `Enter` sends through `korapy answer`, scoped with `--root` to the ops root the snapshot's `fleet_header.ops_root` names when the server stamps one (otherwise the TUI sends from its working directory as before), and toasts the result (`answered <ref> with option N`, `asked on <ref>, still waiting`, `answer failed: exit N: <reason>` naming the command's first error line); a send in flight reads `sending...` in place of the confirm line (no key hints but `Esc back`); a posted answer nudges the waiting agent when the popup named a live row, else the toast says the loop picks it up on the next pass; a failed typed send keeps its draft with its cause (`failed, draft kept (exit N: <reason>)`, corrected to `failed, draft not kept (exit N: <reason>)` when the draft save itself fails); a refused post on a decision whose repo has no configured project reads `cannot answer from here: open the ticket (exit N: <reason>)`, carrying the failed send's cause after the ticket action (`y` copies the ticket URL) |
@@ -909,7 +909,7 @@ from the one key table in section 6, rule 3):
 | `q` | close the popup, back out one level elsewhere, quit on Home |
 | `p` | pin or unpin peek to the selected row (`following`, else `paused, G to follow`); on the Agents screen, open the peek below the table (120x40 and up) and pin follow |
 | `za` | fold or unfold the ended rows |
-| `gn`, `ga`, `gp` | on Home, jump to Running now, Needs you, Peek (`n` stays `next match` as in vim); quiet on the Agents screen, which keeps the one focus |
+| `gn`, `ga`, `gp` | on Home, jump to Needs you, Running now, Peek (`n` stays `next match` as in vim); quiet on the Agents screen, which keeps the one focus |
 | `/` | incremental search, highlights and jumps, never hides rows; `n` / `N` next / previous match; each hit is a warn+reverse badge (the current hit also underlined), the prompt shows the kept position in text-2 or `no match` in err |
 | `:` | command line: `:q`, `:theme dark|light|auto`, `:ascii`, `:agents`, `:help`, and a go-to query such as `:42` with fuzzy candidates |
 | `r` | refetch the snapshot, the peek and the timeline now: the next snapshot poll goes out at once ahead of the interval, the header's data-as-of refreshes on the answer, and the selection, the peek and the focus stay where they are |

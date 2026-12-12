@@ -79,17 +79,18 @@ fn ref_cap(outer: usize) -> usize {
     }
 }
 
-/// The REF width for the longest ref in view: the longest display
-/// width the pane shows, clamped between the column's base minimum
-/// and the width cap. The frame measures the refs it draws and
-/// passes the longest here, so the column fits what is on screen.
+/// The REF width for the longest ref in the snapshot: the longest
+/// display width across the pane's rows, clamped between the
+/// column's base minimum and the width cap. The frame measures the
+/// snapshot's refs and passes the longest here, so the column fits
+/// the longest ref even before windowing cuts rows from view.
 fn ref_width(longest: usize, base: usize, outer: usize) -> usize {
     longest.clamp(base, ref_cap(outer))
 }
 
 /// The Needs-you columns for an outer table width and the longest
-/// ref in view: `KIND`, `REF`, `TITLE`, `AGE`, plus `NEXT STEP` at
-/// 120 columns. REF is sized to the longest ref in view (up to the
+/// ref in the snapshot: `KIND`, `REF`, `TITLE`, `AGE`, plus `NEXT STEP` at
+/// 120 columns. REF is sized to the longest ref in the snapshot (up to the
 /// width cap); tight tables shrink TITLE first, never REF or AGE,
 /// so the ticket number survives.
 pub fn needs_spec(outer: usize, longest_ref: usize) -> Spec {
@@ -147,9 +148,9 @@ pub fn needs_spec(outer: usize, longest_ref: usize) -> Spec {
 }
 
 /// The Running-now columns for an outer table width, the wide flag
-/// and the longest ref in view: `STATUS`, `REF`, `ROLE`, `AGE`,
+/// and the longest ref in the snapshot: `STATUS`, `REF`, `ROLE`, `AGE`,
 /// plus `DOING` at 120 columns. REF is sized to the longest ref in
-/// view (up to the width cap); tight tables shrink DOING, then
+/// the snapshot (up to the width cap); tight tables shrink DOING, then
 /// ROLE, never REF or AGE. `wide` comes from the full terminal
 /// width.
 pub fn running_spec(outer: usize, wide: bool, longest_ref: usize) -> Spec {
@@ -815,9 +816,9 @@ mod tests {
         );
     }
 
-    /// Ticket 2168: REF grows with the longest ref in view (up to
-    /// the width cap): a long ref fits at 100 columns and wider,
-    /// and shortens under the 80-column cap.
+    /// Ticket 2168: REF grows with the longest ref in the snapshot
+    /// (up to the width cap): a long ref fits at 100 columns and
+    /// wider, and shortens under the 80-column cap.
     #[test]
     fn ticket_2168_ref_column_fits_the_longest_ref_in_view() {
         let long = "a-long-project-name-for-testing#1234".len();

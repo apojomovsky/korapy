@@ -2673,8 +2673,9 @@ fn ledger_frame(
     // --- Needs content (unwindowed) ---
     let (need_rows, cursor, detail_text, ref_full) =
         needs_content(snapshot, state, now, ascii, wide, coloured);
-    // The longest ref the Needs-you pane shows, so the REF column
-    // fits what is on screen (capped by width, marked when cut).
+    // The longest ref across the Needs-you items, so the REF
+    // column fits the snapshot's longest ref (capped by width,
+    // marked when cut).
     let needs_longest = snapshot
         .map(|doc| {
             needs_items(doc)
@@ -2802,9 +2803,10 @@ fn ledger_frame(
     let d_n = usize::from(detail_n.is_some());
 
     // --- Running content (unwindowed, folded) ---
-    // The longest ref the Running-now pane shows, so the REF
-    // column fits what is on screen (capped by width, marked when
-    // cut). Running now is its own full-width pane above Needs you.
+    // The longest ref across the Running-now rows, so the REF
+    // column fits the snapshot's longest ref (capped by width,
+    // marked when cut). Running now is its own full-width pane
+    // above Needs you.
     let running_longest = snapshot
         .map(|doc| {
             agent_rows(doc, state.fold_ended)
