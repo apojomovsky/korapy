@@ -2420,11 +2420,18 @@ def serve_unit_text(bind, port, korapy_bin=None) -> str:
     specifiers: never a home path, a user name or a host. A
     non-loopback bind or a bad port raises `ServeError` (exit 4): the
     seam fails closed no matter which caller passes it, the same
-    refusal `serve` itself applies.
+    refusal `serve` itself applies, plus one the unit adds: port 0
+    stays legal for a throwaway `serve` run but never for the unit,
+    whose `Restart=always` would rebake a new ephemeral port on every
+    crash, so install names a fixed port or refuses.
     """
     if korapy_bin is None:
         korapy_bin = drivestate.TIMER_KORAPY_BIN
     problem = check_bind(bind, port, allow_remote=False, has_token=False)
+    if problem is None and port == 0:
+        problem = (
+            "serve port 0 needs a fixed port for install-unit (ephemeral ports move on restart)"
+        )
     if problem is not None:
         raise ServeError(problem)
     return (
@@ -2451,16 +2458,17 @@ def _serve_systemctl(args, run):
     any other failure raises `ServeError` (exit 4) naming the step. The
     API install owns this seam, exactly like the drive install owns its
     own: no module but `serve` itself reaches a private `serve._` name.
-    Only `OSError` is caught: this module never names `subprocess`
-    (the server's import closure forbids it), and the production seam
-    `units.default_run` already converts its own failures into a
-    `returncode` 127 result, which reads as unreachable below.
+    A seam raise reads as unreachable through `units.run_step`, which
+    carries the same mapping the drive and heartbeat installs spell
+    inline: the production seam `units.default_run`
+    already converts its own failures into a `returncode` 127 result,
+    which reads as unreachable below, and a future seam raising
+    `TimeoutExpired` must not escape as a traceback. This module never
+    names `subprocess` itself (the server's import closure forbids it);
+    it reaches the shared mapping instead.
     """
     argv = ["systemctl", "--user", *args]
-    try:
-        proc = run(argv, timeout=drivestate.TIMER_TIMEOUT_S)
-    except OSError as err:
-        raise units.Unreachable(f"cannot run {' '.join(argv)}: {err}") from err
+    proc = units.run_step(run, argv, drivestate.TIMER_TIMEOUT_S)
     if proc.returncode == 127:
         detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
         raise units.Unreachable(f"cannot run {' '.join(argv)}: {detail}")
@@ -2523,9 +2531,12 @@ def uninstall_serve_unit(*, run, env=None) -> bool:
     `run` is the manager seam and is required: there is no default,
     so a caller that passes nothing fails closed instead of reaching
     the real manager. Returns True when a unit was removed, False when
-    none was installed (no seam call then: nothing to do). A dead bus
-    or a missing binary raises `units.Unreachable` (exit 3); any other
-    failure raises `ServeError` (exit 4) naming the step.
+    none was installed (no seam call then: nothing to do), and False
+    too when the file is already gone at removal: a concurrent
+    uninstall winning the race reads as not installed, not as a
+    removal failure. A dead bus or a missing binary raises
+    `units.Unreachable` (exit 3); any other failure raises `ServeError`
+    (exit 4) naming the step.
     """
     path = serve_unit_path(env)
     if not os.path.exists(path):
@@ -2533,6 +2544,8 @@ def uninstall_serve_unit(*, run, env=None) -> bool:
     _serve_systemctl(["disable", "--now", SERVE_UNIT_NAME], run)
     try:
         os.unlink(path)
+    except FileNotFoundError:
+        return False
     except OSError as err:
         raise ServeError(f"cannot remove the API unit {path}: {err}") from None
     _serve_systemctl(["daemon-reload"], run)
