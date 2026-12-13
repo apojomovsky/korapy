@@ -1135,11 +1135,10 @@ pub(crate) fn next_starts_lines(snapshot: &Snapshot) -> Vec<String> {
 /// passes no reservation and an unbounded height. `peek_state`
 /// carries the peek pane (closed while the pane is closed): its tail
 /// window draws below the table on wide, tall screens only.
-/// `is_saved` marks the table
-/// title with the saved mark, like every Home pane title carries on
-/// a saved copy, so the table never passes for live state; the mark
-/// rides the title into the border (which truncates a long title in
-/// place), so the box geometry never moves.
+/// The fleet reads directly from the host, so the table never
+/// carries a saved mark: the title names the count beside the
+/// shared outage title, truncating a long title in place, so the
+/// box geometry never moves.
 #[allow(clippy::too_many_arguments)]
 pub fn agents_frame(
     sort: SortKey,
@@ -1157,7 +1156,6 @@ pub fn agents_frame(
     hint: String,
     highlight: &str,
     peek_state: &crate::peek::PeekState,
-    is_saved: bool,
 ) -> AgentsFrame {
     let width_usize = width as usize;
     let narrow = two_line(width_usize);
@@ -1356,19 +1354,7 @@ pub fn agents_frame(
     let aligns: Vec<Align> = specs.iter().map(|c| c.align).collect();
     let cuts: Vec<Cut> = specs.iter().map(|c| c.cut).collect();
     let headers: Vec<&str> = cols.iter().map(|c| c.header()).collect();
-    // A saved copy marks the table title like every Home pane
-    // title does, so the rows read as a saved reading; the mark is
-    // ASCII-clean, so one form serves both glyph sets.
-    let table_title = if is_saved {
-        format!(
-            "{} ({}) ({})",
-            words::AGENTS_SCREEN_TITLE,
-            rows.len(),
-            words::SAVED_MARK
-        )
-    } else {
-        format!("{} ({})", words::AGENTS_SCREEN_TITLE, rows.len())
-    };
+    let table_title = format!("{} ({})", words::AGENTS_SCREEN_TITLE, rows.len());
     // The title's own range reads as plain text like every Home
     // title does through its own tone.
     let (top, _) = table::top_border(&table_title, &widths, false, ascii);
@@ -2180,7 +2166,6 @@ mod tests {
                 "hint".to_string(),
                 "",
                 &crate::peek::PeekState::default(),
-                false,
             );
             let first = frame
                 .lines
@@ -2245,7 +2230,6 @@ mod tests {
             "hint".to_string(),
             "",
             &peek_state,
-            false,
         );
         assert!(
             frame.lines.iter().any(|line| line.contains("(following)")),
@@ -2455,7 +2439,6 @@ mod tests {
                 "hint".to_string(),
                 "",
                 &crate::peek::PeekState::default(),
-                false,
             )
         };
         for width in [50u16, 140u16] {
@@ -2981,7 +2964,6 @@ mod tests {
             "hint".to_string(),
             "",
             &crate::peek::PeekState::default(),
-            false,
         );
         for line in &frame.lines {
             assert!(
@@ -3018,7 +3000,6 @@ mod tests {
             "hint".to_string(),
             "",
             &crate::peek::PeekState::default(),
-            false,
         );
         assert!(
             frame.lines[0].contains("Cannot reach the server"),
@@ -3057,7 +3038,6 @@ mod tests {
                 "hint".to_string(),
                 "",
                 &crate::peek::PeekState::default(),
-                false,
             );
             for line in &frame.lines {
                 assert!(
@@ -3077,13 +3057,10 @@ mod tests {
     }
 
     #[test]
-    fn the_saved_copy_marks_the_table_title() {
-        // The saved copy marks the table title with the saved mark
-        // like every Home pane title, in both glyph sets (the mark
-        // is ASCII-clean, so one form serves both); a live frame
-        // keeps the bare title, so the mark never leaks onto live
-        // data. The mark rides the title into the border, so no line
-        // overflows the width.
+    fn the_table_title_carries_no_saved_mark() {
+        // The fleet reads directly, so no saved mark ever reaches a
+        // table title: the bare count draws in both glyph sets, and
+        // the title fits the border, so no line overflows the width.
         let doc = doc_with(
             vec![full_row(
                 "agent-1", "proj-a", "repo-a", 1, "worker", "running", 100.0, "A",
@@ -3107,16 +3084,15 @@ mod tests {
                 "hint".to_string(),
                 "",
                 &crate::peek::PeekState::default(),
-                true,
             );
             let title = frame
                 .lines
                 .iter()
                 .find(|line| line.contains("Agents (1)"))
-                .unwrap_or_else(|| panic!("the marked title draws, got {:?}", frame.lines));
+                .unwrap_or_else(|| panic!("the title draws, got {:?}", frame.lines));
             assert!(
-                title.contains("Agents (1) (saved)"),
-                "the saved mark rides the table title, got {title:?}"
+                !title.contains("(saved)"),
+                "no saved mark reaches the table title, got {title:?}"
             );
             for line in &frame.lines {
                 assert!(
@@ -3124,34 +3100,6 @@ mod tests {
                     "no line overflows 80, got {line:?}"
                 );
             }
-            let live = agents_frame(
-                SortKey::Running,
-                false,
-                true,
-                Some(&doc),
-                Some("agent-1"),
-                3,
-                crate::render::Outage::Live { read_s: None },
-                80,
-                24,
-                1,
-                ascii,
-                false,
-                "hint".to_string(),
-                "",
-                &crate::peek::PeekState::default(),
-                false,
-            );
-            assert!(
-                live.lines.iter().any(|line| line.contains("Agents (1)")),
-                "the live title draws, got {:?}",
-                live.lines
-            );
-            assert!(
-                !live.lines.iter().any(|line| line.contains("(saved)")),
-                "no saved mark reaches a live title, got {:?}",
-                live.lines
-            );
         }
     }
 
@@ -3179,7 +3127,6 @@ mod tests {
             "hint".to_string(),
             "",
             &crate::peek::PeekState::default(),
-            false,
         );
         let at = frame.selected.expect("the selection shows");
         assert!(
@@ -3229,7 +3176,6 @@ mod tests {
             "hint".to_string(),
             "",
             &crate::peek::PeekState::default(),
-            false,
         );
         assert!(
             frame.lines.iter().any(|line| line == "2 more"),
@@ -3577,7 +3523,6 @@ mod tests {
             "hint".to_string(),
             "",
             &crate::peek::PeekState::default(),
-            false,
         );
         let text = frame.lines.join("\n");
         for divider in ["● running (1)", "◐ quiet (1)", "✕ lost (1)", "✕ failed (1)"] {
@@ -3647,7 +3592,6 @@ mod tests {
             "hint".to_string(),
             "",
             &crate::peek::PeekState::default(),
-            false,
         );
         let text = frame.lines.join("\n");
         assert!(
@@ -3703,7 +3647,6 @@ mod tests {
             "hint".to_string(),
             "",
             &crate::peek::PeekState::default(),
-            false,
         );
         assert!(
             frame
@@ -3843,7 +3786,6 @@ mod tests {
             "hint".to_string(),
             "",
             &crate::peek::PeekState::default(),
-            false,
         );
         assert_eq!(frame.lines[1], "0 of 10 slots");
         assert_eq!(frame.lines[2], words::NO_AGENTS_RUNNING);
@@ -3876,7 +3818,6 @@ mod tests {
                 "hint".to_string(),
                 "",
                 &crate::peek::PeekState::default(),
-                false,
             );
             assert!(
                 frame.lines.iter().any(|line| line.contains(word)),

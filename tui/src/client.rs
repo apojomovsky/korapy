@@ -72,6 +72,10 @@ pub enum ClientError {
     Misdirected,
     /// The server answered 304 with no prior copy; retry without ETag.
     UnexpectedNotModified,
+    /// The local fleet read failed: the `korapy snapshot --json`
+    /// detail, folded through the same fetch path as the API
+    /// answers so one transition owns every fleet result.
+    Direct(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -85,6 +89,7 @@ impl std::fmt::Display for ClientError {
             ClientError::Unauthorized => write!(f, "Wrong token: this server answered 401."),
             ClientError::Misdirected => write!(f, "server refused a non-loopback host (421)"),
             ClientError::UnexpectedNotModified => write!(f, "unexpected 304 with no ETag"),
+            ClientError::Direct(detail) => write!(f, "snapshot read failed: {detail}"),
         }
     }
 }
