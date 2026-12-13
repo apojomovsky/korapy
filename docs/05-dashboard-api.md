@@ -35,7 +35,7 @@ touched by a read (section 6).
 ## 1. What the API serves, and what it does not
 
 The single source of truth is the `korapy snapshot --json` document
-(schema version 13 today): `schema_version`, `fleet_header` (host, now,
+(schema version 15 today): `schema_version`, `fleet_header` (host, now,
 `tz_offset_s` and `now_iso` carrying the machine's local offset, `stale_s`
 carrying the registry's quiet bound in seconds, the bound the `status`
 word reads,
@@ -50,7 +50,9 @@ from `dashboard.agent_status` over the row's state, derived word, idle
 time and command), the starter `started_by` (`loop`, `coordinator` or
 `hand`, recorded at launch and absent when the entry predates it, so
 absent always means unknown), the panel facts `derived`,
-`idle_s`, `doing` and the screen-safe phrase `activity`
+`idle_s`, `doing`, `doing_source` (the tier the `doing` line leads
+with: `note`, `ticket`, `command` or `unknown`) and the screen-safe
+phrase `activity`
 (`dashboard.activity` over `doing`: the tool or verb plus a basename,
 at most 40 characters, never an absolute path or a credential), the
 long-runner verdict `typical_s` and `long` (`dashboard.long_running`
@@ -64,9 +66,18 @@ busy means a child younger than the heartbeat, or tree CPU time
 advanced since a recent previous sample within `registry.stale_s`
 (lifetime CPU alone never counts, and neither does a sample older
 than the stale window);
-a busy row reads `working` with the command and its age as `doing`,
-while a silent, idle row past `registry.stale_s` reads `stalled`, so
-a long suite shows what it runs, never stalled. `doing` stays in the
+a live row reads its heartbeat note as `doing` while fresh (a
+note within `dashboard.NOTE_FRESH_S`, 20 minutes), else the ticket
+sentence (`PR N open`, `CI red on PR N`, `CI running`, `reviewer
+running`, `waiting for a free slot`, each with round and with stage
+except while CI runs, where the watch implies review, all from
+the snapshot's own ticket rows), else the humanized busy command
+(`container build or test`, `waiting for CI checks`, `running make
+<target>`, `running a command`, each with the command's age, never
+raw argv), else `unknown`; a stale note reads with its age beside
+the sentence or command, never silently dropped. A silent, idle row
+past `registry.stale_s` reads `stalled`, so a long suite's standing
+shows, never a stall word. `doing` stays in the
 row payload (raw, for API consumers) but no shipped dashboard renders
 it: the web list and the web agent pane read `activity` and never
 print a raw command line; terminal screens parse the new per-agent

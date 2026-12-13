@@ -209,7 +209,7 @@ class FullDocument(unittest.TestCase):
         self.assertEqual(
             doc,
             {
-                "schema_version": 14,
+                "schema_version": 15,
                 "fleet_header": {
                     "host": HOST,
                     "now": T0,
@@ -232,6 +232,7 @@ class FullDocument(unittest.TestCase):
                         "derived": "stalled",
                         "idle_s": 700,
                         "doing": "working",
+                        "doing_source": "note",
                         "activity": "working",
                         "command": None,
                         "command_age_s": None,
@@ -256,6 +257,7 @@ class FullDocument(unittest.TestCase):
                         "derived": "working",
                         "idle_s": 10,
                         "doing": "working",
+                        "doing_source": "note",
                         "activity": "working",
                         "command": None,
                         "command_age_s": None,
@@ -280,6 +282,7 @@ class FullDocument(unittest.TestCase):
                         "derived": "finished",
                         "idle_s": 10,
                         "doing": "working",
+                        "doing_source": "note",
                         "activity": "working",
                         "command": None,
                         "command_age_s": None,
@@ -518,6 +521,7 @@ class FullDocument(unittest.TestCase):
                     "derived": "working",
                     "idle_s": 10,
                     "doing": "working",
+                    "doing_source": "note",
                     "activity": "working",
                     "command": None,
                     "command_age_s": None,
@@ -557,7 +561,7 @@ class FullDocument(unittest.TestCase):
             resources_view=made,
             drive_view={"last_exit": 0},
         )
-        self.assertEqual(doc["schema_version"], 14)
+        self.assertEqual(doc["schema_version"], 15)
         self.assertEqual(
             doc["resources"]["pressure"],
             {
@@ -616,6 +620,7 @@ class FullDocument(unittest.TestCase):
                 "derived": "idle",
                 "idle_s": "unknown",
                 "doing": "unknown",
+                "doing_source": "unknown",
                 "activity": "unknown",
                 "command": None,
                 "command_age_s": None,
@@ -1617,9 +1622,9 @@ class ResourcesSection(unittest.TestCase):
         real = dashboard.agent_state
         moments = []
 
-        def spy(entry, state, now):
+        def spy(entry, state, now, **kwargs):
             moments.append(now)
-            return real(entry, state, now)
+            return real(entry, state, now, **kwargs)
 
         rows = default_rows()
         with mock.patch.object(dashboard, "agent_state", spy):
@@ -2174,7 +2179,7 @@ class CliExits(unittest.TestCase):
                 "limits",
             ],
         )
-        self.assertEqual(doc["schema_version"], 14)
+        self.assertEqual(doc["schema_version"], 15)
         self.assertEqual(len(doc["agents"]), 1)
         self.assertEqual(doc["drive"], {"last_exit": 0})
         self.assertEqual(doc["resources"]["schema_version"], 1)
@@ -2283,7 +2288,8 @@ class BusyCommandRows(unittest.TestCase):
         busy, idle = rows[self.UNIT], rows["idle-1"]
         self.assertEqual(busy["state"], "live")
         self.assertEqual(busy["derived"], "working")
-        self.assertEqual(busy["doing"], "make check, 14 min")
+        self.assertEqual(busy["doing"], "running make check, 14 min")
+        self.assertEqual(busy["doing_source"], "command")
         self.assertEqual(busy["command"], "make check")
         self.assertEqual(busy["command_age_s"], 840.0)
         self.assertEqual(idle["derived"], "stalled")
@@ -2491,6 +2497,104 @@ class CollectKwargsOpsRoot(unittest.TestCase):
         kwargs, calls = self.collect("/srv/ops", "/srv/ops")
         self.assertEqual(kwargs["ops_root"], "/srv/ops")
         self.assertEqual(calls[0], ((), {"root": "/srv/ops"}))
+
+
+class DoingSources(unittest.TestCase):
+    """Ticket 2217: the doing line leads with the ticket's standing."""
+
+    UNIT = "korapy-agent-lib-5"
+
+    def trees(self, procs):
+        return {self.UNIT: {"alive": True, "procs": procs}}
+
+    def ticket(self, **extra):
+        row = {
+            "repo": "repo-a",
+            "number": 1,
+            "title": "Do the thing",
+            "project": "proj-a",
+            "stage": "working",
+            "round": 0,
+            "blocked_by": [],
+            "pull": None,
+            "since": None,
+            "wait": None,
+            "board_status": None,
+            "board_matches": True,
+        }
+        row.update(extra)
+        return row
+
+    def busy(self, argv, age=840.0):
+        return [{"pid": 101, "age_s": age, "cpu_s": 300.0, "argv": argv}]
+
+    def test_busy_row_with_fresh_note_reads_the_note(self):
+        rows = view((entry(self.UNIT, age=10, note="wiring pages"), "live"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_trees=self.trees(self.busy(["make", "check"])),
+            tickets_view=[self.ticket()],
+        )
+        (row,) = doc["agents"]
+        self.assertEqual(row["doing"], "wiring pages")
+        self.assertEqual(row["doing_source"], "note")
+
+    def test_busy_row_with_stale_note_reads_note_age_beside_sentence(self):
+        rows = view((entry(self.UNIT, age=7200, note="fixing things"), "live"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_trees=self.trees(self.busy(["make", "check"])),
+            tickets_view=[self.ticket(stage="fixing", round=2, pull=1012)],
+        )
+        (row,) = doc["agents"]
+        self.assertEqual(
+            row["doing"],
+            "note 2 h old: fixing things; PR 1012 open, fixing, round 2",
+        )
+        self.assertEqual(row["doing_source"], "note")
+
+    def test_busy_checks_watch_reads_ci_running_beside_the_pull(self):
+        rows = view((entry(self.UNIT, age=900, note=""), "live"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_trees=self.trees(
+                self.busy(["sh", "-c", "gh", "pr", "checks", "1021", "--watch"], age=300.0)
+            ),
+            tickets_view=[self.ticket(stage="in review", round=0, pull=1021)],
+        )
+        (row,) = doc["agents"]
+        self.assertEqual(row["doing"], "PR 1021 open, CI running, round 0")
+        self.assertEqual(row["doing_source"], "ticket")
+        self.assertNotIn("--watch", row["doing"])
+
+    def test_live_reviewer_reads_reviewer_running(self):
+        rows = view(
+            (entry(self.UNIT, age=900, note=""), "live"),
+            (entry("reviewer-1", role="reviewer", age=10, note="reviewing"), "live"),
+        )
+        doc = doc_of(
+            registry_view=rows,
+            tickets_view=[self.ticket(stage="in review", round=1, pull=7)],
+        )
+        by_id = {row["id"]: row for row in doc["agents"]}
+        self.assertEqual(by_id[self.UNIT]["doing"], "PR 7 open, reviewer running, round 1")
+        self.assertEqual(by_id[self.UNIT]["doing_source"], "ticket")
+
+    def test_broken_registry_view_marks_no_reviewer(self):
+        self.assertEqual(snapshot._reviewer_keys(ValueError("gone"), None), set())
+        self.assertEqual(snapshot._reviewer_keys(None, None), set())
+
+    def test_recorded_check_failure_reads_ci_red(self):
+        rows = view((entry(self.UNIT, age=900, note=""), "live"))
+        doc = doc_of(
+            registry_view=rows,
+            unit_trees=self.trees(self.busy(["make", "check"])),
+            tickets_view=[self.ticket(stage="fixing", round=2, pull=1012)],
+            needsyou_view={"failed_checks": {("repo-a", 1): T0}},
+        )
+        (row,) = doc["agents"]
+        self.assertEqual(row["doing"], "CI red on PR 1012, fixing, round 2")
+        self.assertEqual(row["doing_source"], "ticket")
 
 
 if __name__ == "__main__":

@@ -270,6 +270,18 @@ class BuiltinsTest(PromptsCase):
         ):
             self.assertIn(snippet, text)
 
+    def test_worker_states_the_phase_change_note_rule(self):
+        text = prompts._builtin_text("worker")
+        for snippet in (
+            "heartbeat note at every phase change",
+            "waiting on CI",
+            "fixing review findings",
+            "One plain sentence on one line",
+            "never a command name",
+            "where the ticket stands",
+        ):
+            self.assertIn(snippet, text)
+
     def test_reviewer_asks_one_question_with_a_time_budget(self):
         text = prompts._builtin_text("reviewer")
         for snippet in (

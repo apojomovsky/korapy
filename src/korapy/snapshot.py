@@ -90,7 +90,13 @@ OK, UNREACHABLE, USAGE = 0, 3, 4
 #: `needs_you` (the tracker's label names in row order, so the
 #: terminal's answer flow can show the risky-label confirm screen
 #: before sending instead of failing the send after it).
-SCHEMA_VERSION = 14
+#: Version 15 tiers the agent `doing` line: the fresh heartbeat note
+#: wins, then the ticket sentence (`stage`, `round`, open `pull`,
+#: check state and the live reviewer through `dashboard.agent_state`),
+#: then the humanized busy command (never raw argv), with
+#: `doing_source` naming the tier the line leads with (`note`,
+#: `ticket`, `command`, `unknown`).
+SCHEMA_VERSION = 15
 
 #: Sections whose `{"error"}` body marks the server degraded.
 #: The one owner of the section names; `serve` reads through this.
@@ -145,27 +151,102 @@ def _section_error(exc):
     return {"error": error_text(exc)}
 
 
+def _tracker_key(entry, repo_maps):
+    """The tracker `(repo, number)` key for one registry entry, or None (pure).
+
+    The one resolver for the registry-to-store join: the board title
+    and the ticket-context lookups both read through it, so a short
+    repo spelling keys under the same tracker repo everywhere.
+    """
+    from korapy import registry, repomaps
+
+    if not isinstance(entry, dict):
+        return None
+    held = registry.ticket_of(entry)
+    if held is None:
+        return None
+    ticket = entry.get("ticket")
+    project = ticket.get("project") if isinstance(ticket, dict) else None
+    return repomaps.project_tracker_key(project or None, held, repo_maps)
+
+
+def _ticket_index(ticket_rows, repo_maps):
+    """`{tracker key: ticket row}` for the agent-row join (pure).
+
+    `ticket_rows` are the built `tickets` section rows; keys resolve
+    through `_tracker_key`'s spelling, so agent and ticket rows join
+    under the same key. Anything unreadable reads as no row, never a
+    guess: without a row the agent reads heartbeat-only, as before.
+    """
+    index = {}
+    if not isinstance(ticket_rows, (list, tuple)):
+        return index
+    for row in ticket_rows:
+        if not isinstance(row, dict):
+            continue
+        key = _tracker_key({"ticket": row}, repo_maps)
+        if key is not None:
+            index[key] = row
+    return index
+
+
+def _reviewer_keys(registry_view, repo_maps):
+    """The tracker keys holding a live reviewer (pure).
+
+    One scan of the registry view beside the agent rows: a live
+    reviewer entry on a ticket marks the ticket reviewed-live, so the
+    worker's sentence can say `reviewer running`. Anything
+    unreadable marks nothing, never a guess.
+    """
+    from korapy import reviewrecord
+
+    keys = set()
+    if not isinstance(registry_view, (list, tuple)):
+        return keys
+    for item in registry_view:
+        if not (isinstance(item, (list, tuple)) and len(item) == 2):
+            continue
+        entry, state = item
+        if state != "live" or not isinstance(entry, dict):
+            continue
+        if entry.get("role") != reviewrecord.REVIEWER_ROLE:
+            continue
+        key = _tracker_key(entry, repo_maps)
+        if key is not None:
+            keys.add(key)
+    return keys
+
+
+def _failed_keys(collected, agent_keys):
+    """The agent tracker keys with recorded check failures (pure).
+
+    `collected` is the needs-you gather result; its `failed_checks`
+    map names tracker keys (empty until a host writer records check
+    state). Only keys the agent rows actually hold count, so a stale
+    failure record never paints a ticket with no agent on it.
+    """
+    if not isinstance(collected, dict):
+        return set()
+    failed = collected.get("failed_checks")
+    if not isinstance(failed, dict):
+        return set()
+    return {key for key in agent_keys if key in failed}
+
+
 def _row_title(entry, board_titles, repo_maps):
     """The board title for one agent row, or None (pure).
 
     `board_titles` maps `(tracker repo, number)` to titles and
     `repo_maps` is the per-project short-to-tracker maps: the store key
-    builds through the one resolver `repomaps.project_tracker_key`,
-    never a raw `(repo, number)` comparison, so a short repo never
-    guesses its tracker spelling. Anything unreadable (no board, no
-    ticket, no row for the key, a non-string title) reads None, never a
-    guess: an agent on an unknown ticket carries a null title.
+    builds through the one resolver `_tracker_key`, never a raw
+    `(repo, number)` comparison, so a short repo never guesses its
+    tracker spelling. Anything unreadable (no board, no ticket, no row
+    for the key, a non-string title) reads None, never a guess: an
+    agent on an unknown ticket carries a null title.
     """
-    from korapy import registry, repomaps
-
     if not isinstance(board_titles, dict):
         return None
-    held = registry.ticket_of(entry)
-    if held is None:
-        return None
-    ticket = entry.get("ticket") or {}
-    project = ticket.get("project") if isinstance(ticket, dict) else None
-    title = board_titles.get(repomaps.project_tracker_key(project or None, held, repo_maps))
+    title = board_titles.get(_tracker_key(entry, repo_maps))
     return title if isinstance(title, str) else None
 
 
@@ -304,6 +385,9 @@ def _agent_row(
     quiet_after_s=None,
     histories=(),
     unit_live=None,
+    ticket_by_key=None,
+    reviewer_keys=(),
+    failed_keys=(),
 ):
     """One agent row from a registry entry and its status (pure).
 
@@ -312,13 +396,21 @@ def _agent_row(
     and the starter: `started_by` reads the recorded starter and stays
     absent when the entry predates it, so absent always means unknown
     and `?` is never sent. The panel facts (`derived`, `idle_s`,
-    `doing`) come from the one reader `dashboard.agent_state`, timed
-    against `now`; without `now` the row is timed against its own
-    `last_seen`, so only callers that own no clock pass nothing.
+    `doing`, `doing_source`) come from the one reader
+    `dashboard.agent_state`, timed against `now`; without `now` the
+    row is timed against its own `last_seen`, so only callers that
+    own no clock pass nothing.
     `command`/`command_age_s` name the command a live, busy unit is
     blocked on and its age in seconds (through `trees` and `host`,
     null when idle, dead or unread); the row's `doing` then reads the
-    command instead of the stale note. `activity` is the screen-safe
+    ticket's standing first (the fresh note, the ticket sentence, the
+    humanized command), never the raw command. `doing_source` names
+    the tier the `doing` line leads with. `ticket_by_key` is the
+    ticket-row index `_ticket_index` builds (`reviewer_keys` the live
+    reviewer tickets, `failed_keys` the recorded check failures):
+    together they feed the sentence, so a busy row with no fresh note
+    still says where the ticket stands; without them the row reads
+    heartbeat-only, as before. `activity` is the screen-safe
     phrase (`dashboard.activity` over `doing`): the tool or verb plus
     a basename, for screens that must never print a raw command line.
     `typical_s`/`long` is the long-runner verdict
@@ -351,13 +443,28 @@ def _agent_row(
             moment = entry.get("started_at")
     bound = _quiet_after_s(quiet_after_s)
     command = _live_command(entry, state, trees, host, moment, bound)
+    key = _tracker_key(entry if isinstance(entry, dict) else {}, repo_maps)
+    if isinstance(ticket_by_key, dict) and key is not None:
+        context = ticket_by_key.get(key)
+    else:
+        context = None
     try:
-        if command is None:
-            panel = dashboard.agent_state(entry, state, moment)
-        else:
-            panel = dashboard.agent_state(entry, state, moment, command=command)
+        panel = dashboard.agent_state(
+            entry,
+            state,
+            moment,
+            command=command,
+            ticket=context,
+            reviewer_live=key is not None and key in set(reviewer_keys or ()),
+            ci="red" if key is not None and key in set(failed_keys or ()) else None,
+        )
     except Exception:  # noqa: BLE001 - a broken note never breaks the row
-        panel = {"derived": "unknown", "idle_s": "unknown", "doing": "unknown"}
+        panel = {
+            "derived": "unknown",
+            "idle_s": "unknown",
+            "doing": "unknown",
+            "doing_source": "unknown",
+        }
     project = ticket.get("project") or None
     role = entry.get("role")
     own = [run[2] for run in histories if run[0] == project and run[1] == role]
@@ -389,6 +496,7 @@ def _agent_row(
         "derived": panel.get("derived"),
         "idle_s": panel.get("idle_s"),
         "doing": panel.get("doing"),
+        "doing_source": panel.get("doing_source"),
         "activity": dashboard.activity(panel.get("doing")),
         "command": command.get("name") if isinstance(command, dict) else None,
         "command_age_s": command.get("age_s") if isinstance(command, dict) else None,
@@ -511,6 +619,8 @@ def _agents_and_header(
     host=None,
     quiet_after_s=None,
     unit_tickets=None,
+    ticket_by_key=None,
+    failed_keys=(),
 ):
     """`(fleet_header, agents)`: both error when the registry cannot be read.
 
@@ -520,8 +630,13 @@ def _agents_and_header(
     undercount the fleet. Coverage is host-local: only a same-host
     entry covers its unit, since unit names repeat across hosts. With
     none the rows read the registry alone, exactly as before.
+    `ticket_by_key` is the ticket-row index `_ticket_index` builds and
+    `failed_keys` the recorded check failures: together with the live
+    reviewer scan they feed each row's doing sentence, so a busy row
+    with no fresh note still says where the ticket stands.
     """
     histories = _ended_runs(registry_view)
+    reviewer_keys = _reviewer_keys(registry_view, repo_maps)
     rows = [
         _agent_row(
             entry,
@@ -533,6 +648,9 @@ def _agents_and_header(
             host=host,
             quiet_after_s=quiet_after_s,
             histories=histories,
+            ticket_by_key=ticket_by_key,
+            reviewer_keys=reviewer_keys,
+            failed_keys=failed_keys,
         )
         for entry, state in registry_view
     ]
@@ -950,6 +1068,18 @@ def build(
 
     if usage_fn is None:
         usage_fn = shutil.disk_usage
+    if isinstance(tickets_view, list):
+        ticket_rows = tickets_view
+    else:
+        ticket_rows = None
+    ticket_by_key = _ticket_index(ticket_rows, repo_maps)
+    agent_keys = set()
+    for item in registry_view if isinstance(registry_view, (list, tuple)) else ():
+        if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], dict):
+            key = _tracker_key(item[0], repo_maps)
+            if key is not None:
+                agent_keys.add(key)
+    failed_keys = _failed_keys(needsyou_view, agent_keys)
     if isinstance(registry_view, Exception):
         header = agents = _section_error(registry_view)
     else:
@@ -964,6 +1094,8 @@ def build(
                 host=host,
                 quiet_after_s=bound,
                 unit_tickets=unit_tickets,
+                ticket_by_key=ticket_by_key,
+                failed_keys=failed_keys,
             )
         except Exception as exc:  # noqa: BLE001 - one broken section must not break the rest
             header = agents = _section_error(exc)
