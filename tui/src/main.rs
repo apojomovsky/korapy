@@ -1,6 +1,6 @@
 //! korapy-tui: the read-only terminal dashboard (docs/20, T1).
 //!
-//! Version 1 polls `GET /v1/snapshot` and quits from Home with `q`.
+//! Version 1 reads `korapy snapshot --json` on a worker thread and quits from Home with `q`.
 //! This skeleton owns the startup path: flag parsing with the korapy
 //! exit codes, the loopback guard, the version check against the
 //! built-for pair, one snapshot poll, and the one-line as-of footer
@@ -230,20 +230,26 @@ fn poll_once(app: &mut App, program: &str) -> Vec<Effect> {
 
 /// Re-read `GET /v1/version` and fold the answer through the pure
 /// transition, like a worker answer. One level only: a deeper schema
-/// change resolves on the next worker poll. Returns a quit code when
-/// a follow-up effect asks to quit.
+/// change resolves on the next worker poll. A requested snapshot
+/// parks the manual-refetch flag and wakes the worker instead of
+/// polling inline, so the direct subprocess read never runs on the
+/// event thread (a wedged snapshot build would stall keys, resize
+/// and redraw up to the run timeout). Returns a quit code when a
+/// follow-up effect asks to quit.
 fn recheck_version(
     client: &Client,
     app: &mut App,
     refused: &Arc<AtomicBool>,
-    program: &str,
+    refetch: &Arc<AtomicBool>,
+    wake: &Sender<()>,
 ) -> Option<i32> {
     let version = client.version().ok();
     let mut quit = None;
     for follow in app::update(app, Event::Version { version }) {
         match follow {
             Effect::FetchSnapshot => {
-                let _ = poll_once(app, program);
+                refetch.store(true, Ordering::SeqCst);
+                let _ = wake.send(());
             }
             Effect::Quit(code) => quit = Some(code),
             // T3 owns peek fetching; a version answer never re-emits
@@ -919,7 +925,15 @@ fn run_plain_poll(client: &Client, app: &mut App, program: &str) {
     for effect in poll_once(app, program) {
         if matches!(effect, Effect::FetchVersion) {
             let refused = Arc::new(AtomicBool::new(false));
-            recheck_version(client, app, &refused, program);
+            // The plain path has no worker: the re-check parks its
+            // snapshot request like the live loop, and this call
+            // drains the parked flag inline before anything renders.
+            let refetch = Arc::new(AtomicBool::new(false));
+            let (wake_tx, _) = mpsc::channel::<()>();
+            recheck_version(client, app, &refused, &refetch, &wake_tx);
+            if refetch.load(Ordering::SeqCst) {
+                let _ = poll_once(app, program);
+            }
             break;
         }
     }
@@ -1562,8 +1576,13 @@ fn main() {
                 Effect::FetchVersion => {
                     // A snapshot carried a new schema: re-read the
                     // version route now and fold the answer through
-                    // the pure transition, like a worker answer.
-                    if let Some(code) = recheck_version(&client, &mut app, &refused, "korapy") {
+                    // the pure transition, like a worker answer. The
+                    // re-check parks any snapshot request for the
+                    // worker, so no subprocess ever runs here on the
+                    // event thread.
+                    if let Some(code) =
+                        recheck_version(&client, &mut app, &refused, &snapshot_refetch, &wake_tx)
+                    {
                         quit_code = Some(code);
                         break 'events;
                     }
@@ -3318,6 +3337,55 @@ mod tests {
         );
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn version_recovery_parks_a_worker_refetch_instead_of_polling_inline() {
+        // The event loop's `FetchVersion` arm runs `recheck_version`
+        // on the UI thread: when the re-check clears a refusal, the
+        // requested snapshot must park the manual-refetch flag and
+        // wake the worker instead of running the direct subprocess
+        // read inline, so a wedged snapshot build can never stall
+        // keys, resize or redraw. This path takes no snapshot
+        // program, so an inline poll is impossible by construction;
+        // the test pins the park-and-wake contract and the untouched
+        // snapshot.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_then_snapshot(built, built, built, 1);
+        let client = Client::loopback(&addr).unwrap();
+        let mut app = App {
+            footer: Some(Footer::ApiMismatch {
+                line: words::api_mismatch_line(
+                    constants::BUILT_API_VERSION,
+                    constants::BUILT_API_VERSION + 1,
+                ),
+            }),
+            server_addr: client.addr().to_string(),
+            poll_s: constants::POLL_S_DEFAULT,
+            ..Default::default()
+        };
+        let refused = Arc::new(AtomicBool::new(true));
+        let refetch = Arc::new(AtomicBool::new(false));
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let quit = recheck_version(&client, &mut app, &refused, &refetch, &wake_tx);
+        assert_eq!(quit, None, "a cleared refusal never quits");
+        assert!(
+            refetch.load(Ordering::SeqCst),
+            "the snapshot request parks for the worker"
+        );
+        assert!(
+            wake_rx.try_recv().is_ok(),
+            "the worker wakes at once instead of waiting out the interval"
+        );
+        assert!(
+            app.snapshot.is_none(),
+            "no inline poll runs on the event thread"
+        );
+        assert!(
+            !refused.load(Ordering::SeqCst),
+            "the cleared refusal mirrors out to the worker"
+        );
+        handle.join().unwrap();
     }
 
     #[test]
