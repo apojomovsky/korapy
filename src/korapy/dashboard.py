@@ -145,6 +145,22 @@ def _classify_command(name):
 #: `make -j 4 check` reads `check`, never `4`.
 _MAKE_SKIP_NEXT = frozenset({"-C", "-f", "-j", "-l", "-O", "-W"})
 
+#: `make` long options that swallow the next argument, mirroring
+#: `_MAKE_SKIP_NEXT`: only these skip, so argument-less flags like
+#: `--silent` never consume the target.
+_MAKE_SKIP_NEXT_LONG = frozenset(
+    {
+        "--directory",
+        "--file",
+        "--jobs",
+        "--load-average",
+        "--max-load",
+        "--output-sync",
+        "--include-dir",
+        "--jobserver-auth",
+    }
+)
+
 
 def _make_target(tokens):
     """The `make` target a humanized phrase names, or None (pure).
@@ -169,6 +185,9 @@ def _make_target(tokens):
         if token in _MAKE_SKIP_NEXT:
             skip_next = True
             continue
+        if token in _MAKE_SKIP_NEXT_LONG:
+            skip_next = True
+            continue
         if token.startswith("-") or "=" in token or token.isdigit():
             continue
         base = token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
@@ -187,8 +206,6 @@ def human_command(command):
     anything else reads `running a command`, each with the command's
     age. An unreadable age reads no command: busyness needs proof.
     """
-    from korapy import needsyou
-
     if not isinstance(command, dict):
         return None
     name = command.get("name")
@@ -197,7 +214,9 @@ def human_command(command):
     if kind is None or not _usable_number(age):
         return None
     assert isinstance(name, str)
-    span = needsyou.format_span(age)
+    span = needsyou_format_span(age)
+    if span is None:
+        return None
     if kind == "docker":
         return f"container build or test, {span}"
     if kind == "checks":
