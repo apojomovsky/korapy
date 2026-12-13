@@ -1791,7 +1791,7 @@ pub fn refusal_for(app: &App) -> Option<(popup::AnswerRefusal, String)> {
             // A failed direct read names what failed, never a
             // server: the fleet path holds no server to be down.
             Some(Footer::DirectError { detail, .. }) => {
-                words::answer_refused_direct(detail, *age_s)
+                words::answer_refused_direct(&crate::render::clean(detail), *age_s)
             }
             _ => words::answer_refused_down(*age_s),
         },
@@ -8206,6 +8206,26 @@ mod tests {
                 "http://127.0.0.1:8420/#/t/repo-a/38".to_string()
             )],
             "`y` copies on a failure screen exactly like on a live one"
+        );
+    }
+
+    #[test]
+    fn a_direct_refusal_masks_a_pasted_credential() {
+        // The refusal sentence and the popup toast share one
+        // builder: a provider credential in the failure detail
+        // masks to the marker there exactly like on the title and
+        // footer lines. The token stays built, never literal.
+        let leaked = [["gh", "p_"].join(""), "abcDEF1234567890".to_string()].join("");
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.footer = Some(Footer::DirectError {
+            detail: format!("exit 3: {leaked}"),
+            age_s: 40,
+        });
+        let (_, sentence) = refusal_for(&app).expect("a failed direct read refuses answers");
+        assert!(
+            sentence.contains("[redacted]") && !sentence.contains("abcDEF1234567890"),
+            "the refusal masks the credential, got {sentence:?}"
         );
     }
 
