@@ -319,7 +319,9 @@ Launch is one worker, one branch, one pull request:
   lowest member number, deterministically. When a re-scope keeps the
   existing branch after the lead leaves, the creation-time name
   persists and ownership passes to the new lowest member without a
-  rename. The worktree is created for the
+  rename: the loop carries the existing branch forward instead of
+  re-deriving it from the new lead's number, and any `_check_branch`
+  carve-out for that handoff belongs to step 2. The worktree is created for the
   lead; every member keeps its own scratch dir
   (`paths.ticket_scratch_dir` stays the one resolver) and the brief
   names each one.
@@ -333,7 +335,8 @@ Launch is one worker, one branch, one pull request:
   shared diff to the remaining members through send-back findings:
   revert the leaving member's hunks and stay on the existing branch
   (the name persists and the reapplied lead rule passes ownership to
-  the new lowest member), or move the rest to a fresh
+  the new lowest member; the loop carries the branch forward per the
+  rule above, never re-derived), or move the rest to a fresh
   branch when the hunks no longer separate cleanly (the remaining
   members reapply the lowest-number lead rule, so the new lowest
   member owns the fresh branch). The loop never
@@ -372,7 +375,8 @@ the rest only after the worker re-scopes the shared diff to the
 remaining members through send-back findings: revert the split-out
 member's hunks and stay on the existing branch (the name persists
 and the reapplied lead rule passes ownership to the new lowest
-member), or move the rest to a fresh branch when the hunks no
+member; the loop carries the branch forward per the section 3 rule,
+never re-derived), or move the rest to a fresh branch when the hunks no
 longer separate cleanly (the remaining members reapply the
 lowest-number lead rule, so the new lowest member owns the fresh
 branch), and re-render the body to name only the
