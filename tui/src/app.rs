@@ -3934,11 +3934,13 @@ impl App {
             self.footer = Some(Footer::DirectError { detail, age_s: 0 });
             return;
         }
-        // A wrong token or a schema warning keeps its own sentence:
-        // a later failed poll must not flip it back.
+        // A wrong token, a schema warning, or an API refusal keeps
+        // its own sentence: a later failed poll must not flip it back.
         let sticky = matches!(
             self.footer,
-            Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
+            Some(Footer::WrongToken)
+                | Some(Footer::SchemaWarning { .. })
+                | Some(Footer::ApiMismatch { .. })
         );
         if !sticky {
             let age_s = self.footer_age().unwrap_or(0);
@@ -8226,6 +8228,45 @@ mod tests {
         assert!(
             sentence.contains("[redacted]") && !sentence.contains("abcDEF1234567890"),
             "the refusal masks the credential, got {sentence:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_direct_poll_keeps_the_api_refusal_footer() {
+        // The refusal names the API-fed panes, not the fleet: one
+        // transient direct failure must not replace it with the
+        // direct-error sentence. The miss streak still advances so
+        // the retry countdown re-arms.
+        use crate::client::{ClientError, SnapshotFetch};
+        let mut app = App::default();
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.poll_s = 5;
+        app.snapshot = Some(Snapshot::default());
+        app.footer = Some(Footer::ApiMismatch {
+            line: "API v99 refused.".to_string(),
+        });
+        app.note_fetch(Err(ClientError::Direct(
+            "korapy not found on PATH".to_string(),
+        )));
+        assert!(
+            matches!(app.footer, Some(Footer::ApiMismatch { .. })),
+            "the refusal survives a failed direct poll, got {:?}",
+            app.footer
+        );
+        assert_eq!(app.missed, 1, "the miss streak still advances");
+        assert!(
+            app.snapshot.is_some(),
+            "a failed poll keeps the last good data"
+        );
+        app.note_fetch(Ok(SnapshotFetch::Fresh {
+            snapshot: Box::new(Snapshot::default()),
+            etag: None,
+            read_s: 0,
+        }));
+        assert!(
+            matches!(app.footer, Some(Footer::ApiMismatch { .. })),
+            "a good direct poll keeps the refusal too, got {:?}",
+            app.footer
         );
     }
 
