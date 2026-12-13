@@ -1521,6 +1521,29 @@ class DoingTiers(unittest.TestCase):
                 phrase = dashboard.human_command({"name": raw, "age_s": 840})
                 self.assertEqual(phrase, "running make check, 14 min")
 
+    def test_negative_command_age_reads_no_command(self):
+        self.assertIsNone(dashboard.human_command({"name": "make check", "age_s": -5}))
+        got = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "make check", "age_s": -5},
+        )
+        self.assertEqual(got["doing"], "unknown")
+        self.assertEqual(got["doing_source"], "unknown")
+
+    def test_make_long_option_value_never_reads_as_target(self):
+        self.assertEqual(dashboard._make_target("make --directory subdir check".split()), "check")
+        phrase = dashboard.human_command({"name": "make --directory subdir check", "age_s": 840})
+        self.assertEqual(phrase, "running make check, 14 min")
+
+    def test_make_long_flag_without_value_keeps_the_target(self):
+        self.assertEqual(dashboard._make_target("make --silent check".split()), "check")
+        self.assertEqual(
+            dashboard._make_target("make --directory subdir --file path check".split()),
+            "check",
+        )
+
     def test_non_finite_ages_and_bounds_read_unusable(self):
         for bad in (float("inf"), float("nan")):
             with self.subTest(bad=bad):
