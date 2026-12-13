@@ -147,17 +147,29 @@ _MAKE_SKIP_NEXT = frozenset({"-C", "-f", "-j", "-l", "-O", "-W"})
 
 #: `make` long options that swallow the next argument, mirroring
 #: `_MAKE_SKIP_NEXT`: only these skip, so argument-less flags like
-#: `--silent` never consume the target.
+#: `--silent` never consume the target. A bare `--output-sync`,
+#: `--jobs` or `--load-average` takes no value, so the next token
+#: still skips and a real target degrades to `running make`: the
+#: skip set favors hiding an option value over naming a target,
+#: matching the short flags (`-j`, `-O`).
 _MAKE_SKIP_NEXT_LONG = frozenset(
     {
         "--directory",
         "--file",
+        "--makefile",
         "--jobs",
         "--load-average",
         "--max-load",
         "--output-sync",
         "--include-dir",
         "--jobserver-auth",
+        "--jobserver-fds",
+        "--what-if",
+        "--new-file",
+        "--assume-new",
+        "--old-file",
+        "--assume-old",
+        "--eval",
     }
 )
 
@@ -211,7 +223,15 @@ def human_command(command):
     name = command.get("name")
     age = command.get("age_s")
     kind = _classify_command(name)
-    if kind is None or not _usable_number(age):
+    # `age < 0` alone misses `-0.0` (which equals `0`): the copysign
+    # read catches that last sub-second skew shape, while `+0.0`
+    # still reads as a just-started command.
+    if (
+        kind is None
+        or not _usable_number(age)
+        or age < 0
+        or (age == 0 and _math.copysign(1.0, age) < 0)
+    ):
         return None
     assert isinstance(name, str)
     span = needsyou_format_span(age)
