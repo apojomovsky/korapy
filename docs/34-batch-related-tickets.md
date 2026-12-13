@@ -315,8 +315,11 @@ Launch is one worker, one branch, one pull request:
   serialize across two workers.
 - One branch: the lead's. `worktrees.branch_for` ties a branch to one
   ticket number (`_check_branch` refuses any other), so a batch
-  branch is always one member's branch; the lead is the lowest
-  member number, deterministically. The worktree is created for the
+  branch is always created as one member's branch; the lead is the
+  lowest member number, deterministically. When a re-scope keeps the
+  existing branch after the lead leaves, the creation-time name
+  persists and ownership passes to the new lowest member without a
+  rename. The worktree is created for the
   lead; every member keeps its own scratch dir
   (`paths.ticket_scratch_dir` stays the one resolver) and the brief
   names each one.
@@ -328,7 +331,9 @@ Launch is one worker, one branch, one pull request:
 - A member that turns out blocked leaves the batch: its claim
   releases and the rest continue only after the worker re-scopes the
   shared diff to the remaining members through send-back findings:
-  revert the leaving member's hunks, or move the rest to a fresh
+  revert the leaving member's hunks and stay on the existing branch
+  (the name persists and the reapplied lead rule passes ownership to
+  the new lowest member), or move the rest to a fresh
   branch when the hunks no longer separate cleanly (the remaining
   members reapply the lowest-number lead rule, so the new lowest
   member owns the fresh branch). The loop never
@@ -365,7 +370,9 @@ that member's findings; when a member cannot land, the loop splits it
 out (its claim releases, its record stays non-approving) and merges
 the rest only after the worker re-scopes the shared diff to the
 remaining members through send-back findings: revert the split-out
-member's hunks, or move the rest to a fresh branch when the hunks no
+member's hunks and stay on the existing branch (the name persists
+and the reapplied lead rule passes ownership to the new lowest
+member), or move the rest to a fresh branch when the hunks no
 longer separate cleanly (the remaining members reapply the
 lowest-number lead rule, so the new lowest member owns the fresh
 branch), and re-render the body to name only the
