@@ -146,14 +146,11 @@ PROPOSED: one pure grouping per project, after eligibility and
 before gating, over the in-hand rows joined with their item bodies:
 
 ```python
-def batch_groups(rows, bodies, *, threshold, max_tickets, size_budget, live, states) -> tuple: ...
+def batch_groups(rows, bodies, *, threshold, max_tickets, size_budget, states) -> tuple: ...
 ```
 
-`live` is the `(repo, number)` pairs with a live unit, read off the
-same unit listing the drive liveness read uses (`production_orphan_inputs`,
-built from `units.list_units` plus `units.live_tickets`); `states` is the
-stored-states map `drive.blocked_refusal` reads (a missing map fails
-closed like that helper). The grouper threads both into `batchable`
+`states` is the stored-states map `drive.blocked_refusal` reads (a missing map fails
+closed like that helper). The grouper threads it into `batchable`
 below, so the predicate sees the same pass inputs as the gate.
 
 Rows group by tracker repo first (batches never cross repos), pairs
@@ -191,14 +188,15 @@ passes form the same batches from the same pool.
 
 A batch is 2 to `drive.batch.max_tickets` members (default 3) in one
 repo within the size budget. PROPOSED: one pure predicate beside the
-scorer, `batchable(row, *, live, states) -> bool`, refusing (it reads
+scorer, `batchable(row, *, states) -> bool`, refusing (it reads
 the `TicketRow`, which already carries the claim, pulls, state and
-ownership fields, plus the grouping-threaded `live` and `states`
+ownership fields, plus the grouping-threaded `states`
 above; grouping checks it on each row before scoring that row's view):
 
-- rows with a non-empty `agent` claim or a live unit (`(repo, number)`
-  in `live`): never contains a claimed or running ticket, like the
-  gate's claim routing;
+- rows with a non-empty `agent` claim: never contains a claimed or
+  running ticket, like the gate's claim routing (a running worker
+  always holds a claim, and a lingering claim after a crash still
+  refuses, so no unit listing is needed);
 - rows with an open linked pull: the pull carries the ticket, the
   same refusal as the gate's fresh-start check;
 - rows closed, withdrawn (`eligibility.merged_pull` non-None) or
@@ -219,7 +217,7 @@ above; grouping checks it on each row before scoring that row's view):
   request.
 
 A batch is dropped when any member stops being batchable: the next
-pass re-groups from live rows, so a claim, a close, a new label or a
+pass re-groups from the current rows, so a claim, a close, a new label or a
 fresh linked pull dissolves the batch with a journal line and each
 member continues alone. A withdrawn or blocked member dissolves it
 at once. Transient gate skips (load, quota, branch-green) only delay
@@ -330,7 +328,9 @@ Launch is one worker, one branch, one pull request:
   releases and the rest continue only after the worker re-scopes the
   shared diff to the remaining members through send-back findings
   (revert the leaving member's hunks, or move the rest to a fresh
-  branch when the hunks no longer separate cleanly). The loop never
+  branch when the hunks no longer separate cleanly). The remaining
+  members reapply the lowest-number lead rule, so the new lowest
+  member owns the fresh branch. The loop never
   edits the live worker's worktree itself (doc 28 section 2). Dropping
   a member is a deletion from the brief's per-member checklists
   (section 4 keeps them separate), but the diff and the body need the
@@ -365,7 +365,9 @@ out (its claim releases, its record stays non-approving) and merges
 the rest only after the worker re-scopes the shared diff to the
 remaining members through send-back findings: revert the split-out
 member's hunks, or move the rest to a fresh branch when the hunks no
-longer separate cleanly, and re-render the body to name only the
+longer separate cleanly (the remaining members reapply the
+lowest-number lead rule, so the new lowest member owns the fresh
+branch), and re-render the body to name only the
 remaining members. The loop never edits the live worker's worktree
 itself (doc 28 section 2). The re-scope
 commit resets per-member approval: approvals recorded before it do
@@ -419,8 +421,8 @@ The ticket's acceptance split, after approval:
    survey of current open bodies, with fixtures pinning each observed
    parent shape and a free-text mention the extractor must not
    match), different components, a stale ticket joining a new one, a
-   size over the cap, a forbidden label, a claimed member, a live-unit
-   member, a member that becomes blocked, a `touches:` file the
+   size over the cap, a forbidden label, a claimed member,
+   a member that becomes blocked, a `touches:` file the
    extractor scores plus
    a prose-path mention it must not score, and a body the joined view
    drops (score loses its file and parent signals). Zero GitHub
