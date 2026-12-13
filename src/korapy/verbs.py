@@ -1006,6 +1006,18 @@ VERBS: tuple[Verb, ...] = (
         "exit_codes": [0, 2, 3, 4],
     },
     {
+        "name": "serve install-unit",
+        "summary": "install and enable the user unit that keeps the dashboard API running",
+        "args": [],
+        "flags": ["--uninstall"],
+        "access": "write",
+        "supports_json": False,
+        "json_schema": None,
+        "no_json_reason": None,
+        "replays_inner": False,
+        "exit_codes": [0, 1, 3, 4],
+    },
+    {
         "name": "snapshot",
         "summary": (
             "one read-only view of the host: agents, agents_summary, quota, capacity, "

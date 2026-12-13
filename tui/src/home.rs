@@ -822,16 +822,16 @@ pub fn need_detail_lines(
 }
 
 fn focus_next(pane: Pane, peek_open: bool) -> Pane {
-    // Tab walks the drawn panes: Needs you, Running now, Limits,
+    // Tab walks the drawn panes: Running now, Needs you, Limits,
     // and the peek pane while it is open. Panes that draw no block
     // at the current size are skipped by `advance_focus`, so focus
     // always lands on a visible rule.
     match (pane, peek_open) {
-        (Pane::NeedsYou, _) => Pane::Agents,
-        (Pane::Agents, _) => Pane::Limits,
+        (Pane::Agents, _) => Pane::NeedsYou,
+        (Pane::NeedsYou, _) => Pane::Limits,
         (Pane::Limits, true) => Pane::Peek,
-        (Pane::Limits, false) => Pane::NeedsYou,
-        (Pane::Peek, _) => Pane::NeedsYou,
+        (Pane::Limits, false) => Pane::Agents,
+        (Pane::Peek, _) => Pane::Agents,
     }
 }
 
@@ -839,18 +839,19 @@ fn focus_prev(pane: Pane, peek_open: bool) -> Pane {
     // Mirrors `focus_next`: the drawn panes only, the peek pane
     // while it is open.
     match (pane, peek_open) {
-        (Pane::NeedsYou, true) => Pane::Peek,
-        (Pane::NeedsYou, false) => Pane::Limits,
-        (Pane::Agents, _) => Pane::NeedsYou,
-        (Pane::Limits, _) => Pane::Agents,
+        (Pane::NeedsYou, _) => Pane::Agents,
+        (Pane::Limits, _) => Pane::NeedsYou,
+        (Pane::Agents, true) => Pane::Peek,
+        (Pane::Agents, false) => Pane::Limits,
         (Pane::Peek, _) => Pane::Limits,
     }
 }
 
-/// Whether the terminal width lays Running now and Limits side by
-/// side: the overlay tier, where the overlay re-windows the Limits
-/// side from the first hidden row. Below it the tables stack, at
-/// and above the wide width Peek joins below the pair.
+/// Whether the terminal width keeps the Limits overlay: the
+/// 80-to-119 tier, where a first Tab on the Limits pane re-windows
+/// the below-the-fold rows in place. Limits is its own full-width
+/// pane under Running now and Needs you at every width; the overlay
+/// only changes how its hidden rows read on this tier.
 fn overlay_width(width: usize) -> bool {
     width >= 80 && !crate::ledger::wide_columns(width)
 }
@@ -990,7 +991,7 @@ pub fn ensure_focus_visible(
     peek: &[Vec<CellSeg>],
     coloured: bool,
 ) {
-    // The overlay lives only on the side-by-side tier: a resize
+    // The overlay lives only on the 80-to-119 tier: a resize
     // off it closes the overlay before the focus probe runs.
     if state.limits_overlay && !overlay_width(state.view_width) {
         state.limits_overlay = false;
@@ -2171,50 +2172,6 @@ fn fit_limit_row(
     }
 }
 
-/// Split a pair-joined border line into its halves: the left half
-/// keeps the shared junction column, and the right half starts
-/// with it, so the halves join back to the line through
-/// [`crate::table::pair_row`] (which drops the right half's
-/// first column onto the shared junction). Widths count display
-/// columns, so a wide label never moves the junction.
-fn split_pair(line: &str, left_outer: usize) -> (String, String) {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-    if UnicodeWidthStr::width(line) <= left_outer {
-        return (line.to_string(), String::new());
-    }
-    let mut left = String::new();
-    let mut taken = 0usize;
-    let mut chars = line.chars().peekable();
-    while let Some(&ch) = chars.peek() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if taken + w > left_outer {
-            break;
-        }
-        left.push(ch);
-        taken += w;
-        chars.next();
-    }
-    let rest: String = chars.collect();
-    // The junction column belongs to both halves: the left half
-    // ends with it and the right half starts with it. The draw
-    // path drops the right half's first column onto the junction
-    // and the flatten path joins on it, so both read one line.
-    let right = if taken == left_outer {
-        match left.chars().next_back() {
-            Some(junction) => {
-                let mut joined = String::new();
-                joined.push(junction);
-                joined.push_str(&rest);
-                joined
-            }
-            None => rest,
-        }
-    } else {
-        rest
-    };
-    (left, right)
-}
-
 /// Assemble one full-width table: top border, header, underline, body
 /// rows, the detail line and the bottom border. A table sharing its
 /// bottom row with the table below omits its own bottom border: the
@@ -2345,334 +2302,6 @@ fn assemble_table(
     lines
 }
 
-/// Assemble the pair: the shared top border, the joined header, the
-/// per-side underline, the joined body rows, the detail line and the
-/// shared bottom border. Shorter sides pad with blank halves, so
-/// every joined line is exactly `left + right - 1` columns. A pair
-/// sharing its bottom row with the peek pane below omits its own
-/// bottom border: peek opens with its attached top border on that
-/// row instead.
-#[allow(clippy::too_many_arguments)]
-fn assemble_pair(
-    left_title: &str,
-    left_widths: &[usize],
-    left_header: &str,
-    left_heavy: bool,
-    left_hot: bool,
-    left_rows: Vec<FittedRow>,
-    left_selected: Option<usize>,
-    left_detail: Option<FittedRow>,
-    left_labels: &[String],
-    right_title: &str,
-    right_widths: &[usize],
-    right_header: &str,
-    right_heavy: bool,
-    right_hot: bool,
-    right_rows: Vec<FittedRow>,
-    right_selected: Option<usize>,
-    right_detail: Option<FittedRow>,
-    right_labels: &[String],
-    left_outer: usize,
-    attached_top: bool,
-    omit_bottom: bool,
-    ascii: bool,
-) -> Vec<BodyLine> {
-    use crate::table::{pair_bottom, pair_top, pair_underline};
-    let mut lines = Vec::new();
-    let halves = |text: String,
-                  tone: Tone,
-                  spans: Vec<ToneSpan>,
-                  role: LineRole,
-                  hot: bool,
-                  selected: bool,
-                  dim: bool,
-                  table: TableTag| {
-        BodyHalf {
-            text,
-            tone,
-            spans,
-            role,
-            hot,
-            selected,
-            dim,
-            table,
-        }
-    };
-    let no_spans = Vec::new;
-    // The shared top border, split on the junction column. Detached
-    // when no table draws above: the pair opens the screen with its
-    // own corners instead of hanging a junction under nothing. Each
-    // side draws its own heaviness.
-    let (top, top_marks) = pair_top(
-        left_title,
-        left_widths,
-        right_title,
-        right_widths,
-        attached_top,
-        left_hot,
-        right_hot,
-        ascii,
-    );
-    let (top_left, top_right) = split_pair(&top, left_outer);
-    let (top_marks_left, top_marks_right) = split_spans(&top_marks, left_outer);
-    lines.push(BodyLine {
-        halves: vec![
-            halves(
-                top_left,
-                if left_hot { Tone::Accent } else { Tone::Border },
-                title_spans(top_marks_left, left_hot),
-                LineRole::Title,
-                left_hot,
-                false,
-                false,
-                TableTag::Agents,
-            ),
-            halves(
-                top_right,
-                if right_hot {
-                    Tone::Accent
-                } else {
-                    Tone::Border
-                },
-                title_spans(top_marks_right, right_hot),
-                LineRole::Title,
-                right_hot,
-                false,
-                false,
-                TableTag::Limits,
-            ),
-        ],
-        left_width: left_outer,
-    });
-    // The joined header row: header rows read text bold.
-    lines.push(BodyLine::pair(
-        halves(
-            left_header.to_string(),
-            Tone::Text,
-            no_spans(),
-            LineRole::Header,
-            left_hot,
-            false,
-            false,
-            TableTag::Agents,
-        ),
-        halves(
-            right_header.to_string(),
-            Tone::Text,
-            no_spans(),
-            LineRole::Header,
-            right_hot,
-            false,
-            false,
-            TableTag::Limits,
-        ),
-        left_outer,
-    ));
-    // The per-side underline, split on the junction column.
-    let rule = pair_underline(left_widths, right_widths, left_heavy, right_heavy, ascii);
-    let (rule_left, rule_right) = split_pair(&rule, left_outer);
-    lines.push(BodyLine {
-        halves: vec![
-            halves(
-                rule_left,
-                if left_heavy {
-                    Tone::Accent
-                } else {
-                    Tone::Border
-                },
-                no_spans(),
-                LineRole::Rule,
-                left_hot,
-                false,
-                false,
-                TableTag::Agents,
-            ),
-            halves(
-                rule_right,
-                if right_heavy {
-                    Tone::Accent
-                } else {
-                    Tone::Border
-                },
-                no_spans(),
-                LineRole::Rule,
-                right_hot,
-                false,
-                false,
-                TableTag::Limits,
-            ),
-        ],
-        left_width: left_outer,
-    });
-    // The joined body rows, padded with blank halves.
-    let blank_left = blank_row(left_widths, ascii);
-    let blank_right = blank_row(right_widths, ascii);
-    let blank_row = || FittedRow {
-        text: String::new(),
-        tone: Tone::Text,
-        spans: Vec::new(),
-        dim: false,
-    };
-    let height = left_rows.len().max(right_rows.len());
-    for index in 0..height {
-        let row = left_rows.get(index).cloned().unwrap_or_else(|| FittedRow {
-            text: blank_left.clone(),
-            ..blank_row()
-        });
-        let left = halves(
-            row.text,
-            row.tone,
-            row.spans,
-            LineRole::Row,
-            left_hot,
-            left_selected == Some(index),
-            row.dim,
-            TableTag::Agents,
-        );
-        let row = right_rows.get(index).cloned().unwrap_or_else(|| FittedRow {
-            text: blank_right.clone(),
-            ..blank_row()
-        });
-        let right = halves(
-            row.text,
-            row.tone,
-            row.spans,
-            LineRole::Row,
-            right_hot,
-            right_selected == Some(index),
-            row.dim,
-            TableTag::Limits,
-        );
-        lines.push(BodyLine::pair(left, right, left_outer));
-    }
-    // The detail line on the focused side, blank on the other.
-    match (left_detail, right_detail) {
-        (Some(detail), None) => lines.push(BodyLine::pair(
-            halves(
-                detail.text,
-                detail.tone,
-                detail.spans,
-                LineRole::Detail,
-                left_hot,
-                false,
-                detail.dim,
-                TableTag::Agents,
-            ),
-            halves(
-                blank_right.clone(),
-                Tone::Text,
-                no_spans(),
-                LineRole::Row,
-                right_hot,
-                false,
-                false,
-                TableTag::Limits,
-            ),
-            left_outer,
-        )),
-        (None, Some(detail)) => lines.push(BodyLine::pair(
-            halves(
-                blank_left.clone(),
-                Tone::Text,
-                no_spans(),
-                LineRole::Row,
-                left_hot,
-                false,
-                false,
-                TableTag::Agents,
-            ),
-            halves(
-                detail.text,
-                detail.tone,
-                detail.spans,
-                LineRole::Detail,
-                right_hot,
-                false,
-                detail.dim,
-                TableTag::Limits,
-            ),
-            left_outer,
-        )),
-        _ => {}
-    }
-    // The shared bottom border, split on the junction column. A
-    // pair sharing its bottom row with peek omits it: peek opens
-    // with its attached top border on that row instead. Each side
-    // draws its own heaviness; labels read text.
-    if !omit_bottom {
-        let (bottom, bottom_marks) = pair_bottom(
-            &left_labels.iter().map(String::as_str).collect::<Vec<_>>(),
-            left_widths,
-            &right_labels.iter().map(String::as_str).collect::<Vec<_>>(),
-            right_widths,
-            left_hot,
-            right_hot,
-            ascii,
-        );
-        let (bottom_left, bottom_right) = split_pair(&bottom, left_outer);
-        let (bottom_marks_left, bottom_marks_right) = split_spans(&bottom_marks, left_outer);
-        lines.push(BodyLine {
-            halves: vec![
-                halves(
-                    bottom_left,
-                    if left_hot { Tone::Accent } else { Tone::Border },
-                    title_spans(bottom_marks_left, false),
-                    LineRole::Border,
-                    left_hot,
-                    false,
-                    false,
-                    TableTag::Agents,
-                ),
-                halves(
-                    bottom_right,
-                    if right_hot {
-                        Tone::Accent
-                    } else {
-                        Tone::Border
-                    },
-                    title_spans(bottom_marks_right, false),
-                    LineRole::Border,
-                    right_hot,
-                    false,
-                    false,
-                    TableTag::Limits,
-                ),
-            ],
-            left_width: left_outer,
-        });
-    }
-    lines
-}
-
-/// Split tone marks with a pair-joined line into each half's text
-/// coordinates: the left half keeps the shared junction column and
-/// the right half starts with it (the draw path drops it before
-/// painting and shifts the spans past it). Marks outside a half
-/// clip away; titles never reach the junction, so the clip only
-/// guards.
-/// The split title marks: the left and right halves' own ranges.
-type SplitMarks = (Vec<(usize, usize)>, Vec<(usize, usize)>);
-
-fn split_spans(marks: &[(usize, usize)], left_outer: usize) -> SplitMarks {
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    for &(start, end) in marks {
-        if start < left_outer && end > 0 {
-            let span = (start, end.min(left_outer));
-            if span.0 < span.1 {
-                left.push(span);
-            }
-        }
-        if end > left_outer - 1 {
-            let span = (start.saturating_sub(left_outer - 1), end - (left_outer - 1));
-            if span.0 < span.1 {
-                right.push(span);
-            }
-        }
-    }
-    (left, right)
-}
-
 /// One title span per mark in the half's tone.
 fn title_spans(marks: Vec<(usize, usize)>, hot: bool) -> Vec<ToneSpan> {
     let tone = if hot { Tone::Accent } else { Tone::Text };
@@ -2704,15 +2333,6 @@ fn follow_suffix_cols(line: &str) -> Option<(usize, usize, Tone)> {
     None
 }
 
-/// One blank body half: empty cells with both edges, for padding the
-/// shorter pair side.
-fn blank_row(widths: &[usize], ascii: bool) -> String {
-    let cells: Vec<String> = widths.iter().map(|_| String::new()).collect();
-    let refs: Vec<&str> = cells.iter().map(String::as_str).collect();
-    let aligns = vec![Align::Left; widths.len()];
-    let cuts = vec![Cut::Right; widths.len()];
-    crate::table::body_row(&refs, widths, &aligns, &cuts, ascii)
-}
 /// One header line: the title, verdict, chips, pipeline strip or
 /// data-problem text with the tone the draw path paints, whether it
 /// reads bold, and the tone spans its words carry (the verdict mark,
@@ -2791,14 +2411,12 @@ impl HomeFrame {
         self.table_texts(TableTag::Needs)
     }
 
-    /// The Running-now table texts in draw order (left halves of
-    /// pair-joined lines).
+    /// The Running-now table texts in draw order.
     pub fn agents_block(&self) -> Vec<String> {
         self.table_halves(TableTag::Agents, true)
     }
 
-    /// The Limits table texts in draw order (right halves of
-    /// pair-joined lines).
+    /// The Limits table texts in draw order.
     pub fn limits_block(&self) -> Vec<String> {
         self.table_halves(TableTag::Limits, false)
     }
@@ -2883,14 +2501,14 @@ pub(crate) fn focus_rule(width: usize, ascii: bool) -> String {
 }
 
 /// Lay out the Home screen at a size. Panes share the rows between
-/// the fixed header and the fixed hint bar: the Needs-you table on
-/// top, Running now and Limits sharing one border row below it (side
-/// by side from 80 columns up, stacked below that), and the peek pane
-/// below the pair at 120 columns and up. Content rows window into
-/// their caps with the cursor kept visible; the fixed detail line
-/// rides with the focused table's cap, and the bottom borders name
-/// the fold and the scroll counts. Below 60 columns the panes keep
-/// their narrow rows (the narrow-width ticket owns those tiers).
+/// the fixed header and the fixed hint bar: Running now on top,
+/// Needs you second, Limits third under both (each its own
+/// full-width pane), and the peek pane below the three at 120
+/// columns and up. Content rows window into their caps with the
+/// cursor kept visible; the fixed detail line rides with the
+/// focused table's cap, and the bottom borders name the fold and
+/// the scroll counts. Below 60 columns the panes keep their narrow
+/// rows (the narrow-width ticket owns those tiers).
 #[allow(clippy::too_many_arguments)]
 /// Whether colour-gated marks may read (the `★` recommended
 /// marker): true at every depth but `NO_COLOR`, derived from the
@@ -3024,13 +2642,12 @@ pub fn home_frame_with_scroll(
     );
     frame
 }
-/// The ledger Home: the Needs-you table on top, Running now and
-/// Limits sharing one border row below it (side by side from 80
-/// columns up, stacked below that), and the peek pane below the pair
-/// at 120 columns and up. Content rows window into their caps with
-/// the cursor kept visible; the fixed detail line rides with the
-/// focused table's cap, and the bottom borders name the fold and the
-/// scroll counts.
+/// The ledger Home: Running now on top, Needs you second, Limits
+/// third under both, each its own full-width pane at every width,
+/// and the peek pane below the three at 120 columns and up.
+/// Content rows window into their caps with the cursor kept visible;
+/// the fixed detail line rides with the focused table's cap, and
+/// the bottom borders name the fold and the scroll counts.
 #[allow(clippy::too_many_arguments)]
 fn ledger_frame(
     frame: &mut HomeFrame,
@@ -3050,14 +2667,29 @@ fn ledger_frame(
     let now = snapshot
         .and_then(|doc| doc.fleet_header.as_ref())
         .and_then(|header| header.now);
-    let side = width >= 80;
     let focused = state.focus;
     let body = (height as usize).saturating_sub(frame.header.len() + 1);
 
     // --- Needs content (unwindowed) ---
     let (need_rows, cursor, detail_text, ref_full) =
         needs_content(snapshot, state, now, ascii, wide, coloured);
-    let spec_n = crate::ledger::needs_spec(width);
+    // The longest ref across the Needs-you items, so the REF
+    // column fits the snapshot's longest ref (capped by width,
+    // marked when cut).
+    let needs_longest = snapshot
+        .map(|doc| {
+            needs_items(doc)
+                .iter()
+                .map(|item| {
+                    crate::table::display_width(&crate::render::clean(
+                        item.ref_.as_deref().unwrap_or(""),
+                    ))
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let spec_n = crate::ledger::needs_spec(width, needs_longest);
     let need_fitted: Vec<FittedRow> = need_rows
         .iter()
         .map(|row| {
@@ -3171,9 +2803,20 @@ fn ledger_frame(
     let d_n = usize::from(detail_n.is_some());
 
     // --- Running content (unwindowed, folded) ---
-    let pair_left = (width * 11) / 20;
-    let run_outer = if side { pair_left } else { width };
-    let spec_r = crate::ledger::running_spec(run_outer, wide);
+    // The longest ref across the Running-now rows, so the REF
+    // column fits the snapshot's longest ref (capped by width,
+    // marked when cut). Running now is its own full-width pane
+    // above Needs you.
+    let running_longest = snapshot
+        .map(|doc| {
+            agent_rows(doc, state.fold_ended)
+                .iter()
+                .map(|row| crate::table::display_width(&crate::render::clean(&ticket_ref(row))))
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let spec_r = crate::ledger::running_spec(width, wide, running_longest);
     let (run_rows, run_selected) =
         running_content(snapshot, state.fold_ended, selected, now, ascii, wide);
     let run_fitted: Vec<FittedRow> = run_rows
@@ -3186,7 +2829,7 @@ fn ledger_frame(
                 )];
                 let (text, spans) = crate::table::body_row_spans(
                     std::slice::from_ref(&cell),
-                    &[run_outer.saturating_sub(4)],
+                    &[width.saturating_sub(4)],
                     &[Align::Left],
                     &[Cut::Right],
                     ascii,
@@ -3244,14 +2887,15 @@ fn ledger_frame(
     };
 
     // --- Limits content (unwindowed) ---
-    let lim_outer = if side { width - pair_left + 1 } else { width };
-    let spec_l = crate::ledger::limits_spec(lim_outer, wide);
+    // Limits is its own full-width pane under Running now and
+    // Needs you at every width.
+    let spec_l = crate::ledger::limits_spec(width, wide);
     let lim_unfitted: Vec<crate::limits::LimitRow> = snapshot
         .map(|doc| crate::limits::table_rows(doc, ascii, wide))
         .unwrap_or_default();
     let lim_fitted: Vec<FittedRow> = lim_unfitted
         .iter()
-        .map(|row| fit_limit_row(row, &spec_l, wide, lim_outer, ascii))
+        .map(|row| fit_limit_row(row, &spec_l, wide, width, ascii))
         .collect();
     let detail_l: Option<FittedRow> = if focused == Pane::Limits {
         snapshot
@@ -3263,7 +2907,7 @@ fn ledger_frame(
                         sentences.join("  "),
                         Tone::Dim,
                     )]],
-                    &[lim_outer.saturating_sub(4)],
+                    &[width.saturating_sub(4)],
                     &[Align::Left],
                     &[Cut::Right],
                     ascii,
@@ -3320,165 +2964,133 @@ fn ledger_frame(
     frame.peek_heavy = focused == Pane::Peek && peek_drawn;
 
     // --- Sizing cascade: the focused table first, then visual order ---
+    // Ticket 2168: Running now draws first, Needs you second,
+    // Limits third under both, each its own full-width pane at
+    // every width; Peek draws below the three at 120 columns and
+    // up. Running now and Needs you always keep a body floor of
+    // rows; unfocused Limits collapses first, and shrinking room
+    // comes out of Peek (and the empty space) first, never below
+    // a floor.
     let n_full = need_fitted.len();
     let r_full = run_fitted.len();
     let l_full = lim_fitted.len();
     let k_full = peek_rows.len();
     // Allocation order: the focused table first, then visual order.
-    // 0 = needs, 1 = pair (or running when stacked), 2 = peek (or
-    // limits when stacked).
+    // 0 = running, 1 = needs, 2 = limits, 3 = peek.
     let focused_index = match focused {
-        Pane::NeedsYou => 0,
-        Pane::Agents | Pane::Limits => 1,
-        Pane::Peek => 2,
+        Pane::Agents => 0,
+        Pane::NeedsYou => 1,
+        Pane::Limits => 2,
+        Pane::Peek => 3,
     };
-    if side {
-        // 0 = needs, 1 = pair, 2 = peek.
-        let d_pair = if focused == Pane::Limits { d_p } else { 0 };
-        // Every list keeps a body floor of rows: four at the wide
-        // width, three below it. The floor rides beside the detail
-        // row, so the focused table keeps its detail line without
-        // dropping a body row. Unfocused tables claim their floors
-        // before any wants grow, so shrinking room comes out of
-        // Peek (and the empty space) first, never below its minimum.
-        let body_floor = if wide { 4usize } else { 3usize };
-        let wants = [
-            (n_full + d_n, body_floor + d_n, 4usize),
-            (r_full.max(l_full) + d_pair, body_floor + d_pair, 4usize),
-            (
-                k_full,
-                if focused == Pane::Peek && peek_drawn {
-                    1
-                } else {
-                    0
-                },
-                if peek_drawn { 3 } else { 0 },
-            ),
-        ];
-        // Focused table first.
-        let mut alloc_order = vec![focused_index.min(2)];
-        for index in 0..3 {
-            if index != alloc_order[0] {
-                alloc_order.push(index);
-            }
-        }
-        let ordered: Vec<(usize, usize, usize)> = alloc_order.iter().map(|&i| wants[i]).collect();
-        let (caps, takes) = share(body, &ordered);
-        let mut cap_of = [0usize; 3];
-        let mut take_of = [0usize; 3];
-        for (pos, &index) in alloc_order.iter().enumerate() {
-            cap_of[index] = caps[pos];
-            take_of[index] = takes[pos];
-        }
-        let (n_cap, p_cap, k_cap) = (cap_of[0], cap_of[1], cap_of[2]);
-        // The Limits overlay keeps the side-by-side pair (Running
-        // now stays drawn) and re-windows the Limits side from the
-        // first hidden row, with the Esc hint on its border: the
-        // below-the-fold rows read in place with j/k scroll.
-        assemble_pair_tables(
-            frame,
-            state,
-            ascii,
-            width,
-            pair_left,
-            &spec_n,
-            need_fitted,
-            cursor,
-            detail_n,
-            d_n,
-            n_cap,
-            take_of[0],
-            &spec_r,
-            run_fitted,
-            run_selected,
-            fold_label,
-            hidden_ended,
-            &spec_l,
-            lim_fitted,
-            detail_l,
-            d_p,
-            p_cap,
-            take_of[1],
-            peek_drawn,
-            k_cap,
-            take_of[2],
-            &peek_rows,
-            peek_head,
-            peek_scroll,
-            peek_following,
-        );
+    // Ticket 2168: Running now and Needs you always keep a body
+    // floor of rows (four at the wide width, three from 80 columns
+    // up, two and one below 80 where the stacked tier fits all
+    // three panes like before). The focused Needs-you floor rides
+    // beside its detail line; below 80 the detail rides inside the
+    // cap instead, so the third pane keeps its chrome.
+    let (floor_r, floor_n) = if wide {
+        (4usize, 4usize + d_n)
+    } else if width >= 80 {
+        (3usize, 3usize + d_n)
     } else {
-        // Stacked: needs, running, limits; peek never draws below 120.
-        let wants = [
-            (n_full + d_n, 2usize, 4usize),
-            (r_full, 1usize, 4usize),
-            // The focused Limits table keeps a row for its detail
-            // line to name; unfocused it collapses first.
-            (
-                l_full + d_p,
-                if focused == Pane::Limits {
-                    1usize + d_p
-                } else {
-                    0usize
-                },
-                4usize,
-            ),
-        ];
-        let focus_pos = match focused {
-            Pane::NeedsYou => 0,
-            Pane::Agents => 1,
-            _ => 2,
-        };
-        let mut alloc_order = vec![focus_pos];
-        for index in 0..3 {
-            if index != alloc_order[0] {
-                alloc_order.push(index);
-            }
+        (1usize, 2usize)
+    };
+    let wants = [
+        (r_full, floor_r, 4usize),
+        (n_full + d_n, floor_n, 4usize),
+        (
+            l_full + d_p,
+            if focused == Pane::Limits {
+                1usize + d_p
+            } else {
+                0usize
+            },
+            4usize,
+        ),
+        (
+            k_full,
+            if focused == Pane::Peek && peek_drawn {
+                1
+            } else {
+                0
+            },
+            if peek_drawn { 3 } else { 0 },
+        ),
+    ];
+    let mut alloc_order = vec![focused_index.min(3)];
+    for index in 0..4 {
+        if index != alloc_order[0] {
+            alloc_order.push(index);
         }
-        let ordered: Vec<(usize, usize, usize)> = alloc_order.iter().map(|&i| wants[i]).collect();
-        let (caps, takes) = share(body, &ordered);
-        let mut cap_of = [0usize; 3];
-        let mut take_of = [0usize; 3];
-        for (pos, &index) in alloc_order.iter().enumerate() {
-            cap_of[index] = caps[pos];
-            take_of[index] = takes[pos];
-        }
-        assemble_stacked_tables(
-            frame,
-            state,
-            ascii,
-            &spec_n,
-            need_fitted,
-            cursor,
-            detail_n,
-            d_n,
-            cap_of[0],
-            take_of[0],
-            &spec_r,
-            run_fitted,
-            run_selected,
-            fold_label,
-            hidden_ended,
-            cap_of[1],
-            take_of[1],
-            &spec_l,
-            lim_fitted,
-            detail_l,
-            d_p,
-            cap_of[2],
-            take_of[2],
-        );
     }
+    let ordered: Vec<(usize, usize, usize)> = alloc_order.iter().map(|&i| wants[i]).collect();
+    let (caps, takes) = share(body, &ordered);
+    let mut cap_of = [0usize; 4];
+    let mut take_of = [0usize; 4];
+    for (pos, &index) in alloc_order.iter().enumerate() {
+        cap_of[index] = caps[pos];
+        take_of[index] = takes[pos];
+    }
+    // The Limits overlay re-windows the full-width Limits pane from
+    // the first hidden row on the 80-to-119 tier, with the Esc hint
+    // on its border: the below-the-fold rows read in place with
+    // j/k scroll.
+    assemble_home_tables(
+        frame,
+        state,
+        ascii,
+        width,
+        &spec_r,
+        run_fitted,
+        run_selected,
+        fold_label,
+        hidden_ended,
+        cap_of[0],
+        take_of[0],
+        &spec_n,
+        need_fitted,
+        cursor,
+        detail_n,
+        d_n,
+        cap_of[1],
+        take_of[1],
+        &spec_l,
+        lim_fitted,
+        detail_l,
+        d_p,
+        cap_of[2],
+        take_of[2],
+        peek_drawn,
+        cap_of[3],
+        take_of[3],
+        &peek_rows,
+        peek_head,
+        peek_scroll,
+        peek_following,
+    );
 }
 
-/// Assemble the side-by-side pair tables into the frame body.
+/// Assemble the three stacked Home tables into the frame body:
+/// Running now first, Needs you second, Limits third under both,
+/// each its own full-width pane at every width, with Peek below
+/// the three at the wide width. A hidden table draws nothing: its
+/// title stays empty so the focus probe skips it. A starved table
+/// draws its chrome only, with the scroll label naming the rows
+/// it could not show.
 #[allow(clippy::too_many_arguments)]
-fn assemble_pair_tables(
+fn assemble_home_tables(
     frame: &mut HomeFrame,
     state: &HomeState,
     ascii: bool,
     width: usize,
-    pair_left: usize,
+    spec_r: &crate::ledger::Spec,
+    run_fitted: Vec<FittedRow>,
+    run_selected: Option<usize>,
+    fold_label: String,
+    hidden_ended: usize,
+    r_cap: usize,
+    r_take: usize,
     spec_n: &crate::ledger::Spec,
     need_fitted: Vec<FittedRow>,
     cursor: usize,
@@ -3486,17 +3098,12 @@ fn assemble_pair_tables(
     d_n: usize,
     n_cap: usize,
     n_take: usize,
-    spec_r: &crate::ledger::Spec,
-    run_fitted: Vec<FittedRow>,
-    run_selected: Option<usize>,
-    fold_label: String,
-    hidden_ended: usize,
     spec_l: &crate::ledger::Spec,
     lim_fitted: Vec<FittedRow>,
     detail_l: Option<FittedRow>,
     d_p: usize,
-    p_cap: usize,
-    p_take: usize,
+    l_cap: usize,
+    l_take: usize,
     peek_drawn: bool,
     k_cap: usize,
     k_take: usize,
@@ -3507,370 +3114,10 @@ fn assemble_pair_tables(
 ) {
     use crate::table::header_row;
     let focused = state.focus;
-    // The freed row when a table shares its bottom row with the
-    // table below: the upper table already fits, so only the lower
-    // table can use it. The takes still sum inside the body, so no
-    // row is dropped and none overflows.
-    let mut pair_extra = 0usize;
-    // Needs table (full width). A hidden table draws nothing: its
-    // title stays empty so the focus probe skips it. A starved table
+    // Running now first. A hidden table draws nothing: its title
+    // stays empty so the focus probe skips it. A starved table
     // draws its chrome only, with the scroll label naming the rows
-    // it could not show. An empty bottom border is shared with the
-    // pair top below; a labeled one keeps its row and the pair opens
-    // detached, so the counts never lose their border.
-    let mut share_needs = false;
-    if n_take == 0 {
-        frame.needs_title.clear();
-        frame.needs_heavy = false;
-    } else {
-        let (need_rows, above_n, below_n) = window_capped(
-            &need_fitted,
-            (!need_fitted.is_empty()).then_some(cursor),
-            n_cap.saturating_sub(d_n),
-            1,
-        );
-        let need_selected = if focused == Pane::NeedsYou {
-            run_selected_index(&need_rows, &need_fitted, cursor)
-        } else {
-            None
-        };
-        let need_detail = if d_n > 0 && n_cap > 0 { detail_n } else { None };
-        let need_labels = vec![hidden_marker(above_n + below_n)];
-        share_needs = p_take > 0 && need_labels.iter().all(|label| label.is_empty());
-        if share_needs {
-            pair_extra = 1;
-        }
-        let need_header = header_row(
-            &spec_n.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
-            &spec_n.widths,
-            &spec_n.aligns,
-            ascii,
-        );
-        frame.body.extend(assemble_table(
-            &frame.needs_title,
-            &spec_n.widths,
-            need_header,
-            focused == Pane::NeedsYou,
-            focused == Pane::NeedsYou,
-            TableTag::Needs,
-            need_rows,
-            need_selected,
-            need_detail,
-            &need_labels,
-            share_needs,
-            ascii,
-        ));
-    }
-    // Pair content caps: both sides share the cap. A hidden pair
-    // draws nothing; a starved pair draws its chrome only, with the
-    // scroll labels naming the rows it could not show.
-    let mut peek_extra = 0usize;
-    let mut share_pair = false;
-    if p_take == 0 {
-        frame.agents_title.clear();
-        frame.agents_heavy = false;
-        frame.limits_title.clear();
-        frame.limits_heavy = false;
-    } else {
-        let rows_cap = p_cap
-            .saturating_sub(if focused == Pane::Limits && d_p > 0 {
-                1
-            } else {
-                0
-            })
-            .saturating_add(pair_extra);
-        let (run_rows, above_r, below_r) = window_capped(
-            &run_fitted,
-            run_selected.filter(|_| !run_fitted.is_empty()),
-            rows_cap,
-            1,
-        );
-        // The open Limits overlay shows exactly the hidden
-        // remainder: the cap is the pair rows beside the rows the
-        // closed pair already showed, and the window starts on the
-        // cursor row (the first hidden row at open, j/k from there
-        // without ever scrolling past it). The window helper ends
-        // its window on the cursor, so the call aims past it by the
-        // window size. Closed, the side windows from the top with
-        // the pair cap as before.
-        let open_first = state
-            .limits_open_first
-            .min(lim_fitted.len().saturating_sub(1));
-        let lim_cap = if state.limits_overlay && focused == Pane::Limits {
-            rows_cap.min(lim_fitted.len().saturating_sub(open_first))
-        } else {
-            rows_cap
-        };
-        let lim_cursor =
-            if state.limits_overlay && focused == Pane::Limits && !lim_fitted.is_empty() {
-                Some(
-                    (state.limits_cursor + lim_cap)
-                        .saturating_sub(1)
-                        .min(lim_fitted.len() - 1),
-                )
-            } else {
-                None
-            };
-        let (lim_rows, above_l, below_l) = window_capped(&lim_fitted, lim_cursor, lim_cap, 1);
-        let right_detail = if focused == Pane::Limits && p_cap > 0 {
-            detail_l
-        } else {
-            None
-        };
-        // An empty pair bottom border is shared with the peek top
-        // below; a labeled one keeps its row and peek opens
-        // detached, so the fold and hidden counts keep their border.
-        // The Running-now side reads its own marker: its footer
-        // names the folded rows too, while Limits keeps the
-        // directional counts.
-        share_pair = peek_drawn
-            && k_take > 0
-            && fold_label.is_empty()
-            && hidden_marker(above_r + below_r + hidden_ended).is_empty()
-            && scroll_label(above_l, below_l).is_empty();
-        if share_pair {
-            peek_extra = 1;
-        }
-        assemble_pair_sides(
-            frame,
-            state,
-            ascii,
-            pair_left,
-            share_needs,
-            spec_r,
-            run_fitted,
-            run_selected,
-            fold_label,
-            hidden_ended,
-            run_rows,
-            above_r,
-            below_r,
-            spec_l,
-            right_detail,
-            lim_rows,
-            above_l,
-            below_l,
-            share_pair,
-        );
-    }
-    // Peek pane below the pair. The rows arrive unscrolled (title
-    // plus the full body) with the offset alongside: the frame
-    // windows them to the rows left under the lists, where the
-    // visible height is known. The effective offset clamps into the
-    // visible window, so the end state fills the pane instead of
-    // leaving one tail line over blank rows; above plus drawn plus
-    // below still equals the whole document.
-    if peek_drawn && k_take > 0 {
-        let visible_k = k_cap.saturating_add(peek_extra);
-        frame.peek_visible = visible_k;
-        // The offset usually arrives window-clamped from the scroll
-        // keys, but a parked `G` tail request lands as past-the-end
-        // while its retarget fetch is in flight, and a shrunk
-        // document or a smaller pane overshoots too: the shared
-        // windowing clamps into the visible window here so the end
-        // state fills the pane instead of drawing no rows. Above
-        // plus drawn plus below still equals the whole document. A
-        // window opening on an entry separator yields to the next
-        // row, so the box keeps its one rule; a starved pane keeps
-        // its newest entry in the underline's place instead.
-        let window = crate::peek::window_body(
-            peek_scroll,
-            peek_rows.len(),
-            visible_k,
-            peek_head,
-            &|row| crate::peek::is_rule_row(&peek_rows[row]),
-            peek_following,
-        );
-        let (eff_scroll, end, below_k, skip_rule) =
-            (window.first, window.end, window.below, window.skip_rule);
-        let rows: Vec<Vec<CellSeg>> = peek_rows[eff_scroll..end].to_vec();
-        // `following` shows at the fresh top and with the tail
-        // visible: the rewrite applies only once the offset leaves
-        // the top, so a retarget fetch landing at zero reads
-        // following until the person scrolls. A held pane keeps its
-        // paused word anywhere (the helper rewrites only the
-        // following suffix).
-        if below_k != 0 && eff_scroll != 0 {
-            frame.peek_title = words::peek_scrolled_title(&frame.peek_title, eff_scroll);
-        }
-        let bottom_label = scroll_label(eff_scroll, below_k);
-        push_peek_table(
-            frame,
-            rows,
-            bottom_label,
-            focused == Pane::Peek,
-            width,
-            share_pair,
-            share_pair.then(|| pair_left.saturating_sub(1)),
-            ascii,
-            skip_rule,
-        );
-    } else {
-        frame.peek_title.clear();
-        frame.peek_heavy = false;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn assemble_pair_sides(
-    frame: &mut HomeFrame,
-    state: &HomeState,
-    ascii: bool,
-    pair_left: usize,
-    attached_top: bool,
-    spec_r: &crate::ledger::Spec,
-    run_fitted: Vec<FittedRow>,
-    run_selected: Option<usize>,
-    fold_label: String,
-    hidden_ended: usize,
-    run_rows: Vec<FittedRow>,
-    above_r: usize,
-    below_r: usize,
-    spec_l: &crate::ledger::Spec,
-    right_detail: Option<FittedRow>,
-    lim_rows: Vec<FittedRow>,
-    above_l: usize,
-    below_l: usize,
-    omit_bottom: bool,
-) {
-    use crate::table::header_row;
-    let focused = state.focus;
-    let run_selected_idx = if focused == Pane::Agents || focused == Pane::Peek {
-        run_selected_index(&run_rows, &run_fitted, run_selected.unwrap_or(usize::MAX))
-    } else {
-        None
-    };
-    let left_header = header_row(
-        &spec_r.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
-        &spec_r.widths,
-        &spec_r.aligns,
-        ascii,
-    );
-    let right_header = header_row(
-        &spec_l.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
-        &spec_l.widths,
-        &spec_l.aligns,
-        ascii,
-    );
-    let left_detail = None;
-    // The fold label spans the left side to the shared junction
-    // (the capping rule cuts it with `…` past the junction, never
-    // to the first column); the hidden-rows marker on the same side
-    // joins the fold label instead of squeezing beside it. The
-    // marker counts the folded-ended rows too, so the folded line
-    // reads as hidden.
-    let hidden_r = hidden_marker(above_r + below_r + hidden_ended);
-    let left_labels: Vec<String> = match (fold_label.is_empty(), hidden_r.is_empty()) {
-        (true, true) => Vec::new(),
-        (false, true) => vec![fold_label],
-        (true, false) => vec![hidden_r],
-        (false, false) => vec![format!("{fold_label}  {hidden_r}")],
-    };
-    // The open Limits overlay names its scroll counts with the Esc
-    // hint in one label, so the counts span the full side instead of
-    // cutting at the next segment edge.
-    let right_labels: Vec<String> = if state.limits_overlay && focused == Pane::Limits {
-        match scroll_label(above_l, below_l) {
-            scroll if scroll.is_empty() => vec!["Esc close".to_string()],
-            scroll => vec![format!("{scroll}  Esc close")],
-        }
-    } else {
-        vec![scroll_label(above_l, below_l)]
-    };
-    frame.body.extend(assemble_pair(
-        &frame.agents_title,
-        &spec_r.widths,
-        &left_header,
-        focused == Pane::Agents,
-        focused == Pane::Agents,
-        run_rows,
-        run_selected_idx,
-        left_detail,
-        &left_labels,
-        &frame.limits_title,
-        &spec_l.widths,
-        &right_header,
-        focused == Pane::Limits,
-        focused == Pane::Limits,
-        lim_rows,
-        None,
-        right_detail,
-        &right_labels,
-        pair_left,
-        attached_top,
-        omit_bottom,
-        ascii,
-    ));
-}
-
-/// Assemble the stacked tables into the frame body.
-#[allow(clippy::too_many_arguments)]
-fn assemble_stacked_tables(
-    frame: &mut HomeFrame,
-    state: &HomeState,
-    ascii: bool,
-    spec_n: &crate::ledger::Spec,
-    need_fitted: Vec<FittedRow>,
-    cursor: usize,
-    detail_n: Option<FittedRow>,
-    d_n: usize,
-    n_cap: usize,
-    n_take: usize,
-    spec_r: &crate::ledger::Spec,
-    run_fitted: Vec<FittedRow>,
-    run_selected: Option<usize>,
-    fold_label: String,
-    hidden_ended: usize,
-    r_cap: usize,
-    r_take: usize,
-    spec_l: &crate::ledger::Spec,
-    lim_fitted: Vec<FittedRow>,
-    detail_l: Option<FittedRow>,
-    d_p: usize,
-    l_cap: usize,
-    l_take: usize,
-) {
-    use crate::table::header_row;
-    let focused = state.focus;
-    // A hidden table draws nothing: its title stays empty so the
-    // focus probe skips it. A starved table draws its chrome only,
-    // with the scroll label naming the rows it could not show.
-    if n_take == 0 {
-        frame.needs_title.clear();
-        frame.needs_heavy = false;
-    } else {
-        let (need_rows, above_n, below_n) = window_capped(
-            &need_fitted,
-            (!need_fitted.is_empty()).then_some(cursor),
-            n_cap.saturating_sub(d_n),
-            1,
-        );
-        let need_selected = if focused == Pane::NeedsYou {
-            run_selected_index(&need_rows, &need_fitted, cursor)
-        } else {
-            None
-        };
-        let need_header = header_row(
-            &spec_n.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
-            &spec_n.widths,
-            &spec_n.aligns,
-            ascii,
-        );
-        frame.body.extend(assemble_table(
-            &frame.needs_title,
-            &spec_n.widths,
-            need_header,
-            focused == Pane::NeedsYou,
-            focused == Pane::NeedsYou,
-            TableTag::Needs,
-            need_rows,
-            need_selected,
-            if d_n > 0 && n_cap > 0 { detail_n } else { None },
-            &[hidden_marker(above_n + below_n)],
-            false,
-            ascii,
-        ));
-    }
+    // it could not show.
     if r_take == 0 {
         frame.agents_title.clear();
         frame.agents_heavy = false;
@@ -3919,6 +3166,53 @@ fn assemble_stacked_tables(
             ascii,
         ));
     }
+    // Needs you second. A hidden table draws nothing; a starved
+    // table draws its chrome only, like Running now above.
+    if n_take == 0 {
+        frame.needs_title.clear();
+        frame.needs_heavy = false;
+    } else {
+        let (need_rows, above_n, below_n) = window_capped(
+            &need_fitted,
+            (!need_fitted.is_empty()).then_some(cursor),
+            n_cap.saturating_sub(d_n),
+            1,
+        );
+        let need_selected = if focused == Pane::NeedsYou {
+            run_selected_index(&need_rows, &need_fitted, cursor)
+        } else {
+            None
+        };
+        let need_header = header_row(
+            &spec_n.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
+            &spec_n.widths,
+            &spec_n.aligns,
+            ascii,
+        );
+        frame.body.extend(assemble_table(
+            &frame.needs_title,
+            &spec_n.widths,
+            need_header,
+            focused == Pane::NeedsYou,
+            focused == Pane::NeedsYou,
+            TableTag::Needs,
+            need_rows,
+            need_selected,
+            if d_n > 0 && n_cap > 0 { detail_n } else { None },
+            &[hidden_marker(above_n + below_n)],
+            false,
+            ascii,
+        ));
+    }
+    // Limits third under both. A hidden table draws nothing; a
+    // starved table draws its chrome only. The open overlay shows
+    // exactly the hidden remainder: the cap is the rows the closed
+    // pane shows, and the window starts on the cursor row (the
+    // first hidden row at open, j/k from there without ever
+    // scrolling past it). The window helper ends its window on the
+    // cursor, so the call aims past it by the window size. Closed,
+    // the focused pane windows from its cursor so j/k reaches every
+    // hidden row; unfocused it windows from the top as before.
     if l_take == 0 {
         frame.limits_title.clear();
         frame.limits_heavy = false;
@@ -3928,12 +3222,37 @@ fn assemble_stacked_tables(
         } else {
             0
         });
-        // The focused stacked pane scrolls from the Limits cursor
-        // like the overlay does, so j/k reaches every hidden row;
-        // unfocused it windows from the top as before.
-        let lim_cursor = (focused == Pane::Limits && !lim_fitted.is_empty())
-            .then(|| state.limits_cursor.min(lim_fitted.len() - 1));
-        let (lim_rows, above_l, below_l) = window_capped(&lim_fitted, lim_cursor, rows_cap, 1);
+        let open_first = state
+            .limits_open_first
+            .min(lim_fitted.len().saturating_sub(1));
+        let lim_cap = if state.limits_overlay && focused == Pane::Limits {
+            rows_cap.min(lim_fitted.len().saturating_sub(open_first))
+        } else {
+            rows_cap
+        };
+        let lim_cursor =
+            if state.limits_overlay && focused == Pane::Limits && !lim_fitted.is_empty() {
+                Some(
+                    (state.limits_cursor + lim_cap)
+                        .saturating_sub(1)
+                        .min(lim_fitted.len() - 1),
+                )
+            } else if focused == Pane::Limits && !lim_fitted.is_empty() {
+                Some(state.limits_cursor.min(lim_fitted.len() - 1))
+            } else {
+                None
+            };
+        let (lim_rows, above_l, below_l) = window_capped(&lim_fitted, lim_cursor, lim_cap, 1);
+        // The open overlay names its scroll counts with the Esc
+        // hint in one label, so the counts keep their border.
+        let right_labels: Vec<String> = if state.limits_overlay && focused == Pane::Limits {
+            match scroll_label(above_l, below_l) {
+                scroll if scroll.is_empty() => vec!["Esc close".to_string()],
+                scroll => vec![format!("{scroll}  Esc close")],
+            }
+        } else {
+            vec![scroll_label(above_l, below_l)]
+        };
         let lim_header = header_row(
             &spec_l.headers.iter().map(|h| h as &str).collect::<Vec<_>>(),
             &spec_l.widths,
@@ -3954,10 +3273,66 @@ fn assemble_stacked_tables(
             } else {
                 None
             },
-            &[scroll_label(above_l, below_l)],
+            &right_labels,
             false,
             ascii,
         ));
+    }
+    // Peek below the three at the wide width. The rows arrive
+    // unscrolled (title plus the full body) with the offset
+    // alongside: the frame windows them to the rows left under the
+    // lists, where the visible height is known. The effective offset
+    // clamps into the visible window, so the end state fills the
+    // pane instead of leaving one tail line over blank rows; above
+    // plus drawn plus below still equals the whole document.
+    if peek_drawn && k_take > 0 {
+        let visible_k = k_cap;
+        frame.peek_visible = visible_k;
+        // The offset usually arrives window-clamped from the scroll
+        // keys, but a parked `G` tail request lands as past-the-end
+        // while its retarget fetch is in flight, and a shrunk
+        // document or a smaller pane overshoots too: the shared
+        // windowing clamps into the visible window here so the end
+        // state fills the pane instead of drawing no rows. Above
+        // plus drawn plus below still equals the whole document. A
+        // window opening on an entry separator yields to the next
+        // row, so the box keeps its one rule; a starved pane keeps
+        // its newest entry in the underline's place instead.
+        let window = crate::peek::window_body(
+            peek_scroll,
+            peek_rows.len(),
+            visible_k,
+            peek_head,
+            &|row| crate::peek::is_rule_row(&peek_rows[row]),
+            peek_following,
+        );
+        let (eff_scroll, end, below_k, skip_rule) =
+            (window.first, window.end, window.below, window.skip_rule);
+        let rows: Vec<Vec<CellSeg>> = peek_rows[eff_scroll..end].to_vec();
+        // `following` shows at the fresh top and with the tail
+        // visible: the rewrite applies only once the offset leaves
+        // the top, so a retarget fetch landing at zero reads
+        // following until the person scrolls. A held pane keeps its
+        // paused word anywhere (the helper rewrites only the
+        // following suffix).
+        if below_k != 0 && eff_scroll != 0 {
+            frame.peek_title = words::peek_scrolled_title(&frame.peek_title, eff_scroll);
+        }
+        let bottom_label = scroll_label(eff_scroll, below_k);
+        push_peek_table(
+            frame,
+            rows,
+            bottom_label,
+            focused == Pane::Peek,
+            width,
+            false,
+            None,
+            ascii,
+            skip_rule,
+        );
+    } else {
+        frame.peek_title.clear();
+        frame.peek_heavy = false;
     }
 }
 
@@ -3977,12 +3352,10 @@ fn run_selected_index(shown: &[FittedRow], full: &[FittedRow], cursor: usize) ->
 /// underline, the windowed rows in one bordered column, and the
 /// bottom border closing the box like every other pane. The rows
 /// arrive pre-cut to the frame width, so the box re-cuts them to
-/// its inner width with the shared marker. Under the pair the pane
-/// opens attached, sharing the pair's bottom row instead of hanging
-/// another border under it; the shared junction column the pair
-/// splits on reads `┴` on that row (`+` in ASCII), closing the pair
-/// above. Title text wins over the stamp, so a title reaching the
-/// split keeps its character.
+/// its inner width with the shared marker. The pane always opens
+/// detached below the three tables with its own borders. Title
+/// text wins over the stamp, so a title reaching the edge keeps
+/// its character.
 /// Columns the peek box keeps for its borders and padding: body
 /// rows lay out at the frame width minus this, so a wrapped row fits
 /// the pane instead of losing its tail to the box cut marker. The
@@ -4144,10 +3517,10 @@ fn fitted_plain(rows: Vec<(String, Tone)>) -> Vec<FittedRow> {
         .collect()
 }
 
-/// The narrow Home (below 60 columns): the unboxed Needs-you and
-/// Running-now rows the narrow-width ticket owns, the Limits ledger
-/// table below them, and no peek pane. Rows never carry a mark: the
-/// draw path reverses the cursor row instead.
+/// The narrow Home (below 60 columns): the unboxed Running-now
+/// and Needs-you rows the narrow-width ticket owns, the Limits
+/// ledger table below them, and no peek pane. Rows never carry a
+/// mark: the draw path reverses the cursor row instead.
 #[allow(clippy::too_many_arguments)]
 fn narrow_frame(
     frame: &mut HomeFrame,
@@ -4168,20 +3541,20 @@ fn narrow_frame(
         // rows, like the ledger tables do.
         push_narrow_block(
             frame,
-            TableTag::Needs,
-            words::NEEDS_YOU_TITLE,
-            focused == Pane::NeedsYou,
-            vec![(words::LIST_FAILED.to_string(), Tone::Err)],
+            TableTag::Agents,
+            words::AGENTS_TITLE,
+            focused == Pane::Agents,
+            vec![(words::AGENTS_FAILED.to_string(), Tone::Err)],
             None,
             width,
             ascii,
         );
         push_narrow_block(
             frame,
-            TableTag::Agents,
-            words::AGENTS_TITLE,
-            focused == Pane::Agents,
-            vec![(words::AGENTS_FAILED.to_string(), Tone::Err)],
+            TableTag::Needs,
+            words::NEEDS_YOU_TITLE,
+            focused == Pane::NeedsYou,
+            vec![(words::LIST_FAILED.to_string(), Tone::Err)],
             None,
             width,
             ascii,
@@ -4214,7 +3587,7 @@ fn narrow_frame(
     } else {
         None
     };
-    // Sizing cascade: needs, running, limits.
+    // Sizing cascade: running, needs, limits.
     let d_l = usize::from(lim_detail.is_some());
     // The folded-ended rows never reach the narrow Running-now rows,
     // and the narrow path draws no fold label, so the title marker
@@ -4225,8 +3598,8 @@ fn narrow_frame(
         0
     };
     let wants = [
-        (need_rows.len(), 2usize, 2usize),
         (agent_rows.len(), 2usize, 2usize),
+        (need_rows.len(), 2usize, 2usize),
         // A focused Limits pane keeps a row for its detail line to
         // name (like the stacked tier), so j/k always has a row to
         // move from; unfocused it collapses first.
@@ -4237,8 +3610,8 @@ fn narrow_frame(
         ),
     ];
     let mut alloc_order = vec![match focused {
-        Pane::NeedsYou => 0,
-        Pane::Agents => 1,
+        Pane::Agents => 0,
+        Pane::NeedsYou => 1,
         _ => 2,
     }];
     for index in 0..3 {
@@ -4256,45 +3629,14 @@ fn narrow_frame(
     }
     // A hidden list draws nothing: its title stays empty so the
     // focus probe skips it. A starved list draws its title with
-    // whatever rows fit its cap.
+    // whatever rows fit its cap. Running now draws first, Needs
+    // you second.
     if take_of[0] == 0 {
-        frame.needs_title.clear();
-        frame.needs_heavy = false;
-    } else {
-        // Narrow Needs-you rows run two lines each, so the window
-        // steps whole rows and never parts a title from its head.
-        let (need_shown, above_n, below_n) = window_capped(&need_rows, need_cursor, cap_of[0], 2);
-        // A windowed list names its hidden rows in its title, so no
-        // row is ever dropped silently on the narrow path either.
-        let label_n = hidden_marker(above_n + below_n);
-        let need_title = if label_n.is_empty() {
-            need_title
-        } else {
-            format!("{need_title} {label_n}")
-        };
-        let need_sel = selected_in(
-            &fitted_plain(need_shown.clone()),
-            &fitted_plain(need_rows.clone()),
-            need_cursor,
-            focused == Pane::NeedsYou,
-        );
-        push_narrow_block(
-            frame,
-            TableTag::Needs,
-            &need_title,
-            focused == Pane::NeedsYou,
-            need_shown,
-            need_sel,
-            width,
-            ascii,
-        );
-    }
-    if take_of[1] == 0 {
         frame.agents_title.clear();
         frame.agents_heavy = false;
     } else {
         let (agent_shown, above_a, below_a) =
-            window_capped(&agent_rows, agent_cursor, cap_of[1], 2);
+            window_capped(&agent_rows, agent_cursor, cap_of[0], 2);
         // A windowed list names its hidden rows in its title, so no
         // row is ever dropped silently on the narrow path either.
         // The marker counts the folded-ended rows too, which never
@@ -4318,6 +3660,38 @@ fn narrow_frame(
             focused == Pane::Agents,
             agent_shown,
             agent_sel,
+            width,
+            ascii,
+        );
+    }
+    if take_of[1] == 0 {
+        frame.needs_title.clear();
+        frame.needs_heavy = false;
+    } else {
+        // Narrow Needs-you rows run two lines each, so the window
+        // steps whole rows and never parts a title from its head.
+        let (need_shown, above_n, below_n) = window_capped(&need_rows, need_cursor, cap_of[1], 2);
+        // A windowed list names its hidden rows in its title, so no
+        // row is ever dropped silently on the narrow path either.
+        let label_n = hidden_marker(above_n + below_n);
+        let need_title = if label_n.is_empty() {
+            need_title
+        } else {
+            format!("{need_title} {label_n}")
+        };
+        let need_sel = selected_in(
+            &fitted_plain(need_shown.clone()),
+            &fitted_plain(need_rows.clone()),
+            need_cursor,
+            focused == Pane::NeedsYou,
+        );
+        push_narrow_block(
+            frame,
+            TableTag::Needs,
+            &need_title,
+            focused == Pane::NeedsYou,
+            need_shown,
+            need_sel,
             width,
             ascii,
         );
@@ -4471,10 +3845,10 @@ fn push_narrow_block(
 
 /// The Home screen lines at a size: title, verdict, chips, the
 /// pipeline strip, data-problem lines, the ledger tables and the
-/// hint bar. The help overlay replaces the panes while open. Panes
-/// sit side by side from 80 columns up and stack below that; the
-/// header rows and the hint bar stay fixed while a pane scrolls under
-/// its cursor.
+/// hint bar. The help overlay replaces the panes while open. The
+/// three panes stack full width (Running now, Needs you, Limits);
+/// the header rows and the hint bar stay fixed while a pane scrolls
+/// under its cursor.
 #[allow(clippy::too_many_arguments)]
 pub fn home_lines(
     state: &HomeState,
@@ -4731,7 +4105,7 @@ mod tests {
         let doc = fixture_doc();
         let (peek, head) = wrapping_peek(true);
         assert!(head.is_some(), "the probe document wraps its newest entry");
-        for (focus, height) in [(Pane::Peek, 16u16), (Pane::Agents, 30u16)] {
+        for (focus, height) in [(Pane::Peek, 16u16), (Pane::Agents, 38u16)] {
             let home_state = HomeState {
                 focus,
                 ..HomeState::default()
@@ -4786,6 +4160,8 @@ mod tests {
         let body_len = peek.len() - 1;
         // Paused one row above the tail: the reviewer's collapsed
         // pane showed the newest entry with `N more above` here.
+        // Ticket 2168: three full-width tables leave the one-row
+        // peek at this height.
         let scroll = body_len - 2;
         let home_state = HomeState {
             focus: Pane::Agents,
@@ -4798,7 +4174,7 @@ mod tests {
             3,
             crate::render::Outage::Live { read_s: None },
             120,
-            30,
+            38,
             false,
             &peek,
             head,
@@ -4841,6 +4217,8 @@ mod tests {
     /// all (no underline), and the starved row still shows the held
     /// entry, never the newest. The `visible == 1` case above keeps
     /// its underline; here the pane draws title, one row, border.
+    /// Ticket 2168: the chrome-only peek sits at this height now
+    /// that the three lists draw full width above it.
     #[test]
     fn home_peek_paused_starved_row_holds_its_place() {
         let doc = fixture_doc();
@@ -4858,7 +4236,7 @@ mod tests {
             3,
             crate::render::Outage::Live { read_s: None },
             120,
-            26,
+            37,
             false,
             &peek,
             head,
@@ -5142,6 +4520,154 @@ mod tests {
             verdict_line(Some(&doc)),
             "7 things need you (2 running, 1 waiting, 1 held)."
         );
+    }
+
+    /// Ticket 2168: Home draws Running now above Needs you above
+    /// Limits at every size: the first body line of each table
+    /// reads in that order, and Limits is its own pane under both
+    /// (never sharing rows with either list).
+    #[test]
+    fn ticket_2168_running_now_draws_above_needs_you_above_limits() {
+        let doc = fixture_doc();
+        for (width, height) in [(80u16, 24u16), (100, 30), (120, 40)] {
+            let state = HomeState {
+                focus: Pane::Agents,
+                ..HomeState::default()
+            };
+            let frame = home_frame(
+                &state,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                crate::render::Outage::Live { read_s: None },
+                width,
+                height,
+                false,
+                &[],
+                "",
+                true,
+            );
+            let first = |tag: TableTag| {
+                frame
+                    .body
+                    .iter()
+                    .position(|line| line.halves.iter().any(|half| half.table == tag))
+            };
+            let running = first(TableTag::Agents).unwrap_or_else(|| {
+                panic!(
+                    "{width}x{height}: Running now draws, got {:?}",
+                    frame
+                        .body
+                        .iter()
+                        .map(|line| line.text())
+                        .collect::<Vec<_>>()
+                )
+            });
+            let needs = first(TableTag::Needs)
+                .unwrap_or_else(|| panic!("{width}x{height}: Needs you draws"));
+            let limits =
+                first(TableTag::Limits).unwrap_or_else(|| panic!("{width}x{height}: Limits draws"));
+            assert!(
+                running < needs && needs < limits,
+                "{width}x{height}: Running now ({running}) above Needs you ({needs}) above Limits ({limits})"
+            );
+        }
+    }
+
+    /// Ticket 2168: Tab walks Running now, Needs you, Limits.
+    #[test]
+    fn ticket_2168_focus_walks_running_needs_limits() {
+        assert_eq!(focus_next(Pane::Agents, false), Pane::NeedsYou);
+        assert_eq!(focus_next(Pane::NeedsYou, false), Pane::Limits);
+        assert_eq!(focus_next(Pane::Limits, false), Pane::Agents);
+        assert_eq!(focus_prev(Pane::NeedsYou, false), Pane::Agents);
+        assert_eq!(focus_prev(Pane::Limits, false), Pane::NeedsYou);
+        assert_eq!(focus_prev(Pane::Agents, false), Pane::Limits);
+    }
+
+    /// Ticket 2168: a long repo ref prints in full at 100 columns
+    /// and wider, and shortens with a visible marker at 80.
+    #[test]
+    fn ticket_2168_long_ref_reads_full_at_100_and_marked_at_80() {
+        let long_repo = "a-long-project-name-for-testing";
+        let long_ref = format!("{long_repo}#1234");
+        assert!(
+            long_ref.len() > 30,
+            "the probe ref is long enough to overflow the old pair, got {long_ref:?}"
+        );
+        let mut doc = fixture_doc();
+        if let Some(Section::Data(needs)) = doc.needs_you.as_mut() {
+            if let Some(item) = needs.items.first_mut() {
+                item.ref_ = Some(long_ref.clone());
+            }
+        }
+        if let Some(Section::Data(rows)) = doc.agents.as_mut() {
+            if let Some(row) = rows.first_mut() {
+                row.repo = Some(long_repo.to_string());
+                row.number = Some(1234);
+            }
+        }
+        for (width, height) in [(100u16, 30u16), (120, 40)] {
+            let state = HomeState {
+                focus: Pane::Agents,
+                fold_ended: false,
+                ..HomeState::default()
+            };
+            let frame = home_frame(
+                &state,
+                Some(&doc),
+                None,
+                3,
+                crate::render::Outage::Live { read_s: None },
+                width,
+                height,
+                false,
+                &[],
+                "",
+                true,
+            );
+            let needs_rows = table_rows(&frame, TableTag::Needs);
+            let running_rows = table_rows(&frame, TableTag::Agents);
+            assert!(
+                needs_rows.iter().any(|row| row.contains(&long_ref)),
+                "{width}x{height}: Needs you prints {long_ref:?} in full, got {needs_rows:?}"
+            );
+            assert!(
+                running_rows.iter().any(|row| row.contains(&long_ref)),
+                "{width}x{height}: Running now prints {long_ref:?} in full, got {running_rows:?}"
+            );
+        }
+        let state = HomeState {
+            focus: Pane::Agents,
+            fold_ended: false,
+            ..HomeState::default()
+        };
+        let frame = home_frame(
+            &state,
+            Some(&doc),
+            None,
+            3,
+            crate::render::Outage::Live { read_s: None },
+            80,
+            24,
+            false,
+            &[],
+            "",
+            true,
+        );
+        let needs_rows = table_rows(&frame, TableTag::Needs);
+        let running_rows = table_rows(&frame, TableTag::Agents);
+        for (name, rows) in [("Needs you", &needs_rows), ("Running now", &running_rows)] {
+            assert!(
+                !rows.iter().any(|row| row.contains(&long_ref)),
+                "80x24: {name} shortens {long_ref:?}, got {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains("#1234") && row.contains('…')),
+                "80x24: {name} keeps the number with a visible marker, got {rows:?}"
+            );
+        }
     }
 
     #[test]
@@ -5799,7 +5325,7 @@ mod tests {
     #[test]
     fn tab_cycles_focus_and_jumps_land() {
         // Tab walks the drawn panes: with the peek pane closed it
-        // cycles Needs you, Running now, Limits; open, the peek
+        // cycles Running now, Needs you, Limits; open, the peek
         // pane joins after Limits. Tab never parks focus where no
         // rule or cursor can show.
         let doc = fixture_doc();
@@ -5819,15 +5345,7 @@ mod tests {
         let mut state = HomeState::default();
         let mut selected = None;
         assert_eq!(state.focus, Pane::NeedsYou);
-        on_action(
-            &mut state,
-            &mut selected,
-            Some(&doc),
-            Action::FocusNext,
-            closed,
-            true,
-        );
-        assert_eq!(state.focus, Pane::Agents);
+        // Ticket 2168: Tab walks Running now, Needs you, Limits.
         on_action(
             &mut state,
             &mut selected,
@@ -5858,17 +5376,17 @@ mod tests {
             closed,
             true,
         );
-        assert_eq!(state.focus, Pane::NeedsYou);
+        assert_eq!(state.focus, Pane::Agents);
         assert!(!state.limits_overlay, "moving on closes the overlay");
         on_action(
             &mut state,
             &mut selected,
             Some(&doc),
-            Action::FocusPrev,
+            Action::FocusNext,
             closed,
             true,
         );
-        assert_eq!(state.focus, Pane::Limits);
+        assert_eq!(state.focus, Pane::NeedsYou);
         on_action(
             &mut state,
             &mut selected,
@@ -5877,7 +5395,16 @@ mod tests {
             closed,
             true,
         );
-        assert_eq!(state.focus, Pane::Agents, "`h` steps focus back");
+        assert_eq!(state.focus, Pane::Agents);
+        on_action(
+            &mut state,
+            &mut selected,
+            Some(&doc),
+            Action::FocusPrev,
+            closed,
+            true,
+        );
+        assert_eq!(state.focus, Pane::Limits, "`h` steps focus back");
         on_action(
             &mut state,
             &mut selected,
@@ -5919,7 +5446,7 @@ mod tests {
             closed,
             true,
         );
-        assert_eq!(state.focus, Pane::Limits);
+        assert_eq!(state.focus, Pane::NeedsYou);
         // Open, Tab cycles through the peek pane and `gp` lands it.
         // The probe reads the mirrored size, so size it roomy enough
         // that the short peek and Limits both draw: at tight sizes a
@@ -5944,7 +5471,7 @@ mod tests {
             &peek_open,
             true,
         );
-        assert_eq!(state.focus, Pane::NeedsYou);
+        assert_eq!(state.focus, Pane::Agents);
         on_action(
             &mut state,
             &mut selected,
@@ -5973,7 +5500,7 @@ mod tests {
             closed,
             true,
         );
-        assert_eq!(state.focus, Pane::NeedsYou);
+        assert_eq!(state.focus, Pane::Agents);
     }
 
     #[test]
@@ -6040,12 +5567,12 @@ mod tests {
     }
 
     #[test]
-    fn an_overflowing_pair_names_its_hidden_rows_and_keeps_one_rule() {
+    fn an_overflowing_screen_names_its_hidden_rows_and_keeps_one_rule() {
         // Thirty extra agent rows at 100x10 leave the body five
         // rows: Needs you keeps its chrome, its fixed detail and a
-        // scroll count, while the pair hides and Tab still parks
-        // exactly one heavy rule. The shown table names its hidden
-        // rows instead of dropping them silently.
+        // scroll count, while the starved tables hide and Tab still
+        // parks exactly one heavy rule. The shown table names its
+        // hidden rows instead of dropping them silently.
         let text = std::fs::read_to_string(repo_root().join("docs/assets/dashboard-fixture.json"))
             .expect("fixture reads");
         let mut value: serde_json::Value = serde_json::from_str(&text).expect("fixture parses");
@@ -6089,7 +5616,7 @@ mod tests {
         );
         assert!(
             frame.agents_title.is_empty() && frame.limits_title.is_empty(),
-            "the starved pair hides, got {:?} {:?}",
+            "the starved tables hide, got {:?} {:?}",
             frame.agents_title,
             frame.limits_title
         );
@@ -6175,20 +5702,6 @@ mod tests {
         } else {
             (above, below)
         }
-    }
-
-    /// The character at one display column, or `None` past the
-    /// line: combining marks ride with their base, so the walk
-    /// measures whole characters, never code points.
-    fn char_at_display(text: &str, column: usize) -> Option<char> {
-        let mut taken = 0usize;
-        for ch in text.chars() {
-            if taken == column {
-                return Some(ch);
-            }
-            taken += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        }
-        None
     }
 
     /// The Needs-you sentence row for a sweep doc: the empty-fleet
@@ -6399,56 +5912,13 @@ mod tests {
                 );
             }
         }
-        // The joined pair header against the joined pair rule.
-        let pair_header = frame.body.iter().find(|line| {
-            line.halves.len() == 2 && line.halves.iter().all(|half| half.role == LineRole::Header)
-        });
-        let pair_rule = frame.body.iter().find(|line| {
-            line.halves.len() == 2 && line.halves.iter().all(|half| half.role == LineRole::Rule)
-        });
-        if let (Some(header), Some(rule)) = (pair_header, pair_rule) {
-            assert_eq!(
-                rule_columns(&header.text()),
-                rule_columns(&rule.text()),
-                "{tag}: the pair rules sit under their header columns"
-            );
-        }
-        // The joining row under a shared pair bottom carries the
-        // shared junction: when the pair omits its bottom border
-        // (nothing folded, nothing hidden) and the peek pane opens
-        // attached on that row, the split column reads `┴` (`+` in
-        // ASCII), closing the pair above instead of hanging a bare
-        // rule under it. Stacked and narrow frames join no pair, so
-        // they never reach the assertion.
-        let pair_split = frame
-            .body
-            .iter()
-            .find_map(|line| (line.halves.len() == 2).then_some(line.left_width));
-        let pair_border_drawn = frame
-            .body
-            .iter()
-            .flat_map(|line| line.halves.iter())
-            .any(|half| {
-                matches!(half.table, TableTag::Agents | TableTag::Limits)
-                    && half.role == LineRole::Border
-            });
-        if let Some(left_outer) = pair_split {
-            if !pair_border_drawn {
-                let joining = frame
-                    .body
-                    .iter()
-                    .flat_map(|line| line.halves.iter())
-                    .find(|half| half.table == TableTag::Peek && half.role == LineRole::Title)
-                    .expect("an attached peek opens its top on the shared row");
-                let column = left_outer.saturating_sub(1);
-                assert_eq!(
-                    char_at_display(&joining.text, column),
-                    Some(if ascii { '+' } else { '┴' }),
-                    "{tag}: the joining row carries the shared junction, got {:?}",
-                    joining.text
-                );
-            }
-        }
+        // Ticket 2168: no body line joins two halves: every pane
+        // is its own full-width row at every width, so a header or
+        // rule always spans the frame instead of a shared junction.
+        assert!(
+            frame.body.iter().all(|line| line.halves.len() == 1),
+            "{tag}: every pane draws full width"
+        );
         // Needs you: above plus drawn plus below equals the rows. A
         // sentence row (the empty calm line, the failure line) counts
         // as the one row when there are no items.
@@ -6621,9 +6091,13 @@ mod tests {
                     "{tag}: a shared bottom border hides no Limits row"
                 ),
             }
+            // Ticket 2168: unfocused Limits keeps its chrome and
+            // counts at the floor (rows when focused), while Running
+            // now and Needs you keep their row floors.
             if roomy {
+                let limits_floor = if frame.limits_heavy { 1 } else { 0 };
                 assert!(
-                    drawn >= total.min(floor),
+                    drawn >= total.min(limits_floor),
                     "{tag}: Limits keeps its floor, got {drawn} drawn of {total}"
                 );
             }
@@ -6812,9 +6286,21 @@ mod tests {
         // (plus a detail row and every chrome): smaller screens
         // starve tables by design, naming the hidden rows instead.
         // Stacked widths keep the narrow ticket's own minimums.
+        // Ticket 2168: three full-width panes, so the budget covers
+        // Running now, Needs you and the Limits chrome, plus the
+        // focused table's extra rows (the Needs-you detail, or the
+        // Limits row beside its detail). Unfocused Limits keeps its
+        // chrome and counts at the floor, rows when focused, so a
+        // focused Limits at the floor correctly reads as not roomy.
         let floor = if wide { 4 } else { 3 };
         let body = (height as usize).saturating_sub(frame.header.len() + 1);
-        let mut required = (floor + 1 + 4) * 2;
+        let mut required = (floor + 4) + (floor + 1 + 4) + 4;
+        if frame.limits_heavy {
+            // The focused Limits pane keeps a row beside its detail
+            // line on top of the chrome, so the floor budget only
+            // binds past it.
+            required += 2;
+        }
         if !frame.peek_title.is_empty() {
             required += 1 + 3;
         }
@@ -7118,50 +6604,6 @@ mod tests {
         }
     }
 
-    /// The split halves join back to the drawn line: the right half
-    /// starts with the shared junction the left half ends with.
-    #[test]
-    fn split_halves_share_the_junction_for_every_border() {
-        use crate::table::{pair_bottom, pair_top, pair_underline};
-        let left = vec![12usize, 8, 15];
-        let right = vec![14usize, 18];
-        let left_outer = 12 + 8 + 15 + 3 * 3 + 1;
-        let lines = vec![
-            pair_top(
-                "Running now (4)",
-                &left,
-                "Limits",
-                &right,
-                true,
-                false,
-                false,
-                false,
-            )
-            .0,
-            pair_underline(&left, &right, false, false, false),
-            pair_underline(&left, &right, true, false, false),
-            pair_bottom(&["1 more"], &left, &["2 more"], &right, false, false, false).0,
-        ];
-        for line in &lines {
-            let (first, second) = split_pair(line, left_outer);
-            assert_eq!(
-                crate::table::display_width(first.as_str()),
-                left_outer,
-                "the left half keeps the junction column, got {first:?}"
-            );
-            assert_eq!(
-                first.chars().next_back(),
-                second.chars().next(),
-                "the right half starts with the shared junction, got {first:?} {second:?}"
-            );
-            assert_eq!(
-                crate::table::pair_row(&first, &second),
-                *line,
-                "the halves join back to the line"
-            );
-        }
-    }
-
     /// Both scroll counts ride one label when rows hide on both
     /// sides, and the window arithmetic stays exact at the edges.
     #[test]
@@ -7196,10 +6638,10 @@ mod tests {
         }
     }
 
-    /// The fold label spans the pair side to the shared junction
-    /// instead of cutting to the first column.
+    /// The fold label spans the table to the edge instead of
+    /// cutting to the first column.
     #[test]
-    fn fold_label_spans_to_the_junction() {
+    fn fold_label_spans_to_the_edge() {
         let doc = fixture_doc();
         for (width, height) in [(80u16, 24u16), (120, 40)] {
             let state = HomeState {
@@ -7325,7 +6767,9 @@ mod tests {
         // The loop chip rides the title row and the limits chips ride
         // the chip line, each named once and never again inside
         // Limits, while a meter row still reaches the small stacked
-        // screen.
+        // screen. Ticket 2168: at the 80x24 floor the unfocused
+        // Limits pane keeps its chrome with the scroll count naming
+        // the hidden rows; focused, its meter rows draw.
         let doc = fixture_doc();
         let state = HomeState::default();
         for (width, height) in [(80u16, 24u16), (60, 20)] {
@@ -7353,20 +6797,38 @@ mod tests {
                 !limits.contains("Loop running"),
                 "{width}x{height}: Limits names no loop chip, got {limits:?}"
             );
-            if width >= 80 {
-                assert!(
-                    limits.contains("42%"),
-                    "{width}x{height}: a meter row shows, got {limits:?}"
-                );
-            } else {
-                // The small stacked screen collapses Limits to its
-                // chrome with the scroll count naming the hidden
-                // rows, so no meter row is dropped silently.
-                assert!(
-                    limits.contains("below") || limits.contains("above"),
-                    "{width}x{height}: the collapse names its hidden rows, got {limits:?}"
-                );
-            }
+            // The unfocused Limits pane collapses to its chrome with
+            // the scroll count naming the hidden rows, so no meter
+            // row is dropped silently.
+            assert!(
+                limits.contains("below") || limits.contains("above"),
+                "{width}x{height}: the collapse names its hidden rows, got {limits:?}"
+            );
+            // Focused, the meter rows draw at both sizes.
+            let mut focused = HomeState {
+                focus: Pane::Limits,
+                ..HomeState::default()
+            };
+            focused.view_width = width as usize;
+            focused.view_height = height as usize;
+            let focused_frame = home_frame(
+                &focused,
+                Some(&doc),
+                Some("agent-b2"),
+                3,
+                crate::render::Outage::Live { read_s: None },
+                width,
+                height,
+                false,
+                &[],
+                "",
+                true,
+            );
+            let focused_limits = focused_frame.limits_block().join("\n");
+            assert!(
+                focused_limits.contains("42%"),
+                "{width}x{height}: a focused meter row shows, got {focused_limits:?}"
+            );
         }
     }
 
@@ -7425,7 +6887,7 @@ mod tests {
         ensure_focus_visible(&mut state, Some(&doc), Some("agent-b2"), &[], true);
         assert_eq!(
             state.focus,
-            Pane::NeedsYou,
+            Pane::Agents,
             "a stranded Peek focus moves to the next drawn pane, got {:?}",
             state.focus
         );
@@ -9198,18 +8660,18 @@ mod tests {
     }
 
     #[test]
-    fn an_attached_peek_top_carries_the_pair_junction() {
-        // The reviewer's repro at 120x40 (`Tab`, `za`, `p`, `Tab`):
-        // focus on Limits with Peek open, nothing folded and nothing
-        // hidden, so the pair shares its bottom row with the peek
-        // top. The split column reads `┴` (`+` in ASCII) on the
-        // joining row, closing the pair above, in both glyph sets.
+    fn a_detached_peek_top_closes_below_the_three_tables() {
+        // Ticket 2168: at 120x40 (`Tab`, `za`, `p`, `Tab`) focus on
+        // Limits with Peek open draws three full-width tables, each
+        // with its own bottom border, and the peek pane opens
+        // detached below them: no line joins two halves, and the
+        // peek top carries no shared junction, in both glyph sets.
         let doc = fixture_doc();
         let mut peek = vec![prow("Peek: repo-a#41 worker (following)")];
         peek.extend((0..3).map(|n| prow(&format!("19:40:0{n} tail line {n}"))));
         for ascii in [false, true] {
             // `za` unfolds the ended agent first: no fold label, no
-            // scroll counts, so the pair shares its bottom row.
+            // scroll counts, so every table fits with its own border.
             let state = HomeState {
                 focus: Pane::Limits,
                 fold_ended: false,
@@ -9232,34 +8694,29 @@ mod tests {
                 true,
             );
             let tag = format!("120x40 ascii={ascii}");
-            // The pair draws with no bottom border of its own: the
-            // peek top below is the shared row.
+            // Every body line is full width: no pair joins halves.
             assert!(
-                frame
-                    .body
-                    .iter()
-                    .flat_map(|line| line.halves.iter())
-                    .all(|half| half.role != LineRole::Border
-                        || !matches!(half.table, TableTag::Agents | TableTag::Limits)),
-                "{tag}: the pair shares its bottom row"
+                frame.body.iter().all(|line| line.halves.len() == 1),
+                "{tag}: the three tables draw detached"
             );
-            let left_outer = frame
-                .body
-                .iter()
-                .find_map(|line| (line.halves.len() == 2).then_some(line.left_width))
-                .expect("the side-by-side pair joins");
-            let joining = frame
+            // Running now, Needs you and Limits each close their own
+            // box below the peek top.
+            for table in [TableTag::Agents, TableTag::Needs, TableTag::Limits] {
+                assert!(
+                    frame
+                        .body
+                        .iter()
+                        .flat_map(|line| line.halves.iter())
+                        .any(|half| half.table == table && half.role == LineRole::Border),
+                    "{tag}: {table:?} closes its own box"
+                );
+            }
+            frame
                 .body
                 .iter()
                 .flat_map(|line| line.halves.iter())
                 .find(|half| half.table == TableTag::Peek && half.role == LineRole::Title)
-                .expect("the peek top opens on the shared row");
-            assert_eq!(
-                char_at_display(&joining.text, left_outer.saturating_sub(1)),
-                Some(if ascii { '+' } else { '┴' }),
-                "{tag}: the joining row carries the shared junction, got {:?}",
-                joining.text
-            );
+                .expect("the peek top draws detached below the tables");
         }
     }
 
@@ -9317,12 +8774,13 @@ mod tests {
     }
 
     #[test]
-    fn sized_layout_hands_unused_rows_down_to_the_pair() {
-        // Unused rows hand down (Needs you to the pair to Limits)
-        // and no blank row sits above the hint bar. At 80x24 the
-        // pair shares one border row, every agent row fits and
-        // Limits reads the leftover rows; at 60x20 the panes stack
-        // and Limits keeps its title and one row.
+    fn sized_layout_hands_unused_rows_down_to_limits() {
+        // Unused rows hand down (Running now to Needs you to
+        // Limits) and no blank row sits above the hint bar. At
+        // 80x24 every pane is its own full-width row: Running now
+        // draws first, Needs you second, Limits third with the
+        // leftover rows; at 60x20 the panes stack with the same
+        // order and Limits keeps its chrome with the scroll count.
         let doc = fixture_doc();
         let mut state = HomeState::default();
         state.fold_ended = false;
@@ -9340,8 +8798,8 @@ mod tests {
             true,
         );
         assert!(
-            frame.body.iter().any(|line| line.halves.len() == 2),
-            "the pair shares one border row at 80x24"
+            frame.body.iter().all(|line| line.halves.len() == 1),
+            "every pane is its own full-width row at 80x24"
         );
         let lines = frame.flatten();
         assert_eq!(
@@ -9349,25 +8807,23 @@ mod tests {
             24,
             "no blank row above the hint, got {lines:?}"
         );
-        // Needs you keeps every head with its fixed detail line: the
-        // focused table never scrolls at this size.
+        // Needs you windows into its cap with its fixed detail line:
+        // every head is drawn or named by the hidden-rows marker, so
+        // none is dropped silently.
         let needs = frame.needs_block().join("\n");
         for item in needs_items(&doc) {
             let head = item.title.as_deref().unwrap_or("");
             assert!(
-                needs.contains(head),
-                "the needs-you row {head:?} stays drawn, got {needs:?}"
+                needs.contains(head) || names_hidden(&needs),
+                "the needs-you row {head:?} stays reachable, got {needs:?}"
             );
         }
         assert!(
             needs.contains(words::DETAIL_WHY),
             "the fixed detail rides the focused table, got {needs:?}"
         );
-        // Running now windows into the pair cap: every row is drawn
+        // Running now windows into its cap: every row is drawn
         // or named by a scroll count, so none is dropped silently.
-        // Assert on Running now's own rows: the same ticket text
-        // also appears in Needs you, so the joined screen cannot
-        // prove every agent row is reachable.
         let agents_text = frame.agents_block().join("\n");
         for row in agent_rows(&doc, state.fold_ended) {
             let reference = ticket_ref(row);
@@ -9376,20 +8832,12 @@ mod tests {
                 "the row {reference:?} stays reachable, got {agents_text:?}"
             );
         }
-        assert!(
-            names_hidden(&agents_text),
-            "the pair names its hidden agent rows, got {agents_text:?}"
-        );
         assert_eq!(
             frame.limits_title,
             words::LIMITS_TITLE,
             "limits reads the leftover rows"
         );
         let limits_text = frame.limits_block().join("\n");
-        assert!(
-            !table_content_rows(&frame, TableTag::Limits).is_empty(),
-            "limits shows rows at 80x24, got {limits_text:?}"
-        );
         assert!(
             limits_text.contains("below") || limits_text.contains("above"),
             "limits names its hidden rows, got {limits_text:?}"
@@ -9565,16 +9013,16 @@ mod tests {
     #[test]
     fn limits_overlay_opens_only_over_hidden_rows_and_scrolls_them() {
         // Ticket 1405: the Limits overlay opens from Tab only while
-        // the pair actually hides Limits rows below the fold.
-        // Running now stays drawn, the Limits side windows from the
+        // the pane actually hides Limits rows below the fold.
+        // Running now stays drawn, the Limits pane windows from the
         // first hidden row, j/k scrolls every hidden row into view,
         // and Esc dismisses the overlay in place.
         let doc = fixture_doc();
         let total = crate::limits::table_rows(&doc, false, false).len();
         assert!(total > 4, "the fixture hides Limits rows, got {total}");
-        // At 80x21 the focused pair still hides Limits rows below
+        // At 80x21 the focused pane still hides Limits rows below
         // the fold; at 80x24 it shows every row, so the gate below
-        // pins both sides.
+        // pins both sizes.
         let mut state = HomeState {
             focus: Pane::Limits,
             view_width: 80,
@@ -9605,15 +9053,15 @@ mod tests {
         let shown_closed = content_rows(&closed);
         assert!(
             !closed.agents_title.is_empty(),
-            "Running now draws beside Limits"
+            "Running now draws above Limits"
         );
         assert!(
             !table_rows(&closed, TableTag::Agents).is_empty(),
-            "Running now keeps its rows beside Limits"
+            "Running now keeps its rows above Limits"
         );
         assert!(
             shown_closed.len() < total,
-            "the pair hides Limits rows below the fold, got {} of {total}",
+            "the pane hides Limits rows below the fold, got {} of {total}",
             shown_closed.len(),
         );
         on_action(
@@ -9644,7 +9092,7 @@ mod tests {
             true,
         );
         // Running now stays drawn with the same rows: the overlay
-        // only re-windows the Limits side.
+        // only re-windows the Limits pane.
         assert!(
             !open.agents_title.is_empty(),
             "the overlay keeps Running now drawn"
@@ -9684,7 +9132,7 @@ mod tests {
         );
         // j/k scrolls every hidden row into view, down to the last
         // row and back to the first hidden one; the overlay never
-        // scrolls past it back into the rows the closed pair shows.
+        // scrolls past it back into the rows the closed pane shows.
         let mut seen: Vec<String> = shown_open.clone();
         for _ in 0..total {
             on_action(
@@ -9811,7 +9259,7 @@ mod tests {
             "gg returns to the first hidden row, got {}",
             state.limits_cursor,
         );
-        // No hidden rows, no overlay: at 80x40 the pair shows every
+        // No hidden rows, no overlay: at 80x40 the pane shows every
         // Limits row, so Tab moves focus instead of opening.
         let mut tall = HomeState {
             focus: Pane::Limits,
@@ -9835,7 +9283,7 @@ mod tests {
         assert_eq!(
             table_content_rows(&tall_frame, TableTag::Limits).len(),
             total,
-            "at 80x40 the pair shows every Limits row"
+            "at 80x40 the pane shows every Limits row"
         );
         on_action(
             &mut tall,
@@ -9846,8 +9294,8 @@ mod tests {
             true,
         );
         assert!(!tall.limits_overlay, "Tab moves on while no row hides");
-        assert_eq!(tall.focus, Pane::NeedsYou);
-        // Below the side-by-side tier Tab never opens the overlay.
+        assert_eq!(tall.focus, Pane::Agents);
+        // Below the 80-column overlay tier Tab never opens the overlay.
         let mut narrow = HomeState {
             focus: Pane::Limits,
             view_width: 60,
@@ -9864,7 +9312,7 @@ mod tests {
         );
         assert!(
             !narrow.limits_overlay,
-            "no overlay below the side-by-side tier"
+            "no overlay below the 80-column tier"
         );
         // The open overlay fits every height it can draw at, and
         // Esc dismisses it in place.
@@ -9909,11 +9357,11 @@ mod tests {
     }
 
     #[test]
-    fn overlay_width_follows_the_pair_floor_and_the_wide_rule() {
-        // Ticket 2139: the overlay tier is the pair floor below the
-        // wide width, derived from the one 120-column fact instead
-        // of re-spelled bounds: 79 stacks, 80 to 119 overlay, 120
-        // and up go wide.
+    fn overlay_width_follows_the_floor_and_the_wide_rule() {
+        // Ticket 2139: the overlay tier is the 80-column floor below
+        // the wide width, derived from the one 120-column fact
+        // instead of re-spelled bounds: 79 stacks, 80 to 119
+        // overlay, 120 and up go wide.
         assert!(!overlay_width(79));
         assert!(overlay_width(80));
         assert!(overlay_width(119));
@@ -10189,29 +9637,22 @@ mod tests {
                                     !rows.is_empty(),
                                     "{tag}: the Limits window holds its cursor row"
                                 );
-                                // The closed pair at 80 and up windows from
-                                // the top, never from the cursor: a parked
-                                // end cursor stays hidden until Tab opens
-                                // the overlay (the hint bar notes the park
-                                // as harmless), so only the stacked and
-                                // narrow tiers must hold the cursor row.
+                                // The unfocused pane at 80 and up windows
+                                // from the top, never from the cursor: a
+                                // parked end cursor stays hidden until Tab
+                                // opens the overlay (the hint bar notes the
+                                // park as harmless), so only a focused pane
+                                // must hold the cursor row.
                                 if parked_end && width >= 80 {
                                     continue;
                                 }
                                 // The fitted rows the frame windows,
                                 // refitted here so the sweep pins the
                                 // wiring (the window holds the cursor),
-                                // never the fitting itself. The pair
-                                // tier drops the right half's edge
-                                // column, so both shapes read.
+                                // never the fitting itself. Limits is its
+                                // own full-width pane at every width.
                                 let wide = crate::ledger::wide_columns(width as usize);
-                                let outer = if width < 60 {
-                                    width as usize
-                                } else if width >= 80 {
-                                    width as usize - (width as usize * 11) / 20 + 1
-                                } else {
-                                    width as usize
-                                };
+                                let outer = width as usize;
                                 let spec_l = crate::ledger::limits_spec(outer, wide);
                                 let fitted: Vec<String> =
                                     crate::limits::table_rows(&doc, false, wide)
@@ -10221,9 +9662,8 @@ mod tests {
                                         })
                                         .collect();
                                 let want = &fitted[state.limits_cursor];
-                                let trimmed: String = want.chars().skip(1).collect();
                                 assert!(
-                                    rows.iter().any(|text| text == want || text == &trimmed),
+                                    rows.iter().any(|text| text == want),
                                     "{tag}: the Limits window holds its cursor row, got {rows:?}"
                                 );
                             }
@@ -10890,8 +10330,8 @@ mod tests {
     fn tab_walks_every_drawn_pane_and_skips_only_the_undrawn_peek() {
         // At 60x20 with a 40-line peek open the stacked Limits
         // collapses to its chrome with a scroll count, then expands
-        // again the moment Tab parks on it; Tab walks Needs you,
-        // Running now and Limits, skipping only the peek pane the
+        // again the moment Tab parks on it; Tab walks Running now,
+        // Needs you and Limits, skipping only the peek pane the
         // width never draws. Exactly one focus rule rides the screen
         // after every key.
         let doc = fixture_doc();
@@ -10952,11 +10392,7 @@ mod tests {
             &peek,
             true,
         );
-        assert_eq!(
-            state.focus,
-            Pane::Limits,
-            "Tab parks on Limits and it expands to its rows"
-        );
+        assert_eq!(state.focus, Pane::NeedsYou, "Tab walks Running now first");
         one_rule(&state);
         on_action(
             &mut state,
@@ -10966,7 +10402,11 @@ mod tests {
             &peek,
             true,
         );
-        assert_eq!(state.focus, Pane::NeedsYou);
+        assert_eq!(
+            state.focus,
+            Pane::Limits,
+            "Tab parks on Limits and it expands to its rows"
+        );
         one_rule(&state);
         on_action(
             &mut state,

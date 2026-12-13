@@ -45,6 +45,7 @@ from korapy import (
     board,
     boardsweep,
     boardstatus,
+    dashboardapi,
     disk,
     eligibility,
     forge,
@@ -58,6 +59,7 @@ from korapy import (
     needsyou,
     paths,
     pause,
+    pipeline,
     pressure,
     profiles,
     projects,
@@ -114,6 +116,7 @@ day_path = drivestate.day_path
 starve_path = drivestate.starve_path
 backfill_day_path = drivestate.backfill_day_path
 starve_state_path = drivestate.starve_state_path
+dashboard_api_state_path = drivestate.dashboard_api_state_path
 read_starvation_path = drivestate.read_starvation_path
 pacer_starvation_path = drivestate.pacer_starvation_path
 log_event = drivestate.log_event
@@ -124,6 +127,7 @@ drive_status = drivestate.drive_status
 TIMER_NAME = drivestate.TIMER_NAME
 SERVICE_NAME = drivestate.SERVICE_NAME
 FAIL_SERVICE_NAME = drivestate.FAIL_SERVICE_NAME
+TIMER_KORAPY_BIN = drivestate.TIMER_KORAPY_BIN
 TIMER_TIMEOUT_S = drivestate.TIMER_TIMEOUT_S
 timer_state = drivestate.timer_state
 production_repo_maps = repomaps.production_repo_maps
@@ -512,6 +516,300 @@ def apply_no_checks_resumes(due, *, resume_one, events=None, now=0.0):
             except Exception:
                 pass
     return {"resumed": resumed, "refused": refused}
+
+
+def _refusal_reason(err) -> str:
+    """The refusal words for a seam error, never blank. Pure.
+
+    A seam error with no message still names its class, so a
+    refused send-back always says why instead of carrying an empty
+    reason.
+    """
+    text = str(err).strip()
+    return text if text else type(err).__name__
+
+
+@dataclass(frozen=True)
+class Sendback:
+    """One send-back fix-round step: the move, the count, and what happened.
+
+    `outcome` is `"resumed"` (the live session resumed through the
+    resume seam), `"launched"` (no session to resume, so a fresh fix
+    round launched), `"refused"` (held, past the restart budget, a
+    failed launch, an empty payload, or an unusable counter or
+    impossible event, with the reason naming why), or `"noop"` (no
+    fix-round event, so no seam was called). `message` is the resume
+    text sent ("" for a noop); `reason` names a refusal ("" otherwise).
+    `head` is the observed head the caller stores as the new stored
+    head; `rounds` the new `fix_rounds`; `limit_fired` whether the new
+    count runs past the max. `stamps` are the ticket's restart-budget
+    stamps after the step.
+    """
+
+    repo: str
+    number: int
+    stage: str
+    action: str
+    head: object
+    rounds: int
+    limit_fired: bool
+    outcome: str
+    stamps: tuple
+    message: str
+    reason: str
+
+
+def sendback_fix_round(
+    repo,
+    number,
+    stage,
+    event,
+    *,
+    record=None,
+    failing_checks=(),
+    refusal_cause="",
+    decision_text="",
+    stored_head=None,
+    stored_rounds=0,
+    observed_head=None,
+    max_fix_rounds,
+    resume_fn,
+    launch_fn,
+    stamps=(),
+    now=0.0,
+) -> Sendback:
+    """Order one send-back fix round through the resume seam. Pure dispatch.
+
+    `stage` is the row's pipeline stage and `event` its derived event
+    (None for a wait: a pending checks read derives no event, so the
+    stage keeps waiting and no seam is called). The counter moves
+    through `pipeline.advance_counted` on (stored head, stored
+    rounds, observed head, event); only an event whose action orders
+    a fix round (`request_fix_round`) resumes. The message comes from
+    the one renderer (`prompts.sendback_message`): a record event
+    carries the verdict plus the finding lines, a checks event the
+    failing check names, and a decision-cleared event after a refused
+    merge the recorded refusal cause plus the clearing decision text
+    (never empty instructions: an empty payload is refused with the
+    renderer message as the reason, instead of resuming with nothing
+    to say).
+
+    `resume_fn(repo, number, message)` is the existing worker-resume
+    seam and `launch_fn(repo, number, message)` the existing fresh
+    fix-round launch; both are required and the step fails closed
+    without them. An unusable counter (`stored_rounds`,
+    `max_fix_rounds`) or an unknown or impossible stage/event pair
+    refuses the row with the counter message as the reason instead of raising,
+    so one bad row never aborts the pass; the refusal keeps the
+    stored head and count, moving nothing. A send-back resume reuses
+    the live session and
+    never consumes the restart budget (`restart_allowed`: only
+    stop-plus-launch restarts and fresh launches count); a fix round
+    that cannot resume launches fresh through `launch_fn` and records
+    one budget unit like any fresh launch. A held ticket is refused
+    without launching (a hold never falls back to a fresh start), and
+    a launch past a spent budget is refused in the same step, so a
+    refused row never sits ordered with no event. An unexpected seam
+    failure is refused without launching, failing closed. Moving the
+    row to `stuck` on the limit or on a budget refusal is the
+    limit ticket's move, not this step's: this step only reports
+    `limit_fired`.
+    """
+    if event is None:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=stage,
+            action="none",
+            head=stored_head,
+            rounds=stored_rounds,
+            limit_fired=False,
+            outcome="noop",
+            stamps=tuple(stamps or ()),
+            message="",
+            reason="",
+        )
+    try:
+        new_stage, action, new_rounds, limit_fired = pipeline.advance_counted(
+            stage,
+            event,
+            stored_head=stored_head,
+            stored_rounds=stored_rounds,
+            observed_head=observed_head,
+            max_fix_rounds=max_fix_rounds,
+        )
+    except ValueError as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=stage,
+            action="none",
+            head=stored_head,
+            rounds=stored_rounds,
+            limit_fired=False,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message="",
+            reason=_refusal_reason(err),
+        )
+    if action != "request_fix_round":
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="noop",
+            stamps=tuple(stamps or ()),
+            message="",
+            reason="",
+        )
+    facts = record if isinstance(record, dict) else {}
+    try:
+        if event == "checks_red":
+            message = prompts.sendback_message(
+                repo,
+                number,
+                verdict=str(facts.get("verdict") or "").strip(),
+                findings=facts.get("findings") or (),
+                failing_checks=failing_checks,
+            )
+        elif event == "decision_cleared":
+            message = prompts.sendback_message(
+                repo,
+                number,
+                verdict=str(facts.get("verdict") or "").strip(),
+                refusal_cause=refusal_cause,
+                decision_text=decision_text,
+            )
+        else:
+            message = prompts.sendback_message(
+                repo,
+                number,
+                verdict=str(facts.get("verdict") or "").strip(),
+                findings=facts.get("findings") or (),
+            )
+    except ValueError as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message="",
+            reason=_refusal_reason(err),
+        )
+    try:
+        resume_fn(repo, number, message)
+    except launch.HeldError as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason=_refusal_reason(err),
+        )
+    except launch.CapFull as err:
+        # A full host refuses at once: a fresh launch would hit the
+        # same full slots, so there is no fallback to attempt.
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason=_refusal_reason(err),
+        )
+    except launch.LaunchError:
+        pass
+    except Exception as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason=_refusal_reason(err),
+        )
+    else:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="resumed",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason="",
+        )
+    if not restart_allowed(list(stamps or ()), now=now):
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason=f"restart budget spent ({RESTART_BUDGET} in 24h)",
+        )
+    try:
+        launch_fn(repo, number, message)
+    except Exception as err:
+        return Sendback(
+            repo=repo,
+            number=number,
+            stage=new_stage,
+            action=action,
+            head=observed_head,
+            rounds=new_rounds,
+            limit_fired=limit_fired,
+            outcome="refused",
+            stamps=tuple(stamps or ()),
+            message=message,
+            reason=_refusal_reason(err),
+        )
+    return Sendback(
+        repo=repo,
+        number=number,
+        stage=new_stage,
+        action=action,
+        head=observed_head,
+        rounds=new_rounds,
+        limit_fired=limit_fired,
+        outcome="launched",
+        stamps=tuple(record_restart(list(stamps or ()), now=now)),
+        message=message,
+        reason="",
+    )
 
 
 def run_no_checks_repair(
@@ -1850,11 +2148,6 @@ settings.register(
     check=_nonblank_period,
 )
 
-#: The korapy binary the shipped service starts, in systemd specifier
-#: form: the `make install` location. An install elsewhere edits the
-#: installed unit, never this default.
-TIMER_KORAPY_BIN = "%h/.local/bin/korapy"
-
 SERVICE_TIMEOUT_START_SEC = drivestate.SERVICE_TIMEOUT_START_SEC
 
 
@@ -1873,7 +2166,11 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
     start timeout kills a hung pass instead of freezing dispatch. The
     failure hook starts the fail unit, so a pass that exits non-zero
     for any reason but "nothing to do" is announced even when the loop
-    cannot report itself.
+    cannot report itself. The unit carries the unit binary's directory
+    on PATH: a user unit inherits the user manager's thin PATH (no
+    per-user bin dir), so without it the pass would find `korapy` but
+    no bare reader or runtime binary it spawns, while a shell on the
+    same host works.
     """
     return (
         "[Unit]\n"
@@ -1882,6 +2179,7 @@ def service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"ExecStart={korapy_bin} drive\n"
+        f"{drivestate.unit_path_line(korapy_bin)}"
         f"OnFailure={FAIL_SERVICE_NAME}\n"
         f"TimeoutStartSec={SERVICE_TIMEOUT_START_SEC}\n"
     )
@@ -1897,7 +2195,10 @@ def fail_service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
     newer pass end at all) exits 1 with nothing recorded, as does a
     lock-contended pass (exit 2 writes no pass end) whose holder still
     runs. No `[Install]` section: nothing ever enables it, only the
-    failure hook starts it.
+    failure hook starts it. The unit carries the unit binary's
+    directory on PATH through the shared `drivestate.unit_path_line`,
+    like the drive unit, so a later bare-binary spawn keeps working
+    under the user manager's thin PATH.
     """
     return (
         "[Unit]\n"
@@ -1906,6 +2207,7 @@ def fail_service_text(korapy_bin=TIMER_KORAPY_BIN) -> str:
         "[Service]\n"
         "Type=oneshot\n"
         f"ExecStart={korapy_bin} drive note-failure\n"
+        f"{drivestate.unit_path_line(korapy_bin)}"
     )
 
 
@@ -1951,14 +2253,11 @@ def _timer_systemctl(args, run):
 
     A dead bus or a missing binary raises `units.Unreachable` (exit 3);
     any other failure raises `TimerError` (exit 4) naming the step.
+    The seam raise maps through the shared `units.run_step`, so this
+    step and the dashboard-API install widen together.
     """
-    import subprocess
-
     argv = ["systemctl", "--user", *args]
-    try:
-        proc = run(argv, timeout=TIMER_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError) as err:
-        raise units.Unreachable(f"cannot run {' '.join(argv)}: {err}") from err
+    proc = units.run_step(run, argv, TIMER_TIMEOUT_S)
     if proc.returncode == 127:
         detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
         raise units.Unreachable(f"cannot run {' '.join(argv)}: {detail}")
@@ -1976,32 +2275,51 @@ def install_timer(
 
     Writes the service, timer and failure-reporter units, reloads the
     manager, then `enable --now` the timer. Returns the (service,
-    timer) paths. Only this function writes or enables units: passes
-    never call it, and the CLI reaches it only through
-    `korapy drive install-timer`. `period` is the `OnUnitInactiveSec=`
-    gap baked into the timer unit (None keeps the shipped default);
-    the install-timer step resolves it from the `drive.period`
-    setting. A blank, control-character, or calendar-shaped period
-    raises `TimerError` before anything is written. The unit dir is
-    created through `paths.ensure_dir`, so it stays owner-only
-    whatever the umask is.
+    timer, changed) triple: `changed` tells whether any unit text
+    moved, so a reinstall over identical units skips the reload while
+    still ensuring the timer is enabled and started, and a reinstall
+    after an upgrade (for example a service unit predating the PATH
+    line) rewrites the stale unit and reports the change. Only this
+    function writes or enables units: passes never call it, and the
+    CLI reaches it only through `korapy drive install-timer`.
+    `period` is the `OnUnitInactiveSec=` gap baked into the timer unit
+    (None keeps the shipped default); the install-timer step resolves
+    it from the `drive.period` setting. A blank, control-character,
+    or calendar-shaped period raises `TimerError` before anything is
+    written. The unit dir is created through `paths.ensure_dir`, so it
+    stays owner-only whatever the umask is.
     """
     timer = timer_text(period)
+    service = service_text(korapy_bin)
+    fail = fail_service_text(korapy_bin)
     directory = timer_dir(env)
     try:
         paths.ensure_dir(directory)
     except OSError as err:
         raise TimerError(f"cannot create {directory}: {err}") from None
     service_path, timer_path = unit_paths(env)
+    fail_path = fail_unit_path(env)
+    wanted = ((service_path, service), (timer_path, timer), (fail_path, fail))
     try:
-        paths.atomic_write_text(service_path, service_text(korapy_bin))
-        paths.atomic_write_text(timer_path, timer)
-        paths.atomic_write_text(fail_unit_path(env), fail_service_text(korapy_bin))
+        current = {}
+        for path, _text in wanted:
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    current[path] = handle.read()
+            except FileNotFoundError:
+                current[path] = None
     except OSError as err:
-        raise TimerError(f"cannot write the timer units: {err}") from None
-    _timer_systemctl(["daemon-reload"], run)
+        raise TimerError(f"cannot read the timer units: {err}") from None
+    changed = any(current[path] != text for path, text in wanted)
+    if changed:
+        try:
+            for path, text in wanted:
+                paths.atomic_write_text(path, text)
+        except OSError as err:
+            raise TimerError(f"cannot write the timer units: {err}") from None
+        _timer_systemctl(["daemon-reload"], run)
     _timer_systemctl(["enable", "--now", TIMER_NAME], run)
-    return service_path, timer_path
+    return service_path, timer_path, changed
 
 
 def _default_live(registered, *, mapping=None, git=None):
@@ -2167,9 +2485,9 @@ def refresh_stale(pool, ledger, now, *, refresh_after_s, load_reader=accounts.lo
         try:
             fresh, seen = quotacli.refresh(pool, fresh, now, only=name, load_reader=load_reader)
         except Exception as err:  # noqa: BLE001 - a bad reader must not stop the pass
-            detail = quota_ledger.trim_error(str(err))
+            detail = quota_ledger.failure_note(err)
             try:
-                fresh = quota_ledger.record_failure(fresh, name, str(err), now)
+                fresh = quota_ledger.record_failure(fresh, name, detail, now)
             except quota_ledger.LedgerError:
                 continue
             seen = {name: (False, detail)}
@@ -9913,6 +10231,89 @@ def _record_pacer_starvation(path, pacer_hit, *, now, passes, err) -> None:
         print(f"korapy drive: cannot record pacer starvation: {problem}", file=err)
 
 
+def _dashboard_api_sender(err):
+    """The default dashboard API sender: the alert text to the pass log stream."""
+
+    def send(text):
+        print(text, file=err)
+
+    return send
+
+
+def _record_dashboard_api(
+    *, addr, installed, probe=None, state_path=None, alert_after_s=None, send=None, err, now
+) -> None:
+    """Probe the dashboard API and fold the reading into the outage state. Impure.
+
+    Prints one line per pass naming the API state, and past the
+    resolved `alert_after_s` seconds down prints one `ALERT` line plus
+    one recovery line when the API answers again, so the coordinator's
+    log watcher sees a dead consumer-facing service within one pass.
+    One alert per outage; flapping reopens the window. None `addr` or
+    None `installed` records nothing (the seams are unwired); False
+    `installed` names the state and clears any prior outage silently.
+    A probe failure reads as down, never a traceback; unreadable state
+    warns and starts over, while a write failure warns and the pass
+    continues. Reporting only: the unit restarts the server itself.
+    """
+    if addr is None or installed is None:
+        return
+    sender = send if send is not None else _dashboard_api_sender(err)
+    if not installed:
+        print(dashboardapi.render_state_line("not-installed"), file=err)
+        if state_path is not None:
+            try:
+                dashboardapi.clear_state(state_path)
+            except OSError as problem:
+                print(f"korapy drive: cannot record dashboard api state: {problem}", file=err)
+        return
+    fetch = probe if probe is not None else dashboardapi.probe_health
+    try:
+        payload = fetch(addr, dashboardapi.READ_TIMEOUT_S)
+    except Exception as problem:  # noqa: BLE001 - a probe failure is outage data, never a traceback
+        status, detail, payload = "down", f"{problem}", None
+    else:
+        if isinstance(payload, dict):
+            status, detail = "up", f"answers at {dashboardapi.format_addr(*addr)}"
+        else:
+            status, detail = "down", "health is not a JSON object"
+    try:
+        prior = dashboardapi.load_state(state_path) if state_path is not None else None
+    except (OSError, dashboardapi.DashboardApiError) as problem:
+        print(f"korapy drive: cannot record dashboard api state: {problem}", file=err)
+        prior = None
+    window = dashboardapi.resolve_alert_after_s(alert_after_s)
+    down_s = None
+    if status == "down" and isinstance(prior, dict):
+        since = prior.get("down_since")
+        if not isinstance(since, bool) and isinstance(since, (int, float)):
+            down_s = max(0, now - since)
+    if status == "up":
+        down_s = None
+    if status == "down" and down_s is None:
+        down_s = 0
+    print(dashboardapi.render_state_line(status, detail, down_s), file=err)
+    new_state, event = dashboardapi.update(prior, status=status, at=now, alert_after_s=window)
+    if state_path is not None:
+        try:
+            if new_state is None:
+                dashboardapi.clear_state(state_path)
+            else:
+                dashboardapi.save_state(state_path, new_state)
+        except OSError as problem:
+            print(f"korapy drive: cannot record dashboard api state: {problem}", file=err)
+    if event == "alert":
+        sender(dashboardapi.render_alert(detail, down_s))
+    elif event == "recovered" and isinstance(prior, dict):
+        since = prior.get("down_since")
+        span = (
+            max(0, now - since)
+            if isinstance(since, (int, float)) and not isinstance(since, bool)
+            else 0
+        )
+        sender(dashboardapi.render_recovery(span))
+
+
 def check_bucket_fits_allowance(*, capacity, allowance, reserve) -> str | None:
     """The fix line when the bucket cannot hold one pass, else None. Pure.
 
@@ -11970,6 +12371,12 @@ def run_pass(
     starve_send=None,
     starve_passes=None,
     starve_renotify_s=None,
+    dashboard_api_addr=None,
+    dashboard_api_installed=None,
+    dashboard_api_probe=None,
+    dashboard_api_state_path=None,
+    dashboard_api_alert_after_s=None,
+    dashboard_api_send=None,
     project_order=None,
     project_budgets=None,
     read_starvation_path=None,
@@ -12152,7 +12559,17 @@ def run_pass(
     reads, judged over `starve_passes` consecutive passes;
     `pacer_starvation_path` (None records nothing) persists the
     machine-wide pacer-starvation record the doctor's
-    `pacer-starvation` row reads. `unknown_streak_path` (None keeps
+    `pacer-starvation` row reads. `dashboard_api_addr` (None, or None
+    `dashboard_api_installed`, records nothing) probes the dashboard
+    API once per pass and prints one state line; `dashboard_api_probe`
+    (None reads the loopback health route) injects the probe,
+    `dashboard_api_state_path` (None keeps no outage state) persists
+    the outage beside the other loop state, `dashboard_api_send`
+    (None prints to the pass's error stream) carries the alert, and
+    `dashboard_api_alert_after_s` (None reads the
+    `drive.dashboard_api_alert_after_s` default) bounds the quiet
+    outage before the one ALERT line; a plan pass never probes.
+    `unknown_streak_path` (None keeps
     no count, so a blind sensor stays fail-open exactly as before)
     persists the consecutive-blind-load count the load gate fails
     closed on: the claiming pass records this pass's reading inside
@@ -12270,6 +12687,19 @@ def run_pass(
                     )
             else:
                 unknown_passes = next_unknown_streak(0, load_per_cpu)
+            try:
+                _record_dashboard_api(
+                    addr=dashboard_api_addr,
+                    installed=dashboard_api_installed,
+                    probe=dashboard_api_probe,
+                    state_path=dashboard_api_state_path,
+                    alert_after_s=dashboard_api_alert_after_s,
+                    send=dashboard_api_send,
+                    err=err,
+                    now=moment,
+                )
+            except (OSError, ValueError, dashboardapi.DashboardApiError) as problem:
+                print(f"korapy drive: cannot record dashboard api state: {problem}", file=err)
             return _launching_pass(
                 store,
                 out,
@@ -12461,12 +12891,19 @@ def cmd_install_timer(args: argparse.Namespace) -> int:
         print(f"korapy drive: {problem}", file=sys.stderr)
         return USAGE
     try:
-        service_path, timer_path = install_timer(period=period)
+        service_path, timer_path, changed = install_timer(period=period)
     except units.Unreachable as problem:
         print(f"korapy drive: {problem}", file=sys.stderr)
         return UNREACHABLE
     except TimerError as problem:
         print(f"korapy drive: {problem}", file=sys.stderr)
         return USAGE
-    sys.stdout.write(f"installed {service_path}\ninstalled {timer_path}\nenabled {TIMER_NAME}\n")
+    if changed:
+        sys.stdout.write(
+            f"installed {service_path}\ninstalled {timer_path}\nenabled {TIMER_NAME}\n"
+        )
+    else:
+        sys.stdout.write(
+            f"unchanged {service_path}\nunchanged {timer_path}\nenabled {TIMER_NAME}\n"
+        )
     return OK

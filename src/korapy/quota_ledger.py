@@ -12,8 +12,9 @@ import fcntl
 import json
 import math
 import os
+import subprocess
 
-from korapy import paths
+from korapy import accounts, paths
 
 LEDGER_NAME = "quota.json"
 LOCK_SUFFIX = ".lock"
@@ -39,6 +40,30 @@ def empty() -> dict:
 def trim_error(text: object) -> str:
     """Failure text as one trimmed line, capped at ``ERROR_TEXT_LIMIT``."""
     return " ".join(str(text).split())[:ERROR_TEXT_LIMIT]
+
+
+def failure_note(exc: BaseException) -> str:
+    """One-line stored note for a caught reader failure.
+
+    The trimmed message, or the exception class when the message is
+    blank, so the ledger never stores a blank note that reads as no
+    cause. A timeout keeps only its class and deadline (never the
+    quoted command, whose arguments may carry tokens), like a reader
+    note. Home directories and long environment values are scrubbed
+    the same way as reader notes, so a reader that raises its raw
+    error still stores nothing sensitive. Both refresh paths record
+    through here. Total: never raises.
+    """
+    try:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            detail = accounts.note_detail(exc)
+            text = f"{type(exc).__name__} {detail}".strip()
+        else:
+            text = trim_error(str(exc)) or type(exc).__name__
+        text = accounts.scrub_note(text)
+    except Exception:
+        text = type(exc).__name__
+    return trim_error(text)
 
 
 def _as_epoch(value: object, label: str) -> float:

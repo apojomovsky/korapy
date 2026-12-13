@@ -13,14 +13,11 @@ import json
 import math
 import os
 import re
-import shutil
 
 from korapy import paths
-from korapy.runtimes import DEFAULT_MAX_TIME, check_prompt
+from korapy.runtimes import DEFAULT_MAX_TIME, check_prompt, resolve_binary
 
 NAME = "omp"
-#: Where omp installs for a user, when PATH does not have it.
-FALLBACK = "~/.local/bin/omp"
 CONFIG_NAME = "overlay.yml"
 #: The profile options the last `write_config` recorded, read back by `argv`.
 OPTIONS_NAME = "options.json"
@@ -41,8 +38,12 @@ _YAML_WORDS = frozenset({"y", "yes", "n", "no", "on", "off", "true", "false", "n
 
 @functools.cache
 def binary():
-    """The omp binary: on PATH, else the usual install location. Found once."""
-    return shutil.which("omp") or os.path.expanduser(FALLBACK)
+    """The omp binary: PATH, else beside the running korapy, else home. Found once.
+
+    Missing everywhere raises `FileNotFoundError` naming the bare
+    name; the launch turns it into a configuration error.
+    """
+    return resolve_binary(NAME)
 
 
 def _merge(base, forced):

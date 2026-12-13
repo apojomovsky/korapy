@@ -69,6 +69,7 @@ DAY_NAME = "drive.starts.json"
 BACKFILL_DAY_NAME = "backfill-day.json"
 STARVE_NAME = "starve.jsonl"
 STARVE_STATE_NAME = "starve-state.json"
+DASHBOARD_API_STATE_NAME = "dashboard-api.json"
 READ_STARVATION_NAME = "read-starvation.json"
 PACER_STARVATION_NAME = "pacer-starvation.json"
 
@@ -120,6 +121,11 @@ def starve_path(base=None):
 def starve_state_path(base=None):
     """The starvation episode and notify state, under `base` or the drive dir."""
     return os.path.join(base if base is not None else drive_dir(), STARVE_STATE_NAME)
+
+
+def dashboard_api_state_path(base=None):
+    """The dashboard API outage state, under `base` or the drive dir."""
+    return os.path.join(base if base is not None else drive_dir(), DASHBOARD_API_STATE_NAME)
 
 
 def read_starvation_path(base=None):
@@ -533,6 +539,38 @@ TIMER_NAME = "korapy-drive.timer"
 SERVICE_NAME = "korapy-drive.service"
 FAIL_SERVICE_NAME = "korapy-drive-fail.service"
 
+#: The korapy binary the shipped units start, in systemd specifier
+#: form: the `make install` location. An install elsewhere edits the
+#: installed unit, never this default. The one home of the binary
+#: fact: the drive, heartbeat and dashboard-API install steps all
+#: render through here, so the three can never disagree.
+TIMER_KORAPY_BIN = "%h/.local/bin/korapy"
+
+#: System directories every installed korapy unit keeps on PATH, after
+#: the unit binary's own directory. A unit inherits the user
+#: manager's thin PATH (no per-user bin dir), so without this line a
+#: unit finds `korapy` (absolute `ExecStart`) but nothing it spawns by
+#: bare name. The one home of the unit PATH fact: every install step
+#: renders through `unit_path_line`, so the units can never disagree.
+UNIT_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def unit_path_value(korapy_bin=TIMER_KORAPY_BIN) -> str:
+    """PATH value for an installed unit: the unit binary's own directory first.
+
+    `korapy_bin` is the binary the unit starts (the one binary fact);
+    its directory leads, so a unit keeps working when korapy and the
+    runtimes share an install dir outside the user bin. The shipped
+    `%h` form stays a specifier: never a home path, user name or host.
+    """
+    return f"{os.path.dirname(korapy_bin)}{os.pathsep}{UNIT_SYSTEM_PATH}"
+
+
+def unit_path_line(korapy_bin=TIMER_KORAPY_BIN) -> str:
+    """The `Environment=PATH=...` unit line for an installed unit. Pure."""
+    return f"Environment=PATH={unit_path_value(korapy_bin)}\n"
+
+
 #: Timeout for the read-only `systemctl is-enabled` query and for the
 #: install step's `daemon-reload` and `enable` calls.
 TIMER_TIMEOUT_S = 30
@@ -636,13 +674,11 @@ def timer_state(run=units.default_run) -> str:
     `units.Unreachable` (exit 3): a missing `systemctl`, a dead bus,
     or an answered state outside those known words, success or not.
     An unknown answer is never guessed at.
-    """
-    import subprocess
 
-    try:
-        proc = run(["systemctl", "--user", "is-enabled", TIMER_NAME], timeout=TIMER_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError) as err:
-        raise units.Unreachable(f"cannot ask whether {TIMER_NAME} is enabled: {err}") from err
+    The seam raise maps through the shared `units.run_step`, so this
+    probe and the two installs widen together.
+    """
+    proc = units.run_step(run, ["systemctl", "--user", "is-enabled", TIMER_NAME], TIMER_TIMEOUT_S)
     if proc.returncode == 127:
         detail = (proc.stderr or "").strip() or "systemctl not found (exit 127)"
         raise units.Unreachable(f"cannot ask whether {TIMER_NAME} is enabled: {detail}")

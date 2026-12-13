@@ -2729,9 +2729,9 @@ class TransitiveSeamClosure(unittest.TestCase):
                         found.add((name, top))
         allowlist = {
             (
-                "korapy.drivestate",
+                "korapy.accounts",
                 "subprocess",
-            ): "the timer-state systemctl seam; reads inject a fake run",
+            ): "failure notes name the TimeoutExpired type; spawns nothing",
             (
                 "korapy.github.gh",
                 "subprocess",
@@ -2753,6 +2753,10 @@ class TransitiveSeamClosure(unittest.TestCase):
                 "korapy.pushenv",
                 "subprocess",
             ): "the ssh-agent probe other verbs call; reads inject fakes instead",
+            (
+                "korapy.quota_ledger",
+                "subprocess",
+            ): "failure notes name the TimeoutExpired type; spawns nothing",
             ("korapy.registry", "socket"): "socket.gethostname tags live-agent rows; local only",
             ("korapy.serve", "socket"): "MSG_PEEK flag for the client-close probe; opens nothing",
             ("korapy.snapshot", "socket"): "socket.gethostname fills the fleet header; local only",

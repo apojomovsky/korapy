@@ -2,12 +2,13 @@
 
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
-from korapy import paths, quota_ledger as ql
+from korapy import accounts, paths, quota_ledger as ql
 
 T0 = 1_800_000_000.0
 
@@ -71,6 +72,73 @@ class RecordReadings(unittest.TestCase):
         error = fresh["readings"]["provider-a"]["error"]
         self.assertNotIn("\n", error)
         self.assertLessEqual(len(error), ql.ERROR_TEXT_LIMIT)
+
+
+class FailureNote(unittest.TestCase):
+    def test_a_message_records_trimmed(self):
+        self.assertEqual(ql.failure_note(ValueError("boom")), "boom")
+
+    def test_a_blank_message_records_its_class(self):
+        self.assertEqual(ql.failure_note(ValueError()), "ValueError")
+        self.assertTrue(ql.failure_note(ValueError("   ")).strip())
+
+    def test_a_raw_error_hides_homes_like_a_reader_note(self):
+        home = os.path.expanduser("~")
+        note = ql.failure_note(OSError(f"{home}/.local/bin/muse: denied"))
+        self.assertNotIn(home, note)
+        self.assertIn("~", note)
+
+    def test_a_raw_error_hides_another_accounts_home(self):
+        other = "/accounts/svc"
+        entries = [mock.Mock(pw_dir=other)]
+        with mock.patch("pwd.getpwall", return_value=entries):
+            note = ql.failure_note(OSError(f"{other}/.local/bin/muse: denied"))
+        self.assertNotIn(other, note)
+
+    def test_a_raw_error_hides_a_long_environment_value(self):
+        secret = "korapy-test-secret-2186-xyz"
+        with mock.patch.dict(os.environ, {"KORAPY_TEST_SECRET": secret}):
+            note = ql.failure_note(OSError(f"refused for {secret}"))
+        self.assertNotIn(secret, note)
+        self.assertIn("<redacted>", note)
+
+    def test_a_short_environment_value_stays_on_the_raw_path_by_design(self):
+        # Conscious deviation from the never-contains-an-environment-value
+        # acceptance (ticket 2186): values under ERROR_NOTE_MIN_SECRET stay
+        # so ordinary words survive; see the constant's comment.
+        fragment = "korapy7"
+        self.assertLess(len(fragment), accounts.ERROR_NOTE_MIN_SECRET)
+        with mock.patch.dict(os.environ, {"KORAPY_TEST_FRAGMENT": fragment}):
+            note = ql.failure_note(OSError(f"usage refused for {fragment}"))
+        self.assertIn(fragment, note)
+
+    def test_a_broken_scrub_falls_back_to_the_class(self):
+        raw = OSError("/accounts/svc/.local/bin/muse: denied")
+        with mock.patch.object(accounts, "scrub_note", side_effect=RuntimeError("no scrub")):
+            note = ql.failure_note(raw)
+        self.assertEqual(note, "OSError")
+        self.assertNotIn("/accounts/svc", note)
+
+    def test_a_raising_message_falls_back_to_the_class(self):
+        class BadStr(OSError):
+            def __str__(self):
+                raise RuntimeError("no string form")
+
+        note = ql.failure_note(BadStr())
+        self.assertEqual(note, "BadStr")
+
+    def test_a_timeout_names_only_its_deadline(self):
+        token = "korapy-test-token-2186-xyz"
+        err = subprocess.TimeoutExpired(["muse", "usage", "--json", "--token", token], 30)
+        note = ql.failure_note(err)
+        self.assertIn("TimeoutExpired", note)
+        self.assertIn("30", note)
+        self.assertNotIn(token, note)
+        self.assertNotIn("usage", note)
+
+    def test_a_timeout_without_a_deadline_still_names_its_class(self):
+        err = subprocess.TimeoutExpired(["muse", "usage", "--json"], None)  # ty: ignore[invalid-argument-type]
+        self.assertEqual(ql.failure_note(err), "TimeoutExpired")
 
 
 class ReactiveMarks(unittest.TestCase):

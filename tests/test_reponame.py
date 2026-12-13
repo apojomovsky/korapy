@@ -56,6 +56,7 @@ class RenameCountsTest(TempStoreTest):
                 "board_schemas": 0,
                 "board_add_cooldown": 0,
                 "board_missing": 0,
+                "pipeline": 0,
             },
         )
 
@@ -75,6 +76,7 @@ class RenameCountsTest(TempStoreTest):
                 "board_schemas": 0,
                 "board_add_cooldown": 0,
                 "board_missing": 0,
+                "pipeline": 1,
             },
         )
 
@@ -93,6 +95,7 @@ class RenameCountsTest(TempStoreTest):
                 "board_schemas": 0,
                 "board_add_cooldown": 0,
                 "board_missing": 0,
+                "pipeline": 0,
             },
         )
 
@@ -115,6 +118,7 @@ class RenameRepoTest(TempStoreTest):
                 "board_schemas": 0,
                 "board_add_cooldown": 0,
                 "board_missing": 0,
+                "pipeline": 1,
             },
         )
         self.assertEqual(
@@ -130,6 +134,7 @@ class RenameRepoTest(TempStoreTest):
                 "board_schemas": 0,
                 "board_add_cooldown": 0,
                 "board_missing": 0,
+                "pipeline": 0,
             },
         )
         self.assertEqual(store.rename_counts(NEW), counts)
@@ -159,6 +164,14 @@ class RenameRepoTest(TempStoreTest):
         self.assertFalse(store.add_skip_cooling(OLD, 2, now=NOW + 10.0))
         self.assertEqual(store.missing_for(NEW), [(NEW, 2, 1, NOW)])
         self.assertEqual(store.missing_for(OLD), [])
+
+    def test_pipeline_rows_move_with_their_repo(self):
+        store = populated(self.open())
+        counts = store.rename_repo(OLD, NEW)
+        self.assertEqual(counts["pipeline"], 1)
+        self.assertIsNone(store.pipeline_get(OLD, 1))
+        row = store.pipeline_get(NEW, 1)
+        self.assertEqual(row["stage"], "working")
 
     def test_claim_keeps_agent_and_epoch(self):
         store = populated(self.open())
@@ -199,6 +212,7 @@ class RenameRepoTest(TempStoreTest):
                 "board_schemas": 0,
                 "board_add_cooldown": 0,
                 "board_missing": 0,
+                "pipeline": 0,
             },
         )
         self.assertEqual(
@@ -214,6 +228,7 @@ class RenameRepoTest(TempStoreTest):
                 "board_schemas": 0,
                 "board_add_cooldown": 0,
                 "board_missing": 0,
+                "pipeline": 1,
             },
         )
 

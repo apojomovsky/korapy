@@ -83,6 +83,15 @@ class Record(SessionCase):
         self.assertFalse(os.path.exists(fresh))
 
 
+def _write_exe(directory, name):
+    """An executable file `name` in `directory`: a stand-in runtime binary."""
+    path = os.path.join(directory, name)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("#!/bin/sh\nexit 0\n")
+    os.chmod(path, 0o755)
+    return path
+
+
 class BinaryResolution(unittest.TestCase):
     def setUp(self):
         omp.binary.cache_clear()
@@ -91,20 +100,98 @@ class BinaryResolution(unittest.TestCase):
         self.addCleanup(muse.binary.cache_clear)
 
     def test_the_binary_on_path_wins(self):
-        with mock.patch("korapy.runtimes.omp.shutil.which", return_value="/opt/bin/omp"):
+        with mock.patch("korapy.runtimes.shutil.which", return_value="/opt/bin/omp"):
             self.assertEqual(omp.binary(), "/opt/bin/omp")
 
     def test_without_one_on_path_the_usual_install_location_is_used(self):
-        with mock.patch("korapy.runtimes.omp.shutil.which", return_value=None):
-            self.assertEqual(omp.binary(), os.path.expanduser("~/.local/bin/omp"))
-        with mock.patch("korapy.runtimes.muse.shutil.which", return_value=None):
-            self.assertEqual(muse.binary(), os.path.expanduser("~/.local/bin/muse"))
+        home = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-fake-home-"))
+        bindir = os.path.join(home, ".local", "bin")
+        os.makedirs(bindir)
+        _write_exe(bindir, "omp")
+        _write_exe(bindir, "muse")
+        with (
+            mock.patch("korapy.runtimes.shutil.which", return_value=None),
+            mock.patch("os.path.expanduser", return_value=os.path.join(bindir, "omp")),
+            mock.patch.object(rt.sys, "argv", ["korapy"]),
+        ):
+            self.assertEqual(omp.binary(), os.path.join(bindir, "omp"))
 
     def test_each_binary_is_found_once(self):
-        with mock.patch("korapy.runtimes.omp.shutil.which", return_value="/opt/bin/omp") as which:
+        with mock.patch("korapy.runtimes.shutil.which", return_value="/opt/bin/omp") as which:
             omp.binary()
             omp.binary()
         self.assertEqual(which.call_count, 1)
+
+
+class ResolveBinary(unittest.TestCase):
+    """The one runtime binary resolver: PATH, then the korapy dir, then fail.
+
+    A unit inherits the user manager's thin PATH, so a bare name that a
+    shell finds is missing inside the unit; the resolver looks next to
+    the running korapy executable before failing, and the failure names
+    the bare executable only.
+    """
+
+    def setUp(self):
+        self.root = self.enterContext(tempfile.TemporaryDirectory(prefix="korapy-resolve-"))
+
+    def test_the_binary_on_a_fake_path_wins(self):
+        bindir = os.path.join(self.root, "pathbin")
+        os.makedirs(bindir)
+        want = _write_exe(bindir, "muse")
+        with mock.patch.dict(os.environ, {"PATH": bindir}):
+            self.assertEqual(rt.resolve_binary("muse"), want)
+
+    def test_beside_the_korapy_directory_beats_the_home_fallback(self):
+        pathbin = os.path.join(self.root, "pathbin")
+        korabindir = os.path.join(self.root, "korapybin")
+        os.makedirs(pathbin)
+        os.makedirs(korabindir)
+        want = _write_exe(korabindir, "muse")
+        with mock.patch.dict(os.environ, {"PATH": pathbin}):
+            self.assertEqual(rt.resolve_binary("muse", extra_dir=korabindir), want)
+
+    def test_the_running_korapy_directory_is_found_without_an_explicit_dir(self):
+        pathbin = os.path.join(self.root, "pathbin")
+        korabindir = os.path.join(self.root, "korapybin")
+        os.makedirs(pathbin)
+        os.makedirs(korabindir)
+        _write_exe(korabindir, "korapy")
+        want = _write_exe(korabindir, "muse")
+        with (
+            mock.patch.dict(os.environ, {"PATH": pathbin}),
+            mock.patch.object(rt.sys, "argv", [os.path.join(korabindir, "korapy")]),
+            mock.patch("os.path.expanduser", return_value=os.path.join(self.root, "nohome")),
+        ):
+            self.assertEqual(rt.resolve_binary("muse"), want)
+
+    def test_a_missing_binary_fails_naming_only_the_bare_name(self):
+        pathbin = os.path.join(self.root, "pathbin")
+        os.makedirs(pathbin)
+        with (
+            mock.patch.dict(os.environ, {"PATH": pathbin}),
+            mock.patch("os.path.expanduser", return_value=os.path.join(self.root, "nohome")),
+        ):
+            with self.assertRaises(FileNotFoundError) as ctx:
+                rt.resolve_binary("muse", extra_dir=os.path.join(self.root, "empty"))
+        self.assertEqual(str(ctx.exception), "muse not found on PATH")
+        self.assertNotIn(self.root, str(ctx.exception))
+        self.assertNotIn(os.path.expanduser("~"), str(ctx.exception))
+
+    def test_a_non_executable_beside_korapy_is_skipped(self):
+        pathbin = os.path.join(self.root, "pathbin")
+        korabindir = os.path.join(self.root, "korapybin")
+        os.makedirs(pathbin)
+        os.makedirs(korabindir)
+        with open(os.path.join(korabindir, "muse"), "w", encoding="utf-8") as handle:
+            handle.write("not executable\n")
+        with (
+            mock.patch.dict(os.environ, {"PATH": pathbin}),
+            mock.patch("os.path.expanduser", return_value=os.path.join(self.root, "nohome")),
+        ):
+            with self.assertRaises(FileNotFoundError) as ctx:
+                rt.resolve_binary("muse", extra_dir=korabindir)
+        self.assertEqual(str(ctx.exception), "muse not found on PATH")
 
 
 class OmpArgv(unittest.TestCase):

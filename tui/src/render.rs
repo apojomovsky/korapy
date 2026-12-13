@@ -319,6 +319,22 @@ pub(crate) fn down_sentence(app: &App) -> Option<String> {
             &clean(detail),
             &words::compact_age(*age_s),
         )),
+        Some(Footer::BadSnapshot {
+            addr: Some(addr),
+            detail,
+            ..
+        }) if app.snapshot.is_none() => Some(words::bad_snapshot_at_line(
+            &clean(addr),
+            app.retry_in_s.max(1),
+            detail,
+        )),
+        Some(Footer::BadSnapshot { detail, .. }) if app.snapshot.is_none() => {
+            Some(words::bad_snapshot_line(words::NEVER, detail))
+        }
+        Some(Footer::BadSnapshot { age_s, detail, .. }) => Some(words::bad_snapshot_line(
+            &words::compact_age(*age_s),
+            detail,
+        )),
         _ => None,
     }
 }
@@ -339,6 +355,14 @@ pub enum Outage<'a> {
     Down {
         /// The tried address and retry countdown before the first read.
         cold: Option<(&'a str, u64)>,
+    },
+    /// Answered but unreadable; cold names the tried address and
+    /// retry, reason names the short failure detail from the footer.
+    BadSnapshot {
+        /// The tried address and retry countdown before the first read.
+        cold: Option<(&'a str, u64)>,
+        /// The short failure reason the title renders beside the age.
+        reason: Option<&'a str>,
     },
     /// Answered TCP but never replied; cold as above.
     Slow {
@@ -371,6 +395,10 @@ impl<'a> Outage<'a> {
                 elapsed_s: *elapsed_s,
                 cold,
             },
+            Some(crate::app::Footer::BadSnapshot { detail, .. }) => Outage::BadSnapshot {
+                cold,
+                reason: Some(detail.as_str()),
+            },
             Some(crate::app::Footer::Down { .. }) => Outage::Down { cold },
             Some(crate::app::Footer::DirectError { detail, .. }) => Outage::Direct {
                 detail: detail.as_str(),
@@ -390,7 +418,10 @@ impl<'a> Outage<'a> {
     pub fn cold(self) -> Option<(&'a str, u64)> {
         match self {
             Outage::Live { .. } => None,
-            Outage::Down { cold } | Outage::Slow { cold, .. } | Outage::Direct { cold, .. } => cold,
+            Outage::Down { cold }
+            | Outage::Slow { cold, .. }
+            | Outage::Direct { cold, .. }
+            | Outage::BadSnapshot { cold, .. } => cold,
         }
     }
 }
@@ -412,6 +443,12 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
                 None => words::UNKNOWN_HOST.to_string(),
             };
             match outage {
+                Outage::BadSnapshot { reason, .. } => {
+                    return format!(
+                        "{host}  {}",
+                        words::bad_snapshot_line(&words::compact_age(age_s), reason.unwrap_or(""))
+                    );
+                }
                 Outage::Down { .. } => {
                     return format!("{host}  {}", words::down_line(&words::compact_age(age_s)));
                 }
@@ -467,6 +504,13 @@ pub(crate) fn title_for(snapshot: Option<&Snapshot>, age_s: u64, outage: Outage<
             Outage::Direct { detail, cold: None } => {
                 words::direct_failed_cold_line(&clean(detail), 1)
             }
+            Outage::BadSnapshot {
+                cold: Some((addr, retry_s)),
+                reason,
+            } => words::bad_snapshot_at_line(&clean(addr), retry_s.max(1), reason.unwrap_or("")),
+            Outage::BadSnapshot { cold: None, reason } => {
+                words::bad_snapshot_line(words::NEVER, reason.unwrap_or(""))
+            }
             Outage::Live { .. } => words::NO_SNAPSHOT_YET.to_string(),
         },
     }
@@ -485,7 +529,9 @@ pub fn footer_line(app: &App) -> String {
         // through the same clean as every server string, so a
         // control byte there can never move the cursor either.
         Some(Footer::Waiting { addr }) => words::waiting_line(&clean(addr)),
-        Some(Footer::Down { .. }) | Some(Footer::Slow { .. }) => {
+        Some(Footer::Down { .. })
+        | Some(Footer::Slow { .. })
+        | Some(Footer::BadSnapshot { .. }) => {
             down_sentence(app).unwrap_or_else(|| words::down_line(words::NEVER))
         }
         Some(Footer::DirectError { .. }) => {
@@ -2740,6 +2786,9 @@ pub(crate) fn cold_info(app: &App) -> Option<(&str, u64)> {
         })
         | Some(Footer::Slow {
             addr: Some(addr), ..
+        })
+        | Some(Footer::BadSnapshot {
+            addr: Some(addr), ..
         }) if app.snapshot.is_none() => Some((addr.as_str(), app.retry_in_s.max(1))),
         // The direct read is local, so no address rides along: the
         // shared slot carries the retry countdown the cold line
@@ -2828,6 +2877,7 @@ pub fn plain_agents_lines(app: &App, ascii: bool) -> Vec<String> {
         Some(crate::app::Footer::Ok { .. })
         | Some(crate::app::Footer::Down { .. })
         | Some(crate::app::Footer::Slow { .. })
+        | Some(crate::app::Footer::BadSnapshot { .. })
         | None => {}
         _ => lines.push(footer_line(app)),
     }
@@ -2892,6 +2942,7 @@ pub fn plain_lines(app: &App, ascii: bool) -> Vec<String> {
         Some(crate::app::Footer::Ok { .. })
         | Some(crate::app::Footer::Down { .. })
         | Some(crate::app::Footer::Slow { .. })
+        | Some(crate::app::Footer::BadSnapshot { .. })
         | None => {}
         _ => lines.push(footer_line(app)),
     }
@@ -7295,9 +7346,20 @@ mod tests {
                             "nocolor={nocolor} help={help}: one heavy frame reads"
                         );
                     }
+                    // Ticket 2168: Running now draws first, so its
+                    // title line sits above the centered modal while
+                    // Needs you moved under it.
+                    // Ticket 2168 moved Running now above Needs you: the
+                    // shorter Enter popup leaves the top title thin
+                    // above it, while the taller help box reaches it
+                    // and truncates it mid-word. Each overlay leaves
+                    // the other title whole, so the test reads the
+                    // title that overlay spares: the surviving
+                    // corner proves the dimmed Home draws thin.
+                    let needle = if help { "Needs you" } else { "Running now" };
                     let frame = out
                         .lines()
-                        .find(|line| line.contains("Needs you"))
+                        .find(|line| line.contains(needle))
                         .unwrap_or("")
                         .to_string();
                     if ascii {
@@ -9097,6 +9159,45 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_first_request_adds_the_reason_beside_the_retry() {
+        // The first direct read answers a body that is not a
+        // snapshot: the screen stays an honest empty and names the
+        // reason with the live retry countdown, so nothing passes
+        // for a live view.
+        use crate::client::ClientError;
+        let mut app = App::default();
+        app.poll_s = 5;
+        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
+        app.note_fetch(Err(ClientError::Direct(
+            "invalid snapshot: expected value".to_string(),
+        )));
+        let line = footer_line(&app);
+        assert!(
+            line.contains("Snapshot read failed (invalid snapshot: expected value)"),
+            "the unreadable footer names the reason, got {line:?}"
+        );
+        assert!(
+            line.contains("retrying in"),
+            "the unreadable footer counts down the retry, got {line:?}"
+        );
+        assert!(
+            !line.contains("Cannot reach") && !line.contains("unreachable"),
+            "the unreadable footer never reads as unreachable, got {line:?}"
+        );
+        let mut terminal = backend(80, 24);
+        draw_home(&mut terminal, &app, false).unwrap();
+        let out = rendered(&terminal);
+        assert!(
+            out.contains("invalid snapshot: expected value"),
+            "the drawn screen names the reason, got {out:?}"
+        );
+        assert!(
+            !out.contains("data as of"),
+            "no live as-of line without a first read, got {out:?}"
+        );
+    }
+
+    #[test]
     fn the_agent_view_names_the_outage_once() {
         use crate::app::Screen;
         let mut app = down_app();
@@ -9489,11 +9590,11 @@ mod tests {
 
     /// One short Home screen with a one-line peek tail through the
     /// real draw path: 120x15 with the pane open and Agents focused.
-    /// The lists size first, so the pair keeps every row while Needs
-    /// you gives way entirely and the starved peek stays undrawn;
-    /// the screen pins that order at the short size. Stored under
-    /// `tests/screens/` beside the peek matrix; the author reads the
-    /// stored screen.
+    /// The lists size first, so Running now keeps its rows while
+    /// Needs you, Limits and the starved peek stay undrawn until
+    /// focused; the screen pins that order at the short size.
+    /// Stored under `tests/screens/` beside the peek matrix; the
+    /// author reads the stored screen.
     fn home_peek_short_screen(width: u16, height: u16, ascii: bool, name: &str) {
         use crate::home::HomeState;
         use crate::model::{PeekDoc, PeekLine};
@@ -9531,14 +9632,14 @@ mod tests {
         let mut terminal = backend(width, height);
         draw_home(&mut terminal, &app, ascii).unwrap();
         let out = rendered(&terminal);
-        // The verdict and the pair hold at the short size; Needs you
-        // and the starved peek draw nothing, while focus and
-        // selection keep working on the tables.
+        // The verdict and Running now hold at the short size; Needs
+        // you, Limits and the starved peek draw nothing until
+        // focused, while focus and selection keep working on the
+        // tables.
         for marker in [
             "7 things need you (2 running, 1 waiting, 1 held).",
             "data as of 19:42:16, 3 s ago",
             "Running now",
-            "Limits",
         ] {
             let head = truncate_line(marker, width, ascii);
             assert!(
@@ -9546,7 +9647,7 @@ mod tests {
                 "{name}: the buffer keeps {head:?}, got {out:?}"
             );
         }
-        for gone in ["Needs you", "Peek: repo-"] {
+        for gone in ["Needs you", "Limits", "Peek: repo-"] {
             assert!(
                 !out.contains(gone),
                 "{name}: no {gone:?} at the short size, got {out:?}"
@@ -9759,10 +9860,11 @@ mod tests {
                 "plain names no keys, found {key:?} in {text:?}"
             );
         }
+        // Ticket 2168: Limits closes the print below the lists. At
+        // the plain height every row fits, so the last pane closes
+        // with a bare bottom border instead of a count or label.
         assert!(
-            lines.last().is_some_and(|last| last.contains("ended")
-                || last.contains("repo-")
-                || last.contains("pipeline:")),
+            lines.last().is_some_and(|last| last.starts_with('└')),
             "the panes close the print, got {:?}",
             lines.last()
         );
@@ -10153,6 +10255,28 @@ mod tests {
         height: u16,
         ascii: bool,
     ) -> (ratatui::buffer::Buffer, String) {
+        screen_at_focus(
+            theme,
+            depth,
+            width,
+            height,
+            ascii,
+            crate::layout::Pane::NeedsYou,
+        )
+    }
+
+    /// The same screen with the focus parked: the meter asserts
+    /// park on Limits because Ticket 2168 keeps the unfocused
+    /// Limits pane to its chrome with the scroll count at the
+    /// floor, rows when focused.
+    fn screen_at_focus(
+        theme: crate::theme::Theme,
+        depth: crate::theme::ColorDepth,
+        width: u16,
+        height: u16,
+        ascii: bool,
+        focus: crate::layout::Pane,
+    ) -> (ratatui::buffer::Buffer, String) {
         use crate::theme::Palette;
         let mut app = App::default();
         app.snapshot = Some(fixture_snapshot());
@@ -10162,6 +10286,7 @@ mod tests {
         });
         app.selected = Some("agent-b2".to_string());
         app.home = crate::home::HomeState {
+            focus,
             fold_ended: false,
             ..crate::home::HomeState::default()
         };
@@ -10259,28 +10384,37 @@ mod tests {
             );
             // The meter fill reads the row's server-sent tone: the
             // fill ok, the tick text, the track border-unfocused dim.
-            let my = out
+            // Parked on Limits so a meter row draws at the floor.
+            let (meter_buffer, meter_out) = screen_at_focus(
+                Theme::Dark,
+                ColorDepth::Ansi16,
+                width,
+                height,
+                false,
+                crate::layout::Pane::Limits,
+            );
+            let my = meter_out
                 .lines()
                 .position(|row| row.contains("42%"))
                 .expect("a 42% meter draws") as u16;
-            let mrow = out.lines().nth(my as usize).unwrap();
+            let mrow = meter_out.lines().nth(my as usize).unwrap();
             let mx = |needle: &str| {
                 mrow[..mrow.find(needle).expect("the needle draws")]
                     .chars()
                     .count() as u16
             };
             assert_eq!(
-                buffer[(mx("\u{2588}"), my)].fg,
+                meter_buffer[(mx("\u{2588}"), my)].fg,
                 Color::Green,
                 "{tag}: meter fill ok"
             );
             assert_eq!(
-                buffer[(mx("\u{254e}"), my)].fg,
+                meter_buffer[(mx("\u{254e}"), my)].fg,
                 Color::Reset,
                 "{tag}: meter tick text"
             );
             assert!(
-                buffer[(mx("\u{2591}"), my)]
+                meter_buffer[(mx("\u{2591}"), my)]
                     .modifier
                     .contains(Modifier::DIM),
                 "{tag}: meter track dim"
@@ -10375,25 +10509,38 @@ mod tests {
                     .chars()
                     .count() as u16;
                 assert_eq!(buffer[(dx, dy)].fg, rgb(hexes.2), "{tag}: you {theme:?}");
-                let my = out
+                // Parked on Limits so a meter row draws at the floor.
+                let (meter_buffer, meter_out) = screen_at_focus(
+                    theme,
+                    ColorDepth::Truecolor,
+                    width,
+                    height,
+                    false,
+                    crate::layout::Pane::Limits,
+                );
+                let my = meter_out
                     .lines()
                     .position(|row| row.contains("42%"))
                     .expect("a 42% meter draws") as u16;
-                let mrow = out.lines().nth(my as usize).unwrap();
+                let mrow = meter_out.lines().nth(my as usize).unwrap();
                 let mx = mrow[..mrow.find('\u{2588}').expect("the fill draws")]
                     .chars()
                     .count() as u16;
                 assert_eq!(
-                    buffer[(mx, my)].fg,
+                    meter_buffer[(mx, my)].fg,
                     rgb(hexes.1),
                     "{tag}: meter fill {theme:?}"
                 );
                 assert_ne!(
-                    buffer[(mx, my)].fg,
+                    meter_buffer[(mx, my)].fg,
                     Color::Rgb(255, 255, 255),
                     "{tag}: no white"
                 );
-                assert_ne!(buffer[(mx, my)].fg, Color::Indexed(231), "{tag}: no 231");
+                assert_ne!(
+                    meter_buffer[(mx, my)].fg,
+                    Color::Indexed(231),
+                    "{tag}: no 231"
+                );
                 let hrow = out.lines().nth(height as usize - 1).unwrap();
                 let hx = hrow[..hrow.find("q quit").expect("the hint draws")]
                     .chars()

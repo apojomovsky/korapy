@@ -1264,6 +1264,19 @@ class FailureUnitTest(unittest.TestCase):
         text = drive.fail_service_text("/opt/fleet/bin/korapy")
         self.assertIn("ExecStart=/opt/fleet/bin/korapy drive note-failure", text)
 
+    def test_the_failure_unit_keeps_the_unit_binary_dir_on_path(self):
+        text = drive.fail_service_text()
+        self.assertIn(
+            "Environment=PATH=%h/.local/bin:"
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+            text,
+        )
+
+    def test_the_failure_unit_path_follows_an_explicit_binary(self):
+        text = drive.fail_service_text("/opt/fleet/bin/korapy")
+        self.assertIn("Environment=PATH=/opt/fleet/bin:", text)
+        self.assertNotIn("%h", text)
+
     def test_the_parser_knows_note_failure(self):
         from korapy import cli
 
@@ -1277,7 +1290,7 @@ class FailureUnitTest(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="korapy-fail-home-")
         env = {"XDG_CONFIG_HOME": os.path.join(tmp, "config")}
         text = drive.fail_service_text()
-        service_path, timer_path = drive.install_timer(
+        service_path, timer_path, _ = drive.install_timer(
             env=env,
             run=lambda argv, timeout: subprocess.CompletedProcess(argv, 0, "", ""),
         )

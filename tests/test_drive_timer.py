@@ -45,6 +45,28 @@ class UnitText(unittest.TestCase):
         text = drive.service_text("/opt/fleet/bin/korapy")
         self.assertIn("ExecStart=/opt/fleet/bin/korapy drive", text)
 
+    def test_service_keeps_the_unit_binary_dir_on_path(self):
+        # A user unit inherits the user manager's thin PATH (no
+        # per-user bin dir), so the pass would find `korapy` (absolute
+        # ExecStart) but no bare `muse` it spawns. The unit carries the
+        # shipped bin dir first, then the system directories.
+        text = drive.service_text()
+        self.assertIn(
+            "Environment=PATH=%h/.local/bin:"
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
+            text,
+        )
+
+    def test_service_path_follows_an_explicit_binary_not_a_hard_coded_home(self):
+        text = drive.service_text("/opt/fleet/bin/korapy")
+        self.assertIn("Environment=PATH=/opt/fleet/bin:", text)
+        self.assertNotIn("%h", text)
+
+    def test_service_path_uses_only_specifiers_never_a_home_path(self):
+        text = drive.service_text()
+        self.assertNotIn("$HOME", text)
+        self.assertNotIn(os.path.expanduser("~"), text)
+
     def test_timer_waits_for_a_gap_after_each_pass_instead_of_catching_up(self):
         text = drive.timer_text()
         self.assertIn(f"OnUnitInactiveSec={drive.TIMER_GAP}", text)
@@ -205,6 +227,41 @@ class TimerState(unittest.TestCase):
         with self.assertRaises(units.Unreachable):
             drive.timer_state(run=run)
 
+    def test_a_seam_raise_is_unreachable(self):
+        for error in (
+            OSError("no manager on this host"),
+            subprocess.TimeoutExpired(["systemctl"], 30),
+        ):
+
+            def run(argv, timeout, _error=error):
+                raise _error
+
+            with self.subTest(error=error), self.assertRaises(units.Unreachable) as ctx:
+                drive.timer_state(run=run)
+            self.assertEqual(ctx.exception.exit_code, 3)
+
+    def test_the_state_query_reaches_the_shared_run_step(self):
+        seen = []
+
+        def seam(argv, timeout):
+            seen.append((argv, timeout))
+            return proc("enabled\n")
+
+        def stepped(seam_arg, argv, timeout):
+            return seam(argv, timeout=timeout)
+
+        with mock.patch.object(units, "run_step", side_effect=stepped) as reached:
+            self.assertEqual(drive.timer_state(run=seam), "enabled")
+        reached.assert_called_once_with(
+            seam,
+            ["systemctl", "--user", "is-enabled", drive.TIMER_NAME],
+            drive.TIMER_TIMEOUT_S,
+        )
+        self.assertEqual(
+            seen,
+            [(["systemctl", "--user", "is-enabled", drive.TIMER_NAME], drive.TIMER_TIMEOUT_S)],
+        )
+
     def test_an_absent_systemctl_is_unreachable_through_the_real_seam(self):
         empty = tempfile.mkdtemp(prefix="korapy-no-systemctl-")
         with mock.patch.dict(os.environ, {"PATH": empty}):
@@ -337,7 +394,8 @@ class InstallTimer(unittest.TestCase):
             seen.append(argv)
             return proc("")
 
-        service_path, timer_path = drive.install_timer(env=env, run=run)
+        service_path, timer_path, changed = drive.install_timer(env=env, run=run)
+        self.assertTrue(changed)
         for path in (service_path, timer_path):
             with open(path, encoding="utf-8") as handle:
                 self.assertTrue(handle.read().strip())
@@ -359,9 +417,43 @@ class InstallTimer(unittest.TestCase):
         def run(argv, timeout):
             return proc("")
 
-        first = drive.install_timer(env=env, run=run)
-        second = drive.install_timer(env=env, run=run)
-        self.assertEqual(first, second)
+        service_path, timer_path, first_changed = drive.install_timer(env=env, run=run)
+        second_path, second_timer, second_changed = drive.install_timer(env=env, run=run)
+        self.assertTrue(first_changed)
+        self.assertFalse(second_changed)
+        self.assertEqual((service_path, timer_path), (second_path, second_timer))
+
+    def test_reinstall_reports_unchanged_and_skips_the_reload(self):
+        env = home_env()
+        seen = []
+
+        def run(argv, timeout):
+            seen.append(argv)
+            return proc("")
+
+        drive.install_timer(env=env, run=run)
+        seen.clear()
+        service_path, timer_path, changed = drive.install_timer(env=env, run=run)
+        self.assertFalse(changed)
+        # Unchanged units need no reload, but the timer is still
+        # ensured enabled and started.
+        self.assertEqual(seen, [["systemctl", "--user", "enable", "--now", drive.TIMER_NAME]])
+
+    def test_reinstall_updates_a_stale_unit_and_reports_the_change(self):
+        env = home_env()
+
+        def run(argv, timeout):
+            return proc("")
+
+        service_path, _, first_changed = drive.install_timer(env=env, run=run)
+        self.assertTrue(first_changed)
+        # A unit from before the PATH line reads stale: reinstalling
+        # (here under a new binary dir, like a moved install) rewrites
+        # it and reports the change.
+        _, _, changed = drive.install_timer(env=env, run=run, korapy_bin="/opt/fleet/bin/korapy")
+        self.assertTrue(changed)
+        with open(service_path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), drive.service_text("/opt/fleet/bin/korapy"))
 
     def test_a_reload_failure_is_exit_4_naming_the_step(self):
         def run(argv, timeout):
@@ -391,6 +483,19 @@ class InstallTimer(unittest.TestCase):
         with self.assertRaises(units.Unreachable) as ctx:
             drive.install_timer(env=home_env(), run=run)
         self.assertEqual(ctx.exception.exit_code, 3)
+
+    def test_a_seam_raise_is_unreachable(self):
+        for error in (
+            OSError("no manager on this host"),
+            subprocess.TimeoutExpired(["systemctl"], 30),
+        ):
+
+            def run(argv, timeout, _error=error):
+                raise _error
+
+            with self.subTest(error=error), self.assertRaises(units.Unreachable) as ctx:
+                drive.install_timer(env=home_env(), run=run)
+            self.assertEqual(ctx.exception.exit_code, 3)
 
     def test_an_absent_systemctl_is_unreachable_through_the_real_seam(self):
         empty = tempfile.mkdtemp(prefix="korapy-no-systemctl-")
@@ -494,7 +599,7 @@ class InstallVerb(unittest.TestCase):
         from contextlib import redirect_stdout
 
         with (
-            mock.patch.object(drive, "install_timer", return_value=("/s", "/t")) as installed,
+            mock.patch.object(drive, "install_timer", return_value=("/s", "/t", True)) as installed,
             mock.patch.object(drive.settings, "load", return_value={"drive.period": "5min"}),
         ):
             with redirect_stdout(io.StringIO()):
@@ -509,7 +614,7 @@ class InstallVerb(unittest.TestCase):
         from contextlib import redirect_stdout
 
         with (
-            mock.patch.object(drive, "install_timer", return_value=("/s", "/t")) as installed,
+            mock.patch.object(drive, "install_timer", return_value=("/s", "/t", True)) as installed,
             mock.patch.object(drive.settings, "load", return_value={"drive.period": "10min"}),
         ):
             with redirect_stdout(io.StringIO()):
@@ -581,7 +686,7 @@ class InstallVerb(unittest.TestCase):
 
         out = io.StringIO()
         with (
-            mock.patch.object(drive, "install_timer", return_value=("/u/svc", "/u/tmr")),
+            mock.patch.object(drive, "install_timer", return_value=("/u/svc", "/u/tmr", True)),
             mock.patch.object(drive.settings, "load", return_value={"drive.period": "5min"}),
         ):
             with redirect_stdout(out):
@@ -592,6 +697,27 @@ class InstallVerb(unittest.TestCase):
         self.assertIn("/u/svc", out.getvalue())
         self.assertIn(drive.TIMER_NAME, out.getvalue())
 
+    def test_install_reports_installed_and_unchanged(self):
+        import io
+        from contextlib import redirect_stdout
+
+        for changed, word in ((True, "installed"), (False, "unchanged")):
+            out = io.StringIO()
+            with (
+                mock.patch.object(
+                    drive, "install_timer", return_value=("/u/svc", "/u/tmr", changed)
+                ),
+                mock.patch.object(drive.settings, "load", return_value={"drive.period": "5min"}),
+            ):
+                with redirect_stdout(out):
+                    code = drivehub.cmd_drive(
+                        argparse.Namespace(plan=False, drive_verb="install-timer")
+                    )
+            self.assertEqual(code, 0)
+            self.assertIn(f"{word} /u/svc", out.getvalue())
+            self.assertIn(f"{word} /u/tmr", out.getvalue())
+            self.assertIn(f"enabled {drive.TIMER_NAME}", out.getvalue())
+
     def test_install_writes_a_given_period(self):
         env = home_env()
         seen = []
@@ -600,7 +726,7 @@ class InstallVerb(unittest.TestCase):
             seen.append(argv)
             return proc("")
 
-        _, timer_path = drive.install_timer(env=env, run=run, period="10min")
+        _, timer_path, _ = drive.install_timer(env=env, run=run, period="10min")
         with open(timer_path, encoding="utf-8") as handle:
             self.assertIn("OnUnitInactiveSec=10min", handle.read())
 
@@ -610,7 +736,7 @@ class InstallVerb(unittest.TestCase):
         def run(argv, timeout):
             return proc("")
 
-        _, timer_path = drive.install_timer(env=env, run=run)
+        _, timer_path, _ = drive.install_timer(env=env, run=run)
         with open(timer_path, encoding="utf-8") as handle:
             self.assertIn(f"OnUnitInactiveSec={drive.TIMER_GAP}", handle.read())
 

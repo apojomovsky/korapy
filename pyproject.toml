@@ -237,8 +237,13 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "scripts/pre_pr_check.py" = ["TID251"]
 # Operator release script: git and tags through subprocess.
 "scripts/release.py" = ["TID251"]
+# Failure notes name the TimeoutExpired type; the module spawns nothing.
+"src/korapy/accounts.py" = ["TID251"]
 # Grandfathered local git helper; no injection point yet.
 "src/korapy/budget.py" = ["TID251"]
+# Probe seams: the loopback health reader (tests pass fetch) and the
+# systemd unit query (tests pass run).
+"src/korapy/dashboardapi.py" = ["TID251"]
 # The probe seam: one argv runner, tests inject.
 "src/korapy/deps.py" = ["TID251"]
 # The docker seam, plus proof-checked rmtree under --apply.
@@ -247,8 +252,6 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/doctor.py" = ["TID251"]
 # Hostname only, no traffic.
 "src/korapy/drive.py" = ["TID251"]
-# Grandfathered function-level git call.
-"src/korapy/drivestate.py" = ["TID251"]
 # The one git seam: tests inject fakes.
 "src/korapy/gc.py" = ["TID251"]
 # Proof-checked rmtree fallback under --apply.
@@ -287,6 +290,8 @@ banned-api."shutil.rmtree" = { msg = "prove nothing is lost first; removal stays
 "src/korapy/push.py" = ["TID251"]
 # run defaults to subprocess; tests inject.
 "src/korapy/pushenv.py" = ["TID251"]
+# Failure notes name the TimeoutExpired type; the module spawns nothing.
+"src/korapy/quota_ledger.py" = ["TID251"]
 # Hostname only, no traffic.
 "src/korapy/registry.py" = ["TID251"]
 # Grandfathered resource probes.

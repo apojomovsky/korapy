@@ -426,19 +426,56 @@ pub struct QuotaWindow {
     pub used_pct: Option<f64>,
 }
 
+/// One provider's windows: a map when the reader ran, null when
+/// the read failed. Null reads as no windows (a null window entry
+/// reads as no reading for that window), so one failing reader
+/// never breaks the whole snapshot decode; the provider still lists
+/// with its state and staleness, and the Limits card carries the
+/// server's failure note.
+fn de_quota_windows<'de, D>(de: D) -> Result<BTreeMap<String, QuotaWindow>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt: Option<BTreeMap<String, Option<QuotaWindow>>> = Option::deserialize(de)?;
+    Ok(opt
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(window, reading)| reading.map(|reading| (window, reading)))
+        .collect())
+}
+
 /// One provider's allowance state and windows, as the server sends
 /// them. The meter tones only from this `state` (`low` and
 /// `exhausted` name a tone); the TUI keeps no threshold of its own.
 /// `stale` marks a reading too old to trust (the web's `old data`
-/// mark); a missing flag reads as fresh.
+/// mark); a missing flag reads as fresh. The failure note rides
+/// beside the windows: `stale_reason` (the server's reason word,
+/// `reader failed` when a read fails), `error` (the recorded failure
+/// text) and `read_failed` (the recorded-failure flag), so a failed
+/// reader names its cause on the Limits table instead of vanishing.
+/// A null-versus-map audit of the sibling fields: `providers` is
+/// always a map (the builder builds the dict), `state`,
+/// `stale_reason` and `error` are strings or null (plain `Option`
+/// reads both), `read_failed` is a bool when sent (a missing flag
+/// reads as no recorded failure), and window `used_pct` reads
+/// through `de_opt_f64`. The server's `mark` (the stored reactive
+/// mark, a dict or null), `read_at`, `reader`, `source` and
+/// `error_trimmed` are not modeled: like every other unread field
+/// they are ignored, so null and missing both read fine.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct QuotaProvider {
     #[serde(default)]
     pub state: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_quota_windows")]
     pub windows: BTreeMap<String, QuotaWindow>,
     #[serde(default)]
     pub stale: Option<bool>,
+    #[serde(default)]
+    pub stale_reason: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub read_failed: Option<bool>,
 }
 
 /// The `quota` section: providers keyed by name in sorted order, so
@@ -479,15 +516,31 @@ pub struct LoopState {
     pub pause_kind: Option<String>,
 }
 
-/// The `holds` panel.
+/// The `holds` panel: the held rows, or the string `unknown` while
+/// the holds inputs are uncollected (never a section error), so the
+/// ready-or-unknown shape mirrors the attention panel above. The
+/// one reader for a held reason goes through `held_rows`, never the
+/// raw field.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
 pub struct Holds {
     #[serde(default, rename = "loop")]
     pub loop_state: LoopState,
     #[serde(default)]
-    pub tickets: Vec<serde_json::Value>,
+    pub tickets: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]
-    pub area_locks: Vec<serde_json::Value>,
+    pub area_locks: Option<ListOrUnknown<serde_json::Value>>,
+}
+
+impl Holds {
+    /// The held rows when collected: the ready list, else no rows.
+    /// An uncollected panel (`unknown`) or an absent one lists no
+    /// holds, so the Log tab reads no hold reason instead of failing.
+    pub fn held_rows(&self) -> &[serde_json::Value] {
+        match self.tickets.as_ref() {
+            Some(ListOrUnknown::Items(rows)) => rows,
+            _ => &[],
+        }
+    }
 }
 
 /// One planned start inside `plan.next`.
@@ -514,8 +567,12 @@ pub struct Plan {
     pub waits: Option<ListOrUnknown<String>>,
     #[serde(default, deserialize_with = "de_opt_f64")]
     pub next_pass_in_s: Option<f64>,
-    #[serde(default)]
-    pub starts_remaining: Option<u32>,
+    /// The starts left under the daily cap: a count when the drive
+    /// section names one, null when the cap is off, the string
+    /// `unknown` while the drive section is missing, so the lenient
+    /// integer reader owns it like the handled count above.
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub starts_remaining: Option<i64>,
 }
 
 fn de_list_or_unknown<'de, D, T>(de: D) -> Result<Option<ListOrUnknown<T>>, D::Error>
@@ -538,8 +595,11 @@ pub struct Attention {
     pub ready_to_merge: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]
     pub research: Option<ListOrUnknown<serde_json::Value>>,
-    #[serde(default)]
-    pub coordinator_handled: Option<u32>,
+    /// The rows the coordinator owns: a count when collected, the
+    /// string `unknown` beside healthy rows while uncollected, so
+    /// the lenient integer reader owns it like the header offset.
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub coordinator_handled: Option<i64>,
     #[serde(default)]
     pub doctor_failing: Option<ListOrUnknown<serde_json::Value>>,
     #[serde(default)]
@@ -1128,6 +1188,315 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unknown_holds_lists_decode_as_unknown_not_a_failure() {
+        // The server sends `"tickets": "unknown"` and
+        // `"area_locks": "unknown"` while the holds inputs are
+        // uncollected; the whole snapshot must still decode.
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 14,
+            "holds": {"loop": {
+                "paused": "unknown", "frozen": "unknown", "reason": "unknown",
+                "since": "unknown", "pause_kind": "unknown",
+            }, "tickets": "unknown", "area_locks": "unknown"},
+        }))
+        .expect("unknown holds lists decode");
+        let holds = doc.holds.expect("holds present");
+        assert!(
+            matches!(holds.tickets, Some(ListOrUnknown::Unknown(_))),
+            "unknown tickets read as unknown, got {:?}",
+            holds.tickets
+        );
+        assert!(
+            matches!(holds.area_locks, Some(ListOrUnknown::Unknown(_))),
+            "unknown area locks read as unknown, got {:?}",
+            holds.area_locks
+        );
+        assert!(holds.held_rows().is_empty(), "unknown holds list no rows");
+    }
+
+    #[test]
+    fn unknown_panel_counts_decode_as_no_reading() {
+        // The additive panels send counts as `"unknown"` while
+        // their inputs are uncollected; they read as no reading,
+        // never as a whole-snapshot parse failure.
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 14,
+            "attention": {
+                "state": "unknown",
+                "needs_decision": "unknown",
+                "ready_to_merge": "unknown",
+                "research": "unknown",
+                "coordinator_handled": "unknown",
+                "doctor_failing": "unknown",
+                "held_attention": "unknown",
+                "items": "unknown",
+            },
+            "plan": {
+                "state": "unknown",
+                "next": "unknown",
+                "waits": "unknown",
+                "next_pass_in_s": "unknown",
+                "starts_remaining": "unknown",
+            },
+        }))
+        .expect("unknown panel counts decode");
+        assert_eq!(
+            doc.attention
+                .expect("attention present")
+                .coordinator_handled,
+            None,
+            "unknown handled count reads as no reading"
+        );
+        assert_eq!(
+            doc.plan.expect("plan present").starts_remaining,
+            None,
+            "unknown remaining count reads as no reading"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_of_the_shape_the_server_sends_decodes() {
+        // The live shape: 136 agent rows (ended and running agents,
+        // worker and reviewer roles, ticketless rows), the additive
+        // panels as `unknown`, a decision item carrying options,
+        // problems and labels, and a stuck item carrying none of
+        // those keys. Every section decodes and the row count
+        // survives.
+        let mut agents = Vec::new();
+        for i in 0..136 {
+            let status = if i % 3 == 2 { "lost" } else { "running" };
+            let role = if i % 3 == 2 { "reviewer" } else { "worker" };
+            if i % 9 == 8 {
+                agents.push(
+                    serde_json::json!({"id": format!("a{i}"), "status": status, "role": role}),
+                );
+            } else {
+                agents.push(serde_json::json!({
+                    "id": format!("a{i}"),
+                    "project": format!("proj-{}", i % 5),
+                    "repo": format!("repo-{}", i % 5),
+                    "number": i + 1,
+                    "runtime": "omp",
+                    "role": role,
+                    "profile": "p1",
+                    "model": "m1",
+                    "title": "t",
+                    "state": "live",
+                    "status": status,
+                    "idle_s": 10,
+                    "doing": "working",
+                    "activity": "waiting on checks",
+                    "started_by": "loop",
+                    "started_at": 1_799_999_900.0,
+                    "last_seen": 1_799_999_990.0,
+                    "note": "n",
+                    "typical_s": null,
+                    "long": false,
+                }));
+            }
+        }
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 14,
+            "fleet_header": {"host": "host-1", "now": 1_800_000_000.0,
+                "agents_live": 91, "agents_stale": 0, "agents_finished": 45,
+                "tz_offset_s": 0, "now_iso": "t", "stale_s": 600},
+            "agents": agents,
+            "agents_summary": {"by_role": {"worker": 91, "reviewer": 45},
+                "by_status": {"running": 91, "lost": 45}, "long": 0},
+            "quota": {"providers": {}},
+            "capacity": {},
+            "resources": {},
+            "disk": {},
+            "drive": {},
+            "tickets": [],
+            "pipeline": {},
+            "projects": [],
+            "needs_you": {"items": [
+                {"kind": "decision", "project": "proj-1", "ref": "repo-1#7",
+                 "title": "Pick one", "why": "An Options block asks for a decision: 2 options, one recommended.",
+                 "do": "Answer on the ticket.", "since": null, "link": "#/t/repo-1/7",
+                 "url": "https://example.com/t/7",
+                 "options": [{"number": 1, "text": "yes", "recommended": true},
+                             {"number": 2, "text": "no", "recommended": false}],
+                 "options_problems": ["extra recommended marker"], "labels": ["needs-decision"]},
+                {"kind": "stuck", "project": "proj-2", "ref": "repo-2#8",
+                 "title": "Old", "why": "In 'review' for 2 h.", "do": "Open the ticket's timeline.",
+                 "since": 1_799_990_000.0, "link": "#/t/repo-2/8", "url": ""},
+            ], "verdict": {"sentence": "2 things need you.", "running": 91, "waiting": 0, "held": 0}},
+            "attention": {"state": "unknown", "needs_decision": "unknown",
+                "ready_to_merge": "unknown", "research": "unknown",
+                "coordinator_handled": "unknown", "doctor_failing": "unknown",
+                "held_attention": "unknown", "items": "unknown"},
+            "plan": {"state": "unknown", "next": "unknown", "waits": "unknown",
+                "next_pass_in_s": "unknown", "starts_remaining": "unknown"},
+            "github": {"buckets": {"rest": null, "graphql": null},
+                "read_at": null, "pacing": {"cooldown_remaining_s": 0.0, "limited": false}},
+            "holds": {"loop": {
+                "paused": "unknown", "frozen": "unknown", "reason": "unknown",
+                "since": "unknown", "pause_kind": "unknown",
+            }, "tickets": "unknown", "area_locks": "unknown"},
+            "limits": {"verdict": [], "provider": {"so_what": "s", "low_pct": 90},
+                "github": {"so_what": "g"}, "slots": {"so_what": "c"},
+                "disk": {"so_what": "d"}},
+        }))
+        .expect("the server shape decodes");
+        let rows = match doc.agents.as_ref().expect("agents present") {
+            Section::Data(rows) => rows.clone(),
+            Section::Error { .. } => panic!("agents must not error on the server shape"),
+        };
+        assert_eq!(rows.len(), 136, "every row survives the decode");
+        assert!(
+            rows.iter()
+                .any(|row| row.role.as_deref() == Some("reviewer")),
+            "reviewer rows survive"
+        );
+        assert!(
+            rows.iter().any(|row| row.status.as_deref() == Some("lost")),
+            "ended rows survive"
+        );
+        assert!(
+            rows.iter().any(|row| row.repo.is_none()),
+            "ticketless rows survive"
+        );
+        let needs = match doc.needs_you.as_ref().expect("needs_you present") {
+            Section::Data(needs) => needs.clone(),
+            Section::Error { .. } => panic!("needs_you must not error on the server shape"),
+        };
+        assert_eq!(needs.items.len(), 2, "every needs-you item survives");
+        assert_eq!(
+            needs.items[0].options.len(),
+            2,
+            "decision options survive, got {:?}",
+            needs.items[0].options
+        );
+    }
+
+    #[test]
+    fn a_failed_quota_reader_with_null_windows_and_mark_decodes() {
+        // The live shape when a quota reader fails: `windows` and
+        // `mark` are null while the provider still carries its
+        // state, staleness and failure note. Null windows read as no
+        // windows (a null window entry reads as no reading), so one
+        // failing reader never breaks the whole snapshot decode.
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 14,
+            "quota": {"now": 1_800_000_000.0, "providers": {
+                "provider-a": {
+                    "state": "ok",
+                    "windows": null,
+                    "read_at": 1_799_999_000.0,
+                    "stale": true,
+                    "stale_reason": "reader failed",
+                    "mark": null,
+                    "reader": "reader-a",
+                    "error": "boom",
+                    "source": "estimate",
+                    "read_failed": true,
+                    "error_trimmed": "boom",
+                },
+                "provider-b": {
+                    "state": "low",
+                    "windows": {
+                        "daily": {"used_pct": 88.0, "resets_at": null},
+                        "weekly": null,
+                    },
+                    "read_at": 1_799_999_990.0,
+                    "stale": true,
+                    "stale_reason": "too old",
+                    "mark": null,
+                    "reader": "reader-b",
+                    "error": null,
+                    "source": "estimate",
+                    "read_failed": false,
+                    "error_trimmed": "none",
+                },
+            }},
+        }))
+        .expect("a failed reader decodes");
+        let quota = match doc.quota.as_ref().expect("quota present") {
+            Section::Data(quota) => quota.clone(),
+            Section::Error { .. } => panic!("quota must not error on a failed reader"),
+        };
+        let failed = quota
+            .providers
+            .get("provider-a")
+            .expect("the failed provider stays listed");
+        assert!(
+            failed.windows.is_empty(),
+            "null windows read as no windows, got {:?}",
+            failed.windows
+        );
+        assert_eq!(failed.state.as_deref(), Some("ok"));
+        assert_eq!(failed.stale, Some(true));
+        let healthy = quota
+            .providers
+            .get("provider-b")
+            .expect("the healthy provider stays listed");
+        assert_eq!(
+            healthy.windows.len(),
+            1,
+            "a null window entry reads as no reading, got {:?}",
+            healthy.windows
+        );
+        assert_eq!(
+            healthy.windows.get("daily").and_then(|w| w.used_pct),
+            Some(88.0)
+        );
+    }
+
+    #[test]
+    fn a_failed_quota_reader_keeps_its_failure_note_fields() {
+        // The failure note rides beside the null windows: the
+        // recorded error text, the stale reason and the read-failed
+        // flag all decode, so the Limits pane can name the failed
+        // provider and its cause instead of dropping it silently.
+        let doc: Snapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 14,
+            "quota": {"now": 1_800_000_000.0, "providers": {
+                "provider-a": {
+                    "state": "ok",
+                    "windows": null,
+                    "read_at": 1_799_999_000.0,
+                    "stale": true,
+                    "stale_reason": "reader failed",
+                    "mark": null,
+                    "reader": "reader-a",
+                    "error": "boom",
+                    "source": "estimate",
+                    "read_failed": true,
+                    "error_trimmed": "boom",
+                },
+            }},
+        }))
+        .expect("a failed reader decodes");
+        let quota = match doc.quota.as_ref().expect("quota present") {
+            Section::Data(quota) => quota.clone(),
+            Section::Error { .. } => panic!("quota must not error on a failed reader"),
+        };
+        let failed = quota
+            .providers
+            .get("provider-a")
+            .expect("the failed provider stays listed");
+        assert_eq!(
+            failed.stale_reason.as_deref(),
+            Some("reader failed"),
+            "the stale reason decodes, got {:?}",
+            failed.stale_reason
+        );
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("boom"),
+            "the recorded failure text decodes, got {:?}",
+            failed.error
+        );
+        assert_eq!(
+            failed.read_failed,
+            Some(true),
+            "the read-failed flag decodes, got {:?}",
+            failed.read_failed
+        );
+    }
     #[test]
     fn a_snapshot_value_round_trips_through_the_bare_shape() {
         // The fixture goes `Snapshot` to `Value` to `Snapshot` and

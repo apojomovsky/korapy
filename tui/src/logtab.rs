@@ -413,7 +413,7 @@ pub fn facts_from_snapshot(snapshot: &Snapshot, repo: &str, number: u64) -> Opti
         .holds
         .as_ref()
         .and_then(|holds| {
-            holds.tickets.iter().find(|held| {
+            holds.held_rows().iter().find(|held| {
                 held.get("ref").and_then(|value| value.as_str()) == Some(wanted.as_str())
             })
         })

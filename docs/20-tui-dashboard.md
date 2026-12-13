@@ -105,14 +105,24 @@ and an underline, each formatting only what the snapshot sent:
 - **Data-problem lines.** One line per unreadable source behind
   the verdict and limits cards (the per-card data-problem notes
   the snapshot carries), never hidden, never a spinner.
+- **Running now.** The `agents` list in snapshot order with the
+  server-sent status word per row (new in T0, see the built-for
+  pair above; typed in section 2.3) as a ledger table: `STATUS`,
+  `REF`, `ROLE`, `AGE` (plus `DOING` at 120 columns, section 5).
+  A worker and a reviewer on one ticket are two rows, each with
+  its own `role`; at 120 columns a `DOING` column carries the
+  server-sent `activity` phrase (never the raw `doing` command
+  line, which may hold home paths or credentials; an older
+  server sends no `activity`, which reads as the empty dot).
+  Ended rows fold into one line (`za`
+  unfolds them) and the fold count lives in the bottom-border
+  label, as do the scroll counts (`N more`).
 - **Needs you.** The `needs_you.items` list in the order sent as
   a ledger table: `KIND`, `REF`, `TITLE`, `AGE` (plus `NEXT STEP`
   at 120 columns, section 5). `kind` prints the title word from
   section 2.5, `ref` is `repo#n` (or the check name for doctor
   items), age counts from `since` with an empty age reading `·`.
-  Refs shorten from the left (`…tasks#35`) so the number, the
-  part the operator jumps on, always survives; the full ref goes
-  in the detail line. A doctor finding arrives here as an item of
+  A doctor finding arrives here as an item of
   kind `doctor`, with its detail as `why` and its fix text as
   `do`; the TUI does no doctor aggregation of its own. (The
   `attention` section keeps carrying `doctor_failing` and
@@ -122,19 +132,21 @@ and an underline, each formatting only what the snapshot sent:
   row's ticket detail and its `options` list (new in #1402) go in
   the detail line, where the Decision detail and answer tickets
   build on them.
-- **Running now and Limits, side by side.** The `agents` list in
-  snapshot order with the server-sent status word per row (new in
-  T0, see the built-for pair above; typed in section 2.3) sits
-  left; the Limits table sits right, sharing one border row:
+- **REF sizing.** In both tables the `REF` column is sized to the
+  longest ref in the snapshot, up to a width cap: the cap is generous at
+  100 columns and wider (a full repo name plus a four-digit
+  ticket number prints whole) and smaller at 80 columns, where a
+  longer ref shortens with the shared marker instead of squeezing
+  the title and age out. Refs shorten from the left
+  (`…tasks#35`) so the number, the part the operator jumps on,
+  always survives; the full ref goes in the detail line. A cut is
+  always marked (`…`, `~` in ASCII), never silent. Tight tables
+  shrink `TITLE` (or `DOING`) first, never `REF` or `AGE`, so the
+  ticket number survives.
+- **Limits, third under both.** The Limits table is its own
+  full-width pane under Running now and Needs you at every width:
   `NAME` and `READING` (plus `NOTE` at 120 columns, section 5).
-  A worker and a reviewer on one ticket are two rows, each with
-  its own `role`; at 120 columns a `DOING` column carries the
-  server-sent `activity` phrase (never the raw `doing` command
-  line, which may hold home paths or credentials; an older
-  server sends no `activity`, which reads as the empty dot).
-  Ended rows fold into one line (`za`
-  unfolds them) and the fold count lives in the bottom-border
-  label, as do the scroll counts (`N more`). A meter prints its
+  A meter prints its
   number and its allowance tick (`████░░░░╎░ 42% weekly`); a
   sentence row (a card with no meter) spans `READING` (and `NOTE`
   at 120 columns). When Limits holds focus its `so_what`
@@ -164,7 +176,7 @@ and an underline, each formatting only what the snapshot sent:
 - **Peek.** `GET /v1/peek?repo=&number=&role=` for the selected
   row's ticket and role (section 2.1), plain text as returned,
   scrolled with the movement keys while the pane holds focus. At
-  120 columns Peek draws below the two tables (section 5); at
+  120 columns Peek draws below the three tables (section 5); at
   80x24 it is not drawn and draws no poll, while focus and
   selection keep working on the tables. A paused pane holds its
   entry at every height: when the lists squeeze it to one row it
@@ -728,6 +740,17 @@ The never-derive rule, enforced there:
   `05-dashboard-api.md` section 4), missing fields deserialize
   as null or absent and render as the no-reading wording in
   section 1.1, and no field is renamed on the way to the screen.
+- A quota provider whose reader failed sends `windows: null`
+  (and `mark: null`) beside its state, staleness and failure
+  note: the TUI reads that as no windows for that provider, so
+  the provider draws no meter but keeps a failure-note row
+  naming the stale reason and the recorded error, while the
+  rest of the snapshot still decodes and the Limits card
+  carries the server's note. A failed read never reads as
+  healthy: the note row drops the sent `ok` mark, and a
+  server-marked stale failure leads with the `old data` word. A
+  null `windows` is a failed reading, never an unreachable
+  server (section 2.4).
 - The fixture is the contract test: `docs/assets/dashboard-fixture.json`
   (schema version 14 in the tree) must deserialize into the model
   with no error and no field silently dropped that a pane shows
@@ -750,8 +773,9 @@ countdown (the same doubling backoff the scheduler waits: one
 interval after the first miss, doubling to at most 30 s), the
 body says what to do in one line, and the list-fallback lines
 stay out; `--plain` prints the same sentence and exits 3. A
-failed `/v1/peek` or `/v1/timeline` degrades only its own pane
-(section 1.1); the Home panes keep their as-of time. The footer
+failed `/v1/version`, `/v1/peek` or `/v1/timeline` decode never
+drives the reachability footer: those routes degrade their own
+pane, backoff or fallback instead. The footer
 always distinguishes three states in words: ok (with the as-of
 age), direct-read failed (with what failed and the last-good
 as-of time), and schema warning (below). Degraded state is
@@ -878,8 +902,10 @@ successful read the screen shows the failure sentence with the
 live retry countdown (section 2.4), never numbers from an
 earlier run. The `--no-saved-copy` flag, the `--verbose` saved
 mark, and the `KORAPY_TUI_NO_SAVED_COPY` variable are gone with
-the copies (a test pins their absence), and `korapy doctor`
-carries no `tui-saved-copy` row.
+the copies (a test pins their absence). The `korapy doctor`
+`tui-saved-copy` row stays as is: with nothing writing copies
+it checks an empty dir and passes, so removing it is a later
+cleanup, not this ticket.
 
 ## 3. Key map
 
@@ -896,7 +922,7 @@ from the one key table in section 6, rule 3):
 | `j`, `k`, Down, Up | move the selection by one row; counts work (`5j`) |
 | `gg`, `G` | first row, last row |
 | `Ctrl-d`, `Ctrl-u`, PgDn, PgUp | half a screen down, half a screen up |
-| `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Needs you, Running now, Peek, Limits); at 80 to 119 columns a first `Tab`/`l` on the Limits pane opens the Limits overlay over the below-the-fold rows instead (the next `Tab` moves on, `Esc` closes it); quiet on the Agents screen, which keeps the one focus |
+| `Tab`, `Shift-Tab`, `h`, `l` | on Home, move pane focus (Running now, Needs you, Limits, Peek); at 80 to 119 columns a first `Tab`/`l` on the Limits pane opens the Limits overlay over the below-the-fold rows instead (the next `Tab` moves on, `Esc` closes it); quiet on the Agents screen, which keeps the one focus |
 | `Enter` | open the modal popup over a dimmed Home: one popup with both merged for a needs-you item with an agent row; a decision, stuck, failed or doctor item opens the popup; a limit item parks on Limits (`Enter limits`); where Enter does nothing the hint bar names no Enter; an agent row opens the popup, and `Enter` inside an agent popup opens the full-screen agent view; an Agents-screen row opens the popup for the row (`Esc` closes it, `Enter` inside opens the agent view) |
 | `1`–`9`, `d`, `o` on a Decision | pick an option row (`1`–`9`, showing `Answer <ref> with option N? Enter send, m note, Esc back` under the rows), open the discuss box (`d`, asking under its own marker while `needs-decision` stays) or the own-answer box (`o`); while a send is in flight the rows arm nothing (only `Esc` still acts); an `Enter` inside the 250 ms pick window is the same reflex, not a send; `m` on the confirm line opens a note box, sent as the pick plus `--message` (quiet while a send is in flight, when only `Esc` still acts); a ticket carrying `security`, `money` or `public-interface` shows the confirm screen printing why instead (`Enter` never sends `--confirm` on its own; the screen prints the exact command to run elsewhere while stray keys stay quiet) |
 | `Enter`, `Ctrl-Enter`, `Alt-Enter` in the box | move the typed text to its confirm line (`Enter`, `Ctrl-Enter`), break the line (`Alt-Enter`); a second `Enter` sends through `korapy answer`, scoped with `--root` to the ops root the snapshot's `fleet_header.ops_root` names when the server stamps one (otherwise the TUI sends from its working directory as before), and toasts the result (`answered <ref> with option N`, `asked on <ref>, still waiting`, `answer failed: exit N: <reason>` naming the command's first error line); a send in flight reads `sending...` in place of the confirm line (no key hints but `Esc back`); a posted answer nudges the waiting agent when the popup named a live row, else the toast says the loop picks it up on the next pass; a failed typed send keeps its draft with its cause (`failed, draft kept (exit N: <reason>)`, corrected to `failed, draft not kept (exit N: <reason>)` when the draft save itself fails); a refused post on a decision whose repo has no configured project reads `cannot answer from here: open the ticket (exit N: <reason>)`, carrying the failed send's cause after the ticket action (`y` copies the ticket URL) |
@@ -1032,20 +1058,23 @@ can drift; `--ascii` is the way out (ticket 1547).
 ## 5. Layouts
 
 The ledger rules from section 1.1 hold at every width. Home
-lays out in three tiers by terminal width: at 80 columns and up
-Running now and Limits sit side by side (80x24 is the floor for
-the full Home, splitting about 39 and 38 columns); from 60 to 79
-columns the two lower tables stack, Limits below Running now,
-one pane scrolling at a time under the one focus rule, with `j`/`k`
-reaching every row; below 60
+stacks three full-width panes top to bottom at every width:
+Running now first, Needs you second, Limits third under both
+(80x24 is the floor for the full Home). Running now and Needs
+you always keep a body floor of rows (four at the wide width,
+three from 80 columns up, two and one below 80 where the
+60-to-79 tier fits all three panes as before); unfocused Limits
+keeps its chrome with the scroll count naming the hidden rows,
+rows when focused. One pane scrolls at a time under the one
+focus rule, with `j`/`k` reaching every row; below 60
 columns every row becomes two lines (ref, kind and age on the
 first line, the title on the second). 120x40 adds a NEXT STEP
 column to Needs you, DOING to Running now, a NOTE column (and
-the disk and github rows) to Limits, the Peek pane below the two
-tables, and the `merged` and `starts today` strip items. At 80
-to 119 columns a first Tab (or `l`) on the Limits pane opens the
-Limits overlay over the below-the-fold rows (the next Tab moves
-on), and Esc closes it. Under 40x12 the TUI shows only
+the disk and github rows) to Limits, the Peek pane below the
+three tables, and the `merged` and `starts today` strip items.
+At 80 to 119 columns a first Tab (or `l`) on the Limits pane
+opens the Limits overlay over the below-the-fold rows (the next
+Tab moves on), and Esc closes it. Under 40x12 the TUI shows only
 `terminal too small: needs 40x12, has WxH` with the real size,
 and still quits cleanly on `q` and `Ctrl-C`.
 
@@ -1056,75 +1085,104 @@ Every bordered line below is exactly its stated width; the
 title, verdict, chip, strip and hint lines are unboxed and only
 need to fit.
 
-80x24 Home, Needs you focused (the selected `Agent lost
-repo-a#41` row is a full-width reverse bar; text keeps no
-attribute, so the reference shows it plain and the bar lives in
-the words-and-attributes contract, section 4):
+80x24 Home, Needs you focused (the cursor row reads in the
+fixed detail line under the table; text keeps no attribute, so
+the reference shows it plain and the bar lives in the
+words-and-attributes contract, section 4):
 
 ```
- host-1  data as of 19:42:16, 3 s ago        ● Loop running, next pass in 3 min
+ host-1  data as of 19:42:16, 3 s ago         ● Loop running, next pass in 3 min
  ◆ 7 things need you (2 running, 1 waiting, 1 held).
  ▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
- queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1
-┌─ Needs you (7) ┬───────────┬──────────────────────────────────────────┬──────┐
-│ KIND           │ REF       │ TITLE                                    │  AGE │
-┝━━━━━━━━━━━━━━━━┷━━━━━━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┷━━━━━━┥
-│ ◆ Decision       repo-a#38   Choose a cache layout                         · │
-│ ✕ Agent lost     repo-a#41   Sync the board twice                        16m │
-│ ✕ Agent failed   repo-a#40   Land the dashboard fix                       5m │
-│ ▲ Stuck          repo-a#44   Board says review, no pull open             30h │
-│ ✕ CI failed      repo-b#5    Ship the quota tile                         50m │
-│ ‖ Limit blocked  repo-a#41   Sync the board twice                          · │
-│ ▲ Doctor         deps:exam…  deps:example-tool                             · │
-│ why The process is gone and no exit was recorded.  do Resume it, or release… │
-├─ Running now (4) ────┬─────────┬──────┬─ Limits ────┬────────────────────────┤
-│ STATUS    │ REF      │ ROLE    │  AGE │ NAME        │ READING                │
-├───────────┴──────────┴─────────┴──────┼─────────────┴────────────────────────┤
-│ ✕ lost      repo-a#41  worker     50m │ ✓ provider-a  ████░░░░╎░ 42% weekly  │
-│ ● running   repo-b#7   worker     20m │ ▲ provider-b  ████████╎░ 88% daily   │
-│ ● running   repo-a#42  reviewer   30m │   github      Pacing is normal.      │
-│ ✕ failed    repo-a#40  worker    1h06 │   slots       Room for 4 more agent… │
-└─ ○ 1 ended, za to unfold ─────────────┴─ 1 more ─────────────────────────────┘
- q quit  Tab panes  j/k move  Enter open  za fold  / search  : command  ? help
+pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1
+┌─ Running now (4) ──┬────────────────────┬───────────────────┬────────────────┐
+│ STATUS             │ REF                │ ROLE              │            AGE │
+├────────────────────┴────────────────────┴───────────────────┴────────────────┤
+│ ✕ lost               repo-a#41            worker                         50m │
+│ ● running            repo-b#7             worker                         20m │
+│ ● running            repo-a#42            reviewer                       30m │
+└─ ○ 1 ended, za to unfold  +2 more ───────────────────────────────────────────┘
+┏━ Needs you (7) ━┳━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┓
+│ KIND            │ REF               │ TITLE                          │   AGE │
+┝━━━━━━━━━━━━━━━━━┷━━━━━━━━━━━━━━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┷━━━━━━━┥
+│ ◆ Decision        repo-a#38           Choose a cache layout                · │
+│ ✕ Agent lost      repo-a#41           Sync the board twice               16m │
+│ ✕ Agent failed    repo-a#40           Land the dashboard fix              5m │
+│ why An Options block asks for a decision: 3 options, one recommended.  do A… │
+┗━ +4 more ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+┌─ Limits ─────┬───────────────────────────────────────────────────────────────┐
+│ NAME         │ READING                                                       │
+├──────────────┴───────────────────────────────────────────────────────────────┤
+└─ 7 more below ───────────────────────────────────────────────────────────────┘
+ q quit Tab panes a j/k move Enter details y yank / search : command ? help
 ```
 
-80x24 with `--ascii` (the same screen, rows abbreviated here;
-heavy underline `=`, meter tick `:`, truncation `~`):
+80x24 with `--ascii` (heavy underline `=`, meter tick `:`,
+truncation `~`):
 
 ```
- host-1  data as of 19:42:16, 3 s ago        * Loop running, next pass in 3 min
+ host-1  data as of 19:42:16, 3 s ago         * Loop running, next pass in 3 min
  ! 7 things need you (2 running, 1 waiting, 1 held).
  ^ 2 tickets wait on a limit   ^ 1 reading too old to trust   = 1 ticket held
- queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
-+- Needs you (7) +-----------+------------------------------------------+------+
-| KIND           | REF       | TITLE                                    |  AGE |
-+================+===========+==========================================+======+
-| ! Decision       repo-a#38   Choose a cache layout                         - |
-| x Agent lost     repo-a#41   Sync the board twice                        16m |
-| why The process is gone and no exit was recorded.  do Resume it, or release~ |
-+- Running now (4) ----+---------+------+- Limits ----+------------------------+
-| x lost      repo-a#41  worker     50m | v provider-a  ####....:. 42% weekly  |
-+- - 1 ended, za to unfold -------------+- 1 more -----------------------------+
- q quit  Tab panes  j/k move  Enter open  za fold  / search  : command  ? help
+pipeline: queued 2 | blocked 1 | working 2 | in review 1 | fixing 1 | shipping 1
++- Running now (4) --+--------------------+-------------------+----------------+
+| STATUS             | REF                | ROLE              |            AGE |
++--------------------+--------------------+-------------------+----------------+
+| x lost               repo-a#41            worker                         50m |
+| * running            repo-b#7             worker                         20m |
+| * running            repo-a#42            reviewer                       30m |
++- - 1 ended, za to unfold  +2 more -------------------------------------------+
++= Needs you (7) =+===================+================================+=======+
+| KIND            | REF               | TITLE                          |   AGE |
++=================+===================+================================+=======+
+| ! Decision        repo-a#38           Choose a cache layout                - |
+| x Agent lost      repo-a#41           Sync the board twice               16m |
+| x Agent failed    repo-a#40           Land the dashboard fix              5m |
+| why An Options block asks for a decision: 3 options, one recommended.  do A~ |
++= +4 more ====================================================================+
++- Limits -----+---------------------------------------------------------------+
+| NAME         | READING                                                       |
++--------------+---------------------------------------------------------------+
++- 7 more below ---------------------------------------------------------------+
+ q quit Tab panes a j/k move Enter details y yank / search : command ? help
 ```
 
-120x40 (the column layout: the new `NEXT STEP`, `DOING` and
-`NOTE` columns; the full height keeps 40 rows, the Peek pane's
-11 rows under the two tables, and a ruled strip of pipeline
-counts under the verdict):
+120x40 with Peek open (the column layout: the new `NEXT STEP`,
+`DOING` and `NOTE` columns; the Peek pane under the three tables
+with the tail following; and a ruled strip of pipeline counts
+under the verdict):
 
 ```
- queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1 │ merged 1 │ 4/50 starts today
-┌─ Needs you (7) ┬───────────┬─────────────────────────────────────┬──────┬────────────────────────────────────────────┐
-│ KIND           │ REF       │ TITLE                               │   AGE│ NEXT STEP                                  │
-┝━━━━━━━━━━━━━━━━┷━━━━━━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┷━━━━━━┷━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┥
-│ ◆ Decision       repo-a#38   Choose a cache layout                     ·  Answer on the ticket.                      │
-│ ✕ Agent lost     repo-a#41   Sync the board twice                    16m  Resume it, or release the claim.           │
-│ why The process is gone and no exit was recorded.   project proj-a   since 19:25:36                                  │
-├─ Running now (4) ────┬─────────┬───────────────────────┬──────┬─ Limits ────┬───────────────────────┬────────────────┤
-│ STATUS    │ REF      │ ROLE    │ DOING                 │  AGE │ NAME        │ READING               │ NOTE           │
-├─ Peek  repo-a#41 worker  following ───────────────────────────┴──────────────────────────────────────────────────────┤
-└─ ○ 1 ended, za to unfold ────────────────────────────────────────────────────────────────────────────────────────────┘
+ host-1  data as of 19:42:16, 3 s ago                                                 ● Loop running, next pass in 3 min
+ ◆ 7 things need you (2 running, 1 waiting, 1 held).
+ ▲ 2 tickets wait on a limit   ▲ 1 reading too old to trust   ‖ 1 ticket held
+ pipeline: queued 2 │ blocked 1 │ working 2 │ in review 1 │ fixing 1 │ shipping 1 │ merged 1 │ 4 of 50 starts today
+┌─ Running now (4) ─────┬──────────┬───────────────────────────────────────────────────────────────────────────┬───────┐
+│ STATUS    │ REF       │ ROLE     │ DOING                                                                     │   AGE │
+├───────────┴───────────┴──────────┴───────────────────────────────────────────────────────────────────────────┴───────┤
+│ ✕ lost      repo-a#41   worker     waiting on checks                                                             50m │
+│ ● running   repo-b#7    worker     running the board sync                                                        20m │
+│ ● running   repo-a#42   reviewer   reviewing the dashboard patch                                                 30m │
+│ ✕ failed    repo-a#40   worker     running the checks                                                             1h │
+└─ ○ 1 ended, za to unfold  +1 more ───────────────────────────────────────────────────────────────────────────────────┘
+┌─ Needs you (7) ─┬───────────────────┬───────────────────────────────────────────┬───────┬────────────────────────────┐
+│ KIND            │ REF               │ TITLE                                     │   AGE │ NEXT STEP                  │
+├─────────────────┴───────────────────┴───────────────────────────────────────────┴───────┴────────────────────────────┤
+│ ◆ Decision        repo-a#38           Choose a cache layout                           ·   Answer on the ticket.      │
+│ ✕ Agent lost      repo-a#41           Sync the board twice                          16m   Resume it, or release the… │
+│ ✕ Agent failed    repo-a#40           Land the dashboard fix                         5m   Fix the cause and resume,… │
+│ ▲ Stuck           repo-a#44           Board says review, no pull open               30h   Open the ticket's timelin… │
+│ ✕ CI failed       repo-b#5            Ship the quota tile                           50m   Fix the failing checks, t… │
+│ ‖ Limit blocked   repo-a#41           Sync the board twice                            ·   Free the limit or wait fo… │
+└─ +1 more ────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Limits ─────┬────────────────────────────────────────────────────────────────────────────────────────────┬──────────┐
+│ NAME         │ READING                                                                                    │ NOTE     │
+├──────────────┴────────────────────────────────────────────────────────────────────────────────────────────┴──────────┤
+└─ 6 more below ───────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┏━ Peek: running the board sync (following) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┝━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┥
+│ Older lines are in the session file.                                                                                 │
+│ 19:40:00 says     curve summary written                                                                              │
 ```
 
 Agents screen (`a`, `:agents`): the ruled table from section

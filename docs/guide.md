@@ -467,7 +467,15 @@ when a pass overruns), so a new gap needs a
 reinstall, which overwrites hand edits to the installed units. If you
 pinned the old calendar value (`drive.period='*:0/5'`), rewrite it as
 a timespan (for example `5min`) and reinstall: calendar shapes are
-rejected now. The shipped service kills a pass hung past 900 seconds
+rejected now. The installed service carries the unit binary's
+directory first on PATH, then the system directories: a user unit
+inherits the user manager's thin PATH (no per-user bin dir), so
+without that line the pass would find `korapy` (absolute `ExecStart`)
+but no bare reader or runtime binary it spawns, while the same
+command works in a shell. Units installed before that line read
+stale: reinstalling rewrites them and the step reports `installed`
+(or `unchanged` when nothing moved, still ensuring the timer is
+enabled). The shipped service kills a pass hung past 900 seconds
 (`TimeoutStartSec`), whatever the gap, and `korapy doctor` warns on a
 pass start that old with no pass end. The shipped service also starts
 the failure reporter through `OnFailure=`, so a loop that keeps
@@ -655,6 +663,24 @@ without a running fleet; `docs/assets/dashboard-fixture.json` is a
 committed example. Board, tail, events and journal still read the
 live host in fixture mode; the peek route answers the fixture's
 `peek` entry.
+
+Keep the API running past a reboot or a stop with the user unit:
+
+```sh
+korapy serve install-unit
+```
+
+That writes the `korapy-serve.service` user unit, reloads the
+manager and enables and starts it, so `korapy serve` restarts on
+loopback with `Restart=always`. The bind and port are baked from the
+`serve.bind` and `serve.port` settings at install time, so a new bind
+or port needs a reinstall, which overwrites hand edits; a non-loopback
+bind is refused, as it is by `serve`, and an ephemeral port 0 is refused
+too, since the unit would restart on a new port every crash. A second
+run reports `unchanged`
+and still ensures the unit is enabled and started. `korapy serve
+install-unit --uninstall` stops, disables and removes the unit, and
+exits 1 when nothing is installed.
 
 The page is vanilla JS and CSS, no framework. Home answers one
 question first (all fine, what runs, what needs me) with the

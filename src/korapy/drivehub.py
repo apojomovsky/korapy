@@ -16,12 +16,13 @@ import sqlite3
 import sys
 import time
 
-from korapy import accounts, board, diskcli, drive, drivestate, gc
+from korapy import accounts, board, dashboardapi, diskcli, drive, drivestate, gc
 from korapy import forge as forgeiface
 from korapy import freeze, pause
 from korapy import hub as hubmod
 from korapy import merge
-from korapy import paths, projects, quota, settings, syncli, trackers
+from korapy import paths, pipeline, projects, quota, settings, syncli, trackers
+from korapy import tracker as trackeriface
 from korapy.github import forge as ghforge
 from korapy.github import gh
 from korapy.github.gh import paced_run_with_reset_wait
@@ -460,6 +461,209 @@ def merge_candidate_run(candidate, forge) -> drive.MergeOutcome:
     return drive.MergeOutcome(merged=False, merge_sha=None, blocked=blocked)
 
 
+def pipeline_merge_step(
+    store,
+    repo,
+    number,
+    *,
+    now,
+    head_sha,
+    forge_repo,
+    pr_number,
+    ticket_repo,
+    claim,
+    forge,
+    tracker=None,
+    out=None,
+    err=None,
+    events=None,
+    checks_state,
+    merged_closed,
+    cwd=None,
+) -> str:
+    """One `merging` pipeline row's merge step; returns the resulting stage.
+
+    The loop-owned half of the docs/22 section 2 merge rule: the pass
+    derives the row's event through `pipeline.derive_event` from reads
+    it already made (the hand-merged ticket, the linked pull's checks
+    state), then executes through `pipeline.advance` and the existing
+    seams. A pending checks read derives no event, so the stage is kept
+    and nothing is called; a failing checks read moves the row back to
+    `verdict_ready` with no merge attempt. A green read merges
+    in-process through the same serialized `merge.run_merge` path as
+    `korapy merge` (the per-repo lock, the head pinned to the approved
+    review head): a landing moves the row to `done` and releases the
+    claim, a lost lock race (exit 2) keeps `merging` for the next pass,
+    and a refusal (a moved head, a failed precondition on the approved
+    head) moves the row to `stuck` with one journal line naming the
+    cause and the `needs-decision` label routed to the maintainer. A
+    hand-merged ticket moves straight to `done` and releases the claim.
+
+    `forge` is the pass's own forge and is required, so a missing seam
+    fails closed instead of silently skipping the merge; `claim` is the
+    live claim the `done` move releases and is required too. The two
+    reads are required keywords with no defaults, so a caller that
+    omits them fails instead of merging on an assumed state:
+    `checks_state` is one of `"passing"`, `"pending"` or `"failing"`
+    (anything else raises `ValueError`), and `merged_closed` says
+    whether the ticket already merged by hand. With no tracker a refusal
+    keeps `merging` (the routing write is deferred, never dropped
+    silently), as does an unreachable forge or a usage error, and a
+    lost release race leaves the recorded `done` stage in place. A
+    refusal that names only the checks row is the same fact the
+    `checks_red` cell owns with a later timestamp (CI flipped, or fell
+    back to pending, between the pass read and the in-lock re-read),
+    so it routes the same way: failing back to `verdict_ready` with no
+    label, pending keeping `merging`. Every move goes through
+    `pipeline.advance`: the table stays the one decider. Only the
+    section 1 `merging` row cells move here (`checks_red`,
+    `checks_green`, `merged_closed`, `merge_refused`); any other stored
+    stage is a caller bug and raises ValueError.
+    """
+    if forge is None:
+        raise TypeError("pipeline_merge_step needs a forge seam")
+    if claim is None:
+        raise TypeError("pipeline_merge_step needs a claim to release")
+    if checks_state not in ("passing", "pending", "failing"):
+        raise ValueError(f"pipeline_merge_step needs a known checks_state, not {checks_state!r}")
+    row = store.pipeline_get(repo, number)
+    stage = row["stage"] if row is not None else None
+    if stage != "merging":
+        raise ValueError(
+            f"pipeline_merge_step needs a merging row for {repo}#{number}, not {stage!r}"
+        )
+    fix_rounds = row["fix_rounds"]
+    ref = f"{repo}#{number}"
+    if checks_state == "passing":
+        event = pipeline.derive_event("merging", merged_closed=merged_closed, checks_green=True)
+    elif checks_state == "pending":
+        event = pipeline.derive_event("merging", merged_closed=merged_closed, checks_pending=True)
+    else:
+        event = pipeline.derive_event("merging", merged_closed=merged_closed, checks_red=True)
+    if event is None:
+        if err is not None:
+            print(
+                f"korapy drive: not merged {forge_repo}#{pr_number} for {ref}: "
+                "checks pending; stage kept",
+                file=err,
+            )
+        return "merging"
+    if event in ("merged_closed", "checks_red"):
+        next_stage, _ = pipeline.advance("merging", event)
+        store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=fix_rounds)
+        if event == "merged_closed":
+            _release_merged(store, repo, number, claim, now=now, out=out)
+            if err is not None:
+                print(f"korapy drive: {ref} already merged; released the claim", file=err)
+            return next_stage
+        if err is not None:
+            print(
+                f"korapy drive: not merged {forge_repo}#{pr_number} for {ref}: "
+                "checks failing; back to verdict_ready",
+                file=err,
+            )
+        return next_stage
+    try:
+        result = merge.run_merge(
+            ticket_repo,
+            number,
+            forge_repo,
+            pr_number,
+            head_sha=head_sha,
+            forge=forge,
+            cwd=cwd,
+        )
+    except merge.MergeError as problem:
+        if err is not None:
+            print(f"korapy drive: cannot merge {ref}: {problem}; stage kept", file=err)
+        return "merging"
+    except forgeiface.ForgeError as problem:
+        if err is not None:
+            print(
+                f"korapy drive: cannot merge {ref}: forge unreachable ({problem}); stage kept",
+                file=err,
+            )
+        return "merging"
+    if result.merged:
+        next_stage, _ = pipeline.advance("merging", "merged_closed")
+        store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=fix_rounds)
+        _release_merged(store, repo, number, claim, now=now, out=out)
+        if err is not None:
+            print(
+                f"korapy drive: merged {forge_repo}#{pr_number} for {ref} at {result.merge_sha}",
+                file=err,
+            )
+        return next_stage
+    if result.exit_code == merge.RACE:
+        if err is not None:
+            print(
+                f"korapy drive: not merged {forge_repo}#{pr_number} for {ref}: "
+                "merge lock held; stage kept",
+                file=err,
+            )
+        return "merging"
+    failing = [check for check in result.checks if check.status != merge.OK_S]
+    cause = "; ".join(f"{check.name}: {check.detail}" for check in failing) or "merge refused"
+    if failing and all(check.name == "checks" for check in failing):
+        if all(check.status == merge.PENDING for check in failing):
+            if err is not None:
+                print(
+                    f"korapy drive: not merged {forge_repo}#{pr_number} for {ref}: "
+                    "checks pending at merge time; stage kept",
+                    file=err,
+                )
+            return "merging"
+        back, _ = pipeline.advance("merging", "checks_red")
+        store.pipeline_set(repo, number, back, now=now, fix_rounds=fix_rounds)
+        if err is not None:
+            print(
+                f"korapy drive: not merged {forge_repo}#{pr_number} for {ref}: "
+                "checks failed at merge time; back to verdict_ready",
+                file=err,
+            )
+        return back
+    refused = pipeline.derive_event("merging", merge_refused=True)
+    if refused is None:
+        raise ValueError("merging must derive merge_refused")
+    next_stage, _ = pipeline.advance("merging", refused)
+    if tracker is None:
+        if err is not None:
+            print(
+                f"korapy drive: merge refused for {ref} ({cause}); no tracker, stage kept",
+                file=err,
+            )
+        return "merging"
+    try:
+        tracker.add_label(repo, number, trackeriface.NEEDS_DECISION)
+    except trackeriface.TrackerError as problem:
+        if err is not None:
+            print(f"korapy drive: {ref}: needs-decision write failed ({problem})", file=err)
+        return "merging"
+    store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=fix_rounds)
+    if events is not None:
+        events.append({"event": "merge_refused", "at": now, "ticket": ref, "cause": cause})
+    if err is not None:
+        print(f"korapy drive: merge refused for {ref} ({cause}); moved to stuck", file=err)
+    return next_stage
+
+
+def _release_merged(store, repo, number, claim, *, now, out=None) -> None:
+    """Release the claim behind a merged ticket; a lost race stays held.
+
+    The `done` stage is already recorded, so a release refused by a
+    re-claim only logs: the stage is the truth and the next pass reads
+    it.
+    """
+    if claim is None:
+        raise TypeError("_release_merged needs a claim to release")
+    ref = f"{repo}#{number}"
+    try:
+        store.release(repo, number, claim.agent, claim.epoch, now=now)
+    except board.Claimed:
+        if out is not None:
+            print(f"{ref}: done release raced a re-claim, left held", file=out)
+
+
 def cmd_drive_reclaim(args: argparse.Namespace) -> int:
     """Run the loop's bounded hygiene sweep on demand (the `drive reclaim` verb)."""
     try:
@@ -857,6 +1061,13 @@ def cmd_drive(args: argparse.Namespace) -> int:
             unknown_streak_path=streak_path,
             starve_log=drive.starve_path(),
             starve_state=drive.starve_state_path(),
+            dashboard_api_addr=(
+                host_settings["serve.bind"],
+                host_settings["serve.port"],
+            ),
+            dashboard_api_installed=dashboardapi.production_installed(),
+            dashboard_api_state_path=drive.dashboard_api_state_path(),
+            dashboard_api_alert_after_s=host_settings["drive.dashboard_api_alert_after_s"],
             starve_passes=host_settings["starvation.passes"],
             starve_renotify_s=host_settings["starvation.renotify"],
             worker_resume_max=host_settings["drive.worker_resume_max"],

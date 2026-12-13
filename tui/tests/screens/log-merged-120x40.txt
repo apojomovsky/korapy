@@ -1,25 +1,25 @@
 host-1  data as of 22:43:56, 3 s ago
 ◆ The verdict is unavailable.
 pipeline: not reported
+┌─ Running now (0) ─────┬──────────┬───────────────────────────────────────────────────────────────────────────┬───────┐
+│ STATUS    │ REF       │ ROLE     │ DOING                                                                     │   AGE │
+├───────────┴───────────┴──────────┴───────────────────────────────────────────────────────────────────────────┴───────┤
+│ Next starts                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌─ Needs you (1) ─┬────────────┬───────────────────────────────────────────────┬───────┬───────────────────────────────┐
 │ KIND            │ REF        │ TITLE                                         │   AGE │ NEXT STEP                     │
 ├─────────────────┴────────────┴───────────────────────────────────────────────┴───────┴───────────────────────────────┤
-│ ▲ Stuck           repo-a#40    Land the dashboard fix                             5h   do line                       │
-│ why why line  do do line                                                                                             │
-├─ Running now (0) ─────┬──────────┬─────────────────────┬───────┬─ Limits ─────┬───────────────────────────┬──────────┤
-│ STATUS    │ REF       │ ROLE     │ DOING               │   AGE │ NAME         │ READING                   │ NOTE     │
-├───────────┴───────────┴──────────┴─────────────────────┴───────┼──────────────┴───────────────────────────┴──────────┤
-│ Next start┏ ▲ Stuck repo-a#40  Summary [Log] Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓           │
-│           ┃Land the dashboard fix (repo-a#40)                                                            ┃           │
-│           ┃project proj-a round 2 pull 88 filed ? ago                                                    ┃           │
-│           ┃data as of 3 s ago                                                                            ┃           │
-└───────────┃Now done: Merged, pull 88 merged                                                              ┃───────────┘
-            ┃loading timeline…                                                                             ┃
-            ┃STATE     STEP              WHEN FOR DETAIL                                                   ┃
-            ┃? unknown Filed             ?    ?   filed time not recorded                                  ┃
-            ┃✓ done    Ready             ?    ?   no wait                                                  ┃
-            ┃✓ done    Taken by a worker ?    ?   ·                                                        ┃
-            ┃✓ done    Worker running    ?    ?   worker finished                                          ┃
+│ ▲ Stuck   ┏ ▲ Stuck repo-a#40  Summary [Log] Peek━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓           │
+│ why why li┃Land the dashboard fix (repo-a#40)                                                            ┃           │
+└───────────┃project proj-a round 2 pull 88 filed ? ago                                                    ┃───────────┘
+┌─ Limits ──┃data as of 3 s ago                                                                            ┃┬──────────┐
+│ NAME      ┃Now done: Merged, pull 88 merged                                                              ┃│ NOTE     │
+├───────────┃loading timeline…                                                                             ┃┴──────────┤
+│   provider┃STATE     STEP              WHEN FOR DETAIL                                                   ┃           │
+│   github  ┃? unknown Filed             ?    ?   filed time not recorded                                  ┃           │
+│   slots   ┃✓ done    Ready             ?    ?   no wait                                                  ┃           │
+│   disk    ┃✓ done    Taken by a worker ?    ?   ·                                                        ┃           │
+└───────────┃✓ done    Worker running    ?    ?   worker finished                                          ┃───────────┘
             ┃✓ done    Pull request      ?    ?   pull 88 merged                                           ┃
             ┃✓ done    Code review       ?    ?   reviewed                                                 ┃
             ┃✓ done    Fix rounds        ?    ?   round 2                                                  ┃

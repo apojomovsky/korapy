@@ -385,6 +385,7 @@ fn version_fingerprint(answer: &Result<VersionDoc, ClientError>) -> String {
     match answer {
         Ok(doc) => format!("ok {} {}", doc.api, doc.schema_version),
         Err(ClientError::Down(_)) => "down".to_string(),
+        Err(ClientError::BadSnapshot(_)) => "bad-snapshot".to_string(),
         Err(ClientError::Slow { .. }) => "slow".to_string(),
         Err(ClientError::Warming) => "warming".to_string(),
         Err(ClientError::Unauthorized) => "unauthorized".to_string(),
@@ -1003,7 +1004,10 @@ fn plain_result(app: &App, ascii: bool, view: PlainView) -> (String, i32) {
     // waiting (no poll answered yet) falls back to the never line.
     if matches!(
         app.footer,
-        Some(Footer::Down { .. }) | Some(Footer::Slow { .. }) | Some(Footer::DirectError { .. })
+        Some(Footer::Down { .. })
+            | Some(Footer::Slow { .. })
+            | Some(Footer::DirectError { .. })
+            | Some(Footer::BadSnapshot { .. })
     ) {
         return (footer_line(app), 3);
     }
@@ -1260,6 +1264,7 @@ fn run_plain(
     if view == PlainView::Peek {
         run_plain_peek(client, &mut app);
     }
+
     if let PlainView::Log(ref_) = &view {
         return run_plain_log(client, &app, ascii, ref_);
     }
@@ -2316,6 +2321,52 @@ mod tests {
         (addr, handle)
     }
 
+    /// A fake server answering a fixed version body once and a fixed
+    /// snapshot body after: the version route carries `version_body`
+    /// verbatim (an undecodable body exercises the version-decode
+    /// path), the snapshot route carries `snapshot_schema`.
+    fn fake_version_body_then_snapshot(
+        version_body: &str,
+        snapshot_schema: u32,
+        calls: usize,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap().to_string();
+        let version_body = version_body.to_string();
+        let handle = thread::spawn(move || {
+            for _ in 0..calls {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                }
+                let answer = if first.starts_with("GET /v1/version ") {
+                    response("200 OK", &version_body)
+                } else {
+                    response(
+                        "200 OK",
+                        &format!("{{\"schema_version\":{snapshot_schema}}}"),
+                    )
+                };
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        (addr, handle)
+    }
+
     /// A fake server scripting an API-major pair: the first version
     /// read reports `first_api` at the built schema, the snapshot
     /// carries `snapshot_schema`, and the second version read reports
@@ -3069,6 +3120,40 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn plain_with_an_undecodable_version_still_prints_home() {
+        // The version route answers 200 with a body the client
+        // cannot decode while the direct read is healthy. `--plain`
+        // still prints Home from the direct read (exit 0): a version
+        // decode never reads as unreachable.
+        let built = constants::BUILT_SCHEMA_VERSION;
+        let (addr, handle) = fake_version_body_then_snapshot("not json", built, 1);
+        let client = Client::loopback(&addr).unwrap();
+        let (program, root) = fake_snapshot_program(built);
+        let _root = root;
+        let choice = theme::ColorChoice {
+            depth: theme::ColorDepth::None,
+            theme: Theme::Dark,
+            query_background: false,
+            reason: "test".to_string(),
+        };
+        assert_eq!(
+            run_plain(
+                &client,
+                false,
+                &choice,
+                Theme::Dark,
+                constants::POLL_S_DEFAULT,
+                PlainView::Home,
+                &program,
+            ),
+            0,
+            "a version decode still prints Home from the direct read"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn plain_rechecks_the_version_when_the_snapshot_moves_schema() {
         // Version reads the built schema at startup, the direct read
         // carries one newer, the re-check confirms it: the plain path
@@ -3355,6 +3440,35 @@ mod tests {
             line: refusal.clone(),
         });
         assert_eq!(plain_result(&waiting, false, PlainView::Home), (refusal, 0));
+        waiting.footer = Some(Footer::BadSnapshot {
+            age_s: 0,
+            addr: Some("127.0.0.1:8420".to_string()),
+            detail: "expected value".to_string(),
+        });
+        let (line, code) = plain_result(&waiting, false, PlainView::Home);
+        assert_eq!(code, 3);
+        assert!(
+            line.contains("The server answered, but the TUI could not read its answer"),
+            "a cold bad snapshot names the unreadable answer, got {line:?}"
+        );
+        assert!(
+            line.contains("expected value") && line.contains("127.0.0.1:8420"),
+            "a cold bad snapshot names the reason and the address, got {line:?}"
+        );
+        assert!(
+            !line.contains("Cannot reach") && !line.contains("unreachable"),
+            "unreadable data never reads as unreachable, got {line:?}"
+        );
+        waiting.footer = Some(Footer::Down {
+            age_s: 0,
+            addr: Some("127.0.0.1:8420".to_string()),
+        });
+        let (line, code) = plain_result(&waiting, false, PlainView::Home);
+        assert_eq!(code, 3);
+        assert!(
+            line.contains("Cannot reach the server at 127.0.0.1:8420"),
+            "a cold down names the tried address, got {line:?}"
+        );
     }
 
     #[test]
