@@ -330,7 +330,9 @@ Launch is one worker, one branch, one pull request:
   (revert the leaving member's hunks, or move the rest to a fresh
   branch when the hunks no longer separate cleanly). The remaining
   members reapply the lowest-number lead rule, so the new lowest
-  member owns the fresh branch. The loop never
+  member owns the fresh branch; reverting in place keeps the
+  departed member's branch name, with the new lowest member
+  leading on it. The loop never
   edits the live worker's worktree itself (doc 28 section 2). Dropping
   a member is a deletion from the brief's per-member checklists
   (section 4 keeps them separate), but the diff and the body need the
@@ -367,7 +369,9 @@ remaining members through send-back findings: revert the split-out
 member's hunks, or move the rest to a fresh branch when the hunks no
 longer separate cleanly (the remaining members reapply the
 lowest-number lead rule, so the new lowest member owns the fresh
-branch), and re-render the body to name only the
+branch; reverting in place keeps the split-out member's branch
+name, with the new lowest member leading on it), and re-render
+the body to name only the
 remaining members. The loop never edits the live worker's worktree
 itself (doc 28 section 2). The re-scope
 commit resets per-member approval: approvals recorded before it do
