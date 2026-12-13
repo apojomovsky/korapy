@@ -1523,6 +1523,9 @@ class DoingTiers(unittest.TestCase):
 
     def test_negative_command_age_reads_no_command(self):
         self.assertIsNone(dashboard.human_command({"name": "make check", "age_s": -5}))
+        self.assertIsNone(dashboard.human_command({"name": "make check", "age_s": -0.5}))
+        self.assertIsNone(dashboard.human_command({"name": "make check", "age_s": -0.0}))
+        self.assertIsNotNone(dashboard.human_command({"name": "make check", "age_s": 0.0}))
         got = dashboard.agent_state(
             entry(note="", last_seen=T0 - 900),
             "live",
@@ -1543,6 +1546,21 @@ class DoingTiers(unittest.TestCase):
             dashboard._make_target("make --directory subdir --file path check".split()),
             "check",
         )
+
+    def test_make_long_option_aliases_never_read_as_target(self):
+        cases = [
+            "make --makefile other.mk check",
+            "make --what-if foo check",
+            "make --new-file foo check",
+            "make --assume-new foo check",
+            "make --old-file foo check",
+            "make --assume-old foo check",
+            "make --eval something check",
+            "make --jobserver-fds 3,4 check",
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(dashboard._make_target(raw.split()), "check")
 
     def test_non_finite_ages_and_bounds_read_unusable(self):
         for bad in (float("inf"), float("nan")):
