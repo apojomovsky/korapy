@@ -95,7 +95,7 @@ pub fn run_direct_fetch_from(program: &str) -> Result<SnapshotFetch, ClientError
 /// its program parameter with the fixed argv, stdin closed and its
 /// exit read on a bounded wait. A missing `korapy` reports NotFound
 /// (the caller names the exact command), a wedged run reports the
-/// timeout exit, and a signal death reports exit 1.
+/// timeout exit, and a signal death names the signal.
 fn run_snapshot(program: &str) -> Result<DirectSnapshot, DirectError> {
     run_snapshot_with_timeout(program, SNAPSHOT_WAIT_TIMEOUT)
 }
@@ -132,18 +132,25 @@ fn run_snapshot_with_timeout(
         })?;
     // Both pipes drain on threads while the wait polls: a snapshot
     // that fills the ~64 KB pipe buffer would otherwise wedge the
-    // loop below until the deadline kill.
-    let stdout_thread = child.stdout.take().map(|mut pipe| {
+    // loop below until the deadline kill. Each drain stops one byte
+    // past the body cap, so the cap bounds the threads' memory, not
+    // just the parse below: the gather-then-check order can never
+    // buffer a body the seam refuses to read.
+    let stdout_thread = child.stdout.take().map(|pipe| {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
+            let _ = pipe
+                .take((SNAPSHOT_BODY_CAP + 1) as u64)
+                .read_to_end(&mut bytes);
             bytes
         })
     });
-    let stderr_thread = child.stderr.take().map(|mut pipe| {
+    let stderr_thread = child.stderr.take().map(|pipe| {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
+            let _ = pipe
+                .take((SNAPSHOT_BODY_CAP + 1) as u64)
+                .read_to_end(&mut bytes);
             bytes
         })
     });
@@ -166,18 +173,20 @@ fn run_snapshot_with_timeout(
                 }
                 out.truncate(SNAPSHOT_BODY_CAP);
                 err.truncate(SNAPSHOT_BODY_CAP);
-                let code = status.code().unwrap_or(1);
-                if code != 0 {
+                if !status.success() {
                     // The first error line names the failure; an
-                    // empty one reads as the bare exit.
+                    // empty one reads as the bare exit. A signal
+                    // death has no exit code, so it names the
+                    // signal instead of misreporting an exit.
                     let reason = crate::answer_run::failure_reason(
                         &String::from_utf8_lossy(&err),
                         &String::from_utf8_lossy(&out),
                     );
-                    let detail = if reason.is_empty() {
-                        format!("exit {code}")
-                    } else {
-                        format!("exit {code}: {reason}")
+                    let detail = match status.code() {
+                        Some(code) if reason.is_empty() => format!("exit {code}"),
+                        Some(code) => format!("exit {code}: {reason}"),
+                        None if reason.is_empty() => "killed by signal".to_string(),
+                        None => format!("killed by signal: {reason}"),
                     };
                     return Err(DirectError { detail });
                 }
@@ -282,6 +291,24 @@ mod tests {
         assert_eq!(
             err.detail,
             "exit 3: korapy snapshot: nothing to report: every section failed"
+        );
+        let _ = std::fs::remove_dir_all(stub.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_death_names_the_signal_not_an_exit() {
+        let stub = fake_korapy("#!/bin/sh\nkill -9 $$\n");
+        let err = run_snapshot(stub.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.detail.contains("signal"),
+            "a signal death names the signal, got {:?}",
+            err.detail
+        );
+        assert!(
+            !err.detail.contains("exit 1"),
+            "a signal death never misreports an exit, got {:?}",
+            err.detail
         );
         let _ = std::fs::remove_dir_all(stub.parent().unwrap());
     }
