@@ -151,7 +151,8 @@ def batch_groups(rows, bodies, *, threshold, max_tickets, size_budget, states) -
 
 `states` is the stored-states map `drive.blocked_refusal` reads (a missing map fails
 closed like that helper). The grouper threads it into `batchable`
-below, so the predicate sees the same pass inputs as the gate.
+below, so the predicate sees the same stored-states input as the
+gate's dependency-block check.
 
 Rows group by tracker repo first (batches never cross repos), pairs
 score in sorted `(repo, number)` order, and greedy grouping takes the
@@ -217,7 +218,7 @@ above; grouping checks it on each row before scoring that row's view):
   request.
 
 A batch is dropped when any member stops being batchable: the next
-pass re-groups from the current rows, so a claim, a close, a new label or a
+pass re-groups from the in-hand rows, so a claim, a close, a new label or a
 fresh linked pull dissolves the batch with a journal line and each
 member continues alone. A withdrawn or blocked member dissolves it
 at once. Transient gate skips (load, quota, branch-green) only delay
@@ -314,8 +315,13 @@ Launch is one worker, one branch, one pull request:
   serialize across two workers.
 - One branch: the lead's. `worktrees.branch_for` ties a branch to one
   ticket number (`_check_branch` refuses any other), so a batch
-  branch is always one member's branch; the lead is the lowest
-  member number, deterministically. The worktree is created for the
+  branch is always created as one member's branch; the lead is the
+  lowest member number, deterministically. When a re-scope keeps the
+  existing branch after the lead leaves, the creation-time name
+  persists and ownership passes to the new lowest member without a
+  rename: the loop carries the existing branch forward instead of
+  re-deriving it from the new lead's number, and any `_check_branch`
+  carve-out for that handoff belongs to step 2. The worktree is created for the
   lead; every member keeps its own scratch dir
   (`paths.ticket_scratch_dir` stays the one resolver) and the brief
   names each one.
@@ -326,13 +332,14 @@ Launch is one worker, one branch, one pull request:
   or alone.
 - A member that turns out blocked leaves the batch: its claim
   releases and the rest continue only after the worker re-scopes the
-  shared diff to the remaining members through send-back findings
-  (revert the leaving member's hunks, or move the rest to a fresh
-  branch when the hunks no longer separate cleanly). The remaining
+  shared diff to the remaining members through send-back findings:
+  revert the leaving member's hunks and stay on the existing branch
+  (the name persists and the reapplied lead rule passes ownership to
+  the new lowest member; the loop carries the branch forward per the
+  rule above, never re-derived), or move the rest to a fresh
+  branch when the hunks no longer separate cleanly (the remaining
   members reapply the lowest-number lead rule, so the new lowest
-  member owns the fresh branch; reverting in place keeps the
-  departed member's branch name, with the new lowest member
-  leading on it. The loop never
+  member owns the fresh branch). The loop never
   edits the live worker's worktree itself (doc 28 section 2). Dropping
   a member is a deletion from the brief's per-member checklists
   (section 4 keeps them separate), but the diff and the body need the
@@ -366,12 +373,13 @@ that member's findings; when a member cannot land, the loop splits it
 out (its claim releases, its record stays non-approving) and merges
 the rest only after the worker re-scopes the shared diff to the
 remaining members through send-back findings: revert the split-out
-member's hunks, or move the rest to a fresh branch when the hunks no
+member's hunks and stay on the existing branch (the name persists
+and the reapplied lead rule passes ownership to the new lowest
+member; the loop carries the branch forward per the section 3 rule,
+never re-derived), or move the rest to a fresh branch when the hunks no
 longer separate cleanly (the remaining members reapply the
 lowest-number lead rule, so the new lowest member owns the fresh
-branch; reverting in place keeps the split-out member's branch
-name, with the new lowest member leading on it), and re-render
-the body to name only the
+branch), and re-render the body to name only the
 remaining members. The loop never edits the live worker's worktree
 itself (doc 28 section 2). The re-scope
 commit resets per-member approval: approvals recorded before it do
@@ -425,9 +433,8 @@ The ticket's acceptance split, after approval:
    survey of current open bodies, with fixtures pinning each observed
    parent shape and a free-text mention the extractor must not
    match), different components, a stale ticket joining a new one, a
-   size over the cap, a forbidden label, a claimed member,
-   a member that becomes blocked, a `touches:` file the
-   extractor scores plus
+   size over the cap, a forbidden label, a claimed member, a member
+   that becomes blocked, a `touches:` file the extractor scores plus
    a prose-path mention it must not score, and a body the joined view
    drops (score loses its file and parent signals). Zero GitHub
    calls; in-hand rows and item bodies only.
