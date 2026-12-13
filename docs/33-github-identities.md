@@ -316,7 +316,8 @@ no fallback author).
 
 A token that expires or is revoked stops its role with a clear exit 3
 (GitHub unreachable in the credential sense) and a `needs you` item
-naming the role and the source shape with the exact fix (re-mint,
+naming the role and the full source value (for
+example `worker:env:VARNAME`) with the exact fix (re-mint,
 restore the file, re-export the variable). It never falls back
 silently to a more powerful identity: a missing credential is a stop,
 never an upgrade, and the pass treats it like any refused read (the
