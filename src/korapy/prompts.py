@@ -90,6 +90,39 @@ def review_record_command(repo, number, commit, author):
     )
 
 
+def _finding_parts(entry):
+    """Normalized severity, location and text for a dict finding. Pure.
+
+    One resolver for the dict normalization: both rendering and the
+    blank check read through here, so the strip and non-string rules
+    cannot drift apart. Severity alone never counts as content.
+    """
+    severity = entry.get("severity")
+    severity = str(severity).strip() if isinstance(severity, str) else ""
+    location = entry.get("location")
+    location = str(location).strip() if isinstance(location, str) else ""
+    text = entry.get("text")
+    text = str(text).strip() if isinstance(text, str) else ""
+    return severity, location, text
+
+
+def _is_blank_finding(entry) -> bool:
+    """Whether a sequence finding carries nothing to say. Pure.
+
+    One resolver for blankness: the send-back loop skips exactly
+    these. None (JSON null) is blank, a blank string is blank, and a
+    dict with neither location nor text is blank.
+    """
+    if entry is None:
+        return True
+    if isinstance(entry, str):
+        return not entry.strip()
+    if isinstance(entry, dict):
+        _severity, location, text = _finding_parts(entry)
+        return not location and not text
+    return False
+
+
 def _finding_line(entry) -> str:
     """One review finding as a send-back line. Pure.
 
@@ -97,16 +130,12 @@ def _finding_line(entry) -> str:
     the finding names them, so the worker sees what to fix. Anything
     unreadable reads as written, never refused: findings are
     reviewer-written JSON, so a terse entry still resumes with
-    whatever it said instead of failing the row.
+    whatever it said instead of failing the row. None never reaches
+    here: the send-back loop treats it as blank.
     """
     if not isinstance(entry, dict):
         return f"- {entry}"
-    severity = entry.get("severity")
-    severity = str(severity).strip() if isinstance(severity, str) else ""
-    location = entry.get("location")
-    location = str(location).strip() if isinstance(location, str) else ""
-    text = entry.get("text")
-    text = str(text).strip() if isinstance(text, str) else ""
+    severity, location, text = _finding_parts(entry)
     head = f"[{severity or 'note'}]"
     if location and text:
         return f"- {head} {location}: {text}"
@@ -151,15 +180,8 @@ def sendback_message(
     if verdict:
         lines.append(f"Review verdict: {verdict}.")
     for entry in findings or ():
-        if isinstance(entry, str) and not entry.strip():
+        if _is_blank_finding(entry):
             continue
-        if isinstance(entry, dict):
-            location = entry.get("location")
-            location = location.strip() if isinstance(location, str) else ""
-            text = entry.get("text")
-            text = text.strip() if isinstance(text, str) else ""
-            if not location and not text:
-                continue
         lines.append(_finding_line(entry))
     names = [str(name).strip() for name in (failing_checks or ()) if str(name).strip()]
     if names:

@@ -143,7 +143,15 @@ class SendbackMessageTest(unittest.TestCase):
             prompts.sendback_message(REPO, NUMBER, findings="  ")
 
     def test_blank_sequence_findings_still_raise(self):
-        for findings in (("",), ("  ",), ({},), ("", {}), ("  ", {"severity": " "})):
+        for findings in (
+            ("",),
+            ("  ",),
+            ({},),
+            ("", {}),
+            ("  ", {"severity": " "}),
+            (None,),
+            ({"severity": 5},),
+        ):
             with self.subTest(findings=findings):
                 with self.assertRaises(ValueError):
                     prompts.sendback_message(REPO, NUMBER, findings=findings)
@@ -152,7 +160,7 @@ class SendbackMessageTest(unittest.TestCase):
         message = prompts.sendback_message(
             REPO,
             NUMBER,
-            findings=["see thread", "", "  ", {}, {"severity": "high", "text": "  "}],
+            findings=["see thread", "", "  ", None, {}, {"severity": "high", "text": "  "}],
         )
         self.assertIn("see thread", message)
         self.assertEqual(message.count("\n- "), 1)
