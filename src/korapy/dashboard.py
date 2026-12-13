@@ -81,11 +81,111 @@ def _idle_s(entry, now):
         return "unknown"
 
 
-def _command_doing(command):
-    """The busy command as doing text (`"make check, 14 min"`), or None.
+#: How long an agent's heartbeat note stays fresh: a note written
+#: within this many seconds of `now` names the ticket's standing, so
+#: it wins over the derived sentence and the busy command. Older
+#: notes read with their age beside the derived sentence, never
+#: silently dropped. The ticket fixes the default at 20 minutes.
+NOTE_FRESH_S = 1200
+
+#: The longest doing line the panel sends: the note's first line,
+#: trimmed, keeps this bound, like the stale-note prefix and its
+#: beside sentence together.
+DOING_MAX = 160
+
+
+def _usable_number(value):
+    """Whether `value` is a real number a bound or an age can read.
+
+    Infinities and NaN read unusable, like bools and non-numbers: an
+    infinite age is no proof of busyness and an infinite freshness
+    bound would keep every note fresh.
+    """
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and _math.isfinite(value)
+
+
+def needsyou_format_span(seconds):
+    """`seconds` as a short duration, or None when unreadable (pure).
+
+    One reader beside `needsyou.format_span`: the stale-note prefix
+    needs the unknown case told apart from a real span, so an
+    unreadable age reads None instead of the word `unknown`.
+    """
+    from korapy import needsyou
+
+    span = needsyou.format_span(seconds)
+    return span if span != "unknown" else None
+
+
+def _classify_command(name):
+    """One busy command line's kind, or None (pure).
+
+    `docker`, `checks` (a CI watch through `gh pr checks`), `make`,
+    or `other`: only the kind decides the doing phrase, so no raw
+    argv, path or option flag ever reaches a screen. Anything but a
+    non-blank string reads None, never a guess.
+    """
+    if not isinstance(name, str) or not name.strip():
+        return None
+    tokens = name.split()
+    lowered = [token.lower() for token in tokens]
+    basenames = [token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower() for token in tokens]
+    if "docker" in basenames:
+        return "docker"
+    if "checks" in lowered and ("gh" in lowered or "pr" in lowered):
+        return "checks"
+    if "make" in basenames:
+        return "make"
+    return "other"
+
+
+#: `make` flags that swallow the next argument (a directory, a
+#: file, a job count): the phrase never names that argument, only a
+#: real target. A bare number never reads as a target either, so
+#: `make -j 4 check` reads `check`, never `4`.
+_MAKE_SKIP_NEXT = frozenset({"-C", "-f", "-j", "-l", "-O", "-W"})
+
+
+def _make_target(tokens):
+    """The `make` target a humanized phrase names, or None (pure).
+
+    The search starts after the `make` token itself, so `sh -c make
+    check` and `sudo make check` read `check` like a direct run.
+    The first argument past it that is neither an option flag, a
+    swallowed option value, a variable assignment nor a bare number,
+    by basename, so `make -C subdir check` reads `check` and a bare
+    `make` reads no target. Never a flag, never a path.
+    """
+    start = 0
+    for index, token in enumerate(tokens):
+        if token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower() == "make":
+            start = index
+            break
+    skip_next = False
+    for token in tokens[start + 1 :]:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in _MAKE_SKIP_NEXT:
+            skip_next = True
+            continue
+        if token.startswith("-") or "=" in token or token.isdigit():
+            continue
+        base = token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        if base:
+            return base
+    return None
+
+
+def human_command(command):
+    """The busy command as a plain phrase, or None (pure).
 
     `command` is `registry.busy_command`'s fact; anything else shaped
-    reads as no command, never a guess.
+    reads as no command, never a guess. A container run reads
+    `container build or test`, a CI watch reads `waiting for CI
+    checks`, a make run names its target (`running make check`), and
+    anything else reads `running a command`, each with the command's
+    age. An unreadable age reads no command: busyness needs proof.
     """
     from korapy import needsyou
 
@@ -93,15 +193,104 @@ def _command_doing(command):
         return None
     name = command.get("name")
     age = command.get("age_s")
-    if not isinstance(name, str) or not name.strip():
+    kind = _classify_command(name)
+    if kind is None or not _usable_number(age):
         return None
-    if isinstance(age, bool) or not isinstance(age, (int, float)):
-        return None
-    return f"{name}, {needsyou.format_span(age)}"
+    assert isinstance(name, str)
+    span = needsyou.format_span(age)
+    if kind == "docker":
+        return f"container build or test, {span}"
+    if kind == "checks":
+        return f"waiting for CI checks, {span}"
+    if kind == "make":
+        target = _make_target(name.split())
+        if target is None:
+            return f"running make, {span}"
+        return f"running make {target}, {span}"
+    return f"running a command, {span}"
 
 
-def agent_state(entry, state, now, command=None):
-    """One agent's derived panel fact: `{derived, idle_s, doing}` (pure).
+def _usable_pull(value):
+    """A pull-request number, or None when it names no pull."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def _usable_round(value):
+    """A pipeline round number, or None when it names no round."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def describe_ticket(ticket, *, reviewer_live=False, ci=None):
+    """One sentence on where the ticket stands, or None (pure).
+
+    `ticket` is the snapshot ticket row (`stage`, `round`, `pull`,
+    `wait`); anything unreadable reads None, never a guess. `ci`
+    names the pull's check state (`running` while its checks watch
+    runs, `red` on recorded failures, `green` or anything else for no
+    clause). A merged pull reads `PR N merged`; an open one reads
+    `PR N open` with its CI clause, its stage and its round (`CI red
+    on PR N` leads when the checks failed). A watched ticket with no
+    recorded pull reads its CI clause beside its stage. A queued
+    ticket the loop waits on reads `waiting for a free slot`; an in
+    review ticket with a live reviewer reads `reviewer running`
+    beside the pull, or `in review, reviewer running` with none.
+    Every shape keeps the pull number early; the sentence reads at
+    most 40 characters, dropping the stage word first when a long
+    stage would overflow it, so the number survives the doing
+    column uncut.
+    """
+    if not isinstance(ticket, dict):
+        return None
+    stage = ticket.get("stage")
+    pull = _usable_pull(ticket.get("pull"))
+    rnd = _usable_round(ticket.get("round"))
+    if stage == "merged":
+        return f"PR {pull} merged" if pull is not None else "merged"
+    parts = []
+    if pull is not None:
+        if ci == "red":
+            parts.append(f"CI red on PR {pull}")
+        else:
+            parts.append(f"PR {pull} open")
+    if ci == "running":
+        parts.append("CI running")
+    elif ci == "red" and pull is None:
+        parts.append("CI red")
+    stage_part = None
+    if stage == "in review" and reviewer_live:
+        stage_part = "reviewer running" if pull is not None else "in review, reviewer running"
+    elif ci != "running" or pull is None:
+        if stage == "queued" and ticket.get("wait"):
+            stage_part = "waiting for a free slot"
+        elif isinstance(stage, str) and stage:
+            stage_part = stage
+    if stage_part is not None:
+        parts.append(stage_part)
+    if rnd is not None:
+        parts.append(f"round {rnd}")
+    sentence = ", ".join(parts) or None
+    if sentence is not None and len(sentence) > 40 and stage_part is not None:
+        parts.remove(stage_part)
+        sentence = ", ".join(parts) or None
+    return sentence
+
+
+def agent_state(
+    entry,
+    state,
+    now,
+    command=None,
+    *,
+    ticket=None,
+    reviewer_live=False,
+    ci=None,
+    note_fresh_s=NOTE_FRESH_S,
+):
+    """One agent's derived panel fact: `{derived, idle_s, doing, doing_source}` (pure).
 
     `state` is the registry status (`live`, `stale`, `finished`).
     Finished rows read their outcome (`failed` stays `failed`,
@@ -110,11 +299,20 @@ def agent_state(entry, state, now, command=None):
     command fact never overrides it. Live rows read
     their note's first signal word (blocked, asking, testing, building,
     review), else `working` while recently seen and `idle` when the
-    note is empty and the row is old; a live row with a `command` fact
-    (`registry.busy_command`, threaded by the snapshot) reads its
-    command and its age as `doing`, and `working` when the note would
-    otherwise read `idle`. `doing` is the note's first line,
-    trimmed, or `"unknown"` when there is none. `idle_s` is seconds
+    note is empty and the row is old. `doing` names the ticket's
+    standing in preference order: the agent's note while fresh (a
+    heartbeat within `note_fresh_s`, default `NOTE_FRESH_S`), the
+    derived sentence (`describe_ticket` over the snapshot ticket row,
+    the live reviewer and the CI state), then the humanized busy
+    command (`human_command`, never raw argv), else `"unknown"`. A
+    stale note reads with its age (`note 2 h old: ...`, or `note age
+    unknown: ...` when its age is unreadable) beside the sentence or
+    the humanized command, never silently dropped. A checks-watching
+    command reads as running CI beside an open pull unless `ci` says
+    otherwise. Only live rows read the ticket or the command; stale
+    and finished rows keep the note or `"unknown"`, as before.
+    `doing_source` names the tier the `doing` line leads with
+    (`note`, `ticket`, `command`, `unknown`). `idle_s` is seconds
     since `last_seen`, or `"unknown"` when unreadable.
     """
     note = entry.get("note") if isinstance(entry, dict) else None
@@ -148,14 +346,44 @@ def agent_state(entry, state, now, command=None):
     else:
         derived = "working"
     first = text.strip().splitlines()[0].strip() if text.strip() else ""
-    doing = first[:160] if first else "unknown"
+    doing = "unknown"
+    source = "unknown"
     if state == "live":
-        command_doing = _command_doing(command)
-        if command_doing is not None:
-            doing = command_doing
-            if derived == "idle":
-                derived = "working"
-    return {"derived": derived, "idle_s": idle, "doing": doing}
+        bound = note_fresh_s if _usable_number(note_fresh_s) and note_fresh_s > 0 else NOTE_FRESH_S
+        if isinstance(command, dict):
+            name = command.get("name")
+        else:
+            name = None
+        if ci in ("running", "red", "green"):
+            effective_ci = ci
+        elif _classify_command(name) == "checks":
+            effective_ci = "running"
+        else:
+            effective_ci = None
+        sentence = describe_ticket(ticket, reviewer_live=bool(reviewer_live), ci=effective_ci)
+        human = human_command(command)
+        if first and idle != "unknown" and idle <= bound:
+            doing = first[:DOING_MAX]
+            source = "note"
+        elif first:
+            age = needsyou_format_span(idle)
+            base = f"note {age} old: {first[:120]}" if age else f"note age unknown: {first[:120]}"
+            beside = sentence or human
+            doing = f"{base}; {beside}" if beside else base
+            doing = doing[:DOING_MAX]
+            source = "note"
+        elif sentence is not None:
+            doing = sentence
+            source = "ticket"
+        elif human is not None:
+            doing = human
+            source = "command"
+        if derived == "idle" and (sentence is not None or human is not None):
+            derived = "working"
+    else:
+        doing = first[:DOING_MAX] if first else "unknown"
+        source = "note" if first else "unknown"
+    return {"derived": derived, "idle_s": idle, "doing": doing, "doing_source": source}
 
 
 #: Status words, one per agent row, decided here for every client.
