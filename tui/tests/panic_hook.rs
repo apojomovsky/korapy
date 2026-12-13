@@ -63,12 +63,16 @@ impl RestoreBackend for SharedRecording {
 
 #[test]
 fn the_panic_hook_restores_through_the_injected_backend() {
-    // The previous hook only records that it ran: the installed
-    // hook must restore first, then hand the panic on to it.
+    // Chain the ambient harness hook so a later assertion failure
+    // still reaches libtest's own report: the previous hook records
+    // that it ran, then hands the panic on to the captured hook.
+    // The installed hook must restore first, then run this chain.
+    let ambient = std::panic::take_hook();
     let previous_ran = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&previous_ran);
-    std::panic::set_hook(Box::new(move |_| {
+    std::panic::set_hook(Box::new(move |info| {
         flag.store(true, Ordering::SeqCst);
+        ambient(info);
     }));
     let calls: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
     install_panic_hook_with(Box::new(SharedRecording::with_calls(&calls)));
