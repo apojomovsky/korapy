@@ -78,8 +78,8 @@ pub struct Popup {
 }
 
 /// The Log tab state for one popup ticket: the timeline document
-/// while it answers, the snapshot generation it was fetched under,
-/// and the older-data mark when the fetch failed.
+/// while it answers, the fetch pacing, and the older-data mark
+/// when the fetch failed.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LogState {
     /// The ticket repo the ladder reads.
@@ -89,9 +89,6 @@ pub struct LogState {
     /// The timeline answer, while it answers. `None` reads the
     /// step-1 snapshot ladder instead, never a blank tab.
     pub doc: Option<crate::model::TimelineDoc>,
-    /// The snapshot generation the document was fetched under (the
-    /// `ETag` the fetch saw): a newer generation refetches.
-    pub etag: Option<String>,
     /// The ticker second of the last fetch (success or failure): the
     /// tab refetches at most every 10 s while open.
     pub fetched_at_s: Option<u64>,

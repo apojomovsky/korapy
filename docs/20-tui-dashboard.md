@@ -290,8 +290,7 @@ timeline's number when the snapshot row carries none. A failed fetch falls back 
 step 1 with an `older data` note. The timeline
 fetch waits up to 15 s (past the 5 s snapshot budget) with a
 `loading timeline…` mark over the snapshot ladder meanwhile.
-The tab refetches when the snapshot generation changes
-and at most every 10 s while open; a failed direct read keeps
+The tab refetches at most every 10 s while open; a failed direct read keeps
 the last good ladder with the same failure sentence the Home
 title bar names, with frozen durations. `j` `k`
 `g` `G` (`G` clamps to the drawn bottom, so `k` moves up from
@@ -488,7 +487,7 @@ exactly these routes, all GET, all read-only:
 | `korapy snapshot --json` (subprocess, never HTTP) | every poll (default 5 s, section 2.2) | the one document Home formats |
 | `GET /v1/version` | once at startup, once after any schema warning | reads `{api, schema_version}` (built for API 1, schema 15 after T0) and compares with the pair it was built for |
 | `GET /v1/peek?repo=&number=&role=` | on peek focus, selection change, or explicit refresh while peeked | plain text into the peek pane; no `last` reads the newest entries (`peek.MAX_ENTRIES`, 40), an explicit `last` reads lines at most the server cap (`peek.MAX_LINES`, 50; larger values clamp, section 1 of the API design) |
-| `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (a newer snapshot generation, at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
+| `GET /v1/timeline?repo=&number=` | when the Enter popup opens on a ticket, and while it stays open (at most every 10 s; each fetch waits up to 15 s) | the ticket's steps and folded events into the Log tab; a 404 or a failed fetch keeps the snapshot ladder with the `older data` note |
 
 The one exception to read-only is the copy key. `y` runs
 `tmux` (only inside tmux, only on `y`): first `tmux load-buffer
@@ -1491,7 +1490,8 @@ and where it names the old fleet path it says so.
   calls); the spawn-allowlist test grows to the three shapes.
   Call count: 1 direct read per poll, 0 HTTP calls per poll
   (version, peek and timeline keep their routes). The remote-host
-  `unreachable` rows are a later ticket, not this one.
+  `unreachable` rows are a later ticket, not this one (#2222 tracks
+  the rows; #2234 decides the read source).
 
 Review gate for every TUI ticket: a separate reviewer reads the
 diff against AGENTS.md and this doc, asked one question (does

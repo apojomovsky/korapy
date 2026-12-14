@@ -151,8 +151,6 @@ pub struct App {
     /// read of the local host, never a saved copy, so old numbers
     /// can never present as current.
     pub snapshot: Option<Snapshot>,
-    /// The ETag of the last good snapshot, for 304s.
-    pub etag: Option<String>,
     /// The last `schema_version` seen on either route: the startup
     /// version answer and every fresh snapshot mirror it here, so a
     /// snapshot carrying a different schema emits a version re-check
@@ -1657,15 +1655,13 @@ fn timeline_fetch_for_popup(app: &mut App) -> Vec<Effect> {
         return Vec::new();
     }
     log.inflight = true;
-    log.etag = app.etag.clone();
     vec![Effect::FetchTimeline {
         repo: log.repo.clone(),
         number: log.number,
     }]
 }
 
-/// Whether the Log tab wants a (re)fetch: a newer snapshot
-/// generation refetches at once, otherwise at most every 10 s.
+/// Whether the Log tab wants a (re)fetch: at most every 10 s.
 /// Retries after a failed fetch pace like refreshes instead of
 /// hammering the route every tick. Never
 /// while a fetch is in flight: the fold restarts the pace. Never
@@ -1680,9 +1676,6 @@ fn log_fetch_due(app: &App, now_s: u64) -> bool {
     };
     if log.inflight {
         return false;
-    }
-    if log.etag != app.etag {
-        return true;
     }
     match log.fetched_at_s {
         Some(fetched) => now_s.saturating_sub(fetched) >= 10,
@@ -3953,18 +3946,13 @@ impl App {
         // so a refused API major never blocks fleet data (the
         // refusal footer stays for the API-fed panes).
         match answer {
-            Ok(SnapshotFetch::Fresh {
-                snapshot,
-                etag,
-                read_s,
-            }) => {
+            Ok(SnapshotFetch::Fresh { snapshot, read_s }) => {
                 let changed = match self.last_schema {
                     Some(seen) => seen != snapshot.schema_version,
                     None => snapshot.schema_version != BUILT_SCHEMA_VERSION,
                 };
                 self.last_schema = Some(snapshot.schema_version);
                 self.snapshot = Some(*snapshot);
-                self.etag = etag;
                 self.missed = 0;
                 // The first success clears the countdown residue: the
                 // next scheduled poll is one interval out, like the
@@ -4018,42 +4006,10 @@ impl App {
                     return vec![Effect::FetchVersion];
                 }
             }
-            Ok(SnapshotFetch::NotModified) => {
-                // A 304 proves the server answered: the miss streak
-                // ends here exactly like the worker's own reset, so
-                // the two counts stay in lockstep.
-                self.missed = 0;
-                self.arm_retry();
-            }
             Err(ClientError::Unauthorized) => {
                 self.missed += 1;
                 self.arm_retry();
                 self.footer = Some(Footer::WrongToken);
-            }
-            Err(ClientError::Warming) => {
-                // Warming proves the server is up: a cold down state
-                // flips back to waiting, the miss streak clears, and
-                // the next poll stays one interval out. Data keeps its
-                // footer; only the countdown restarts.
-                self.missed = 0;
-                self.arm_retry();
-                if self.snapshot.is_none()
-                    && !matches!(self.footer, Some(Footer::Waiting { .. }))
-                    && !matches!(
-                        self.footer,
-                        Some(Footer::WrongToken) | Some(Footer::SchemaWarning { .. })
-                    )
-                {
-                    let addr = match self.footer.clone() {
-                        Some(Footer::Down { addr, .. })
-                        | Some(Footer::Slow { addr, .. })
-                        | Some(Footer::BadSnapshot { addr, .. }) => {
-                            addr.unwrap_or_else(|| self.server_addr.clone())
-                        }
-                        _ => self.server_addr.clone(),
-                    };
-                    self.footer = Some(Footer::Waiting { addr });
-                }
             }
             Err(ClientError::Slow { elapsed_s, .. }) => {
                 self.note_unreachable(Footer::Slow {
@@ -4211,7 +4167,6 @@ mod tests {
                 version: None,
                 fetch: Some(Ok(SnapshotFetch::Fresh {
                     snapshot: Box::new(direct_doc_with_now(1000.0)),
-                    etag: None,
                     read_s: 0,
                 })),
             },
@@ -4242,7 +4197,6 @@ mod tests {
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(direct_doc_with_now(1000.0)),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -4271,7 +4225,6 @@ mod tests {
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(direct_doc_with_now(1000.0)),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -4862,7 +4815,6 @@ mod tests {
             })),
             ..Default::default()
         });
-        app.etag = Some("tag-1".to_string());
         assert_eq!(
             press(&mut app, "L"),
             vec![Effect::FetchTimeline {
@@ -4892,7 +4844,6 @@ mod tests {
         assert!(log.doc.is_some(), "the document folds in");
         assert!(!log.failed, "a good fetch clears the note");
         assert!(!log.inflight, "the fold releases the flight");
-        assert_eq!(log.etag.as_deref(), Some("tag-1"));
         assert_eq!(log.fetched_at_s, Some(1000));
         // A failure keeps the ladder and marks older data.
         update(&mut app, Event::Tick { now_epoch_s: 1011 });
@@ -4924,66 +4875,8 @@ mod tests {
     }
 
     #[test]
-    fn timeline_fold_keeps_the_park_generation_on_mid_flight_regen() {
-        // The fold keeps the generation the fetch went out under: a
-        // snapshot regeneration mid-flight reads as a newer
-        // generation (and refetches at once) instead of silently
-        // adopting a stale document as current.
-        use crate::model::{Section, TimelineDoc};
-        let mut app = app_with_snapshot();
-        app.snapshot = Some(crate::model::Snapshot {
-            needs_you: Some(Section::Data(crate::model::NeedsYou {
-                items: vec![crate::model::NeedsYouItem {
-                    kind: Some("decision".to_string()),
-                    ref_: Some("repo-a#38".to_string()),
-                    link: Some("#/t/repo-a/38".to_string()),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })),
-            ..Default::default()
-        });
-        app.etag = Some("tag-1".to_string());
-        assert_eq!(
-            press(&mut app, "L"),
-            vec![Effect::FetchTimeline {
-                repo: "repo-a".to_string(),
-                number: 38,
-            }]
-        );
-        update(&mut app, Event::Tick { now_epoch_s: 1000 });
-        app.etag = Some("tag-2".to_string());
-        update(
-            &mut app,
-            Event::TimelineFetched {
-                repo: "repo-a".to_string(),
-                number: 38,
-                result: Ok(Some(TimelineDoc::default())),
-            },
-        );
-        assert_eq!(
-            app.popup
-                .as_ref()
-                .and_then(|pop| pop.log.as_ref())
-                .and_then(|log| log.etag.clone())
-                .as_deref(),
-            Some("tag-1"),
-            "the fold keeps the park generation"
-        );
-        assert_eq!(
-            update(&mut app, Event::Tick { now_epoch_s: 1001 }),
-            vec![Effect::FetchTimeline {
-                repo: "repo-a".to_string(),
-                number: 38,
-            }],
-            "the newer generation refetches at once"
-        );
-    }
-
-    #[test]
-    fn log_tab_paces_generation_changes_and_ten_seconds() {
-        // The beat refetches while the popup stays open: a newer
-        // snapshot generation refetches at once, otherwise at most
+    fn log_tab_paces_ten_seconds() {
+        // The beat refetches while the popup stays open, at most
         // every 10 s. A folded fetch restarts the pace.
         use crate::model::{Section, TimelineDoc};
         let mut app = app_with_snapshot();
@@ -4999,7 +4892,6 @@ mod tests {
             })),
             ..Default::default()
         });
-        app.etag = Some("tag-1".to_string());
         assert_eq!(
             press(&mut app, "L"),
             vec![Effect::FetchTimeline {
@@ -5017,19 +4909,10 @@ mod tests {
                 result: Ok(Some(TimelineDoc::default())),
             },
         );
-        // Same generation inside 10 s: quiet.
+        // Inside 10 s: quiet.
         assert_eq!(
             update(&mut app, Event::Tick { now_epoch_s: 1005 }),
             Vec::new()
-        );
-        // A newer generation refetches at once.
-        app.etag = Some("tag-2".to_string());
-        assert_eq!(
-            update(&mut app, Event::Tick { now_epoch_s: 1006 }),
-            vec![Effect::FetchTimeline {
-                repo: "repo-a".to_string(),
-                number: 38,
-            }]
         );
         update(
             &mut app,
@@ -5039,7 +4922,7 @@ mod tests {
                 result: Err(ClientError::Down("silent".to_string())),
             },
         );
-        // Same generation inside 10 s of the failed fetch: quiet.
+        // Inside 10 s of the failed fetch: quiet.
         assert_eq!(
             update(&mut app, Event::Tick { now_epoch_s: 1010 }),
             Vec::new()
@@ -7215,7 +7098,6 @@ mod tests {
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(crate::model::Snapshot::default()),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -7278,7 +7160,6 @@ mod tests {
                     agents: Some(Section::Data(Vec::new())),
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -7294,7 +7175,6 @@ mod tests {
                     agents: Some(Section::Data(Vec::new())),
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -8124,7 +8004,6 @@ mod tests {
         );
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -8167,7 +8046,6 @@ mod tests {
         assert_eq!(app.retry_in_s, 5, "the first miss names one interval");
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -8260,7 +8138,6 @@ mod tests {
         );
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert!(
@@ -8282,7 +8159,6 @@ mod tests {
         app.poll_s = 5;
         let live = SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         };
         update(
@@ -8314,7 +8190,6 @@ mod tests {
                 }),
                 fetch: Some(Ok(SnapshotFetch::Fresh {
                     snapshot: Box::new(Snapshot::default()),
-                    etag: None,
                     read_s: 0,
                 })),
             },
@@ -8373,7 +8248,6 @@ mod tests {
         assert_eq!(app.missed, 1);
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -8483,30 +8357,11 @@ mod tests {
     }
 
     #[test]
-    fn a_warming_server_keeps_waiting_instead_of_reading_down() {
-        use crate::client::ClientError;
-        let mut app = App::default();
-        app.server_addr = crate::constants::DEFAULT_ADDR.to_string();
-        app.footer = Some(Footer::Waiting {
-            addr: app.server_addr.clone(),
-        });
-        app.note_fetch(Err(ClientError::Warming));
-        assert_eq!(
-            app.footer,
-            Some(Footer::Waiting {
-                addr: crate::constants::DEFAULT_ADDR.to_string(),
-            })
-        );
-        assert_eq!(app.missed, 0);
-    }
-
-    #[test]
     fn a_slow_read_over_two_seconds_rides_the_ok_footer() {
         use crate::client::SnapshotFetch;
         let mut app = app_with_snapshot();
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 3,
         }));
         assert_eq!(
@@ -8518,7 +8373,6 @@ mod tests {
         );
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -9573,7 +9427,6 @@ mod tests {
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(snapshot_with_agent("agent-other", "repo-b", 7, "worker")),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10276,7 +10129,6 @@ mod tests {
         });
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert!(
@@ -10291,7 +10143,6 @@ mod tests {
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(Snapshot::default()),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10322,7 +10173,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10335,7 +10185,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10349,7 +10198,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10373,7 +10221,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 1,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
@@ -10399,7 +10246,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(quiet, Vec::new());
@@ -10431,7 +10277,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 1,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
@@ -10452,7 +10297,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 1,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(again, vec![Effect::FetchVersion]);
@@ -10483,7 +10327,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
             Vec::new()
@@ -10498,7 +10341,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
             Vec::new(),
@@ -10517,7 +10359,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
             vec![Effect::FetchVersion]
@@ -10534,7 +10375,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
             vec![Effect::FetchVersion],
@@ -10608,16 +10448,12 @@ mod tests {
     }
 
     #[test]
-    fn a_401_keeps_its_own_footer_and_a_304_keeps_the_screen() {
+    fn a_401_keeps_its_own_footer() {
         use crate::client::ClientError;
-        use crate::client::SnapshotFetch;
         let mut app = app_with_snapshot();
         app.note_fetch(Err(ClientError::Unauthorized));
         assert_eq!(app.footer, Some(Footer::WrongToken));
         assert!(app.snapshot.is_some());
-        app.note_fetch(Ok(SnapshotFetch::NotModified));
-        assert!(app.snapshot.is_some());
-        assert_eq!(app.footer, Some(Footer::WrongToken));
         let mut plain = app_with_snapshot();
         plain.note_fetch(Err(ClientError::Down("boom".to_string())));
         assert!(matches!(plain.footer, Some(Footer::Down { .. })));
@@ -10693,7 +10529,6 @@ mod tests {
         );
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -10774,7 +10609,6 @@ mod tests {
         // The first success clears the sentence with no residue.
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(Snapshot::default()),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(
@@ -10841,24 +10675,6 @@ mod tests {
     }
 
     #[test]
-    fn a_304_ends_the_miss_streak_like_the_worker() {
-        use crate::client::{ClientError, SnapshotFetch};
-        // A 304 proves the server answered: the streak ends here
-        // exactly like the worker's own reset, so the two counts
-        // stay in lockstep and the next poll rides the bare
-        // interval again.
-        let mut app = app_with_snapshot();
-        app.poll_s = 5;
-        app.note_fetch(Err(ClientError::Down("boom".to_string())));
-        app.note_fetch(Err(ClientError::Down("boom".to_string())));
-        assert_eq!(app.missed, 2);
-        app.note_fetch(Ok(SnapshotFetch::NotModified));
-        assert_eq!(app.missed, 0, "a 304 ends the streak");
-        assert_eq!(app.retry_in_s, 5, "the next poll rides the bare interval");
-        assert!(app.snapshot.is_some(), "a 304 keeps the panes");
-    }
-
-    #[test]
     fn a_direct_poll_keeps_the_startup_schema_warning() {
         use crate::client::SnapshotFetch;
         use crate::model::VersionDoc;
@@ -10875,7 +10691,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 1,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(effects, Vec::new());
@@ -10891,7 +10706,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 2,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(recheck, vec![Effect::FetchVersion]);
@@ -10912,7 +10726,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
         );
@@ -10944,7 +10757,6 @@ mod tests {
                 schema_version: BUILT_SCHEMA_VERSION + 1,
                 ..Default::default()
             }),
-            etag: None,
             read_s: 0,
         }));
         assert!(matches!(app.footer, Some(Footer::SchemaWarning { .. })));
@@ -10963,7 +10775,6 @@ mod tests {
                     schema_version: BUILT_SCHEMA_VERSION + 1,
                     ..Default::default()
                 }),
-                etag: None,
                 read_s: 0,
             })),
             Vec::new()
@@ -11253,7 +11064,6 @@ mod tests {
         };
         app.note_fetch(Ok(SnapshotFetch::Fresh {
             snapshot: Box::new(small),
-            etag: None,
             read_s: 0,
         }));
         assert_eq!(app.search.current, 0);
@@ -11555,7 +11365,6 @@ mod tests {
     fn a_mid_run_api_major_change_keeps_the_directly_read_panes() {
         use crate::model::VersionDoc;
         let mut app = app_with_snapshot();
-        app.etag = Some("abc".to_string());
         app.last_schema = Some(BUILT_SCHEMA_VERSION);
         update(
             &mut app,
@@ -11570,11 +11379,6 @@ mod tests {
         assert!(
             app.snapshot.is_some(),
             "a refusal never drops directly-read fleet data"
-        );
-        assert_eq!(
-            app.etag.as_deref(),
-            Some("abc"),
-            "a refusal keeps the generation marker too"
         );
     }
 }

@@ -10763,7 +10763,6 @@ mod tests {
             &mut app,
             Event::Fetched(Ok(SnapshotFetch::Fresh {
                 snapshot: Box::new(doc),
-                etag: None,
                 read_s: 0,
             })),
             &mut terminal,

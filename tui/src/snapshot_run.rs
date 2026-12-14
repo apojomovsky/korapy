@@ -84,7 +84,6 @@ pub fn run_direct_fetch_from(program: &str) -> Result<SnapshotFetch, ClientError
     match run_snapshot(program) {
         Ok(direct) => Ok(SnapshotFetch::Fresh {
             snapshot: direct.snapshot,
-            etag: None,
             read_s: direct.read_s,
         }),
         Err(error) => Err(ClientError::Direct(error.detail)),

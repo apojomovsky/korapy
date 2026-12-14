@@ -393,10 +393,8 @@ fn version_fingerprint(answer: &Result<VersionDoc, ClientError>) -> String {
         Err(ClientError::Down(_)) => "down".to_string(),
         Err(ClientError::BadSnapshot(_)) => "bad-snapshot".to_string(),
         Err(ClientError::Slow { .. }) => "slow".to_string(),
-        Err(ClientError::Warming) => "warming".to_string(),
         Err(ClientError::Unauthorized) => "unauthorized".to_string(),
         Err(ClientError::Misdirected) => "misdirected".to_string(),
-        Err(ClientError::UnexpectedNotModified) => "unexpected-304".to_string(),
         Err(ClientError::Direct(_)) => "direct".to_string(),
     }
 }
