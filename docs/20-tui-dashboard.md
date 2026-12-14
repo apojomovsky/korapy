@@ -307,6 +307,119 @@ neither source reads `no log yet`. The now step reads bold
 only on a colour terminal, and a pipe carries no escapes in
 any mode. `NO_COLOR` keeps every glyph and word.
 
+#### The full-screen agent view (ticket 2238)
+
+`Enter` inside an agent popup opens the full-screen agent view
+for that agent id (`draw_agent` in `tui/src/render.rs`; the
+header from `agent_header` in `tui/src/peek.rs`; the body from
+`layout_rows`, with `rule_row` and `is_rule_row` in
+`tui/src/peek.rs`; the hints from `hint_pairs_agent` in
+`tui/src/keys.rs`). The view answers what one agent is doing
+right now and what its session said, on one page with a title,
+labelled facts and no per-line rules.
+
+- **Header, 4 rows.** Row 1 is the bold title
+  `Agent <ref> <role>` (the id when the row names no ticket),
+  with the status glyph and its word on the right
+  (`● running`). Row 2 carries dim labels with text values:
+  `model <model>`, `stage <Stage, round N>` (omitted when the
+  ticket names no stage), `doing <activity>` (the screen-safe
+  `activity` phrase, never the raw `doing` command line; the
+  empty dot with no reading). The activity appears once: row 2
+  owns it, and the log sub-title below never repeats it. Row 2
+  wraps to two rows under 100 columns (model and stage on the
+  first, doing on the second). Row 3 is a heavy rule across the
+  frame. Row 4 is the sub-title `Session log` with the existing
+  follow words in parentheses: `Session log (following)`,
+  `Session log (scrolled, N above)`, `Session log (paused, G to
+  follow)`, `Session log (ended)` for a finished agent.
+- **Log, no per-entry rules.** No rule separates two entries of
+  the same group. Each entry reads one row per event: dim
+  `HH:MM:SS`, the existing kind column (`says`, `prompt`, a
+  tool name, `error`, `unknown`), text in the default tone, and
+  wrapped continuations indented under the text column. One dim
+  rule appears only on a group change, when the kind changes
+  from a tool result back to `says` (between turns). No column
+  head row: the timestamps name the columns, so `TIME KIND
+  TEXT` stays out.
+- **Footer.** `q back  j/k scroll  G follow  r refetch  ? help`
+  at 80 columns and up (key-only forms below 80 columns).
+  `Esc` reads `Esc home` while kept; every key comes from the
+  one key table in section 3, so the bar and `?` can never
+  disagree. The scroll and follow keys show because the view
+  scrolls (`j`/`k`/`g`/`G`/`Ctrl-d`/`Ctrl-u`) and follows
+  (`G`); `q` and `Esc` no longer read as duplicates.
+- **States.** Loading reads `Session log: loading` (no
+  spinner). No session reads `Session log: no session to
+  peek`. An unknown agent keeps its existing sentence (`this
+  agent is no longer listed`). A finished agent reads
+  `Session log (ended)` with `(session ended)` as the last
+  row. A saved copy names itself first, and the down sentence
+  reads once below the header, like every other surface.
+- **ASCII and `NO_COLOR`.** `-` for the thin group-change
+  rule, `=` for the heavy header rule, `*` for the running
+  glyph, `~` for truncation; every glyph keeps its word, and
+  `NO_COLOR` keeps every glyph and word with no colour.
+- **Constraints respected.** The screen-word ban list in
+  section 2.5 holds (so no `Live log`), foreground-only
+  colour, display-width arithmetic, no animation.
+
+80-column sketch (row 2 wrapped, group-change rule between the
+tool result and the next `says` turn):
+
+```
+Agent repo-b#7 worker                                      ● running
+model m1   stage Working, round 1
+doing running the board sync
+================================================================================
+Session log (following)
+19:40:00 says     curve summary written
+19:40:01 tool     board sync done, 12 files
+--------------------------------------------------------------------------------
+19:40:02 says     review pass started
+q back  j/k scroll  G follow  r refetch  ? help
+```
+
+120-column sketch (row 2 on one line, same entries wider):
+
+```
+Agent repo-b#7 worker                                                         ● running
+model m1   stage Working, round 1   doing running the board sync
+========================================================================================================================
+Session log (following)
+19:40:00 says     curve summary written
+19:40:01 tool     board sync done, 12 files
+------------------------------------------------------------------------------------------------------------------------
+19:40:02 says     review pass started
+q back  j/k scroll  G follow  r refetch  ? help
+```
+
+Approved screen words (ticket 2238): `Agent`, `model`,
+`stage`, `doing`, `Session log`, `following`,
+`scrolled, N above`, `paused, G to follow`, `ended`,
+`Session log: loading`, `Session log: no session to peek`,
+`this agent is no longer listed`, `(session ended)`. No other
+new word ships with this change.
+
+Decisions (ticket 2238, recommended option approved):
+
+1. Group separator: between turns only (one dim rule when the
+   kind changes from a tool result back to `says`).
+2. Section title: `Session log`.
+3. Footer keys: `q back` and `Esc home`.
+4. Column head row `TIME KIND TEXT`: omitted; the timestamps
+   name the columns.
+
+Frame tests the implementation ticket must carry (tests-first
+contract for that ticket): no rule between same-kind entries;
+exactly one dim rule on a turn back to `says`; header labels
+(`model`, `stage`, `doing`) with one `doing` line; footer keys
+at 80 and 120 columns; no non-ASCII byte in the ASCII frame;
+no banned section 2.5 word on screen; every row within the
+frame width at 60, 80 and 120 columns; the five state
+sentences (loading, no session, unknown agent, ended, live);
+a `NO_COLOR` frame that keeps every glyph and word.
+
 ### 1.3 The Agents screen: one table of every agent
 
 `a` opens the Agents screen from Home (`:agents` does the same,
@@ -597,9 +710,10 @@ explicit refresh). The TUI strips control and escape characters
 from peek text, stamps and kinds before rendering, so a control
 byte in agent output can never move the cursor or the terminal
 state. The pane lays one entry per event row (`HH:MM:SS`, kind,
-text with wrapped continuations indented), rules between entries,
-folded results (`+N lines`), and the activity-led title in the
-agent view.
+text with wrapped continuations indented), one dim rule only on
+a group change in the agent view and no per-entry rules
+elsewhere, folded results (`+N lines`), and the `Session log`
+sub-title in the agent view.
 
 Auth: version 1 talks only to a loopback server. On a loopback
 bind the server requires no token: every request must carry a
