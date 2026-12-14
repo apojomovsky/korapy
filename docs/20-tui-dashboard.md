@@ -313,8 +313,9 @@ any mode. `NO_COLOR` keeps every glyph and word.
 for that agent id (`draw_agent` in `tui/src/render.rs`; the
 header from `agent_header` in `tui/src/peek.rs`; the body from
 `layout_rows`, with `rule_row` and `is_rule_row` in
-`tui/src/peek.rs`; the hints from `hint_pairs_agent` in
-`tui/src/keys.rs`). The view answers what one agent is doing
+`tui/src/peek.rs`; the hints from `hint_pairs_agent` (with
+`hint_keys_agent` below 80 columns) in `tui/src/keys.rs`). The
+view answers what one agent is doing
 right now and what its session said, on one page with a title,
 labelled facts and no per-line rules.
 
@@ -333,65 +334,83 @@ labelled facts and no per-line rules.
   follow words in parentheses: `Session log (following)`,
   `Session log (scrolled, N above)`, `Session log (paused, G to
   follow)`, `Session log (ended)` for a finished agent.
-- **Log, no per-entry rules.** No rule separates two entries of
-  the same group. Each entry reads one row per event: dim
-  `HH:MM:SS`, the existing kind column (`says`, `prompt`, a
-  tool name, `error`, `unknown`), text in the default tone, and
-  wrapped continuations indented under the text column. One dim
-  rule appears only on a group change, when the kind changes
-  from a tool result back to `says` (between turns). No column
-  head row: the timestamps name the columns, so `TIME KIND
-  TEXT` stays out.
-- **Footer.** `q back  j/k scroll  G follow  r refetch  ? help`
-  at 80 columns and up (key-only forms below 80 columns).
-  `Esc` reads `Esc home` while kept; every key comes from the
-  one key table in section 3, so the bar and `?` can never
-  disagree. The scroll and follow keys show because the view
-  scrolls (`j`/`k`/`g`/`G`/`Ctrl-d`/`Ctrl-u`) and follows
-  (`G`); `q` and `Esc` no longer read as duplicates.
+- **Log, no per-entry rules.** One shared core draws every peek
+  surface (`layout_rows` in `tui/src/peek.rs`, read through
+  `body_rows`; `entry_layout` is its lockstep anchor map, and
+  `rule_row` builds the one rule both lay). No rule separates
+  two entries of the same group on any surface. Each entry
+  reads one row per event: dim `HH:MM:SS`, the existing kind
+  column (`says`, `prompt`, a tool name, `error`, `unknown`),
+  text in the default tone, and wrapped continuations indented
+  under the text column. One dim rule appears only on a group
+  change, when the kind changes from a tool result back to
+  `says` (between turns). The rule policy is one for the core,
+  so it reads the same on the Home peek pane, the Agents-table
+  peek, the popup Peek tab, the agent view, and `--plain peek`.
+  The implementation changes `layout_rows` and `entry_layout`
+  together, so the drawn rows and the held-row anchors can
+  never disagree. No column head row: the timestamps name the
+  columns, so `TIME KIND TEXT` stays out.
+- **Footer.** At 80 columns and up:
+  `q back  Esc home  j/k scroll  G follow  r refetch  ? help`
+  below 80 columns the keys alone: `q Esc j/k G r ?`. `q` backs
+  out to the screen `Enter` opened the agent view from (Home or
+  Agents, restoring the peek openness it found); `Esc` always
+  lands Home. The two never read as duplicates because they
+  land in different places. Every key comes from the one key
+  table in section 3, so the bar and `?` can never disagree.
+  The scroll and follow keys show because the view scrolls
+  (`j`/`k`/`g`/`G`/`Ctrl-d`/`Ctrl-u`) and follows (`G`).
 - **States.** Loading reads `Session log: loading` (no
   spinner). No session reads `Session log: no session to
   peek`. An unknown agent keeps its existing sentence (`this
   agent is no longer listed`). A finished agent reads
   `Session log (ended)` with `(session ended)` as the last
-  row. A saved copy names itself first, and the down sentence
-  reads once below the header, like every other surface.
+  row.
 - **ASCII and `NO_COLOR`.** `-` for the thin group-change
   rule, `=` for the heavy header rule, `*` for the running
   glyph, `~` for truncation; every glyph keeps its word, and
   `NO_COLOR` keeps every glyph and word with no colour.
+- **Saved and down.** A saved copy inserts its title row first
+  (`<host>  saved copy, <age>`, the section 2.4 wording) above
+  the header rows; while down, the section 2.4 outage sentence
+  reads once below the header rows. Neither adds a screen word.
 - **Constraints respected.** The screen-word ban list in
   section 2.5 holds (so no `Live log`), foreground-only
   colour, display-width arithmetic, no animation.
 
 80-column sketch (row 2 wrapped, group-change rule between the
-tool result and the next `says` turn):
+tool result and the next `says` turn; every row is exactly 80
+cells, padded with trailing blanks; row 1 right-aligns the
+status pair; row 1 is bold, the row-2 labels, the timestamps,
+and both rules read dim):
 
 ```
-Agent repo-b#7 worker                                      ● running
-model m1   stage Working, round 1
-doing running the board sync
+Agent repo-b#7 worker                                                  ● running
+model m1   stage Working, round 1                                               
+doing running the board sync                                                    
 ================================================================================
-Session log (following)
-19:40:00 says     curve summary written
-19:40:01 tool     board sync done, 12 files
+Session log (following)                                                         
+19:40:00 says     curve summary written                                         
+19:40:01 tool     board sync done, 12 files                                     
 --------------------------------------------------------------------------------
-19:40:02 says     review pass started
-q back  j/k scroll  G follow  r refetch  ? help
+19:40:02 says     review pass started                                           
+q back  Esc home  j/k scroll  G follow  r refetch  ? help                       
 ```
 
-120-column sketch (row 2 on one line, same entries wider):
+120-column sketch (row 2 on one line, same entries wider; every
+row is exactly 120 cells, padded the same way):
 
 ```
-Agent repo-b#7 worker                                                         ● running
-model m1   stage Working, round 1   doing running the board sync
+Agent repo-b#7 worker                                                                                          ● running
+model m1   stage Working, round 1   doing running the board sync                                                        
 ========================================================================================================================
-Session log (following)
-19:40:00 says     curve summary written
-19:40:01 tool     board sync done, 12 files
+Session log (following)                                                                                                 
+19:40:00 says     curve summary written                                                                                 
+19:40:01 tool     board sync done, 12 files                                                                             
 ------------------------------------------------------------------------------------------------------------------------
-19:40:02 says     review pass started
-q back  j/k scroll  G follow  r refetch  ? help
+19:40:02 says     review pass started                                                                                   
+q back  Esc home  j/k scroll  G follow  r refetch  ? help                                                               
 ```
 
 Approved screen words (ticket 2238): `Agent`, `model`,
@@ -403,22 +422,30 @@ new word ships with this change.
 
 Decisions (ticket 2238, recommended option approved):
 
-1. Group separator: between turns only (one dim rule when the
-   kind changes from a tool result back to `says`).
+1. Group separator: between turns only, on the shared core
+   (one dim rule when the kind changes from a tool result back
+   to `says`, on every peek surface).
 2. Section title: `Session log`.
-3. Footer keys: `q back` and `Esc home`.
+3. Footer keys: `q back` and `Esc home` (`q` returns to the
+   opener, `Esc` always lands Home).
 4. Column head row `TIME KIND TEXT`: omitted; the timestamps
    name the columns.
 
 Frame tests the implementation ticket must carry (tests-first
-contract for that ticket): no rule between same-kind entries;
-exactly one dim rule on a turn back to `says`; header labels
-(`model`, `stage`, `doing`) with one `doing` line; footer keys
-at 80 and 120 columns; no non-ASCII byte in the ASCII frame;
-no banned section 2.5 word on screen; every row within the
-frame width at 60, 80 and 120 columns; the five state
-sentences (loading, no session, unknown agent, ended, live);
-a `NO_COLOR` frame that keeps every glyph and word.
+contract for that ticket): no rule between same-kind entries on
+the agent view, the Home peek pane, the popup Peek tab, and
+`--plain peek`; exactly one dim rule on a turn back to `says`
+on the same surfaces; `layout_rows` and `entry_layout` agree
+row-for-row (the held-row anchors move with the drawn rows);
+header labels (`model`, `stage`, `doing`) with one `doing`
+line; the full footer bar at 80 and 120 columns, the key-only
+bar below 80 columns, and the `q`/`Esc` destinations (opener,
+Home); no non-ASCII byte in the ASCII frame; no banned section
+2.5 word on screen; every row within the frame width at 60, 80
+and 120 columns; the five state sentences (loading, no
+session, unknown agent, ended, live), plus the saved-copy
+first row and the single down sentence below the header; a
+`NO_COLOR` frame that keeps every glyph and word.
 
 ### 1.3 The Agents screen: one table of every agent
 
@@ -711,9 +738,11 @@ from peek text, stamps and kinds before rendering, so a control
 byte in agent output can never move the cursor or the terminal
 state. The pane lays one entry per event row (`HH:MM:SS`, kind,
 text with wrapped continuations indented), one dim rule only on
-a group change in the agent view and no per-entry rules
-elsewhere, folded results (`+N lines`), and the `Session log`
-sub-title in the agent view.
+a group change and no per-entry rules anywhere, both laid by
+the one shared core (`layout_rows`, with `entry_layout` as its
+lockstep anchor map, so the drawn rows and the held-row anchors
+stay one change), folded results (`+N lines`), and the
+`Session log` sub-title in the agent view.
 
 Auth: version 1 talks only to a loopback server. On a loopback
 bind the server requires no token: every request must carry a
