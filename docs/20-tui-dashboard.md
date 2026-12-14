@@ -372,7 +372,7 @@ labelled facts and no per-line rules.
   glyph, `~` for truncation; every glyph keeps its word, and
   `NO_COLOR` keeps every glyph and word with no colour.
 - **Saved and down.** A saved copy inserts its title row first
-  (`<host>  saved copy, <age>`, the section 2.4 wording) above
+  (`saved copy, <age>`, the section 2.6 wording) above
   the header rows; while down, the section 2.4 outage sentence
   reads once below the header rows. Neither adds a screen word.
 - **Constraints respected.** The screen-word ban list in
