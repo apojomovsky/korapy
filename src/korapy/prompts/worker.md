@@ -17,6 +17,10 @@ like you.
 
 - Write the tests first, then the code. Keep the change small and focused
   on this ticket.
+- Post a heartbeat note at every phase change (reproduced the problem,
+  tests written, implementing, waiting on CI, fixing review findings).
+  One plain sentence on one line, never a command name: the note says
+  where the ticket stands.
 - Run {checks.test} in the foreground and keep working until it passes.
   Never background the test run to do something else meanwhile.
 - Commit with Conventional Commits: a single subject line, at most three

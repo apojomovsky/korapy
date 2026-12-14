@@ -86,7 +86,7 @@ class AgentState(unittest.TestCase):
         got = dashboard.agent_state(entry(note=None), "live", T0)
         self.assertEqual(got["doing"], "unknown")
 
-    def test_busy_command_reads_working_with_command_and_age(self):
+    def test_busy_command_reads_humanized_working_with_command_and_age(self):
         got = dashboard.agent_state(
             entry(note="", last_seen=T0 - 900),
             "live",
@@ -94,7 +94,7 @@ class AgentState(unittest.TestCase):
             command={"name": "make check", "age_s": 840},
         )
         self.assertEqual(got["derived"], "working")
-        self.assertEqual(got["doing"], "make check, 14 min")
+        self.assertEqual(got["doing"], "running make check, 14 min")
 
     def test_busy_command_keeps_the_note_signal(self):
         got = dashboard.agent_state(
@@ -104,7 +104,7 @@ class AgentState(unittest.TestCase):
             command={"name": "make check", "age_s": 840},
         )
         self.assertEqual(got["derived"], "testing")
-        self.assertEqual(got["doing"], "make check, 14 min")
+        self.assertEqual(got["doing"], "running tests")
 
     def test_busy_command_is_ignored_off_live_rows(self):
         command = {"name": "make check", "age_s": 840}
@@ -1306,6 +1306,296 @@ class AgentsSummary(unittest.TestCase):
             ]
         )
         self.assertEqual(summary["long"], 2)
+
+
+class DoingTiers(unittest.TestCase):
+    """Ticket 2217: doing names the ticket's standing, never the raw command."""
+
+    def test_fresh_note_wins_over_busy_command_and_ticket(self):
+        got = dashboard.agent_state(
+            entry(note="07-08 captured and annotated pages wired", last_seen=T0 - 10),
+            "live",
+            T0,
+            command={"name": "docker run --rm --user 1000:1000 -v", "age_s": 840},
+            ticket={"stage": "working", "round": 0, "pull": None, "wait": None},
+        )
+        self.assertEqual(got["doing"], "07-08 captured and annotated pages wired")
+        self.assertEqual(got["doing_source"], "note")
+
+    def test_fresh_bound_defaults_to_twenty_minutes(self):
+        self.assertEqual(dashboard.NOTE_FRESH_S, 1200)
+        fresh = dashboard.agent_state(entry(note="implementing", last_seen=T0 - 1200), "live", T0)
+        self.assertEqual(fresh["doing"], "implementing")
+        stale = dashboard.agent_state(entry(note="implementing", last_seen=T0 - 1201), "live", T0)
+        self.assertTrue(stale["doing"].startswith("note 20 min old: implementing"))
+
+    def test_stale_note_shows_its_age_beside_the_sentence(self):
+        got = dashboard.agent_state(
+            entry(note="fixing review findings", last_seen=T0 - 7200),
+            "live",
+            T0,
+            command={"name": "make check", "age_s": 840},
+            ticket={"stage": "fixing", "round": 2, "pull": 1012, "wait": None},
+            ci="red",
+        )
+        self.assertEqual(
+            got["doing"],
+            "note 2 h old: fixing review findings; CI red on PR 1012, fixing, round 2",
+        )
+        self.assertEqual(got["doing_source"], "note")
+
+    def test_stale_note_falls_back_to_the_humanized_command(self):
+        got = dashboard.agent_state(
+            entry(note="wiring pages", last_seen=T0 - 7200),
+            "live",
+            T0,
+            command={"name": "sh -c gh pr checks 1021 --watch", "age_s": 840},
+        )
+        self.assertEqual(got["doing"], "note 2 h old: wiring pages; waiting for CI checks, 14 min")
+
+    def test_stale_note_alone_shows_its_age(self):
+        got = dashboard.agent_state(entry(note="wiring pages", last_seen=T0 - 7200), "live", T0)
+        self.assertEqual(got["doing"], "note 2 h old: wiring pages")
+
+    def test_note_with_unreadable_age_reads_age_unknown(self):
+        got = dashboard.agent_state(entry(note="wiring pages", last_seen="soon"), "live", T0)
+        self.assertEqual(got["doing"], "note age unknown: wiring pages")
+
+    def test_derived_sentence_beats_the_busy_command(self):
+        got = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "sh -c gh pr checks 1021 --watch", "age_s": 300},
+            ticket={"stage": "in review", "round": 0, "pull": 1021, "wait": None},
+        )
+        self.assertEqual(got["doing"], "PR 1021 open, CI running, round 0")
+        self.assertEqual(got["doing_source"], "ticket")
+
+    def test_humanized_command_beats_unknown(self):
+        got = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "docker run --rm --user 1000:1000 -v", "age_s": 840},
+        )
+        self.assertEqual(got["doing"], "container build or test, 14 min")
+        self.assertEqual(got["doing_source"], "command")
+
+    def test_unknown_command_reads_running_a_command(self):
+        got = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "python suiteguard.py calls.log git -c", "age_s": 840},
+        )
+        self.assertEqual(got["doing"], "running a command, 14 min")
+        self.assertNotIn("/", got["doing"])
+        self.assertNotIn("--", got["doing"])
+
+    def test_make_command_names_its_target_never_flags(self):
+        got = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "make check", "age_s": 840},
+        )
+        self.assertEqual(got["doing"], "running make check, 14 min")
+        flagged = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "make -C subdir check", "age_s": 60},
+        )
+        self.assertEqual(flagged["doing"], "running make check, 1 min")
+        self.assertNotIn("--", flagged["doing"])
+        self.assertNotIn("-C", flagged["doing"])
+
+    def test_checks_watch_names_ci_never_argv(self):
+        got = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "sh -c gh pr checks 1021 --watch", "age_s": 840},
+        )
+        self.assertEqual(got["doing"], "waiting for CI checks, 14 min")
+        self.assertNotIn("gh", got["doing"])
+        self.assertNotIn("--watch", got["doing"])
+
+    def test_broken_command_still_reads_unknown_and_idle(self):
+        for bad in (None, {}, {"name": "", "age_s": 1}, {"name": "x", "age_s": "soon"}):
+            got = dashboard.agent_state(entry(note="", last_seen=T0 - 900), "live", T0, command=bad)
+            self.assertEqual(got["derived"], "idle", repr(bad))
+            self.assertEqual(got["doing"], "unknown", repr(bad))
+            self.assertEqual(got["doing_source"], "unknown", repr(bad))
+
+    def test_sentence_shapes(self):
+        cases = [
+            (
+                {"stage": "in review", "round": 0, "pull": 1021, "wait": None},
+                {"ci": "running"},
+                "PR 1021 open, CI running, round 0",
+            ),
+            (
+                {"stage": "fixing", "round": 2, "pull": 1012, "wait": None},
+                {"ci": "red"},
+                "CI red on PR 1012, fixing, round 2",
+            ),
+            (
+                {"stage": "in review", "round": 1, "pull": None, "wait": None},
+                {"reviewer_live": True},
+                "in review, reviewer running, round 1",
+            ),
+            (
+                {"stage": "in review", "round": 1, "pull": 7, "wait": None},
+                {"reviewer_live": True},
+                "PR 7 open, reviewer running, round 1",
+            ),
+            (
+                {"stage": "queued", "round": 0, "pull": None, "wait": "day cap reached"},
+                {},
+                "waiting for a free slot, round 0",
+            ),
+            (
+                {"stage": "merged", "round": 3, "pull": 99, "wait": None},
+                {},
+                "PR 99 merged",
+            ),
+            (
+                {"stage": "working", "round": 1, "pull": None, "wait": None},
+                {},
+                "working, round 1",
+            ),
+        ]
+        for ticket, extra, want in cases:
+            with self.subTest(ticket=ticket, extra=extra):
+                self.assertEqual(dashboard.describe_ticket(ticket, **extra), want)
+
+    def test_sentence_shapes_fit_the_doing_column(self):
+        tickets = [
+            {"stage": "in review", "round": 12, "pull": 99999, "wait": None},
+            {"stage": "fixing", "round": 2, "pull": 99999, "wait": None},
+            {"stage": "shipping", "round": 10, "pull": 99999, "wait": None},
+        ]
+        for ticket in tickets:
+            for ci in (None, "running", "red", "green"):
+                sentence = dashboard.describe_ticket(ticket, ci=ci)
+                with self.subTest(ticket=ticket, ci=ci):
+                    self.assertIsNotNone(sentence)
+                    self.assertLessEqual(len(sentence), 40, sentence)
+        self.assertLessEqual(len("container build or test, 59 min"), 40)
+        self.assertLessEqual(len("waiting for CI checks, 59 min"), 40)
+
+    def test_humanized_tiers_never_carry_raw_argv(self):
+        raws = [
+            "docker run --rm --user 1000:1000 -v /tmp/x",
+            "sh -c gh pr checks 1021 --watch",
+            "make check",
+            "python suiteguard.py calls.log git -c",
+        ]
+        for raw in raws:
+            with self.subTest(raw=raw):
+                phrase = dashboard.human_command({"name": raw, "age_s": 840})
+                self.assertIsNotNone(phrase)
+                self.assertNotIn("docker run", phrase)
+                self.assertNotIn("/", phrase)
+                self.assertNotIn("--", phrase)
+
+    def test_unreadable_ticket_reads_no_sentence(self):
+        for bad in (None, {}, {"stage": None, "round": None, "pull": None}):
+            self.assertIsNone(dashboard.describe_ticket(bad), repr(bad))
+
+    def test_long_stage_drops_before_the_number(self):
+        sentence = dashboard.describe_ticket(
+            {"stage": "a stage name far too long for any column", "round": 2, "pull": 1012},
+            ci="red",
+        )
+        self.assertIsNotNone(sentence)
+        self.assertLessEqual(len(sentence), 40, sentence)
+        self.assertIn("1012", sentence)
+        self.assertIn("round 2", sentence)
+
+    def test_wrapped_make_still_names_its_target(self):
+        for raw in ("sh -c make check", "sudo make check"):
+            with self.subTest(raw=raw):
+                phrase = dashboard.human_command({"name": raw, "age_s": 840})
+                self.assertEqual(phrase, "running make check, 14 min")
+
+    def test_negative_command_age_reads_no_command(self):
+        self.assertIsNone(dashboard.human_command({"name": "make check", "age_s": -5}))
+        self.assertIsNone(dashboard.human_command({"name": "make check", "age_s": -0.5}))
+        self.assertIsNone(dashboard.human_command({"name": "make check", "age_s": -0.0}))
+        self.assertIsNotNone(dashboard.human_command({"name": "make check", "age_s": 0.0}))
+        got = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            command={"name": "make check", "age_s": -5},
+        )
+        self.assertEqual(got["doing"], "unknown")
+        self.assertEqual(got["doing_source"], "unknown")
+
+    def test_make_long_option_value_never_reads_as_target(self):
+        self.assertEqual(dashboard._make_target("make --directory subdir check".split()), "check")
+        phrase = dashboard.human_command({"name": "make --directory subdir check", "age_s": 840})
+        self.assertEqual(phrase, "running make check, 14 min")
+
+    def test_make_long_flag_without_value_keeps_the_target(self):
+        self.assertEqual(dashboard._make_target("make --silent check".split()), "check")
+        self.assertEqual(
+            dashboard._make_target("make --directory subdir --file path check".split()),
+            "check",
+        )
+
+    def test_make_long_option_aliases_never_read_as_target(self):
+        cases = [
+            "make --makefile other.mk check",
+            "make --what-if foo check",
+            "make --new-file foo check",
+            "make --assume-new foo check",
+            "make --old-file foo check",
+            "make --assume-old foo check",
+            "make --eval something check",
+            "make --jobserver-fds 3,4 check",
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(dashboard._make_target(raw.split()), "check")
+
+    def test_non_finite_ages_and_bounds_read_unusable(self):
+        for bad in (float("inf"), float("nan")):
+            with self.subTest(bad=bad):
+                self.assertIsNone(dashboard.human_command({"name": "make check", "age_s": bad}))
+        fresh = dashboard.agent_state(
+            entry(note="implementing", last_seen=T0 - 10), "live", T0, note_fresh_s=float("inf")
+        )
+        self.assertEqual(fresh["doing"], "implementing")
+        aged = dashboard.agent_state(
+            entry(note="implementing", last_seen=T0 - 1300), "live", T0, note_fresh_s=float("inf")
+        )
+        self.assertTrue(aged["doing"].startswith("note 21 min old: "))
+
+    def test_sentence_marks_busy_idle_rows_working(self):
+        got = dashboard.agent_state(
+            entry(note="", last_seen=T0 - 900),
+            "live",
+            T0,
+            ticket={"stage": "working", "round": 1, "pull": None, "wait": None},
+        )
+        self.assertEqual(got["derived"], "working")
+        self.assertEqual(got["doing"], "working, round 1")
+
+    def test_non_live_rows_keep_the_old_note_or_unknown(self):
+        command = {"name": "make check", "age_s": 840}
+        ticket = {"stage": "working", "round": 1, "pull": 3, "wait": None}
+        stale = dashboard.agent_state(
+            entry(note="hello"), "stale", T0, command=command, ticket=ticket
+        )
+        self.assertEqual(stale["doing"], "hello")
+        finished = dashboard.agent_state(
+            entry(ended_at=T0 - 5, outcome="ok"), "finished", T0, command=command, ticket=ticket
+        )
+        self.assertEqual(finished["doing"], "unknown")
 
 
 if __name__ == "__main__":

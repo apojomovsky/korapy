@@ -10110,6 +10110,112 @@ mod tests {
     }
 
     #[test]
+    fn home_doing_names_the_standing_never_the_raw_command() {
+        // Ticket 2217: the server tiers `doing` (fresh note, ticket
+        // sentence, humanized busy command) and Home prints the
+        // `activity` phrase. At 120 columns every tier sentence fits
+        // whole in DOING: no raw argv, path or option flag reaches
+        // the cells, and the pull number is never cut away.
+        use crate::model::{AgentRow, FleetHeader};
+        fn row(id: &str, doing: &str, activity: &str) -> AgentRow {
+            AgentRow {
+                id: Some(id.to_string()),
+                repo: Some("repo-a".to_string()),
+                number: Some(41),
+                role: Some("worker".to_string()),
+                status: Some("running".to_string()),
+                started_at: Some(999_000.0),
+                doing: Some(doing.to_string()),
+                activity: Some(activity.to_string()),
+                ..Default::default()
+            }
+        }
+        let sentences = [
+            "PR 1021 open, CI running, round 0",
+            "CI red on PR 1012, fixing, round 2",
+            "in review, reviewer running, round 1",
+            "waiting for a free slot, round 0",
+            "container build or test, 14 min",
+            "waiting for CI checks, 14 min",
+            "running make check, 14 min",
+            "running a command, 14 min",
+        ];
+        let doc = Snapshot {
+            fleet_header: Some(FleetHeader {
+                host: Some("host-1".to_string()),
+                now: Some(1_000_000.0),
+                ..Default::default()
+            }),
+            agents: Some(Section::Data(vec![
+                row(
+                    "agent-note",
+                    "07-08 captured and annotated pages wired",
+                    "07-08 captured and annotated pages wired",
+                ),
+                row(
+                    "agent-docker",
+                    "docker run --rm --user 1000:1000 -v /tmp/x",
+                    "container build or test, 14 min",
+                ),
+                row(
+                    "agent-checks",
+                    "sh -c gh pr checks 1021 --watch",
+                    "waiting for CI checks, 14 min",
+                ),
+                row(
+                    "agent-suite",
+                    "python suiteguard.py calls.log git -c",
+                    "running a command, 14 min",
+                ),
+                row("agent-make", "make check", "running make check, 14 min"),
+                row("agent-pr", sentences[0], sentences[0]),
+                row("agent-red", sentences[1], sentences[1]),
+                row("agent-reviewer", sentences[2], sentences[2]),
+                row("agent-slot", sentences[3], sentences[3]),
+                row(
+                    "agent-stale",
+                    "note 2 h old: fixing review findings; CI red on PR 1012, fixing, round 2",
+                    "note 2 h old: fixing review findings; CI",
+                ),
+            ])),
+            ..Default::default()
+        };
+        let shown = home_lines(
+            &HomeState::default(),
+            Some(&doc),
+            None,
+            0,
+            crate::render::Outage::Live { read_s: None },
+            120,
+            40,
+            false,
+            &[],
+            "",
+            true,
+        )
+        .join("\n");
+        for sentence in sentences {
+            assert!(
+                shown.contains(sentence),
+                "the DOING column keeps {sentence:?} whole, got {shown:?}"
+            );
+        }
+        for raw in [
+            "docker run",
+            "gh pr checks",
+            "--watch",
+            "--rm",
+            "/tmp/",
+            "suiteguard",
+        ] {
+            assert!(
+                !shown.contains(raw),
+                "no raw command reaches DOING, found {raw:?} in {shown:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_long_peek_leaves_every_list_row_reachable() {
         // The lists size first: with a short or a 40-line peek
         // open, and with the pane closed, every Needs-you head and
