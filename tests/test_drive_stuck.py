@@ -21,6 +21,7 @@ from korapy import board, drive, drivestate, registry, reviewrecord
 from korapy import tracker as iface
 from korapy import projects as projects_mod
 from korapy.tracker import NEEDS_DECISION
+from tests import support
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_tracker import FakeTracker, reading
@@ -246,8 +247,7 @@ class ReviewedClaimsTest(unittest.TestCase):
 
 class ReleaseReviewedTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-reviewed-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-reviewed-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
 
     def test_a_finished_reviewer_is_released_with_a_completion_line(self):
@@ -509,8 +509,7 @@ class LiveUnitAgreementTest(unittest.TestCase):
     """Plan and give-up agree with the real pass on live units. Fakes only."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-live-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-live-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -577,8 +576,7 @@ class LiveUnitAgreementTest(unittest.TestCase):
 
 class RestartPassTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-restart-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-restart-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -938,8 +936,7 @@ class RestartPassTest(unittest.TestCase):
 
 class GiveUpPassTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-giveup-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-giveup-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -1056,8 +1053,7 @@ class GiveUpPassTest(unittest.TestCase):
 
 class FinishedPassTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-pass-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-pass-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -1298,8 +1294,7 @@ class EntryForClaimTest(unittest.TestCase):
     """The one claim-to-entry resolver: a holder maps by ticket, never by id."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-entry-for-claim-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-entry-for-claim-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
 
     def claim(self, agent=HOLDER):
@@ -1364,8 +1359,7 @@ class FinishedLookupPassTest(unittest.TestCase):
     """Real-shaped stuck passes: a drive-id holder, unit-name entries, no live unit."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-finished-lookup-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-finished-lookup-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -1469,8 +1463,7 @@ class FinishedLookupPassTest(unittest.TestCase):
 
 class ProductionStuckProjectTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-project-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-project-")
         self.root = os.path.join(self.tmp.name, "ops")
         os.makedirs(self.root)
         with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
@@ -1517,8 +1510,7 @@ class StopPathAgreementTest(unittest.TestCase):
     TRACKER = "acme/app"
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stop-agreement-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stop-agreement-")
         self.blue_root = os.path.join(self.tmp.name, "blue-ops")
         self.green_root = os.path.join(self.tmp.name, "green-ops")
         os.makedirs(self.blue_root)
@@ -1733,8 +1725,7 @@ def external_row(store, repo, number):
 
 class RefreshClaimTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-refresh-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-refresh-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
 
     def test_refresh_advances_claimed_at_and_keeps_agent_and_epoch(self):
@@ -1807,8 +1798,7 @@ class RefreshClaimTest(unittest.TestCase):
 
 class RefreshRegressionTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-refresh-pass-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-refresh-pass-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -1918,8 +1908,7 @@ class RefreshRegressionTest(unittest.TestCase):
 
 class BudgetSaveTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-budget-save-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-budget-save-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -2119,8 +2108,7 @@ class BudgetSaveTest(unittest.TestCase):
 
 class GiveUpOrderTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-giveup-order-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-giveup-order-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -2236,8 +2224,7 @@ class GiveUpOrderTest(unittest.TestCase):
 
 class StuckErrorBranchTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-branches-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-branches-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -2465,8 +2452,7 @@ class StuckErrorBranchTest(unittest.TestCase):
 
 class StuckJournalTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-journal-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-journal-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -2544,8 +2530,7 @@ class CapLabelTest(unittest.TestCase):
 
 class StuckDayCapTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-daycap-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-daycap-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -2704,8 +2689,7 @@ class StuckDayCapTest(unittest.TestCase):
 
 class HubEpochStuckTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-stuck-hub-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-stuck-hub-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -2830,8 +2814,7 @@ class HubEpochStuckTest(unittest.TestCase):
 
 class DropStaleTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drop-stale-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drop-stale-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
 
     def test_stop_drop_and_log_without_touching_anyone_else(self):
@@ -2942,8 +2925,7 @@ class RestartEligibilityTest(unittest.TestCase):
     """The stuck sweep consults row eligibility before restarting. Fakes only."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-restart-eligibility-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-restart-eligibility-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
 
@@ -3411,8 +3393,7 @@ class FinishedWorkerReviewTest(unittest.TestCase):
     """A finished worker without a PR is reviewed, never restarted. Fakes only."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-finished-review-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-finished-review-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
@@ -3460,8 +3441,7 @@ class BasicInFlightTest(unittest.TestCase):
     """The ready-made basic policy keeps requesting in-flight tickets. Fakes only."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-basic-in-flight-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-basic-in-flight-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.budget = os.path.join(self.tmp.name, "restarts.json")

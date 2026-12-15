@@ -9,12 +9,12 @@ import argparse
 import datetime
 import io
 import os
-import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from korapy import coord, decision, decisioncli, tracker
+from tests import support
 from tests.test_tracker import FakeTracker, reading
 
 T0 = datetime.datetime(2026, 11, 8, 12, 0, 0, tzinfo=datetime.timezone.utc)
@@ -101,8 +101,7 @@ class RenderTest(unittest.TestCase):
 
 class RecordTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.ops = os.path.join(tmp.name, "ops")
         self.coords = os.path.join(tmp.name, "coords")
         os.makedirs(self.ops)
@@ -264,8 +263,7 @@ class RemoveLabelTest(unittest.TestCase):
 
 class CliTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.root = tmp.name
         with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
             handle.write('[[repo]]\nname = "demo"\ntracker.repo = "acme/demo"\n')
@@ -368,8 +366,7 @@ class ExactSlugTest(unittest.TestCase):
     """`find_recorded` matches the slug exactly, not by suffix."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.ops = os.path.join(tmp.name, "ops")
         os.makedirs(os.path.join(self.ops, "decisions"))
         with open(
@@ -405,8 +402,7 @@ class ExactTicketLineTest(unittest.TestCase):
     """The idempotency check compares full lines, not substrings."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.ops = os.path.join(tmp.name, "ops")
         self.coords = os.path.join(tmp.name, "coords")
         os.makedirs(self.ops)
@@ -447,8 +443,7 @@ class FileFirstOrderingTest(unittest.TestCase):
     """The file lands before any tracker write, so a local failure posts nothing."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.ops = os.path.join(tmp.name, "ops")
         self.coords = os.path.join(tmp.name, "coords")
         os.makedirs(self.ops)
@@ -516,8 +511,7 @@ class RetryConvergenceTest(unittest.TestCase):
     """A retry replays only what is missing: never a second comment or file."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.ops = os.path.join(tmp.name, "ops")
         self.coords = os.path.join(tmp.name, "coords")
         os.makedirs(self.ops)
@@ -596,8 +590,7 @@ class DirnameConstantTest(unittest.TestCase):
         self.assertNotIn("decisions/", body)
 
     def test_record_logbook_text_uses_dirname_constant(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         ops = os.path.join(tmp.name, "ops")
         coords = os.path.join(tmp.name, "coords")
         os.makedirs(ops)
@@ -658,8 +651,7 @@ class PrefixDecisionTest(unittest.TestCase):
     """A shorter decision is never "already present" inside a longer one."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.ops = os.path.join(tmp.name, "ops")
         self.coords = os.path.join(tmp.name, "coords")
         os.makedirs(self.ops)
@@ -695,8 +687,7 @@ class PublishOrderTest(unittest.TestCase):
     """The comment posts before the label leaves, so a failed post keeps it."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.ops = os.path.join(tmp.name, "ops")
         self.coords = os.path.join(tmp.name, "coords")
         os.makedirs(self.ops)
@@ -722,8 +713,7 @@ class UnknownTicketTest(unittest.TestCase):
     """A read-only probe runs before the file write: no orphan records."""
 
     def test_unknown_ticket_writes_no_file(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         ops = os.path.join(tmp.name, "ops")
         coords = os.path.join(tmp.name, "coords")
         os.makedirs(ops)
@@ -749,8 +739,7 @@ class NewlineRejectionTest(unittest.TestCase):
     """Free-text flags stay one line so a retry can match whole lines."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.ops = os.path.join(tmp.name, "ops")
         self.coords = os.path.join(tmp.name, "coords")
         os.makedirs(self.ops)
@@ -811,8 +800,7 @@ class NewlineRejectionTest(unittest.TestCase):
         self.assertEqual(posted, [])
 
     def test_cli_maps_newline_decision_to_exit_4(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         root = tmp.name
         with open(os.path.join(root, "korapy.toml"), "w", encoding="utf-8") as handle:
             handle.write('[[repo]]\nname = "demo"\ntracker.repo = "acme/demo"\n')
@@ -858,8 +846,7 @@ class RetryNoopTest(unittest.TestCase):
     """A retry of a valid record changes nothing: same path, once each."""
 
     def test_retry_of_valid_record_is_a_noop(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         ops = os.path.join(tmp.name, "ops")
         coords = os.path.join(tmp.name, "coords")
         os.makedirs(ops)

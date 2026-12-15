@@ -19,6 +19,7 @@ from unittest import mock
 from korapy import admission, board, drive, drivehub, pressure, prompts, reviewrecord, settings
 from korapy import projects as projects_mod
 from korapy import why
+from tests import support
 from tests.test_drive_branch_green import FakeBranchForge
 
 
@@ -289,8 +290,7 @@ class DrivePlanJsonTest(unittest.TestCase):
     """`drive --plan --json` prints the candidate table as JSON."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-why-plan-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-why-plan-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -402,8 +402,7 @@ class JournalReadTest(unittest.TestCase):
             handle.write("".join(line + "\n" for line in lines))
 
     def test_archives_then_live_filtered_to_the_ticket(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-journal-")
         self.write(
             tmp.name,
             "journal-2026-01-01.jsonl",
@@ -439,8 +438,7 @@ class JournalReadTest(unittest.TestCase):
         )
 
     def test_missing_journal_state_reads_empty(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-journal-")
         missing = os.path.join(tmp.name, "no-such-dir")
         rows = why.read_ticket_journal(
             ["owner/app"],
@@ -452,15 +450,13 @@ class JournalReadTest(unittest.TestCase):
         self.assertEqual(rows, [])
 
     def test_unreadable_journal_file_fails_closed(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-journal-")
         with self.assertRaises(why.SetupError) as ctx:
             why.read_ticket_journal(["owner/app"], 12, 10, directory=tmp.name, live_path=tmp.name)
         self.assertIn("cannot read the journal file", str(ctx.exception))
 
     def test_unlistable_archive_dir_fails_closed(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-journal-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-journal-")
         live = os.path.join(tmp.name, "journal.jsonl")
         self.write(tmp.name, "journal.jsonl", [])
         with self.assertRaises(why.SetupError) as ctx:
@@ -691,8 +687,7 @@ class ProductionPlanRowBranchGreenTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-why-branch-green-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-why-branch-green-")
         self.state = os.path.join(self.tmp.name, "state")
         self.config = os.path.join(self.tmp.name, "config")
         self.ops = os.path.join(self.tmp.name, "ops")
@@ -792,8 +787,7 @@ class ProductionPlanRowBranchGreenTest(unittest.TestCase):
 
 class ProductionSessionTest(unittest.TestCase):
     def test_newest_leaf_wins_through_the_session_reader(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-session-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-session-")
         old = os.path.join(tmp.name, "worker-1")
         new = os.path.join(tmp.name, "worker-2")
         os.mkdir(old)
@@ -859,8 +853,7 @@ class DrivePlanJsonCmdTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-why-plan-cmd-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-why-plan-cmd-")
         self.state = os.path.join(self.tmp.name, "state")
         self.config = os.path.join(self.tmp.name, "config")
         self.ops = os.path.join(self.tmp.name, "ops")
@@ -1044,8 +1037,7 @@ class BackfillLineTest(unittest.TestCase):
         self.assertIn("backfill: held: eligible for backfill, waiting for slot", out.getvalue())
 
     def test_production_line_for_a_held_low_ticket(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
@@ -1059,8 +1051,7 @@ class BackfillLineTest(unittest.TestCase):
         self.assertEqual(line, "held: eligible for backfill, waiting for slot")
 
     def test_production_line_refuses_a_blocked_label(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low", "design"], "low", "Finding", "body 13")],
@@ -1074,8 +1065,7 @@ class BackfillLineTest(unittest.TestCase):
         self.assertIn("design", line)
 
     def test_production_line_folds_duplicates(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
             tmp.name,
             [
@@ -1092,8 +1082,7 @@ class BackfillLineTest(unittest.TestCase):
         self.assertIn("duplicate", line)
 
     def test_production_line_absent_for_unheld_tickets(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
             tmp.name,
             [("owner/app", 13, ["priority:low"], "low", "Finding", "body 13")],
@@ -1106,8 +1095,7 @@ class BackfillLineTest(unittest.TestCase):
         self.assertIsNone(line)
 
     def test_production_line_absent_when_disabled(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
@@ -1120,8 +1108,7 @@ class BackfillLineTest(unittest.TestCase):
         self.assertIsNone(line)
 
     def test_production_line_reads_the_project_layer(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-backfill-")
         ops = os.path.join(tmp.name, "ops")
         os.makedirs(ops)
         store = backfill_store(
@@ -1151,8 +1138,7 @@ class BackfillLineTest(unittest.TestCase):
         The fake answers the ops root alone and stays off otherwise,
         so a reader regressed to the host layer reports no line here.
         """
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-backfill-")
         ops = os.path.join(tmp.name, "ops")
         os.makedirs(ops)
         store = backfill_store(
@@ -1177,8 +1163,7 @@ class BackfillLineTest(unittest.TestCase):
 
     def test_project_config_survives_a_concurrent_settings_repair(self):
         """A resolver re-read racing a save reads as no line, never a traceback."""
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-race-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-backfill-race-")
         ops = os.path.join(tmp.name, "ops")
         os.makedirs(ops)
         store = backfill_store(
@@ -1199,8 +1184,7 @@ class BackfillLineTest(unittest.TestCase):
                 self.assertEqual(why._project_backfill_config(setup, "owner/app"), (None, None))
 
     def test_production_line_absent_for_an_undriven_repo(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-backfill-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-backfill-")
         store = backfill_store(
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],
@@ -1336,8 +1320,7 @@ class WorkerLineTest(unittest.TestCase):
 
 class HostWorkerLimitsTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-why-limits-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-why-limits-")
 
     def limits(self, **env):
         with mock.patch.dict(os.environ, {"KORAPY_CONFIG": os.path.join(self.tmp.name, "missing")}):
@@ -1406,8 +1389,7 @@ class BackfillVerdictTest(unittest.TestCase):
         context=None,
         priority="low",
     ):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-verdict-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-verdict-")
         store = backfill_store(
             tmp.name,
             [("owner/app", 13, list(labels), priority, "Finding", "body 13")],
@@ -1475,8 +1457,7 @@ class BackfillVerdictTest(unittest.TestCase):
         self.assertIn("default branch is red", line)
 
     def test_an_unresolvable_context_falls_back_to_the_static_line(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-why-verdict-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-why-verdict-")
         store = backfill_store(
             tmp.name,
             [("owner/app", 13, ["hold", "priority:low"], "low", "Finding", "body 13")],

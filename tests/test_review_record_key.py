@@ -25,6 +25,7 @@ from unittest import mock
 from korapy import drive, mergecli, reviewcli, reviewrecord, syncli
 from korapy import projects as projects_mod
 from korapy.eligibility import StartRequest, TicketRow
+from tests import support
 from tests.test_drive import stored
 from tests.test_drive_gates import gate as gate_candidate
 from tests.test_forge import FakeForge, make_pr
@@ -106,8 +107,7 @@ class LocalRepoTest(unittest.TestCase):
 
 class StoreReaderTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-record-key-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-record-key-")
         self.sessions = os.path.join(tmp.name, "sessions")
         os.makedirs(self.sessions)
 
@@ -140,8 +140,7 @@ class StoreReaderTest(unittest.TestCase):
 
 class ReviewRecordsForTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-records-for-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-records-for-")
         self.sessions = os.path.join(tmp.name, "sessions")
         os.makedirs(self.sessions)
         self.db = os.path.join(tmp.name, "board.sqlite")
@@ -181,8 +180,7 @@ class DriveGateKeyTest(unittest.TestCase):
     """The fix-round and ready-to-merge decisions over a store-keyed record."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-gate-key-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-gate-key-")
         self.root = os.path.join(tmp.name, "ops")
         os.makedirs(self.root)
         with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
@@ -255,8 +253,7 @@ class DriveGateKeyTest(unittest.TestCase):
 
 class ProductionReviewReaderTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-review-reader-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-review-reader-")
         self.root = os.path.join(tmp.name, "ops")
         os.makedirs(self.root)
         with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
@@ -297,9 +294,7 @@ class RecordCliKeyTest(unittest.TestCase):
     """`review record` accepts the store key and writes under the short name."""
 
     def setUp(self):
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
+        support.patch_env(self)
         tmp = tempfile.TemporaryDirectory(prefix="korapy-record-cli-")
         self.addCleanup(tmp.cleanup)
         self.tmp = os.path.realpath(tmp.name)
@@ -360,9 +355,7 @@ class ShowCliKeyTest(unittest.TestCase):
     """`review show` finds the short-named record through the store key."""
 
     def setUp(self):
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
+        support.patch_env(self)
         tmp = tempfile.TemporaryDirectory(prefix="korapy-show-cli-")
         self.addCleanup(tmp.cleanup)
         self.tmp = os.path.realpath(tmp.name)
@@ -439,9 +432,7 @@ class MergeCliKeyTest(unittest.TestCase):
     """`merge` finds the short-named record through the store key."""
 
     def setUp(self):
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
+        support.patch_env(self)
         tmp = tempfile.TemporaryDirectory(prefix="korapy-merge-key-")
         self.addCleanup(tmp.cleanup)
         self.tmp = os.path.realpath(tmp.name)
@@ -535,9 +526,7 @@ class MalformedConfigTest(unittest.TestCase):
     """
 
     def setUp(self):
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
+        support.patch_env(self)
         tmp = tempfile.TemporaryDirectory(prefix="korapy-malformed-key-")
         self.addCleanup(tmp.cleanup)
         self.tmp = os.path.realpath(tmp.name)
@@ -602,9 +591,7 @@ class NoOpsRootTest(unittest.TestCase):
     """
 
     def setUp(self):
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
+        support.patch_env(self)
         tmp = tempfile.TemporaryDirectory(prefix="korapy-no-root-key-")
         self.addCleanup(tmp.cleanup)
         self.tmp = os.path.realpath(tmp.name)
@@ -681,8 +668,7 @@ class ResolverAgreementTest(unittest.TestCase):
     """
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-resolver-agreement-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-resolver-agreement-")
         self.root = os.path.join(tmp.name, "ops")
         os.makedirs(self.root)
         with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
@@ -721,9 +707,7 @@ class MergeMethodKeyTest(unittest.TestCase):
     """
 
     def setUp(self):
-        env = mock.patch.dict(os.environ)
-        env.start()
-        self.addCleanup(env.stop)
+        support.patch_env(self)
         tmp = tempfile.TemporaryDirectory(prefix="korapy-merge-method-key-")
         self.addCleanup(tmp.cleanup)
         self.tmp = os.path.realpath(tmp.name)

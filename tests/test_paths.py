@@ -11,6 +11,7 @@ from korapy import projects
 from korapy import registry
 from korapy import units
 from korapy.github import readcache
+from tests import support
 
 HOME = os.path.expanduser("~")
 
@@ -247,8 +248,7 @@ class HostLedgerPath(unittest.TestCase):
 
 class AtomicWrite(unittest.TestCase):
     def test_replace_is_all_or_nothing_with_no_litter(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         target = os.path.join(tmp.name, "state.json")
         paths.atomic_write_text(target, '{"a": 1}')
         paths.atomic_write_text(target, '{"a": 2}')
@@ -257,8 +257,7 @@ class AtomicWrite(unittest.TestCase):
         self.assertEqual(os.listdir(tmp.name), ["state.json"])
 
     def test_failed_write_cleans_its_temp_and_raises(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         with self.assertRaises(OSError):
             paths.atomic_write_text(os.path.join(tmp.name, "missing", "s.json"), "{}")
         self.assertEqual(os.listdir(tmp.name), [])
@@ -266,16 +265,14 @@ class AtomicWrite(unittest.TestCase):
 
 class DirModes(unittest.TestCase):
     def test_ensure_dir_creates_owner_only(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         target = os.path.join(tmp.name, "nested", "state")
         paths.ensure_dir(target)
         self.assertEqual(oct(os.stat(target).st_mode & 0o777), oct(paths.DIR_MODE))
         self.assertEqual(paths.DIR_MODE, 0o700)
 
     def test_ensure_dir_secures_new_parents_under_a_permissive_umask(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         target = os.path.join(tmp.name, "state", "projects", "blue", "coord")
         old = os.umask(0o022)
         try:
@@ -288,8 +285,7 @@ class DirModes(unittest.TestCase):
         self.assertEqual(os.stat(target).st_mode & 0o777, 0o700)
 
     def test_ensure_dir_leaves_an_existing_parent_alone(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         parent = os.path.join(tmp.name, "state")
         os.mkdir(parent, 0o755)
         os.chmod(parent, 0o755)
@@ -300,8 +296,7 @@ class DirModes(unittest.TestCase):
         self.assertEqual(paths.FILE_MODE, 0o600)
 
     def test_writability_check_reads_group_and_world_bits(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         owned = os.path.join(tmp.name, "owned")
         shared = os.path.join(tmp.name, "shared")
         os.mkdir(owned, 0o700)
@@ -311,8 +306,7 @@ class DirModes(unittest.TestCase):
         self.assertTrue(paths.is_group_or_world_writable(shared))
 
     def test_writability_check_fails_closed_on_stat_error(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.assertTrue(paths.is_group_or_world_writable(os.path.join(tmp.name, "gone")))
 
 
@@ -355,8 +349,7 @@ class Cli(unittest.TestCase):
     def test_paths_one_name_honours_the_override(self):
         from unittest import mock
 
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         target = os.path.join(tmp.name, "nested", "cache")
         with mock.patch.dict(os.environ, {"KORAPY_CACHE": target}):
             code, out = self._run(["paths", "cache"])
@@ -369,8 +362,7 @@ class Cli(unittest.TestCase):
     def test_each_name_prints_its_own_resolver(self):
         from unittest import mock
 
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         env = {
             "KORAPY_STATE": os.path.join(tmp.name, "s"),
             "KORAPY_CONFIG": os.path.join(tmp.name, "c"),
@@ -408,8 +400,7 @@ class Cli(unittest.TestCase):
         from contextlib import redirect_stderr
         from unittest import mock
 
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         blocker = os.path.join(tmp.name, "file")
         with open(blocker, "w", encoding="utf-8") as handle:
             handle.write("x")

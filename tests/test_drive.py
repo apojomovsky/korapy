@@ -37,6 +37,7 @@ from korapy import syncli
 from korapy import tracker
 from korapy import projects as projects_mod
 from korapy.github import tracker as ghtracker
+from tests import support
 from tests.test_board_adopt import AdoptingBoardTracker
 from tests.test_sync import UnreadableListingStore
 from tests.test_tracker import FakeRun, FakeTracker, reading
@@ -406,8 +407,7 @@ class PullsLookupPassTest(unittest.TestCase):
     """The batched pulls lookup over a full pass. Fakes only."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-pulls-pass-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-pulls-pass-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -744,8 +744,7 @@ class BrokenAuditSettingPassTest(unittest.TestCase):
     """A broken `sync.audit_per_pass` fails the pass naming the setting."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-audit-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-audit-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -785,8 +784,7 @@ class BrokenPolicyIsolationTest(unittest.TestCase):
     """One broken policy skips only its project; the pass still runs others."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-broken-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-broken-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -884,8 +882,7 @@ class PolicyLoadOnceTest(unittest.TestCase):
     """Each resolving policy imports once per pass, not once per loop."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-policy-once-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-policy-once-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.policies = os.path.join(self.tmp.name, "policies")
         os.makedirs(self.policies)
@@ -969,8 +966,7 @@ class NoEntrySkipLineTest(unittest.TestCase):
 
 class PlanTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1250,8 +1246,7 @@ class PlanTest(unittest.TestCase):
 
 class LockPathTest(unittest.TestCase):
     def test_lock_path_comes_from_the_state_dir(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-state-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-drive-state-")
         old = os.environ.get("KORAPY_STATE")
         os.environ["KORAPY_STATE"] = tmp.name
         try:
@@ -1268,8 +1263,7 @@ class LockPathTest(unittest.TestCase):
 
 class StatePathsTest(unittest.TestCase):
     def test_every_drive_state_path_comes_from_the_state_dir(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-state-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-drive-state-")
         old = os.environ.get("KORAPY_STATE")
         os.environ["KORAPY_STATE"] = tmp.name
         try:
@@ -1291,8 +1285,7 @@ class StatePathsTest(unittest.TestCase):
 
 class HostFullExitTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-full-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-full-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1334,8 +1327,7 @@ class WaiterTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-waiter-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-waiter-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1417,8 +1409,7 @@ class CmdDriveTest(unittest.TestCase):
         self.assertIn("--plan", err.getvalue())
 
     def test_unreadable_store_is_exit_four(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-cmd-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-drive-cmd-")
         with open(os.path.join(tmp.name, "board.sqlite"), "w") as handle:
             handle.write("not a database")
         old = os.environ.get("KORAPY_STATE")
@@ -1442,8 +1433,7 @@ class CmdDriveMapFailureTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-map-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-map-")
         self.out, self.err = io.StringIO(), io.StringIO()
 
     def run_cmd(self, plan):
@@ -1483,8 +1473,7 @@ class BackfillWiringTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-backfill-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-backfill-")
         self.out, self.err = io.StringIO(), io.StringIO()
         self.old_state = os.environ.get("KORAPY_STATE")
         os.environ["KORAPY_STATE"] = self.tmp.name
@@ -1612,8 +1601,7 @@ class BlindStreakWiringTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-blind-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-blind-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1771,8 +1759,7 @@ class UnreadableListingTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-listing-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-listing-")
         self.out, self.err = io.StringIO(), io.StringIO()
 
     def run_pass(self, plan, problem):
@@ -1814,8 +1801,7 @@ class BoardKeptLineTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-boardline-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-boardline-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.out, self.err = io.StringIO(), io.StringIO()
@@ -1860,8 +1846,7 @@ class BoardKeptLineTest(unittest.TestCase):
 
 class HoldLabelWiringTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-hold-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-hold-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -2014,8 +1999,7 @@ class OperatorWiringTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-ops-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-ops-")
         self.state = os.path.join(self.tmp.name, "state")
         self.config = os.path.join(self.tmp.name, "config")
         os.makedirs(os.path.join(self.config, "projects.d"))
@@ -2072,8 +2056,7 @@ class ClaimingPassResolvesOnceTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-once-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-once-")
         self.state = os.path.join(self.tmp.name, "state")
         self.config = os.path.join(self.tmp.name, "config")
         self.root = os.path.join(self.tmp.name, "ops")
@@ -2138,8 +2121,7 @@ class DriveSyncExitTest(unittest.TestCase):
     """The claiming pass buckets sync failures: corrupt rows exit 4."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-sync-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-sync-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
 
@@ -2240,8 +2222,7 @@ class RestBudgetPassTest(unittest.TestCase):
     """The pass prints its REST spend and stops early past the cap."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-rest-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-rest-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
 
@@ -2386,8 +2367,7 @@ def empty_listing():
 
 class ReclaimSweepTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-reclaim-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-reclaim-")
         self.cache = os.path.join(self.tmp.name, "cache")
         self.state = os.path.join(self.tmp.name, "state")
         os.makedirs(self.cache)
@@ -2946,8 +2926,7 @@ class ReclaimSweepTest(unittest.TestCase):
 
 class ManualReclaimTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-manual-reclaim-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-manual-reclaim-")
         self.cache = os.path.join(self.tmp.name, "cache")
         self.state = os.path.join(self.tmp.name, "state")
         os.makedirs(self.cache)
@@ -3111,8 +3090,7 @@ class ManualReclaimTest(unittest.TestCase):
 
 class ProductionRegistryEntriesTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-registry-entries-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-registry-entries-")
 
     def test_missing_agents_dir_reads_as_none(self):
         missing = os.path.join(self.tmp.name, "no-agents")
@@ -3139,8 +3117,7 @@ class ProductionRegistryEntriesTest(unittest.TestCase):
 
 class ReclaimPassTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-reclaim-pass-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-reclaim-pass-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.cache = os.path.join(self.tmp.name, "cache")

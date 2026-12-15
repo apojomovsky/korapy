@@ -14,6 +14,7 @@ import tempfile
 import unittest
 
 from korapy import boarddoctor, doctor, settings, syncli
+from tests import support
 from tests.test_init import FakeGit
 from tests.test_tracker import FakeTracker
 
@@ -49,8 +50,7 @@ def fake_tracker():
 
 class Agreement(unittest.TestCase):
     def test_all_three_agree_without_an_explicit_repo(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-agree-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-agree-")
         root = tmp.name
         clone = write_ops(root)
         env = config_env()
@@ -77,8 +77,7 @@ class Agreement(unittest.TestCase):
         self.assertEqual(site.tracker_repo, REPO)
 
     def test_explicit_repo_agrees_and_makes_no_git_call(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-explicit-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-explicit-")
         root = tmp.name
         clone = write_ops(
             root,
@@ -113,8 +112,7 @@ class Agreement(unittest.TestCase):
         self.assertEqual(len(get_url), 1)
 
     def test_single_read_origin_parameter_agrees_without_a_second_spawn(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-origin-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-origin-")
         root = tmp.name
         write_ops(root)
         env = config_env()
@@ -130,8 +128,7 @@ class Agreement(unittest.TestCase):
 
 class Unresolvable(unittest.TestCase):
     def check(self, body, git):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-bad-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-bad-")
         root = tmp.name
         write_ops(root, body)
         env = config_env()
@@ -182,8 +179,7 @@ class Unresolvable(unittest.TestCase):
         def make_git(root):
             return FakeGit(root=root, origin_url="/srv/repos/demo")
 
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-nongh-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-nongh-")
         root = tmp.name
         clone = write_ops(root)
         env = config_env()
@@ -401,8 +397,7 @@ class ResolverGuard(unittest.TestCase):
         self.assertEqual(_scan_offenders(root), [])
 
     def test_scan_covers_subpackages(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-guard-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-guard-")
         pkg = os.path.join(tmp.name, "sub")
         os.makedirs(pkg)
         with open(os.path.join(pkg, "mod.py"), "w", encoding="utf-8") as handle:
@@ -540,37 +535,32 @@ class ResolverGuard(unittest.TestCase):
         self.assertEqual(_default_offenders(tree, "snippet"), [])
 
     def test_scan_flags_ternary_fallback(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-ternary-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-ternary-")
         with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
             handle.write('repo = resolved["tracker.repo"] if cond else name\n')
         self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
 
     def test_scan_reports_ternary_overlapping_get_default_once(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-ternary-dedupe-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-ternary-dedupe-")
         with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
             handle.write('repo = resolved.get("tracker.repo", fb) if c else other\n')
         self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
 
     def test_scan_reports_or_overlapping_get_default_once(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-or-dedupe-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-or-dedupe-")
         with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
             handle.write('repo = resolved.get("tracker.repo", fb) or other\n')
         self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1"])
 
     def test_scan_keeps_distinct_offenders(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-dedupe-keep-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-dedupe-keep-")
         with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
             handle.write('repo = resolved.get("tracker.repo", fb) or other\n')
             handle.write('repo = resolved["tracker.repo"] if c else other\n')
         self.assertEqual(_scan_offenders(tmp.name), ["mod.py:1", "mod.py:2"])
 
     def test_scan_reports_two_fallbacks_on_one_line_once(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-tracker-dedupe-line-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-tracker-dedupe-line-")
         with open(os.path.join(tmp.name, "mod.py"), "w", encoding="utf-8") as handle:
             handle.write(
                 'a = resolved.get("tracker.repo", x); b = resolved.get("tracker.repo", y)\n'
