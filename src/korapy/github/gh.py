@@ -172,13 +172,6 @@ def stop_requested():
     return _stop.is_set()
 
 
-def clear_stop():
-    """Drop the shutdown flag and forget tracked children (tests only)."""
-    _stop.clear()
-    with _active_lock:
-        _active_procs.clear()
-
-
 def _real_gh() -> str:
     """Absolute path of the real `gh` past every korapy wrapper, or raise `unavailable`.
 
@@ -1700,20 +1693,6 @@ def graphql_with_reset_wait(
     return out
 
 
-def pacer_cooldown_remaining() -> float:
-    """Seconds of shared GraphQL cooldown left, 0 when calls may proceed.
-
-    Never raises: only a lock/makedirs failure reads as no cooldown, so a
-    fail-fast check cannot break callers that would otherwise proceed. A
-    corrupt state file fails closed through the pacer's one-cooldown
-    fallback, like any other paced call.
-    """
-    try:
-        return _pacer().cooldown_remaining()
-    except GhError:
-        return 0.0
-
-
 def default_branch(owner: str, repo: str, gh_run=None) -> str:
     """Default branch of ``owner/repo`` from the REST repo object.
 
@@ -2174,34 +2153,3 @@ def branch_ticket_linked(
         if default_repo and repo.lower() in allowed:
             return True
     return False
-
-
-def latest_checks(rollup) -> list:
-    """The newest ``statusCheckRollup`` entry per check, in rollup order.
-
-    A re-run or a reopen leaves the superseded run on the head commit
-    beside the new one, and the newer one is the
-    check's state. Check runs key on (workflowName, name), commit
-    statuses on their context, and the two shapes never share a key.
-    The newest by ``startedAt`` wins, so a newer run in progress reads
-    pending; a run still queued carries GitHub's zero time and stays
-    behind the older one until it starts, which errs towards red.
-    Entries without a ``startedAt`` are all kept: their order is
-    unknown.
-    """
-    entries = [c for c in rollup or [] if isinstance(c, dict)]
-    newest = {}
-    undated = set()
-    for index, check in enumerate(entries):
-        started = check.get("startedAt")
-        if not isinstance(started, str) or not started:
-            undated.add(index)
-            continue
-        if check.get("context") and not (check.get("name") or check.get("workflowName")):
-            key = ("status", "", check["context"])
-        else:
-            key = ("run", check.get("workflowName") or "", check.get("name") or "")
-        if key not in newest or started >= entries[newest[key]]["startedAt"]:
-            newest[key] = index
-    keep = undated | set(newest.values())
-    return [check for index, check in enumerate(entries) if index in keep]
