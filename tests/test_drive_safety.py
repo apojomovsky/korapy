@@ -11,12 +11,12 @@ import fcntl
 import io
 import json
 import os
-import tempfile
 import unittest
 from unittest import mock
 
 from korapy import admission, drive, drivestate, registry, snapshot
 from korapy import projects as projects_mod
+from tests import support
 from tests.test_drive import policy_source, stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_drive_stuck import FakeStop
@@ -44,8 +44,7 @@ def journal_lines(path):
 
 class JournalTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-safety-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-safety-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -182,8 +181,7 @@ class JournalTest(unittest.TestCase):
 
 class PauseTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-pause-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-pause-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -249,8 +247,7 @@ class PauseTest(unittest.TestCase):
 
 class DayCapTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-cap-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-cap-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -373,8 +370,7 @@ class CrashTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-crash-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-crash-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -684,8 +680,7 @@ class OrphanReleaseCountTest(unittest.TestCase):
 
 class RotationTest(unittest.TestCase):
     def test_past_the_max_oldest_lines_move_to_a_dated_archive(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-journal-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-drive-journal-")
         path = os.path.join(tmp.name, "drive", "journal.jsonl")
         for seq in range(drive.JOURNAL_MAX + 5):
             drive.log_event(path, {"event": "skip", "at": float(NOW), "seq": seq})
@@ -738,8 +733,7 @@ class DriveShowTest(unittest.TestCase):
 
 class DriveStatusTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-status-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-status-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -960,8 +954,7 @@ class DriveStatusTest(unittest.TestCase):
 
 class CheckLockTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-check-lock-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-check-lock-")
         self.path = os.path.join(self.tmp.name, "drive.lock")
         with open(self.path, "w", encoding="utf-8"):
             pass
@@ -1006,8 +999,7 @@ class DriveSettingsTest(unittest.TestCase):
 
 class HardPauseTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-hard-pause-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-hard-pause-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")

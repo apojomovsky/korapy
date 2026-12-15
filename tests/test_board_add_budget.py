@@ -9,13 +9,13 @@ double plus a temporary store. No ``gh``, no network, no real state dir.
 
 import io
 import os
-import tempfile
 import unittest
 from unittest import mock
 
 from korapy import board, boarddoctor, boardsweep, drive, sync, tracker
 from korapy.github import board as board_mod
 from korapy.github.board import BoardSchema
+from tests import support
 from tests.test_board_adopt import AdoptingReader
 from tests.test_board_fields import FakePacer
 from tests.test_board_reader import (
@@ -84,8 +84,7 @@ class HonoringAdoptReader(FakeBoardReader):
 
 class StoreCooldownTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-add-cooldown-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-add-cooldown-")
         self.store = board.open_store(os.path.join(self.tmp.name, "board.sqlite"))
         self.addCleanup(self.store.close)
 
@@ -131,8 +130,7 @@ class StoreCooldownTest(unittest.TestCase):
 
 class StoreMissingTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-offboard-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-offboard-")
         self.store = board.open_store(os.path.join(self.tmp.name, "board.sqlite"))
         self.addCleanup(self.store.close)
 
@@ -159,8 +157,7 @@ class AddBudgetFixtureTest(unittest.TestCase):
     NEW = list(range(881, 886))
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-add-budget-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-add-budget-")
         self.store = board.open_store(os.path.join(self.tmp.name, "board.sqlite"))
         self.addCleanup(self.store.close)
         for number in self.STUCK + self.NEW:
@@ -286,8 +283,7 @@ def closed_card(number, status="Available"):
 
 class StatusCooldownTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-status-cooldown-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-status-cooldown-")
         self.store = board.open_store(os.path.join(self.tmp.name, "board.sqlite"))
         self.addCleanup(self.store.close)
 
@@ -356,8 +352,7 @@ class DriveOldestLineTest(unittest.TestCase):
         from tests.test_board_adopt import AdoptingBoardTracker
         from tests.test_drive import hermetic_pass, stored
 
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-oldest-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-drive-oldest-")
         store = stored(
             os.path.join(tmp.name, "board.sqlite"),
             [(REPO, 7, "open"), (REPO, 8, "open"), (REPO, 9, "open")],
@@ -425,8 +420,7 @@ class BatchAdoptRefusalTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-batch-refusal-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-batch-refusal-")
         self.store = board.open_store(os.path.join(self.tmp.name, "board.sqlite"))
         self.addCleanup(self.store.close)
 
@@ -459,8 +453,7 @@ class StatusCoolingScopeTest(unittest.TestCase):
     """Only persistent write refusals cool; transient failures retry next pass."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-status-scope-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-status-scope-")
         self.count = 0
 
     def attempt(self, text, *, now=T0):
@@ -562,8 +555,7 @@ class DriveOldestScopeTest(unittest.TestCase):
         from tests.test_board_adopt import AdoptingBoardTracker
         from tests.test_drive import hermetic_pass, stored
 
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-oldest-scope-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-drive-oldest-scope-")
         store = stored(
             os.path.join(tmp.name, "board.sqlite"),
             [(REPO, 7, "open"), (REPO, 8, "open"), (REPO, 9, "open")],

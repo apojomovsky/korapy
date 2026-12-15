@@ -20,6 +20,7 @@ from unittest import mock
 
 from korapy import cli, forge as iface, gc, init, new, settings
 from korapy import tracker as tracker_iface
+from tests import support
 from tests.test_forge import FakeForge
 from tests.test_init import FakeGit
 from tests.test_tracker import FakeTracker
@@ -263,9 +264,7 @@ def isolated_config(test):
     """A throwaway `KORAPY_CONFIG` dir for the test (init registers the host)."""
     cfg = tempfile.mkdtemp(prefix="korapy-config-")
     test.addCleanup(shutil.rmtree, cfg, True)
-    patcher = mock.patch.dict(os.environ, {"KORAPY_CONFIG": cfg})
-    patcher.start()
-    test.addCleanup(patcher.stop)
+    support.patch_env(test, KORAPY_CONFIG=cfg)
     return cfg
 
 
@@ -276,9 +275,7 @@ def isolated_git_identity(test):
     os.makedirs(os.path.join(xdg, "git"))
     with open(os.path.join(xdg, "git", "config"), "w", encoding="utf-8") as handle:
         handle.write("[user]\n\tname = Suite\n\temail = suite@korapy.invalid\n")
-    patcher = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": xdg})
-    patcher.start()
-    test.addCleanup(patcher.stop)
+    support.patch_env(test, XDG_CONFIG_HOME=xdg)
     return xdg
 
 
@@ -342,8 +339,7 @@ class StrictPlaceholder(unittest.TestCase):
 
 class ScaffoldRun(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
 
@@ -486,8 +482,7 @@ class ScaffoldRun(unittest.TestCase):
 
 class BranchFlags(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
 
@@ -537,8 +532,7 @@ class BranchFlags(unittest.TestCase):
 
 class ScaffoldFailures(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
 
     def target(self, name=FIXTURE):
@@ -627,14 +621,11 @@ class OnboardRun(unittest.TestCase):
     """Ticket 2: the scaffold is onboarded through the `init` writer."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         cfg = tempfile.mkdtemp(prefix="korapy-config-")
         self.addCleanup(shutil.rmtree, cfg, True)
-        patcher = mock.patch.dict(os.environ, {"KORAPY_CONFIG": cfg})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        support.patch_env(self, KORAPY_CONFIG=cfg)
         self.config_dir = cfg
 
     def target(self, name=FIXTURE):
@@ -786,8 +777,7 @@ class ProviderLoading(unittest.TestCase):
     """
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
 
@@ -861,8 +851,7 @@ class ConvergedOutput(unittest.TestCase):
     """Follow-up fix: the next-step line prints on the OK path only."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
 
@@ -892,8 +881,7 @@ class SymlinkedParentWrite(unittest.TestCase):
     """Follow-up fix: `_write_file` checks before creating parents."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
 
     def test_write_through_a_symlinked_parent_creates_nothing_outside(self):
@@ -916,8 +904,7 @@ class SplitCommitScope(unittest.TestCase):
     """
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
 
@@ -938,8 +925,7 @@ class RemoteFlagValidation(unittest.TestCase):
     """`--public` and `--resume` need `--create-remote` (exit 4, no writes)."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
 
@@ -971,8 +957,7 @@ class CreateRemote(unittest.TestCase):
     """Ticket 3: `--create-remote` through the forge interface."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
 
@@ -1221,8 +1206,7 @@ class LabelBootstrap(unittest.TestCase):
     """Ticket 4: `--create-remote` bootstraps the board labels."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
 
@@ -1453,8 +1437,7 @@ class BoardEnsure(unittest.TestCase):
     """Ticket 7: `--create-remote` provisions the board and writes its mapping."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
         isolated_git_identity(self)
@@ -1592,9 +1575,7 @@ class BoardEnsure(unittest.TestCase):
                 self.addCleanup(shutil.rmtree, parent, True)
                 cfg = tempfile.mkdtemp(prefix="korapy-config-")
                 self.addCleanup(shutil.rmtree, cfg, True)
-                patcher = mock.patch.dict(os.environ, {"KORAPY_CONFIG": cfg})
-                patcher.start()
-                self.addCleanup(patcher.stop)
+                support.patch_env(self, KORAPY_CONFIG=cfg)
                 code, _, err = run_new(
                     path=parent,
                     git=FakeGit(root=parent, status="?? README.md\n"),
@@ -1686,8 +1667,7 @@ class RemotePlan(unittest.TestCase):
     """`--plan` prints the outward command and writes nothing."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
 
@@ -1758,8 +1738,7 @@ class RemotePlan(unittest.TestCase):
 
 class CliWiring(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         cfg = tempfile.mkdtemp(prefix="korapy-config-")
         self.addCleanup(shutil.rmtree, cfg, True)
@@ -1768,9 +1747,7 @@ class CliWiring(unittest.TestCase):
         os.makedirs(os.path.join(xdg, "git"))
         with open(os.path.join(xdg, "git", "config"), "w", encoding="utf-8") as handle:
             handle.write("[user]\n\tname = Suite\n\temail = suite@korapy.invalid\n")
-        patcher = mock.patch.dict(os.environ, {"KORAPY_CONFIG": cfg, "XDG_CONFIG_HOME": xdg})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        support.patch_env(self, KORAPY_CONFIG=cfg, XDG_CONFIG_HOME=xdg)
 
     def target(self):
         return os.path.join(self.parent, "demo")
@@ -1822,8 +1799,7 @@ class TemplateDir(unittest.TestCase):
     """Ticket 5: `--template-dir` copies a user directory like a packaged one."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.parent = tmp.name
         isolated_config(self)
         self.source = os.path.join(self.parent, "my-template")
@@ -1980,9 +1956,7 @@ class TemplateDir(unittest.TestCase):
         os.makedirs(os.path.join(xdg, "git"))
         with open(os.path.join(xdg, "git", "config"), "w", encoding="utf-8") as handle:
             handle.write("[user]\n\tname = Suite\n\temail = suite@korapy.invalid\n")
-        patcher = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": xdg})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        support.patch_env(self, XDG_CONFIG_HOME=xdg)
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = cli.main(["new", "demo", "--path", self.parent, "--template-dir", self.source])

@@ -9,7 +9,6 @@ state dir.
 import io
 import json
 import os
-import tempfile
 import unittest
 from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
@@ -17,6 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from korapy import cli, coordcli
 from korapy import coord
 from korapy import coordevents as events
+from tests import support
 
 
 def ids(*values):
@@ -27,8 +27,7 @@ def ids(*values):
 
 class QueueApiTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.root = tmp.name
 
     def test_record_appends_with_shape(self):
@@ -257,8 +256,7 @@ class StateDedupeTest(unittest.TestCase):
     """
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.root = tmp.name
 
     def _open(self, rows):
@@ -488,8 +486,7 @@ class SyncQuestionsHoldsDedupeTest(unittest.TestCase):
     """The daemon pass seam: repeated passes emit one event."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.root = tmp.name
 
     def _open(self, rows):
@@ -591,8 +588,7 @@ class AttentionStateTest(unittest.TestCase):
 
 class WaitTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.root = tmp.name
 
     def test_wait_returns_batch_without_sleeping(self):
@@ -698,8 +694,7 @@ class AttentionMappingTest(unittest.TestCase):
         self.assertEqual(facts[0]["state"], events.hold_state("abc123", "HOLD"))
 
     def test_sync_questions_holds_records(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         pr = {"repo": "lib", "number": 7, "closes": [("acme/lib", 1)], "refs": []}
         rows = events.sync_questions_holds(
             {"lib#1": ("T", "url", "needs-human: decide X")},
@@ -714,8 +709,7 @@ class AttentionMappingTest(unittest.TestCase):
         )
 
     def test_empty_pass_clears_observed_kinds_keeps_others(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         events.record(
             [
                 {"kind": "held-merge", "ref": "lib#1", "evidence": "H"},
@@ -731,8 +725,7 @@ class AttentionMappingTest(unittest.TestCase):
         self.assertIsNone(by_id["ccccdddd"]["resolved_at"])
 
     def test_unobserved_kind_never_clears(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         events.record(
             [{"kind": "held-merge", "ref": "lib#1", "evidence": "H"}],
             root=tmp.name,
@@ -750,8 +743,7 @@ class ListEventsTest(unittest.TestCase):
     """`list_events`: the pure reader behind `coord events`."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.root = tmp.name
 
     def test_empty_queue_lists_nothing(self):
@@ -796,11 +788,8 @@ class ListEventsTest(unittest.TestCase):
 
 class CoordEventsCliTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        env = mock.patch.dict(os.environ, {"KORAPY_STATE": tmp.name, "KORAPY_PROJECT": "demo"})
-        env.start()
-        self.addCleanup(env.stop)
+        tmp = support.tmp_dir(self)
+        support.patch_env(self, KORAPY_STATE=tmp.name, KORAPY_PROJECT="demo")
         for name, fake in (("_coord_snapshot", lambda: {}), ("_coord_human_prs", lambda: [])):
             patcher = mock.patch.object(coordcli, name, fake)
             patcher.start()
@@ -1031,8 +1020,7 @@ class FollowEventsTest(unittest.TestCase):
     """`follow_events`: dump the selection, then arrivals by unseen id."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self)
         self.root = tmp.name
 
     def _collect(self, **kwargs):
@@ -1224,11 +1212,8 @@ class FollowEventsTest(unittest.TestCase):
 
 class FollowCliTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        env = mock.patch.dict(os.environ, {"KORAPY_STATE": tmp.name, "KORAPY_PROJECT": "demo"})
-        env.start()
-        self.addCleanup(env.stop)
+        tmp = support.tmp_dir(self)
+        support.patch_env(self, KORAPY_STATE=tmp.name, KORAPY_PROJECT="demo")
         for name, fake in (("_coord_snapshot", lambda: {}), ("_coord_human_prs", lambda: [])):
             patcher = mock.patch.object(coordcli, name, fake)
             patcher.start()

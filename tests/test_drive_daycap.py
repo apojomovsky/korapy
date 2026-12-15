@@ -12,10 +12,10 @@ telling anyone.
 import io
 import json
 import os
-import tempfile
 import unittest
 
 from korapy import doctor, drive, drivestate, registry
+from tests import support
 from tests.test_drive import stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_drive_stuck import AGENT, NOW, claimed, stuck_pass, wants
@@ -56,8 +56,7 @@ class OnlyFreshStartsCountTest(unittest.TestCase):
     """Each gated kind, one verdict at the cap: starts hold, the rest run."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-kinds-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-daycap-kinds-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -181,8 +180,7 @@ class OnlyFreshStartsCountTest(unittest.TestCase):
 
 class CapSummaryTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-summary-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-daycap-summary-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -220,8 +218,7 @@ class CapSummaryTest(unittest.TestCase):
 
 class CapOffTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-off-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-daycap-off-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -315,35 +312,30 @@ class DriveStatusCapTest(unittest.TestCase):
         )
 
     def test_disabled_cap_reports_no_cap(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-status-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-daycap-status-")
         status = self.status(tmp.name, NOW, 0)
         self.assertIsNone(status["max_starts_per_day"])
         self.assertIsNone(status["starts_remaining"])
         self.assertEqual(status["starts_today"], 0)
 
     def test_enabled_cap_reports_counts(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-status-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-daycap-status-")
         status = self.status(tmp.name, NOW, 50)
         self.assertEqual(status["max_starts_per_day"], 50)
         self.assertEqual(status["starts_remaining"], 50)
 
     def test_negative_cap_raises(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-status-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-daycap-status-")
         with self.assertRaises(ValueError):
             self.status(tmp.name, NOW, -1)
 
     def test_status_defaults_to_no_pass_gap(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-status-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-daycap-status-")
         status = self.status(tmp.name, NOW, 50)
         self.assertIsNone(status["pass_gap_s"])
 
     def test_status_carries_the_resolved_pass_gap(self):
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-status-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-daycap-status-")
         status = self.status(tmp.name, NOW, 50, period_s=1800)
         self.assertEqual(status["pass_gap_s"], 1800)
 
@@ -352,8 +344,7 @@ class DayRolloverTest(unittest.TestCase):
     def test_yesterdays_count_does_not_block_today(self):
         import datetime
 
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-daycap-rollover-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-daycap-rollover-")
         db = os.path.join(tmp.name, "board.sqlite")
         lock = os.path.join(tmp.name, "drive.lock")
         policies = os.path.join(tmp.name, "policies")

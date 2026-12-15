@@ -22,6 +22,7 @@ from korapy import host_ledger
 from korapy import projects as projects_mod
 from korapy import registry, units
 from korapy.runtimes import omp
+from tests import support
 from tests.test_drive import driven_for, policy_source, stored
 from tests.test_reviewrecord import git_in
 from tests.test_syncli import git_ok
@@ -194,8 +195,7 @@ class MintTest(unittest.TestCase):
 
 class ClaimLaunchTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-claims-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-claims-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -387,8 +387,7 @@ class ClaimLaunchTest(unittest.TestCase):
 
 class OperatorsAgreementTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-driveops-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-driveops-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -518,8 +517,7 @@ class OperatorsAgreementTest(unittest.TestCase):
 
 class RaceTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-race-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-race-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -632,8 +630,7 @@ class StartUnitRefusalTest(unittest.TestCase):
 
 class LaunchFailureTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-launchfail-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-launchfail-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -827,8 +824,7 @@ class ProductionLauncherStartTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-drive-launch-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-drive-launch-")
         self.root = os.path.join(self.tmp.name, "ops")
         os.makedirs(os.path.join(self.root, "clones"))
         origin = os.path.join(self.tmp.name, "app.git")
@@ -934,8 +930,7 @@ class ProductionLauncherStartTest(unittest.TestCase):
 
 class OutageTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-outage-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-outage-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1274,8 +1269,7 @@ class OutageTest(unittest.TestCase):
 
 class MirrorBacklogTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-backlog-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-backlog-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1332,8 +1326,7 @@ class BoardExtraRefreshTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-boardextra-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-boardextra-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1442,8 +1435,7 @@ class ClaimSqliteTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-claimsqlite-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-claimsqlite-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1567,8 +1559,7 @@ class MirrorSqliteTest(unittest.TestCase):
     """A raw sqlite error from a store touch inside the mirror step exits 4."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-mirrorsqlite-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-mirrorsqlite-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1637,8 +1628,7 @@ class AgentHostTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-agenthost-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-agenthost-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")

@@ -16,6 +16,7 @@ import unittest
 
 from korapy import board, registry, repodoctor
 from korapy import tracker as iface
+from tests import support
 from tests.test_board import TempStoreTest, reading
 from tests.test_doctor import env as doctor_env
 from tests.test_tracker import FakeTracker
@@ -306,8 +307,7 @@ class BackupNameTest(unittest.TestCase):
     def test_prune_keeps_the_newest_five(self):
         from korapy import reponame
 
-        tmp = self.tmp = __import__("tempfile").TemporaryDirectory(prefix="korapy-rename-backup-")
-        self.addCleanup(tmp.cleanup)
+        tmp = self.tmp = support.tmp_dir(self, "korapy-rename-backup-")
         for index in range(7):
             name = reponame.backup_name(1000.0 + index)
             with open(os.path.join(tmp.name, name), "w", encoding="utf-8") as handle:
@@ -321,8 +321,7 @@ class BackupNameTest(unittest.TestCase):
     def test_prune_ignores_foreign_files(self):
         from korapy import reponame
 
-        tmp = __import__("tempfile").TemporaryDirectory(prefix="korapy-rename-keep-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-rename-keep-")
         foreign = ["board.sqlite", "drive.lock", "board-backup-partial.sqlite"]
         for name in foreign:
             with open(os.path.join(tmp.name, name), "w", encoding="utf-8") as handle:
@@ -335,8 +334,7 @@ class BackupNameTest(unittest.TestCase):
 
         from korapy import reponame
 
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-newest-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-rename-newest-")
         for stamp in (1000.0, 3000.0, 2000.0):
             with open(
                 os.path.join(tmp.name, reponame.backup_name(stamp)), "w", encoding="utf-8"
@@ -354,8 +352,7 @@ class BackupNameTest(unittest.TestCase):
 
         from korapy import reponame
 
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-newest-empty-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-rename-newest-empty-")
         self.assertIsNone(reponame.newest_backup(tmp.name))
         with open(os.path.join(tmp.name, "board.sqlite"), "w", encoding="utf-8") as handle:
             handle.write("x")
@@ -367,8 +364,7 @@ class BackupNameTest(unittest.TestCase):
 
         from korapy import reponame
 
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-due-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-rename-due-")
         self.assertTrue(reponame.daily_backup_due(tmp.name, 200000.0))
         with open(
             os.path.join(tmp.name, reponame.backup_name(1000.0)), "w", encoding="utf-8"
@@ -391,8 +387,7 @@ class BackupNameTest(unittest.TestCase):
 
         from korapy import reponame
 
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-fresh-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-rename-fresh-")
         store_path = os.path.join(tmp.name, "board.sqlite")
         first = reponame.fresh_backup_path(store_path, 1000.0)
         with open(first, "w", encoding="utf-8") as handle:
@@ -417,8 +412,7 @@ class BackupNameTest(unittest.TestCase):
     def test_prune_ages_suffixed_backups_like_the_others(self):
         from korapy import reponame
 
-        tmp = __import__("tempfile").TemporaryDirectory(prefix="korapy-rename-suffix-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-rename-suffix-")
         names = [reponame.backup_name(1000.0 + index) for index in range(5)]
         names.append("board-backup-19700101T000015Z-2.sqlite")
         for name in names:
@@ -1229,8 +1223,7 @@ class RenameHoldsSyncAndMirrorTest(unittest.TestCase):
     def setUp(self):
         import tempfile
 
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-window-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-rename-window-")
         self.root = self.tmp.name
         with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
             handle.write('[[repo]]\nname = "app"\ntracker.repo = "acme/old"\n')
@@ -1386,8 +1379,7 @@ class CanonicalGatherTest(unittest.TestCase):
             "labels": [(OLD, [label.name for label in iface.BOOTSTRAP_LABELS])],
         }
         params.update(over)
-        tmp = tempfile.TemporaryDirectory(prefix="korapy-rename-site-")
-        self.addCleanup(tmp.cleanup)
+        tmp = support.tmp_dir(self, "korapy-rename-site-")
         clone = write_ops(tmp.name)
         chdir(self, tmp.name)
         url = "https://github.com/acme/old.git"

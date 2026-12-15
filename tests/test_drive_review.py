@@ -14,7 +14,6 @@ import json
 import os
 import sqlite3
 import subprocess
-import tempfile
 import unittest
 from unittest import mock
 
@@ -22,6 +21,7 @@ from types import SimpleNamespace
 
 from korapy import board, drive, drivestate, registry
 from korapy.tracker import NEEDS_DECISION
+from tests import support
 from tests.test_drive import stored
 from tests.test_drive_claims import FakeLauncher, drive_pass
 from tests.test_drive_stuck import AGENT, HOST, NOW, OLD, UNIT, UNIT_R1, claimed
@@ -61,8 +61,7 @@ def review_pass(
 
 class FinishedHoldersTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-review-holders-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-review-holders-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
 
     def test_a_finished_managed_holder_is_captured_by_ticket(self):
@@ -392,8 +391,7 @@ class FixModeTest(unittest.TestCase):
 
 class ProductionFinishedForTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-review-registry-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-review-registry-")
         self.dir = os.path.join(self.tmp.name, "agents")
         os.makedirs(self.dir)
         self.cfg = registry.default_config()
@@ -477,8 +475,7 @@ class ReviewerPromptTest(unittest.TestCase):
 
 class ReviewPassTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-review-pass-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-review-pass-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -755,8 +752,7 @@ class ReviewPassTest(unittest.TestCase):
 
 class FixPassTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-fix-pass-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-fix-pass-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -955,8 +951,7 @@ class FixPassTest(unittest.TestCase):
 
 class FixBudgetTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-fix-budget-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-fix-budget-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1108,8 +1103,7 @@ class FixBudgetTest(unittest.TestCase):
 
 class FreshFixSaveTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-fix-save-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-fix-save-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1179,8 +1173,7 @@ class FreshFixSaveTest(unittest.TestCase):
 
 class FixBehindReviewerTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-fix-reviewer-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-fix-reviewer-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1320,8 +1313,7 @@ class FixBehindReviewerTest(unittest.TestCase):
 
 class ReviewFixDayCapTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-review-day-cap-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-review-day-cap-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -1467,8 +1459,7 @@ class ReviewerReleaseTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-reviewer-release-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-reviewer-release-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
 
     def test_an_unreadable_release_read_keeps_the_claim(self):
@@ -1557,8 +1548,7 @@ class ClaimRaceTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-claim-races-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-claim-races-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.budget = os.path.join(self.tmp.name, "restarts.json")
 
@@ -1835,8 +1825,7 @@ class ClaimRaceTest(unittest.TestCase):
 
 class FailedWorkerResumePassTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-failed-resume-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-failed-resume-")
         self.db = os.path.join(self.tmp.name, "board.sqlite")
         self.lock = os.path.join(self.tmp.name, "drive.lock")
         self.policies = os.path.join(self.tmp.name, "policies")
@@ -2178,8 +2167,7 @@ class FakeOrigin:
 
 class ProductionReviewTipTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-review-tip-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-review-tip-")
         self.target = SimpleNamespace(
             clone=os.path.join(self.tmp.name, "clone"),
             default_branch="main",
@@ -2223,8 +2211,7 @@ def fake_worktree_listing(trees):
 
 class ProductionResumeWorktreeTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-resume-worktree-")
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = support.tmp_dir(self, "korapy-resume-worktree-")
         self.target = SimpleNamespace(
             clone=os.path.join(self.tmp.name, "clone"),
             default_branch="main",
