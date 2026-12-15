@@ -79,15 +79,6 @@ def _git(cwd, args, run, env=None):
     return run(["git", "-C", cwd, *args], env=env)
 
 
-def abs_git_dir(cwd, run=None, env=None):
-    """Absolute git dir of this checkout (per-worktree, never the common)."""
-    run = run or default_run
-    proc = _git(cwd, ["rev-parse", "--absolute-git-dir"], run, env)
-    if proc.returncode != 0:
-        return ""
-    return (proc.stdout or "").strip()
-
-
 def tree_hash(cwd, run=None, env=None):
     run = run or default_run
     proc = _git(cwd, ["rev-parse", "HEAD^{tree}"], run, env)

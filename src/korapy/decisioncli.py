@@ -10,7 +10,6 @@ Exit codes: 0 recorded (or already recorded), 4 usage, 3 the tracker is
 unreachable.
 """
 
-import argparse
 import os
 import sys
 
@@ -106,15 +105,6 @@ def cmd_record(args, *, tracker_factory=None, coord_root=None, now=None) -> int:
     else:
         print(f"recorded in {result.path}")
     return OK
-
-
-def build_decision_parser() -> argparse.ArgumentParser:
-    """A standalone `korapy decision` parser (tests; `add_parser` below)."""
-    parser = argparse.ArgumentParser(prog="korapy decision", description=__doc__)
-    verbs = parser.add_subparsers(dest="decision_verb", required=True)
-    p = verbs.add_parser("record", help="record a decision: file, comment, label, logbook")
-    _add_record_flags(p)
-    return parser
 
 
 def _add_record_flags(p) -> None:
