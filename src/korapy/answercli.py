@@ -9,7 +9,6 @@ Exit codes: 0 answered (or already answered), 1 the ticket carries no
 `needs-decision` label, 3 the tracker is unreachable, 4 usage.
 """
 
-import argparse
 import sys
 
 from korapy import answer
@@ -132,13 +131,6 @@ def cmd_answer(args, *, tracker_factory=None, direct_tracker=None) -> int:
     else:
         print(f"{verb} {ref}")
     return OK
-
-
-def build_answer_parser() -> argparse.ArgumentParser:
-    """A standalone `korapy answer` parser (tests; `add_parser` below)."""
-    parser = argparse.ArgumentParser(prog="korapy answer", description=__doc__)
-    _add_flags(parser)
-    return parser
 
 
 def _add_flags(p) -> None:
