@@ -330,8 +330,6 @@ class BackupNameTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(tmp.name)), sorted(foreign))
 
     def test_newest_backup_returns_the_newest_path(self):
-        import tempfile
-
         from korapy import reponame
 
         tmp = support.tmp_dir(self, "korapy-rename-newest-")
@@ -348,8 +346,6 @@ class BackupNameTest(unittest.TestCase):
         )
 
     def test_newest_backup_none_when_no_backup(self):
-        import tempfile
-
         from korapy import reponame
 
         tmp = support.tmp_dir(self, "korapy-rename-newest-empty-")
@@ -360,8 +356,6 @@ class BackupNameTest(unittest.TestCase):
         self.assertIsNone(reponame.newest_backup(os.path.join(tmp.name, "missing")))
 
     def test_daily_backup_due(self):
-        import tempfile
-
         from korapy import reponame
 
         tmp = support.tmp_dir(self, "korapy-rename-due-")
@@ -383,8 +377,6 @@ class BackupNameTest(unittest.TestCase):
         self.assertFalse(reponame.daily_backup_due(tmp.name, 200000.0))
 
     def test_fresh_backup_path_uniquifies_a_clash(self):
-        import tempfile
-
         from korapy import reponame
 
         tmp = support.tmp_dir(self, "korapy-rename-fresh-")
@@ -1221,8 +1213,6 @@ class RenameHoldsSyncAndMirrorTest(unittest.TestCase):
     """
 
     def setUp(self):
-        import tempfile
-
         self.tmp = support.tmp_dir(self, "korapy-rename-window-")
         self.root = self.tmp.name
         with open(os.path.join(self.root, "korapy.toml"), "w", encoding="utf-8") as handle:
@@ -1373,7 +1363,6 @@ class CanonicalGatherTest(unittest.TestCase):
         from korapy import doctor
         from tests.test_init import FakeGit
         from tests.test_repodoctor import chdir, write_ops
-        import tempfile
 
         params = {
             "labels": [(OLD, [label.name for label in iface.BOOTSTRAP_LABELS])],
