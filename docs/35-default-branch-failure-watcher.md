@@ -138,9 +138,14 @@ the run with a plain URL rather than a bare `#N` (R2), and states no
 fake dependency (R3). The lint row (`ticket lint`) covers these bodies
 unchanged, and T2 requires a clean R1-R6 lint on the filed body. Filing goes through the tracker, never around it: the
 `Tracker` protocol has no create method today, so PROPOSED is one new
-method, for example `file(repo, title, body, labels) -> number`,
+method, for example
+`file(repo, title, body, labels, milestone) -> number`,
 implemented once in the GitHub adapter (the only place that knows
-provider shapes) and faked in tests. Nothing outside the adapters
+provider shapes) and faked in tests. The `labels` parameter carries
+the R5 labels at filing time (the type label plus `priority:high`),
+and `milestone` carries the R5 milestone, so filing never goes
+through `add_label`, which stays refused for non-loop-owned names,
+and never through `write`, which covers only `agent` and `status`. Nothing outside the adapters
 calls `gh` or knows issue URL shapes. Closing needs the same
 treatment: the protocol has no close method, so PROPOSED is one new
 method beside `file`, for example `close(repo, number)`, implemented
@@ -176,7 +181,11 @@ Options:
    `drive.rest_max_calls` budget with no new budget line. It inherits
    the lock, the pacing and the `--plan` surface for free. A project
    opts in through the setting (section 5); opted out, the pass
-   behaves as today.
+   behaves as today. The section runs only for repos whose sync
+   completed this pass: a repo whose sync was skipped or is stale
+   (spent REST budget, the `budget_skipped` set) is skipped that pass,
+   named in `--plan`, so a stale store never files a same-host
+   duplicate from a marker scan that missed the open ticket.
 2. A separate timer and verb. Its own schedule and lock, its own
    budget lines, and a second reader of the same head: two resolvers
    for one fact, which the repository's rules call a bug even when
@@ -188,7 +197,11 @@ Options:
 Decision: option 1. The watcher is a drive-pass section that runs
 after the branch-health reads, only for opted-in repositories, and
 `--plan` previews what it would file or comment on without writing
-anything, like every other drive preview.
+anything, like every other drive preview. PROPOSED scope: only repos
+whose tracker variant is `labels`. A board-variant repo is skipped by
+the section (fail closed, named in `--plan`); a board-side `file`
+is out of scope for the first implementation tickets, which cover
+the GitHub adapter path only.
 
 ## 4. Flakes: a passing rerun closes the ticket with its evidence
 
@@ -247,13 +260,14 @@ values with checks, and the drive layer already resolves every key
 through it; an environment variable or a second table would be a
 second resolver for one fact.
 
-Exit codes are unchanged and follow the public table, with exclusive
-meanings: 0 the pass did watcher work (filed a ticket or posted new
-evidence on one); 1 nothing to do (watcher off, branch green, or a
-dedupe hit with nothing new to post); 2 the pass lost the
-single-instance lock; 3 the forge or tracker is unreachable;
-4 configuration or usage error. The watcher adds no new exit meaning:
-a green branch reads as nothing to do, never as work done.
+Exit codes are unchanged: the watcher never sets an exit by itself.
+It only votes inside the existing pass decision. A filing or evidence
+comment counts as pass activity the same way a start does, toward the
+pass's existing 0; a pass where the watcher files or comments nothing
+exits exactly as the same tree with the watcher off. In particular an
+opted-in idle pass over a green branch still exits 0, as today, not 1:
+green reads as nothing watched, never as work done. Locks, outages
+and usage errors keep their existing meanings (2, 3, 4).
 
 ## 6. Decisions for the maintainer
 
@@ -261,16 +275,21 @@ a green branch reads as nothing to do, never as work done.
    existing green verdict (section 1, option 1), no change to
    `branch_green_refusal`.
 2. Dedupe: footer marker with `(repo, head SHA, check name)` plus
-   file-or-comment through one new `Tracker` method (section 2,
-   option 1). At-most-once is scoped to one pass on one host; the
-   cross-host duplicate race is accepted, not locked out.
+   file-or-comment through one new `Tracker` method
+   `file(repo, title, body, labels, milestone)` with `close` beside
+   it (section 2, option 1). At-most-once is scoped to one pass on
+   one host; the cross-host duplicate race is accepted, not locked
+   out. Labels-variant repos only; board-variant repos are skipped.
 3. Ownership: a drive-pass section behind an opt-in setting, with a
-   `--plan` preview (section 3, option 1).
+   `--plan` preview, skipping repos whose sync was skipped or stale
+   that pass (section 3, option 1).
 4. Flakes: comment the rerun evidence and close, keyed on the same
    head; superseded close when the head moves on (section 4,
    option 1).
 5. Setting and exits: one `drive.*` key through the settings
-   registry, exit codes unchanged (section 5).
+   registry; the watcher only votes inside the existing pass
+   decision and never sets an exit by itself, so exit codes are
+   unchanged (section 5).
 
 Each decision above names its options and its recommended pick, so
 no separate options block is needed.
@@ -280,8 +299,10 @@ no separate options block is needed.
 No verb changes in this ticket (design only, no product code). When
 the implementing tickets land: `korapy drive` gains the watcher
 section (including its `--plan` preview lines); no new verb is
-proposed. Exit codes are unaffected: the watcher reuses 0/1/2/3/4
-with their existing meanings (section 5). The implementing PRs update
+proposed. Exit codes are unaffected: the watcher adds no exit of its
+own and a pass where it does nothing exits exactly as the same pass
+with it off, so an opted-in idle green pass keeps today's 0
+(section 5). The implementing PRs update
 `docs/commands.md` for the new `--plan` lines and
 `docs/configuration.md` for the new key in the same PRs, per the
 docs-freshness rule; the README is untouched (no pitch, install or
@@ -305,23 +326,30 @@ repeated listing.
   passed rerun under one check name reads green for that name; the
   marker round-trips through render and parse.
 - T2: file-or-comment through the tracker seam. The new `Tracker`
-  `file` and `close` methods with the GitHub adapter implementations,
+  `file(repo, title, body, labels, milestone)` and `close` methods
+  with the GitHub adapter implementations (labels variant only; a
+  board-variant repo has no file path and the section skips it),
   the open-ticket marker scan, the widened `comment` contract (the
   watcher's evidence comments become the second sanctioned caller
   beside the decision protocol), and the at-most-once rule under a
-  repeated listing, scoped to one pass on one host. Acceptance with
-  fakes: first sighting files one `priority:high` ticket with an
-  R1-R6-clean body; second sighting comments instead; no path reaches
-  the network except through the seams.
+  repeated listing, scoped to one pass on one host. Filing-time
+  labels carry the R5 type and `priority:high` labels, never routed
+  through `add_label`. Acceptance with fakes: first sighting files
+  one `priority:high` ticket with milestone and an R1-R6-clean body;
+  second sighting comments instead; no path reaches the network
+  except through the seams.
 - T3: the drive-pass section with the opt-in setting and the
   `--plan` preview. One `drive.*` key through the settings registry
   (default off), the section reusing the pass's branch-health reads
   through T1's shared page-reader and the marker scan from the
   pass-held tracker listing, both under the existing
   `drive.rest_max_calls` budget. Plan lines name what would file or
-  comment. Acceptance: opted out changes nothing; opted in with fakes
+  comment. Acceptance: opted out changes nothing, including the exit;
+  opted in with a green head and nothing else to do exits exactly as
+  the same pass with the watcher off (0 today); opted in with fakes
   files through T2's path with no extra page reads and no per-key
-  tracker query; `--plan` writes nothing.
+  tracker query; a repo whose sync was skipped or stale that pass is
+  skipped by the section; `--plan` writes nothing.
 - T4: the rerun story. Same-head green comments the passing run and
   closes; newer-head green comments the supersede evidence and
   closes; a still-red head comments fresh evidence once. Acceptance:
