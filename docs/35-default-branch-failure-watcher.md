@@ -1,0 +1,310 @@
+# 35: a watcher that files a ticket when the default branch has a failing job
+
+Status: design, awaiting maintainer approval (no product code ships with this doc).
+
+Nothing in the loop reacts to a red default branch. `korapy drive`
+refuses fresh starts while the branch is red and the pull-request
+pipeline only handles pull requests, so a red default branch waits
+until the maintainer looks. This design settles how a watcher notices
+a failing job on the default branch and gets it a ticket.
+
+A related gap: a failing job inside a workflow run that is still in
+progress is easy to miss, because the run has no conclusion until
+every job has finished. A check that reads only the run's conclusion
+reports such a run as pending while one of its jobs has already
+failed.
+
+Conventions: module, function and file names quoted below were read
+from the tree at design time (`drive.py` with `branch_green_refusal`
+and `BRANCH_RUNNING`, `forge.py` with `default_branch_green` and
+`RUNNING`, `github/forge.py` with `_check_runs_green`,
+`_branch_runs_green` and `_status_red`, `tracker.py` with the
+`Tracker` protocol, `settings.py` with its registry, `docs/ticketing.md`
+with R1-R6). Behaviour not yet implemented is marked PROPOSED;
+everything else describes the tree as it stands. Stand-ins below use
+`example/demo` for the repository: no person, host or account appears.
+
+The five ticket questions map to sections: detection is section 1,
+the filing action is section 2, ownership is section 3, flakes are
+section 4, and the setting is section 5. Section 6 lists the decisions
+for the maintainer, section 7 the verbs and exit codes, and section 8
+the implementing tickets in order.
+
+## 0. Scope and non-goals
+
+PROPOSED: the failing-job signal on the default-branch head
+(section 1), the file-or-comment action with its dedupe key
+(section 2), where the watcher runs and how a project opts in
+(section 3), the rerun story (section 4), and the one setting that
+carries it (section 5).
+
+Non-goals: changing what `default_branch_green` means or what the
+gate does with it (the refusal stands as is); a second branch-health
+reader (one fact, one place); a second ticket-filing path beside the
+tracker (section 2 extends the interface, never around it); changing
+what a review record means or who writes it; judgment calls (a ticket
+that needs the maintainer's decision still goes through the decision
+flow); touching the coordinator lease, journal or event queue.
+
+## 1. Detection: read the check runs, red is red even beside running
+
+Today `forge.default_branch_green` (`forge.py`) already sees an early
+job failure. Its GitHub adapter (`github/forge.py`,
+`_branch_runs_green`) pages the head's check-runs listing to a short
+page and `_check_runs_green` returns False on the first completed run
+with a non-green conclusion, even beside runs still in flight; paging
+keeps reading past running pages so a red run on a later page still
+reads red. `RUNNING` means runs all still in flight with no completed
+red: unknown, never red. `drive.branch_green_refusal` (`drive.py`)
+refuses fresh starts only on False and lets `BRANCH_RUNNING` through,
+reporting it once per repository as still running.
+
+So no fix is needed to the gate: an early job failure on the default
+branch already refuses fresh starts. The gap is granularity, not
+verdict. The gate returns one boolean per repository; the watcher
+needs to name WHICH jobs failed, on WHICH head, with links to the run
+and the failing step, so the ticket is actionable and deduplicable.
+That enumeration does not exist yet: nothing outside the two adapters
+reads per-job identity.
+
+Options:
+
+1. Reuse the check-runs listing, return the failed entries (recommended).
+   The head's check runs already carry per-job identity for the
+   common case: one entry per job with its name, conclusion and a
+   details URL. PROPOSED: one new forge method beside
+   `default_branch_green`, for example
+   `failed_branch_checks(repo) -> tuple[FailedCheck, ...]`, where each
+   item carries the head SHA, the check name, the conclusion and the
+   run URL. The GitHub adapter derives it from the same pages the
+   gate already reads; everything else takes the plain data. No new
+   API shape leaves the adapter, and the gate's reading stays the
+   single verdict.
+2. Read workflow runs plus their jobs. Richer (per-step detail,
+   rerun-of semantics, attempt numbers) but a second listing behind
+   the forge with its own paging, its own rate cost, and provider
+   shapes the check-runs path already abstracts.
+3. Read only run conclusions. Cheapest, but repeats the exact gap the
+   ticket names: a run still in progress reports pending while one of
+   its jobs has already failed. Rejected.
+
+Decision: option 1. Document that `branch_green_refusal` already sees
+early failures; the watcher adds enumeration, not a new verdict.
+
+The per-step link (the failing step inside the job) is best effort:
+when the check run's output summary names it, carry it; otherwise
+link the run and let the worker read the log. The design does not
+require step parsing to file.
+
+## 2. Action: at most one ticket per failing job and head
+
+For each failing job, PROPOSED: file at most one `priority:high`
+ticket per job and head, linking the run and the failing step, or
+comment on the open one. Never file a second ticket for the same
+failure.
+
+The dedupe key is `(repo, head SHA, check name)`. A rerun under the
+same head keeps the key; a new head starts a new episode (section 4).
+The watcher derives the key from the forge data, then looks for an
+open ticket carrying it before filing.
+
+Options:
+
+1. Machine-readable footer marker in the ticket body (recommended).
+   The filed body ends with a fixed footer line, for example
+   `Branch-watch: <repo> <head-sha> <check-name>`, plus the run URL
+   and the failing-step line in the body. The watcher finds the open
+   ticket by scanning open tickets for the marker (through the
+   tracker listing the pass already holds, never a new query per
+   key), comments the fresh evidence on it when still failing, and
+   files only when no open ticket carries the key. The marker is one
+   format in one place, beside the render helper.
+2. Labels as the key. A label per failure does not scale: label
+   names would carry SHAs and job names, polluting the shared label
+   vocabulary and the board.
+3. Store-only state. The board store already tracks coordination
+   writes, but the store is a cache that can be rebuilt; a rebuilt
+   store would refile duplicates. The tracker body stays the durable
+   record, so the marker lives there.
+
+Decision: option 1. The body the watcher files obeys the ticketing
+rules (`docs/ticketing.md`) like any hand-filed ticket: it calls the
+person the maintainer (R6), carries acceptance criteria (R4), names a
+`priority:high` label with a milestone so it is pickable (R5), links
+the run with a plain URL rather than a bare `#N` (R2), and states no
+fake dependency (R3). The lint row (`ticket lint`) covers these bodies
+unchanged. Filing goes through the tracker, never around it: the
+`Tracker` protocol has no create method today, so PROPOSED is one new
+method, for example `file(repo, title, body, labels) -> number`,
+implemented once in the GitHub adapter (the only place that knows
+provider shapes) and faked in tests. Nothing outside the adapters
+calls `gh` or knows issue URL shapes. Closing needs the same
+treatment: the protocol has no close method, so PROPOSED is one new
+method beside `file`, for example `close(repo, number)`, implemented
+once in the adapter. The rerun story (section 4) also widens
+`comment`'s contract: today it posts for the decision protocol only
+("nothing else posts comments"), and the watcher's evidence comments
+become the second sanctioned caller, decided in the implementing
+ticket.
+
+A filing pass never files twice for one key even when the listing
+repeats it: the check-then-file runs under the pass's single-instance
+lock (section 3), and the marker scan plus file is one serialized
+critical section per key. That guarantee is scoped to one pass on one
+host: two hosts driving the same repository could race, and the
+design accepts that race (the marker scan makes the window one
+duplicate at most, and the second ticket reads as a duplicate of the
+first) rather than adding cross-host locking.
+
+## 3. Ownership: part of the drive pass, opt in per project
+
+Options:
+
+1. Part of `korapy drive`, behind a setting (recommended). The drive
+   pass already pays the reads the watcher needs: one repo-object
+   read, one combined-status read and the check-runs pages per driven
+   repository per pass, plus the single-instance lock and the per-pass
+   GitHub budget the pacing layer accounts. The watcher reuses those
+   reads instead of paying them twice and inherits the lock, the
+   pacing and the `--plan` surface for free. A project opts in
+   through the setting (section 5); opted out, the pass behaves as
+   today.
+2. A separate timer and verb. Its own schedule and lock, its own
+   budget lines, and a second reader of the same head: two resolvers
+   for one fact, which the repository's rules call a bug even when
+   the two agree today.
+3. A hook for the project's pipeline. Splits ownership of a
+   mechanical step across every project, and each project re-solves
+   dedupe, pacing and the filing path.
+
+Decision: option 1. The watcher is a drive-pass section that runs
+after the branch-health reads, only for opted-in repositories, and
+`--plan` previews what it would file or comment on without writing
+anything, like every other drive preview.
+
+## 4. Flakes: a passing rerun closes the ticket with its evidence
+
+When a rerun of the failed job passes, the ticket must not linger as
+actionable. At the same time a close must prove what passed: closing
+on a newer head's green while the old head's job never reran would
+claim a rerun that never happened.
+
+Options:
+
+1. Comment the rerun evidence and close, keyed on the same head (recommended).
+   When the watcher's next read for an open marker key shows the same
+   head SHA with that check now green (a rerun passed on the same
+   head), it comments the passing run link on the ticket and closes
+   it as a flake-or-fixed, recording the rerun. When a newer head is
+   green while the old key never reran, it comments that the head
+   moved past the failure and closes it as superseded, naming both
+   SHAs. Either way the evidence lands on the ticket before the
+   close, so the record shows what was proven.
+2. Comment only, never close. Leaves stale high-priority tickets open
+   after every flake; the maintainer triages what the watcher could
+   have closed with proof in hand.
+3. Close silently. Destroys the evidence the ticket existed for and
+   hides flake frequency the project may want to see.
+
+Decision: option 1. A ticket the watcher closed carries its full
+history: the failing run, the failing step, and the passing rerun or
+the superseding head. Flake counting across episodes is explicitly
+out of scope for the first implementation tickets (section 8); the
+closed tickets with their markers are the data a later aggregation
+reads.
+
+## 5. Where the setting lives: one helper, exit codes unchanged
+
+PROPOSED: the opt-in lives in the existing settings registry beside
+the other `drive.*` keys (for example `drive.watch_red_branch`, a
+boolean defaulting to False), resolved through the one `settings`
+helper like every `drive.*` key, layered host config then project ops
+file like the rest of the drive layer. One key, one resolver, one
+place: a second resolver for the same fact is a bug. The exact key
+name is fixed in the implementing ticket and documented in
+`docs/configuration.md` in the same PR, per the docs-freshness rule.
+
+Options:
+
+1. one `drive.*` boolean, default off (recommended)
+2. an environment variable read beside the registry
+3. a per-repository table naming watched repos
+
+Decision: option 1. The registry already layers host and project
+values with checks, and the drive layer already resolves every key
+through it; an environment variable or a second table would be a
+second resolver for one fact.
+
+Exit codes are unchanged and follow the public table, with exclusive
+meanings: 0 the pass did watcher work (filed a ticket or posted new
+evidence on one); 1 nothing to do (watcher off, branch green, or a
+dedupe hit with nothing new to post); 2 the pass lost the
+single-instance lock; 3 the forge or tracker is unreachable;
+4 configuration or usage error. The watcher adds no new exit meaning:
+a green branch reads as nothing to do, never as work done.
+
+## 6. Decisions for the maintainer
+
+1. Detection granularity: enumerate failed check runs beside the
+   existing green verdict (section 1, option 1), no change to
+   `branch_green_refusal`.
+2. Dedupe: footer marker with `(repo, head SHA, check name)` plus
+   file-or-comment through one new `Tracker` method (section 2,
+   option 1).
+3. Ownership: a drive-pass section behind an opt-in setting, with a
+   `--plan` preview (section 3, option 1).
+4. Flakes: comment the rerun evidence and close, keyed on the same
+   head; superseded close when the head moves on (section 4,
+   option 1).
+5. Setting and exits: one `drive.*` key through the settings
+   registry, exit codes unchanged (section 5).
+
+Each decision above names its options and its recommended pick, so
+no separate options block is needed.
+
+## 7. Verbs and exit codes affected
+
+No verb changes in this ticket (design only, no product code). When
+the implementing tickets land: `korapy drive` gains the watcher
+section (including its `--plan` preview lines); no new verb is
+proposed. Exit codes are unaffected: the watcher reuses 0/1/2/3/4
+with their existing meanings (section 5). The implementing PRs update
+`docs/commands.md` for the new `--plan` lines and
+`docs/configuration.md` for the new key in the same PRs, per the
+docs-freshness rule; the README is untouched (no pitch, install or
+quickstart change).
+
+## 8. Implementation tickets, in order
+
+Each is one agent of work with its own tests: fakes behind the forge
+and tracker seams, canned check-runs pages, a fake clock. No network,
+no real filing. A new `Tracker.file` (or equivalent) is the only new
+write path, and its tests prove at-most-once filing per key under a
+repeated listing.
+
+- T1: the pure core. The failed-check enumeration over canned
+  check-runs pages (including a red entry beside running entries
+  across page boundaries), the `(repo, head, check)` key derivation,
+  and the footer marker render and parse. Acceptance: a red-beside-
+  running page enumerates exactly the red entries; the marker
+  round-trips through render and parse.
+- T2: file-or-comment through the tracker seam. The new `Tracker`
+  `file` and `close` methods with the GitHub adapter implementations,
+  the open-ticket marker scan, the widened `comment` contract (the
+  watcher's evidence comments become the second sanctioned caller
+  beside the decision protocol), and the at-most-once rule under a
+  repeated listing, scoped to one pass on one host. Acceptance with
+  fakes: first sighting files one `priority:high` ticket with an
+  R1-R6-clean body; second sighting comments instead; no path reaches
+  the network except through the seams.
+- T3: the drive-pass section with the opt-in setting and the
+  `--plan` preview. One `drive.*` key through the settings registry
+  (default off), the section reusing the pass's branch-health reads,
+  plan lines naming what would file or comment. Acceptance: opted
+  out changes nothing; opted in with fakes files through T2's path;
+  `--plan` writes nothing.
+- T4: the rerun story. Same-head green comments the passing run and
+  closes; newer-head green comments the supersede evidence and
+  closes; a still-red head comments fresh evidence once. Acceptance:
+  each transition with fakes, and no close without its evidence
+  comment on the ticket.
