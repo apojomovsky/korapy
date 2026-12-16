@@ -69,21 +69,29 @@ reads per-job identity.
 
 Options:
 
-1. Reuse the check-runs listing, return the failed entries (recommended).
-   The head's check runs already carry per-job identity for the
-   common case: one entry per job with its name, conclusion and a
-   details URL. PROPOSED: one new forge method beside
-   `default_branch_green`, for example
-   `failed_branch_checks(repo) -> tuple[FailedCheck, ...]`, where each
-   item carries the head SHA, the workflow (or app) name, the check
-   name, the conclusion, the run URL, the run id, and the ordering
-   fields (`completed_at`, id). The enumeration dedupes by
-   (workflow/app, check name) with the latest entry per key winning:
-   the entry with the greatest `completed_at` wins, breaking ties by
-   the greater id, so page order never decides. A passed rerun beside
-   its older failed attempt under one key reads green for that key,
-   and two workflows emitting the same job name never collapse to
-   one key. The GitHub adapter derives it from the same listing the
+1. Reuse the check-runs listing, return one entry per check with its
+   conclusion (recommended). The head's check runs already carry
+   per-job identity for the common case: one entry per job with its
+   name, conclusion and a details URL. PROPOSED: one new forge
+   method beside `default_branch_green`, for example
+   `branch_checks(repo) -> tuple[BranchCheck, ...]`, where each item
+   carries the head SHA, the workflow (or app) name, the check name,
+   the conclusion, the run URL, the run id, and the ordering fields
+   (`completed_at`, id), plus a completeness flag in the
+   `pulls_index.complete` shape: the listing is complete only when
+   every page was read inside the page bound. The enumeration
+   dedupes by (workflow/app, check name) with the latest entry per
+   key winning: the entry with the greatest `completed_at` wins,
+   breaking ties by the greater id, so page order never decides. A
+   passed rerun beside its older failed attempt under one key reads
+   green for that key, a still-red key reads red, and two workflows
+   emitting the same job name never collapse to one key. Red keys
+   drive filing (section 2) and green keys drive closes (section 4),
+   which is why the enumeration carries conclusions instead of
+   returning failed entries only: with a failed-only listing, "key
+   absent" cannot tell a renamed check from a green one, and under a
+   truncated listing it cannot tell "now green" from "page never
+   read". The GitHub adapter derives it from the same listing the
    gate already reads (section 3 explains the paging cost);
    everything else takes the plain data. No new API shape leaves the
    adapter, and the gate's reading stays the single verdict.
@@ -160,7 +168,11 @@ refused for non-loop-owned names, and never through `write`, which
 covers only `agent` and `status`. When the project configures the
 milestone by title, the adapter resolves the title to the provider
 number at filing time; that resolving read counts against the same
-pass budget (section 3). Nothing outside the adapters
+pass budget (section 3). When the configured title names no provider
+milestone, the file is skipped fail-closed and named in `--plan`:
+the section never files without the R5 milestone, and never files
+an unmilestoned ticket one implementer would lint-clean while
+another rejects. Nothing outside the adapters
 calls `gh` or knows issue URL shapes. Closing needs the same
 treatment: the protocol has no close method, so PROPOSED is one new
 method beside `file`, for example `close(repo, number)`, implemented
@@ -244,10 +256,20 @@ Options:
    rerun. A still-red head comments only on new evidence: a run id not
    yet recorded on the ticket; a repeated listing of the same run id
    comments nothing, so a head red all weekend never drowns the ticket.
-   When the head moves on, the section enumerates the repo's open
-   watcher markers from the pass-held listing and checks each open key
-   against the new head's enumeration: when the same (workflow/app,
-   check name) key is present and green on the new head, it comments
+   A close never depends on its evidence comment posting first: the
+   section closes whenever the key reads green and the ticket is open,
+   and comments only on a new run id, so a pass where the comment
+   posts but the close fails (rate limit, crash) retries the close on
+   the next pass without re-commenting. Closes need proof, so they
+   need a complete listing: when the enumeration hit the page bound
+   (`complete` false), the section still files and comments on the red
+   keys it saw but closes nothing that pass, the same fail-closed
+   shape as `pulls_index.complete`, so a truncated listing never reads
+   an unread page as "now green". When the head moves on, the section
+   enumerates the repo's open watcher markers from the pass-held
+   listing and checks each open key against the new head's
+   enumeration: when the same (workflow/app, check name) key is
+   present and green on the new head, it comments
    that the head moved past the failure and closes it as superseded,
    naming both SHAs. When the key has no entry on the new head (the
    check was renamed or removed), it comments that the check has no
@@ -293,13 +315,23 @@ Options:
 Decision: option 1. The registry already layers host and project
 values with checks, and the drive layer already resolves every key
 through it; an environment variable or a second table would be a
-second resolver for one fact.
+second resolver for one fact. The registry itself never refuses a
+repo-layer value, so the watcher's own resolver implements the
+`[[repo]]` refusal in the same shape as
+`backfill._reject_repo_layer`: it walks the driven project's
+`[[repo]]` entries, and either watcher key set with a REPO origin
+raises a usage error naming the entry and the key, so a value the
+per-project pass would silently ignore fails closed instead.
 
 Exit codes are unchanged: the watcher never sets an exit by itself.
 It only votes inside the existing pass decision. A filing or evidence
-comment counts as pass activity the same way a start does, toward the
-pass's existing 0; a pass where the watcher files or comments nothing
-exits exactly as the same tree with the watcher off. In particular an
+comment counts as pass activity only through the existing fallthrough
+to 0: the implementation never increments the launch `started` count
+and never appends a journal start row for watcher activity, so
+`blocked and started == 0` still exits 3 when launches are
+unreachable even as the watcher files, and a pass where the watcher
+files or comments nothing exits exactly as the same tree with the
+watcher off. In particular an
 opted-in idle pass over a green branch still exits 0, as today, not 1:
 green reads as nothing watched, never as work done. The watcher draws
 every read and write from the existing `drive.rest_max_calls`
@@ -312,11 +344,11 @@ meanings (2, 3, 4).
 
 ## 6. Decisions for the maintainer
 
-1. Detection granularity: enumerate failed check runs beside the
-   existing green verdict (section 1, option 1), keyed by
-   (workflow/app, check name) with greatest-`completed_at`
-   (tie-break greater id) winning, no change to
-   `branch_green_refusal`.
+1. Detection granularity: enumerate one conclusion-carrying entry
+   per check beside the existing green verdict (section 1,
+   option 1), keyed by (workflow/app, check name) with
+   greatest-`completed_at` (tie-break greater id) winning, plus a
+   completeness flag, no change to `branch_green_refusal`.
 2. Dedupe: bar-separated footer marker with
    `(repo, head SHA, workflow/app, check name)` plus file-or-comment
    through one new `Tracker` method
@@ -324,6 +356,7 @@ meanings (2, 3, 4).
    `int | None`, resolved in the adapter) with `close` beside it
    (section 2, option 1). At-most-once is scoped to one pass on one
    host; the cross-host duplicate race is accepted, not locked out.
+   An unknown milestone title skips fail-closed, named in `--plan`.
    Labels-variant repos only; board-variant repos are skipped.
 3. Ownership: a drive-pass section behind an opt-in setting, with a
    `--plan` preview, reusing gate pages then continuing under the
@@ -331,12 +364,16 @@ meanings (2, 3, 4).
    carryover, skipping repos whose sync was skipped or stale that
    pass (section 3, option 1).
 4. Flakes: comment the rerun evidence and close, keyed on the same
-   head; still-red comments only on new run ids; superseded close
+   head; still-red comments only on new run ids; the close stands
+   independent of the comment; closes need a complete listing and a
+   truncated listing closes nothing; superseded close
    when the head moves on, with the renamed-or-removed rule, each
    scan reading the pass-held listing (section 4, option 1).
 5. Settings and exits: `drive.*` keys (opt-in plus write cap) through
-   the settings registry; the watcher only votes inside the existing
-   pass decision and never sets an exit by itself, so exit codes are
+   the settings registry with the `[[repo]]` refusal in the
+   watcher's own resolver; the watcher only votes inside the
+   existing pass decision, never touches `started` or the journal
+   count, and never sets an exit by itself, so exit codes are
    unchanged (section 5).
 
 Each decision above names its options and its recommended pick, so
@@ -364,21 +401,25 @@ no real filing. A new `Tracker.file` (or equivalent) is the only new
 write path, and its tests prove at-most-once filing per key under a
 repeated listing.
 
-- T1: the pure core. The failed-check enumeration over canned
-  check-runs pages (including a red entry beside running entries
-  across page boundaries), the `(repo, head, workflow/app, check)`
-  key derivation with latest-entry-per-key wins by greatest
-  `completed_at` (tie-break greater id, never page order), and the
-  footer marker render and parse, pinned to the one shared
-  check-runs page-reader the gate and the watcher both use.
-  Acceptance: a red-beside-running page enumerates exactly the red
-  entries; a failed attempt beside its passed rerun under one key
-  reads green for that key in either page order (reversed-order canned
-  pages included); the same job name under two workflows keys
-  separately, so red beside green under one name still files for the
-  red workflow; a red-beside-green same-name case is covered; the
-  marker round-trips through render and parse, including a check name
-  with spaces and a slash.
+- T1: the pure core. The conclusion-carrying check enumeration over
+  canned check-runs pages (including a red entry beside running
+  entries across page boundaries), the
+  `(repo, head, workflow/app, check)` key derivation with
+  latest-entry-per-key wins by greatest `completed_at` (tie-break
+  greater id, never page order) keeping each key's conclusion, the
+  completeness flag (false when the page bound truncates the
+  listing), and the footer marker render and parse, pinned to the one
+  shared check-runs page-reader the gate and the watcher both use.
+  Acceptance: a red-beside-running page enumerates the red entries
+  with red conclusions and the running entries as not-yet-red; a
+  failed attempt beside its passed rerun under one key reads green
+  for that key in either page order (reversed-order canned pages
+  included); the same job name under two workflows keys separately,
+  so red beside green under one name still files for the red
+  workflow; a red-beside-green same-name case is covered; a listing
+  cut by the page bound reports `complete` false with the red keys
+  seen so far; the marker round-trips through render and parse,
+  including a check name with spaces and a slash.
 - T2: file-or-comment through the tracker seam. The new `Tracker`
   `file(repo, title, body, labels, milestone)` and `close` methods
   with the GitHub adapter implementations (labels variant only; a
@@ -388,32 +429,45 @@ repeated listing.
   beside the decision protocol), and the at-most-once rule under a
   repeated listing, scoped to one pass on one host. Filing-time
   labels carry the R5 type and `priority:high` labels, never routed
-  through `add_label`. Acceptance with fakes: first sighting files
-  one `priority:high` ticket with milestone and an R1-R6-clean body;
-  second sighting comments instead; no path reaches the network
-  except through the seams.
+  through `add_label`. An unknown milestone title skips the file
+  fail-closed and names it in `--plan`. Acceptance with fakes: first
+  sighting files one `priority:high` ticket with milestone and an
+  R1-R6-clean body; second sighting comments instead; an unknown
+  milestone title files nothing and names the skip; no path reaches
+  the network except through the seams.
 - T3: the drive-pass section with the opt-in setting and the
   `--plan` preview. `drive.*` keys through the settings registry
-  (opt-in default off, write cap mirroring `pulls_max_calls`), the
-  section reusing the pass's branch-health pages through T1's shared
-  page-reader then continuing under the same `drive.rest_max_calls`
-  budget, and the marker scan from the pass-held tracker listing with
-  no per-key tracker query. Plan lines name what would file or
-  comment. Acceptance: opted out changes nothing, including the exit;
-  opted in with a green head and nothing else to do exits exactly as
-  the same pass with the watcher off (0 today); opted in with fakes
-  files through T2's path with total check-run page reads bounded and
-  counted in the same budget, including the red-path continuation
-  pages; writes stop at the per-pass cap with the rest carried to the
-  next pass; a repo whose sync was skipped or stale that pass is
-  skipped by the section; `--plan` writes nothing.
+  (opt-in default off, write cap mirroring `pulls_max_calls`) with
+  the `[[repo]]` refusal in the watcher's own resolver, in the same
+  shape as `backfill._reject_repo_layer`, the section reusing the
+  pass's branch-health pages through T1's shared page-reader then
+  continuing under the same `drive.rest_max_calls` budget, and the
+  marker scan from the pass-held tracker listing with no per-key
+  tracker query. Watcher activity never touches the launch `started`
+  count or the journal. Plan lines name what would file or comment.
+  Acceptance: opted out changes nothing, including the exit; opted in
+  with a green head and nothing else to do exits exactly as the same
+  pass with the watcher off (0 today); a `[[repo]]` entry setting
+  either watcher key fails the pass with exit 4 naming the entry and
+  the key; opted in with fakes files through T2's path with total
+  check-run page reads bounded and counted in the same budget,
+  including the red-path continuation pages; writes stop at the
+  per-pass cap with the rest carried to the next pass; a repo whose
+  sync was skipped or stale that pass is skipped by the section;
+  launches unreachable with a filing in the same pass still exits 3
+  with `started` at 0; `--plan` writes nothing.
 - T4: the rerun story. Same-head green comments the passing run and
-  closes; newer-head green comments the supersede evidence and
+  closes, with the close independent of the comment (close whenever
+  the key reads green and the ticket is open; comment only on a new
+  run id); newer-head green comments the supersede evidence and
   closes, enumerating open markers from the pass-held listing, with
   the renamed-or-removed rule (no referent means
   superseded-unknown, never a claimed rerun); a still-red head
-  comments only on a new run id, never twice for one run. Acceptance:
+  comments only on a new run id, never twice for one run; a truncated
+  listing (`complete` false) closes nothing. Acceptance:
   each transition with fakes, a repeated listing of the same run id
   commenting nothing, the renamed-check case closing as
-  superseded-unknown, and no close without its evidence comment on
-  the ticket.
+  superseded-unknown, a truncated listing closing nothing even with
+  the key absent, a comment-success/close-failure pass retrying the
+  close next pass without re-commenting, and no close without its
+  evidence comment on the ticket.
