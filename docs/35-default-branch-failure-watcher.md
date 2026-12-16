@@ -26,7 +26,7 @@ everything else describes the tree as it stands. Stand-ins below use
 
 The five ticket questions map to sections: detection is section 1,
 the filing action is section 2, ownership is section 3, flakes are
-section 4, and the setting is section 5. Section 6 lists the decisions
+section 4, and the settings are section 5. Section 6 lists the decisions
 for the maintainer, section 7 the verbs and exit codes, and section 8
 the implementing tickets in order.
 
@@ -35,8 +35,8 @@ the implementing tickets in order.
 PROPOSED: the failing-job signal on the default-branch head
 (section 1), the file-or-comment action with its dedupe key
 (section 2), where the watcher runs and how a project opts in
-(section 3), the rerun story (section 4), and the one setting that
-carries it (section 5).
+(section 3), the rerun story (section 4), and the settings that
+carry it (section 5).
 
 Non-goals: changing what `default_branch_green` means or what the
 gate does with it (the refusal stands as is); a second branch-health
@@ -177,7 +177,7 @@ refused for non-loop-owned names, and never through `write`, which
 covers only `agent` and `status`. When the project configures
 `drive.watch_milestone` (section 5), the adapter resolves the title
 to the provider number at filing time; that resolving read counts
-against the same pass budget (section 3). When the key is empty or
+against the same pass budget (section 3). When the title is empty or
 names no provider milestone, the file is skipped fail-closed and
 named in `--plan`:
 the section never files without the R5 milestone, and never files
@@ -458,7 +458,8 @@ repeated listing.
   through `add_label`. An empty or unknown milestone title skips
   the file fail-closed and names it in `--plan`. Acceptance with
   fakes: first sighting files one `priority:high` ticket with
-  milestone and an R1-R6-clean body; second sighting comments instead;
+  milestone and an R1-R6-clean body; second sighting with a new run id
+  comments instead and same run id comments nothing;
   an empty milestone title and an unknown milestone title each file
   nothing and name the skip; no path reaches the network except
   through the seams.
@@ -499,7 +500,8 @@ repeated listing.
   `Tracker.comments` bodies, never twice for one run; a truncated
   listing (`complete` false) closes nothing. Acceptance:
   each transition with fakes, a repeated listing of the same run id
-  (already present in the `comments` bodies) commenting nothing, the
+  (already present in the body or `comments` bodies) commenting
+  nothing, the
   renamed-check case closing as superseded-unknown, a truncated
   listing closing nothing even with the key absent, a
   comment-success/close-failure pass retrying the close next pass
