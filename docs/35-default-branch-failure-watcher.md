@@ -82,7 +82,11 @@ Options:
    every page was read inside the page bound. The enumeration
    dedupes by (workflow/app, check name) with the latest entry per
    key winning: the entry with the greatest `completed_at` wins,
-   breaking ties by the greater id, so page order never decides. A
+   breaking ties by the greater id, so page order never decides.
+   A null `completed_at` (the provider leaves it null until the run
+   completes) sorts below any timestamp, and null against null breaks
+   by the greater id: a running entry never wins over a completed
+   entry under the same key. A
    passed rerun beside its older failed attempt under one key reads
    green for that key, a still-red key reads red, and two workflows
    emitting the same job name never collapse to one key. Red keys
@@ -137,8 +141,13 @@ Options:
    already holds, never a new query per key), comments only on new
    evidence (a run id not yet recorded on the ticket) when still
    failing, and files only when no open ticket carries the key. The
-   marker is one format in one place, beside the render helper, with
-   one render and one parse that T1 pins against spaced names.
+   listing carries bodies but no comments, so the recorded run ids
+   come from one `Tracker.comments` read per open watcher ticket per
+   pass (oldest first, counted in the shared budget in section 3):
+   an evidence comment carries its run id, and a run id already
+   present in the body or in those comment bodies comments nothing.
+   The marker is one format in one place, beside the render helper,
+   with one render and one parse that T1 pins against spaced names.
 2. Labels as the key. A label per failure does not scale: label
    names would carry SHAs and job names, polluting the shared label
    vocabulary and the board.
@@ -165,11 +174,12 @@ where `milestone` is `int | None`, the provider milestone number
 label plus `priority:high`), and `milestone` carries the R5
 milestone, so filing never goes through `add_label`, which stays
 refused for non-loop-owned names, and never through `write`, which
-covers only `agent` and `status`. When the project configures the
-milestone by title, the adapter resolves the title to the provider
-number at filing time; that resolving read counts against the same
-pass budget (section 3). When the configured title names no provider
-milestone, the file is skipped fail-closed and named in `--plan`:
+covers only `agent` and `status`. When the project configures
+`drive.watch_milestone` (section 5), the adapter resolves the title
+to the provider number at filing time; that resolving read counts
+against the same pass budget (section 3). When the key is empty or
+names no provider milestone, the file is skipped fail-closed and
+named in `--plan`:
 the section never files without the R5 milestone, and never files
 an unmilestoned ticket one implementer would lint-clean while
 another rejects. Nothing outside the adapters
@@ -208,9 +218,12 @@ Options:
    the continuation pages, and T3 bounds total pages per head instead
    of promising zero extra reads. The watcher reads the open-ticket
    markers only from the tracker listing the pass already holds
-   (never a new query per key), and spends reads, files and comments
-   under the pass's existing `drive.rest_max_calls` budget with no new
-   budget line for reads. Watcher writes are additionally capped per
+   (never a new query per key); the only per-ticket tracker reads are
+   the `Tracker.comments` calls from section 2 (at most one per open
+   watcher ticket per pass), and those reads plus the milestone
+   title-resolution reads, files and comments all spend under the
+   pass's existing `drive.rest_max_calls` budget with no new budget
+   line. Watcher writes are additionally capped per
    pass (PROPOSED setting in section 5, mirroring `pulls_max_calls`,
    with unfiled keys carried to the next pass), so a mass-red matrix
    head cannot spend the shared allowance and push later repos into
@@ -253,9 +266,10 @@ Options:
    head SHA with that (workflow/app, check name) key now green (a
    rerun passed on the same head), it comments the passing run link
    on the ticket and closes it as a flake-or-fixed, recording the
-   rerun. A still-red head comments only on new evidence: a run id not
-   yet recorded on the ticket; a repeated listing of the same run id
-   comments nothing, so a head red all weekend never drowns the ticket.
+   rerun. A still-red head comments only on new evidence: a run id
+   not yet recorded in the ticket body or its `Tracker.comments`
+   bodies (section 2); a repeated listing of the same run id comments
+   nothing, so a head red all weekend never drowns the ticket.
    A close never depends on its evidence comment posting first: the
    section closes whenever the key reads green and the ticket is open,
    and comments only on a new run id, so a pass where the comment
@@ -292,15 +306,20 @@ reads.
 
 ## 5. Where the settings live: one helper, exit codes unchanged
 
-PROPOSED: the opt-in lives in the existing settings registry beside
-the other `drive.*` keys (for example `drive.watch_red_branch`, a
-boolean defaulting to False), plus a per-pass write cap (for example
-`drive.watch_max_calls`, defaulting to a small bound, mirroring
-`pulls_max_calls`), each resolved through the one `settings` helper
-like every `drive.*` key, in the per-project class: the host config
-first, then the driven project's ops root, which wins, like the other
-per-project `drive.*` keys. A `[[repo]]` entry setting either key is a
-configuration error (exit 4), as with the `drive.backfill.*` keys.
+PROPOSED: the watcher adds three keys to the existing settings
+registry beside the other `drive.*` keys: the opt-in (for example
+`drive.watch_red_branch`, a boolean defaulting to False), a per-pass
+write cap (for example `drive.watch_max_calls`, defaulting to a small
+bound, mirroring `pulls_max_calls`), and the R5 milestone title (for
+example `drive.watch_milestone`, a string defaulting to empty, meaning
+unconfigured), each resolved through the one `settings` helper like
+every `drive.*` key, in the per-project class: the host config first,
+then the driven project's ops root, which wins, like the other
+per-project `drive.*` keys. A `[[repo]]` entry setting any of the
+three keys is a configuration error (exit 4), as with the
+`drive.backfill.*` keys. An empty `drive.watch_milestone` files
+nothing: the section skips the file fail-closed and names it in
+`--plan`, the same as an unknown title (section 2).
 One fact, one resolver, one place: a second resolver for the same fact
 is a bug. The exact key names are fixed in the implementing ticket
 and documented in `docs/configuration.md` (Drive settings layers plus
@@ -319,9 +338,9 @@ second resolver for one fact. The registry itself never refuses a
 repo-layer value, so the watcher's own resolver implements the
 `[[repo]]` refusal in the same shape as
 `backfill._reject_repo_layer`: it walks the driven project's
-`[[repo]]` entries, and either watcher key set with a REPO origin
-raises a usage error naming the entry and the key, so a value the
-per-project pass would silently ignore fails closed instead.
+`[[repo]]` entries, and any of the three watcher keys set with a REPO
+origin raises a usage error naming the entry and the key, so a value
+the per-project pass would silently ignore fails closed instead.
 
 Exit codes are unchanged: the watcher never sets an exit by itself.
 It only votes inside the existing pass decision. A filing or evidence
@@ -347,8 +366,9 @@ meanings (2, 3, 4).
 1. Detection granularity: enumerate one conclusion-carrying entry
    per check beside the existing green verdict (section 1,
    option 1), keyed by (workflow/app, check name) with
-   greatest-`completed_at` (tie-break greater id) winning, plus a
-   completeness flag, no change to `branch_green_refusal`.
+   greatest-`completed_at` (tie-break greater id, null below any
+   timestamp) winning, plus a completeness flag, no change to
+   `branch_green_refusal`.
 2. Dedupe: bar-separated footer marker with
    `(repo, head SHA, workflow/app, check name)` plus file-or-comment
    through one new `Tracker` method
@@ -356,22 +376,26 @@ meanings (2, 3, 4).
    `int | None`, resolved in the adapter) with `close` beside it
    (section 2, option 1). At-most-once is scoped to one pass on one
    host; the cross-host duplicate race is accepted, not locked out.
-   An unknown milestone title skips fail-closed, named in `--plan`.
-   Labels-variant repos only; board-variant repos are skipped.
+   An empty or unknown milestone title skips fail-closed, named in
+   `--plan`. Labels-variant repos only; board-variant repos are
+   skipped.
 3. Ownership: a drive-pass section behind an opt-in setting, with a
    `--plan` preview, reusing gate pages then continuing under the
-   same budget (total pages bounded), capped writes per pass with
+   same budget (total pages bounded), recorded run ids from
+   `Tracker.comments` (at most one read per open watcher ticket per
+   pass, counted in the same budget), capped writes per pass with
    carryover, skipping repos whose sync was skipped or stale that
    pass (section 3, option 1).
 4. Flakes: comment the rerun evidence and close, keyed on the same
-   head; still-red comments only on new run ids; the close stands
-   independent of the comment; closes need a complete listing and a
-   truncated listing closes nothing; superseded close
-   when the head moves on, with the renamed-or-removed rule, each
-   scan reading the pass-held listing (section 4, option 1).
-5. Settings and exits: `drive.*` keys (opt-in plus write cap) through
-   the settings registry with the `[[repo]]` refusal in the
-   watcher's own resolver; the watcher only votes inside the
+   head; still-red comments only on new run ids read from the body
+   and `Tracker.comments` bodies; the close stands independent of
+   the comment; closes need a complete listing and a truncated
+   listing closes nothing; superseded close when the head moves on,
+   with the renamed-or-removed rule, each scan reading the pass-held
+   listing (section 4, option 1).
+5. Settings and exits: `drive.*` keys (opt-in, write cap, plus
+   milestone title) through the settings registry with the `[[repo]]`
+   refusal in the watcher's own resolver; the watcher only votes inside the
    existing pass decision, never touches `started` or the journal
    count, and never sets an exit by itself, so exit codes are
    unchanged (section 5).
@@ -406,14 +430,16 @@ repeated listing.
   entries across page boundaries), the
   `(repo, head, workflow/app, check)` key derivation with
   latest-entry-per-key wins by greatest `completed_at` (tie-break
-  greater id, never page order) keeping each key's conclusion, the
-  completeness flag (false when the page bound truncates the
-  listing), and the footer marker render and parse, pinned to the one
-  shared check-runs page-reader the gate and the watcher both use.
-  Acceptance: a red-beside-running page enumerates the red entries
-  with red conclusions and the running entries as not-yet-red; a
-  failed attempt beside its passed rerun under one key reads green
-  for that key in either page order (reversed-order canned pages
+  greater id, never page order; null sorts below any timestamp) keeping
+  each key's conclusion, the completeness flag (false when the page
+  bound truncates the listing), and the footer marker render and parse,
+  pinned to the one shared check-runs page-reader the gate and the
+  watcher both use. Acceptance: a red-beside-running page enumerates
+  the red entries with red conclusions and the running entries as
+  not-yet-red; a failed attempt (timestamped) beside its in-flight
+  rerun (null `completed_at`) under one key still reads red for that
+  key; a failed attempt beside its passed rerun under one key reads
+  green for that key in either page order (reversed-order canned pages
   included); the same job name under two workflows keys separately,
   so red beside green under one name still files for the red
   workflow; a red-beside-green same-name case is covered; a listing
@@ -429,29 +455,35 @@ repeated listing.
   beside the decision protocol), and the at-most-once rule under a
   repeated listing, scoped to one pass on one host. Filing-time
   labels carry the R5 type and `priority:high` labels, never routed
-  through `add_label`. An unknown milestone title skips the file
-  fail-closed and names it in `--plan`. Acceptance with fakes: first
-  sighting files one `priority:high` ticket with milestone and an
-  R1-R6-clean body; second sighting comments instead; an unknown
-  milestone title files nothing and names the skip; no path reaches
-  the network except through the seams.
+  through `add_label`. An empty or unknown milestone title skips
+  the file fail-closed and names it in `--plan`. Acceptance with
+  fakes: first sighting files one `priority:high` ticket with
+  milestone and an R1-R6-clean body; second sighting comments instead;
+  an empty milestone title and an unknown milestone title each file
+  nothing and name the skip; no path reaches the network except
+  through the seams.
 - T3: the drive-pass section with the opt-in setting and the
-  `--plan` preview. `drive.*` keys through the settings registry
-  (opt-in default off, write cap mirroring `pulls_max_calls`) with
-  the `[[repo]]` refusal in the watcher's own resolver, in the same
-  shape as `backfill._reject_repo_layer`, the section reusing the
-  pass's branch-health pages through T1's shared page-reader then
-  continuing under the same `drive.rest_max_calls` budget, and the
-  marker scan from the pass-held tracker listing with no per-key
-  tracker query. Watcher activity never touches the launch `started`
-  count or the journal. Plan lines name what would file or comment.
-  Acceptance: opted out changes nothing, including the exit; opted in
-  with a green head and nothing else to do exits exactly as the same
-  pass with the watcher off (0 today); a `[[repo]]` entry setting
-  either watcher key fails the pass with exit 4 naming the entry and
-  the key; opted in with fakes files through T2's path with total
-  check-run page reads bounded and counted in the same budget,
-  including the red-path continuation pages; writes stop at the
+  `--plan` preview. Three `drive.*` keys through the settings registry
+  (opt-in default off, write cap mirroring `pulls_max_calls`,
+  milestone title defaulting to empty) with the `[[repo]]` refusal in
+  the watcher's own resolver, in the same shape as
+  `backfill._reject_repo_layer`, the section reusing the pass's
+  branch-health pages through T1's shared page-reader then continuing
+  under the same `drive.rest_max_calls` budget, the marker scan from
+  the pass-held tracker listing with no per-key tracker query, and
+  recorded run ids from `Tracker.comments` (at most one read per open
+  watcher ticket per pass, counted in the same budget). Watcher
+  activity never touches the launch `started` count or the journal.
+  Plan lines name what would file or comment. Acceptance: opted out
+  changes nothing, including the exit; opted in with a green head and
+  nothing else to do exits exactly as the same pass with the watcher
+  off (0 today); a `[[repo]]` entry setting any of the three watcher
+  keys fails the pass with exit 4 naming the entry and the key;
+  milestone title resolution reads the `drive.watch_milestone` key
+  through the registry with an empty default filing nothing; opted in
+  with fakes files through T2's path with total check-run page reads
+  bounded and counted in the same budget, including the red-path
+  continuation pages and the `comments` reads; writes stop at the
   per-pass cap with the rest carried to the next pass; a repo whose
   sync was skipped or stale that pass is skipped by the section;
   launches unreachable with a filing in the same pass still exits 3
@@ -463,11 +495,13 @@ repeated listing.
   closes, enumerating open markers from the pass-held listing, with
   the renamed-or-removed rule (no referent means
   superseded-unknown, never a claimed rerun); a still-red head
-  comments only on a new run id, never twice for one run; a truncated
+  comments only on a new run id read from the body and
+  `Tracker.comments` bodies, never twice for one run; a truncated
   listing (`complete` false) closes nothing. Acceptance:
   each transition with fakes, a repeated listing of the same run id
-  commenting nothing, the renamed-check case closing as
-  superseded-unknown, a truncated listing closing nothing even with
-  the key absent, a comment-success/close-failure pass retrying the
-  close next pass without re-commenting, and no close without its
-  evidence comment on the ticket.
+  (already present in the `comments` bodies) commenting nothing, the
+  renamed-check case closing as superseded-unknown, a truncated
+  listing closing nothing even with the key absent, a
+  comment-success/close-failure pass retrying the close next pass
+  without re-commenting, and no close without its evidence comment on
+  the ticket.
