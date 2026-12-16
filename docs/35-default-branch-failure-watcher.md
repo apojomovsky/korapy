@@ -76,10 +76,12 @@ Options:
    `default_branch_green`, for example
    `failed_branch_checks(repo) -> tuple[FailedCheck, ...]`, where each
    item carries the head SHA, the check name, the conclusion and the
-   run URL. The GitHub adapter derives it from the same pages the
-   gate already reads; everything else takes the plain data. No new
-   API shape leaves the adapter, and the gate's reading stays the
-   single verdict.
+   run URL. The enumeration dedupes by check name with the latest
+   entry per name winning, so a passed rerun beside its older failed
+   attempt under one name reads green for that name. The GitHub
+   adapter derives it from the same pages the gate already reads;
+   everything else takes the plain data. No new API shape leaves the
+   adapter, and the gate's reading stays the single verdict.
 2. Read workflow runs plus their jobs. Richer (per-step detail,
    rerun-of semantics, attempt numbers) but a second listing behind
    the forge with its own paging, its own rate cost, and provider
@@ -130,10 +132,11 @@ Options:
 Decision: option 1. The body the watcher files obeys the ticketing
 rules (`docs/ticketing.md`) like any hand-filed ticket: it calls the
 person the maintainer (R6), carries acceptance criteria (R4), names a
-`priority:high` label with a milestone so it is pickable (R5), links
+`bug` or `enhancement` type label plus a `priority:high` label with a
+milestone so it is pickable (R5), links
 the run with a plain URL rather than a bare `#N` (R2), and states no
 fake dependency (R3). The lint row (`ticket lint`) covers these bodies
-unchanged. Filing goes through the tracker, never around it: the
+unchanged, and T2 requires a clean R1-R6 lint on the filed body. Filing goes through the tracker, never around it: the
 `Tracker` protocol has no create method today, so PROPOSED is one new
 method, for example `file(repo, title, body, labels) -> number`,
 implemented once in the GitHub adapter (the only place that knows
@@ -150,11 +153,12 @@ ticket.
 A filing pass never files twice for one key even when the listing
 repeats it: the check-then-file runs under the pass's single-instance
 lock (section 3), and the marker scan plus file is one serialized
-critical section per key. That guarantee is scoped to one pass on one
-host: two hosts driving the same repository could race, and the
-design accepts that race (the marker scan makes the window one
+critical section per key. That at-most-once guarantee is scoped to one
+pass on one host: two hosts driving the same repository could race,
+and the design accepts that race (the marker scan makes the window one
 duplicate at most, and the second ticket reads as a duplicate of the
-first) rather than adding cross-host locking.
+first) rather than adding cross-host locking, so the ticket's "never
+a second ticket" reads per host, not across hosts.
 
 ## 3. Ownership: part of the drive pass, opt in per project
 
@@ -165,10 +169,14 @@ Options:
    read, one combined-status read and the check-runs pages per driven
    repository per pass, plus the single-instance lock and the per-pass
    GitHub budget the pacing layer accounts. The watcher reuses those
-   reads instead of paying them twice and inherits the lock, the
-   pacing and the `--plan` surface for free. A project opts in
-   through the setting (section 5); opted out, the pass behaves as
-   today.
+   same pages through one shared page-reader defined in T1 (no
+   re-paging of the check-runs listing), reads the open-ticket markers
+   only from the tracker listing the pass already holds (never a new
+   query per key), and spends both under the pass's existing
+   `drive.rest_max_calls` budget with no new budget line. It inherits
+   the lock, the pacing and the `--plan` surface for free. A project
+   opts in through the setting (section 5); opted out, the pass
+   behaves as today.
 2. A separate timer and verb. Its own schedule and lock, its own
    budget lines, and a second reader of the same head: two resolvers
    for one fact, which the repository's rules call a bug even when
@@ -218,11 +226,15 @@ reads.
 PROPOSED: the opt-in lives in the existing settings registry beside
 the other `drive.*` keys (for example `drive.watch_red_branch`, a
 boolean defaulting to False), resolved through the one `settings`
-helper like every `drive.*` key, layered host config then project ops
-file like the rest of the drive layer. One key, one resolver, one
+helper like every `drive.*` key, in the per-project class: the host
+config first, then the driven project's ops root, which wins, like
+the other per-project `drive.*` keys. A `[[repo]]` entry setting this
+key is a configuration error (exit 4), as with the `drive.backfill.*`
+keys. One key, one resolver, one
 place: a second resolver for the same fact is a bug. The exact key
 name is fixed in the implementing ticket and documented in
-`docs/configuration.md` in the same PR, per the docs-freshness rule.
+`docs/configuration.md` (Drive settings layers plus the settings
+table) in the same PR, per the docs-freshness rule.
 
 Options:
 
@@ -250,7 +262,8 @@ a green branch reads as nothing to do, never as work done.
    `branch_green_refusal`.
 2. Dedupe: footer marker with `(repo, head SHA, check name)` plus
    file-or-comment through one new `Tracker` method (section 2,
-   option 1).
+   option 1). At-most-once is scoped to one pass on one host; the
+   cross-host duplicate race is accepted, not locked out.
 3. Ownership: a drive-pass section behind an opt-in setting, with a
    `--plan` preview (section 3, option 1).
 4. Flakes: comment the rerun evidence and close, keyed on the same
@@ -284,10 +297,13 @@ repeated listing.
 
 - T1: the pure core. The failed-check enumeration over canned
   check-runs pages (including a red entry beside running entries
-  across page boundaries), the `(repo, head, check)` key derivation,
-  and the footer marker render and parse. Acceptance: a red-beside-
-  running page enumerates exactly the red entries; the marker
-  round-trips through render and parse.
+  across page boundaries), the `(repo, head, check)` key derivation
+  with latest-entry-per-name wins, and the footer marker render and
+  parse, pinned to the one shared check-runs page-reader the gate and
+  the watcher both use. Acceptance: a red-beside-running page
+  enumerates exactly the red entries; a failed attempt beside its
+  passed rerun under one check name reads green for that name; the
+  marker round-trips through render and parse.
 - T2: file-or-comment through the tracker seam. The new `Tracker`
   `file` and `close` methods with the GitHub adapter implementations,
   the open-ticket marker scan, the widened `comment` contract (the
@@ -299,10 +315,13 @@ repeated listing.
   the network except through the seams.
 - T3: the drive-pass section with the opt-in setting and the
   `--plan` preview. One `drive.*` key through the settings registry
-  (default off), the section reusing the pass's branch-health reads,
-  plan lines naming what would file or comment. Acceptance: opted
-  out changes nothing; opted in with fakes files through T2's path;
-  `--plan` writes nothing.
+  (default off), the section reusing the pass's branch-health reads
+  through T1's shared page-reader and the marker scan from the
+  pass-held tracker listing, both under the existing
+  `drive.rest_max_calls` budget. Plan lines name what would file or
+  comment. Acceptance: opted out changes nothing; opted in with fakes
+  files through T2's path with no extra page reads and no per-key
+  tracker query; `--plan` writes nothing.
 - T4: the rerun story. Same-head green comments the passing run and
   closes; newer-head green comments the supersede evidence and
   closes; a still-red head comments fresh evidence once. Acceptance:
