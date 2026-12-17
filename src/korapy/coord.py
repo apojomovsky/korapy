@@ -32,6 +32,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Mapping
 
 from korapy import paths, tracker
 from korapy.runtimes import muse as muse_adapter
@@ -68,6 +69,10 @@ class StaleLeaseError(Exception):
 
 class UsageError(Exception):
     """Missing flag or bad value (maps to exit 4 at the CLI)."""
+
+
+class SnapshotError(Exception):
+    """The brief's snapshot or PR reader returned a wrong-shaped value."""
 
 
 PROJECT_ENV = "KORAPY_PROJECT"
@@ -742,6 +747,93 @@ def is_human_pr(pr):
     return bool(names & set(HUMAN_PR_LABELS))
 
 
+#: The terminal ticket stage: rows past it are still on the board.
+#: `tickets` owns the stage vocabulary; this names only the one stage
+#: the brief excludes, so a renamed stage reads unknown below.
+_MERGED_STAGE = "merged"
+
+#: Snapshot attention lists flattened into the brief, with the brief kind.
+#: The attention panel owns the rows; this only tags the kind the text
+#: renderer prints. Held and doctor rows stay in the snapshot panel:
+#: their shapes carry no brief question line.
+_ATTENTION_KINDS = (
+    ("needs_decision", "question"),
+    ("ready_to_merge", "held-merge"),
+    ("research", "research"),
+)
+
+
+def _is_int(value):
+    """Whether `value` is a real int, never a bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def fleet_from_snapshot(snapshot):
+    """Fleet counts from the snapshot document, unknown as None (pure).
+
+    The one reader behind `brief`: `units_active` is the fleet
+    header's live count, `board_open` counts the ticket rows past the
+    merged stage, and `prs_open` counts the ones carrying an open
+    pull. A missing or unreadable section reads None, never a silent
+    zero; a non-mapping snapshot fails closed, so a renamed key errors
+    instead of reading an idle fleet.
+    """
+    if not isinstance(snapshot, Mapping):
+        raise SnapshotError(f"snapshot reader returned {type(snapshot).__name__}, not a mapping")
+    units_active = None
+    header = snapshot.get("fleet_header")
+    if isinstance(header, Mapping) and _is_int(header.get("agents_live")):
+        units_active = header.get("agents_live")
+    rows = snapshot.get("tickets")
+    if not isinstance(rows, list):
+        return {"board_open": None, "prs_open": None, "units_active": units_active}
+    board_open = 0
+    prs_open = 0
+    for row in rows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("stage"), str):
+            return {"board_open": None, "prs_open": None, "units_active": units_active}
+        if row.get("stage") == _MERGED_STAGE:
+            continue
+        board_open += 1
+        pull = row.get("pull")
+        if pull is not None:
+            if not _is_int(pull):
+                return {
+                    "board_open": None,
+                    "prs_open": None,
+                    "units_active": units_active,
+                }
+            prs_open += 1
+    return {"board_open": board_open, "prs_open": prs_open, "units_active": units_active}
+
+
+def attention_from_snapshot(snapshot):
+    """Attention items from the snapshot panel, None when unreadable (pure).
+
+    The one reader behind `brief`: the panel's ready lists flattened
+    with their kinds. An unknown or error panel, a missing key, or a
+    malformed list reads None, never a reassuring empty list; a
+    non-mapping snapshot fails closed like the fleet reader.
+    """
+    if not isinstance(snapshot, Mapping):
+        raise SnapshotError(f"snapshot reader returned {type(snapshot).__name__}, not a mapping")
+    panel = snapshot.get("attention")
+    if not isinstance(panel, Mapping) or panel.get("state") != "ready":
+        return None
+    items = []
+    for key, kind in _ATTENTION_KINDS:
+        rows = panel.get(key)
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not isinstance(row, Mapping):
+                return None
+            item = dict(row)
+            item["kind"] = kind
+            items.append(item)
+    return items
+
+
 def brief(
     root=None,
     now=None,
@@ -752,12 +844,30 @@ def brief(
     rules_path=RULES_PATH,
     events_fn=None,
 ):
-    """Everything a fresh coordinator needs; makes no write."""
+    """Everything a fresh coordinator needs; makes no write.
+
+    `snapshot_fn` returns the host snapshot document (`snapshot.build`);
+    the fleet counts and attention items are derived from its real
+    keys through `fleet_from_snapshot` and `attention_from_snapshot`,
+    so a missing section reads unknown instead of zero. `prs_fn`
+    returns the forge PRs (None when no project supplies a reader);
+    only PRs waiting on the maintainer are kept. Either reader
+    returning a wrong-shaped value raises `SnapshotError`.
+    """
     lease = describe(root=root, now=now, proc=proc)
     with _journal_locked(exclusive=False, root=root):
         entries = _read_entries(root)
     snapshot = snapshot_fn() if snapshot_fn is not None else {}
-    prs = prs_fn() if prs_fn is not None else []
+    fleet = fleet_from_snapshot(snapshot)
+    attention = attention_from_snapshot(snapshot)
+    prs = prs_fn() if prs_fn is not None else None
+    if prs is not None:
+        if not isinstance(prs, list):
+            raise SnapshotError(f"prs reader returned {type(prs).__name__}, not a list")
+        for pr in prs:
+            if not isinstance(pr, Mapping):
+                raise SnapshotError(f"prs reader returned {type(pr).__name__}, not a mapping")
+        prs = [p for p in prs if is_human_pr(p)]
     if events_fn is not None:
         events = events_fn()
     else:
@@ -772,9 +882,9 @@ def brief(
         "handoff": newest_handoff(entries),
         "followups": open_followups(entries),
         "entries": entries[-entries_n:] if entries_n > 0 else [],
-        "attention": snapshot.get("attention", []),
-        "fleet": snapshot.get("fleet", {}),
-        "human_prs": [p for p in prs if is_human_pr(p)],
+        "attention": attention,
+        "fleet": fleet,
+        "human_prs": prs,
         "events": events or [],
         "rules_path": rules_path,
     }
@@ -810,10 +920,20 @@ def render_brief_text(data):
     lines.append(f"entries (last {len(entries)}):")
     for entry in entries:
         lines.append(f"- [{entry.get('at')}] {entry.get('kind')}: {entry.get('text')}")
-    for item in data.get("attention") or []:
-        first = item.get("question") or item.get("reason") or item.get("title") or ""
-        first = first.splitlines()[0][:100] if first else ""
-        lines.append(f"! {item.get('kind')} {item.get('ref')}: {first}")
+    attention = data.get("attention")
+    if attention is None:
+        lines.append("attention: unknown (no reading)")
+    else:
+        for item in attention:
+            first = (
+                item.get("question")
+                or item.get("reason")
+                or item.get("findings")
+                or item.get("title")
+                or ""
+            )
+            first = first.splitlines()[0][:100] if first else ""
+            lines.append(f"! {item.get('kind')} {item.get('ref')}: {first}")
     events = data.get("events") or []
     if not events:
         lines.append("events: none waiting")
@@ -824,13 +944,19 @@ def render_brief_text(data):
             first = first[0][:100] if first and first[0] else ""
             lines.append(f"- {event.get('id')} {event.get('kind')} {event.get('ref')}: {first}")
     fleet = data.get("fleet") or {}
+
+    def _count(value):
+        return str(value) if _is_int(value) else "unknown"
+
     lines.append(
-        f"fleet: board_open={fleet.get('board_open', 0)} "
-        f"prs_open={fleet.get('prs_open', 0)} "
-        f"units_active={fleet.get('units_active', 0)}"
+        f"fleet: board_open={_count(fleet.get('board_open'))} "
+        f"prs_open={_count(fleet.get('prs_open'))} "
+        f"units_active={_count(fleet.get('units_active'))}"
     )
-    prs = data.get("human_prs") or []
-    if not prs:
+    prs = data.get("human_prs")
+    if prs is None:
+        lines.append("maintainer PRs: unknown (no reader)")
+    elif not prs:
         lines.append("maintainer PRs: none waiting")
     else:
         lines.append("maintainer PRs:")

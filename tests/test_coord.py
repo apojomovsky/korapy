@@ -19,6 +19,7 @@ from contextlib import redirect_stderr, redirect_stdout
 
 from korapy import cli
 from korapy import coord
+from korapy import coordcli
 from korapy import tracker
 
 T0 = datetime.datetime(2026, 10, 14, tzinfo=datetime.timezone.utc)
@@ -373,6 +374,10 @@ class _ProjectCase(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("KORAPY_PROJECT", None)
+        for name, fake in (("_coord_snapshot", lambda: {}), ("_coord_human_prs", lambda: [])):
+            patcher = mock.patch.object(coordcli, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def _run(self, argv):
         out, err = io.StringIO(), io.StringIO()
