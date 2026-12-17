@@ -348,7 +348,7 @@ class JournalCliTest(unittest.TestCase):
 
 
 class BriefFromRealSnapshotTest(unittest.TestCase):
-    """Ticket 2263: the brief derives fleet counts from the real snapshot."""
+    """The brief derives fleet counts from the real snapshot document."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
