@@ -913,6 +913,27 @@ class GithubTracker:
             created.append(wanted.name)
         return iface.LabelReport(tuple(created), tuple(kept), tuple(refused))
 
+    def close(self, repo: str, number: int) -> None:
+        """Close one open issue through the issues endpoint.
+
+        Closing an already-closed issue succeeds, so a retry converges
+        instead of failing on its own earlier write. A failed call
+        raises ``TrackerError`` through ``_write_error``.
+        """
+        try:
+            self._run(
+                [
+                    "api",
+                    "--method",
+                    "PATCH",
+                    f"repos/{repo}/issues/{number}",
+                    "-f",
+                    "state=closed",
+                ]
+            )
+        except Exception as err:
+            raise self._write_error(err) from err
+
     def write(self, repo: str, number: int, field: str, value: str) -> None:
         """Set one korapy-owned field through the issues-labels endpoint.
 

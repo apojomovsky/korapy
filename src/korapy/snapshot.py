@@ -1889,7 +1889,10 @@ def collect_kwargs() -> dict:
     except Exception as exc:  # noqa: BLE001 - without names the lanes show counts only
         projects_view = exc
     try:
-        needsyou_view = needsyou.gather()
+        needsyou_view = needsyou.gather(
+            now=now,
+            answered_max_age_s=resolved["drive.answered_max_age_s"],
+        )
     except Exception as exc:  # noqa: BLE001 - one broken reader must not break the rest
         needsyou_view = exc
     return {
