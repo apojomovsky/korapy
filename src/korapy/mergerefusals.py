@@ -10,7 +10,11 @@ no evaluation refreshes for `EXPIRE_WINDOWS` windows is dead (a
 hand-close while stuck, a deleted branch): the list and write paths
 both let it go, so a PR the merge path no longer visits never pages
 forever. The snapshot attention band names refusals older than
-`merge.refusal_max_age_s`.
+`merge.refusal_max_age_s`. Expiry by `EXPIRE_WINDOWS` is the accepted
+reading of clear-on-close for hand-closed PRs: the loop learns of a
+close only through the next evaluation, so the dead record ages out
+instead of clearing at once. Rendering stale refusals in the TUI is
+tracked in #2312; the snapshot band is the surface until then.
 
 Kept apart from `merge.py` so the snapshot read path stays light:
 recording needs only the state dir, never the merge gate's seams.
