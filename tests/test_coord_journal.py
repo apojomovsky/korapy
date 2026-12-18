@@ -446,6 +446,74 @@ class BriefFromRealSnapshotTest(unittest.TestCase):
                 )
                 self.assertIn("board_open=unknown", coord.render_brief_text(data))
 
+    def test_non_mapping_fleet_header_reads_units_unknown(self):
+        base = real_snapshot_doc()
+        for header in ("bogus", ["live"], 7):
+            with self.subTest(header=header):
+                doc = dict(base)
+                doc["fleet_header"] = header
+                data = coord.brief(
+                    root=self.root, now=T0, snapshot_fn=lambda doc=doc: doc, prs_fn=fake_prs
+                )
+                self.assertEqual(
+                    data["fleet"],
+                    {"board_open": 2, "prs_open": 1, "units_active": None},
+                )
+                self.assertIn("units_active=unknown", coord.render_brief_text(data))
+
+    def test_non_int_agents_live_reads_units_unknown(self):
+        base = real_snapshot_doc()
+        for live in (True, "1", 1.5, None):
+            with self.subTest(agents_live=live):
+                doc = dict(base)
+                doc["fleet_header"] = dict(base["fleet_header"], agents_live=live)
+                data = coord.brief(
+                    root=self.root, now=T0, snapshot_fn=lambda doc=doc: doc, prs_fn=fake_prs
+                )
+                self.assertEqual(
+                    data["fleet"],
+                    {"board_open": 2, "prs_open": 1, "units_active": None},
+                )
+                self.assertIn("units_active=unknown", coord.render_brief_text(data))
+
+    def test_negative_agents_live_reads_as_is(self):
+        """`_is_int` accepts negatives, so -1 prints as a confident count."""
+        base = real_snapshot_doc()
+        doc = dict(base)
+        doc["fleet_header"] = dict(base["fleet_header"], agents_live=-1)
+        data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: doc, prs_fn=fake_prs)
+        self.assertEqual(data["fleet"]["units_active"], -1)
+        self.assertIn("units_active=-1", coord.render_brief_text(data))
+
+    def test_non_mapping_ticket_row_reads_fleet_unknown(self):
+        base = real_snapshot_doc()
+        doc = dict(base)
+        doc["tickets"] = ["bogus"] + base["tickets"][1:]
+        data = coord.brief(root=self.root, now=T0, snapshot_fn=lambda: doc, prs_fn=fake_prs)
+        self.assertEqual(
+            data["fleet"],
+            {"board_open": None, "prs_open": None, "units_active": 1},
+        )
+        self.assertIn("board_open=unknown", coord.render_brief_text(data))
+
+    def test_non_mapping_attention_panel_reads_unknown(self):
+        base = real_snapshot_doc()
+        for panel in ("bogus", ["app#7"]):
+            with self.subTest(panel=panel):
+                doc = dict(base)
+                doc["attention"] = panel
+                data = coord.brief(
+                    root=self.root, now=T0, snapshot_fn=lambda doc=doc: doc, prs_fn=fake_prs
+                )
+                self.assertIsNone(data["attention"])
+                self.assertIn("attention: unknown", coord.render_brief_text(data))
+
+    def test_non_mapping_snapshot_readers_fail_closed(self):
+        for reader in (coord.fleet_from_snapshot, coord.attention_from_snapshot):
+            with self.subTest(reader=reader.__name__):
+                with self.assertRaises(coord.SnapshotError):
+                    reader([])
+
     def test_unready_attention_panel_reads_unknown(self):
         base = real_snapshot_doc()
         panels = [
