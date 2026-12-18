@@ -1289,6 +1289,14 @@ mod tests {
             copy_failed_line(TMUX_DID_NOT_ANSWER),
             COPY_TOO_LARGE.to_string(),
             COPY_UNSAFE.to_string(),
+            crate::statusbar::waiting_status(7),
+            "mouse off".to_string(),
+            "quota ok".to_string(),
+            "quota provider-a low 88% github 59/60".to_string(),
+            "disk state 95% full".to_string(),
+            format!("last pass {} ago, started 2", compact_age(3)),
+            "Loop paused".to_string(),
+            "Loop frozen".to_string(),
         ];
         for line in lines {
             for banned in BANNED {

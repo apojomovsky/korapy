@@ -168,9 +168,10 @@ fn loop_segment(snapshot: &crate::model::Snapshot) -> Option<Segment> {
 /// neither, the segment is omitted.
 fn quota_github_segment(snapshot: &crate::model::Snapshot) -> Option<Segment> {
     let mut quota_part: Option<String> = None;
+    let mut quota_error = false;
     if let Some(crate::model::Section::Data(quota)) = snapshot.quota.as_ref() {
         if !quota.providers.is_empty() {
-            let mut worst: Option<(u8, String)> = None;
+            let mut worst: Option<(u8, String, bool)> = None;
             for (name, provider) in &quota.providers {
                 let state = provider.state.as_deref().unwrap_or("");
                 let severity = match state {
@@ -198,13 +199,16 @@ fn quota_github_segment(snapshot: &crate::model::Snapshot) -> Option<Segment> {
                 if text.is_empty() {
                     continue;
                 }
-                if worst.as_ref().is_none_or(|(held, _)| severity > *held) {
-                    worst = Some((severity, text));
+                if worst.as_ref().is_none_or(|(held, _, _)| severity > *held) {
+                    worst = Some((severity, text, severity == 2));
                 }
             }
-            quota_part = match worst {
-                Some((_, text)) => Some(text),
-                None => Some("quota ok".to_string()),
+            match worst {
+                Some((_, text, error)) => {
+                    quota_part = Some(text);
+                    quota_error = error;
+                }
+                None => quota_part = Some("quota ok".to_string()),
             };
         }
     }
@@ -227,13 +231,13 @@ fn quota_github_segment(snapshot: &crate::model::Snapshot) -> Option<Segment> {
         (Some(quota), Some(github)) => Some(Segment {
             keep: 2,
             pinned: false,
-            error: quota.contains("exhausted"),
+            error: quota_error,
             text: format!("{quota} {github}"),
         }),
         (Some(quota), None) => Some(Segment {
             keep: 2,
             pinned: false,
-            error: quota.contains("exhausted"),
+            error: quota_error,
             text: quota,
         }),
         (None, Some(github)) => Some(Segment {
@@ -350,8 +354,9 @@ fn mouse_segment() -> Option<Segment> {
 }
 
 /// The status segments in keep-priority order. The default-branch
-/// state has no snapshot field yet, so it is omitted here; a server
-/// field will add it back without changing the priorities.
+/// state has no snapshot field yet (the `projects` section carries
+/// only mode and name), so it is omitted here; a server field will
+/// add it back without changing the priorities.
 pub fn status_segments(app: &App) -> Vec<Segment> {
     let mut segments = Vec::new();
     if let Some(segment) = feed_segment(app) {
@@ -463,69 +468,6 @@ pub fn prefixed_hint_line(
     (line, spans)
 }
 
-/// The key-bar line: the prompt while one is open, else the hint
-/// bar with the short poll-error prefix, fitted to the width.
-/// Hint generation stays in the key table; this only prefixes and
-/// swaps in the prompt.
-pub fn key_bar_line(app: &App, hint: &str, width: u16) -> (String, Vec<ToneSpan>) {
-    use crate::theme::Tone;
-    if let Some(prompt) = app.prompt_line() {
-        let ascii = crate::theme::resolve_ascii(app.ascii, app.ascii, app.auto_ascii);
-        let line = if crate::table::display_width(&prompt) > width as usize {
-            crate::render::truncate_line(&prompt, width, ascii)
-        } else {
-            prompt
-        };
-        let mut spans = Vec::new();
-        if let Some(span) = ToneSpan::of(0, crate::table::display_width(&line), Tone::Text) {
-            spans.push(span);
-        }
-        return (line, spans);
-    }
-    let hint = hint.trim();
-    let Some(prefix) = short_error(app) else {
-        let line = hint.to_string();
-        let ascii = crate::theme::resolve_ascii(app.ascii, app.ascii, app.auto_ascii);
-        let line = if crate::table::display_width(&line) > width as usize {
-            crate::render::truncate_line(&line, width, ascii)
-        } else {
-            line
-        };
-        let mut spans = Vec::new();
-        if let Some(span) = ToneSpan::of(0, crate::table::display_width(&line), Tone::Text) {
-            spans.push(span);
-        }
-        return (line, spans);
-    };
-    let prefix = prefix.trim();
-    if prefix.is_empty() {
-        return (hint.to_string(), Vec::new());
-    }
-    let line = if hint.is_empty() {
-        prefix.to_string()
-    } else {
-        format!("{prefix} | {hint}")
-    };
-    let ascii = crate::theme::resolve_ascii(app.ascii, app.ascii, app.auto_ascii);
-    let line = if crate::table::display_width(&line) > width as usize {
-        crate::render::truncate_line(&line, width, ascii)
-    } else {
-        line
-    };
-    let mut spans = Vec::new();
-    if let Some(span) = ToneSpan::of(0, crate::table::display_width(prefix), Tone::Err) {
-        spans.push(span);
-    }
-    if let Some(span) = ToneSpan::of(
-        crate::table::display_width(prefix),
-        crate::table::display_width(&line),
-        Tone::Text,
-    ) {
-        spans.push(span);
-    }
-    (line, spans)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,7 +534,13 @@ mod tests {
             detail: "exit 1".to_string(),
             age_s: 40,
         });
-        let (line, _) = key_bar_line(&app, "q quit  ? help", 80);
+        // The expected frame goes through the production path:
+        // the prompt while one reads, else the prefixed hint bar.
+        let prompt = app.prompt_line();
+        let (line, _) = match prompt {
+            Some(prompt) => (prompt, Vec::new()),
+            None => prefixed_hint_line(&app, "q quit  ? help", &[]),
+        };
         assert!(
             line.contains("exit 1") && line.contains("q quit"),
             "poll error prefixes the key bar, got {line:?}"
@@ -625,7 +573,11 @@ mod tests {
     fn two_lines_read_on_every_screen_size() {
         for (width, height) in [(80u16, 24u16), (100, 30), (120, 40)] {
             let app = live_app();
-            let (key, _) = key_bar_line(&app, "q quit  ? help", width);
+            let prompt = app.prompt_line();
+            let (key, _) = match prompt {
+                Some(prompt) => (prompt, Vec::new()),
+                None => prefixed_hint_line(&app, "q quit  ? help", &[]),
+            };
             let (status, _) = status_line(&app, width);
             assert!(!key.is_empty(), "{width}x{height}: key bar reads");
             assert!(!status.is_empty(), "{width}x{height}: status reads");
@@ -684,6 +636,50 @@ mod tests {
         assert!(
             quota.text.contains("provider-b") && quota.text.contains("exhausted"),
             "worst severity wins, got {quota:?}"
+        );
+        assert!(
+            quota.error,
+            "exhausted paints the error tone, got {quota:?}"
+        );
+    }
+
+    #[test]
+    fn quota_error_follows_state_not_provider_name() {
+        use crate::model::{QuotaProvider, QuotaWindow};
+        use std::collections::BTreeMap;
+        let mut app = live_app();
+        let doc = app.snapshot.as_mut().expect("snapshot reads");
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "not-exhausted-cache".to_string(),
+            QuotaProvider {
+                state: Some("low".to_string()),
+                windows: [(
+                    "daily".to_string(),
+                    QuotaWindow {
+                        used_pct: Some(88.0),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        );
+        doc.quota = Some(crate::model::Section::Data(crate::model::Quota {
+            providers,
+        }));
+        let segments = status_segments(&app);
+        let quota = segments
+            .iter()
+            .find(|segment| segment.keep == 2)
+            .expect("quota segment reads");
+        assert!(
+            quota.text.contains("not-exhausted-cache"),
+            "the provider name reads, got {quota:?}"
+        );
+        assert!(
+            !quota.error,
+            "a low provider named with exhausted stays out of the error tone, got {quota:?}"
         );
     }
 

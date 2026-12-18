@@ -5738,8 +5738,12 @@ mod tests {
                     true,
                 );
                 let body = &lines[..lines.len() - 1];
-                let (key_line, _) =
-                    crate::statusbar::key_bar_line(&app, &lines[lines.len() - 1], width);
+                let (key_line, _) = match app.prompt_line() {
+                    Some(prompt) => (prompt, Vec::new()),
+                    None => {
+                        crate::statusbar::prefixed_hint_line(&app, &lines[lines.len() - 1], &[])
+                    }
+                };
                 let (status_line, _) = crate::statusbar::status_line(&app, width);
                 let mut expected = Vec::new();
                 for row in 0..height as usize {

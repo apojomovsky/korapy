@@ -210,12 +210,16 @@ and an underline, each formatting only what the snapshot sent:
   `waiting for the first snapshot... Ns` with the counting seconds),
   loop (last pass age with the started count, or `Loop paused` /
   `Loop frozen`), quota with the GitHub budget, disk only when not
-  healthy, search/filter while active (always kept), transient
-  notice while its toast lives (errors in the error tone), mouse
-  hint (`mouse off`, dropped first). A poll error prefixes the key
-  bar with its short reason. No segment guesses: a missing field
-  omits its segment. The default-branch state has no snapshot field
-  yet, so it omits until a server field ships it. The hint bar
+  healthy (the fullest path at or past 90% full), search/filter
+  while active (always kept), transient notice while its toast
+  lives (errors in the error tone), mouse hint (`mouse off`,
+  dropped first). A poll error prefixes the key bar with its short
+  reason. No segment guesses: a missing field omits its segment.
+  The default-branch state has no snapshot field yet (the
+  `projects` section carries only each project's mode and name, so
+  the bar cannot tell green from red), so it omits until a server
+  field ships it; that field needs a follow-up ticket, which the
+  maintainer files when the server side lands. The hint bar
   generation from the key table is unchanged.
 
 What the ledger costs, stated plainly: at 80x24 the rules cost
