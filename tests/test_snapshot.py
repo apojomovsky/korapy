@@ -1911,6 +1911,34 @@ class ChargedMatchesGate(unittest.TestCase):
         )
         self.assertNotIn("pa-", section["by_project"])
 
+    def test_a_hand_corrupted_entry_charges_and_reads_unticketed(self):
+        """Ticket 2214: a partial ticket never turns the gate into a config error.
+
+        The registry loader accepts any JSON object, so a hand-edited
+        entry with a partial ticket (or a non-string role) still loads.
+        The gate charges it as before and reads its holder as the
+        default role with no ticket, instead of refusing every launch
+        for the project with exit 4.
+        """
+        from korapy import launch
+
+        rows = [
+            ({"id": self.UNIT_A, "role": 5, "ticket": {"repo": "lib"}, "host": HOST}, "live"),
+        ]
+
+        with mock.patch("korapy.registry.visible", return_value=list(rows)):
+            charged, holders = launch._charged_usage(
+                "proj-a",
+                self.PREFIX_A,
+                self.registered(),
+                self.listing(),
+                dict(self.ROLES),
+                None,
+                T0,
+            )
+        self.assertEqual(charged.by_project["proj-a"], R.Usage(0, 0, 0))
+        self.assertEqual(holders["proj-a"], [R.Holder(repo="", number=0, role="worker")])
+
     def test_no_projects_ticketless_unit_keys_match(self):
         """Gate and snapshot key an unregistered ticketless unit the same way."""
         from korapy import launch

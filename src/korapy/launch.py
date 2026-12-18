@@ -428,8 +428,9 @@ def _charged_usage(key, own_prefix, registered, list_fn, roles, cfg, now):
     `(charged, holders)`: the charged usage plus, per owning project,
     the live `(repo, number, role)` occupants holding its share, so a
     share refusal can name what filled the share. A listed unit with no
-    registry entry reads as the default role with no ticket; unit names
-    never leave this helper.
+    registry entry reads as the default role with no ticket, as does a
+    hand-corrupted entry: a capacity gate never becomes a config error.
+    Unit names never leave this helper.
     """
     live_by_owner = resources.live_units_by_owner(
         [(project.name, project.unit_prefix) for project in registered],
@@ -446,11 +447,21 @@ def _charged_usage(key, own_prefix, registered, list_fn, roles, cfg, now):
     holders: dict = {}
     for unit, (owner, _cost) in per_unit.items():
         record = entries.get(unit) or {}
-        role = record.get("role") or prompts.DEFAULT_ROLE
+        role = record.get("role")
+        if not isinstance(role, str) or not role:
+            role = prompts.DEFAULT_ROLE
         ticket = record.get("ticket")
         ticket = ticket if isinstance(ticket, dict) else {}
-        repo = ticket.get("repo") or ""
-        number = ticket.get("number") or 0
+        repo = ticket.get("repo")
+        number = ticket.get("number")
+        if (
+            not isinstance(repo, str)
+            or not repo
+            or isinstance(number, bool)
+            or not isinstance(number, int)
+            or number < 1
+        ):
+            repo, number = "", 0
         holders.setdefault(owner, []).append(resources.Holder(repo=repo, number=number, role=role))
     return charged, holders
 
