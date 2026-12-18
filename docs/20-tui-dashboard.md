@@ -108,10 +108,13 @@ and an underline, each formatting only what the snapshot sent:
   line, which may hold home paths or credentials; an older
   server sends no `activity`, which reads as the empty dot).
   The server tiers `doing` so the column says where the ticket
-  stands: the fresh heartbeat note wins, then a sentence from the
+  stands: `N local commits unpushed` wins on a live or finished row
+  whose worktree holds commits ahead of the remote branch, then the
+  fresh heartbeat note, then a sentence from the
   ticket row (stage, round, open pull, check state, live reviewer),
   then a humanized busy command, and `doing_source` names the tier
-  the line leads with (`note`, `ticket`, `command`, `unknown`).
+  the line leads with (`unpushed`, `note`, `ticket`, `command`,
+  `unknown`).
   Ended rows fold into one line (`za`
   unfolds them) and the fold count lives in the bottom-border
   label, as do the scroll counts (`N more`).
