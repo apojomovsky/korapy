@@ -130,6 +130,8 @@ CREATED_CACHE_MAX = 1000
 #: gate's vocabulary. ``load`` and ``cap`` reuse their one owners
 #: (the admission gate and the drive day-cap code); the rest are the
 #: gate's own literals, named here with the gate as their source.
+#: ``waiting`` is the refused-resume backoff's skip code: a ticket
+#: waiting out its retry wait instead of a fresh refusal.
 WAIT_CODES = (
     "blocked",
     "hold",
@@ -137,6 +139,7 @@ WAIT_CODES = (
     admission.LOAD,
     drivestate.DAY_CAP_CODE,
     "area",
+    "waiting",
 )
 
 #: Journal event names as the timeline shows them. Skip and waiting
