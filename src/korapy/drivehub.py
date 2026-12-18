@@ -714,6 +714,8 @@ def pipeline_stuck_step(
     store.pipeline_set(repo, number, next_stage, now=now, fix_rounds=0)
     if events is not None:
         events.append({"event": "unstick", "at": now, "ticket": ref, "head": observed_head})
+    if out is not None:
+        print(f"{ref}: unstuck at {observed_head}; back to sent_back", file=out)
     if err is not None:
         print(f"korapy drive: {ref} unstuck at {observed_head}; back to sent_back", file=err)
     return next_stage

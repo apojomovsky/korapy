@@ -97,7 +97,11 @@ for that row only, moving `stuck` back to `sent_back` with the
 count reset, so the next pass looks at it again. The same head
 never releases, whatever the checks say, and a new head with red
 or pending checks stays stuck. Rows that predate the recording
-carry no head, so the first green head releases them. Derivation is scoped to the
+carry no head, so the first green head releases them once. This
+one-time amnesty covers review-findings rows too: without a
+recorded head the pass cannot tell a findings stick from a checks
+stick, so the first green head releases either kind once, and the
+recorded-head rule applies after that. Derivation is scoped to the
 row's stage: the pass only derives events with a non-dash cell in
 that row (plus `merged / closed` and the hold check, which apply
 everywhere), so an impossible event reaching `advance` means a

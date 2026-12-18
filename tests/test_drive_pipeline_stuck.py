@@ -156,7 +156,7 @@ class StuckStepTest(unittest.TestCase):
 
     def test_a_new_green_head_releases_the_ticket(self):
         store = self.seed_stuck()
-        stage, _out, err, events = self.step(store)
+        stage, out, err, events = self.step(store)
         self.assertEqual(stage, "sent_back")
         row = store.pipeline_get(REPO, NUMBER)
         assert row is not None
@@ -164,6 +164,7 @@ class StuckStepTest(unittest.TestCase):
         self.assertEqual(row["fix_rounds"], 0)
         self.assertIsNone(row["stuck_head"])
         self.assertIn(NEW, err)
+        self.assertIn(NEW, out)
         releases = [event for event in events if event.get("event") == "unstick"]
         self.assertEqual(len(releases), 1)
         self.assertEqual(releases[0].get("head"), NEW)
