@@ -433,6 +433,7 @@ class RunNoChecksRepairTest(unittest.TestCase):
                 "forge_calls": 0,
                 "forge_limited": False,
                 "worker_resumes": {},
+                "refused_resumes": {},
             },
         )
 

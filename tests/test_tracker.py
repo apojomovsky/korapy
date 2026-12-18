@@ -205,6 +205,16 @@ class FakeTracker:
             kept = tuple(name for name in found.labels if name != label)
             self.by_key[(repo, number)] = found._replace(labels=kept)
 
+    def close(self, repo, number):
+        """Close one open item; closing a closed item succeeds."""
+        self.calls.append(("close", repo, number))
+        found = self.by_key.get((repo, number))
+        if found is not None and getattr(found, "state", "open") != "closed":
+            try:
+                self.by_key[(repo, number)] = found._replace(state="closed")
+            except (AttributeError, TypeError):
+                pass
+
     def missing_labels(self, repo, *, hold_label=None):
         """Names of the bootstrap labels absent on ``repo``; a programmed error raises.
 

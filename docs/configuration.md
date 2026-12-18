@@ -399,9 +399,11 @@ seconds), `coord.pr_idle_after_s` (default 7200 seconds),
 `public-interface`). None of these is registered yet, so the generated
 table below carries none of them; the implementing tickets in doc 29
 section 10 register each key and this subsection goes away when they
-land. T1 already registered the wake's own check keys
-(`drive.stage_age_s`, `coord.block_age_s`, `coord.digest_every`),
-which the table below carries. The invariants reuse existing readings already in the table
+land. The wake's own check keys already registered
+(`drive.stage_age_s`, `coord.block_age_s`, `coord.digest_every`,
+`coord.agent_quiet_s`, `coord.pr_idle_s`, `coord.decision_wait_s`,
+`coord.unstarted_s`, `coord.event_ack_s`) ride in the table below.
+The invariants reuse existing readings already in the table
 (`disk.min_free_gb`, `disk.min_free_pct`,
 `drive.max_starts_per_day`, `board.hold_label`, `drive.area_prefix`),
 which stay the single source for those facts.
@@ -438,13 +440,19 @@ what it means. Do not edit this table by hand.
 | `checks.timeout_s` | `1800` | seconds before a takeoff command is killed |
 | `clone.default_branch` | `'main'` | the default branch of the clone |
 | `clone.path` | `''` | the repository's main clone (relative to the ops root) |
+| `coord.agent_quiet_s` | `1800` | seconds an agent may sit with no heartbeat before the wake fires |
 | `coord.block_age_s` | `3600` | seconds a quota or budget block may refuse starts before the wake fires |
+| `coord.decision_wait_s` | `86400` | seconds a ticket may wait on the maintainer's decision before the wake fires |
 | `coord.digest_every` | `21600` | seconds between coordinator digests when quiet (a wake even with no triggers) |
+| `coord.event_ack_s` | `86400` | seconds a handled event may sit unacknowledged before the wake fires |
+| `coord.pr_idle_s` | `7200` | seconds an open pull request with no live agent may sit idle before the wake fires |
+| `coord.unstarted_s` | `86400` | seconds a released ticket may sit with nothing started before the wake fires |
 | `disk.min_free_gb` | `5` | free gigabytes under which the disk reads low |
 | `disk.min_free_pct` | `10` | free-space percent under which the disk reads low |
 | `disk.session_retention_days` | `14` | days before a finished ticket's session dir is a reclaim candidate |
 | `doctor.worker_stalled_after_s` | `1800` | seconds a claimed ticket in the worker stage may sit with no live agent entry before the doctor names it |
 | `drive.agent_host` | `''` | display name for the host segment of minted agent ids (empty hashes the hostname) |
+| `drive.answered_max_age_s` | `86400` | seconds an answered ticket may sit without a close or resume before it counts as needing attention |
 | `drive.area_cap` | `1` | workers that may run at once in one label area (1 keeps the single lane) |
 | `drive.area_caps` | `{}` | per-area worker limits by full area label, winning over drive.area_cap (for example "area:ci" = 1 while the default is 2) |
 | `drive.area_fail_open` | `False` | area lock reads claim-held areas only during a pulls outage: unreadable linked pulls stop holding other tickets |
@@ -462,6 +470,7 @@ what it means. Do not edit this table by hand.
 | `drive.no_checks_grace_s` | `1200` | seconds a pull request with no check runs at all waits before the loop resumes its worker to merge the base branch (0 disables the repair) |
 | `drive.period` | `'5min'` | systemd timespan the installed timer waits after one pass ends before it starts the next |
 | `drive.pulls_max_calls` | `20` | max GitHub calls one pass spends listing open pulls plus recently updated closed pulls (tickets past the cap fail closed; the no-checks repair shares what the listing leaves) |
+| `drive.refused_backoff_max_s` | `900` | max seconds a refused resume or launch waits before retrying (0 disables the backoff; a freed slot or a new reason resets it) |
 | `drive.rest_max_calls` | `300` | max REST calls one pass spends through its trackers (loop reads and writes; agent and forge-action calls draw the reserved share instead; the rest carries to the next pass) |
 | `drive.stage_age_s` | `86400` | seconds a ticket may sit in a waiting stage with no advance before it counts as stalled |
 | `drive.sync_order` | `0` | this project's position in the pass's sync order (lower syncs first; ties and the default 0 keep the registration order) |

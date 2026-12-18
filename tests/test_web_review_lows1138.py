@@ -11,6 +11,8 @@ import re
 import unittest
 from importlib import resources
 
+from tests.test_web_next import BACKOFF_MS_DECLARATION, BACKOFF_MS_VALUE, api_imports
+
 
 def next_bytes(name):
     return resources.files("korapy").joinpath(f"web/next/{name}").read_bytes()
@@ -41,11 +43,11 @@ class ReviewLows1138(unittest.TestCase):
         self.assertIn("export const BACKOFF_MS = [POLL_MS, 15000, 30000, 60000];", api)
         self.assertIn("export function nextDelay(failures)", api)
         app = next_bytes("app.js").decode("utf-8")
-        imports = re.findall(r'import\s*\{([^}]*)\}\s*from\s*"\.\./api\.js"', app)
+        imports = api_imports(app)
         self.assertTrue(imports, "app.js imports from ../api.js")
         self.assertIn("nextDelay", " ".join(imports))
-        self.assertIsNone(re.search(r"(const|let|var)\s+BACKOFF_MS\s*=", app))
-        self.assertIsNone(re.search(r"BACKOFF_MS\s*=\s*\[", app))
+        self.assertIsNone(BACKOFF_MS_DECLARATION.search(app))
+        self.assertIsNone(BACKOFF_MS_VALUE.search(app))
 
     def test_snapshot_poll_backs_off_on_consecutive_failures(self):
         app = next_bytes("app.js").decode("utf-8")

@@ -78,8 +78,8 @@ pub struct Popup {
 }
 
 /// The Log tab state for one popup ticket: the timeline document
-/// while it answers, the snapshot generation it was fetched under,
-/// and the older-data mark when the fetch failed.
+/// while it answers, the fetch pacing, and the older-data mark
+/// when the fetch failed.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LogState {
     /// The ticket repo the ladder reads.
@@ -89,9 +89,6 @@ pub struct LogState {
     /// The timeline answer, while it answers. `None` reads the
     /// step-1 snapshot ladder instead, never a blank tab.
     pub doc: Option<crate::model::TimelineDoc>,
-    /// The snapshot generation the document was fetched under (the
-    /// `ETag` the fetch saw): a newer generation refetches.
-    pub etag: Option<String>,
     /// The ticker second of the last fetch (success or failure): the
     /// tab refetches at most every 10 s while open.
     pub fetched_at_s: Option<u64>,
@@ -421,13 +418,8 @@ pub fn is_risky(labels: &[String]) -> bool {
 /// can never disagree on when a send may go out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerRefusal {
-    /// The screen shows a saved copy: the decision shown may
-    /// already be answered or changed.
-    Saved {
-        /// The saved copy's age in seconds, for the sentence.
-        age_s: u64,
-    },
-    /// The server is down: names when the shown data was taken.
+    /// The server is down or the direct read failed: names when the
+    /// shown data was taken.
     Down {
         /// The shown data's age in seconds, for the sentence.
         age_s: u64,
@@ -449,18 +441,11 @@ pub enum AnswerRefusal {
     },
 }
 
-/// Whether a send may go out: saved copies, dead servers and stale
-/// reads refuse with a visible sentence, everything else answers.
-/// One function for the key handler and the plain path alike.
-pub fn answer_guard(
-    is_saved: bool,
-    saved_age_s: u64,
-    down: bool,
-    age_s: u64,
-) -> Option<AnswerRefusal> {
-    if is_saved {
-        return Some(AnswerRefusal::Saved { age_s: saved_age_s });
-    }
+/// Whether a send may go out: dead servers, failed direct reads and
+/// stale reads refuse with a visible sentence, everything else
+/// answers. One function for the key handler and the plain path
+/// alike.
+pub fn answer_guard(down: bool, age_s: u64) -> Option<AnswerRefusal> {
     if down {
         return Some(AnswerRefusal::Down { age_s });
     }
@@ -966,23 +951,19 @@ mod tests {
     }
 
     #[test]
-    fn guard_refuses_saved_down_and_stale() {
-        assert!(answer_guard(false, 0, false, 3).is_none());
+    fn guard_refuses_down_and_stale() {
+        assert!(answer_guard(false, 3).is_none());
         assert_eq!(
-            answer_guard(true, 240, false, 3),
-            Some(AnswerRefusal::Saved { age_s: 240 })
-        );
-        assert_eq!(
-            answer_guard(false, 0, true, 60),
+            answer_guard(true, 60),
             Some(AnswerRefusal::Down { age_s: 60 })
         );
         assert_eq!(
-            answer_guard(false, 0, false, ANSWER_STALE_AFTER_S + 1),
+            answer_guard(false, ANSWER_STALE_AFTER_S + 1),
             Some(AnswerRefusal::Stale {
                 age_s: ANSWER_STALE_AFTER_S + 1
             })
         );
-        assert!(answer_guard(false, 0, false, ANSWER_STALE_AFTER_S).is_none());
+        assert!(answer_guard(false, ANSWER_STALE_AFTER_S).is_none());
     }
 
     #[test]

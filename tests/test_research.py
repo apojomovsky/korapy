@@ -893,6 +893,22 @@ class CommentsMapTest(unittest.TestCase):
                 errors={},
             )
 
+    def test_a_spent_slice_defers_without_failing_the_rest(self):
+        from korapy import trackers
+
+        fake = FakeTracker()
+        fake.comment_bodies[("app", 8)] = ["Findings: go"]
+        fake.comments_errors[("app", 7)] = trackers.RestBudgetSpent("rest budget spent (cap 1)")
+        errors = {}
+        found = drive.research_comments_map(
+            {("app", 7), ("app", 8)},
+            drive.research_comments_for(lambda repo: fake),
+            errors=errors,
+        )
+        self.assertIsNone(found[("app", 7)])
+        self.assertIn("rest budget spent", errors[("app", 7)])
+        self.assertEqual(found[("app", 8)], ["Findings: go"])
+
 
 class GovernanceDocTest(unittest.TestCase):
     def test_the_governance_sample_prices_the_research_role(self):

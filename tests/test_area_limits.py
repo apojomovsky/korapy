@@ -434,6 +434,9 @@ def gate_all(items, project, wants, area_configs, driven_repos=("app",)):
     policy_path = project.eligibility.rsplit(":", 1)[0]
     with open(policy_path, "w", encoding="utf-8") as handle:
         handle.write(policy_source(wants))
+    claims_by_key = {
+        (item.repo, item.number): 1000.0 for item in items if getattr(item, "agent", "")
+    }
     gated, problems, _, _, _, _, _ = drive._gate_all(
         items,
         [project],
@@ -448,7 +451,7 @@ def gate_all(items, project, wants, area_configs, driven_repos=("app",)):
         hold_label="hold",
         index_for=drive.pulls_index_for(lambda repo: FakeTracker()),
         pulls_max_calls=20,
-        claims_by_key={},
+        claims_by_key=claims_by_key,
         driven={"blue": frozenset(driven_repos)},
         area_configs=area_configs,
     )
@@ -655,8 +658,12 @@ class InPassLimitTest(unittest.TestCase):
         store = stored(self.db, [("app", 12, "open"), ("app", 13, "open")])
         self.addCleanup(store.close)
         hold_rows = {
-            ("blue", "app", 10): row(number=10, labels=("area:ci",), agent="drive-aaa"),
-            ("blue", "app", 11): row(number=11, labels=("area:ci",), agent="drive-bbb"),
+            ("blue", "app", 10): row(
+                number=10, labels=("area:ci",), agent="drive-aaa", claimed_at=1000.0
+            ),
+            ("blue", "app", 11): row(
+                number=11, labels=("area:ci",), agent="drive-bbb", claimed_at=1000.0
+            ),
             ("blue", "app", 12): row(number=12, labels=("area:ci",), priority="high"),
             ("blue", "app", 13): row(number=13, labels=("area:ci",), priority="low"),
         }
@@ -707,8 +714,12 @@ class InPassLimitTest(unittest.TestCase):
         store = stored(self.db, [("app", 12, "open"), ("app", 13, "open")])
         self.addCleanup(store.close)
         hold_rows = {
-            ("blue", "app", 10): row(number=10, labels=("area:ci",), agent="drive-aaa"),
-            ("blue", "app", 11): row(number=11, labels=("area:ci",), agent="drive-bbb"),
+            ("blue", "app", 10): row(
+                number=10, labels=("area:ci",), agent="drive-aaa", claimed_at=1000.0
+            ),
+            ("blue", "app", 11): row(
+                number=11, labels=("area:ci",), agent="drive-bbb", claimed_at=1000.0
+            ),
             ("blue", "app", 12): row(number=12, labels=("area:ci",), priority="high"),
             ("blue", "app", 13): row(number=13, labels=("area:ci",), priority="low"),
         }

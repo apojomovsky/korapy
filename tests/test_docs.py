@@ -1180,15 +1180,18 @@ class DocLinks(unittest.TestCase):
 
 
 def tui_readme_flags():
-    """Every `--flag` the TUI README's Flags block names.
+    """Every `--flag` the TUI README's Flags block defines.
 
+    Only definition lines count (a line starting with the flag):
+    the block's prose may quote other programs' exact argv (such
+    as `korapy snapshot --json`), which names no korapy-tui flag.
     The Rust `help_flag_lists_every_flag` test pins that block to
     `--help`, so this set is the flag list both references agree on.
     """
     text = TUI_README.read_text(encoding="utf-8")
     match = re.search(r"## Flags.*?```text\n(.*?)```", text, re.DOTALL)
     assert match is not None, "no Flags block in tui/README.md"
-    flags = set(LONG_FLAG_RE.findall(match.group(1)))
+    flags = set(re.findall(r"(?m)^[ ]+(--[a-z][a-z0-9-]*)", match.group(1)))
     assert flags, "no flags in the README Flags block"
     return flags
 
@@ -1243,8 +1246,8 @@ class TuiReference(unittest.TestCase):
     def test_a_dropped_flag_disagrees_with_the_reference(self):
         """The ticket's failing scenario: a flag falls out of the list."""
         sentence = flags_sentence(self.section())
-        self.assertIn("`--verbose`,", sentence)
-        dropped = sentence.replace("`--verbose`,", "")
+        self.assertIn("`--ascii`,", sentence)
+        dropped = sentence.replace("`--ascii`,", "")
         self.assertNotEqual(set(LONG_FLAG_RE.findall(dropped)), tui_readme_flags())
 
     def test_flags_area_plain_sentence_names_every_print(self):

@@ -120,6 +120,125 @@ def _last_marker_index(comments, marker):
     return last
 
 
+def find_answer(comments, marker):
+    """The newest answer comment body carrying `marker`, else None. Pure.
+
+    Comments read oldest first; the last comment carrying the marker
+    as a whole line wins, so a re-answer supersedes the first one.
+    Non-string bodies are ignored, never an error.
+    """
+    found = None
+    for body in comments or ():
+        if not isinstance(body, str):
+            continue
+        if any(marker == line for line in body.splitlines()):
+            found = body
+    return found
+
+
+def chosen_option(answer_body):
+    """The chosen option text in one answer comment, else None. Pure.
+
+    Reads the `Chosen option (X of N): <text>` line the answer verb
+    posts beside an option pick; free-text answers carry no such line
+    and read as None. The text is stripped, and an empty pick reads
+    as None too, so a malformed line never ships an empty decision.
+    """
+    if not isinstance(answer_body, str) or not answer_body:
+        return None
+    for line in answer_body.splitlines():
+        stripped = line.strip()
+        if not stripped.lower().startswith("chosen option"):
+            continue
+        _, _, text = stripped.partition(":")
+        text = text.strip()
+        return text or None
+    return None
+
+
+def wants_close(chosen):
+    """Whether a chosen option asks to close the ticket. Pure.
+
+    A close pick names closing plainly (`close`, `closes`, `closed`,
+    `closing` as a whole word, case-insensitive), so a no-code answer
+    that lands elsewhere still resumes the worker instead of closing
+    the wrong ticket. Anything else, including an empty pick, reads
+    as resume.
+    """
+    import re as _re
+
+    if not isinstance(chosen, str) or not chosen.strip():
+        return False
+    return _re.search(r"\bclos(?:e|es|ed|ing)\b", chosen, _re.IGNORECASE) is not None
+
+
+def pending_followup(*, state, labels, comments, marker):
+    """The answer followup one ticket still owes, else None. Pure.
+
+    Returns `"close"` when the newest maintainer answer picks a
+    closing option, `"resume"` when it answers anything else, and
+    None when there is no answer to act on: a missing answer comment,
+    a closed ticket, or a ticket still carrying `needs-decision`
+    (the maintainer has not answered yet). Only open, answered,
+    decided tickets act within the next pass.
+    """
+    if state != "open":
+        return None
+    if iface.NEEDS_DECISION in (labels or ()):
+        return None
+    body = find_answer(comments, marker)
+    if body is None:
+        return None
+    if wants_close(chosen_option(body)):
+        return "close"
+    return "resume"
+
+
+def stale_answered(items, comments_by_key, *, now, max_age_s):
+    """Answered tickets still open past the attention window. Pure.
+
+    One `(repo, number)` per open ticket without `needs-decision`
+    whose newest maintainer answer is on file and whose
+    `tracker_updated_at` is older than `max_age_s` behind `now`: the
+    drive settles answers within one pass, so only a refused close or
+    resume ages here. Unreadable ages or windows never flag; a missing
+    comments map settles nothing. Sorted by ref.
+    """
+    import math as _math
+
+    if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)):
+        return []
+    if not _math.isfinite(max_age_s) or max_age_s <= 0:
+        return []
+    try:
+        moment = float(now)
+    except (TypeError, ValueError):
+        return []
+    found = []
+    for item in items or ():
+        if getattr(item, "state", "open") != "open":
+            continue
+        labels = tuple(getattr(item, "labels", None) or ())
+        if iface.NEEDS_DECISION in labels:
+            continue
+        key = (item.repo, item.number)
+        if comments_by_key is None or key not in comments_by_key:
+            continue
+        comments = comments_by_key[key]
+        if comments is None:
+            continue
+        marker = marker_line(item.repo, item.number)
+        if find_answer(comments, marker) is None:
+            continue
+        updated = getattr(item, "tracker_updated_at", None)
+        if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+            continue
+        if moment - float(updated) <= max_age_s:
+            continue
+        found.append(key)
+    return sorted(found)
+
+
 def answer(
     *,
     repo,

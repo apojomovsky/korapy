@@ -1040,6 +1040,10 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 now=moment,
             )
 
+        # One labels tracker for the whole pass: board repos read answer
+        # comments and restore `needs-decision` through the issues API,
+        # which works whatever variant the repo's own tracker uses.
+        board_labels_tracker = trackers.build_tracker(variant="labels", board=None, max_pages=1)
         code = drive.run_pass(
             plan=False,
             store=store,
@@ -1094,6 +1098,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 hold_disagreements=hold_disagreements,
             ),
             comments_for=drive.research_comments_for(tracker_factory),
+            labels_tracker_factory=lambda repo: board_labels_tracker,
             record_event=record_research_event,
             project_order=project_order,
             project_budgets=project_budgets,
@@ -1135,8 +1140,11 @@ def cmd_drive(args: argparse.Namespace) -> int:
             starve_renotify_s=host_settings["starvation.renotify"],
             worker_resume_max=host_settings["drive.worker_resume_max"],
             worker_resume_backoff_s=host_settings["drive.worker_resume_backoff_s"],
+            answered_max_age_s=host_settings["drive.answered_max_age_s"],
             no_checks_grace_s=host_settings["drive.no_checks_grace_s"],
             worker_resume_state_path=drive.worker_resume_path(),
+            refused_backoff_max_s=host_settings["drive.refused_backoff_max_s"],
+            refused_state_path=drive.refused_resume_path(),
             push_notice_state_path=drivestate.push_notice_path(),
             resume_worktree_of=drive.production_resume_worktree_of(registered, driven, repo_map),
             review_tip_of=drive.production_review_tip_of(registered, driven, repo_map),

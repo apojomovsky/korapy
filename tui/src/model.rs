@@ -16,8 +16,7 @@ use std::collections::BTreeMap;
 ///
 /// The wire shape is the bare body either way (a ready document or
 /// exactly `{"error": ...}`), so `Serialize` emits exactly what the
-/// custom `Deserialize` below accepts: the saved copy round-trips a
-/// snapshot through `serde_json::to_value` with no wrapper.
+/// custom `Deserialize` below accepts.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Section<T> {
     /// The ready shape.
@@ -1120,10 +1119,9 @@ mod tests {
 
     #[test]
     fn a_section_serializes_as_the_bare_body_it_deserializes_from() {
-        // The saved copy round-trips a snapshot through
-        // `serde_json::to_value`: the ready shape must emit the bare
-        // document (never a wrapper), and the error shape the bare
-        // `{"error": ...}` body, so the copy reads back as live data.
+        // `serde_json::to_value` must emit the bare document (never
+        // a wrapper) for the ready shape, and the bare
+        // `{"error": ...}` body for the error shape.
         let rows = vec![AgentRow {
             id: Some("agent-a9".to_string()),
             ..Default::default()
@@ -1515,12 +1513,10 @@ mod tests {
             failed.read_failed
         );
     }
-
     #[test]
-    fn a_snapshot_value_round_trips_through_the_saved_copy_shape() {
-        // The ticket's failing scenario: a copy the TUI writes must
-        // read back, so the fixture goes `Snapshot` to `Value` to
-        // `Snapshot` and lands identical, error sections included.
+    fn a_snapshot_value_round_trips_through_the_bare_shape() {
+        // The fixture goes `Snapshot` to `Value` to `Snapshot` and
+        // lands identical, error sections included.
         let mut value: serde_json::Value =
             serde_json::from_str(&fixture_text()).expect("fixture parses");
         value["drive"] = serde_json::json!({"error": "boom"});
@@ -1528,6 +1524,6 @@ mod tests {
         let back: Snapshot =
             serde_json::from_value(serde_json::to_value(&doc).expect("snapshot serializes"))
                 .expect("the written shape reads back as a snapshot");
-        assert_eq!(back, doc, "the saved body reads back as the same snapshot");
+        assert_eq!(back, doc, "the body reads back as the same snapshot");
     }
 }
