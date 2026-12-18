@@ -214,6 +214,69 @@ class IsInstalledTest(unittest.TestCase):
         self.assertFalse(dashboardapi.is_installed(None, False))
 
 
+class UnreachableManagerDecisionTest(unittest.TestCase):
+    """Ticket 2176: an unreachable manager is unknown, never not-installed.
+
+    The decided behavior is probe-anyway behind the existing seams: the
+    loopback port is probed, a refused probe reads down (the doctor row
+    fails with exit 1 and the loop keeps the outage clock instead of
+    silently clearing it), and an answering probe reads ok. The
+    user-manager row already owns the bus failure, so this watch reports
+    probe truth only.
+    """
+
+    def test_unreachable_refused_probe_chain_fails_with_exit_1(self):
+        resolved = {"serve.bind": "127.0.0.1", "serve.port": 8420}
+        view = doctor.load_dashboard_api_view(
+            resolved, unit="unreachable: no bus", has_client=False, fetch=refused_probe()
+        )
+        self.assertEqual(view.status, "down")
+        (row,) = doctor.check_dashboard_api(view)
+        self.assertEqual((row.name, row.status), ("dashboard-api", "fail"))
+        self.assertEqual(doctor.exit_code([row]), 1)
+
+    def test_unreachable_answering_probe_chain_is_ok(self):
+        resolved = {"serve.bind": "127.0.0.1", "serve.port": 8420}
+        view = doctor.load_dashboard_api_view(
+            resolved, unit="unreachable: no bus", has_client=False, fetch=ok_probe()
+        )
+        self.assertEqual(view.status, "ok")
+        (row,) = doctor.check_dashboard_api(view)
+        self.assertEqual((row.name, row.status), ("dashboard-api", "ok"))
+        self.assertEqual(doctor.exit_code([row]), 0)
+
+    def test_unreachable_manager_with_refused_probe_keeps_the_outage_clock(self):
+        with tempfile.TemporaryDirectory(prefix="korapy-api-2176-") as tmp:
+            state = os.path.join(tmp, "dashboard-api.json")
+            with open(state, "w", encoding="utf-8") as handle:
+                handle.write('{"down_since": 1000.0, "alerted": false}')
+
+            def run(argv):
+                raise OSError("no bus")
+
+            installed = dashboardapi.production_installed(
+                run=run, env={"KORAPY_CACHE": os.path.join(tmp, "nowhere")}
+            )
+            self.assertTrue(installed)
+            err, sent = io.StringIO(), []
+            drive._record_dashboard_api(
+                addr=("127.0.0.1", 8420),
+                installed=installed,
+                probe=refused_probe(),
+                state_path=state,
+                alert_after_s=300,
+                send=sent.append,
+                err=err,
+                now=1100.0,
+            )
+            out = err.getvalue()
+            self.assertIn("dashboard api down", out)
+            self.assertNotIn("not installed", out)
+            kept = dashboardapi.load_state(state)
+            self.assertEqual((kept["down_since"], kept["alerted"]), (1000.0, False))
+            self.assertEqual(sent, [])
+
+
 class ProbeHealthTest(unittest.TestCase):
     def test_ipv6_probe_connects_with_the_bare_host(self):
         seen = {}
