@@ -21,13 +21,29 @@ def _err(text):
 
 
 def _coord_snapshot():
-    """The project's snapshot for `brief`; none until a project supplies one."""
-    return {}
+    """The host snapshot document for `brief`; {} when unreadable.
+
+    Built by the snapshot verb's own collector and builder, the one
+    place the host document is assembled, so the brief never counts
+    rows itself. An unreadable host reads as no document: the brief
+    then prints unknown counts instead of zeros. Like `korapy
+    snapshot`, building stamps the registry's tree-CPU watermarks.
+    """
+    try:
+        from korapy import snapshot as snapshot_mod
+
+        return snapshot_mod.build(**snapshot_mod.collect_kwargs())
+    except Exception:  # noqa: BLE001 - an unreadable host reads unknown, never fatal
+        return {}
 
 
 def _coord_human_prs():
-    """PRs waiting on the maintainer, for `brief`; none until a project supplies them."""
-    return []
+    """PRs waiting on the maintainer: none until a project supplies a reader.
+
+    Returns None (no reader in core): the brief prints unknown instead
+    of a silent none-waiting line.
+    """
+    return None
 
 
 def _generation(args):
@@ -224,9 +240,16 @@ def cmd_coord(args: argparse.Namespace) -> int:
         except (TypeError, ValueError):
             _err("--entries needs an integer")
             return USAGE
-        data = coord.brief(
-            root=root, entries_n=count, snapshot_fn=_coord_snapshot, prs_fn=_coord_human_prs
-        )
+        try:
+            data = coord.brief(
+                root=root,
+                entries_n=count,
+                snapshot_fn=_coord_snapshot,
+                prs_fn=_coord_human_prs,
+            )
+        except coord.SnapshotError as err:
+            _err(str(err))
+            return USAGE
         if args.json:
             print(json.dumps(data, indent=2, sort_keys=True))
         else:
