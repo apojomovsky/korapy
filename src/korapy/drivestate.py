@@ -72,6 +72,7 @@ STARVE_STATE_NAME = "starve-state.json"
 DASHBOARD_API_STATE_NAME = "dashboard-api.json"
 READ_STARVATION_NAME = "read-starvation.json"
 PACER_STARVATION_NAME = "pacer-starvation.json"
+PUSH_NOTICES_NAME = "drive-push-notices.json"
 
 #: Skip codes the drive writes for its own limits: the daily start
 #: cap and the provider allowance gate. Stable strings: callers branch
@@ -136,6 +137,56 @@ def read_starvation_path(base=None):
 def pacer_starvation_path(base=None):
     """The pacer-starvation record, under `base` or the drive dir."""
     return os.path.join(base if base is not None else drive_dir(), PACER_STARVATION_NAME)
+
+
+def push_notice_path():
+    """The push-notice state file: inside the state dir.
+
+    The only path join for it (AGENTS.md, "One fact, one place").
+    """
+    return os.path.join(paths.state_dir(), PUSH_NOTICES_NAME)
+
+
+def load_push_notices(path):
+    """The push notices by `(repo, number)`, tolerant of a missing file.
+
+    A missing or corrupt file reads as empty: the notice self-heals on
+    the next ahead resume. Each entry is `{"at", "ahead"}`: the last
+    push-notice resume time and the unpushed count it observed. Entries
+    from before the count was recorded read with `None`, so the Doing
+    line never prints a made-up number.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    found = {}
+    for key, entry in raw.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        repo, sep, number = key.rpartition("#")
+        if not sep or not repo or not number.isdigit():
+            continue
+        at = entry.get("at")
+        if isinstance(at, bool) or not isinstance(at, (int, float)):
+            continue
+        ahead = entry.get("ahead")
+        if isinstance(ahead, bool) or not isinstance(ahead, int) or ahead < 0:
+            ahead = None
+        found[(repo, int(number))] = {"at": float(at), "ahead": ahead}
+    return found
+
+
+def save_push_notices(path, saved):
+    """Persist the push notices, atomically. Raises OSError."""
+    raw = {f"{repo}#{number}": entry for (repo, number), entry in (saved or {}).items()}
+    parent = os.path.dirname(path)
+    if parent:
+        paths.ensure_dir(parent)
+    paths.atomic_write_text(path, json.dumps(raw, sort_keys=True))
 
 
 def backfill_day_path(base=None):

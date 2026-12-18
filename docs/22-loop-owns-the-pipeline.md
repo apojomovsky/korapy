@@ -175,7 +175,13 @@ observed head resets the count to zero first, then the event's
 increment applies, then the limit check runs on the result.
 Reset-then-increment in that order, never the reverse, so a head
 change racing a send-back can neither evade nor double-count the
-limit.
+limit. Before the round is counted, the pass checks the ticket's
+worktree for local commits ahead of the remote branch: the first
+resume with commits ahead carries the push notice instead of
+findings and the round is not counted, and the next resume with the
+same state counts. The check is a pure decision over the ahead
+count, the dirty flag and the last resume reason, with the git read
+behind the existing seam; an unreadable tree resumes as today.
 
 A red CI goes back with the failing check names. While
 `verdict_ready`, the pass reads the linked pull's checks through
