@@ -428,7 +428,7 @@ def _charged_usage(key, own_prefix, registered, list_fn, roles, cfg, now):
     `(charged, holders)`: the charged usage plus, per owning project,
     the live `(repo, number, role)` occupants holding its share, so a
     share refusal can name what filled the share. Roles read through
-    `resources.holder_role`, the same normalization the charged sum
+    `resources.holder_display_role`, the same normalization the charged sum
     uses: a listed unit with no registry entry reads as the default
     role with no ticket, while a hand-corrupted non-string role reads
     as an unknown role that implies the same zero charge. A capacity
@@ -450,7 +450,7 @@ def _charged_usage(key, own_prefix, registered, list_fn, roles, cfg, now):
     holders: dict = {}
     for unit, (owner, _cost) in per_unit.items():
         record = entries.get(unit) or {}
-        role = resources.holder_role(record)
+        role = resources.holder_display_role(record)
         ticket = record.get("ticket")
         ticket = ticket if isinstance(ticket, dict) else {}
         repo = ticket.get("repo")
