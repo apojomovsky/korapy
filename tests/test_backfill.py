@@ -593,6 +593,7 @@ class EligibilityTest(unittest.TestCase):
             "area ci at limit 2 with 2 overlapping claimed or running areas, "
             "backfill releases nothing",
         )
+        self.assertEqual(backfill.skip_category(reason or ""), "area-overlap")
 
     def test_an_override_of_one_holds_under_a_default_of_two(self):
         ticket = held(7, areas=(("ci",),))
@@ -683,6 +684,28 @@ class PickTest(unittest.TestCase):
         self.assertEqual([t.number for t in found.picked], [7])
         self.assertEqual(len(found.skipped), 1)
         self.assertIn("at limit 2", found.skipped[0][1])
+
+    def test_a_limit_of_two_refuses_on_two_live_holders(self):
+        tickets = [held(7, areas=(("ci",),))]
+        found = backfill.pick(
+            tickets,
+            [backfill.open_of(t) for t in tickets],
+            config=config(),
+            **base(
+                claimed_areas={"acme": [("ci",), ("ci",)]},
+                area_limits={"acme": (2, {}, "area:")},
+            ),
+        )
+        self.assertEqual(found.picked, ())
+        self.assertEqual(len(found.skipped), 1)
+        self.assertEqual(
+            found.skipped[0][1],
+            "area ci at limit 2 with 2 overlapping claimed or running areas, "
+            "backfill releases nothing",
+        )
+        self.assertEqual(backfill.skip_category(found.skipped[0][1]), "area-overlap")
+        counts = backfill.skip_counts(found)
+        self.assertEqual(sum(counts.values()), len(found.skipped))
 
     def test_an_errored_project_stays_held(self):
         tickets = [held(7, areas=(("ci",),))]
