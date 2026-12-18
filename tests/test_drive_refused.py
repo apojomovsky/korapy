@@ -104,7 +104,7 @@ class ClaimBackoffTest(unittest.TestCase):
         os.makedirs(self.policies)
         self.state = os.path.join(self.tmp.name, "refused.json")
 
-    def launch_pass(self, launcher, now, out=None, err=None):
+    def launch_pass(self, launcher, now, out=None, err=None, **fields):
         from tests.test_drive import stored
         from tests.test_drive_claims import drive_pass
         from tests.test_tracker import FakeTracker, reading
@@ -125,6 +125,7 @@ class ClaimBackoffTest(unittest.TestCase):
             launcher=launcher,
             now=now,
             refused_state_path=self.state,
+            **fields,
         )
         return code, out, err
 
@@ -154,6 +155,107 @@ class ClaimBackoffTest(unittest.TestCase):
         self.assertEqual(len(working.calls), 1)
         self.assertNotIn("waiting for a slot", out3.getvalue())
 
+    def test_a_freed_slot_retries_at_once_through_the_claim_path(self):
+        from korapy import launch
+        from tests.test_drive_claims import FakeLauncher
+
+        failing = FakeLauncher()
+        failing.errors[("app", 7)] = launch.CapFull(
+            "launch blue/worker refused: blue over its 100 cpu_m share"
+        )
+        code, out, err = self.launch_pass(failing, now=2000.0)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(failing.calls), 1)
+        self.assertIn("waiting for a slot (share)", out.getvalue())
+
+        working = FakeLauncher()
+        code, out2, err2 = self.launch_pass(
+            working,
+            now=2010.0,
+            finished_for={("app", 9): ("other-agent", "worker", "ok")},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(working.calls), 1)
+        self.assertNotIn("waiting for a slot", out2.getvalue())
+
+
+class RefusedBackoffBoundTest(unittest.TestCase):
+    def test_a_disabled_bound_retries_every_pass(self):
+        saved = drive.record_refusal({}, "app", 7, "share full", now=1000.0, max_s=0)
+        self.assertEqual(saved[("app", 7)]["count"], 1)
+        self.assertEqual(drive.refused_plan(saved, "app", 7, now=1010.0, max_s=0), ("go",))
+        again = drive.record_refusal(saved, "app", 7, "share still full", now=1010.0, max_s=0)
+        self.assertEqual(again[("app", 7)]["count"], 2)
+        self.assertEqual(drive.refused_plan(again, "app", 7, now=1020.0, max_s=0), ("go",))
+
+    def test_a_zero_bound_still_records_so_reenabling_keeps_the_count(self):
+        saved = drive.record_refusal({}, "app", 7, "share full", now=1000.0, max_s=0)
+        self.assertEqual(saved[("app", 7)]["count"], 1)
+
+
+class CorruptRefusedStateTest(unittest.TestCase):
+    def test_unreadable_entries_read_go(self):
+        bad_entries = [
+            {"kind": "bogus", "reason": "share full", "count": 3, "at": 1000.0, "next_at": 2000.0},
+            {"kind": "share", "reason": "", "count": 3, "at": 1000.0, "next_at": 2000.0},
+            {"kind": "share", "count": 3, "at": 1000.0, "next_at": 2000.0},
+            {
+                "kind": "share",
+                "reason": "share full",
+                "count": 3,
+                "at": 1000.0,
+                "next_at": "soon",
+            },
+        ]
+        for entry in bad_entries:
+            with self.subTest(entry=entry):
+                saved = {("app", 7): entry}
+                self.assertEqual(drive.refused_plan(saved, "app", 7, now=1500.0), ("go",))
+
+    def test_a_corrupt_file_loads_empty(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="korapy-refused-corrupt-") as tmp:
+            path = os.path.join(tmp, "refused.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "app#7": {
+                                "kind": "bogus",
+                                "reason": "x",
+                                "count": 1,
+                                "at": 1.0,
+                                "next_at": 2.0,
+                            },
+                            "nonsense": {"kind": "share"},
+                            "app#x": {
+                                "kind": "share",
+                                "reason": "x",
+                                "count": 1,
+                                "at": 1.0,
+                                "next_at": 2.0,
+                            },
+                        }
+                    )
+                )
+            self.assertEqual(drive.load_refused_resumes(path), {})
+
+    def test_a_missing_file_loads_empty(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="korapy-refused-missing-") as tmp:
+            self.assertEqual(drive.load_refused_resumes(os.path.join(tmp, "refused.json")), {})
+
+    def test_unusable_counts_read_as_the_first_refusal(self):
+        for bad in ("many", 0, -2, True, None):
+            with self.subTest(count=bad):
+                self.assertEqual(
+                    drive.refused_backoff_s(bad, base_s=60, max_s=900),
+                    drive.refused_backoff_s(1, base_s=60, max_s=900),
+                )
+
 
 class WaitingDisplayTest(unittest.TestCase):
     def test_queued_wait_reads_as_waiting_for_a_slot(self):
@@ -175,6 +277,111 @@ class WaitingDisplayTest(unittest.TestCase):
         entry = {"note": "", "last_seen": 2000.0, "ended_at": None, "outcome": None, "id": "x"}
         got = dashboard.agent_state(entry, "live", 2000.0, ticket=ticket)
         self.assertIn("waiting for a slot (share)", got["doing"])
+
+
+class WaitingKindAgreementTest(unittest.TestCase):
+    def test_the_kind_tuple_has_one_home(self):
+        from korapy import starve
+
+        self.assertIs(drive.REFUSED_KINDS, starve.REFUSED_KINDS)
+        self.assertIs(dashboard._WAIT_KINDS, starve.REFUSED_KINDS)
+
+    def test_every_refused_kind_renders_verbatim(self):
+        for kind in drive.REFUSED_KINDS:
+            with self.subTest(kind=kind):
+                ticket = {
+                    "stage": "queued",
+                    "round": 0,
+                    "pull": None,
+                    "wait": f"app#7: waiting for a slot ({kind})",
+                }
+                self.assertIn(
+                    f"waiting for a slot ({kind})", dashboard.describe_ticket(ticket) or ""
+                )
+
+
+class RepairBackoffQuietTest(unittest.TestCase):
+    REPO = "acme/app"
+    NOW = 100000.0
+    GRACE = 1200
+
+    def base_kwargs(self, **overrides):
+        from korapy import forge as forgeiface
+        from korapy.eligibility import LinkedPull, TicketRow
+
+        head_sha = "a" * 40
+        pulls = (LinkedPull(number=11, state="open", updated_at=self.NOW - self.GRACE - 10),)
+        row = TicketRow(
+            repo=self.REPO, number=7, state="open", agent="drive-abc-7", pulls=pulls, title="t"
+        )
+        pr = forgeiface.PullRequest(
+            repo=self.REPO,
+            number=11,
+            state="open",
+            base_ref="master",
+            base_sha="b" * 40,
+            head_ref="feat/7-x",
+            head_sha=head_sha,
+            author="a",
+            from_fork=False,
+            labels=(),
+            checks_state="failing",
+            merge_sha=None,
+            merge_state="dirty",
+        )
+
+        class FakeForge:
+            def pull_request(self, repo, number):
+                return pr
+
+            def total_checks(self, repo, sha):
+                return 0
+
+        kwargs = {
+            "rows_by_key": {(self.REPO, 7): row},
+            "projects_for": {(self.REPO, 7): "blue"},
+            "live_units": {(self.REPO, 7)},
+            "forge": FakeForge(),
+            "launcher": lambda *args, **kwargs: ("unit-1", ""),
+            "now": self.NOW,
+            "grace_s": self.GRACE,
+            "worker_resumes": {},
+        }
+        kwargs.update(overrides)
+        return kwargs
+
+    def test_a_refused_repair_logs_once_then_stays_quiet(self):
+        from korapy import launch
+
+        refused = launch.CapFull("launch blue/worker refused: blue over its 100 cpu_m share")
+
+        def failing(*args, **kwargs):
+            raise refused
+
+        out, err = io.StringIO(), io.StringIO()
+        first = drive.run_no_checks_repair(**self.base_kwargs(launcher=failing, out=out, err=err))
+        self.assertEqual(first["resumed"], [])
+        self.assertEqual(len(first["refused"]), 1)
+        self.assertIn("waiting for a slot (share)", err.getvalue())
+
+        def exploding(*args, **kwargs):
+            raise AssertionError("must not launch inside the backoff")
+
+        out2, err2 = io.StringIO(), io.StringIO()
+        second = drive.run_no_checks_repair(
+            **self.base_kwargs(
+                launcher=exploding,
+                out=out2,
+                err=err2,
+                now=self.NOW + 10.0,
+                refused_resumes=first["refused_resumes"],
+                worker_resumes=first["worker_resumes"],
+            )
+        )
+        self.assertEqual(second["resumed"], [])
+        self.assertEqual(len(second["refused"]), 1)
+        self.assertNotIn("waiting for a slot", err2.getvalue())
+        self.assertNotIn("resume refused", err2.getvalue())
 
 
 if __name__ == "__main__":

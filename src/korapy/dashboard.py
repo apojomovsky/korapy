@@ -10,7 +10,7 @@ import math as _math
 import re as _re
 import time as _time
 
-from korapy import reviewrecord
+from korapy import reviewrecord, starve
 
 #: Derived agent states, most urgent first. The order is the panel's
 #: sort: blocked work beats questions, questions beat stalls, and
@@ -263,8 +263,11 @@ def _usable_round(value):
     return value
 
 
-#: Short waiting kinds the loop records in a ticket's wait reason.
-_WAIT_KINDS = ("share", "cap", "load", "pause", "slot")
+#: Short waiting kinds the loop records in a ticket's wait reason:
+#: the refusal vocabulary from its single home (`starve`), read here
+#: so the agent table and the Doing line name the same kinds the loop
+#: records.
+_WAIT_KINDS = starve.REFUSED_KINDS
 
 
 def _waiting_sentence(wait) -> str:

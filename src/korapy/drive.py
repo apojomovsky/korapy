@@ -1144,6 +1144,10 @@ def run_no_checks_repair(
         pr_info[(repo, pr_number)] = (check_count, merge_state, updated)
     due = no_checks_candidates(rows, pr_info, live, moment, grace_s=grace_s)
     planned = []
+    # Tickets waiting out a recorded backoff: no launch is attempted, so
+    # there is nothing new to log. The refusal was already logged when it
+    # was recorded; repeats stay quiet while the entry reports the wait.
+    quiet_wait = set()
     for entry in due:
         due_repo, due_number, due_holder = entry[0], entry[1], entry[2]
         step = worker_resume_plan(
@@ -1168,6 +1172,7 @@ def run_no_checks_repair(
                         _waiting_reason(f"{due_repo}#{due_number}", kind, wait_s),
                     )
                 )
+                quiet_wait.add((due_repo, due_number))
             else:
                 planned.append(entry)
         elif step[0] == "wait":
@@ -1248,6 +1253,8 @@ def run_no_checks_repair(
                 file=out,
             )
     for repo, number, problem in refused:
+        if (repo, number) in quiet_wait:
+            continue
         if err is not None:
             print(f"korapy drive: no-checks {repo}#{number}: resume refused ({problem})", file=err)
     return {
@@ -6381,10 +6388,10 @@ def prune_worker_resumes(saved, finished):
     return kept
 
 
-#: Short refusal kinds for refused resumes and launches. Stable strings:
-#: the pass records them, the waiting line renders them, and the docs
-#: name them, so a rename is a user-visible change.
-REFUSED_KINDS = ("share", "cap", "load", "pause", "slot")
+#: Short refusal kinds for refused resumes and launches, re-exported
+#: from `starve` (the single home: AGENTS.md, "One fact, one place"),
+#: so existing readers keep working.
+REFUSED_KINDS = starve.REFUSED_KINDS
 
 
 def refusal_kind(reason) -> str:
