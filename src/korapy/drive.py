@@ -989,7 +989,9 @@ def stuck_pipeline_sweep(
     pull (left for its merge owner), an unreadable pull or checks
     state, or a red or pending read at any head. A `StoreError` on a
     corrupt row is reported and skipped, so one bad row never aborts
-    the pass. Returns `{"released", "calls", "limited"}`: the
+    the pass; a `ValueError` from an overlapping pass that already
+    released the row is skipped quietly. Returns `{"released", "calls",
+    "limited"}`: the
     released ticket keys, the PR reads spent, and whether the cap cut
     the sweep short.
     """
@@ -1043,6 +1045,11 @@ def stuck_pipeline_sweep(
         except board.StoreError as problem:
             if err is not None:
                 print(f"korapy drive: stuck {ref}: row unreadable ({problem})", file=err)
+            continue
+        except ValueError:
+            # An overlapping pass already released the row: the stage
+            # move makes the second release raise, so skip quietly
+            # instead of aborting the sweep on a won race.
             continue
         if stage != "stuck":
             released.append((repo, number))

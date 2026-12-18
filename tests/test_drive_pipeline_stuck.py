@@ -428,6 +428,58 @@ class SweepTest(unittest.TestCase):
         assert row is not None
         self.assertEqual(row["stage"], "stuck")
 
+    def test_a_corrupt_stuck_head_skips_the_whole_sweep(self):
+        store = self.seed_stuck()
+        store._conn.execute(
+            "UPDATE pipeline SET stuck_head=x'05' WHERE repo=? AND number=?", (REPO, NUMBER)
+        )
+        outcome, _, err, events = self.sweep(
+            store, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr()
+        )
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(outcome["calls"], 0)
+        self.assertIn("stuck release skipped", err)
+        self.assertEqual(events, [])
+
+    def test_a_corrupt_row_is_reported_and_skipped(self):
+        store = self.seed_stuck()
+        store._conn.execute(
+            "UPDATE pipeline SET fix_rounds=-1 WHERE repo=? AND number=?", (REPO, NUMBER)
+        )
+        outcome, _, err, events = self.sweep(
+            store, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr()
+        )
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(outcome["calls"], 1)
+        self.assertIn("row unreadable", err)
+        self.assertEqual(events, [])
+
+    def test_an_overlapping_release_is_skipped_quietly(self):
+        store = self.seed_stuck()
+
+        class StaleStore:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def pipeline_stuck_rows(self):
+                return [(REPO, NUMBER)]
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        drivehub.pipeline_stuck_step(
+            store, REPO, NUMBER, now=NOW, observed_head=NEW, checks_state="passing"
+        )
+        stale = StaleStore(store)
+        outcome, _, err, events = self.sweep(
+            stale, {(REPO, NUMBER): _pulls()}, lambda repo, pr_number: _pr()
+        )
+        self.assertEqual(outcome["released"], [])
+        self.assertEqual(events, [])
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "sent_back")
+
 
 class ApplySendbackTest(unittest.TestCase):
     def setUp(self):
