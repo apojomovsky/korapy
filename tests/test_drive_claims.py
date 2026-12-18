@@ -702,7 +702,9 @@ class LaunchFailureTest(unittest.TestCase):
             launcher=launcher,
         )
         self.assertEqual(code, 0)
-        self.assertIn("ceiling", out.getvalue())
+        self.assertIn("waiting for a slot (cap)", out.getvalue())
+        self.assertIn("waiting for a slot (cap)", err.getvalue())
+        self.assertIn("ceiling", err.getvalue())
         self.assertIn("released", out.getvalue())
         self.assertIsNone(store.claim_of("app", 7))
 

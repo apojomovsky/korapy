@@ -870,7 +870,7 @@ class FixPassTest(unittest.TestCase):
         fake = FakeTracker([reading(repo="app", number=7, updated_at=1900.0)])
         launcher = FakeLauncher()
         launcher.errors[("app", 7)] = launch.CapFull("blue at 1 of 1 ceiling")
-        code, out, _ = self.run_fix(
+        code, out, err = self.run_fix(
             store,
             [("blue", [("app", 7, "fix")])],
             fake,
@@ -881,7 +881,9 @@ class FixPassTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(launcher.calls), 1)
         self.assertEqual(launcher.calls[0][3], "fix")
-        self.assertIn("ceiling", out)
+        self.assertIn("waiting for a slot (cap)", out)
+        self.assertIn("waiting for a slot (cap)", err)
+        self.assertIn("ceiling", err)
         self.assertIn("released", out)
         self.assertIsNone(store.claim_of("app", 7))
 
