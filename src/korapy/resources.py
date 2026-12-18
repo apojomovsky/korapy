@@ -1587,6 +1587,38 @@ def live_units_by_owner(entries, key, own_prefix, list_fn):
     }
 
 
+def entry_role(entry):
+    """The role a registry entry reads as before pricing.
+
+    The one normalization the charged sum and the share holders both
+    read, so a hand-corrupted entry can never charge one role and
+    report another: a missing or falsy role reads as the default role,
+    anything else reads as-is (a non-string or unknown role then raises
+    in ``role_charge``, which the caller catches into a zero charge).
+    """
+
+    role = entry.get("role") if isinstance(entry, Mapping) else None
+    return role or prompts.DEFAULT_ROLE
+
+
+def holder_role(entry):
+    """The holder-safe role string for a registry entry.
+
+    ``entry_role`` read through a Holder-safe lens: strings read
+    as-is, so a priced role still names its cost and an unknown string
+    role still zero-charges; a truthy non-string role (a hand-corrupted
+    ``"role": 5``) reads as ``"unknown role 5"``, which no launchable
+    role names, so its implied charge stays zero like the charged sum.
+    Holder roles stay non-empty strings, so the verdict note sorts and
+    the holders map validates instead of turning the gate into exit 4.
+    """
+
+    raw = entry_role(entry)
+    if isinstance(raw, str) and raw:
+        return raw
+    return f"unknown role {raw!r}"
+
+
 def charge_live_units(view, live_by_owner, names, roles):
     """`(Charged, charge_by_unit)`: the charged usage of the live units.
 
@@ -1631,7 +1663,7 @@ def charge_live_units(view, live_by_owner, names, roles):
             )
         for unit in unit_names:
             entry = entries.get(unit) or {}
-            role = entry.get("role") or prompts.DEFAULT_ROLE
+            role = entry_role(entry)
             ticket = entry.get("ticket") or {}
             named = ticket.get("project") if isinstance(ticket, dict) else None
             charged_for = named if isinstance(named, str) and named in names else owner
