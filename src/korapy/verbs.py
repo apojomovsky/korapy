@@ -328,7 +328,7 @@ VERBS: tuple[Verb, ...] = (
         "flags": ["--entries", "--json", "--project"],
         "access": "read",
         "supports_json": True,
-        "json_schema": 1,
+        "json_schema": 2,
         "no_json_reason": None,
         "replays_inner": False,
         "exit_codes": [0, 4],

@@ -143,13 +143,21 @@ slots, plus their matching memory, from fresh starts. A fresh `start` or
 `research` is refused once the used slot count reaches the total minus
 the reserve, and a fresh launch is refused while the pool cannot still
 fit its cost plus the holdback, even for a project below its floor:
-the reserve is never a fresh slot. Resumes, fixes and reviews may use
-it, and the pass orders them before fresh starts (see the dispatch
-loop). Past a truly full total the floor rule still admits a below-floor
-project: there the floor is fairness, not the reserve. With the reserve
-at `0` both gates admit like before. A refused resume reads as a
-capacity skip (exit 75 at the launch seam, the `reserve` or `total-full`
-code in `drive --plan --json`), never as a ticket failure.
+the reserve is never a fresh slot. The same slice holds inside each
+project's share: a fresh launch is refused while its occupied share
+cannot still fit its cost plus the holdback, while a resume, fix or
+review may use the reserved slice, up to the reserve past the share
+cap, so a freed slot goes to finishing work before the next fresh
+start. An empty share always admits a fitting fresh start, so the
+default of `1` stays usable on a small host. Resumes, fixes and reviews
+may use it, and the pass orders them before fresh starts (see the
+dispatch loop). Past a truly full total the floor rule still admits a
+below-floor project: there the floor is fairness, not the reserve.
+With the reserve at `0` both gates admit like before. A share refusal
+names the tickets and roles holding the share, so the operator sees
+what filled it without reading state files. A refused resume reads as
+a capacity skip (exit 75 at the launch seam, the `reserve` or
+`total-full` code in `drive --plan --json`), never as a ticket failure.
 
 ## Test lane and load
 
@@ -409,7 +417,7 @@ what it means. Do not edit this table by hand.
 | `admission.max_load_factor` | `1.2` | one-minute load per cpu above this refuses fresh starts |
 | `admission.max_unknown_passes` | `3` | consecutive passes with unreadable host load before fresh starts refuse |
 | `admission.repo_cap` | `0` | live plus pending agents per repo (0 means none) |
-| `admission.reserve_for_resumes` | `1` | agent slots (plus their matching resource share) never given to fresh starts: resumes and reviews may use them (0 admits like before) |
+| `admission.reserve_for_resumes` | `1` | agent slots (plus their matching resource share, and the same slice inside each project's share) never given to fresh starts: resumes, fixes and reviews may use them, up to the reserve past the share cap (0 admits like before; an empty share still admits a fitting fresh start) |
 | `admission.total_cap` | `4` | live plus pending agents the host admits in total |
 | `agents.cap` | `1` | this project's ceiling of live agents on the host |
 | `agents.max_time` | `'3h'` | wall-clock limit for one agent run, like 3h (bare is seconds) |
