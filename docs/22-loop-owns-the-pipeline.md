@@ -102,8 +102,12 @@ one-time amnesty covers review-findings rows too: without a
 recorded head the pass cannot tell a findings stick from a checks
 stick, so the first green head releases either kind once, and the
 recorded-head rule applies after that. Each pass runs the stuck
-sweep after the no-checks repair: every stuck row with exactly one
-open linked pull reads that pull fresh (one single-PR read per row
+sweep after the no-checks repair: the gate listing skips
+`needs-decision` rows, so first the pass lists the missing stuck
+keys through the same one-listing-per-repo map inside what is left
+of the pulls budget (past which it stops and reports the cap like
+the gate listing), then every stuck row with exactly one open
+linked pull reads that pull fresh (one single-PR read per row
 inside the pass's pulls budget, past which the sweep stops and
 reports the cap), and a new head with green checks releases
 through the one step with one `unstick` journal entry; anything

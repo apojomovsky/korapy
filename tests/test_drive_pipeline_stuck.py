@@ -18,8 +18,11 @@ import unittest
 from types import SimpleNamespace
 
 from korapy import board, drive, drivehub, pipeline
+from korapy import forge as forgeiface
 from korapy.eligibility import LinkedPull
-from tests.test_drive import stored
+from tests.test_drive import project_named, stored
+from tests.test_drive_claims import FakeLauncher, drive_pass
+from tests.test_tracker import FakeTracker, reading
 
 REPO = "acme/app"
 NUMBER = 7
@@ -478,6 +481,121 @@ class ApplySendbackTest(unittest.TestCase):
         store = self.seed()
         with self.assertRaises(board.StoreError):
             drive.apply_sendback(store, self.outcome(stage="nope"), now=NOW)
+
+
+class StuckSupplementPassTest(unittest.TestCase):
+    """A needs-decision stuck row is listed and released by the real pass.
+
+    The gate listing skips needs-decision rows, so without the stuck
+    supplement the sweep finds no pulls and stays silent. These tests
+    run the full claiming pass with fakes and no hand-injected pull
+    map: the listing, the single-PR read and the release all happen
+    inside the pass.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="korapy-2235-pass-")
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "board.sqlite")
+        self.lock = os.path.join(self.tmp.name, "drive.lock")
+
+    def seed(self):
+        store = stored(self.db, [(REPO, NUMBER, "open")])
+        self.addCleanup(store.close)
+        store.pipeline_set(REPO, NUMBER, "stuck", now=110.0, fix_rounds=4, stuck_head=OLD)
+        return store
+
+    def tracker(self):
+        fake = FakeTracker(
+            [
+                reading(
+                    repo=REPO,
+                    number=NUMBER,
+                    updated_at=1900.0,
+                    labels=("needs-decision",),
+                )
+            ]
+        )
+        fake.index[REPO] = {
+            NUMBER: [reading(repo=REPO, number=9, kind="pr", state="open", updated_at=1900.0)]
+        }
+        return fake
+
+    def forge(self, head=NEW, checks="passing"):
+        pr = forgeiface.PullRequest(
+            repo=REPO,
+            number=9,
+            state="open",
+            base_ref="master",
+            base_sha="c" * 40,
+            head_ref="feat/7-x",
+            head_sha=head,
+            author="a",
+            from_fork=False,
+            labels=(),
+            checks_state=checks,
+            merge_sha=None,
+            merge_state="clean",
+        )
+        reads = []
+
+        class FakeForge:
+            def pull_request(self, repo, number):
+                reads.append((repo, number))
+                return pr
+
+            def total_checks(self, repo, sha):
+                return 0
+
+        return FakeForge(), reads
+
+    def run_claiming(self, store, fake, forge):
+        out, err = io.StringIO(), io.StringIO()
+        launcher = FakeLauncher()
+        code = drive_pass(
+            store,
+            self.lock,
+            out,
+            err,
+            plan=False,
+            found=[project_named("blue", "korapy.policies:basic")],
+            fake_tracker=fake,
+            index_for=drive.pulls_index_for(lambda repo: fake),
+            launcher=launcher,
+            forge=forge,
+            stale_after=10**12,
+        )
+        return code, out.getvalue(), err.getvalue(), launcher
+
+    def test_a_labeled_stuck_row_is_listed_and_released(self):
+        store = self.seed()
+        fake = self.tracker()
+        forge, reads = self.forge()
+        code, _out, err, launcher = self.run_claiming(store, fake, forge)
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        listings = [call for call in fake.calls if call[0] == "pulls_index"]
+        self.assertTrue(listings)
+        self.assertEqual(reads, [(REPO, 9)])
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "sent_back")
+        self.assertEqual(row["fix_rounds"], 0)
+        self.assertIsNone(row["stuck_head"])
+        self.assertIn(NEW, err)
+
+    def test_a_labeled_stuck_row_with_a_red_head_stays_stuck(self):
+        store = self.seed()
+        fake = self.tracker()
+        forge, _reads = self.forge(checks="failing")
+        code, _out, err, launcher = self.run_claiming(store, fake, forge)
+        self.assertEqual(code, 0)
+        self.assertEqual(launcher.calls, [])
+        row = store.pipeline_get(REPO, NUMBER)
+        assert row is not None
+        self.assertEqual(row["stage"], "stuck")
+        self.assertEqual(row["stuck_head"], OLD)
+        self.assertNotIn("unstuck", err)
 
 
 if __name__ == "__main__":

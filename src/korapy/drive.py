@@ -12668,12 +12668,63 @@ def _launching_pass_body(
                 f"{no_checks_budget} call(s), some tickets left unchecked",
                 file=err,
             )
+    if forge is not None and index_for is not None:
+        # The gate listing only covers tickets the gate could still
+        # decide, which excludes the needs-decision label every stuck
+        # move applies: without this supplement the sweep below would
+        # find no pulls for a labeled stuck row and stay silent. List
+        # the missing stuck keys through the same one-listing-per-repo
+        # map inside what is left of the pulls budget, so the release
+        # actually visits them.
+        try:
+            stuck_keys = store.pipeline_stuck_rows()
+        except (board.StoreError, sqlite3.Error) as problem:
+            print(f"korapy drive: stuck listing skipped ({problem})", file=err)
+            stuck_keys = []
+        else:
+            driven_union = _driven_union(driven)
+            stuck_missing = sorted(
+                key
+                for key in stuck_keys
+                if key[0] in driven_union
+                and key[0] not in failed_repos
+                and (pulls_by_key is None or pulls_by_key.get(key) is None)
+            )
+            if stuck_missing:
+                listing_budget = max(0, sync._pulls_budget(pulls_max_calls) - pulls_calls)
+                if listing_budget <= 0:
+                    pulls_limited = True
+                    print(
+                        f"korapy drive: stuck listing limited at "
+                        f"{listing_budget} call(s), some tickets left unchecked",
+                        file=err,
+                    )
+                else:
+                    if pulls_by_key is None:
+                        pulls_by_key = {}
+                    stuck_found, stuck_used, stuck_capped = linked_pulls_map(
+                        stuck_missing,
+                        index_for,
+                        max_calls=listing_budget,
+                        errors=pull_errors,
+                        claims_by_key=claims_by_key,
+                        now=now,
+                    )
+                    pulls_by_key.update(stuck_found)
+                    pulls_calls += stuck_used
+                    if stuck_capped:
+                        pulls_limited = True
+                        print(
+                            f"korapy drive: stuck listing limited at "
+                            f"{listing_budget} call(s), some tickets left unchecked",
+                            file=err,
+                        )
     if forge is not None and pulls_by_key is not None:
         # The stuck release shares the pass's pulls budget: what the
-        # listing and the repair already spent leaves this many
-        # single-PR reads, resolved through the `_pulls_budget`
-        # helper, so the sweep never spends outside the rendered
-        # pulls accounting.
+        # listing, the supplement and the repair already spent leaves
+        # this many single-PR reads, resolved through the
+        # `_pulls_budget` helper, so the sweep never spends outside
+        # the rendered pulls accounting.
         stuck_budget = max(0, sync._pulls_budget(pulls_max_calls) - pulls_calls)
         stuck_outcome = stuck_pipeline_sweep(
             store,
