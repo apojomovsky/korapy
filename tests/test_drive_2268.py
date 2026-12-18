@@ -784,6 +784,122 @@ class RunAnswerSettlementTest(unittest.TestCase):
         self.assertEqual(result["resumed"], [])
         self.assertEqual(len(result["refused"]), 1)
 
+    def resume_labels(self):
+        from korapy import tracker as iface
+
+        labeled = []
+
+        class FakeLabels:
+            def close(self, repo, number):
+                raise AssertionError("no close for a resume answer")
+
+            def add_label(self, repo, number, label):
+                labeled.append((repo, number, label))
+
+        return labeled, lambda repo: FakeLabels(), iface.NEEDS_DECISION
+
+    def test_stale_unclaimed_resume_refusal_restores_needs_decision(self):
+        labeled, tracker_factory, wanted = self.resume_labels()
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume without a managed holder")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(marker=marker, chosen="ship it", option=2, total=2)
+        events = []
+        result, logged = self.settle(
+            [self.board_item(agent="", tracker_updated_at=1000.0)],
+            {("app", 12): [body]},
+            tracker_factory=tracker_factory,
+            launcher=no_launch,
+            answered_max_age_s=60,
+            events=events,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("unclaimed", result["refused"][0][2])
+        self.assertEqual(labeled, [("app", 12, wanted)])
+        self.assertIn("lists again", logged)
+        self.assertEqual(events, [{"event": "answer-stale", "at": 2000.0, "ticket": "app#12"}])
+
+    def test_stale_exhausted_resume_refusal_restores_needs_decision(self):
+        labeled, tracker_factory, wanted = self.resume_labels()
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume past the budget")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(marker=marker, chosen="ship it", option=2, total=2)
+        events = []
+        result, logged = self.settle(
+            [self.board_item(tracker_updated_at=1000.0)],
+            {("app", 12): [body]},
+            tracker_factory=tracker_factory,
+            launcher=no_launch,
+            worker_resume_max=0,
+            answered_max_age_s=60,
+            events=events,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("exhausted", result["refused"][0][2])
+        self.assertEqual(labeled, [("app", 12, wanted)])
+        self.assertIn("lists again", logged)
+        self.assertEqual(events, [{"event": "answer-stale", "at": 2000.0, "ticket": "app#12"}])
+
+    def test_stale_undriven_resume_refusal_restores_needs_decision(self):
+        labeled, tracker_factory, wanted = self.resume_labels()
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume without a driving project")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(marker=marker, chosen="ship it", option=2, total=2)
+        events = []
+        result, logged = self.settle(
+            [self.board_item(tracker_updated_at=1000.0)],
+            {("app", 12): [body]},
+            driven={},
+            tracker_factory=tracker_factory,
+            launcher=no_launch,
+            answered_max_age_s=60,
+            events=events,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("no driving project", result["refused"][0][2])
+        self.assertEqual(labeled, [("app", 12, wanted)])
+        self.assertIn("lists again", logged)
+        self.assertEqual(events, [{"event": "answer-stale", "at": 2000.0, "ticket": "app#12"}])
+
+    def test_stale_backoff_resume_refusal_keeps_retrying_without_relabeling(self):
+        # Any relabel attempt would call the tracker factory, which refuses here.
+
+        def no_tracker(repo):
+            raise AssertionError("no label for a backoff wait")
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume inside the backoff window")
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(marker=marker, chosen="ship it", option=2, total=2)
+        resumes = {("app", 12): {"agent": "drive-abc", "count": 1, "at": 2000.0}}
+        result, logged = self.settle(
+            [self.board_item(tracker_updated_at=1000.0)],
+            {("app", 12): [body]},
+            tracker_factory=no_tracker,
+            launcher=no_launch,
+            worker_resumes=resumes,
+            answered_max_age_s=60,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("backoff", result["refused"][0][2])
+
     def test_stale_close_refusal_without_label_seam_defers(self):
         from korapy import tracker as iface
 
@@ -920,6 +1036,74 @@ class RunAnswerSettlementTest(unittest.TestCase):
                 return {}
 
         store = FakeStore(self.board_item(labels=["needs-decision"]))
+        found = needsyou.gather(
+            store=store,
+            project_by_repo={"app": "proj"},
+            now=2000.0 + 90000,
+            answered_max_age_s=60,
+        )
+        self.assertEqual([row["ref"] for row in found["decisions"]], ["app#12"])
+
+    def test_board_backed_stale_unclaimed_resume_refusal_lists_again(self):
+        from korapy import needsyou
+        from korapy import tracker as iface
+
+        class BoardLikeTracker:
+            def close(self, repo, number):
+                raise AssertionError("no close for a resume answer")
+
+        class LabelsLikeTracker:
+            def __init__(self, bodies):
+                self.bodies = bodies
+                self.labels = []
+
+            def comments(self, repo, number):
+                return list(self.bodies.get((repo, number), ()))
+
+            def add_label(self, repo, number, label):
+                self.labels.append((repo, number, label))
+
+        def no_launch(*args, **kwargs):
+            raise AssertionError("no resume without a managed holder")
+
+        board_tracker = BoardLikeTracker()
+        labels_tracker = LabelsLikeTracker({})
+
+        def board_comments(repo, number):
+            return getattr(board_tracker, "comments")(repo, number)
+
+        marker = answer.marker_line("app", 12)
+        body = answer.comment_body(marker=marker, chosen="ship it", option=2, total=2)
+        labels_tracker.bodies = {("app", 12): [body]}
+        events = []
+        result, logged = self.settle(
+            [self.board_item(agent="", tracker_updated_at=1000.0)],
+            {},
+            tracker_factory=lambda repo: board_tracker,
+            comments_for=board_comments,
+            labels_tracker_factory=lambda repo: labels_tracker,
+            launcher=no_launch,
+            answered_max_age_s=60,
+            events=events,
+        )
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(result["resumed"], [])
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertIn("unclaimed", result["refused"][0][2])
+        self.assertEqual(labels_tracker.labels, [("app", 12, iface.NEEDS_DECISION)])
+        self.assertEqual(events, [{"event": "answer-stale", "at": 2000.0, "ticket": "app#12"}])
+
+        class FakeStore:
+            def __init__(self, item):
+                self.item = item
+
+            def items(self, state=None):
+                return [self.item]
+
+            def claims_all(self):
+                return {}
+
+        store = FakeStore(self.board_item(agent="", labels=["needs-decision"]))
         found = needsyou.gather(
             store=store,
             project_by_repo={"app": "proj"},
